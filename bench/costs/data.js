@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796858004323,
+  "lastUpdate": 1796950715580,
   "repoUrl": "https://github.com/moq-dev/moq",
   "entries": {
     "MoQ nightly costs": [
@@ -988962,6 +988962,15014 @@ window.BENCHMARK_DATA = {
           {
             "name": "bench-rust-uring/rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-64/ready-1]",
             "value": 294694,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/constant/pop_ratio",
+            "value": 0,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/fade/pop_ratio",
+            "value": 1.9512653749999984,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/screen/pop_ratio",
+            "value": 0.5170670572916667,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/sintel-credits/pop_ratio",
+            "value": 2.2806684999999973,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/sintel-dissolve/pop_ratio",
+            "value": 1.0338751250000016,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/sintel-face/pop_ratio",
+            "value": 1.2771810890511301,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/sintel-fight/pop_ratio",
+            "value": 0.9955490451388889,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/encode/openh264/zoom/pop_ratio",
+            "value": 12.4670330625,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/constant/240p/pop_ratio",
+            "value": 0.007292751736111111,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/constant/360p/pop_ratio",
+            "value": 0,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/constant/480p/pop_ratio",
+            "value": 0.00453125,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/constant/720p/pop_ratio",
+            "value": 0,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/fade/240p/pop_ratio",
+            "value": 2.412987000000001,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/fade/360p/pop_ratio",
+            "value": 1.1099034288194445,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/fade/480p/pop_ratio",
+            "value": 1.2752911875000024,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/fade/720p/pop_ratio",
+            "value": 1.9004423749999972,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/screen/240p/pop_ratio",
+            "value": 1.630470920138889,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/screen/360p/pop_ratio",
+            "value": 1.2052864583333334,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/screen/480p/pop_ratio",
+            "value": 1.232859157986111,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/screen/720p/pop_ratio",
+            "value": 0.21044487847222224,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-credits/240p/pop_ratio",
+            "value": 1.1720004175723138,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-credits/360p/pop_ratio",
+            "value": 2.3463216875000015,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-credits/480p/pop_ratio",
+            "value": 1.6205361875000008,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-credits/720p/pop_ratio",
+            "value": 1.9817120000000017,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-dissolve/240p/pop_ratio",
+            "value": 1.2741150624999982,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-dissolve/360p/pop_ratio",
+            "value": 1.9394648749999988,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-dissolve/480p/pop_ratio",
+            "value": 1.519769249999996,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-dissolve/720p/pop_ratio",
+            "value": 2.549168250000001,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-face/240p/pop_ratio",
+            "value": 2.6406984374999993,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-face/360p/pop_ratio",
+            "value": 1.4663600625000015,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-face/480p/pop_ratio",
+            "value": 1.426212265918735,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-face/720p/pop_ratio",
+            "value": 1.7806873749999994,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-fight/240p/pop_ratio",
+            "value": 1.3859012499999999,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-fight/360p/pop_ratio",
+            "value": 1.2265956702391827,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-fight/480p/pop_ratio",
+            "value": 1.1963530815972223,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/sintel-fight/720p/pop_ratio",
+            "value": 0.9101114999999993,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/zoom/240p/pop_ratio",
+            "value": 1.3447491874999997,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/zoom/360p/pop_ratio",
+            "value": 1.9593806249999979,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/zoom/480p/pop_ratio",
+            "value": 3.2127882499999956,
+            "unit": "x"
+          },
+          {
+            "name": "bench-video-quality/video-quality/transcode/openh264/zoom/720p/pop_ratio",
+            "value": 11.385348937499998,
+            "unit": "x"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Luke Curley",
+            "username": "kixelated",
+            "email": "kixelated@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3e7b3b10b334c9c48fdb8b59d7d846ccfd4c89c3",
+          "message": "perf(ci): cut just check Rust CPU via lane serialization, explicit lint-targets, CI_STRICT gating, and memo_key (#11259)",
+          "timestamp": "2026-12-10T22:30:41Z",
+          "url": "https://github.com/moq-dev/moq/commit/3e7b3b10b334c9c48fdb8b59d7d846ccfd4c89c3"
+        },
+        "date": 1796950714647,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "bench-js/js/audio-support/probe=promise/renditions=1/updates=20/probes=0/us_per_update",
+            "value": 22.837,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/audio-support/probe=promise/renditions=1/updates=200/probes=0/us_per_update",
+            "value": 18.055,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/audio-support/probe=promise/renditions=8/updates=20/probes=0/us_per_update",
+            "value": 19.764,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/audio-support/probe=promise/renditions=8/updates=200/probes=0/us_per_update",
+            "value": 34.557,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/audio-support/probe=promise/renditions=32/updates=20/probes=0/us_per_update",
+            "value": 37.98,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/audio-support/probe=promise/renditions=32/updates=200/probes=0/us_per_update",
+            "value": 48.052,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=1/frames=120/warmup=0ms/ns_per_callback",
+            "value": 399.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=1/frames=120/warmup=80ms/ns_per_callback",
+            "value": 166.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=1/frames=960/warmup=0ms/ns_per_callback",
+            "value": 135.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=1/frames=960/warmup=80ms/ns_per_callback",
+            "value": 92.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=1/frames=2880/warmup=0ms/ns_per_callback",
+            "value": 105.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=1/frames=2880/warmup=80ms/ns_per_callback",
+            "value": 83.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=16/frames=120/warmup=0ms/ns_per_callback",
+            "value": 44.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=16/frames=120/warmup=80ms/ns_per_callback",
+            "value": 42.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=16/frames=960/warmup=0ms/ns_per_callback",
+            "value": 34.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=16/frames=960/warmup=80ms/ns_per_callback",
+            "value": 37.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=16/frames=2880/warmup=0ms/ns_per_callback",
+            "value": 34.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=16/frames=2880/warmup=80ms/ns_per_callback",
+            "value": 78.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=64/frames=120/warmup=0ms/ns_per_callback",
+            "value": 33.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=64/frames=120/warmup=80ms/ns_per_callback",
+            "value": 39.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=64/frames=960/warmup=0ms/ns_per_callback",
+            "value": 37.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=64/frames=960/warmup=80ms/ns_per_callback",
+            "value": 32.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=64/frames=2880/warmup=0ms/ns_per_callback",
+            "value": 30.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/audio-warmup/decoders=64/frames=2880/warmup=80ms/ns_per_callback",
+            "value": 31.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=1/tiers=1/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 7616,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=1/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 20383,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 111622,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=1/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 412049,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=16/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 16768,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=64/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 60017,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=256/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 338574,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=4/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 55699,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=32/observers=1/op=estimate/ns_per_op",
+            "value": 68989,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=4/op=estimate/ns_per_op",
+            "value": 74971,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=4/reservations=64/tiers=1/idle=0/observers=1/op=estimate/ns_per_op",
+            "value": 362106,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=1/tiers=1/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 11913,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=1/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 25609,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 102655,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=1/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 394830,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=16/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 24821,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=64/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 77522,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=256/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 315225,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=4/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 78937,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=32/observers=1/op=demand/ns_per_op",
+            "value": 85135,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=4/op=demand/ns_per_op",
+            "value": 99929,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=4/reservations=64/tiers=1/idle=0/observers=1/op=demand/ns_per_op",
+            "value": 716823,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=1/tiers=1/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 7844,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=1/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 15131,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 65835,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=1/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 393287,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=16/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 15774,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=64/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 59204,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=256/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 349365,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=4/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 62976,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=32/observers=1/op=ceiling/ns_per_op",
+            "value": 69272,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=4/op=ceiling/ns_per_op",
+            "value": 61885,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=4/reservations=64/tiers=1/idle=0/observers=1/op=ceiling/ns_per_op",
+            "value": 365440,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=1/tiers=1/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 142,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=1/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 4733,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 61916,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=1/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 1296879,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=16/tiers=16/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 4615,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=64/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 62271,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=256/tiers=256/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 1321515,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=4/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 63498,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=32/observers=1/op=peek/ns_per_op",
+            "value": 70115,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=1/reservations=64/tiers=1/idle=0/observers=4/op=peek/ns_per_op",
+            "value": 69958,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/bandwidth/connections=4/reservations=64/tiers=1/idle=0/observers=1/op=peek/ns_per_op",
+            "value": 294464,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=8/observers=1/update_us",
+            "value": 127.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=8/observers=8/update_us",
+            "value": 156.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=8/observers=32/update_us",
+            "value": 425.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=32/observers=1/update_us",
+            "value": 45.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=32/observers=8/update_us",
+            "value": 75.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=32/observers=32/update_us",
+            "value": 277.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=128/observers=1/update_us",
+            "value": 37.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=128/observers=8/update_us",
+            "value": 129.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=unscoped/routes=128/observers=32/update_us",
+            "value": 552.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=8/observers=1/update_us",
+            "value": 14.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=8/observers=8/update_us",
+            "value": 47.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=8/observers=32/update_us",
+            "value": 201.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=32/observers=1/update_us",
+            "value": 13.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=32/observers=8/update_us",
+            "value": 38.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=32/observers=32/update_us",
+            "value": 268.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=128/observers=1/update_us",
+            "value": 53.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=128/observers=8/update_us",
+            "value": 98.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=distinct-scopes/routes=128/observers=32/update_us",
+            "value": 307,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=8/observers=1/update_us",
+            "value": 10.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=8/observers=8/update_us",
+            "value": 40.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=8/observers=32/update_us",
+            "value": 251.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=32/observers=1/update_us",
+            "value": 12.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=32/observers=8/update_us",
+            "value": 86.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=32/observers=32/update_us",
+            "value": 438.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=128/observers=1/update_us",
+            "value": 20.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=128/observers=8/update_us",
+            "value": 95.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=producer-scopes/routes=128/observers=32/update_us",
+            "value": 358.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=8/observers=1/update_us",
+            "value": 13.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=8/observers=8/update_us",
+            "value": 45.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=8/observers=32/update_us",
+            "value": 314.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=32/observers=1/update_us",
+            "value": 13.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=32/observers=8/update_us",
+            "value": 96.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=32/observers=32/update_us",
+            "value": 478.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=128/observers=1/update_us",
+            "value": 78.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=128/observers=8/update_us",
+            "value": 124.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=rooted-producers/routes=128/observers=32/update_us",
+            "value": 231.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=8/observers=1/update_us",
+            "value": 11.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=8/observers=8/update_us",
+            "value": 67.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=8/observers=32/update_us",
+            "value": 172.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=32/observers=1/update_us",
+            "value": 12.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=32/observers=8/update_us",
+            "value": 42.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=32/observers=32/update_us",
+            "value": 261.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=128/observers=1/update_us",
+            "value": 44.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=128/observers=8/update_us",
+            "value": 77.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=full-name/routes=128/observers=32/update_us",
+            "value": 274,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=8/observers=1/update_us",
+            "value": 9.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=8/observers=8/update_us",
+            "value": 24.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=8/observers=32/update_us",
+            "value": 125,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=32/observers=1/update_us",
+            "value": 11.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=32/observers=8/update_us",
+            "value": 98.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=32/observers=32/update_us",
+            "value": 159.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=128/observers=1/update_us",
+            "value": 21.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=128/observers=8/update_us",
+            "value": 70.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=overlap-only/routes=128/observers=32/update_us",
+            "value": 153.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=8/listings=1/create_remove_and_read_us",
+            "value": 31.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=8/listings=8/create_remove_and_read_us",
+            "value": 29.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=8/listings=32/create_remove_and_read_us",
+            "value": 85,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=128/listings=1/create_remove_and_read_us",
+            "value": 40,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=128/listings=8/create_remove_and_read_us",
+            "value": 53.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=128/listings=32/create_remove_and_read_us",
+            "value": 75.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=1024/listings=1/create_remove_and_read_us",
+            "value": 7.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=1024/listings=8/create_remove_and_read_us",
+            "value": 12,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/tracks=1024/listings=32/create_remove_and_read_us",
+            "value": 44.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=8/readers=1/update_and_read_us",
+            "value": 121.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=8/readers=8/update_and_read_us",
+            "value": 64.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=8/readers=32/update_and_read_us",
+            "value": 83.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=32/readers=1/update_and_read_us",
+            "value": 38.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=32/readers=8/update_and_read_us",
+            "value": 43.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=32/readers=32/update_and_read_us",
+            "value": 60.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=128/readers=1/update_and_read_us",
+            "value": 123.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=128/readers=8/update_and_read_us",
+            "value": 42,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=unpinned/routes=128/readers=32/update_and_read_us",
+            "value": 61.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=8/readers=1/update_and_read_us",
+            "value": 21.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=8/readers=8/update_and_read_us",
+            "value": 22,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=8/readers=32/update_and_read_us",
+            "value": 155.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=32/readers=1/update_and_read_us",
+            "value": 17.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=32/readers=8/update_and_read_us",
+            "value": 21.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=32/readers=32/update_and_read_us",
+            "value": 42.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=128/readers=1/update_and_read_us",
+            "value": 30.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=128/readers=8/update_and_read_us",
+            "value": 153.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/request=pinned/routes=128/readers=32/update_and_read_us",
+            "value": 52.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=8/fetches=1/grant_update_us",
+            "value": 8.68,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=8/fetches=8/grant_update_us",
+            "value": 12.67,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=8/fetches=32/grant_update_us",
+            "value": 20.86,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=32/fetches=1/grant_update_us",
+            "value": 4.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=32/fetches=8/grant_update_us",
+            "value": 10.65,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=32/fetches=32/grant_update_us",
+            "value": 18.51,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=128/fetches=1/grant_update_us",
+            "value": 5.15,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=128/fetches=8/grant_update_us",
+            "value": 6.72,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/auth=fetch/prefixes=128/fetches=32/grant_update_us",
+            "value": 22.71,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=8/readers=1/update_us",
+            "value": 535.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=8/readers=8/update_us",
+            "value": 200.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=8/readers=32/update_us",
+            "value": 349.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=32/readers=1/update_us",
+            "value": 297.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=32/readers=8/update_us",
+            "value": 535.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=32/readers=32/update_us",
+            "value": 1141.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=128/readers=1/update_us",
+            "value": 901.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=128/readers=8/update_us",
+            "value": 1277.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/restart=restart/paths=128/readers=32/update_us",
+            "value": 3843.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=8/consumers=8/update_and_consume_us",
+            "value": 10.65,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=8/consumers=32/update_and_consume_us",
+            "value": 9.31,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=8/consumers=128/update_and_consume_us",
+            "value": 27.59,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=32/consumers=8/update_and_consume_us",
+            "value": 3.89,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=32/consumers=32/update_and_consume_us",
+            "value": 4.08,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=32/consumers=128/update_and_consume_us",
+            "value": 8.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=128/consumers=8/update_and_consume_us",
+            "value": 3.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=128/consumers=32/update_and_consume_us",
+            "value": 3.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/subscriber=cache/announcements=128/consumers=128/update_and_consume_us",
+            "value": 3.54,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=8/consumers=1/duplicates=0/select_us",
+            "value": 10.42,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=8/consumers=8/duplicates=0/select_us",
+            "value": 57.78,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=8/consumers=32/duplicates=0/select_us",
+            "value": 176.76,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=32/consumers=1/duplicates=0/select_us",
+            "value": 6.58,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=32/consumers=8/duplicates=0/select_us",
+            "value": 39.45,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=32/consumers=32/duplicates=0/select_us",
+            "value": 185.48,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=128/consumers=1/duplicates=0/select_us",
+            "value": 5.59,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=128/consumers=8/duplicates=0/select_us",
+            "value": 39.43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/alternation=alternation/announcements=128/consumers=32/duplicates=0/select_us",
+            "value": 181.02,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=8/consumers=1/stale=0/invalidate_us",
+            "value": 5.78,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=8/consumers=8/stale=0/invalidate_us",
+            "value": 20.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=8/consumers=32/stale=0/invalidate_us",
+            "value": 111.94,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=32/consumers=1/stale=0/invalidate_us",
+            "value": 2.73,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=32/consumers=8/stale=0/invalidate_us",
+            "value": 18.95,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=32/consumers=32/stale=0/invalidate_us",
+            "value": 78.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=128/consumers=1/stale=0/invalidate_us",
+            "value": 3.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=128/consumers=8/stale=0/invalidate_us",
+            "value": 21.74,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/blind=blind/announcements=128/consumers=32/stale=0/invalidate_us",
+            "value": 182.52,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=8/consumers=1/refused=256/retire_us",
+            "value": 8.06,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=8/consumers=8/refused=2048/retire_us",
+            "value": 31.12,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=8/consumers=32/refused=8192/retire_us",
+            "value": 139.58,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=32/consumers=1/refused=256/retire_us",
+            "value": 9.69,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=32/consumers=8/refused=2048/retire_us",
+            "value": 43.22,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=32/consumers=32/refused=8192/retire_us",
+            "value": 611.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=128/consumers=1/refused=256/retire_us",
+            "value": 16.59,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=128/consumers=8/refused=2048/retire_us",
+            "value": 52.78,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/retirement=retirement/routes=128/consumers=32/refused=8192/retire_us",
+            "value": 154.21,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=8/observers=1/update_us",
+            "value": 423.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=8/observers=8/update_us",
+            "value": 26.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=8/observers=32/update_us",
+            "value": 27.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=32/observers=1/update_us",
+            "value": 29.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=32/observers=8/update_us",
+            "value": 29.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=32/observers=32/update_us",
+            "value": 30.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=128/observers=1/update_us",
+            "value": 45.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=128/observers=8/update_us",
+            "value": 51,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/scope=stalled-announce/routes=128/observers=32/update_us",
+            "value": 50,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=128/observers=1/announce_and_withdraw_us",
+            "value": 82.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=128/observers=8/announce_and_withdraw_us",
+            "value": 140.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=128/observers=32/announce_and_withdraw_us",
+            "value": 492.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=1000/observers=1/announce_and_withdraw_us",
+            "value": 360.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=1000/observers=8/announce_and_withdraw_us",
+            "value": 507.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=1000/observers=32/announce_and_withdraw_us",
+            "value": 805.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=10000/observers=1/announce_and_withdraw_us",
+            "value": 4689.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=10000/observers=8/announce_and_withdraw_us",
+            "value": 4668.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=unscoped/routes=10000/observers=32/announce_and_withdraw_us",
+            "value": 4835.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=128/observers=1/announce_and_withdraw_us",
+            "value": 55.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=128/observers=8/announce_and_withdraw_us",
+            "value": 118.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=128/observers=32/announce_and_withdraw_us",
+            "value": 276.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=1000/observers=1/announce_and_withdraw_us",
+            "value": 385.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=1000/observers=8/announce_and_withdraw_us",
+            "value": 485.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=1000/observers=32/announce_and_withdraw_us",
+            "value": 747.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=10000/observers=1/announce_and_withdraw_us",
+            "value": 4323.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=10000/observers=8/announce_and_withdraw_us",
+            "value": 4623.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=producer-scopes/routes=10000/observers=32/announce_and_withdraw_us",
+            "value": 4507.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=128/observers=1/announce_and_withdraw_us",
+            "value": 76.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=128/observers=8/announce_and_withdraw_us",
+            "value": 86.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=128/observers=32/announce_and_withdraw_us",
+            "value": 292.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=1000/observers=1/announce_and_withdraw_us",
+            "value": 330.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=1000/observers=8/announce_and_withdraw_us",
+            "value": 458.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=1000/observers=32/announce_and_withdraw_us",
+            "value": 750,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=10000/observers=1/announce_and_withdraw_us",
+            "value": 4450.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=10000/observers=8/announce_and_withdraw_us",
+            "value": 4879.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/broadcasts/listing=wide-scopes/routes=10000/observers=32/announce_and_withdraw_us",
+            "value": 5086.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=1/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 123593,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=1/frames=30/publishers=1/players=1/ops=8220/gaps=0/warnings=0/ns_per_op",
+            "value": 13962,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=16/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 97631,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=16/frames=30/publishers=1/players=1/ops=8640/gaps=0/warnings=0/ns_per_op",
+            "value": 11420,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=256/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 80006,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=256/frames=30/publishers=1/players=1/ops=15360/gaps=0/warnings=0/ns_per_op",
+            "value": 11737,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=1024/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 89773,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=steady/groups=1024/frames=30/publishers=1/players=1/ops=30720/gaps=0/warnings=0/ns_per_op",
+            "value": 12540,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=1/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 90748,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=1/frames=30/publishers=1/players=1/ops=8220/gaps=0/warnings=0/ns_per_op",
+            "value": 12918,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=16/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 91346,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=16/frames=30/publishers=1/players=1/ops=8640/gaps=0/warnings=0/ns_per_op",
+            "value": 13967,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=256/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 279149,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=256/frames=30/publishers=1/players=1/ops=15360/gaps=0/warnings=0/ns_per_op",
+            "value": 149275,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=1024/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 1458200,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=1024/frames=30/publishers=1/players=1/ops=30720/gaps=0/warnings=0/ns_per_op",
+            "value": 978754,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=1/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=0/ns_per_op",
+            "value": 85977,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=1/frames=30/publishers=1/players=1/ops=8220/gaps=0/warnings=0/ns_per_op",
+            "value": 17028,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=16/frames=1/publishers=1/players=1/ops=8192/gaps=7680/warnings=7680/ns_per_op",
+            "value": 66264,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=16/frames=30/publishers=1/players=1/ops=8640/gaps=270/warnings=270/ns_per_op",
+            "value": 16924,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=256/frames=1/publishers=1/players=1/ops=8192/gaps=8160/warnings=8160/ns_per_op",
+            "value": 235077,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=256/frames=30/publishers=1/players=1/ops=15360/gaps=510/warnings=510/ns_per_op",
+            "value": 174263,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=1024/frames=1/publishers=1/players=1/ops=8192/gaps=8184/warnings=8184/ns_per_op",
+            "value": 1301538,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=sparse/groups=1024/frames=30/publishers=1/players=1/ops=30720/gaps=1023/warnings=1023/ns_per_op",
+            "value": 1150996,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=1/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=8192/ns_per_op",
+            "value": 96299,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=1/frames=30/publishers=1/players=1/ops=8192/gaps=0/warnings=8192/ns_per_op",
+            "value": 104899,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=16/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=512/ns_per_op",
+            "value": 6169,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=16/frames=30/publishers=1/players=1/ops=8192/gaps=0/warnings=512/ns_per_op",
+            "value": 7561,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=256/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=32/ns_per_op",
+            "value": 3500,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=256/frames=30/publishers=1/players=1/ops=8192/gaps=0/warnings=32/ns_per_op",
+            "value": 4360,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=1024/frames=1/publishers=1/players=1/ops=8192/gaps=0/warnings=8/ns_per_op",
+            "value": 3576,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=burst/groups=1024/frames=30/publishers=1/players=1/ops=8192/gaps=0/warnings=8/ns_per_op",
+            "value": 4107,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=64/frames=30/publishers=1/players=1/ops=9600/gaps=0/warnings=0/ns_per_op",
+            "value": 27367,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=64/frames=30/publishers=1/players=8/ops=15360/gaps=0/warnings=0/ns_per_op",
+            "value": 33021,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=64/frames=30/publishers=4/players=1/ops=15360/gaps=0/warnings=0/ns_per_op",
+            "value": 33349,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/buffered/scenario=lookahead/groups=64/frames=30/publishers=4/players=8/ops=61440/gaps=0/warnings=0/ns_per_op",
+            "value": 40955,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=1/viewers=1/catalog_publishes=2/subscribe_updates=2/unlimited_subscribe_updates=1000/elapsed_ms",
+            "value": 41.6,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=1/viewers=4/catalog_publishes=2/subscribe_updates=8/unlimited_subscribe_updates=4000/elapsed_ms",
+            "value": 30.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=1/viewers=16/catalog_publishes=2/subscribe_updates=32/unlimited_subscribe_updates=16000/elapsed_ms",
+            "value": 38.5,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=4/viewers=1/catalog_publishes=2/subscribe_updates=8/unlimited_subscribe_updates=4000/elapsed_ms",
+            "value": 44.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=4/viewers=4/catalog_publishes=2/subscribe_updates=32/unlimited_subscribe_updates=16000/elapsed_ms",
+            "value": 46.3,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=4/viewers=16/catalog_publishes=2/subscribe_updates=128/unlimited_subscribe_updates=64000/elapsed_ms",
+            "value": 63.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=16/viewers=1/catalog_publishes=2/subscribe_updates=32/unlimited_subscribe_updates=16000/elapsed_ms",
+            "value": 111.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=16/viewers=4/catalog_publishes=2/subscribe_updates=128/unlimited_subscribe_updates=64000/elapsed_ms",
+            "value": 113.4,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/catalog/tracks=16/viewers=16/catalog_publishes=2/subscribe_updates=512/unlimited_subscribe_updates=256000/elapsed_ms",
+            "value": 124.5,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=1/arm_us",
+            "value": 212.6260000000002,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=1/advance_us",
+            "value": 5.87900000000019,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=1/cancel_us",
+            "value": 199.0350000000003,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=10/arm_us",
+            "value": 124.03999999999904,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=10/advance_us",
+            "value": 12.5510000000002,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=10/cancel_us",
+            "value": 131.4390000000003,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=100/arm_us",
+            "value": 84.97099999999946,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=100/advance_us",
+            "value": 56.827999999999435,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=100/ready=100/cancel_us",
+            "value": 71.12300000000005,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=1/arm_us",
+            "value": 855.5759999999992,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=1/advance_us",
+            "value": 7.478999999996461,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=1/cancel_us",
+            "value": 1491.5340000000015,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=10/arm_us",
+            "value": 646.5339999999956,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=10/advance_us",
+            "value": 13.06300000000249,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=10/cancel_us",
+            "value": 1326.8249999999994,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=100/arm_us",
+            "value": 685.7789999999966,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=100/advance_us",
+            "value": 59.89200000000494,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=100/cancel_us",
+            "value": 1232.119999999995,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=1000/arm_us",
+            "value": 739.8159999999905,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=1000/advance_us",
+            "value": 323.19400000000087,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=1000/ready=1000/cancel_us",
+            "value": 668.8919999999996,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=1/arm_us",
+            "value": 11274.244999999979,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=1/advance_us",
+            "value": 8.936000000005606,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=1/cancel_us",
+            "value": 15585.249999999975,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=10/arm_us",
+            "value": 12511.547000000008,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=10/advance_us",
+            "value": 20.575000000008004,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=10/cancel_us",
+            "value": 16787.868000000002,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=100/arm_us",
+            "value": 9810.964000000013,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=100/advance_us",
+            "value": 143.12700000004952,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=100/cancel_us",
+            "value": 20677.508000000103,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=1000/arm_us",
+            "value": 9576.963999999974,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=1000/advance_us",
+            "value": 836.1529999999675,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=individual/armed=10000/ready=1000/cancel_us",
+            "value": 20703.801999999996,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=1/arm_us",
+            "value": 58.93300000002455,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=1/advance_us",
+            "value": 0.7759999999734646,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=1/cancel_us",
+            "value": 27.293999999983498,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=10/arm_us",
+            "value": 59.499999999957254,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=10/advance_us",
+            "value": 3.127999999946951,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=10/cancel_us",
+            "value": 24.798000000032516,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=100/arm_us",
+            "value": 57.43699999993623,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=100/advance_us",
+            "value": 23.95000000001346,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=100/ready=100/cancel_us",
+            "value": 1.1120000000346408,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=1/arm_us",
+            "value": 1779.2670000000044,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=1/advance_us",
+            "value": 3.591999999912332,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=1/cancel_us",
+            "value": 390.98200000000816,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=10/arm_us",
+            "value": 1858.3580000000666,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=10/advance_us",
+            "value": 9.663999999929729,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=10/cancel_us",
+            "value": 402.4539999999206,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=100/arm_us",
+            "value": 1817.809000000011,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=100/advance_us",
+            "value": 51.9329999999627,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=100/cancel_us",
+            "value": 327.3550000000114,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=1000/arm_us",
+            "value": 1862.7099999999928,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=1000/advance_us",
+            "value": 353.1760000000759,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=1000/ready=1000/cancel_us",
+            "value": 6.695999999919877,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=1/arm_us",
+            "value": 294947.69100000005,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=1/advance_us",
+            "value": 15.91099999996004,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=1/cancel_us",
+            "value": 12990.172000000257,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=10/arm_us",
+            "value": 300027.42200000014,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=10/advance_us",
+            "value": 50.56400000012218,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=10/cancel_us",
+            "value": 13312.471999999616,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=100/arm_us",
+            "value": 296308.51600000006,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=100/advance_us",
+            "value": 326.68199999989156,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=100/cancel_us",
+            "value": 13309.049000000414,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=1000/arm_us",
+            "value": 293643.8420000004,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=1000/advance_us",
+            "value": 2730.196999999862,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=jump/scope=shared/armed=10000/ready=1000/cancel_us",
+            "value": 10709.034999999858,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=1/arm_us",
+            "value": 72.26699999955599,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=1/advance_us",
+            "value": 90.27400000013586,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=1/cancel_us",
+            "value": 148.30200000142213,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=10/arm_us",
+            "value": 55.723999999827356,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=10/advance_us",
+            "value": 98.71299999940675,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=10/cancel_us",
+            "value": 126.62400000044727,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=100/arm_us",
+            "value": 61.755999999149935,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=100/advance_us",
+            "value": 697.4989999998797,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=100/ready=100/cancel_us",
+            "value": 66.30700000096112,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=1/arm_us",
+            "value": 616.8319999997038,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=1/advance_us",
+            "value": 43.061000000307104,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=1/cancel_us",
+            "value": 1480.9990000012476,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=10/arm_us",
+            "value": 633.9669999997568,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=10/advance_us",
+            "value": 118.10399999922083,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=10/cancel_us",
+            "value": 1487.6540000004752,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=100/arm_us",
+            "value": 679.548000000068,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=100/advance_us",
+            "value": 823.9139999986946,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=100/cancel_us",
+            "value": 1465.6319999994594,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=1000/arm_us",
+            "value": 744.4159999995463,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=1000/advance_us",
+            "value": 7774.482000000717,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=1000/ready=1000/cancel_us",
+            "value": 739.1119999992952,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=1/arm_us",
+            "value": 12175.729999999021,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=1/advance_us",
+            "value": 103.80099999929371,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=1/cancel_us",
+            "value": 16301.493000000846,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=10/arm_us",
+            "value": 10389.382999999725,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=10/advance_us",
+            "value": 199.65100000081293,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=10/cancel_us",
+            "value": 19526.33799999967,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=100/arm_us",
+            "value": 11220.15299999839,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=100/advance_us",
+            "value": 994.8229999990872,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=100/cancel_us",
+            "value": 19888.27400000082,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=1000/arm_us",
+            "value": 13811.807999998564,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=1000/advance_us",
+            "value": 13862.589000000298,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=individual/armed=10000/ready=1000/cancel_us",
+            "value": 23239.80599999959,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=1/arm_us",
+            "value": 76.65900000029069,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=1/advance_us",
+            "value": 28.398999998898944,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=1/cancel_us",
+            "value": 31.829999999899883,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=10/arm_us",
+            "value": 65.38000000000466,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=10/advance_us",
+            "value": 91.11400000074354,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=10/cancel_us",
+            "value": 29.653999999936786,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=100/arm_us",
+            "value": 70.5790000010893,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=100/advance_us",
+            "value": 712.5059999998484,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=100/ready=100/cancel_us",
+            "value": 4.767999998875894,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=1/arm_us",
+            "value": 1982.5899999996182,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=1/advance_us",
+            "value": 71.48400000005495,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=1/cancel_us",
+            "value": 493.823999999222,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=10/arm_us",
+            "value": 1902.4760000011156,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=10/advance_us",
+            "value": 144.16700000037963,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=10/cancel_us",
+            "value": 402.8210000014951,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=100/arm_us",
+            "value": 2033.770000000004,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=100/advance_us",
+            "value": 861.5109999991546,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=100/cancel_us",
+            "value": 371.1680000014894,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=1000/arm_us",
+            "value": 1909.8750000011933,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=1000/advance_us",
+            "value": 8197.24799999858,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=1000/ready=1000/cancel_us",
+            "value": 9.750999999596388,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=1/arm_us",
+            "value": 305983.8010000003,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=1/advance_us",
+            "value": 837.2330000001966,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=1/cancel_us",
+            "value": 13523.273999999219,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=10/arm_us",
+            "value": 268447.4680000003,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=10/advance_us",
+            "value": 670.4200000003766,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=10/cancel_us",
+            "value": 13434.207999998762,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=100/arm_us",
+            "value": 283615.12299999956,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=100/advance_us",
+            "value": 1449.3930000007822,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=100/cancel_us",
+            "value": 13100.014000001465,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=1000/arm_us",
+            "value": 293478.4609999988,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=1000/advance_us",
+            "value": 11323.507000000973,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/clock/mode=advance/scope=shared/armed=10000/ready=1000/cancel_us",
+            "value": 10648.846000000049,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=1024/declared=1/decoded=1/us_per_fragment",
+            "value": 16.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=1024/declared=64/decoded=64/us_per_fragment",
+            "value": 28.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=1024/declared=1024/decoded=1024/us_per_fragment",
+            "value": 169.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=1024/declared=4294967295/decoded=0/us_per_fragment",
+            "value": 6.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=65536/declared=1/decoded=1/us_per_fragment",
+            "value": 67.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=65536/declared=64/decoded=64/us_per_fragment",
+            "value": 57.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=65536/declared=1024/decoded=1024/us_per_fragment",
+            "value": 135.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/cmaf/mdat_bytes=65536/declared=4294967295/decoded=0/us_per_fragment",
+            "value": 4.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/phase=publish/us",
+            "value": 3343.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/phase=publish/size_bytes",
+            "value": 740,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/phase=read/us",
+            "value": 918.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/phase=read/size_bytes",
+            "value": 71680,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/phase=publish/us",
+            "value": 1296.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/phase=publish/size_bytes",
+            "value": 740,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/phase=read/us",
+            "value": 358.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/phase=read/size_bytes",
+            "value": 71680,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=16/phase=publish/us",
+            "value": 1007.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=16/phase=publish/size_bytes",
+            "value": 740,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=16/phase=read/us",
+            "value": 375.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=16/phase=read/size_bytes",
+            "value": 71680,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/phase=publish/us",
+            "value": 3294.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/phase=publish/size_bytes",
+            "value": 2960,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/phase=read/us",
+            "value": 1022.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/phase=read/size_bytes",
+            "value": 286720,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/phase=publish/us",
+            "value": 3356.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/phase=publish/size_bytes",
+            "value": 2960,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/phase=read/us",
+            "value": 1080.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/phase=read/size_bytes",
+            "value": 286720,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=16/phase=publish/us",
+            "value": 2916.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=16/phase=publish/size_bytes",
+            "value": 2960,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=16/phase=read/us",
+            "value": 1263.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=16/phase=read/size_bytes",
+            "value": 286720,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=1/phase=publish/us",
+            "value": 11389.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=1/phase=publish/size_bytes",
+            "value": 11840,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=1/phase=read/us",
+            "value": 3419,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=1/phase=read/size_bytes",
+            "value": 1146880,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=4/phase=publish/us",
+            "value": 10322.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=4/phase=publish/size_bytes",
+            "value": 11840,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=4/phase=read/us",
+            "value": 3384.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=4/phase=read/size_bytes",
+            "value": 1146880,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=16/phase=publish/us",
+            "value": 9480,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=16/phase=publish/size_bytes",
+            "value": 11840,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=16/phase=read/us",
+            "value": 4436.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=16/readers=16/phase=read/size_bytes",
+            "value": 1146880,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/measurement=consumer_bundle/size_bytes",
+            "value": 258343,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/measurement=consumer_bundle_gzip/size_bytes",
+            "value": 79882,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=256/compressed=0/ns_per_frame",
+            "value": 1589,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=256/compressed=0/size_bytes",
+            "value": 4608000,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=256/compressed=1/ns_per_frame",
+            "value": 13878,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=256/compressed=1/size_bytes",
+            "value": 2340002,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=1048576/compressed=0/ns_per_frame",
+            "value": 5338,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=1048576/compressed=0/size_bytes",
+            "value": 32513792,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=1048576/compressed=1/ns_per_frame",
+            "value": 7974697,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=1/frame_bytes=1048576/compressed=1/size_bytes",
+            "value": 32537848,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=256/compressed=0/ns_per_frame",
+            "value": 2270,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=256/compressed=0/size_bytes",
+            "value": 4608000,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=256/compressed=1/ns_per_frame",
+            "value": 12562,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=256/compressed=1/size_bytes",
+            "value": 2340002,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=1048576/compressed=0/ns_per_frame",
+            "value": 7195,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=1048576/compressed=0/size_bytes",
+            "value": 32513792,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=1048576/compressed=1/ns_per_frame",
+            "value": 7895792,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=1/readers=4/frame_bytes=1048576/compressed=1/size_bytes",
+            "value": 32537848,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=256/compressed=0/ns_per_frame",
+            "value": 1092,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=256/compressed=0/size_bytes",
+            "value": 18432000,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=256/compressed=1/ns_per_frame",
+            "value": 11243,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=256/compressed=1/size_bytes",
+            "value": 9360008,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=1048576/compressed=0/ns_per_frame",
+            "value": 1811,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=1048576/compressed=0/size_bytes",
+            "value": 130055168,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=1048576/compressed=1/ns_per_frame",
+            "value": 7840997,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=1/frame_bytes=1048576/compressed=1/size_bytes",
+            "value": 130151392,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=256/compressed=0/ns_per_frame",
+            "value": 2125,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=256/compressed=0/size_bytes",
+            "value": 18432000,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=256/compressed=1/ns_per_frame",
+            "value": 13016,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=256/compressed=1/size_bytes",
+            "value": 9360008,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=1048576/compressed=0/ns_per_frame",
+            "value": 3022,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=1048576/compressed=0/size_bytes",
+            "value": 130055168,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=1048576/compressed=1/ns_per_frame",
+            "value": 7838335,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/compression/publishers=4/readers=4/frame_bytes=1048576/compressed=1/size_bytes",
+            "value": 130151392,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=1/ns_per_join",
+            "value": 51224.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=1/ns_per_delivery",
+            "value": 1408.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=1/ns_per_burst_delivery",
+            "value": 786.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=16/ns_per_join",
+            "value": 4310.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=16/ns_per_delivery",
+            "value": 601.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=16/ns_per_burst_delivery",
+            "value": 311.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=64/ns_per_join",
+            "value": 2921.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=64/ns_per_delivery",
+            "value": 538.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=1/readers=64/ns_per_burst_delivery",
+            "value": 267.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=1/ns_per_join",
+            "value": 2252.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=1/ns_per_delivery",
+            "value": 1499.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=1/ns_per_burst_delivery",
+            "value": 522.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=16/ns_per_join",
+            "value": 612.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=16/ns_per_delivery",
+            "value": 644,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=16/ns_per_burst_delivery",
+            "value": 287.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=64/ns_per_join",
+            "value": 337.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=64/ns_per_delivery",
+            "value": 602.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=16/readers=64/ns_per_burst_delivery",
+            "value": 276.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=1/ns_per_join",
+            "value": 975,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=1/ns_per_delivery",
+            "value": 1386.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=1/ns_per_burst_delivery",
+            "value": 531.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=16/ns_per_join",
+            "value": 270.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=16/ns_per_delivery",
+            "value": 621.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=16/ns_per_burst_delivery",
+            "value": 291.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=64/ns_per_join",
+            "value": 283.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=64/ns_per_delivery",
+            "value": 592.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/datagrams/tracks=64/readers=64/ns_per_burst_delivery",
+            "value": 267,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1/publishers=1/readers=1/ns_per_frame",
+            "value": 28410,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1/publishers=1/readers=1/ns_per_frame",
+            "value": 13516,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1/publishers=1/readers=1/ns_per_frame",
+            "value": 13317,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1/publishers=1/readers=8/ns_per_frame",
+            "value": 8543,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1/publishers=1/readers=8/ns_per_frame",
+            "value": 7215,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1/publishers=1/readers=8/ns_per_frame",
+            "value": 7086,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1/publishers=4/readers=1/ns_per_frame",
+            "value": 7588,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1/publishers=4/readers=1/ns_per_frame",
+            "value": 8549,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1/publishers=4/readers=1/ns_per_frame",
+            "value": 8151,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1/publishers=4/readers=8/ns_per_frame",
+            "value": 8808,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1/publishers=4/readers=8/ns_per_frame",
+            "value": 9009,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1/publishers=4/readers=8/ns_per_frame",
+            "value": 9198,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=64/publishers=1/readers=1/ns_per_frame",
+            "value": 7952,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=64/publishers=1/readers=1/ns_per_frame",
+            "value": 8367,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=64/publishers=1/readers=1/ns_per_frame",
+            "value": 8751,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=64/publishers=1/readers=8/ns_per_frame",
+            "value": 8123,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=64/publishers=1/readers=8/ns_per_frame",
+            "value": 7396,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=64/publishers=1/readers=8/ns_per_frame",
+            "value": 7462,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=64/publishers=4/readers=1/ns_per_frame",
+            "value": 7838,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=64/publishers=4/readers=1/ns_per_frame",
+            "value": 8001,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=64/publishers=4/readers=1/ns_per_frame",
+            "value": 7747,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=64/publishers=4/readers=8/ns_per_frame",
+            "value": 9397,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=64/publishers=4/readers=8/ns_per_frame",
+            "value": 9701,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=64/publishers=4/readers=8/ns_per_frame",
+            "value": 9799,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1024/publishers=1/readers=1/ns_per_frame",
+            "value": 9293,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1024/publishers=1/readers=1/ns_per_frame",
+            "value": 7978,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1024/publishers=1/readers=1/ns_per_frame",
+            "value": 9719,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1024/publishers=1/readers=8/ns_per_frame",
+            "value": 8345,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1024/publishers=1/readers=8/ns_per_frame",
+            "value": 7516,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1024/publishers=1/readers=8/ns_per_frame",
+            "value": 8706,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1024/publishers=4/readers=1/ns_per_frame",
+            "value": 6846,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1024/publishers=4/readers=1/ns_per_frame",
+            "value": 7315,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1024/publishers=4/readers=1/ns_per_frame",
+            "value": 7681,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=0/retained=1024/publishers=4/readers=8/ns_per_frame",
+            "value": 10250,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=1/retained=1024/publishers=4/readers=8/ns_per_frame",
+            "value": 10725,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/drift/time_mode=2/retained=1024/publishers=4/readers=8/ns_per_frame",
+            "value": 11803,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=160/depth=1/frames=1024/seal_us",
+            "value": 46.17,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=160/depth=1/frames=1024/open_us",
+            "value": 39.86,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=160/depth=8/frames=1024/seal_us",
+            "value": 39.97,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=160/depth=8/frames=1024/open_us",
+            "value": 38.39,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=160/depth=64/frames=1024/seal_us",
+            "value": 39.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=160/depth=64/frames=1024/open_us",
+            "value": 38.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=1160/depth=1/frames=1024/seal_us",
+            "value": 45.23,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=1160/depth=1/frames=1024/open_us",
+            "value": 40.23,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=1160/depth=8/frames=1024/seal_us",
+            "value": 42.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=1160/depth=8/frames=1024/open_us",
+            "value": 39.72,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=1160/depth=64/frames=1024/seal_us",
+            "value": 41.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=1160/depth=64/frames=1024/open_us",
+            "value": 40.26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=16384/depth=1/frames=1024/seal_us",
+            "value": 64.11,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=16384/depth=1/frames=1024/open_us",
+            "value": 57.58,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=16384/depth=8/frames=1024/seal_us",
+            "value": 54.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=16384/depth=8/frames=1024/open_us",
+            "value": 56.34,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=16384/depth=64/frames=1024/seal_us",
+            "value": 65.13,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=16384/depth=64/frames=1024/open_us",
+            "value": 57.26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=262144/depth=1/frames=128/seal_us",
+            "value": 305.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=262144/depth=1/frames=128/open_us",
+            "value": 217.58,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=262144/depth=8/frames=128/seal_us",
+            "value": 190.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=262144/depth=8/frames=128/open_us",
+            "value": 169.38,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=262144/depth=64/frames=128/seal_us",
+            "value": 241.98,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/e2ee/bytes=262144/depth=64/frames=128/open_us",
+            "value": 239.47,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=250/readers=1/step_us",
+            "value": 332.47,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=250/readers=8/step_us",
+            "value": 60.03,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=1000/readers=1/step_us",
+            "value": 143.07,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=1000/readers=8/step_us",
+            "value": 41.88,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=4000/readers=1/step_us",
+            "value": 224.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=4000/readers=8/step_us",
+            "value": 58.43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=16000/readers=1/step_us",
+            "value": 749.54,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fill-probe/runs=16000/readers=8/step_us",
+            "value": 130.48,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fills/groups=2/subscribers=1/fill_us",
+            "value": 1629.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fills/groups=2/subscribers=8/fill_us",
+            "value": 3596.28,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fills/groups=16/subscribers=1/fill_us",
+            "value": 782.11,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fills/groups=16/subscribers=8/fill_us",
+            "value": 2946.74,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fills/groups=128/subscribers=1/fill_us",
+            "value": 923.26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/fills/groups=128/subscribers=8/fill_us",
+            "value": 5618.85,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=1/routes=8/update_us",
+            "value": 321.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=1/routes=32/update_us",
+            "value": 158.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=1/routes=128/update_us",
+            "value": 131,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=4/routes=8/update_us",
+            "value": 155.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=4/routes=32/update_us",
+            "value": 107.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=4/routes=128/update_us",
+            "value": 186.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=16/routes=8/update_us",
+            "value": 214.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=16/routes=32/update_us",
+            "value": 214.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=covering/heads=16/routes=128/update_us",
+            "value": 249.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=1/routes=8/update_us",
+            "value": 50.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=1/routes=32/update_us",
+            "value": 49.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=1/routes=128/update_us",
+            "value": 130.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=4/routes=8/update_us",
+            "value": 46.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=4/routes=32/update_us",
+            "value": 50.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=4/routes=128/update_us",
+            "value": 77.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=16/routes=8/update_us",
+            "value": 48.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=16/routes=32/update_us",
+            "value": 59.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/touched=single/heads=16/routes=128/update_us",
+            "value": 140.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=8/sessions=1/watch_us",
+            "value": 50.06,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=8/sessions=8/watch_us",
+            "value": 115.63,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=8/sessions=32/watch_us",
+            "value": 319.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=128/sessions=1/watch_us",
+            "value": 32.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=128/sessions=8/watch_us",
+            "value": 99.05,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=128/sessions=32/watch_us",
+            "value": 392.52,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=2048/sessions=1/watch_us",
+            "value": 32.13,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=2048/sessions=8/watch_us",
+            "value": 137.22,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/forward/watchers=2048/sessions=32/watch_us",
+            "value": 478.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=24/frames_per_chunk=1.1/ns_per_frame",
+            "value": 5054,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=24/frames_per_chunk=1.1/first_frame_us",
+            "value": 15.33,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=1200/frames_per_chunk=50.0/ns_per_frame",
+            "value": 1019,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=1200/frames_per_chunk=50.0/first_frame_us",
+            "value": 37.54,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=16384/frames_per_chunk=50.0/ns_per_frame",
+            "value": 1001,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=16384/frames_per_chunk=50.0/first_frame_us",
+            "value": 36.78,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=50.0/ns_per_frame",
+            "value": 1011,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=50.0/first_frame_us",
+            "value": 37.76,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=108/frames_per_chunk=1.0/ns_per_frame",
+            "value": 5891,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=108/frames_per_chunk=1.0/first_frame_us",
+            "value": 13.34,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=1200/frames_per_chunk=10.0/ns_per_frame",
+            "value": 1399,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=1200/frames_per_chunk=10.0/first_frame_us",
+            "value": 17.64,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=16384/frames_per_chunk=50.0/ns_per_frame",
+            "value": 1047,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=16384/frames_per_chunk=50.0/first_frame_us",
+            "value": 39.26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=65536/frames_per_chunk=50.0/ns_per_frame",
+            "value": 1065,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=100/chunk_bytes=65536/frames_per_chunk=50.0/first_frame_us",
+            "value": 40.02,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=1008/frames_per_chunk=1.0/ns_per_frame",
+            "value": 6358,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=1008/frames_per_chunk=1.0/first_frame_us",
+            "value": 13.38,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=1200/frames_per_chunk=1.2/ns_per_frame",
+            "value": 5573,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=1200/frames_per_chunk=1.2/first_frame_us",
+            "value": 14.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=16384/frames_per_chunk=12.5/ns_per_frame",
+            "value": 1471,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=16384/frames_per_chunk=12.5/first_frame_us",
+            "value": 22.84,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=65536/frames_per_chunk=50.0/ns_per_frame",
+            "value": 986,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=1000/chunk_bytes=65536/frames_per_chunk=50.0/first_frame_us",
+            "value": 36.29,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=3000.0/ns_per_frame",
+            "value": 1070,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=lite/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=3000.0/first_frame_us",
+            "value": 2264.83,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=24/frames_per_chunk=1.3/ns_per_frame",
+            "value": 15306,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=24/frames_per_chunk=1.3/first_frame_us",
+            "value": 274.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=1200/frames_per_chunk=50.0/ns_per_frame",
+            "value": 5128,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=1200/frames_per_chunk=50.0/first_frame_us",
+            "value": 210.41,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=16384/frames_per_chunk=50.0/ns_per_frame",
+            "value": 4356,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=16384/frames_per_chunk=50.0/first_frame_us",
+            "value": 191.64,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=50.0/ns_per_frame",
+            "value": 3411,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=50.0/first_frame_us",
+            "value": 147.23,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=108/frames_per_chunk=1.0/ns_per_frame",
+            "value": 11407,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=108/frames_per_chunk=1.0/first_frame_us",
+            "value": 105.69,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=1200/frames_per_chunk=10.0/ns_per_frame",
+            "value": 4242,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=1200/frames_per_chunk=10.0/first_frame_us",
+            "value": 108.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=16384/frames_per_chunk=50.0/ns_per_frame",
+            "value": 3230,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=16384/frames_per_chunk=50.0/first_frame_us",
+            "value": 132.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=65536/frames_per_chunk=50.0/ns_per_frame",
+            "value": 3214,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=100/chunk_bytes=65536/frames_per_chunk=50.0/first_frame_us",
+            "value": 137.27,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=1008/frames_per_chunk=1.0/ns_per_frame",
+            "value": 12812,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=1008/frames_per_chunk=1.0/first_frame_us",
+            "value": 107.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=1200/frames_per_chunk=1.2/ns_per_frame",
+            "value": 11017,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=1200/frames_per_chunk=1.2/first_frame_us",
+            "value": 99.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=16384/frames_per_chunk=12.5/ns_per_frame",
+            "value": 5358,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=16384/frames_per_chunk=12.5/first_frame_us",
+            "value": 155.11,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=65536/frames_per_chunk=50.0/ns_per_frame",
+            "value": 2983,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=1000/chunk_bytes=65536/frames_per_chunk=50.0/first_frame_us",
+            "value": 127.29,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=3000.0/ns_per_frame",
+            "value": 1493,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/frames/protocol=ietf/frame_bytes=16/chunk_bytes=65536/frames_per_chunk=3000.0/first_frame_us",
+            "value": 3382.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/jitter/held=64/order=in/ns_per_frame",
+            "value": 233.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/jitter/held=64/order=reordered/ns_per_frame",
+            "value": 86.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/jitter/held=512/order=in/ns_per_frame",
+            "value": 209.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/jitter/held=512/order=reordered/ns_per_frame",
+            "value": 94.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/jitter/held=4096/order=in/ns_per_frame",
+            "value": 240.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/jitter/held=4096/order=reordered/ns_per_frame",
+            "value": 105.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/jitter/held=8192/order=in/ns_per_frame",
+            "value": 305.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/jitter/held=8192/order=reordered/ns_per_frame",
+            "value": 113.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-codec/keys=1/changed=1/ms_per_update",
+            "value": 0.003513,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/json-codec/keys=10/changed=1/ms_per_update",
+            "value": 0.00473,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/json-codec/keys=10/changed=10/ms_per_update",
+            "value": 0.006225,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/json-codec/keys=100/changed=1/ms_per_update",
+            "value": 0.021987,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/json-codec/keys=100/changed=10/ms_per_update",
+            "value": 0.023517,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/json-codec/keys=1000/changed=1/ms_per_update",
+            "value": 0.65804,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/json-codec/keys=1000/changed=10/ms_per_update",
+            "value": 0.66368,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=catalog/bytes=1026/json_parse_us",
+            "value": 1.59,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=catalog/bytes=1026/parse_us",
+            "value": 5.58,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=unicode-16/bytes=199/json_parse_us",
+            "value": 0.55,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=unicode-16/bytes=199/parse_us",
+            "value": 0.88,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=unicode-1024/bytes=12295/json_parse_us",
+            "value": 22.44,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=unicode-1024/bytes=12295/parse_us",
+            "value": 26.68,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=unicode-65536/bytes=786439/json_parse_us",
+            "value": 1103.48,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=unicode-65536/bytes=786439/parse_us",
+            "value": 1737.02,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=stats-10/bytes=1413/json_parse_us",
+            "value": 1.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=stats-10/bytes=1413/parse_us",
+            "value": 7.03,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=stats-100/bytes=14362/json_parse_us",
+            "value": 13,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=stats-100/bytes=14362/parse_us",
+            "value": 68.71,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=stats-1000/bytes=146993/json_parse_us",
+            "value": 287.26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-parse/frame=stats-1000/bytes=146993/parse_us",
+            "value": 842.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=64/payload_bytes=16/compress=false/ns_per_record",
+            "value": 5961.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=64/payload_bytes=16/compress=true/ns_per_record",
+            "value": 17281.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=64/payload_bytes=1024/compress=false/ns_per_record",
+            "value": 8272.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=64/payload_bytes=1024/compress=true/ns_per_record",
+            "value": 11894.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=1024/payload_bytes=16/compress=false/ns_per_record",
+            "value": 1469.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=1024/payload_bytes=16/compress=true/ns_per_record",
+            "value": 4270.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=1024/payload_bytes=1024/compress=false/ns_per_record",
+            "value": 3048.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/json-stream/records=1024/payload_bytes=1024/compress=true/ns_per_record",
+            "value": 8213.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=2048/order=ascending/ns_per_arrival",
+            "value": 2854,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=2048/order=descending/ns_per_arrival",
+            "value": 3251,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=2048/order=shuffled/ns_per_arrival",
+            "value": 2545,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=2048/order=rolling/ns_per_arrival",
+            "value": 2305,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=8192/order=ascending/ns_per_arrival",
+            "value": 1807,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=8192/order=descending/ns_per_arrival",
+            "value": 3089,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=8192/order=shuffled/ns_per_arrival",
+            "value": 2764,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=8192/order=rolling/ns_per_arrival",
+            "value": 1810,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=32768/order=ascending/ns_per_arrival",
+            "value": 2107,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=32768/order=descending/ns_per_arrival",
+            "value": 3553,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=32768/order=shuffled/ns_per_arrival",
+            "value": 1949,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/ledger/arrivals=32768/order=rolling/ns_per_arrival",
+            "value": 1999,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Video/version=ff0dad06/bytes=369/encode_ns",
+            "value": 63021,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Video/version=ff0dad06/bytes=369/decode_ns",
+            "value": 9066,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Video/version=ff0dad07/bytes=304/encode_ns",
+            "value": 63629,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Video/version=ff0dad07/bytes=304/decode_ns",
+            "value": 8993,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Audio/version=ff0dad06/bytes=297/encode_ns",
+            "value": 53003,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Audio/version=ff0dad06/bytes=297/decode_ns",
+            "value": 7311,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Audio/version=ff0dad07/bytes=248/encode_ns",
+            "value": 54160,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Audio/version=ff0dad07/bytes=248/decode_ns",
+            "value": 7459,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Group/version=ff0dad06/bytes=5/encode_ns",
+            "value": 5437,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Group/version=ff0dad06/bytes=5/decode_ns",
+            "value": 2142,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Group/version=ff0dad07/bytes=5/encode_ns",
+            "value": 5539,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Group/version=ff0dad07/bytes=5/decode_ns",
+            "value": 2124,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Subscribe/version=ff0dad06/bytes=26/encode_ns",
+            "value": 12559,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Subscribe/version=ff0dad06/bytes=26/decode_ns",
+            "value": 6350,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Subscribe/version=ff0dad07/bytes=28/encode_ns",
+            "value": 14694,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Subscribe/version=ff0dad07/bytes=28/decode_ns",
+            "value": 8161,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Datagram/version=ff0dad06/bytes=11/encode_ns",
+            "value": 2145,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Datagram/version=ff0dad06/bytes=11/decode_ns",
+            "value": 1888,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Datagram/version=ff0dad07/bytes=7/encode_ns",
+            "value": 2180,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Datagram/version=ff0dad07/bytes=7/decode_ns",
+            "value": 1910,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Setup/version=ff0dad06/bytes=15/encode_ns",
+            "value": 9143,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Setup/version=ff0dad06/bytes=15/decode_ns",
+            "value": 5714,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Setup/version=ff0dad07/bytes=5/encode_ns",
+            "value": 6719,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/lite-varint/sample=Setup/version=ff0dad07/bytes=5/decode_ns",
+            "value": 3637,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=1/readers=0/held_estimates=1/update_us",
+            "value": 6.95,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=1/readers=1/held_estimates=1/update_us",
+            "value": 7.27,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=1/readers=8/held_estimates=1/update_us",
+            "value": 19.99,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=1/readers=64/held_estimates=1/update_us",
+            "value": 125.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=32/readers=0/held_estimates=32/update_us",
+            "value": 3.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=32/readers=1/held_estimates=32/update_us",
+            "value": 6.89,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=32/readers=8/held_estimates=32/update_us",
+            "value": 17.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=32/readers=64/held_estimates=32/update_us",
+            "value": 124.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=256/readers=0/held_estimates=256/update_us",
+            "value": 3.61,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=256/readers=1/held_estimates=256/update_us",
+            "value": 4.86,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=256/readers=8/held_estimates=256/update_us",
+            "value": 17.71,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=eager/connections=256/readers=64/held_estimates=256/update_us",
+            "value": 119.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=1/readers=0/held_estimates=0/update_us",
+            "value": 1.05,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=1/readers=1/held_estimates=1/update_us",
+            "value": 5.65,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=1/readers=8/held_estimates=1/update_us",
+            "value": 20.59,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=1/readers=64/held_estimates=1/update_us",
+            "value": 162.63,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=32/readers=0/held_estimates=0/update_us",
+            "value": 0.97,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=32/readers=1/held_estimates=32/update_us",
+            "value": 3.47,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=32/readers=8/held_estimates=32/update_us",
+            "value": 20.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=32/readers=64/held_estimates=32/update_us",
+            "value": 179.81,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=256/readers=0/held_estimates=0/update_us",
+            "value": 0.96,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=256/readers=1/held_estimates=256/update_us",
+            "value": 3.51,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=256/readers=8/held_estimates=256/update_us",
+            "value": 22.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/observed/forwarding=observed/connections=256/readers=64/held_estimates=256/update_us",
+            "value": 180.55,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=1/streams=4/ns_per_change",
+            "value": 7193.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=1/streams=16/ns_per_change",
+            "value": 12574.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=1/streams=64/ns_per_change",
+            "value": 41005.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=16/streams=4/ns_per_change",
+            "value": 1462.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=16/streams=16/ns_per_change",
+            "value": 4552.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=16/streams=64/ns_per_change",
+            "value": 24229.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=128/streams=4/ns_per_change",
+            "value": 1310.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=128/streams=16/ns_per_change",
+            "value": 4831.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/priority/subscriptions=128/streams=64/ns_per_change",
+            "value": 21735,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=16/edit=edit1/update_us",
+            "value": 62,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=16/edit=edit16/update_us",
+            "value": 335.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=16/edit=steer/update_us",
+            "value": 14.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=1024/edit=edit1/update_us",
+            "value": 100.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=1024/edit=edit16/update_us",
+            "value": 451.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=1024/edit=steer/update_us",
+            "value": 37.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=4096/edit=edit1/update_us",
+            "value": 206.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=4096/edit=edit16/update_us",
+            "value": 584.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/publisher-update/ranges=4096/edit=steer/update_us",
+            "value": 106.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-datagrams/backlog=1/us_per_read",
+            "value": 10.679,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-datagrams/backlog=32/us_per_read",
+            "value": 0.756,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-datagrams/backlog=1024/us_per_read",
+            "value": 0.277,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-datagrams/backlog=16384/us_per_read",
+            "value": 0.263,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=1025/kind=stream/frames=1/us_per_record",
+            "value": 10.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=1024/kind=stream/frames=16/us_per_record",
+            "value": 46.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=1024/kind=stream/frames=256/us_per_record",
+            "value": 228.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=1024/kind=empty/frames=256/us_per_record",
+            "value": 181.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=1024/kind=max_data/frames=204/us_per_record",
+            "value": 99.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=16381/kind=stream/frames=1/us_per_record",
+            "value": 9.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=16384/kind=stream/frames=16/us_per_record",
+            "value": 16.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=16128/kind=stream/frames=256/us_per_record",
+            "value": 230.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=16380/kind=empty/frames=4095/us_per_record",
+            "value": 3398.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/qmux-record/record_bytes=16380/kind=max_data/frames=3276/us_per_record",
+            "value": 1079.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=16384/chunk_bytes=1200/chunks=14/ns_per_byte",
+            "value": 1.214,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=16384/chunk_bytes=16384/chunks=1/ns_per_byte",
+            "value": 0.114,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=16384/chunk_bytes=1048576/chunks=1/ns_per_byte",
+            "value": 0.066,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=262144/chunk_bytes=1200/chunks=219/ns_per_byte",
+            "value": 0.555,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=262144/chunk_bytes=16384/chunks=16/ns_per_byte",
+            "value": 0.216,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=262144/chunk_bytes=1048576/chunks=1/ns_per_byte",
+            "value": 0.005,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=1048576/chunk_bytes=1200/chunks=874/ns_per_byte",
+            "value": 0.486,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=1048576/chunk_bytes=16384/chunks=64/ns_per_byte",
+            "value": 0.236,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/reader/frame_bytes=1048576/chunk_bytes=1048576/chunks=1/ns_per_byte",
+            "value": 0.002,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=1/joined=1/refresh_us",
+            "value": 1850.63,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=1/joined=8/refresh_us",
+            "value": 3520.48,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=1/joined=32/refresh_us",
+            "value": 5294.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=8/joined=1/refresh_us",
+            "value": 860.88,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=8/joined=8/refresh_us",
+            "value": 1421.34,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=8/joined=32/refresh_us",
+            "value": 3293.31,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=32/joined=1/refresh_us",
+            "value": 677.95,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=32/joined=8/refresh_us",
+            "value": 1127.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1/tracks=32/joined=32/refresh_us",
+            "value": 3040.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=1/joined=1/refresh_us",
+            "value": 766.63,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=1/joined=8/refresh_us",
+            "value": 2241.97,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=1/joined=32/refresh_us",
+            "value": 8662.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=8/joined=1/refresh_us",
+            "value": 683.87,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=8/joined=8/refresh_us",
+            "value": 1837.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=8/joined=32/refresh_us",
+            "value": 6269.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=32/joined=1/refresh_us",
+            "value": 710.85,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=32/joined=8/refresh_us",
+            "value": 1929.79,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=64/tracks=32/joined=32/refresh_us",
+            "value": 7330.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=1/joined=1/refresh_us",
+            "value": 3066.27,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=1/joined=8/refresh_us",
+            "value": 25196.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=1/joined=32/refresh_us",
+            "value": 84763.74,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=8/joined=1/refresh_us",
+            "value": 2859.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=8/joined=8/refresh_us",
+            "value": 18837.15,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=8/joined=32/refresh_us",
+            "value": 86867.65,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=32/joined=1/refresh_us",
+            "value": 2877.26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=32/joined=8/refresh_us",
+            "value": 20818.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/refresh/retained=1024/tracks=32/joined=32/refresh_us",
+            "value": 83254.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=monotonic/subscribers=1/us_per_op",
+            "value": 182.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=monotonic/subscribers=1/max_us",
+            "value": 180,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=monotonic/subscribers=1/us_per_op",
+            "value": 8.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=monotonic/subscribers=1/max_us",
+            "value": 34,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=monotonic/subscribers=8/us_per_op",
+            "value": 168.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=monotonic/subscribers=8/max_us",
+            "value": 214,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=monotonic/subscribers=8/us_per_op",
+            "value": 22.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=monotonic/subscribers=8/max_us",
+            "value": 72,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=reverse/subscribers=1/us_per_op",
+            "value": 147.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=reverse/subscribers=1/max_us",
+            "value": 145,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=reverse/subscribers=1/us_per_op",
+            "value": 10.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=reverse/subscribers=1/max_us",
+            "value": 41,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=reverse/subscribers=8/us_per_op",
+            "value": 169.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=reverse/subscribers=8/max_us",
+            "value": 205,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=reverse/subscribers=8/us_per_op",
+            "value": 26.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=reverse/subscribers=8/max_us",
+            "value": 73,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=mixed/subscribers=1/us_per_op",
+            "value": 184.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=mixed/subscribers=1/max_us",
+            "value": 183,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=mixed/subscribers=1/us_per_op",
+            "value": 10.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=mixed/subscribers=1/max_us",
+            "value": 41,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=mixed/subscribers=8/us_per_op",
+            "value": 168.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=join/order=mixed/subscribers=8/max_us",
+            "value": 220,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=mixed/subscribers=8/us_per_op",
+            "value": 28.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=64/kind=append/order=mixed/subscribers=8/max_us",
+            "value": 64,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=monotonic/subscribers=1/us_per_op",
+            "value": 1001.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=monotonic/subscribers=1/max_us",
+            "value": 1000,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=monotonic/subscribers=1/us_per_op",
+            "value": 7.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=monotonic/subscribers=1/max_us",
+            "value": 38,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=monotonic/subscribers=8/us_per_op",
+            "value": 954.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=monotonic/subscribers=8/max_us",
+            "value": 1051,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=monotonic/subscribers=8/us_per_op",
+            "value": 24.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=monotonic/subscribers=8/max_us",
+            "value": 79,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=reverse/subscribers=1/us_per_op",
+            "value": 1173.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=reverse/subscribers=1/max_us",
+            "value": 1171,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=reverse/subscribers=1/us_per_op",
+            "value": 8.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=reverse/subscribers=1/max_us",
+            "value": 15,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=reverse/subscribers=8/us_per_op",
+            "value": 1247.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=reverse/subscribers=8/max_us",
+            "value": 2457,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=reverse/subscribers=8/us_per_op",
+            "value": 37.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=reverse/subscribers=8/max_us",
+            "value": 80,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=mixed/subscribers=1/us_per_op",
+            "value": 1281.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=mixed/subscribers=1/max_us",
+            "value": 1279,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=mixed/subscribers=1/us_per_op",
+            "value": 9.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=mixed/subscribers=1/max_us",
+            "value": 43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=mixed/subscribers=8/us_per_op",
+            "value": 1339.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=join/order=mixed/subscribers=8/max_us",
+            "value": 2879,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=mixed/subscribers=8/us_per_op",
+            "value": 33.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=512/kind=append/order=mixed/subscribers=8/max_us",
+            "value": 75,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=monotonic/subscribers=1/us_per_op",
+            "value": 3930.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=monotonic/subscribers=1/max_us",
+            "value": 3929,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=monotonic/subscribers=1/us_per_op",
+            "value": 7.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=monotonic/subscribers=1/max_us",
+            "value": 31,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=monotonic/subscribers=8/us_per_op",
+            "value": 3312.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=monotonic/subscribers=8/max_us",
+            "value": 6223,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=monotonic/subscribers=8/us_per_op",
+            "value": 23.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=monotonic/subscribers=8/max_us",
+            "value": 65,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=reverse/subscribers=1/us_per_op",
+            "value": 4761.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=reverse/subscribers=1/max_us",
+            "value": 4759,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=reverse/subscribers=1/us_per_op",
+            "value": 11.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=reverse/subscribers=1/max_us",
+            "value": 40,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=reverse/subscribers=8/us_per_op",
+            "value": 5608.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=reverse/subscribers=8/max_us",
+            "value": 10542,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=reverse/subscribers=8/us_per_op",
+            "value": 48.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=reverse/subscribers=8/max_us",
+            "value": 96,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=mixed/subscribers=1/us_per_op",
+            "value": 5400.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=mixed/subscribers=1/max_us",
+            "value": 5398,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=mixed/subscribers=1/us_per_op",
+            "value": 11.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=mixed/subscribers=1/max_us",
+            "value": 47,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=mixed/subscribers=8/us_per_op",
+            "value": 5710.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=join/order=mixed/subscribers=8/max_us",
+            "value": 8206,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=mixed/subscribers=8/us_per_op",
+            "value": 44,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/replay/groups=2048/kind=append/order=mixed/subscribers=8/max_us",
+            "value": 92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=8/followers=1/update_us",
+            "value": 84.49,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=8/followers=8/update_us",
+            "value": 226.72,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=8/followers=32/update_us",
+            "value": 765.52,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=32/followers=1/update_us",
+            "value": 47.57,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=32/followers=8/update_us",
+            "value": 215.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=32/followers=32/update_us",
+            "value": 796.05,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=128/followers=1/update_us",
+            "value": 79.28,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=128/followers=8/update_us",
+            "value": 241.58,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=watched/routes=128/followers=32/update_us",
+            "value": 819.24,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=8/followers=1/update_us",
+            "value": 10.76,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=8/followers=8/update_us",
+            "value": 10.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=8/followers=32/update_us",
+            "value": 10.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=32/followers=1/update_us",
+            "value": 17.45,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=32/followers=8/update_us",
+            "value": 17.93,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=32/followers=32/update_us",
+            "value": 19.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=128/followers=1/update_us",
+            "value": 31.63,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=128/followers=8/update_us",
+            "value": 34.27,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/touched=unrelated/routes=128/followers=32/update_us",
+            "value": 33.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=8/waiters=1/cancel_us",
+            "value": 10.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=8/waiters=8/cancel_us",
+            "value": 47.72,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=8/waiters=32/cancel_us",
+            "value": 162.56,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=128/waiters=1/cancel_us",
+            "value": 6.48,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=128/waiters=8/cancel_us",
+            "value": 33.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=128/waiters=32/cancel_us",
+            "value": 119.44,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=2048/waiters=1/cancel_us",
+            "value": 6.06,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=2048/waiters=8/cancel_us",
+            "value": 69.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/unrelated=2048/waiters=32/cancel_us",
+            "value": 114.28,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=128/landed=1/settle_us",
+            "value": 38.01,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=128/landed=16/settle_us",
+            "value": 98.83,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=128/landed=128/settle_us",
+            "value": 558.42,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=1024/landed=1/settle_us",
+            "value": 53.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=1024/landed=16/settle_us",
+            "value": 117.97,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=1024/landed=128/settle_us",
+            "value": 1017.15,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=8192/landed=1/settle_us",
+            "value": 103.31,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=8192/landed=16/settle_us",
+            "value": 128.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/pending=8192/landed=128/settle_us",
+            "value": 563.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=0/extra_routes=0/cancel_us",
+            "value": 2.04,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=0/extra_routes=128/cancel_us",
+            "value": 3.49,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=1/extra_routes=0/cancel_us",
+            "value": 2.24,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=1/extra_routes=128/cancel_us",
+            "value": 4.27,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=16/extra_routes=0/cancel_us",
+            "value": 5.23,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=16/extra_routes=128/cancel_us",
+            "value": 7.43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=128/extra_routes=0/cancel_us",
+            "value": 21.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/failovers=128/extra_routes=128/cancel_us",
+            "value": 32.95,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=1024/waiters=1/active_ms",
+            "value": 3.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=1024/waiters=1/settled_ms",
+            "value": 5.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=1024/waiters=4/active_ms",
+            "value": 9.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=1024/waiters=4/settled_ms",
+            "value": 17.84,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=4096/waiters=1/active_ms",
+            "value": 13.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=4096/waiters=1/settled_ms",
+            "value": 23.4,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=4096/waiters=4/active_ms",
+            "value": 44.83,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=4096/waiters=4/settled_ms",
+            "value": 88.06,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=16384/waiters=1/active_ms",
+            "value": 66.34,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=16384/waiters=1/settled_ms",
+            "value": 108.89,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=16384/waiters=4/active_ms",
+            "value": 197.67,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-forward/paths=16384/waiters=4/settled_ms",
+            "value": 334.58,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=1024/waiters=1/active_ms",
+            "value": 3.36,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=1024/waiters=1/settled_ms",
+            "value": 6.05,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=1024/waiters=4/active_ms",
+            "value": 10.65,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=1024/waiters=4/settled_ms",
+            "value": 21.32,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=4096/waiters=1/active_ms",
+            "value": 12.15,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=4096/waiters=1/settled_ms",
+            "value": 21.71,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=4096/waiters=4/active_ms",
+            "value": 46.37,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=4096/waiters=4/settled_ms",
+            "value": 80.49,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=16384/waiters=1/active_ms",
+            "value": 67.36,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=16384/waiters=1/settled_ms",
+            "value": 105.49,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=16384/waiters=4/active_ms",
+            "value": 183.35,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=cancel-reverse/paths=16384/waiters=4/settled_ms",
+            "value": 318.77,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=1024/waiters=1/active_ms",
+            "value": 5.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=1024/waiters=1/settled_ms",
+            "value": 5.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=1024/waiters=4/active_ms",
+            "value": 5.24,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=1024/waiters=4/settled_ms",
+            "value": 5.24,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=4096/waiters=1/active_ms",
+            "value": 20.33,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=4096/waiters=1/settled_ms",
+            "value": 20.34,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=4096/waiters=4/active_ms",
+            "value": 22.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=4096/waiters=4/settled_ms",
+            "value": 22.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=16384/waiters=1/active_ms",
+            "value": 85.82,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=16384/waiters=1/settled_ms",
+            "value": 85.83,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=16384/waiters=4/active_ms",
+            "value": 97.63,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/operation=drain-local/paths=16384/waiters=4/settled_ms",
+            "value": 97.64,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=1/cancelled=1/active_us",
+            "value": 7.62,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=1/cancelled=1/settled_us",
+            "value": 14.22,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=1/cancelled=64/active_us",
+            "value": 105.08,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=1/cancelled=64/settled_us",
+            "value": 245.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=1/cancelled=1024/active_us",
+            "value": 1708.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=1/cancelled=1024/settled_us",
+            "value": 3378.15,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=16/cancelled=1/active_us",
+            "value": 10.62,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=16/cancelled=1/settled_us",
+            "value": 21.21,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=16/cancelled=64/active_us",
+            "value": 107.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=16/cancelled=64/settled_us",
+            "value": 239.56,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=16/cancelled=1024/active_us",
+            "value": 1770.52,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=16/cancelled=1024/settled_us",
+            "value": 3523.58,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=128/cancelled=1/active_us",
+            "value": 18.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=128/cancelled=1/settled_us",
+            "value": 34.01,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=128/cancelled=64/active_us",
+            "value": 132.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=128/cancelled=64/settled_us",
+            "value": 252.43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=128/cancelled=1024/active_us",
+            "value": 2189.34,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=false/routes=128/cancelled=1024/settled_us",
+            "value": 4407.83,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=1/cancelled=1/active_us",
+            "value": 4.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=1/cancelled=1/settled_us",
+            "value": 9.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=1/cancelled=64/active_us",
+            "value": 104.12,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=1/cancelled=64/settled_us",
+            "value": 219.85,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=1/cancelled=1024/active_us",
+            "value": 1914.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=1/cancelled=1024/settled_us",
+            "value": 3778.96,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=16/cancelled=1/active_us",
+            "value": 6.49,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=16/cancelled=1/settled_us",
+            "value": 14.52,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=16/cancelled=64/active_us",
+            "value": 115.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=16/cancelled=64/settled_us",
+            "value": 227.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=16/cancelled=1024/active_us",
+            "value": 2179.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=16/cancelled=1024/settled_us",
+            "value": 4240.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=128/cancelled=1/active_us",
+            "value": 10.04,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=128/cancelled=1/settled_us",
+            "value": 24.03,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=128/cancelled=64/active_us",
+            "value": 158.39,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=128/cancelled=64/settled_us",
+            "value": 279.17,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=128/cancelled=1024/active_us",
+            "value": 2956.32,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/survivor=true/routes=128/cancelled=1024/settled_us",
+            "value": 5448.33,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=18/namespaces=1/subscribers=1/update_us",
+            "value": 659.62,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=18/namespaces=1/subscribers=8/update_us",
+            "value": 1217.49,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=18/namespaces=32/subscribers=1/update_us",
+            "value": 1567.57,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=18/namespaces=32/subscribers=8/update_us",
+            "value": 8403.38,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=18/namespaces=128/subscribers=1/update_us",
+            "value": 4560.49,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=18/namespaces=128/subscribers=8/update_us",
+            "value": 30703.28,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=21/namespaces=1/subscribers=1/update_us",
+            "value": 115.32,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=21/namespaces=1/subscribers=8/update_us",
+            "value": 616.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=21/namespaces=32/subscribers=1/update_us",
+            "value": 1287.79,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=21/namespaces=32/subscribers=8/update_us",
+            "value": 7623.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=21/namespaces=128/subscribers=1/update_us",
+            "value": 4282.91,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/requests/namespace_update=namespace_update/draft=21/namespaces=128/subscribers=8/update_us",
+            "value": 35226.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=0/direct_us",
+            "value": 10.33,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=0/front_us",
+            "value": 22.62,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=0/fork_us",
+            "value": 20,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=0/direct_us",
+            "value": 5.61,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=0/front_us",
+            "value": 12.43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=0/fork_us",
+            "value": 11.84,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=0/direct_us",
+            "value": 5.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=0/front_us",
+            "value": 13.29,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=0/fork_us",
+            "value": 13.29,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=1/direct_us",
+            "value": 9.61,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=1/front_us",
+            "value": 21.32,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=1/fork_us",
+            "value": 21.63,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=1/direct_us",
+            "value": 5.99,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=1/front_us",
+            "value": 14.01,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=1/fork_us",
+            "value": 13.51,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=1/direct_us",
+            "value": 5.99,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=1/front_us",
+            "value": 13.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=1/fork_us",
+            "value": 12.81,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=16/direct_us",
+            "value": 10.68,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=16/front_us",
+            "value": 26.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/swaps=16/fork_us",
+            "value": 25.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=16/direct_us",
+            "value": 6.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=16/front_us",
+            "value": 14.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/swaps=16/fork_us",
+            "value": 15.83,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=16/direct_us",
+            "value": 5.31,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=16/front_us",
+            "value": 15.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/swaps=16/fork_us",
+            "value": 12.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/flaps=1/flap_us",
+            "value": 374.94,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/flaps=16/flap_us",
+            "value": 241.52,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/flaps=64/flap_us",
+            "value": 169.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/flaps=1/flap_us",
+            "value": 141.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/flaps=16/flap_us",
+            "value": 83.35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/flaps=64/flap_us",
+            "value": 62.56,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/flaps=1/flap_us",
+            "value": 66.05,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/flaps=16/flap_us",
+            "value": 42.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/flaps=64/flap_us",
+            "value": 40.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/replayed_frames=0/readable_us",
+            "value": 8.61,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/replayed_frames=0/readable_us",
+            "value": 4.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/replayed_frames=0/readable_us",
+            "value": 3.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/replayed_frames=1/readable_us",
+            "value": 6.12,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/replayed_frames=1/readable_us",
+            "value": 2.96,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/replayed_frames=1/readable_us",
+            "value": 2.55,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/replayed_frames=64/readable_us",
+            "value": 12.49,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/replayed_frames=64/readable_us",
+            "value": 5.48,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/replayed_frames=64/readable_us",
+            "value": 3.88,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=1/replayed_frames=1024/readable_us",
+            "value": 37.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=4/replayed_frames=1024/readable_us",
+            "value": 13.71,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/resume/readers=16/replayed_frames=1024/readable_us",
+            "value": 7.68,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=1/readers=1/settle_ms",
+            "value": 1.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=1/readers=8/settle_ms",
+            "value": 0.32,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=1/readers=32/settle_ms",
+            "value": 0.39,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=64/readers=1/settle_ms",
+            "value": 4.05,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=64/readers=8/settle_ms",
+            "value": 14.73,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=64/readers=32/settle_ms",
+            "value": 31.63,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=256/readers=1/settle_ms",
+            "value": 18.4,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=256/readers=8/settle_ms",
+            "value": 97.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=256/readers=32/settle_ms",
+            "value": 426.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=1024/readers=1/settle_ms",
+            "value": 230.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=1024/readers=8/settle_ms",
+            "value": 1748.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/routed-claims/identities=1024/readers=32/settle_ms",
+            "value": 6701.08,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/signals/op=new-error/ns_per_op",
+            "value": 311,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/signals/op=create-close/ns_per_op",
+            "value": 2257,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/signals/op=create-get-close/ns_per_op",
+            "value": 2388,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/slow-group/groups=1/warnings=1/bytes=51/catchup_ms",
+            "value": 2.679,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/slow-group/groups=16/warnings=1/bytes=53/catchup_ms",
+            "value": 1.098,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/slow-group/groups=256/warnings=1/bytes=55/catchup_ms",
+            "value": 3.939,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/slow-group/groups=1024/warnings=1/bytes=57/catchup_ms",
+            "value": 8.556,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=1/subscribers=1/groups=128/drop_us",
+            "value": 325.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=1/subscribers=4/groups=128/drop_us",
+            "value": 128.44,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=1/subscribers=16/groups=128/drop_us",
+            "value": 94.38,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=4/subscribers=1/groups=128/drop_us",
+            "value": 94.66,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=4/subscribers=4/groups=128/drop_us",
+            "value": 80.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=4/subscribers=16/groups=128/drop_us",
+            "value": 72.73,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=16/subscribers=1/groups=128/drop_us",
+            "value": 85.32,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=16/subscribers=4/groups=128/drop_us",
+            "value": 75.15,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/subscribe-drop/publishers=16/subscribers=16/groups=128/drop_us",
+            "value": 83.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=direct/frames=16/joins=1/join_us",
+            "value": 1.34,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=direct/frames=16/joins=100/join_us",
+            "value": 0.56,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=direct/frames=256/joins=1/join_us",
+            "value": 0.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=direct/frames=256/joins=100/join_us",
+            "value": 0.12,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=direct/frames=4096/joins=1/join_us",
+            "value": 0.21,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=direct/frames=4096/joins=100/join_us",
+            "value": 0.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=routed/frames=16/joins=1/join_us",
+            "value": 0.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=routed/frames=16/joins=100/join_us",
+            "value": 0.54,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=routed/frames=256/joins=1/join_us",
+            "value": 0.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=routed/frames=256/joins=100/join_us",
+            "value": 0.32,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=routed/frames=4096/joins=1/join_us",
+            "value": 0.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/timed-joins/kind=routed/frames=4096/joins=100/join_us",
+            "value": 0.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=0/operation=read/publish_us",
+            "value": 54.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=0/operation=read/end_us",
+            "value": 35,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=0/operation=read/idle_us",
+            "value": 214.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=0/operation=read/publish_us",
+            "value": 29.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=0/operation=read/end_us",
+            "value": 40.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=0/operation=read/idle_us",
+            "value": 452.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=0/operation=read/publish_us",
+            "value": 24.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=0/operation=read/end_us",
+            "value": 51.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=0/operation=read/idle_us",
+            "value": 1459.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=0/operation=read/publish_us",
+            "value": 15.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=0/operation=read/end_us",
+            "value": 112.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=0/operation=read/idle_us",
+            "value": 5432.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=0/operation=read/publish_us",
+            "value": 40.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=0/operation=read/end_us",
+            "value": 29.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=0/operation=read/idle_us",
+            "value": 164.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=0/operation=read/publish_us",
+            "value": 37.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=0/operation=read/end_us",
+            "value": 38,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=0/operation=read/idle_us",
+            "value": 460.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=0/operation=read/publish_us",
+            "value": 37.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=0/operation=read/end_us",
+            "value": 73.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=0/operation=read/idle_us",
+            "value": 2158.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=0/operation=read/publish_us",
+            "value": 42.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=0/operation=read/end_us",
+            "value": 164.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=0/operation=read/idle_us",
+            "value": 9148.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=0/operation=read/publish_us",
+            "value": 152.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=0/operation=read/end_us",
+            "value": 74.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=0/operation=read/idle_us",
+            "value": 297.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=0/operation=read/publish_us",
+            "value": 150.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=0/operation=read/end_us",
+            "value": 87.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=0/operation=read/idle_us",
+            "value": 1067.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=0/operation=read/publish_us",
+            "value": 146,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=0/operation=read/end_us",
+            "value": 143.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=0/operation=read/idle_us",
+            "value": 5623.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=0/operation=read/publish_us",
+            "value": 131,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=0/operation=read/end_us",
+            "value": 366.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=0/operation=read/idle_us",
+            "value": 26566.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=16/operation=read/publish_us",
+            "value": 268.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=16/operation=read/end_us",
+            "value": 41.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=16/operation=read/idle_us",
+            "value": 560.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=16/operation=read/publish_us",
+            "value": 260.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=16/operation=read/end_us",
+            "value": 46.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=16/operation=read/idle_us",
+            "value": 819.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=16/operation=read/publish_us",
+            "value": 326.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=16/operation=read/end_us",
+            "value": 60,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=16/operation=read/idle_us",
+            "value": 1786.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=16/operation=read/publish_us",
+            "value": 285.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=16/operation=read/end_us",
+            "value": 119.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=16/operation=read/idle_us",
+            "value": 5898.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=16/operation=read/publish_us",
+            "value": 1314.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=16/operation=read/end_us",
+            "value": 39.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=16/operation=read/idle_us",
+            "value": 580.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=16/operation=read/publish_us",
+            "value": 1278.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=16/operation=read/end_us",
+            "value": 46.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=16/operation=read/idle_us",
+            "value": 929.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=16/operation=read/publish_us",
+            "value": 1222.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=16/operation=read/end_us",
+            "value": 72.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=16/operation=read/idle_us",
+            "value": 2618,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=16/operation=read/publish_us",
+            "value": 1131.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=16/operation=read/end_us",
+            "value": 202.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=16/operation=read/idle_us",
+            "value": 10927.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=16/operation=read/publish_us",
+            "value": 4839.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=16/operation=read/end_us",
+            "value": 79.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=16/operation=read/idle_us",
+            "value": 1517.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=16/operation=read/publish_us",
+            "value": 4681.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=16/operation=read/end_us",
+            "value": 95.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=16/operation=read/idle_us",
+            "value": 2671,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=16/operation=read/publish_us",
+            "value": 4382.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=16/operation=read/end_us",
+            "value": 153.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=16/operation=read/idle_us",
+            "value": 7194.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=16/operation=read/publish_us",
+            "value": 4304.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=16/operation=read/end_us",
+            "value": 366.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=16/operation=read/idle_us",
+            "value": 28685.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=16/operation=open/publish_us",
+            "value": 166.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=16/operation=open/end_us",
+            "value": 39.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=1/held=16/operation=open/idle_us",
+            "value": 514.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=16/operation=open/publish_us",
+            "value": 154.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=16/operation=open/end_us",
+            "value": 40.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=1/held=16/operation=open/idle_us",
+            "value": 716.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=16/operation=open/publish_us",
+            "value": 158,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=16/operation=open/end_us",
+            "value": 61.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=1/held=16/operation=open/idle_us",
+            "value": 1765,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=16/operation=open/publish_us",
+            "value": 168,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=16/operation=open/end_us",
+            "value": 134.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=1/held=16/operation=open/idle_us",
+            "value": 6932.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=16/operation=open/publish_us",
+            "value": 770.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=16/operation=open/end_us",
+            "value": 54.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=4/held=16/operation=open/idle_us",
+            "value": 697.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=16/operation=open/publish_us",
+            "value": 848.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=16/operation=open/end_us",
+            "value": 60.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=4/held=16/operation=open/idle_us",
+            "value": 1058.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=16/operation=open/publish_us",
+            "value": 804.8,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=16/operation=open/end_us",
+            "value": 94.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=4/held=16/operation=open/idle_us",
+            "value": 2685.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=16/operation=open/publish_us",
+            "value": 773,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=16/operation=open/end_us",
+            "value": 297.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=4/held=16/operation=open/idle_us",
+            "value": 11593.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=16/operation=open/publish_us",
+            "value": 3124.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=16/operation=open/end_us",
+            "value": 124.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=25/subscribers=16/held=16/operation=open/idle_us",
+            "value": 1452.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=16/operation=open/publish_us",
+            "value": 3142.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=16/operation=open/end_us",
+            "value": 151.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=100/subscribers=16/held=16/operation=open/idle_us",
+            "value": 2749.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=16/operation=open/publish_us",
+            "value": 3142.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=16/operation=open/end_us",
+            "value": 218,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=400/subscribers=16/held=16/operation=open/idle_us",
+            "value": 7870.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=16/operation=open/publish_us",
+            "value": 3081.7,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=16/operation=open/end_us",
+            "value": 502.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/track/retained=1500/subscribers=16/held=16/operation=open/idle_us",
+            "value": 29864.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=1-byte/op=encode/ns_per_op",
+            "value": 50.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=1-byte/op=decode/ns_per_op",
+            "value": 5.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=1-byte/op=decode-varint/ns_per_op",
+            "value": 8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=2-byte/op=encode/ns_per_op",
+            "value": 51.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=2-byte/op=decode/ns_per_op",
+            "value": 8.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=2-byte/op=decode-varint/ns_per_op",
+            "value": 8.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=4-byte/op=encode/ns_per_op",
+            "value": 55.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=4-byte/op=decode/ns_per_op",
+            "value": 7.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=4-byte/op=decode-varint/ns_per_op",
+            "value": 8.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=8-byte/op=encode/ns_per_op",
+            "value": 52.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=8-byte/op=decode/ns_per_op",
+            "value": 17.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=quic/value=8-byte/op=decode-varint/ns_per_op",
+            "value": 11.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=1-byte/op=encode/ns_per_op",
+            "value": 51.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=1-byte/op=decode/ns_per_op",
+            "value": 5.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=1-byte/op=decode-varint/ns_per_op",
+            "value": 11.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=2-byte/op=encode/ns_per_op",
+            "value": 52,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=2-byte/op=decode/ns_per_op",
+            "value": 9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=2-byte/op=decode-varint/ns_per_op",
+            "value": 13.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=4-byte/op=encode/ns_per_op",
+            "value": 56.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=4-byte/op=decode/ns_per_op",
+            "value": 9.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=4-byte/op=decode-varint/ns_per_op",
+            "value": 13.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=8-byte/op=encode/ns_per_op",
+            "value": 61.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=8-byte/op=decode/ns_per_op",
+            "value": 21.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/varint/format=leading-ones/value=8-byte/op=decode-varint/ns_per_op",
+            "value": 16.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=1/drops=1/drop_us",
+            "value": 31.56,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=32/drops=1/drop_us",
+            "value": 23.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=32/drops=32/drop_us",
+            "value": 30.5,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=1024/drops=1/drop_us",
+            "value": 27.6,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=1024/drops=32/drop_us",
+            "value": 136.75,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=1024/drops=1024/drop_us",
+            "value": 93.17,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=8192/drops=1/drop_us",
+            "value": 41.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=8192/drops=32/drop_us",
+            "value": 1063.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=8192/drops=1024/drop_us",
+            "value": 845.83,
+            "unit": "us"
+          },
+          {
+            "name": "bench-js/js/window-drop/ranges=8192/drops=8192/drop_us",
+            "value": 458.68,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 4479,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 31003,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn/rule=relay/route_messages",
+            "value": 4550,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn/rule=relay/claim_messages",
+            "value": 32018,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn_two_homes/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/homes=2/route_messages",
+            "value": 9385,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn_two_homes/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/homes=2/claim_messages",
+            "value": 34193,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn_two_homes/rule=relay/homes=2/route_messages",
+            "value": 9360,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_churn_two_homes/rule=relay/homes=2/claim_messages",
+            "value": 34678,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 104,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 325,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 67,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 40,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 500,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 44,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 48,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 128,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 36,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 450,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 23,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 52,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 109,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 84,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 575,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 100,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 300,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 204,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 325,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 25,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 204,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 325,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 26,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=relay/claim_messages",
+            "value": 104,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_arrives/rule=relay/reroute_ms",
+            "value": 325,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=relay/route_messages",
+            "value": 67,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=relay/claim_messages",
+            "value": 40,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_down_detour/rule=relay/reroute_ms",
+            "value": 500,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=relay/route_messages",
+            "value": 44,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=relay/claim_messages",
+            "value": 48,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=link_up_shortcut/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=relay/route_messages",
+            "value": 128,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=relay/claim_messages",
+            "value": 36,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=transit_relay_dies/rule=relay/reroute_ms",
+            "value": 450,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=relay/route_messages",
+            "value": 23,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=relay/claim_messages",
+            "value": 52,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=relay_restarts/rule=relay/reroute_ms",
+            "value": 25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=relay/route_messages",
+            "value": 109,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=relay/claim_messages",
+            "value": 84,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=home_relay_dies/rule=relay/reroute_ms",
+            "value": 575,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=relay/claim_messages",
+            "value": 100,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_leaves/rule=relay/reroute_ms",
+            "value": 300,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=relay/claim_messages",
+            "value": 204,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_rejoins/rule=relay/reroute_ms",
+            "value": 325,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=relay/route_messages",
+            "value": 25,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=relay/claim_messages",
+            "value": 204,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=publisher_moves/rule=relay/reroute_ms",
+            "value": 325,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=relay/claim_messages",
+            "value": 26,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=ring/relays=24/change=claim_withdrawn/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 2120,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 88,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 46,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 3828,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 176,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 575,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 2116,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 529,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 530,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=relay/claim_messages",
+            "value": 2120,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_arrives/rule=relay/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=relay/route_messages",
+            "value": 88,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=relay/claim_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_down_detour/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=relay/route_messages",
+            "value": 46,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=relay/claim_messages",
+            "value": 8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=link_up_shortcut/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=relay/route_messages",
+            "value": 3828,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=relay/claim_messages",
+            "value": 176,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=home_relay_dies/rule=relay/reroute_ms",
+            "value": 575,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=relay/claim_messages",
+            "value": 2116,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_leaves/rule=relay/reroute_ms",
+            "value": 25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=relay/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_rejoins/rule=relay/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=relay/route_messages",
+            "value": 529,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=relay/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=publisher_moves/rule=relay/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=relay/claim_messages",
+            "value": 530,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique/relays=24/change=claim_withdrawn/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 2120,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 88,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 46,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 64,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 3484,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 1152,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 575,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 2116,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 529,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 530,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=relay/claim_messages",
+            "value": 2120,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_arrives/rule=relay/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=relay/route_messages",
+            "value": 88,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=relay/claim_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_down_detour/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=relay/route_messages",
+            "value": 46,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=relay/claim_messages",
+            "value": 64,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=link_up_shortcut/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=relay/route_messages",
+            "value": 3484,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=relay/claim_messages",
+            "value": 1152,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=home_relay_dies/rule=relay/reroute_ms",
+            "value": 575,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=relay/claim_messages",
+            "value": 2116,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_leaves/rule=relay/reroute_ms",
+            "value": 25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=relay/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_rejoins/rule=relay/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=relay/route_messages",
+            "value": 529,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=relay/claim_messages",
+            "value": 4236,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=publisher_moves/rule=relay/reroute_ms",
+            "value": 50,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=relay/claim_messages",
+            "value": 530,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=clique_8_publishers/relays=24/change=claim_withdrawn/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 179,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 154.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 83.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 70.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 93.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 48.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 45,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 20.4,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 46.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 15.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 52,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 71.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 96.3,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 44.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 1.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 134.4,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 64.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 121,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 57.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 163.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 74.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 11.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 189.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 175,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 129.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 354,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 154.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 48.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 358.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 139.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/claim_messages",
+            "value": 44.7,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=multi%2Bfloor%2Bbatch%2Bdrain%2Bclaimed%2Bepoch/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=relay/claim_messages",
+            "value": 179,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_arrives/rule=relay/reroute_ms",
+            "value": 154.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=relay/route_messages",
+            "value": 83.4,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=relay/claim_messages",
+            "value": 70.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_detour/rule=relay/reroute_ms",
+            "value": 93.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=relay/route_messages",
+            "value": 48.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=relay/claim_messages",
+            "value": 45,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_shortcut/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=relay/route_messages",
+            "value": 20.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=relay/claim_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_down_cut/rule=relay/reroute_ms",
+            "value": 46.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=relay/route_messages",
+            "value": 15.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=relay/claim_messages",
+            "value": 52,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=link_up_mend/rule=relay/reroute_ms",
+            "value": 71.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=relay/route_messages",
+            "value": 96.3,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=relay/claim_messages",
+            "value": 44,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=transit_relay_dies/rule=relay/reroute_ms",
+            "value": 137.5,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=relay/route_messages",
+            "value": 64.4,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=relay/claim_messages",
+            "value": 120.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=relay_restarts/rule=relay/reroute_ms",
+            "value": 57.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=relay/route_messages",
+            "value": 164.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=relay/claim_messages",
+            "value": 70.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=relay/loop_messages",
+            "value": 1.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=home_relay_dies/rule=relay/reroute_ms",
+            "value": 189.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=relay/claim_messages",
+            "value": 175,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_leaves/rule=relay/reroute_ms",
+            "value": 129.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=relay/claim_messages",
+            "value": 354,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_rejoins/rule=relay/reroute_ms",
+            "value": 154.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=relay/route_messages",
+            "value": 50.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=relay/claim_messages",
+            "value": 360.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=publisher_moves/rule=relay/reroute_ms",
+            "value": 139.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=relay/route_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=relay/claim_messages",
+            "value": 44.7,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=relay/loop_messages",
+            "value": 0,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kixel-net/route/tests/compare/benchmark_route_rules/shape=sparse/relays=24/change=claim_withdrawn/rule=relay/reroute_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/state=controller_stack/size_bytes",
+            "value": 1352,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/state=packet/size_bytes",
+            "value": 40,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/batch=1/cpu_ns",
+            "value": 7096,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/batch=1/peak_bytes",
+            "value": 1352,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/batch=8/cpu_ns",
+            "value": 904,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/batch=8/peak_bytes",
+            "value": 1856,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/batch=32/cpu_ns",
+            "value": 536,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16/batch=32/peak_bytes",
+            "value": 3584,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=64/batch=1/cpu_ns",
+            "value": 24440,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=64/batch=1/peak_bytes",
+            "value": 5192,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=64/batch=8/cpu_ns",
+            "value": 3560,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=64/batch=8/peak_bytes",
+            "value": 5696,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=64/batch=32/cpu_ns",
+            "value": 1168,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=64/batch=32/peak_bytes",
+            "value": 7424,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=1000/batch=1/cpu_ns",
+            "value": 393848,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=1000/batch=1/peak_bytes",
+            "value": 80072,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=1000/batch=8/cpu_ns",
+            "value": 52304,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=1000/batch=8/peak_bytes",
+            "value": 80576,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=1000/batch=32/cpu_ns",
+            "value": 18688,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=1000/batch=32/peak_bytes",
+            "value": 82304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=4000/batch=1/cpu_ns",
+            "value": 1507880,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=4000/batch=1/peak_bytes",
+            "value": 320072,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=4000/batch=8/cpu_ns",
+            "value": 214568,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=4000/batch=8/peak_bytes",
+            "value": 320576,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=4000/batch=32/cpu_ns",
+            "value": 72048,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=4000/batch=32/peak_bytes",
+            "value": 322304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16000/batch=1/cpu_ns",
+            "value": 6220464,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16000/batch=1/peak_bytes",
+            "value": 1280072,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16000/batch=8/cpu_ns",
+            "value": 837600,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16000/batch=8/peak_bytes",
+            "value": 1280576,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16000/batch=32/cpu_ns",
+            "value": 294176,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=false/flight=16000/batch=32/peak_bytes",
+            "value": 1282304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16/batch=1/cpu_ns",
+            "value": 6328,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16/batch=1/peak_bytes",
+            "value": 1352,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16/batch=8/cpu_ns",
+            "value": 984,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16/batch=8/peak_bytes",
+            "value": 1856,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16/batch=32/cpu_ns",
+            "value": 576,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16/batch=32/peak_bytes",
+            "value": 3584,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=64/batch=1/cpu_ns",
+            "value": 25568,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=64/batch=1/peak_bytes",
+            "value": 5192,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=64/batch=8/cpu_ns",
+            "value": 3728,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=64/batch=8/peak_bytes",
+            "value": 5696,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=64/batch=32/cpu_ns",
+            "value": 1560,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=64/batch=32/peak_bytes",
+            "value": 7424,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=1000/batch=1/cpu_ns",
+            "value": 386384,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=1000/batch=1/peak_bytes",
+            "value": 80072,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=1000/batch=8/cpu_ns",
+            "value": 59632,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=1000/batch=8/peak_bytes",
+            "value": 80576,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=1000/batch=32/cpu_ns",
+            "value": 24120,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=1000/batch=32/peak_bytes",
+            "value": 82304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=4000/batch=1/cpu_ns",
+            "value": 1578120,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=4000/batch=1/peak_bytes",
+            "value": 320072,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=4000/batch=8/cpu_ns",
+            "value": 232096,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=4000/batch=8/peak_bytes",
+            "value": 320576,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=4000/batch=32/cpu_ns",
+            "value": 96680,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=4000/batch=32/peak_bytes",
+            "value": 322304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16000/batch=1/cpu_ns",
+            "value": 6251344,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16000/batch=1/peak_bytes",
+            "value": 1280072,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16000/batch=8/cpu_ns",
+            "value": 966832,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16000/batch=8/peak_bytes",
+            "value": 1280576,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16000/batch=32/cpu_ns",
+            "value": 383544,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/bbr3/bench/benchmark_per_packet/steady=true/flight=16000/batch=32/peak_bytes",
+            "value": 1282304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/state=controller_stack/size_bytes",
+            "value": 2976,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16/batch=1/cpu_ns",
+            "value": 9968,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16/batch=8/cpu_ns",
+            "value": 2744,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16/batch=32/cpu_ns",
+            "value": 2104,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=64/batch=1/cpu_ns",
+            "value": 44352,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=64/batch=8/cpu_ns",
+            "value": 9832,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=64/batch=32/cpu_ns",
+            "value": 5680,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=1000/batch=1/cpu_ns",
+            "value": 2169904,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=1000/batch=8/cpu_ns",
+            "value": 327952,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=1000/batch=32/cpu_ns",
+            "value": 123128,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=4000/batch=1/cpu_ns",
+            "value": 10281856,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=4000/batch=8/cpu_ns",
+            "value": 1509080,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=4000/batch=32/cpu_ns",
+            "value": 529344,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16000/batch=1/cpu_ns",
+            "value": 42774968,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16000/batch=8/cpu_ns",
+            "value": 6187152,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=false/flight=16000/batch=32/cpu_ns",
+            "value": 2168400,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=16/batch=1/cpu_ns",
+            "value": 10192,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=16/batch=8/cpu_ns",
+            "value": 3432,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=16/batch=32/cpu_ns",
+            "value": 2712,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=64/batch=1/cpu_ns",
+            "value": 47664,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=64/batch=8/cpu_ns",
+            "value": 12824,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=64/batch=32/cpu_ns",
+            "value": 9216,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=1000/batch=1/cpu_ns",
+            "value": 2196408,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=1000/batch=8/cpu_ns",
+            "value": 358896,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=1000/batch=32/cpu_ns",
+            "value": 156560,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=4000/batch=1/cpu_ns",
+            "value": 10460104,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=4000/batch=8/cpu_ns",
+            "value": 1629024,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=4000/batch=32/cpu_ns",
+            "value": 670064,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=16000/batch=1/cpu_ns",
+            "value": 43448776,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=16000/batch=8/cpu_ns",
+            "value": 6782784,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kongest/gcc/bench/benchmark_per_packet/steady=true/flight=16000/batch=32/cpu_ns",
+            "value": 2724672,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kuic/connection/streams/state/tests/benchmark_receive_credit/streams=1/payload=1200/lease_ns_per_read",
+            "value": 279.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kuic/connection/streams/state/tests/benchmark_receive_credit/streams=1/payload=65536/lease_ns_per_read",
+            "value": 1099.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kuic/connection/streams/state/tests/benchmark_receive_credit/streams=64/payload=1200/lease_ns_per_read",
+            "value": 278.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kuic/connection/streams/state/tests/benchmark_receive_credit/streams=64/payload=65536/lease_ns_per_read",
+            "value": 1136.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kuic/connection/streams/state/tests/benchmark_receive_credit/streams=4096/payload=1200/lease_ns_per_read",
+            "value": 302.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/kuic/connection/streams/state/tests/benchmark_receive_credit/streams=4096/payload=65536/lease_ns_per_read",
+            "value": 1239.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=1/broadcasts_per_connection=1/elapsed_ns",
+            "value": 136,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=1/broadcasts_per_connection=16/elapsed_ns",
+            "value": 344,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=1/broadcasts_per_connection=128/elapsed_ns",
+            "value": 2360,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=16/broadcasts_per_connection=1/elapsed_ns",
+            "value": 400,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=16/broadcasts_per_connection=16/elapsed_ns",
+            "value": 4784,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=16/broadcasts_per_connection=128/elapsed_ns",
+            "value": 37233,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=128/broadcasts_per_connection=1/elapsed_ns",
+            "value": 2928,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=128/broadcasts_per_connection=16/elapsed_ns",
+            "value": 37969,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/connection/tests/benchmark_readiness_establishment/connections=128/broadcasts_per_connection=128/elapsed_ns",
+            "value": 298114,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=1/snapshots=0/ns_per_sample",
+            "value": 193.17,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=1/snapshots=10/ns_per_sample",
+            "value": 216.29,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=1/snapshots=100/ns_per_sample",
+            "value": 221.35,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=4/snapshots=0/ns_per_sample",
+            "value": 294.42,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=4/snapshots=10/ns_per_sample",
+            "value": 286.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=4/snapshots=100/ns_per_sample",
+            "value": 268.49,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=16/snapshots=0/ns_per_sample",
+            "value": 300.69,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=16/snapshots=10/ns_per_sample",
+            "value": 298.36,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-bench/stats/tests/benchmark_observation_contention/writers=16/snapshots=100/ns_per_sample",
+            "value": 288.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1/tracks=1/runs=1/indexed_ns",
+            "value": 2210,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1/tracks=8/runs=1/indexed_ns",
+            "value": 2237,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1/tracks=32/runs=1/indexed_ns",
+            "value": 2168,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1/tracks=1/runs=64/indexed_ns",
+            "value": 2944,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1/tracks=1/runs=1024/indexed_ns",
+            "value": 11673,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=64/tracks=1/runs=1/indexed_ns",
+            "value": 2239,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=64/tracks=8/runs=1/indexed_ns",
+            "value": 2274,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=64/tracks=32/runs=1/indexed_ns",
+            "value": 2257,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=64/tracks=1/runs=64/indexed_ns",
+            "value": 3132,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=64/tracks=1/runs=1024/indexed_ns",
+            "value": 14739,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1024/tracks=1/runs=1/indexed_ns",
+            "value": 2348,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1024/tracks=8/runs=1/indexed_ns",
+            "value": 2650,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1024/tracks=32/runs=1/indexed_ns",
+            "value": 2685,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1024/tracks=1/runs=64/indexed_ns",
+            "value": 3989,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/lite/subscriber/tests/benchmark_feed_fetch_wakes/held=1024/tracks=1/runs=1024/indexed_ns",
+            "value": 21248,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=link_down/mean_messages",
+            "value": 8.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=link_down/max_messages",
+            "value": 74,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=link_up/mean_messages",
+            "value": 16,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=link_up/max_messages",
+            "value": 49,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=relay_restart/mean_messages",
+            "value": 22.7,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=relay_restart/max_messages",
+            "value": 91,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=origin_restart/mean_messages",
+            "value": 30,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=origin_restart/max_messages",
+            "value": 65,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=join/mean_messages",
+            "value": 13.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=join/max_messages",
+            "value": 36,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=leave/mean_messages",
+            "value": 3.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=leave/max_messages",
+            "value": 26,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=publish/mean_messages",
+            "value": 6.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=publish/max_messages",
+            "value": 14,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=withdraw/mean_messages",
+            "value": 5.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=3/change=withdraw/max_messages",
+            "value": 11,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=link_down/mean_messages",
+            "value": 11.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=link_down/max_messages",
+            "value": 47,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=link_up/mean_messages",
+            "value": 36.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=link_up/max_messages",
+            "value": 67,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=relay_restart/mean_messages",
+            "value": 95.4,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=relay_restart/max_messages",
+            "value": 379,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=origin_restart/mean_messages",
+            "value": 83.4,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=origin_restart/max_messages",
+            "value": 177,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=join/mean_messages",
+            "value": 32.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=join/max_messages",
+            "value": 96,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=leave/mean_messages",
+            "value": 17.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=leave/max_messages",
+            "value": 79,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=publish/mean_messages",
+            "value": 22.3,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=publish/max_messages",
+            "value": 38,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=withdraw/mean_messages",
+            "value": 20.7,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=6/change=withdraw/max_messages",
+            "value": 37,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=link_down/mean_messages",
+            "value": 33.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=link_down/max_messages",
+            "value": 196,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=link_up/mean_messages",
+            "value": 65.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=link_up/max_messages",
+            "value": 234,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=relay_restart/mean_messages",
+            "value": 145.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=relay_restart/max_messages",
+            "value": 424,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=origin_restart/mean_messages",
+            "value": 132.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=origin_restart/max_messages",
+            "value": 262,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=join/mean_messages",
+            "value": 45.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=join/max_messages",
+            "value": 123,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=leave/mean_messages",
+            "value": 31.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=leave/max_messages",
+            "value": 91,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=publish/mean_messages",
+            "value": 39.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=publish/max_messages",
+            "value": 82,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=withdraw/mean_messages",
+            "value": 35,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=12/change=withdraw/max_messages",
+            "value": 54,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=link_down/mean_messages",
+            "value": 86.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=link_down/max_messages",
+            "value": 558,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=link_up/mean_messages",
+            "value": 102,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=link_up/max_messages",
+            "value": 194,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=relay_restart/mean_messages",
+            "value": 538,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=relay_restart/max_messages",
+            "value": 2648,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=origin_restart/mean_messages",
+            "value": 395.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=origin_restart/max_messages",
+            "value": 1032,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=join/mean_messages",
+            "value": 156,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=join/max_messages",
+            "value": 375,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=leave/mean_messages",
+            "value": 120.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=leave/max_messages",
+            "value": 430,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=publish/mean_messages",
+            "value": 125.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=publish/max_messages",
+            "value": 290,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=withdraw/mean_messages",
+            "value": 111.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-07/relays=24/change=withdraw/max_messages",
+            "value": 150,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=link_down/mean_messages",
+            "value": 4.7,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=link_down/max_messages",
+            "value": 42,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=link_up/mean_messages",
+            "value": 9.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=link_up/max_messages",
+            "value": 39,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=relay_restart/mean_messages",
+            "value": 15.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=relay_restart/max_messages",
+            "value": 75,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=origin_restart/mean_messages",
+            "value": 18.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=origin_restart/max_messages",
+            "value": 46,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=join/mean_messages",
+            "value": 9.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=join/max_messages",
+            "value": 30,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=leave/mean_messages",
+            "value": 2.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=leave/max_messages",
+            "value": 15,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=publish/mean_messages",
+            "value": 4.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=publish/max_messages",
+            "value": 9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=withdraw/mean_messages",
+            "value": 3.7,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=3/change=withdraw/max_messages",
+            "value": 9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=link_down/mean_messages",
+            "value": 12.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=link_down/max_messages",
+            "value": 77,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=link_up/mean_messages",
+            "value": 30.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=link_up/max_messages",
+            "value": 77,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=relay_restart/mean_messages",
+            "value": 62.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=relay_restart/max_messages",
+            "value": 318,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=origin_restart/mean_messages",
+            "value": 56.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=origin_restart/max_messages",
+            "value": 131,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=join/mean_messages",
+            "value": 23.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=join/max_messages",
+            "value": 82,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=leave/mean_messages",
+            "value": 12.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=leave/max_messages",
+            "value": 60,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=publish/mean_messages",
+            "value": 14.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=publish/max_messages",
+            "value": 32,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=withdraw/mean_messages",
+            "value": 15.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=6/change=withdraw/max_messages",
+            "value": 33,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=link_down/mean_messages",
+            "value": 28.3,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=link_down/max_messages",
+            "value": 170,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=link_up/mean_messages",
+            "value": 40.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=link_up/max_messages",
+            "value": 180,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=relay_restart/mean_messages",
+            "value": 93.1,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=relay_restart/max_messages",
+            "value": 329,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=origin_restart/mean_messages",
+            "value": 95.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=origin_restart/max_messages",
+            "value": 228,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=join/mean_messages",
+            "value": 33.8,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=join/max_messages",
+            "value": 117,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=leave/mean_messages",
+            "value": 25.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=leave/max_messages",
+            "value": 204,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=publish/mean_messages",
+            "value": 27.6,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=publish/max_messages",
+            "value": 58,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=withdraw/mean_messages",
+            "value": 27.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=12/change=withdraw/max_messages",
+            "value": 71,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=link_down/mean_messages",
+            "value": 138,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=link_down/max_messages",
+            "value": 836,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=link_up/mean_messages",
+            "value": 107.3,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=link_up/max_messages",
+            "value": 327,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=relay_restart/mean_messages",
+            "value": 407.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=relay_restart/max_messages",
+            "value": 2404,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=origin_restart/mean_messages",
+            "value": 316.3,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=origin_restart/max_messages",
+            "value": 1080,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=join/mean_messages",
+            "value": 123.2,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=join/max_messages",
+            "value": 385,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=leave/mean_messages",
+            "value": 223.7,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=leave/max_messages",
+            "value": 964,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=publish/mean_messages",
+            "value": 112.5,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=publish/max_messages",
+            "value": 240,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=withdraw/mean_messages",
+            "value": 193.9,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-net/mesh_sweep/benchmark_route_mesh/version=moq-lite-06/relays=24/change=withdraw/max_messages",
+            "value": 467,
+            "unit": "messages"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=loopback/offered=1000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=loopback/offered=1000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=loopback/offered=1000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=loopback/offered=1000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=loopback/offered=1000/p50_ms",
+            "value": 0.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=loopback/offered=1000/p99_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=loopback/offered=1000/max_ms",
+            "value": 0.3,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=bufferbloat/offered=1000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=bufferbloat/offered=1000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=bufferbloat/offered=1000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=bufferbloat/offered=1000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=bufferbloat/offered=1000/p50_ms",
+            "value": 11.6,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=bufferbloat/offered=1000/p99_ms",
+            "value": 11.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=under/viewer=bufferbloat/offered=1000/max_ms",
+            "value": 11.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=loopback/offered=4000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=loopback/offered=4000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=loopback/offered=4000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=loopback/offered=4000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=loopback/offered=4000/p50_ms",
+            "value": 0.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=loopback/offered=4000/p99_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=loopback/offered=4000/max_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=bufferbloat/offered=4000/lost_packets",
+            "value": 1020,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=bufferbloat/offered=4000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=bufferbloat/offered=4000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=bufferbloat/offered=4000/reordered_packets",
+            "value": 1187,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=bufferbloat/offered=4000/p50_ms",
+            "value": 43.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=bufferbloat/offered=4000/p99_ms",
+            "value": 8100.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-06/cell=over/viewer=bufferbloat/offered=4000/max_ms",
+            "value": 8368.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=loopback/offered=1000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=loopback/offered=1000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=loopback/offered=1000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=loopback/offered=1000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=loopback/offered=1000/p50_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=loopback/offered=1000/p99_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=loopback/offered=1000/max_ms",
+            "value": 0.3,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=bufferbloat/offered=1000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=bufferbloat/offered=1000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=bufferbloat/offered=1000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=bufferbloat/offered=1000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=bufferbloat/offered=1000/p50_ms",
+            "value": 11.6,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=bufferbloat/offered=1000/p99_ms",
+            "value": 11.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=under/viewer=bufferbloat/offered=1000/max_ms",
+            "value": 12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=loopback/offered=4000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=loopback/offered=4000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=loopback/offered=4000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=loopback/offered=4000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=loopback/offered=4000/p50_ms",
+            "value": 0.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=loopback/offered=4000/p99_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=loopback/offered=4000/max_ms",
+            "value": 0.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=bufferbloat/offered=4000/lost_packets",
+            "value": 1015,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=bufferbloat/offered=4000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=bufferbloat/offered=4000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=bufferbloat/offered=4000/reordered_packets",
+            "value": 1200,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=bufferbloat/offered=4000/p50_ms",
+            "value": 46.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=bufferbloat/offered=4000/p99_ms",
+            "value": 8151.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-lite-07/cell=over/viewer=bufferbloat/offered=4000/max_ms",
+            "value": 8386.4,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=loopback/offered=1000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=loopback/offered=1000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=loopback/offered=1000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=loopback/offered=1000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=loopback/offered=1000/p50_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=loopback/offered=1000/p99_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=loopback/offered=1000/max_ms",
+            "value": 0.3,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=bufferbloat/offered=1000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=bufferbloat/offered=1000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=bufferbloat/offered=1000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=bufferbloat/offered=1000/reordered_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=bufferbloat/offered=1000/p50_ms",
+            "value": 11.6,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=bufferbloat/offered=1000/p99_ms",
+            "value": 11.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=under/viewer=bufferbloat/offered=1000/max_ms",
+            "value": 12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=loopback/offered=4000/lost_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=loopback/offered=4000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=loopback/offered=4000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=loopback/offered=4000/reordered_packets",
+            "value": 95,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=loopback/offered=4000/p50_ms",
+            "value": 0.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=loopback/offered=4000/p99_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=loopback/offered=4000/max_ms",
+            "value": 0.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=bufferbloat/offered=4000/lost_packets",
+            "value": 1022,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=bufferbloat/offered=4000/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=bufferbloat/offered=4000/undelivered_frame_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=bufferbloat/offered=4000/reordered_packets",
+            "value": 1245,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=bufferbloat/offered=4000/p50_ms",
+            "value": 48,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=bufferbloat/offered=4000/p99_ms",
+            "value": 8111,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/datagram_delivery/benchmark_datagram_delivery/version=moq-transport-22/cell=over/viewer=bufferbloat/offered=4000/max_ms",
+            "value": 8343.9,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=4/caught_up_ms",
+            "value": 516,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=4/lag_p50_ms",
+            "value": 126,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=4/lag_max_ms",
+            "value": 172,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=4/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=64/caught_up_ms",
+            "value": 289,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=64/lag_p50_ms",
+            "value": 127,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=64/lag_max_ms",
+            "value": 177,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=1000/stream_window_mib=64/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=4/caught_up_ms",
+            "value": 555,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=4/lag_p50_ms",
+            "value": 129,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=4/lag_max_ms",
+            "value": 180,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=4/overflowed_packets",
+            "value": 360,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=64/caught_up_ms",
+            "value": 446,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=64/lag_p50_ms",
+            "value": 129,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=64/lag_max_ms",
+            "value": 169,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_join_lag/rate_mbps=200/stream_window_mib=64/overflowed_packets",
+            "value": 372,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 3061482,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 29.91,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 107.42,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 1464927,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 571.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 805.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=default/streams=16/frame=262144/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 531441,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 2.66,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 2.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 291975,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 54.37,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 155.81,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=1/frame=262144/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 2687546,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 328.67,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 623.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 4193913,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 1709.89,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 2988.49,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=streams/streams=256/frame=262144/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 798991,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 70.74,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 167.13,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 185600,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 675.35,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 808.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=16384/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 4194304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 120.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 148.04,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 47,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 4194304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/p50_ms",
+            "value": 2693.67,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/p99_ms",
+            "value": 3146.76,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=frame/streams=16/frame=4194304/window_mib=4/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 3059088,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/p50_ms",
+            "value": 32.48,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/p99_ms",
+            "value": 98.71,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 2591294,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/p50_ms",
+            "value": 661.09,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/p99_ms",
+            "value": 808.99,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=8/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 3084872,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/p50_ms",
+            "value": 32.73,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/p99_ms",
+            "value": 102.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/peak_bytes",
+            "value": 2681317,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/p50_ms",
+            "value": 704.56,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/p99_ms",
+            "value": 805.43,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/evicted_streams",
+            "value": 0,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=window/streams=16/frame=262144/window_mib=32/stream_window=finite/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/peak_bytes",
+            "value": 4194304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/p50_ms",
+            "value": 82.7,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/p99_ms",
+            "value": 96.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/evicted_streams",
+            "value": 56,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=loopback/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/peak_bytes",
+            "value": 4194304,
+            "unit": "bytes"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/p50_ms",
+            "value": 2525.74,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/p99_ms",
+            "value": 2655.45,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/evicted_streams",
+            "value": 7,
+            "unit": "streams"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-tokio/receive_credit/benchmark_receive_windows/path=bufferbloat/axis=follow/streams=16/frame=4194304/window_mib=4/stream_window=follow/reader=ordered/overflowed_packets",
+            "value": 0,
+            "unit": "packets"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49897/socket_drops=103/path_drops=0/unattributed=0/snmp_rcvbuf_errors=103/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49897/socket_drops=103/path_drops=0/unattributed=0/snmp_rcvbuf_errors=103/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49897/socket_drops=103/path_drops=0/unattributed=0/snmp_rcvbuf_errors=103/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.0/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49897/socket_drops=103/path_drops=0/unattributed=0/snmp_rcvbuf_errors=103/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.0/p99_ms",
+            "value": 0.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49897/socket_drops=103/path_drops=0/unattributed=0/snmp_rcvbuf_errors=103/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.0/max_ms",
+            "value": 5.64,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49897/socket_drops=103/path_drops=0/unattributed=0/snmp_rcvbuf_errors=103/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.0/rx_cpu_us_per_dgram",
+            "value": 0.85,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=357/goodput_mbps=480.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=357/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=357/goodput_mbps=480.0/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=357/goodput_mbps=480.0/p99_ms",
+            "value": 0.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=357/goodput_mbps=480.0/max_ms",
+            "value": 3.77,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=357/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 0.85,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49907/socket_drops=93/path_drops=0/unattributed=0/snmp_rcvbuf_errors=93/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=479.1/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49907/socket_drops=93/path_drops=0/unattributed=0/snmp_rcvbuf_errors=93/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=479.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49907/socket_drops=93/path_drops=0/unattributed=0/snmp_rcvbuf_errors=93/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=479.1/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49907/socket_drops=93/path_drops=0/unattributed=0/snmp_rcvbuf_errors=93/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=479.1/p99_ms",
+            "value": 0.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49907/socket_drops=93/path_drops=0/unattributed=0/snmp_rcvbuf_errors=93/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=479.1/max_ms",
+            "value": 5.45,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49907/socket_drops=93/path_drops=0/unattributed=0/snmp_rcvbuf_errors=93/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=479.1/rx_cpu_us_per_dgram",
+            "value": 1.03,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=297/goodput_mbps=480.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=297/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=297/goodput_mbps=480.0/p50_ms",
+            "value": 0.46,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=297/goodput_mbps=480.0/p99_ms",
+            "value": 0.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=297/goodput_mbps=480.0/max_ms",
+            "value": 2.69,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=0/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=297/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 1.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49936/socket_drops=64/path_drops=0/unattributed=0/snmp_rcvbuf_errors=64/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.4/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49936/socket_drops=64/path_drops=0/unattributed=0/snmp_rcvbuf_errors=64/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49936/socket_drops=64/path_drops=0/unattributed=0/snmp_rcvbuf_errors=64/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.4/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49936/socket_drops=64/path_drops=0/unattributed=0/snmp_rcvbuf_errors=64/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.4/p99_ms",
+            "value": 0.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49936/socket_drops=64/path_drops=0/unattributed=0/snmp_rcvbuf_errors=64/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.4/max_ms",
+            "value": 4.91,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49936/socket_drops=64/path_drops=0/unattributed=0/snmp_rcvbuf_errors=64/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.4/rx_cpu_us_per_dgram",
+            "value": 0.84,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=461/goodput_mbps=480.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=461/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=461/goodput_mbps=480.0/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=461/goodput_mbps=480.0/p99_ms",
+            "value": 0.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=461/goodput_mbps=480.0/max_ms",
+            "value": 4.29,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=461/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 0.82,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=348/goodput_mbps=480.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=348/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=348/goodput_mbps=480.0/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=348/goodput_mbps=480.0/p99_ms",
+            "value": 0.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=348/goodput_mbps=480.0/max_ms",
+            "value": 3.4,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=348/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 1.02,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=346/goodput_mbps=480.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=346/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=346/goodput_mbps=480.0/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=346/goodput_mbps=480.0/p99_ms",
+            "value": 1.32,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=346/goodput_mbps=480.0/max_ms",
+            "value": 3.53,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=1/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=346/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49971/socket_drops=29/path_drops=0/unattributed=0/snmp_rcvbuf_errors=29/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.7/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49971/socket_drops=29/path_drops=0/unattributed=0/snmp_rcvbuf_errors=29/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49971/socket_drops=29/path_drops=0/unattributed=0/snmp_rcvbuf_errors=29/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.7/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49971/socket_drops=29/path_drops=0/unattributed=0/snmp_rcvbuf_errors=29/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.7/p99_ms",
+            "value": 0.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49971/socket_drops=29/path_drops=0/unattributed=0/snmp_rcvbuf_errors=29/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.7/max_ms",
+            "value": 4.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49971/socket_drops=29/path_drops=0/unattributed=0/snmp_rcvbuf_errors=29/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=479.7/rx_cpu_us_per_dgram",
+            "value": 0.81,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=348/goodput_mbps=480.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=348/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=348/goodput_mbps=480.0/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=348/goodput_mbps=480.0/p99_ms",
+            "value": 0.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=348/goodput_mbps=480.0/max_ms",
+            "value": 3.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=tokio/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=348/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 0.83,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49993/socket_drops=7/path_drops=0/unattributed=0/snmp_rcvbuf_errors=7/backlog_drops=0/enobufs=3/peak_queue_kib=360/goodput_mbps=479.9/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49993/socket_drops=7/path_drops=0/unattributed=0/snmp_rcvbuf_errors=7/backlog_drops=0/enobufs=3/peak_queue_kib=360/goodput_mbps=479.9/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49993/socket_drops=7/path_drops=0/unattributed=0/snmp_rcvbuf_errors=7/backlog_drops=0/enobufs=3/peak_queue_kib=360/goodput_mbps=479.9/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49993/socket_drops=7/path_drops=0/unattributed=0/snmp_rcvbuf_errors=7/backlog_drops=0/enobufs=3/peak_queue_kib=360/goodput_mbps=479.9/p99_ms",
+            "value": 0.96,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49993/socket_drops=7/path_drops=0/unattributed=0/snmp_rcvbuf_errors=7/backlog_drops=0/enobufs=3/peak_queue_kib=360/goodput_mbps=479.9/max_ms",
+            "value": 3.58,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49993/socket_drops=7/path_drops=0/unattributed=0/snmp_rcvbuf_errors=7/backlog_drops=0/enobufs=3/peak_queue_kib=360/goodput_mbps=479.9/rx_cpu_us_per_dgram",
+            "value": 0.99,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=353/goodput_mbps=480.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=353/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=353/goodput_mbps=480.0/p50_ms",
+            "value": 0.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=353/goodput_mbps=480.0/p99_ms",
+            "value": 1.26,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=353/goodput_mbps=480.0/max_ms",
+            "value": 3.47,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/contend/run=2/path=uring/axis=contend/pattern=contend/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=353/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 1.03,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49166/socket_drops=834/path_drops=0/unattributed=0/snmp_rcvbuf_errors=834/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49166/socket_drops=834/path_drops=0/unattributed=0/snmp_rcvbuf_errors=834/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49166/socket_drops=834/path_drops=0/unattributed=0/snmp_rcvbuf_errors=834/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49166/socket_drops=834/path_drops=0/unattributed=0/snmp_rcvbuf_errors=834/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/p99_ms",
+            "value": 18.93,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49166/socket_drops=834/path_drops=0/unattributed=0/snmp_rcvbuf_errors=834/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/max_ms",
+            "value": 20.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49166/socket_drops=834/path_drops=0/unattributed=0/snmp_rcvbuf_errors=834/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/rx_cpu_us_per_dgram",
+            "value": 3.3,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49077/socket_drops=923/path_drops=0/unattributed=0/snmp_rcvbuf_errors=923/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49077/socket_drops=923/path_drops=0/unattributed=0/snmp_rcvbuf_errors=923/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49077/socket_drops=923/path_drops=0/unattributed=0/snmp_rcvbuf_errors=923/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49077/socket_drops=923/path_drops=0/unattributed=0/snmp_rcvbuf_errors=923/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p99_ms",
+            "value": 19.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49077/socket_drops=923/path_drops=0/unattributed=0/snmp_rcvbuf_errors=923/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/max_ms",
+            "value": 20.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=0/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49077/socket_drops=923/path_drops=0/unattributed=0/snmp_rcvbuf_errors=923/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/rx_cpu_us_per_dgram",
+            "value": 2.81,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49144/socket_drops=856/path_drops=0/unattributed=0/snmp_rcvbuf_errors=856/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49144/socket_drops=856/path_drops=0/unattributed=0/snmp_rcvbuf_errors=856/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49144/socket_drops=856/path_drops=0/unattributed=0/snmp_rcvbuf_errors=856/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49144/socket_drops=856/path_drops=0/unattributed=0/snmp_rcvbuf_errors=856/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49144/socket_drops=856/path_drops=0/unattributed=0/snmp_rcvbuf_errors=856/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49144/socket_drops=856/path_drops=0/unattributed=0/snmp_rcvbuf_errors=856/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/rx_cpu_us_per_dgram",
+            "value": 3.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49088/socket_drops=912/path_drops=0/unattributed=0/snmp_rcvbuf_errors=912/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49088/socket_drops=912/path_drops=0/unattributed=0/snmp_rcvbuf_errors=912/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49088/socket_drops=912/path_drops=0/unattributed=0/snmp_rcvbuf_errors=912/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49088/socket_drops=912/path_drops=0/unattributed=0/snmp_rcvbuf_errors=912/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/p99_ms",
+            "value": 18.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49088/socket_drops=912/path_drops=0/unattributed=0/snmp_rcvbuf_errors=912/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/max_ms",
+            "value": 20.21,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=1/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49088/socket_drops=912/path_drops=0/unattributed=0/snmp_rcvbuf_errors=912/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/rx_cpu_us_per_dgram",
+            "value": 2.75,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49134/socket_drops=866/path_drops=0/unattributed=0/snmp_rcvbuf_errors=866/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49134/socket_drops=866/path_drops=0/unattributed=0/snmp_rcvbuf_errors=866/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49134/socket_drops=866/path_drops=0/unattributed=0/snmp_rcvbuf_errors=866/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49134/socket_drops=866/path_drops=0/unattributed=0/snmp_rcvbuf_errors=866/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49134/socket_drops=866/path_drops=0/unattributed=0/snmp_rcvbuf_errors=866/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=tokio/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49134/socket_drops=866/path_drops=0/unattributed=0/snmp_rcvbuf_errors=866/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/rx_cpu_us_per_dgram",
+            "value": 3.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49100/socket_drops=900/path_drops=0/unattributed=0/snmp_rcvbuf_errors=900/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.4/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49100/socket_drops=900/path_drops=0/unattributed=0/snmp_rcvbuf_errors=900/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49100/socket_drops=900/path_drops=0/unattributed=0/snmp_rcvbuf_errors=900/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.4/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49100/socket_drops=900/path_drops=0/unattributed=0/snmp_rcvbuf_errors=900/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.4/p99_ms",
+            "value": 19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49100/socket_drops=900/path_drops=0/unattributed=0/snmp_rcvbuf_errors=900/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.4/max_ms",
+            "value": 20.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/default/run=2/path=uring/axis=default/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49100/socket_drops=900/path_drops=0/unattributed=0/snmp_rcvbuf_errors=900/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.4/rx_cpu_us_per_dgram",
+            "value": 2.75,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49138/socket_drops=862/path_drops=0/unattributed=0/snmp_rcvbuf_errors=862/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49138/socket_drops=862/path_drops=0/unattributed=0/snmp_rcvbuf_errors=862/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49138/socket_drops=862/path_drops=0/unattributed=0/snmp_rcvbuf_errors=862/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49138/socket_drops=862/path_drops=0/unattributed=0/snmp_rcvbuf_errors=862/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p99_ms",
+            "value": 18.99,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49138/socket_drops=862/path_drops=0/unattributed=0/snmp_rcvbuf_errors=862/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/max_ms",
+            "value": 20.15,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49138/socket_drops=862/path_drops=0/unattributed=0/snmp_rcvbuf_errors=862/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/rx_cpu_us_per_dgram",
+            "value": 3.34,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49118/socket_drops=882/path_drops=0/unattributed=0/snmp_rcvbuf_errors=882/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49118/socket_drops=882/path_drops=0/unattributed=0/snmp_rcvbuf_errors=882/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49118/socket_drops=882/path_drops=0/unattributed=0/snmp_rcvbuf_errors=882/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49118/socket_drops=882/path_drops=0/unattributed=0/snmp_rcvbuf_errors=882/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.5/p99_ms",
+            "value": 18.96,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49118/socket_drops=882/path_drops=0/unattributed=0/snmp_rcvbuf_errors=882/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.5/max_ms",
+            "value": 20.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49118/socket_drops=882/path_drops=0/unattributed=0/snmp_rcvbuf_errors=882/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.5/rx_cpu_us_per_dgram",
+            "value": 3.23,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p99_ms",
+            "value": 19.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/max_ms",
+            "value": 20.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/rx_cpu_us_per_dgram",
+            "value": 2.87,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/p99_ms",
+            "value": 19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/max_ms",
+            "value": 20.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=0/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/rx_cpu_us_per_dgram",
+            "value": 2.84,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49132/socket_drops=868/path_drops=0/unattributed=0/snmp_rcvbuf_errors=868/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49132/socket_drops=868/path_drops=0/unattributed=0/snmp_rcvbuf_errors=868/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49132/socket_drops=868/path_drops=0/unattributed=0/snmp_rcvbuf_errors=868/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49132/socket_drops=868/path_drops=0/unattributed=0/snmp_rcvbuf_errors=868/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49132/socket_drops=868/path_drops=0/unattributed=0/snmp_rcvbuf_errors=868/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49132/socket_drops=868/path_drops=0/unattributed=0/snmp_rcvbuf_errors=868/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/rx_cpu_us_per_dgram",
+            "value": 3.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49151/socket_drops=849/path_drops=0/unattributed=0/snmp_rcvbuf_errors=849/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49151/socket_drops=849/path_drops=0/unattributed=0/snmp_rcvbuf_errors=849/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49151/socket_drops=849/path_drops=0/unattributed=0/snmp_rcvbuf_errors=849/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49151/socket_drops=849/path_drops=0/unattributed=0/snmp_rcvbuf_errors=849/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p99_ms",
+            "value": 18.92,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49151/socket_drops=849/path_drops=0/unattributed=0/snmp_rcvbuf_errors=849/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49151/socket_drops=849/path_drops=0/unattributed=0/snmp_rcvbuf_errors=849/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/rx_cpu_us_per_dgram",
+            "value": 3.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49092/socket_drops=908/path_drops=0/unattributed=0/snmp_rcvbuf_errors=908/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.3/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49092/socket_drops=908/path_drops=0/unattributed=0/snmp_rcvbuf_errors=908/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.3/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49092/socket_drops=908/path_drops=0/unattributed=0/snmp_rcvbuf_errors=908/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.3/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49092/socket_drops=908/path_drops=0/unattributed=0/snmp_rcvbuf_errors=908/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.3/p99_ms",
+            "value": 19.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49092/socket_drops=908/path_drops=0/unattributed=0/snmp_rcvbuf_errors=908/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.3/max_ms",
+            "value": 20.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49092/socket_drops=908/path_drops=0/unattributed=0/snmp_rcvbuf_errors=908/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.3/rx_cpu_us_per_dgram",
+            "value": 2.71,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49068/socket_drops=932/path_drops=0/unattributed=0/snmp_rcvbuf_errors=932/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49068/socket_drops=932/path_drops=0/unattributed=0/snmp_rcvbuf_errors=932/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49068/socket_drops=932/path_drops=0/unattributed=0/snmp_rcvbuf_errors=932/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49068/socket_drops=932/path_drops=0/unattributed=0/snmp_rcvbuf_errors=932/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p99_ms",
+            "value": 19.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49068/socket_drops=932/path_drops=0/unattributed=0/snmp_rcvbuf_errors=932/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/max_ms",
+            "value": 20.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=1/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49068/socket_drops=932/path_drops=0/unattributed=0/snmp_rcvbuf_errors=932/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/rx_cpu_us_per_dgram",
+            "value": 2.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49147/socket_drops=853/path_drops=0/unattributed=0/snmp_rcvbuf_errors=853/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49147/socket_drops=853/path_drops=0/unattributed=0/snmp_rcvbuf_errors=853/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49147/socket_drops=853/path_drops=0/unattributed=0/snmp_rcvbuf_errors=853/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49147/socket_drops=853/path_drops=0/unattributed=0/snmp_rcvbuf_errors=853/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p99_ms",
+            "value": 18.96,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49147/socket_drops=853/path_drops=0/unattributed=0/snmp_rcvbuf_errors=853/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/max_ms",
+            "value": 20.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49147/socket_drops=853/path_drops=0/unattributed=0/snmp_rcvbuf_errors=853/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/rx_cpu_us_per_dgram",
+            "value": 3.21,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49124/socket_drops=876/path_drops=0/unattributed=0/snmp_rcvbuf_errors=876/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49124/socket_drops=876/path_drops=0/unattributed=0/snmp_rcvbuf_errors=876/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49124/socket_drops=876/path_drops=0/unattributed=0/snmp_rcvbuf_errors=876/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49124/socket_drops=876/path_drops=0/unattributed=0/snmp_rcvbuf_errors=876/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49124/socket_drops=876/path_drops=0/unattributed=0/snmp_rcvbuf_errors=876/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=tokio/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49124/socket_drops=876/path_drops=0/unattributed=0/snmp_rcvbuf_errors=876/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/rx_cpu_us_per_dgram",
+            "value": 3.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49072/socket_drops=928/path_drops=0/unattributed=0/snmp_rcvbuf_errors=928/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49072/socket_drops=928/path_drops=0/unattributed=0/snmp_rcvbuf_errors=928/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49072/socket_drops=928/path_drops=0/unattributed=0/snmp_rcvbuf_errors=928/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49072/socket_drops=928/path_drops=0/unattributed=0/snmp_rcvbuf_errors=928/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p99_ms",
+            "value": 19.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49072/socket_drops=928/path_drops=0/unattributed=0/snmp_rcvbuf_errors=928/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/max_ms",
+            "value": 20.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=1/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49072/socket_drops=928/path_drops=0/unattributed=0/snmp_rcvbuf_errors=928/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/rx_cpu_us_per_dgram",
+            "value": 2.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p99_ms",
+            "value": 19.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/max_ms",
+            "value": 20.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/flows/run=2/path=uring/axis=flows/pattern=stall/workers=1/flows=256/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/rx_cpu_us_per_dgram",
+            "value": 2.91,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/p50_ms",
+            "value": 0.02,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/max_ms",
+            "value": 19.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/rx_cpu_us_per_dgram",
+            "value": 0.57,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.2/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.2/p50_ms",
+            "value": 0.02,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.2/p99_ms",
+            "value": 18.86,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.2/max_ms",
+            "value": 20.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=0/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.2/rx_cpu_us_per_dgram",
+            "value": 0.42,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/p50_ms",
+            "value": 0.02,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/p99_ms",
+            "value": 18.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/max_ms",
+            "value": 19.91,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44704/socket_drops=331/path_drops=0/unattributed=4965/snmp_rcvbuf_errors=331/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.2/rx_cpu_us_per_dgram",
+            "value": 0.57,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.0/p50_ms",
+            "value": 0.02,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.0/p99_ms",
+            "value": 18.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.0/max_ms",
+            "value": 19.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=1/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.0/rx_cpu_us_per_dgram",
+            "value": 0.44,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.0/p50_ms",
+            "value": 0.02,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.0/p99_ms",
+            "value": 18.84,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.0/max_ms",
+            "value": 19.89,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=tokio/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44688/socket_drops=332/path_drops=0/unattributed=4980/snmp_rcvbuf_errors=332/backlog_drops=0/enobufs=0/peak_queue_kib=413/goodput_mbps=429.0/rx_cpu_us_per_dgram",
+            "value": 0.54,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44736/socket_drops=329/path_drops=0/unattributed=4935/snmp_rcvbuf_errors=329/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44736/socket_drops=329/path_drops=0/unattributed=4935/snmp_rcvbuf_errors=329/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44736/socket_drops=329/path_drops=0/unattributed=4935/snmp_rcvbuf_errors=329/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.5/p50_ms",
+            "value": 0.02,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44736/socket_drops=329/path_drops=0/unattributed=4935/snmp_rcvbuf_errors=329/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.5/p99_ms",
+            "value": 18.86,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44736/socket_drops=329/path_drops=0/unattributed=4935/snmp_rcvbuf_errors=329/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.5/max_ms",
+            "value": 19.89,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/gso/run=2/path=uring/axis=gso/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=16/sent=50000/send_dropped=0/delivered=44736/socket_drops=329/path_drops=0/unattributed=4935/snmp_rcvbuf_errors=329/backlog_drops=0/enobufs=1/peak_queue_kib=413/goodput_mbps=429.5/rx_cpu_us_per_dgram",
+            "value": 0.43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38761/socket_drops=11239/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11239/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.1/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38761/socket_drops=11239/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11239/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.1/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38761/socket_drops=11239/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11239/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.1/p50_ms",
+            "value": 4.05,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38761/socket_drops=11239/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11239/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.1/p99_ms",
+            "value": 4.53,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38761/socket_drops=11239/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11239/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.1/max_ms",
+            "value": 4.72,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38761/socket_drops=11239/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11239/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.1/rx_cpu_us_per_dgram",
+            "value": 25.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39246/socket_drops=10754/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10754/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39246/socket_drops=10754/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10754/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39246/socket_drops=10754/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10754/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/p50_ms",
+            "value": 18.74,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39246/socket_drops=10754/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10754/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/p99_ms",
+            "value": 19.78,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39246/socket_drops=10754/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10754/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/max_ms",
+            "value": 20.05,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39246/socket_drops=10754/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10754/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/rx_cpu_us_per_dgram",
+            "value": 25.94,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39251/socket_drops=10749/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10749/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39251/socket_drops=10749/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10749/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39251/socket_drops=10749/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10749/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/p50_ms",
+            "value": 18.73,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39251/socket_drops=10749/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10749/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/p99_ms",
+            "value": 19.77,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39251/socket_drops=10749/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10749/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/max_ms",
+            "value": 20.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39251/socket_drops=10749/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10749/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.8/rx_cpu_us_per_dgram",
+            "value": 25.96,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38473/socket_drops=11527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11527/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38473/socket_drops=11527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11527/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38473/socket_drops=11527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11527/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/p50_ms",
+            "value": 4.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38473/socket_drops=11527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11527/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/p99_ms",
+            "value": 4.6,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38473/socket_drops=11527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11527/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/max_ms",
+            "value": 4.76,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38473/socket_drops=11527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11527/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/rx_cpu_us_per_dgram",
+            "value": 26.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38880/socket_drops=11120/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11120/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38880/socket_drops=11120/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11120/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.2/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38880/socket_drops=11120/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11120/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.2/p50_ms",
+            "value": 18.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38880/socket_drops=11120/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11120/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.2/p99_ms",
+            "value": 20.07,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38880/socket_drops=11120/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11120/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.2/max_ms",
+            "value": 20.43,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38880/socket_drops=11120/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11120/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.2/rx_cpu_us_per_dgram",
+            "value": 26.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38922/socket_drops=11078/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11078/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.7/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38922/socket_drops=11078/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11078/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.7/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38922/socket_drops=11078/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11078/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.7/p50_ms",
+            "value": 18.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38922/socket_drops=11078/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11078/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.7/p99_ms",
+            "value": 20.04,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38922/socket_drops=11078/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11078/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.7/max_ms",
+            "value": 20.31,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=0/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38922/socket_drops=11078/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11078/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=373.7/rx_cpu_us_per_dgram",
+            "value": 26.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38777/socket_drops=11223/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11223/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.3/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38777/socket_drops=11223/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11223/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.3/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38777/socket_drops=11223/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11223/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.3/p50_ms",
+            "value": 4.04,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38777/socket_drops=11223/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11223/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.3/p99_ms",
+            "value": 4.52,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38777/socket_drops=11223/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11223/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.3/max_ms",
+            "value": 4.71,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38777/socket_drops=11223/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11223/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.3/rx_cpu_us_per_dgram",
+            "value": 25.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39210/socket_drops=10790/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10790/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.4/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39210/socket_drops=10790/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10790/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.4/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39210/socket_drops=10790/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10790/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.4/p50_ms",
+            "value": 18.74,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39210/socket_drops=10790/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10790/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.4/p99_ms",
+            "value": 19.78,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39210/socket_drops=10790/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10790/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.4/max_ms",
+            "value": 20.04,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39210/socket_drops=10790/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10790/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.4/rx_cpu_us_per_dgram",
+            "value": 26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39139/socket_drops=10861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=375.7/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39139/socket_drops=10861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=375.7/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39139/socket_drops=10861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=375.7/p50_ms",
+            "value": 18.84,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39139/socket_drops=10861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=375.7/p99_ms",
+            "value": 19.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39139/socket_drops=10861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=375.7/max_ms",
+            "value": 20.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39139/socket_drops=10861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=375.7/rx_cpu_us_per_dgram",
+            "value": 26.03,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38470/socket_drops=11530/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11530/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38470/socket_drops=11530/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11530/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38470/socket_drops=11530/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11530/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/p50_ms",
+            "value": 4.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38470/socket_drops=11530/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11530/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/p99_ms",
+            "value": 4.6,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38470/socket_drops=11530/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11530/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/max_ms",
+            "value": 4.76,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38470/socket_drops=11530/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11530/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.3/rx_cpu_us_per_dgram",
+            "value": 26.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38534/socket_drops=11466/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11466/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=369.9/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38534/socket_drops=11466/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11466/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=369.9/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38534/socket_drops=11466/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11466/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=369.9/p50_ms",
+            "value": 19.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38534/socket_drops=11466/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11466/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=369.9/p99_ms",
+            "value": 20.32,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38534/socket_drops=11466/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11466/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=369.9/max_ms",
+            "value": 20.62,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38534/socket_drops=11466/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11466/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=369.9/rx_cpu_us_per_dgram",
+            "value": 26.47,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38813/socket_drops=11187/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11187/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=372.6/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38813/socket_drops=11187/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11187/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=372.6/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38813/socket_drops=11187/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11187/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=372.6/p50_ms",
+            "value": 18.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38813/socket_drops=11187/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11187/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=372.6/p99_ms",
+            "value": 20.06,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38813/socket_drops=11187/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11187/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=372.6/max_ms",
+            "value": 20.36,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=1/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38813/socket_drops=11187/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11187/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=372.6/rx_cpu_us_per_dgram",
+            "value": 26.24,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38773/socket_drops=11227/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11227/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38773/socket_drops=11227/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11227/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.2/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38773/socket_drops=11227/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11227/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.2/p50_ms",
+            "value": 4.04,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38773/socket_drops=11227/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11227/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.2/p99_ms",
+            "value": 4.53,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38773/socket_drops=11227/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11227/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.2/max_ms",
+            "value": 4.71,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38773/socket_drops=11227/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11227/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=372.2/rx_cpu_us_per_dgram",
+            "value": 25.89,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/p50_ms",
+            "value": 18.75,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/p99_ms",
+            "value": 19.78,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/rx_cpu_us_per_dgram",
+            "value": 26.01,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/p50_ms",
+            "value": 18.8,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/p99_ms",
+            "value": 19.84,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/max_ms",
+            "value": 20.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=tokio/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=39182/socket_drops=10818/path_drops=0/unattributed=0/snmp_rcvbuf_errors=10818/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=376.1/rx_cpu_us_per_dgram",
+            "value": 26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38523/socket_drops=11477/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11477/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.8/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38523/socket_drops=11477/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11477/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.8/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38523/socket_drops=11477/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11477/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.8/p50_ms",
+            "value": 4.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38523/socket_drops=11477/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11477/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.8/p99_ms",
+            "value": 4.59,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38523/socket_drops=11477/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11477/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.8/max_ms",
+            "value": 4.76,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38523/socket_drops=11477/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11477/backlog_drops=0/enobufs=2/peak_queue_kib=414/goodput_mbps=369.8/rx_cpu_us_per_dgram",
+            "value": 26.06,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38995/socket_drops=11005/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11005/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=374.4/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38995/socket_drops=11005/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11005/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=374.4/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38995/socket_drops=11005/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11005/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=374.4/p50_ms",
+            "value": 18.89,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38995/socket_drops=11005/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11005/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=374.4/p99_ms",
+            "value": 19.93,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38995/socket_drops=11005/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11005/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=374.4/max_ms",
+            "value": 20.25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38995/socket_drops=11005/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11005/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=374.4/rx_cpu_us_per_dgram",
+            "value": 26.13,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38961/socket_drops=11039/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11039/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=374.0/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38961/socket_drops=11039/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11039/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=374.0/work_us",
+            "value": 25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38961/socket_drops=11039/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11039/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=374.0/p50_ms",
+            "value": 18.93,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38961/socket_drops=11039/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11039/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=374.0/p99_ms",
+            "value": 19.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38961/socket_drops=11039/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11039/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=374.0/max_ms",
+            "value": 20.29,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/overload/run=2/path=uring/axis=overload/pattern=overload/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=38961/socket_drops=11039/path_drops=0/unattributed=0/snmp_rcvbuf_errors=11039/backlog_drops=0/enobufs=2/peak_queue_kib=2047/goodput_mbps=374.0/rx_cpu_us_per_dgram",
+            "value": 26.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48042/socket_drops=0/path_drops=1958/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48042/socket_drops=0/path_drops=1958/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48042/socket_drops=0/path_drops=1958/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.2/p50_ms",
+            "value": 119.03,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48042/socket_drops=0/path_drops=1958/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.2/p99_ms",
+            "value": 200.96,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48042/socket_drops=0/path_drops=1958/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.2/max_ms",
+            "value": 201.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48042/socket_drops=0/path_drops=1958/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=45/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=45/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=45/goodput_mbps=461.2/p50_ms",
+            "value": 119.02,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=45/goodput_mbps=461.2/p99_ms",
+            "value": 200.99,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=45/goodput_mbps=461.2/max_ms",
+            "value": 201.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=45/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.83,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/p50_ms",
+            "value": 118.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/p99_ms",
+            "value": 200.96,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/max_ms",
+            "value": 201.15,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48044/socket_drops=0/path_drops=1956/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.53,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48047/socket_drops=0/path_drops=1953/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.3/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48047/socket_drops=0/path_drops=1953/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.3/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48047/socket_drops=0/path_drops=1953/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.3/p50_ms",
+            "value": 119.14,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48047/socket_drops=0/path_drops=1953/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.3/p99_ms",
+            "value": 200.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48047/socket_drops=0/path_drops=1953/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.3/max_ms",
+            "value": 202.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=0/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48047/socket_drops=0/path_drops=1953/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=29/goodput_mbps=461.3/rx_cpu_us_per_dgram",
+            "value": 3.53,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=47/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=47/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=47/goodput_mbps=461.2/p50_ms",
+            "value": 118.99,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=47/goodput_mbps=461.2/p99_ms",
+            "value": 200.96,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=47/goodput_mbps=461.2/max_ms",
+            "value": 201.15,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=47/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.9,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=33/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=33/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=33/goodput_mbps=461.2/p50_ms",
+            "value": 119.05,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=33/goodput_mbps=461.2/p99_ms",
+            "value": 200.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=33/goodput_mbps=461.2/max_ms",
+            "value": 202.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=33/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.93,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=4/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=4/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=4/goodput_mbps=461.2/p50_ms",
+            "value": 119.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=4/goodput_mbps=461.2/p99_ms",
+            "value": 200.96,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=4/goodput_mbps=461.2/max_ms",
+            "value": 201.27,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=2/peak_queue_kib=4/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.43,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=1/peak_queue_kib=27/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=1/peak_queue_kib=27/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=1/peak_queue_kib=27/goodput_mbps=461.2/p50_ms",
+            "value": 118.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=1/peak_queue_kib=27/goodput_mbps=461.2/p99_ms",
+            "value": 200.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=1/peak_queue_kib=27/goodput_mbps=461.2/max_ms",
+            "value": 201.99,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=1/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=1/peak_queue_kib=27/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.59,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=11/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=11/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=11/goodput_mbps=461.2/p50_ms",
+            "value": 119.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=11/goodput_mbps=461.2/p99_ms",
+            "value": 200.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=11/goodput_mbps=461.2/max_ms",
+            "value": 201.14,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=11/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.99,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=42/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=42/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=42/goodput_mbps=461.2/p50_ms",
+            "value": 119.08,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=42/goodput_mbps=461.2/p99_ms",
+            "value": 200.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=42/goodput_mbps=461.2/max_ms",
+            "value": 201.15,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=tokio/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=42/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.93,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=4/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=4/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=4/goodput_mbps=461.2/p50_ms",
+            "value": 118.99,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=4/goodput_mbps=461.2/p99_ms",
+            "value": 200.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=4/goodput_mbps=461.2/max_ms",
+            "value": 201.15,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48045/socket_drops=0/path_drops=1955/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=4/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.52,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/stall_ms",
+            "value": 0,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/p50_ms",
+            "value": 119.09,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/p99_ms",
+            "value": 201,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/max_ms",
+            "value": 202.14,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/path/run=2/path=uring/axis=path/pattern=path/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=48046/socket_drops=0/path_drops=1954/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=6/goodput_mbps=461.2/rx_cpu_us_per_dgram",
+            "value": 3.51,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49126/socket_drops=874/path_drops=0/unattributed=0/snmp_rcvbuf_errors=874/backlog_drops=0/enobufs=473/peak_queue_kib=2047/goodput_mbps=471.6/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49126/socket_drops=874/path_drops=0/unattributed=0/snmp_rcvbuf_errors=874/backlog_drops=0/enobufs=473/peak_queue_kib=2047/goodput_mbps=471.6/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49126/socket_drops=874/path_drops=0/unattributed=0/snmp_rcvbuf_errors=874/backlog_drops=0/enobufs=473/peak_queue_kib=2047/goodput_mbps=471.6/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49126/socket_drops=874/path_drops=0/unattributed=0/snmp_rcvbuf_errors=874/backlog_drops=0/enobufs=473/peak_queue_kib=2047/goodput_mbps=471.6/p99_ms",
+            "value": 18.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49126/socket_drops=874/path_drops=0/unattributed=0/snmp_rcvbuf_errors=874/backlog_drops=0/enobufs=473/peak_queue_kib=2047/goodput_mbps=471.6/max_ms",
+            "value": 20.13,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49126/socket_drops=874/path_drops=0/unattributed=0/snmp_rcvbuf_errors=874/backlog_drops=0/enobufs=473/peak_queue_kib=2047/goodput_mbps=471.6/rx_cpu_us_per_dgram",
+            "value": 2.74,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43425/socket_drops=6575/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6575/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.9/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43425/socket_drops=6575/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6575/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.9/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43425/socket_drops=6575/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6575/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.9/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43425/socket_drops=6575/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6575/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.9/p99_ms",
+            "value": 19.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43425/socket_drops=6575/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6575/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.9/max_ms",
+            "value": 20.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43425/socket_drops=6575/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6575/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.9/rx_cpu_us_per_dgram",
+            "value": 3.06,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/p99_ms",
+            "value": 19.23,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/max_ms",
+            "value": 20.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=0/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/rx_cpu_us_per_dgram",
+            "value": 3.08,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49145/socket_drops=855/path_drops=0/unattributed=0/snmp_rcvbuf_errors=855/backlog_drops=0/enobufs=471/peak_queue_kib=2047/goodput_mbps=471.8/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49145/socket_drops=855/path_drops=0/unattributed=0/snmp_rcvbuf_errors=855/backlog_drops=0/enobufs=471/peak_queue_kib=2047/goodput_mbps=471.8/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49145/socket_drops=855/path_drops=0/unattributed=0/snmp_rcvbuf_errors=855/backlog_drops=0/enobufs=471/peak_queue_kib=2047/goodput_mbps=471.8/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49145/socket_drops=855/path_drops=0/unattributed=0/snmp_rcvbuf_errors=855/backlog_drops=0/enobufs=471/peak_queue_kib=2047/goodput_mbps=471.8/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49145/socket_drops=855/path_drops=0/unattributed=0/snmp_rcvbuf_errors=855/backlog_drops=0/enobufs=471/peak_queue_kib=2047/goodput_mbps=471.8/max_ms",
+            "value": 20.09,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49145/socket_drops=855/path_drops=0/unattributed=0/snmp_rcvbuf_errors=855/backlog_drops=0/enobufs=471/peak_queue_kib=2047/goodput_mbps=471.8/rx_cpu_us_per_dgram",
+            "value": 2.77,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=91/peak_queue_kib=414/goodput_mbps=416.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=91/peak_queue_kib=414/goodput_mbps=416.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=91/peak_queue_kib=414/goodput_mbps=416.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=91/peak_queue_kib=414/goodput_mbps=416.5/p99_ms",
+            "value": 19.21,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=91/peak_queue_kib=414/goodput_mbps=416.5/max_ms",
+            "value": 20.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43382/socket_drops=6618/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6618/backlog_drops=0/enobufs=91/peak_queue_kib=414/goodput_mbps=416.5/rx_cpu_us_per_dgram",
+            "value": 3.01,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43374/socket_drops=6626/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6626/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43374/socket_drops=6626/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6626/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43374/socket_drops=6626/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6626/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43374/socket_drops=6626/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6626/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/p99_ms",
+            "value": 19.23,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43374/socket_drops=6626/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6626/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/max_ms",
+            "value": 20.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=1/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43374/socket_drops=6626/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6626/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/rx_cpu_us_per_dgram",
+            "value": 3.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49153/socket_drops=847/path_drops=0/unattributed=0/snmp_rcvbuf_errors=847/backlog_drops=0/enobufs=472/peak_queue_kib=2047/goodput_mbps=471.9/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49153/socket_drops=847/path_drops=0/unattributed=0/snmp_rcvbuf_errors=847/backlog_drops=0/enobufs=472/peak_queue_kib=2047/goodput_mbps=471.9/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49153/socket_drops=847/path_drops=0/unattributed=0/snmp_rcvbuf_errors=847/backlog_drops=0/enobufs=472/peak_queue_kib=2047/goodput_mbps=471.9/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49153/socket_drops=847/path_drops=0/unattributed=0/snmp_rcvbuf_errors=847/backlog_drops=0/enobufs=472/peak_queue_kib=2047/goodput_mbps=471.9/p99_ms",
+            "value": 18.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49153/socket_drops=847/path_drops=0/unattributed=0/snmp_rcvbuf_errors=847/backlog_drops=0/enobufs=472/peak_queue_kib=2047/goodput_mbps=471.9/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=16/gso=1/sent=50000/send_dropped=0/delivered=49153/socket_drops=847/path_drops=0/unattributed=0/snmp_rcvbuf_errors=847/backlog_drops=0/enobufs=472/peak_queue_kib=2047/goodput_mbps=471.9/rx_cpu_us_per_dgram",
+            "value": 2.71,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43384/socket_drops=6616/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6616/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43384/socket_drops=6616/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6616/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43384/socket_drops=6616/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6616/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43384/socket_drops=6616/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6616/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.5/p99_ms",
+            "value": 19.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43384/socket_drops=6616/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6616/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.5/max_ms",
+            "value": 20.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=16/gso=1/sent=50000/send_dropped=0/delivered=43384/socket_drops=6616/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6616/backlog_drops=0/enobufs=93/peak_queue_kib=414/goodput_mbps=416.5/rx_cpu_us_per_dgram",
+            "value": 3.01,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43373/socket_drops=6627/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6627/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43373/socket_drops=6627/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6627/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43373/socket_drops=6627/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6627/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43373/socket_drops=6627/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6627/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/p99_ms",
+            "value": 19.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43373/socket_drops=6627/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6627/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/max_ms",
+            "value": 20.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/pool/run=2/path=uring/axis=pool/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=4096/gso=1/sent=50000/send_dropped=0/delivered=43373/socket_drops=6627/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6627/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.4/rx_cpu_us_per_dgram",
+            "value": 2.95,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43409/socket_drops=6591/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6591/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.7/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43409/socket_drops=6591/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6591/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43409/socket_drops=6591/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6591/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.7/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43409/socket_drops=6591/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6591/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.7/p99_ms",
+            "value": 19.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43409/socket_drops=6591/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6591/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.7/max_ms",
+            "value": 20.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43409/socket_drops=6591/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6591/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.7/rx_cpu_us_per_dgram",
+            "value": 3.42,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49152/socket_drops=848/path_drops=0/unattributed=0/snmp_rcvbuf_errors=848/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.9/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49152/socket_drops=848/path_drops=0/unattributed=0/snmp_rcvbuf_errors=848/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.9/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49152/socket_drops=848/path_drops=0/unattributed=0/snmp_rcvbuf_errors=848/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.9/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49152/socket_drops=848/path_drops=0/unattributed=0/snmp_rcvbuf_errors=848/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.9/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49152/socket_drops=848/path_drops=0/unattributed=0/snmp_rcvbuf_errors=848/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.9/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49152/socket_drops=848/path_drops=0/unattributed=0/snmp_rcvbuf_errors=848/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.9/rx_cpu_us_per_dgram",
+            "value": 3.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49148/socket_drops=852/path_drops=0/unattributed=0/snmp_rcvbuf_errors=852/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49148/socket_drops=852/path_drops=0/unattributed=0/snmp_rcvbuf_errors=852/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49148/socket_drops=852/path_drops=0/unattributed=0/snmp_rcvbuf_errors=852/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49148/socket_drops=852/path_drops=0/unattributed=0/snmp_rcvbuf_errors=852/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/p99_ms",
+            "value": 18.93,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49148/socket_drops=852/path_drops=0/unattributed=0/snmp_rcvbuf_errors=852/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49148/socket_drops=852/path_drops=0/unattributed=0/snmp_rcvbuf_errors=852/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.8/rx_cpu_us_per_dgram",
+            "value": 3.05,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43435/socket_drops=6565/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6565/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=417.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43435/socket_drops=6565/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6565/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=417.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43435/socket_drops=6565/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6565/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=417.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43435/socket_drops=6565/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6565/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=417.0/p99_ms",
+            "value": 19.21,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43435/socket_drops=6565/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6565/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=417.0/max_ms",
+            "value": 20.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43435/socket_drops=6565/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6565/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=417.0/rx_cpu_us_per_dgram",
+            "value": 3.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49087/socket_drops=913/path_drops=0/unattributed=0/snmp_rcvbuf_errors=913/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49087/socket_drops=913/path_drops=0/unattributed=0/snmp_rcvbuf_errors=913/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49087/socket_drops=913/path_drops=0/unattributed=0/snmp_rcvbuf_errors=913/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49087/socket_drops=913/path_drops=0/unattributed=0/snmp_rcvbuf_errors=913/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/p99_ms",
+            "value": 19.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49087/socket_drops=913/path_drops=0/unattributed=0/snmp_rcvbuf_errors=913/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/max_ms",
+            "value": 20.21,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49087/socket_drops=913/path_drops=0/unattributed=0/snmp_rcvbuf_errors=913/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/rx_cpu_us_per_dgram",
+            "value": 3.01,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/p99_ms",
+            "value": 19.14,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/max_ms",
+            "value": 20.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=0/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49111/socket_drops=889/path_drops=0/unattributed=0/snmp_rcvbuf_errors=889/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.5/rx_cpu_us_per_dgram",
+            "value": 3.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43414/socket_drops=6586/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6586/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.8/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43414/socket_drops=6586/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6586/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.8/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43414/socket_drops=6586/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6586/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.8/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43414/socket_drops=6586/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6586/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.8/p99_ms",
+            "value": 19.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43414/socket_drops=6586/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6586/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.8/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43414/socket_drops=6586/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6586/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.8/rx_cpu_us_per_dgram",
+            "value": 3.31,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49139/socket_drops=861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49139/socket_drops=861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49139/socket_drops=861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49139/socket_drops=861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/p99_ms",
+            "value": 18.94,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49139/socket_drops=861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/max_ms",
+            "value": 20.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49139/socket_drops=861/path_drops=0/unattributed=0/snmp_rcvbuf_errors=861/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.7/rx_cpu_us_per_dgram",
+            "value": 3.12,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49162/socket_drops=838/path_drops=0/unattributed=0/snmp_rcvbuf_errors=838/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49162/socket_drops=838/path_drops=0/unattributed=0/snmp_rcvbuf_errors=838/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49162/socket_drops=838/path_drops=0/unattributed=0/snmp_rcvbuf_errors=838/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49162/socket_drops=838/path_drops=0/unattributed=0/snmp_rcvbuf_errors=838/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/p99_ms",
+            "value": 18.95,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49162/socket_drops=838/path_drops=0/unattributed=0/snmp_rcvbuf_errors=838/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/max_ms",
+            "value": 20.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49162/socket_drops=838/path_drops=0/unattributed=0/snmp_rcvbuf_errors=838/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=472.0/rx_cpu_us_per_dgram",
+            "value": 3.25,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43391/socket_drops=6609/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6609/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.6/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43391/socket_drops=6609/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6609/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.6/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43391/socket_drops=6609/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6609/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.6/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43391/socket_drops=6609/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6609/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.6/p99_ms",
+            "value": 19.23,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43391/socket_drops=6609/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6609/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.6/max_ms",
+            "value": 20.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43391/socket_drops=6609/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6609/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.6/rx_cpu_us_per_dgram",
+            "value": 3.19,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p99_ms",
+            "value": 19.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/max_ms",
+            "value": 20.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49074/socket_drops=926/path_drops=0/unattributed=0/snmp_rcvbuf_errors=926/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/rx_cpu_us_per_dgram",
+            "value": 3.04,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/p99_ms",
+            "value": 19.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/max_ms",
+            "value": 20.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=1/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49078/socket_drops=922/path_drops=0/unattributed=0/snmp_rcvbuf_errors=922/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.1/rx_cpu_us_per_dgram",
+            "value": 3.09,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43397/socket_drops=6603/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6603/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.6/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43397/socket_drops=6603/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6603/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.6/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43397/socket_drops=6603/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6603/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.6/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43397/socket_drops=6603/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6603/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.6/p99_ms",
+            "value": 19.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43397/socket_drops=6603/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6603/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.6/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43397/socket_drops=6603/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6603/backlog_drops=0/enobufs=0/peak_queue_kib=414/goodput_mbps=416.6/rx_cpu_us_per_dgram",
+            "value": 3.53,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49129/socket_drops=871/path_drops=0/unattributed=0/snmp_rcvbuf_errors=871/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49129/socket_drops=871/path_drops=0/unattributed=0/snmp_rcvbuf_errors=871/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49129/socket_drops=871/path_drops=0/unattributed=0/snmp_rcvbuf_errors=871/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49129/socket_drops=871/path_drops=0/unattributed=0/snmp_rcvbuf_errors=871/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/p99_ms",
+            "value": 18.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49129/socket_drops=871/path_drops=0/unattributed=0/snmp_rcvbuf_errors=871/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/max_ms",
+            "value": 20.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49129/socket_drops=871/path_drops=0/unattributed=0/snmp_rcvbuf_errors=871/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/rx_cpu_us_per_dgram",
+            "value": 3.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49121/socket_drops=879/path_drops=0/unattributed=0/snmp_rcvbuf_errors=879/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49121/socket_drops=879/path_drops=0/unattributed=0/snmp_rcvbuf_errors=879/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49121/socket_drops=879/path_drops=0/unattributed=0/snmp_rcvbuf_errors=879/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49121/socket_drops=879/path_drops=0/unattributed=0/snmp_rcvbuf_errors=879/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/p99_ms",
+            "value": 18.98,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49121/socket_drops=879/path_drops=0/unattributed=0/snmp_rcvbuf_errors=879/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/max_ms",
+            "value": 20.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=tokio/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49121/socket_drops=879/path_drops=0/unattributed=0/snmp_rcvbuf_errors=879/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=471.6/rx_cpu_us_per_dgram",
+            "value": 3.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43389/socket_drops=6611/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6611/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43389/socket_drops=6611/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6611/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43389/socket_drops=6611/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6611/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43389/socket_drops=6611/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6611/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/p99_ms",
+            "value": 19.21,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43389/socket_drops=6611/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6611/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/max_ms",
+            "value": 20.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=43389/socket_drops=6611/path_drops=0/unattributed=0/snmp_rcvbuf_errors=6611/backlog_drops=0/enobufs=3/peak_queue_kib=414/goodput_mbps=416.5/rx_cpu_us_per_dgram",
+            "value": 3.32,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49053/socket_drops=947/path_drops=0/unattributed=0/snmp_rcvbuf_errors=947/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=470.9/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49053/socket_drops=947/path_drops=0/unattributed=0/snmp_rcvbuf_errors=947/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=470.9/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49053/socket_drops=947/path_drops=0/unattributed=0/snmp_rcvbuf_errors=947/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=470.9/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49053/socket_drops=947/path_drops=0/unattributed=0/snmp_rcvbuf_errors=947/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=470.9/p99_ms",
+            "value": 19.12,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49053/socket_drops=947/path_drops=0/unattributed=0/snmp_rcvbuf_errors=947/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=470.9/max_ms",
+            "value": 20.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=1048576/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49053/socket_drops=947/path_drops=0/unattributed=0/snmp_rcvbuf_errors=947/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=470.9/rx_cpu_us_per_dgram",
+            "value": 2.91,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49083/socket_drops=917/path_drops=0/unattributed=0/snmp_rcvbuf_errors=917/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49083/socket_drops=917/path_drops=0/unattributed=0/snmp_rcvbuf_errors=917/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49083/socket_drops=917/path_drops=0/unattributed=0/snmp_rcvbuf_errors=917/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49083/socket_drops=917/path_drops=0/unattributed=0/snmp_rcvbuf_errors=917/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/p99_ms",
+            "value": 19.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49083/socket_drops=917/path_drops=0/unattributed=0/snmp_rcvbuf_errors=917/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/max_ms",
+            "value": 20.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/queue/run=2/path=uring/axis=queue/pattern=stall/workers=1/flows=16/queue_req=4194304/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=49083/socket_drops=917/path_drops=0/unattributed=0/snmp_rcvbuf_errors=917/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=471.2/rx_cpu_us_per_dgram",
+            "value": 2.92,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=234/goodput_mbps=480.0/stall_ms",
+            "value": 2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=234/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=234/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=234/goodput_mbps=480.0/p99_ms",
+            "value": 1.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=234/goodput_mbps=480.0/max_ms",
+            "value": 2.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=234/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 3.4,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29476/socket_drops=20524/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20524/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.0/stall_ms",
+            "value": 100,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29476/socket_drops=20524/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20524/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29476/socket_drops=20524/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20524/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29476/socket_drops=20524/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20524/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.0/p99_ms",
+            "value": 99.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29476/socket_drops=20524/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20524/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.0/max_ms",
+            "value": 100.23,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29476/socket_drops=20524/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20524/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.0/rx_cpu_us_per_dgram",
+            "value": 3.1,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=252/goodput_mbps=480.0/stall_ms",
+            "value": 2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=252/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=252/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=252/goodput_mbps=480.0/p99_ms",
+            "value": 1.21,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=252/goodput_mbps=480.0/max_ms",
+            "value": 2.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=252/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 3.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/stall_ms",
+            "value": 100,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/p99_ms",
+            "value": 99.23,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/max_ms",
+            "value": 100.24,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=0/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/rx_cpu_us_per_dgram",
+            "value": 2.74,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/stall_ms",
+            "value": 2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/p99_ms",
+            "value": 1.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/max_ms",
+            "value": 2.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 3.46,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29473/socket_drops=20527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20527/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=282.9/stall_ms",
+            "value": 100,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29473/socket_drops=20527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20527/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=282.9/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29473/socket_drops=20527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20527/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=282.9/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29473/socket_drops=20527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20527/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=282.9/p99_ms",
+            "value": 99.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29473/socket_drops=20527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20527/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=282.9/max_ms",
+            "value": 100.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29473/socket_drops=20527/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20527/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=282.9/rx_cpu_us_per_dgram",
+            "value": 3.16,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=231/goodput_mbps=480.0/stall_ms",
+            "value": 2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=231/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=231/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=231/goodput_mbps=480.0/p99_ms",
+            "value": 1.21,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=231/goodput_mbps=480.0/max_ms",
+            "value": 2.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=231/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 3.26,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/stall_ms",
+            "value": 100,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/p99_ms",
+            "value": 99.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/max_ms",
+            "value": 100.25,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=1/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29445/socket_drops=20555/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20555/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.7/rx_cpu_us_per_dgram",
+            "value": 3.13,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/stall_ms",
+            "value": 2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/p99_ms",
+            "value": 1.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/max_ms",
+            "value": 2.11,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=231/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 3.54,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29496/socket_drops=20504/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20504/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.2/stall_ms",
+            "value": 100,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29496/socket_drops=20504/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20504/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.2/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29496/socket_drops=20504/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20504/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.2/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29496/socket_drops=20504/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20504/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.2/p99_ms",
+            "value": 98.97,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29496/socket_drops=20504/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20504/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.2/max_ms",
+            "value": 100.15,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=tokio/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29496/socket_drops=20504/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20504/backlog_drops=0/enobufs=0/peak_queue_kib=2047/goodput_mbps=283.2/rx_cpu_us_per_dgram",
+            "value": 3.18,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=240/goodput_mbps=480.0/stall_ms",
+            "value": 2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=240/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=240/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=240/goodput_mbps=480.0/p99_ms",
+            "value": 1.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=240/goodput_mbps=480.0/max_ms",
+            "value": 2.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=3/peak_queue_kib=240/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 3.36,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29437/socket_drops=20563/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20563/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.6/stall_ms",
+            "value": 100,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29437/socket_drops=20563/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20563/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.6/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29437/socket_drops=20563/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20563/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.6/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29437/socket_drops=20563/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20563/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.6/p99_ms",
+            "value": 99.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29437/socket_drops=20563/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20563/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.6/max_ms",
+            "value": 100.24,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/stall/run=2/path=uring/axis=stall/pattern=stall/workers=1/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=29437/socket_drops=20563/path_drops=0/unattributed=0/snmp_rcvbuf_errors=20563/backlog_drops=0/enobufs=3/peak_queue_kib=2047/goodput_mbps=282.6/rx_cpu_us_per_dgram",
+            "value": 3.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=576/goodput_mbps=480.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=576/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=576/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=576/goodput_mbps=480.0/p99_ms",
+            "value": 18.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=576/goodput_mbps=480.0/max_ms",
+            "value": 20.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=576/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 5.73,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47972/socket_drops=2028/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2028/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.5/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47972/socket_drops=2028/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2028/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.5/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47972/socket_drops=2028/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2028/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.5/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47972/socket_drops=2028/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2028/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.5/p99_ms",
+            "value": 18.86,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47972/socket_drops=2028/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2028/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.5/max_ms",
+            "value": 20.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47972/socket_drops=2028/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2028/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.5/rx_cpu_us_per_dgram",
+            "value": 5.99,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=582/goodput_mbps=480.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=582/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=582/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=582/goodput_mbps=480.0/p99_ms",
+            "value": 18.88,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=582/goodput_mbps=480.0/max_ms",
+            "value": 20.2,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=582/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 4.12,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47962/socket_drops=2038/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2038/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.4/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47962/socket_drops=2038/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2038/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47962/socket_drops=2038/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2038/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.4/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47962/socket_drops=2038/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2038/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.4/p99_ms",
+            "value": 18.89,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47962/socket_drops=2038/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2038/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.4/max_ms",
+            "value": 20.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=0/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47962/socket_drops=2038/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2038/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.4/rx_cpu_us_per_dgram",
+            "value": 4.23,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=573/goodput_mbps=480.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=573/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=573/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=573/goodput_mbps=480.0/p99_ms",
+            "value": 18.86,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=573/goodput_mbps=480.0/max_ms",
+            "value": 20.09,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=573/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 5.54,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47956/socket_drops=2044/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2044/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47956/socket_drops=2044/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2044/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47956/socket_drops=2044/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2044/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47956/socket_drops=2044/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2044/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/p99_ms",
+            "value": 18.88,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47956/socket_drops=2044/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2044/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/max_ms",
+            "value": 20.1,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47956/socket_drops=2044/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2044/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/rx_cpu_us_per_dgram",
+            "value": 5.72,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=589/goodput_mbps=480.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=589/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=589/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=589/goodput_mbps=480.0/p99_ms",
+            "value": 18.89,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=589/goodput_mbps=480.0/max_ms",
+            "value": 20.19,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=589/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 4.14,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47947/socket_drops=2053/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2053/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.3/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47947/socket_drops=2053/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2053/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.3/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47947/socket_drops=2053/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2053/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.3/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47947/socket_drops=2053/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2053/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.3/p99_ms",
+            "value": 18.91,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47947/socket_drops=2053/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2053/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.3/max_ms",
+            "value": 20.16,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=1/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47947/socket_drops=2053/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2053/backlog_drops=0/enobufs=12/peak_queue_kib=418/goodput_mbps=460.3/rx_cpu_us_per_dgram",
+            "value": 4.2,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=571/goodput_mbps=480.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=571/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=571/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=571/goodput_mbps=480.0/p99_ms",
+            "value": 18.84,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=571/goodput_mbps=480.0/max_ms",
+            "value": 20.09,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=0/peak_queue_kib=571/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 5.49,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47955/socket_drops=2045/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2045/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47955/socket_drops=2045/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2045/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47955/socket_drops=2045/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2045/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47955/socket_drops=2045/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2045/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/p99_ms",
+            "value": 18.87,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47955/socket_drops=2045/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2045/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/max_ms",
+            "value": 20.09,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=tokio/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47955/socket_drops=2045/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2045/backlog_drops=0/enobufs=0/peak_queue_kib=418/goodput_mbps=460.4/rx_cpu_us_per_dgram",
+            "value": 5.72,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=580/goodput_mbps=480.0/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=580/goodput_mbps=480.0/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=580/goodput_mbps=480.0/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=580/goodput_mbps=480.0/p99_ms",
+            "value": 18.86,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=580/goodput_mbps=480.0/max_ms",
+            "value": 20.17,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=relay/rcvbuf=2097152/pool=256/gso=1/sent=50000/send_dropped=0/delivered=50000/socket_drops=0/path_drops=0/unattributed=0/snmp_rcvbuf_errors=0/backlog_drops=0/enobufs=12/peak_queue_kib=580/goodput_mbps=480.0/rx_cpu_us_per_dgram",
+            "value": 4.11,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47959/socket_drops=2041/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2041/backlog_drops=0/enobufs=12/peak_queue_kib=420/goodput_mbps=460.4/stall_ms",
+            "value": 20,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47959/socket_drops=2041/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2041/backlog_drops=0/enobufs=12/peak_queue_kib=420/goodput_mbps=460.4/work_us",
+            "value": 0,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47959/socket_drops=2041/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2041/backlog_drops=0/enobufs=12/peak_queue_kib=420/goodput_mbps=460.4/p50_ms",
+            "value": 0.01,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47959/socket_drops=2041/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2041/backlog_drops=0/enobufs=12/peak_queue_kib=420/goodput_mbps=460.4/p99_ms",
+            "value": 18.91,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47959/socket_drops=2041/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2041/backlog_drops=0/enobufs=12/peak_queue_kib=420/goodput_mbps=460.4/max_ms",
+            "value": 20.18,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test/rust-test/moq-uring/socket_queues/benchmark_socket_queues/workers/run=2/path=uring/axis=workers/pattern=stall/workers=4/flows=16/queue_req=212992/rcvbuf=425984/pool=256/gso=1/sent=50000/send_dropped=0/delivered=47959/socket_drops=2041/path_drops=0/unattributed=0/snmp_rcvbuf_errors=2041/backlog_drops=0/enobufs=12/peak_queue_kib=420/goodput_mbps=460.4/rx_cpu_us_per_dgram",
+            "value": 4.27,
+            "unit": "us"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/libmoq/id/tests/benchmark_handles/live=0/wrap=false/ns_per_iteration",
+            "value": 44,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/libmoq/id/tests/benchmark_handles/live=0/wrap=true/ns_per_iteration",
+            "value": 65,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/libmoq/id/tests/benchmark_handles/live=64/wrap=false/ns_per_iteration",
+            "value": 41,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/libmoq/id/tests/benchmark_handles/live=64/wrap=true/ns_per_iteration",
+            "value": 1237,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/libmoq/id/tests/benchmark_handles/live=4096/wrap=false/ns_per_iteration",
+            "value": 42,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/libmoq/id/tests/benchmark_handles/live=4096/wrap=true/ns_per_iteration",
+            "value": 73838,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=1/always_on=true/idle_ms",
+            "value": 436.056,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=1/always_on=true/catchup_ms",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=1/always_on=false/idle_ms",
+            "value": 2.089,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=1/always_on=false/catchup_ms",
+            "value": 7.382,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=30/always_on=true/idle_ms",
+            "value": 434.748,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=30/always_on=true/catchup_ms",
+            "value": 0.002,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=30/always_on=false/idle_ms",
+            "value": 2.652,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=1/retention_secs=30/always_on=false/catchup_ms",
+            "value": 217.22,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=1/always_on=true/idle_ms",
+            "value": 3479.766,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=1/always_on=true/catchup_ms",
+            "value": 0.003,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=1/always_on=false/idle_ms",
+            "value": 16.993,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=1/always_on=false/catchup_ms",
+            "value": 58.341,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=30/always_on=true/idle_ms",
+            "value": 3483.238,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=30/always_on=true/catchup_ms",
+            "value": 0.003,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=30/always_on=false/idle_ms",
+            "value": 18.437,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/encode/producer/tests/benchmark_raw_audio/tracks=8/retention_secs=30/always_on=false/catchup_ms",
+            "value": 1741.783,
+            "unit": "ms"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=1/ns_per_block",
+            "value": 194,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=1/ns_per_source_frame",
+            "value": 0.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=4/ns_per_block",
+            "value": 766,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=4/ns_per_source_frame",
+            "value": 0.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=16/ns_per_block",
+            "value": 3134,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=16/ns_per_source_frame",
+            "value": 0.41,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=64/ns_per_block",
+            "value": 12316,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=empty/sources=64/ns_per_source_frame",
+            "value": 0.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=1/ns_per_block",
+            "value": 144898,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=1/ns_per_source_frame",
+            "value": 301.87,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=4/ns_per_block",
+            "value": 571223,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=4/ns_per_source_frame",
+            "value": 297.51,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=16/ns_per_block",
+            "value": 2308457,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=16/ns_per_source_frame",
+            "value": 300.58,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=64/ns_per_block",
+            "value": 9217025,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=suppress/sources=64/ns_per_source_frame",
+            "value": 300.03,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=1/ns_per_block",
+            "value": 2026,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=1/ns_per_source_frame",
+            "value": 4.22,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=4/ns_per_block",
+            "value": 7806,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=4/ns_per_source_frame",
+            "value": 4.07,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=16/ns_per_block",
+            "value": 31220,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=16/ns_per_source_frame",
+            "value": 4.07,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=64/ns_per_block",
+            "value": 124618,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=gate/sources=64/ns_per_source_frame",
+            "value": 4.06,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=1/ns_per_block",
+            "value": 9954,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=1/ns_per_source_frame",
+            "value": 20.74,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=4/ns_per_block",
+            "value": 39459,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=4/ns_per_source_frame",
+            "value": 20.55,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=16/ns_per_block",
+            "value": 158341,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=16/ns_per_source_frame",
+            "value": 20.62,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=64/ns_per_block",
+            "value": 633525,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=compressor/sources=64/ns_per_source_frame",
+            "value": 20.62,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=1/ns_per_block",
+            "value": 7128,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=1/ns_per_source_frame",
+            "value": 14.85,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=4/ns_per_block",
+            "value": 28477,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=4/ns_per_source_frame",
+            "value": 14.83,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=16/ns_per_block",
+            "value": 114162,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=16/ns_per_source_frame",
+            "value": 14.86,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=64/ns_per_block",
+            "value": 458195,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=limiter/sources=64/ns_per_source_frame",
+            "value": 14.92,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=1/ns_per_block",
+            "value": 1590,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=1/ns_per_source_frame",
+            "value": 3.31,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=4/ns_per_block",
+            "value": 6167,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=4/ns_per_source_frame",
+            "value": 3.21,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=16/ns_per_block",
+            "value": 24433,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=16/ns_per_source_frame",
+            "value": 3.18,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=64/ns_per_block",
+            "value": 97512,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=duck/sources=64/ns_per_source_frame",
+            "value": 3.17,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=1/ns_per_block",
+            "value": 160832,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=1/ns_per_source_frame",
+            "value": 335.07,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=4/ns_per_block",
+            "value": 646272,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=4/ns_per_source_frame",
+            "value": 336.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=16/ns_per_block",
+            "value": 2598407,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=16/ns_per_source_frame",
+            "value": 338.33,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=64/ns_per_block",
+            "value": 10400128,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/filter/tests/benchmark_chain_per_source/chain=voice/sources=64/ns_per_source_frame",
+            "value": 338.55,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=1/frames=128/ns_per_callback",
+            "value": 1152.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=1/frames=480/ns_per_callback",
+            "value": 3808.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=1/frames=1024/ns_per_callback",
+            "value": 7922.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=1/frames=2048/ns_per_callback",
+            "value": 15774.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=8/frames=128/ns_per_callback",
+            "value": 6924.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=8/frames=480/ns_per_callback",
+            "value": 24534,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=8/frames=1024/ns_per_callback",
+            "value": 51738.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=8/frames=2048/ns_per_callback",
+            "value": 103371.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=32/frames=128/ns_per_callback",
+            "value": 27526.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=32/frames=480/ns_per_callback",
+            "value": 96136.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=32/frames=1024/ns_per_callback",
+            "value": 201789.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=32/frames=2048/ns_per_callback",
+            "value": 403125.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=64/frames=128/ns_per_callback",
+            "value": 55309,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=64/frames=480/ns_per_callback",
+            "value": 191454.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=64/frames=1024/ns_per_callback",
+            "value": 401357.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=false/sinks=64/frames=2048/ns_per_callback",
+            "value": 804631.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=1/frames=128/ns_per_callback",
+            "value": 3100.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=1/frames=480/ns_per_callback",
+            "value": 10438.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=1/frames=1024/ns_per_callback",
+            "value": 17031.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=1/frames=2048/ns_per_callback",
+            "value": 30704.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=8/frames=128/ns_per_callback",
+            "value": 24108.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=8/frames=480/ns_per_callback",
+            "value": 79262.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=8/frames=1024/ns_per_callback",
+            "value": 126426.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=8/frames=2048/ns_per_callback",
+            "value": 228887.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=32/frames=128/ns_per_callback",
+            "value": 97083.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=32/frames=480/ns_per_callback",
+            "value": 317131.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=32/frames=1024/ns_per_callback",
+            "value": 503183.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=32/frames=2048/ns_per_callback",
+            "value": 902397.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=64/frames=128/ns_per_callback",
+            "value": 197785.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=64/frames=480/ns_per_callback",
+            "value": 637577.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=64/frames=1024/ns_per_callback",
+            "value": 1007493.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/playback/mixer/tests/benchmark_mixer_callbacks/stretch=true/sinks=64/frames=2048/ns_per_callback",
+            "value": 1804527.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=1/chunk=882/packet=32/ns_per_input_frame",
+            "value": 44,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=1/chunk=882/packet=960/ns_per_input_frame",
+            "value": 43.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=1/chunk=882/packet=4096/ns_per_input_frame",
+            "value": 42.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=2/chunk=882/packet=32/ns_per_input_frame",
+            "value": 78,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=2/chunk=882/packet=960/ns_per_input_frame",
+            "value": 77.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=2/chunk=882/packet=4096/ns_per_input_frame",
+            "value": 77.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=6/chunk=882/packet=32/ns_per_input_frame",
+            "value": 160,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=6/chunk=882/packet=960/ns_per_input_frame",
+            "value": 159.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=44100/output_rate=48000/channels=6/chunk=882/packet=4096/ns_per_input_frame",
+            "value": 159.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=1/chunk=960/packet=32/ns_per_input_frame",
+            "value": 37.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=1/chunk=960/packet=960/ns_per_input_frame",
+            "value": 36.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=1/chunk=960/packet=4096/ns_per_input_frame",
+            "value": 36.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=2/chunk=960/packet=32/ns_per_input_frame",
+            "value": 67.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=2/chunk=960/packet=960/ns_per_input_frame",
+            "value": 66.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=2/chunk=960/packet=4096/ns_per_input_frame",
+            "value": 66.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=6/chunk=960/packet=32/ns_per_input_frame",
+            "value": 135,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=6/chunk=960/packet=960/ns_per_input_frame",
+            "value": 134.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=48000/output_rate=44100/channels=6/chunk=960/packet=4096/ns_per_input_frame",
+            "value": 134.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=1/chunk=1920/packet=32/ns_per_input_frame",
+            "value": 18.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=1/chunk=1920/packet=960/ns_per_input_frame",
+            "value": 18.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=1/chunk=1920/packet=4096/ns_per_input_frame",
+            "value": 18.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=1/chunk=960/packet=32/ns_per_input_frame",
+            "value": 18.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=1/chunk=960/packet=960/ns_per_input_frame",
+            "value": 18.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=1/chunk=960/packet=4096/ns_per_input_frame",
+            "value": 18.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=2/chunk=1920/packet=32/ns_per_input_frame",
+            "value": 35.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=2/chunk=1920/packet=960/ns_per_input_frame",
+            "value": 34.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=2/chunk=1920/packet=4096/ns_per_input_frame",
+            "value": 34.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=2/chunk=960/packet=32/ns_per_input_frame",
+            "value": 34.6,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=2/chunk=960/packet=960/ns_per_input_frame",
+            "value": 33.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=2/chunk=960/packet=4096/ns_per_input_frame",
+            "value": 34.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=6/chunk=1920/packet=32/ns_per_input_frame",
+            "value": 74.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=6/chunk=1920/packet=960/ns_per_input_frame",
+            "value": 73.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=6/chunk=1920/packet=4096/ns_per_input_frame",
+            "value": 73.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=6/chunk=960/packet=32/ns_per_input_frame",
+            "value": 73.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=6/chunk=960/packet=960/ns_per_input_frame",
+            "value": 73.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-audio/resample/tests/benchmark_resampler/input_rate=96000/output_rate=48000/channels=6/chunk=960/packet=4096/ns_per_input_frame",
+            "value": 73.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-cli/publish/tests/benchmark_stream_import/copies=1/ns_per_byte",
+            "value": 15.143,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-cli/publish/tests/benchmark_stream_import/copies=16/ns_per_byte",
+            "value": 2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-cli/publish/tests/benchmark_stream_import/copies=128/ns_per_byte",
+            "value": 1.474,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=1/containers=1/ns_per_container",
+            "value": 2158.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=1/containers=16/ns_per_container",
+            "value": 2162.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=1/containers=256/ns_per_container",
+            "value": 2147.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=32/containers=1/ns_per_container",
+            "value": 2227.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=32/containers=16/ns_per_container",
+            "value": 2224.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=32/containers=256/ns_per_container",
+            "value": 2152.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=1024/containers=1/ns_per_container",
+            "value": 2222.3,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=1024/containers=16/ns_per_container",
+            "value": 2215.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-ffi/media/timebase_tests/benchmark_timebase_reservation_fanout/timebases=1024/containers=256/ns_per_container",
+            "value": 2137.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=1/damaged_units=1/ns_per_unit",
+            "value": 70.4,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=1/damaged_units=16/ns_per_unit",
+            "value": 69.2,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=1/damaged_units=128/ns_per_unit",
+            "value": 68.5,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=64/damaged_units=1/ns_per_unit",
+            "value": 79.7,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=64/damaged_units=16/ns_per_unit",
+            "value": 80.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=64/damaged_units=128/ns_per_unit",
+            "value": 79.8,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=8192/damaged_units=1/ns_per_unit",
+            "value": 93.1,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=8192/damaged_units=16/ns_per_unit",
+            "value": 93,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/damage/tests/benchmark_damage_pid_fanout/pids=8192/damaged_units=128/ns_per_unit",
+            "value": 92.9,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=1/payload_bytes=184/fragmented=false/ns_per_pes",
+            "value": 1404,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=1/payload_bytes=184/fragmented=true/ns_per_pes",
+            "value": 421,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=1/payload_bytes=16384/fragmented=false/ns_per_pes",
+            "value": 3261,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=1/payload_bytes=16384/fragmented=true/ns_per_pes",
+            "value": 3255,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=1/payload_bytes=262144/fragmented=false/ns_per_pes",
+            "value": 43620,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=1/payload_bytes=262144/fragmented=true/ns_per_pes",
+            "value": 42511,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=8/payload_bytes=184/fragmented=false/ns_per_pes",
+            "value": 249,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=8/payload_bytes=184/fragmented=true/ns_per_pes",
+            "value": 328,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=8/payload_bytes=16384/fragmented=false/ns_per_pes",
+            "value": 3237,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=8/payload_bytes=16384/fragmented=true/ns_per_pes",
+            "value": 3373,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=8/payload_bytes=262144/fragmented=false/ns_per_pes",
+            "value": 42551,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=8/payload_bytes=262144/fragmented=true/ns_per_pes",
+            "value": 42844,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=64/payload_bytes=184/fragmented=false/ns_per_pes",
+            "value": 240,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=64/payload_bytes=184/fragmented=true/ns_per_pes",
+            "value": 316,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=64/payload_bytes=16384/fragmented=false/ns_per_pes",
+            "value": 3185,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=64/payload_bytes=16384/fragmented=true/ns_per_pes",
+            "value": 3242,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=64/payload_bytes=262144/fragmented=false/ns_per_pes",
+            "value": 42907,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-test-apps/rust-test/moq-mux/container/ts/import/test/benchmark_pes_staging/pids=64/payload_bytes=262144/fragmented=true/ns_per_pes",
+            "value": 43107,
+            "unit": "ns"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[all-off]",
+            "value": 11820000,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[all-on]",
+            "value": 3314894,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[no-gro]",
+            "value": 4368554,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[no-gso]",
+            "value": 5345300,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[oneshot]",
+            "value": 3683700,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[all-off]",
+            "value": 17772000,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[all-on]",
+            "value": 2711500,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[no-gro]",
+            "value": 4934900,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[no-gso]",
+            "value": 6262100,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[oneshot]",
+            "value": 3457800,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[1024]",
+            "value": 74.631,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[16384]",
+            "value": 88.481,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[1]",
+            "value": 47.59,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[64]",
+            "value": 59.676,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-off_gso-off]",
+            "value": 17346000,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-off_gso-on]",
+            "value": 7672500,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-on_gso-off]",
+            "value": 17330000,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-on_gso-on]",
+            "value": 1699000,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-off_gso-off]",
+            "value": 19491365,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-off_gso-on]",
+            "value": 9829122,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-on_gso-off]",
+            "value": 19554639,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-on_gso-on]",
+            "value": 1642994,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-off_gso-off]",
+            "value": 17461088,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-off_gso-on]",
+            "value": 7461868,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-on_gso-off]",
+            "value": 17473349,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-on_gso-on]",
+            "value": 1801354,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/1]",
+            "value": 38771,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/64]",
+            "value": 2898419,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/8]",
+            "value": 333570,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/1]",
+            "value": 39225,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/64]",
+            "value": 2785234,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/8]",
+            "value": 337930,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-4096/1]",
+            "value": 77714,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-4096/64]",
+            "value": 2618044,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-4096/8]",
+            "value": 352043,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-0/ready-16]",
+            "value": 223670,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-0/ready-1]",
+            "value": 130660,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-256/ready-16]",
+            "value": 1047504,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-256/ready-1]",
+            "value": 978554,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-64/ready-16]",
+            "value": 438005,
+            "unit": "ns",
+            "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
+          },
+          {
+            "name": "bench-rust-uring/rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-64/ready-1]",
+            "value": 367380,
             "unit": "ns",
             "extra": "Median nanoseconds per call; aarch64-cd2f4908f609"
           },
