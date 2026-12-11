@@ -21556,9 +21556,11 @@ fn an_untimed_sparse_feed_keeps_its_gaps() {
 /// - Under an unlimited budget and finite cache capacity, pool debt folds both reporting and
 ///   non-reporting readers to O(1) runs.
 ///
-/// A record left unbounded grows by a run or two per group, so `GROUPS` only has to outrun
-/// `LIMIT`: without budget retirement (`forget_past_budget`) the budgeted readers reach about
-/// `GROUPS` runs, and without debt folding (`Record::fold`) the pooled ones about twice that.
+/// A healthy record peaks at 15 runs (the budget's window of groups), and one left unbounded
+/// grows by a run or two per group: without budget retirement (`forget_past_budget`) the
+/// budgeted readers reach about `GROUPS` runs, and without debt folding (`Record::fold`) the
+/// pooled ones about twice that. `LIMIT` sits just above the healthy peak, so a leak of one
+/// run every eight groups still fails.
 #[test]
 #[cfg(feature = "async")]
 fn a_sparse_live_track_keeps_a_bounded_record() {
@@ -21570,8 +21572,8 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 		Receive,
 		Ordered,
 	}
-	const GROUPS: u64 = 100;
-	const LIMIT: u64 = 40;
+	const GROUPS: u64 = 200;
+	const LIMIT: u64 = 24;
 	const SPACING: u64 = 17;
 	// Live groups start well above key 0, as a timestamp does.
 	const BASE: u64 = 1_000_003;

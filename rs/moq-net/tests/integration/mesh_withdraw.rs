@@ -568,7 +568,8 @@ fn random_mesh(seed: u64) -> (Vec<Link>, usize) {
 }
 
 /// One clean close on each of `MOQ_ROUTE_CASES` (25 by default) seeded random meshes from
-/// seed `MOQ_ROUTE_SEED` (0 by default): no relay announces the broadcast again before its
+/// seed `MOQ_ROUTE_SEED` (0 by default; unlike `mesh_sweep`, the first mesh's own
+/// seed rather than one hashed per case): no relay announces the broadcast again before its
 /// last retraction, by restarting onto a stale path or reviving it after retracting. Every
 /// seed costs about 100 ms of debug-build CPU, nearly all of it the mesh converging on its
 /// node claims before anything is published; Nightly sweeps fresh seeds (`just test
@@ -623,7 +624,7 @@ async fn assert_withdrawals_retract_once(capped: bool) {
 	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
 	let first = setting("MOQ_ROUTE_SEED", 0);
 	let cases = setting("MOQ_ROUTE_CASES", 25);
-	for seed in first..first + cases {
+	for seed in first..first.saturating_add(cases) {
 		let (edges, publisher) = random_mesh(seed);
 		let mut config = origin::Config::default();
 		if capped {

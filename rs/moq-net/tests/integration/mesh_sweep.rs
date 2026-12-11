@@ -775,7 +775,8 @@ async fn run_case(rng: Rng, shape: Shape) -> Result<Counts, String> {
 }
 
 /// The versions every case runs under: lite-07's route layer, and moq-lite-06's hop chains,
-/// which relays speak to a peer that offers nothing newer.
+/// which relays speak to a peer that offers nothing newer. Each has a test of its own in
+/// [`seeded_meshes_hold_the_route_rules`], which a version added here needs too.
 const VERSIONS: [&str; 2] = ["moq-lite-07", "moq-lite-06"];
 
 /// The case `index` of a sweep from `seed` under `version`: its own rng and simulator seed,
