@@ -8,12 +8,15 @@
 // report never depends on whether its dependencies are built.
 //
 // `bun js/common/api.ts check <dir>...` checks built packages, as `just check` and `just fix` run it
-// after their builds. A package's own build does not, so a consumer building one from source needs
-// none of this toolchain. TypeDoc comes from moq-doc-api and resolves the TypeScript 6 it needs.
+// after their builds, in one process so the reports share the parsed standard library. Outside CI it
+// reuses a package's reports while every input of their last render is unchanged. A package's own
+// build does not run it, so a consumer building one from source needs none of this toolchain.
+// TypeDoc comes from moq-doc-api and resolves the TypeScript 6 it needs.
 //
 // `bun js/common/api.ts baseline <checkout> <out>` renders every published package of another
 // checkout, such as the release branch, with this renderer, so `sh/api-diff` compares like with like.
 
+import { createHash } from "node:crypto";
 import {
 	cpSync,
 	existsSync,
@@ -22,12 +25,13 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { availableParallelism, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import {
 	Application,
@@ -52,8 +56,12 @@ import { bundleDeclarations } from "./bundled.ts";
  * ones, or rewrite them when `MOQ_API_REPORT=update`, as `just fix` sets.
  */
 export async function checkReports(dir: string): Promise<string[]> {
+	return compare(dir, await reports(resolve(dir), join(resolve(dir), "dist"), true));
+}
+
+// The committed reports in `dir` that differ from `current`, or none once rewritten.
+function compare(dir: string, current: Map<string, string>): string[] {
 	const folder = join(dir, "api");
-	const current = await reports(resolve(dir), join(resolve(dir), "dist"), true);
 	const committed = existsSync(folder) ? readdirSync(folder).filter((file) => file.endsWith(".api.md")) : [];
 	const stale = [...new Set([...current.keys(), ...committed])].filter((file) => {
 		const path = join(folder, file);
@@ -84,9 +92,15 @@ interface Manifest {
 /**
  * Every entrypoint's report for the package in `dir`, by file name such as `index.api.md`, from
  * the declarations and manifest in `declarations`. `check` fails on a compiler error in them or a
- * reference to a declaration of this package that no entrypoint exports.
+ * reference to a declaration of this package that no entrypoint exports. Each file the compiler
+ * loads is added to `loaded`, by its path under `declarations` for one of them.
  */
-async function reports(dir: string, declarations: string, check: boolean): Promise<Map<string, string>> {
+async function reports(
+	dir: string,
+	declarations: string,
+	check: boolean,
+	loaded?: Set<string>,
+): Promise<Map<string, string>> {
 	const work = mkdtempSync(join(tmpdir(), "moq-api-"));
 	try {
 		const root = join(realpathSync(work), "package");
@@ -277,6 +291,9 @@ async function reports(dir: string, declarations: string, check: boolean): Promi
 			options,
 			host: compilerHost(options),
 		});
+		for (const file of program.getSourceFiles()) {
+			loaded?.add(own(file.fileName) ? join(declarations, relative(root, file.fileName)) : file.fileName);
+		}
 		const project = app.converter.convert(
 			[...entries.keys()].map((file) => {
 				const sourceFile = program.getSourceFile(file);
@@ -1018,33 +1035,89 @@ function declare(dir: string, out: string, manifest: Manifest) {
 	writeFileSync(join(out, "package.json"), JSON.stringify({ ...manifest, exports }));
 }
 
+// The checkout whose install provides this renderer's toolchain.
+const ROOT = resolve(import.meta.dir, "../..");
+
 async function checkAll(dirs: string[]): Promise<string[]> {
-	if (dirs.length <= 1) return dirs.length === 1 ? checkReports(dirs[0]) : [];
-	const limit = Math.min(dirs.length, Math.max(1, availableParallelism()));
-	const results: string[][] = new Array(dirs.length);
-	let next = 0;
-	const worker = async () => {
-		while (next < dirs.length) {
-			const i = next++;
-			const proc = Bun.spawn([process.execPath, import.meta.path, "check-one", dirs[i]], {
-				stdout: "pipe",
-				stderr: "inherit",
-			});
-			const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-			if (code !== 0) throw new Error(`api report check failed for ${dirs[i]} (exit ${code})`);
-			results[i] = JSON.parse(out) as string[];
+	const stale: string[] = [];
+	for (const dir of dirs) {
+		const current =
+			process.env.GITHUB_ACTIONS === "true"
+				? await reports(resolve(dir), join(resolve(dir), "dist"), true)
+				: await cached(resolve(dir));
+		stale.push(...compare(dir, current));
+	}
+	return stale;
+}
+
+interface Entry {
+	// The digest of each input by path, or null for one that was absent.
+	inputs: Record<string, string | null>;
+	reports: Record<string, string>;
+}
+
+// The reports of the built package in `dir`, reused while every input of their last render is
+// unchanged: this renderer, the lockfile and patches that pin TypeDoc and every installed package,
+// each loaded file outside node_modules (the package's declarations and its workspace dependencies'
+// sources), and the manifest that resolved each, as well as each declared dependency's. A failed
+// lookup is not recorded, so a new file that would win module resolution over a loaded one keeps the
+// entry until another input changes; the merge gate always renders afresh.
+export async function cached(
+	dir: string,
+	cache = join(ROOT, "node_modules/.cache/moq-api"),
+): Promise<Map<string, string>> {
+	const path = join(cache, `${digest(dir)}.json`);
+	const entry: Entry | undefined = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+	if (entry && Object.entries(entry.inputs).every(([file, hash]) => fingerprint(file) === hash)) {
+		return new Map(Object.entries(entry.reports));
+	}
+
+	const loaded = new Set<string>();
+	const current = await reports(dir, join(dir, "dist"), true, loaded);
+	const manifest: Manifest = JSON.parse(readFileSync(join(dir, "dist/package.json"), "utf8"));
+	const inputs = new Set([import.meta.path, join(ROOT, "bun.lock"), join(dir, "dist/package.json")]);
+	for (const file of existsSync(join(ROOT, "patches")) ? readdirSync(join(ROOT, "patches")) : []) {
+		inputs.add(join(ROOT, "patches", file));
+	}
+	for (const name of dependencies(manifest)) {
+		const installed = installation(dir, name);
+		if (installed) inputs.add(join(installed, "package.json"));
+	}
+	for (const file of loaded) {
+		if (file.split("/").includes("node_modules")) continue;
+		inputs.add(file);
+		for (let at = dirname(file); dirname(at) !== at; at = dirname(at)) {
+			if (existsSync(join(at, "package.json"))) {
+				inputs.add(join(at, "package.json"));
+				break;
+			}
 		}
+	}
+	const stored: Entry = {
+		inputs: Object.fromEntries([...inputs].sort().map((file) => [file, fingerprint(file)])),
+		reports: Object.fromEntries(current),
 	};
-	await Promise.all(Array.from({ length: limit }, worker));
-	return results.flat();
+	// Written then renamed, so a concurrent reader never sees a partial entry.
+	mkdirSync(dirname(path), { recursive: true });
+	const staging = `${path}.${process.pid}`;
+	writeFileSync(staging, JSON.stringify(stored));
+	renameSync(staging, path);
+	return current;
+}
+
+function digest(content: string | Buffer): string {
+	return createHash("sha256").update(content).digest("hex");
+}
+
+// The digest of the file at `path`, or null if there is none.
+function fingerprint(path: string): string | null {
+	return existsSync(path) ? digest(readFileSync(path)) : null;
 }
 
 if (import.meta.main) {
 	const [command, ...args] = process.argv.slice(2);
 	const [checkout, out] = args;
-	if (command === "check-one" && args.length === 1) {
-		process.stdout.write(JSON.stringify(await checkReports(args[0])));
-	} else if (command === "check" && args.length > 0) {
+	if (command === "check" && args.length > 0) {
 		const stale = await checkAll(args);
 		if (stale.length > 0) {
 			console.error("The public API no longer matches its committed report; run `just fix` and review the diff:");
