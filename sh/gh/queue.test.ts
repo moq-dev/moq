@@ -238,13 +238,33 @@ for (const file of files) {
 
 const dependabot = await workflow("dependabot");
 const request = dependabot.jobs["request-landing"];
-const enqueue = request.steps.find((step: { name?: string }) => step.name === "Request checked landing");
+const classifyIndex = request.steps.findIndex((step: { id?: string }) => step.id === "classify");
+const tokenIndex = request.steps.findIndex((step: { name?: string }) => step.name === "Generate moq-bot token");
+const enqueueIndex = request.steps.findIndex((step: { name?: string }) => step.name === "Request checked landing");
+assert.ok(classifyIndex >= 0 && tokenIndex > classifyIndex && enqueueIndex > tokenIndex);
+const tokenStep = request.steps[tokenIndex];
+const enqueue = request.steps[enqueueIndex];
+assert.equal(tokenStep.if, "steps.classify.outputs.request_landing == 'true'");
+assert.equal(tokenStep.with["permission-workflows"], undefined, "moq-bot must not hold workflows permission");
+assert.equal(enqueue.if, "steps.classify.outputs.request_landing == 'true'");
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 assert.equal(enqueue.env.PR_HEAD, "${{ github.event.pull_request.head.sha }}");
 assert.ok(enqueue.run.includes('quest merge "$PR_URL" --land "$PR_HEAD"'));
 // Requesting a landing only enqueues the pinned head; the queue and its watcher do the rest.
 assert.ok(!enqueue.run.includes("quest land"), "Dependabot must not run the land daemons' commands");
 assert.ok(!JSON.stringify(request).includes("gh pr merge"));
+for (const checkout of request.steps.filter((step: { uses?: string }) => step.uses?.startsWith("actions/checkout@"))) {
+	assert.equal(checkout.with?.ref, "main", "Dependabot must only check out main");
+}
+
+const recover = dependabot.jobs["recover-handoff"];
+assert.equal(recover.if, "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'");
+assert.deepEqual(recover.permissions, { contents: "read", checks: "write", "pull-requests": "read" });
+assert.equal(recover.environment, undefined, "handoff recovery must not access bot secrets");
+assert.ok(!JSON.stringify(recover).includes("APP_PRIVATE_KEY"));
+for (const checkout of recover.steps.filter((step: { uses?: string }) => step.uses?.startsWith("actions/checkout@"))) {
+	assert.equal(checkout.with?.ref, "main", "handoff recovery must only check out main");
+}
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
 assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);

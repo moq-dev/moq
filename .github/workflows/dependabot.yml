@@ -9,6 +9,11 @@ name: Dependabot
 # because this job never checks out or executes the pull request's code; it
 # reads the pull request files and runs Quest from main, never from its head.
 #
+# PRs that edit `.github/workflows/` cannot be enqueued by moq-bot (which
+# intentionally lacks `workflows` write permission). Those PRs are classified
+# before minting any write token and exit cleanly with a writer-handoff notice
+# so a maintainer can run `quest merge <pr> --land <head>` after review.
+#
 # The host land daemon picks up the head-pinned auto-merge moq-bot enables.
 
 permissions: {}
@@ -16,6 +21,18 @@ permissions: {}
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] justified above.
     types: [opened, reopened, synchronize]
+  # Recovers an already-failed Request landing check on an existing open
+  # Dependabot PR whose head edits `.github/workflows/` and predates the
+  # handoff classifier on main, without mutating or rebasing the PR head:
+  # `gh workflow run dependabot.yml -f pr=<number> -f sha=<head>`.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open Dependabot pull request number.
+        required: true
+      sha:
+        description: Pinned pull request head commit SHA.
+        required: true
 
 jobs:
   request-landing:
@@ -27,6 +44,7 @@ jobs:
     # branches to this repository, so a pull request from a fork claiming to be
     # Dependabot is not one.
     if: >-
+      github.event_name == 'pull_request_target' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -39,25 +57,33 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - uses: ./.github/actions/just
+
+      # Classify the full changed-file list for the pinned head before installing
+      # Nix/Quest or minting a write token: refuse lock-only smoke bumps, hand off
+      # workflow-editing PRs cleanly to a maintainer, and fail closed on stale
+      # heads or incomplete file lists.
+      - name: Classify pull request files
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: just gh dependabot classify
+
       - uses: ./.github/actions/nix
+        if: steps.classify.outputs.request_landing == 'true'
       - name: Install trusted quest
+        if: steps.classify.outputs.request_landing == 'true'
         run: | # zizmor: ignore[github-env] the path is a build of main's flake, not of the PR.
           mkdir -p .tmp
           nix build --out-link .tmp/quest-cli .#quest
           echo "$PWD/.tmp/quest-cli/bin" >> "$GITHUB_PATH"
-      # Smoke's flake and npm Playwright pin move together through its updater.
-      # A lock-only Dependabot PR is discovery, not a change safe to auto-enqueue.
-      - name: Require a coupled smoke update
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: >-
-          gh pr view "$PR_URL" --json files --jq
-          'if any(.files[]; .path == "test/smoke/flake.lock") then
-          error("Use the Smoke toolchain update workflow for the coupled lock and Playwright bump")
-          else "Update can request landing" end'
 
       - name: Generate moq-bot token
+        if: steps.classify.outputs.request_landing == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         id: token
         with:
@@ -71,6 +97,7 @@ jobs:
           permission-merge-queues: write
 
       - name: Request checked landing
+        if: steps.classify.outputs.request_landing == 'true'
         env:
           # Token is minted fresh per run, expires in 1 hour, never at rest.
           BOT_TOKEN: ${{ steps.token.outputs.token }}
@@ -79,3 +106,26 @@ jobs:
         run: |
           export GH_TOKEN="$BOT_TOKEN"
           quest merge "$PR_URL" --land "$PR_HEAD"
+
+  recover-handoff:
+    name: Recover writer handoff
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - name: Record writer handoff check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr }}
+          PR_HEAD: ${{ inputs.sha }}
+        run: just gh dependabot recover-handoff
