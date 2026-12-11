@@ -421,13 +421,13 @@ age. The latest group of every track is kept past `capacity`: whole once it fini
 viewer always gets it, a catalog included. While it is still arriving, it and any
 group still being read shed their oldest frames instead. A group the relay can replay
 mid-group (one arriving over moq-lite-07 or later, or published here by a handler
-that serves past groups) sheds what every reader took first, even before older groups,
+that serves a group from any frame, as moq-archive does) sheds what every reader took first, even before older groups,
 then what only its fastest reader took. It keeps its first megabyte longest, so a new
 viewer starts from frame 0 at once while a flight fetches the rest. That head goes
 first on tracks where a new viewer would ask for a fresh group anyway. Frames a reader
 has yet to take within its pacing window always stay. A group arriving over
-moq-transport, moq-lite-05, or moq-lite-06 cannot be replayed mid-group, so it stays
-whole while older groups are evicted first. When the latest groups
+moq-transport, moq-lite-05, or moq-lite-06, or published by any other writer, cannot be
+replayed mid-group, so it stays whole while older groups are evicted first. When the latest groups
 alone exceed the target, every older group goes but no viewer is ended for them,
 and a viewer that falls behind skips what it missed, since nothing else fits. A
 group refetched for a viewer that missed it is kept until that viewer reads it,

@@ -517,6 +517,83 @@ async fn a_local_timed_group_takes_timestamp_ids_on_every_draft() {
 	}
 }
 
+/// Pool pressure sheds the frames an open timed stream already read, after which the copy
+/// only estimates its last moq-timestamp Object ID from its latest timestamp. With a tied
+/// trailing frame that estimate is the last data ID itself, so END_OF_GROUP takes the stream's
+/// own next ID instead, never repeating one.
+#[kio::test]
+async fn a_shed_timed_group_ends_past_its_last_tied_id() {
+	use crate::lite::test_transport::{Log, SinkSession};
+
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let mut info = crate::broadcast::Info::new();
+		// Bounded, so a shrink reaches the track, and roomy until it does.
+		info.pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(64 << 20));
+		let pool = info.pool.clone();
+		let broadcast = info.produce();
+		let track = broadcast
+			.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
+			.unwrap();
+		// A flight could bring back what the cache sheds, so it sheds what every reader took.
+		let _requests = track.requests().partial_groups();
+		let mut group = track.append_empty(Timestamp::from_millis(1000).unwrap()).unwrap();
+		// Frame 0 alone fills the warm head the cache keeps, so the frames after it shed.
+		let head = bytes::Bytes::from(vec![0u8; 3 << 19]);
+		for (ms, payload) in [(1000, head), (1033, "x".into()), (1033, "x".into())] {
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), payload))
+				.unwrap();
+		}
+
+		let log = Log::default();
+		let mut serve = GroupServe::new(
+			crate::driver::Transport::new(SinkSession::new(log.clone())),
+			ietf::GroupHeader {
+				track_alias: 1,
+				group_id: 1000,
+				sub_group_id: 0,
+				publisher_priority: 128,
+				flags: Default::default(),
+			},
+			Rank::solo(kio::Producer::new(0i8).consume()),
+			group.consume(),
+			version,
+			GroupSlice::default(),
+		);
+		let waiter = kio::Waiter::noop();
+		assert!(serve.poll_serve(&waiter).is_pending(), "{version}: the group is still open");
+		pool.resize(0);
+		let consumer = group.consume();
+		assert!(
+			consumer.last_object_edge().unwrap().estimated,
+			"{version}: the copy shed what the stream read"
+		);
+		group.finish_at(1066).unwrap();
+		kio::wait(|waiter| serve.poll_serve(waiter)).await.unwrap();
+
+		let written = log.writes.lock().unwrap().clone();
+		let mut r = crate::coding::Decoder::new(&written, version.into());
+		ietf::GroupHeader::decode(&mut r, version).unwrap();
+		let mut objects = Vec::new();
+		let mut prior: Option<u64> = None;
+		while !r.is_empty() {
+			let delta = r.varint().unwrap();
+			let id = prior.map_or(delta, |prior| prior + delta + 1);
+			r.bytes().unwrap();
+			let status = match r.varint().unwrap() as usize {
+				0 => r.varint().unwrap(),
+				size => {
+					r.slice(size).unwrap();
+					0
+				}
+			};
+			objects.push((id, status));
+			prior = Some(id);
+		}
+		assert_eq!(objects, [(0, 0), (33, 0), (34, 0), (35, END_OF_GROUP)], "{version}");
+	}
+}
+
 /// - Empty finished timed group G with `finish_at(G, 3)` places `END_OF_TRACK` at (G+1, 0).
 /// - Ordinary `finish()` checks `range.end.object` on final group G before emitting `END_OF_TRACK`.
 #[kio::test]
