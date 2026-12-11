@@ -2114,11 +2114,11 @@ mod tests {
 	/// `server_name` is the SNI that selected the certificate, on an HTTP read and a
 	/// WebSocket alike, never the `Host` the client wrote; plain HTTP has no SNI, so it
 	/// reports none rather than the header. `host` carries the header on both, lowercased and
-	/// without its port. Real sockets, so time moves only on a manual clock.
+	/// without its port. Real sockets, so this runs on the wall clock.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn server_name_is_the_sni_never_the_host() {
-		let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+		kio::clock::host_time();
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}

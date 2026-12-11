@@ -1663,6 +1663,8 @@ link = "none"
 
 	#[tokio::test]
 	async fn revalidate_posts_against_the_internal_listener() {
+		// A real HTTP listener, so this runs on the wall clock.
+		kio::clock::host_time();
 		let sessions = moq_relay::session::Registry::new();
 		let mut request = moq_auth::Request::new("relay-1", moq_auth::Transport::Quic, "/demo/room");
 		request.id = "abc".into();

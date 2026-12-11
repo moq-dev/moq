@@ -139,7 +139,7 @@ pub struct Broadcaster {
 	renditions: renditions::Producer,
 	include: Option<include::Producer>,
 	/// The clock it was started on, so a manifest rendered on any thread stamps its publish time
-	/// on the same timeline as the presentation's anchor.
+	/// on that clock rather than on whichever one the rendering thread reads.
 	clock: kio::clock::Clock,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,

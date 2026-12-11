@@ -9,9 +9,8 @@ fn host_ignores_the_environment() {
 	let status = std::process::Command::new(
 		std::env::var_os("CARGO_BIN_EXE_moq-bench").expect("cargo sets CARGO_BIN_EXE_moq-bench"),
 	)
-	// The guards on the host clock are for tests, not the binaries they run.
+	// The guard on host timers is for tests, not the binaries they run.
 	.env_remove("KIO_DENY_HOST_TIMERS")
-	.env_remove("KIO_DENY_HOST_WALL")
 	.args(["host", "--pid", &std::process::id().to_string(), "--duration", "10ms"])
 	.arg("--output")
 	.arg(&output)
