@@ -6,8 +6,6 @@
 //! or record the peer sends counts as hearing from it, so a busy connection never probes. Only
 //! the idle timeout closes a quiet peer.
 
-use rand::{RngExt, rngs::StdRng};
-
 use crate::Duration;
 
 /// How many probe intervals the peer may go unheard before it counts as stale
@@ -28,8 +26,8 @@ pub(crate) fn stale_after(interval: Duration) -> Duration {
 /// How much earlier than the probe interval one connection probes
 ///
 /// A shared stall leaves every idle connection last hearing its peer at the same instant, so on
-/// a common interval their probes would fire in lockstep from then on. Each connection draws its
-/// own share once, and only ever probes early: the gap the idle timeout relies on already carries
+/// a common interval their probes would fire in lockstep from then on. Each connection takes its
+/// own share, and only ever probes early: the gap the idle timeout relies on already carries
 /// the round trip and the peer's max_ack_delay on top of the interval, whichever side probes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Jitter(u64);
@@ -40,8 +38,17 @@ impl Jitter {
 	/// The most taken off the interval, an eighth of it
 	const MAX: u64 = 1 << (Self::SHIFT - 3);
 
-	pub(crate) fn new(rng: &mut StdRng) -> Self {
-		Self(rng.random_range(0..=Self::MAX))
+	/// The share for the connection whose client chose `initial_dst_cid`
+	///
+	/// That CID is random and already on the wire, so hashing it spreads
+	/// connections without revealing anything or drawing from the connection's generator, whose
+	/// later draws pick the packet numbers it skips.
+	pub(crate) fn new(initial_dst_cid: &[u8]) -> Self {
+		// FNV-1a
+		let hash = initial_dst_cid.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+			(hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+		});
+		Self((hash >> 32) % (Self::MAX + 1))
 	}
 
 	/// When to probe a peer unheard for `interval`

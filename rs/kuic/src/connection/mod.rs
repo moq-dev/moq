@@ -333,7 +333,6 @@ impl<R: Route> Conn<R> {
 		};
 		#[cfg(not(test))]
 		let packet_number_filter = PacketNumberFilter::new(&mut rng);
-		let keep_alive_jitter = keep_alive::Jitter::new(&mut rng);
 		let mut this = Self {
 			route: R::state(),
 			grease_quic_bit,
@@ -379,7 +378,7 @@ impl<R: Route> Conn<R> {
 				Some(dur) => Some(Duration::from_millis(dur.0)),
 			},
 			ping_interval: config.limits.ping_interval,
-			keep_alive_jitter,
+			keep_alive_jitter: keep_alive::Jitter::new(&init_cid),
 			stale: false,
 			heard: now,
 			timers: TimerTable::default(),
