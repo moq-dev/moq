@@ -263,7 +263,6 @@ def run(action, plan):
     # Read-only static checks and package typechecks share no mutable outputs.
     # On CI, overlap package builds with them as well since workspace exports point to src/.
     readonly = [
-        lambda: command("python3", "sh/rs/stats-docs.py"),
         check_import_meta_env,
         lambda: command("python3", "sh/js/playwright.py"),
         lambda: command("bun", "js/common/deps.ts"),

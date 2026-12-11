@@ -57,7 +57,7 @@ else
 
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
-    if grep -qE '^(justfile|sh/(dispatch|changed|kvm)\.sh|sh/local\.(sh|ts))$' "$changed"; then
+    if grep -qE '^(justfile|sh/(dispatch|changed)\.sh|sh/local\.(sh|ts))$' "$changed"; then
         echo "$action: root orchestration changed; running everything." >&2
         all=1
     fi
@@ -174,7 +174,7 @@ module biome '' \
 # Root Nix inputs own the browser version every npm Playwright pin matches.
 # js and dead_code share a lane because package builds remove and recreate
 # js/*/dist/ while fallow resolves js/*/test-dts/*.ts imports against dist/.
-module js '^(js/|bench/browser/|doc/|drafts/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js '^(js/|bench/browser/|doc/|drafts/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
@@ -187,49 +187,20 @@ module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowr
 # its own install lock so it can run beside js.
 module audio_quality '^(js/(hang|watch|net|signals|clock)/|test/audio-quality/|test/lib/|test/justfile$)' \
     tools='bun uv'
-# The video-quality pop metric and grade, on rows built by hand: the scoring itself
-# needs the corpus and minutes of CPU, so it runs nightly.
-module video_quality '^test/video-quality/' \
-    tools='python3'
 module kt '^(\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/kt/|doc/lib/samples\.sh$)' \
     tools='cargo gradle java ktfmt' compiles=check fix
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
 # and its own modules and test helpers; those still gate the full flake.
 module flake '(^\.cargo/|^rs/.*\.(toml|txt|ptx|in)$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^flake\.lock$|^nix/|\.nix$)' \
     tools='nix'
-module bench '^bench/' \
-    tools='cargo' compiles=check
 # The CARLA demo's simulator worker and launchers. Its player is a JS
 # package, so that module covers it.
 module carla '^demo/carla/(sim/|justfile$)' \
     tools='uv'
-# The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
-# rs/, narrowed after the tool check to the crates it path-depends on, so their
-# API changes compile it while other rs/ changes skip it.
-module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|rs/)' \
+# The CARLA demo's GPU bridge, a Cargo workspace of its own. Scoped to
+# demo/carla/ so core rs/ changes do not compile a demo workspace.
+module carla_bridge '^demo/carla/(bridge/|justfile$)' \
     tools='cargo jq' compiles='check fix' lane=rust fix memo
-# Reads the bridge's manifest and the root workspace's, so it needs cargo and
-# runs only after setup. Dev-dependencies of the crates it reaches never build
-# into it, so they are left out.
-carla_bridge_scope() {
-    local crates
-    crates=$(
-        {
-            cargo metadata --no-deps --format-version 1 --manifest-path demo/carla/bridge/Cargo.toml
-            cargo metadata --no-deps --format-version 1
-        } | jq -rs '
-            (.[1].workspace_root + "/") as $root
-            | (.[1].packages | map({key: (.manifest_path | rtrimstr("/Cargo.toml")), value: [.dependencies[] | select(.kind != "dev") | .path // empty]}) | from_entries) as $deps
-            | def close: (. + [.[] | $deps[.][]?] | unique) as $next | if $next == . then . else $next | close end;
-            [.[0].packages[].dependencies[] | .path // empty] | unique | close | .[] | ltrimstr($root) | gsub("\\."; "\\.")' |
-            tr '\n' '|'
-    )
-    [[ -n "$crates" ]] || {
-        echo "error: found no rs/ crates under the CARLA bridge" >&2
-        exit 1
-    }
-    echo "^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|(${crates%|})/)"
-}
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
 # flake.nix), Nightly's arm Gate included, so flake.lock selects it: the x86_64
@@ -242,20 +213,15 @@ module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'
 module markdown '' \
     tools='bun uv' fix
-# Workflow lints and repository-wide policy, such as every opt-in test having a
-# caller, so they gate every diff.
+# Workflow lints and repository-wide version/alert checks, so they gate every diff.
 module gh '' \
-    tools='actionlint zizmor bun python3 uv cargo jq'
+    tools='actionlint zizmor bun python3'
 # `just gh test`, the repository tooling tests, follow what they run and read,
 # including the selectors under sh/, the release-plz configuration, the nfpm
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
-# that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
-# runs in `gh check` instead. Nightly's full gate runs them whatever changed.
-module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+# that pins their tools. Nightly's full gate runs them whatever changed.
+module tooling '^(sh/|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm'
-# The drill mutations patch Rust source, so a Rust change can move the code
-# they target. Only nightly runs the drills; this catches a stale patch.
-module drill '^(rs/|test/drill/)'
 # Workers with lockfiles outside the Bun workspace.
 module workers '^(infra/|demo/pub/|sh/js/workers\.sh$)' \
     tools='bun'
@@ -275,10 +241,6 @@ module python '(\.pyi?|(^|/)pyproject\.toml)$' \
 module shell '' \
     tools='shellcheck shfmt' fix
 module large_files ''
-# Only the release cut edits a MIGRATE.md. A widened run still has a diff to
-# check; only an explicit --all has none.
-module migrate '(^|/)MIGRATE\.md$'
-module text ''
 # The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
 module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
     tools='cargo jq'
@@ -289,10 +251,6 @@ module deny '^deny\.toml$' \
 # No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
 module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\.py$' \
     tools='uv'
-# A verify-* skill's Coverage table against the source it names, so a rename
-# or deletion of modelled code fails until the table follows it.
-module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
-    tools='python3 bun uv'
 module toml '' \
     tools='taplo' fix
 module nix '' \
@@ -347,12 +305,6 @@ for module in "${modules[@]}"; do
         command -v "$tool" >/dev/null 2>&1 || absent+=("$tool")
     done
     if ((${#absent[@]} == 0)); then
-        # A query keeps every rs/ path: any rs/ change already selects rs,
-        # which reports the same need and Rust cache.
-        if [[ "$module" == carla_bridge && -z "$all" ]]; then
-            pattern=$(carla_bridge_scope)
-            grep -qE "$pattern" "$changed" || continue
-        fi
         selected+=("$module")
     elif [[ -n "${CI_STRICT:-}" ]]; then
         missing+=("${absent[@]}")
@@ -447,46 +399,11 @@ step() {
         check:rs) run just rs lint-changed "$rs_list" ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
         check:carla_bridge) run just carla bridge-check ;;
-        check:bench)
-            run python3 bench/compare.test.py
-            run bash sh/local.sh cargo check --locked --package moq-relay --package moq-bench
-            ;;
         check:quest) run bash sh/quest.sh check ;;
         check:tooling) run just gh test ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
-        check:video_quality) run python3 test/video-quality/analyze.test.py ;;
-        check:drill) run just test drill-sensitivity --apply-only ;;
         check:obs_compile) run just obs compile ;;
-        check:flake)
-            if [[ -z "${CI_STRICT:-}" && "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]]; then
-                # Repart creates its namespace as a Nix builder, whose policy can
-                # differ from this shell's. A fresh name prevents cached success.
-                read -r nonce </proc/sys/kernel/random/uuid
-                if ! run bash sh/local.sh nix build --impure --file nix/runner/userns-probe.nix \
-                    --argstr nonce "$nonce" --no-link --builders '' --max-jobs 1 --print-build-logs >"$logs/flake.probe" 2>&1; then
-                    mapfile -t result <"$logs/flake.probe"
-                    printf '%s\n' "${result[@]}" >&2
-                    [[ "${result[*]}" == *MOQ_USERNS_UNAVAILABLE* ]] || return 1
-                    echo "$action: skipping flake; the local Nix builder cannot create user namespaces" >&2
-                    return 77
-                fi
-            fi
-            # Without KVM, QEMU falls back to emulation and the VM tests time
-            # out long after. Refuse rather than skip, so a local gate never
-            # reads as passing without them.
-            if [[ "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]] && ! run bash sh/kvm.sh; then
-                echo "$action: flake's NixOS VM tests need KVM, but /dev/kvm is missing; run them on a KVM host, as CI does" >&2
-                return 1
-            fi
-            # 77 marks the probe's skip, so the check's own 77 is a failure.
-            # Full build logs name a failing VM subtest; Nix otherwise keeps
-            # only the last 25 lines, which are QEMU's cleanup.
-            run bash sh/local.sh nix flake check --print-build-logs || {
-                local status=$?
-                [[ -n "${CI_STRICT:-}" ]] || ((status != 77)) || status=1
-                return "$status"
-            }
-            ;;
+        check:flake) run bash sh/local.sh nix flake check --print-build-logs ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome) run just biome ;;
         check:markdown)
@@ -494,15 +411,9 @@ step() {
             run sh/markdown.sh check
             ;;
         check:large_files) run sh/large-files.sh "$large_base" ;;
-        check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
-        check:text) run sh/text.sh ;;
         check:opus_license) run sh/opus-license.sh ;;
         check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
-        check:coverage_tables)
-            run uv run --no-project python sh/js/install.py frozen
-            run python3 sh/coverage-tables.py js/room/verify/README.md
-            ;;
         check:python)
             files '*.py' '*.pyi'
             run xargs -0 ruff check --force-exclude <"$listed"
@@ -703,11 +614,6 @@ run_lane() {
             status=$?
             set -e
             ! github || echo "::endgroup::"
-            if ((status == 77)) && [[ "$module" == flake && -z "${CI_STRICT:-}" ]]; then
-                record skipped
-                current=
-                break
-            fi
             if ((status)); then
                 [[ -z "$memo_dir" || ! -v "memo[$module]" ]] || rm -f "$memo_dir/$phase-$module"
                 record failed

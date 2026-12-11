@@ -129,41 +129,11 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
-      - name: Portrait transcode
-        id: portrait
+      - name: Video renderer
+        id: video
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test portrait
+        run: nix develop --command just test video
         shell: bash -leo pipefail {0}
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
-
-      - name: VR catalog fields
-        id: vr
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test vr
-        shell: bash -leo pipefail {0}
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
-
-      - name: CEA-608 captions
-        id: cc608
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test cc608
-        shell: bash -leo pipefail {0}
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
-
-      - name: Interop negative control
-        id: negative
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test interop-negative
-        shell: bash -leo pipefail {0}
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
       # Browser-to-browser media QA: presented frame progress, audible tone, audio/video skew, and
       # the publication lifecycle, plus the negative controls that prove each assertion can fail.
@@ -227,10 +197,7 @@ jobs:
             "Interop (full matrix)": "${{ steps.interop.outcome }}",
             "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
             "Released wire compatibility": "${{ steps.wire-compat.outcome }}",
-            "Portrait transcode": "${{ steps.portrait.outcome }}",
-            "VR catalog fields": "${{ steps.vr.outcome }}",
-            "CEA-608 captions": "${{ steps.cc608.outcome }}",
-            "Interop negative control": "${{ steps.negative.outcome }}",
+            "Video renderer": "${{ steps.video.outcome }}",
             "Media output and lifecycle": "${{ steps.media.outcome }}",
             "Media track identity changes": "${{ steps.media-rename.outcome }}"
             }

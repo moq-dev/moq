@@ -7,7 +7,10 @@ mkdir -p "$out"
 history=()
 # A packaging or collector failure may leave no history artifact in the newest run.
 # Search retained completed runs rather than silently discarding the older baseline.
-runs=$(gh run list --workflow nightly.yml --branch main --limit 45 --status completed --json databaseId --jq '.[].databaseId')
+runs=$(gh run list --workflow release-dry-run.yml --branch main --limit 45 --status completed --json databaseId --jq '.[].databaseId')
+if [[ -z "$runs" ]]; then
+    runs=$(gh run list --workflow nightly.yml --branch main --limit 45 --status completed --json databaseId --jq '.[].databaseId')
+fi
 while IFS= read -r prior; do
     [[ -n "$prior" ]] || continue
     artifact=$(gh api "repos/{owner}/{repo}/actions/runs/$prior/artifacts" --jq '.artifacts[] | select(.name == "nightly-size-history" and .expired == false) | .id')

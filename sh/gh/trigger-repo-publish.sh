@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Trigger the apt-repo and rpm-repo workflows for a given release tag, the
+# Trigger the pkg-repo (apt + rpm) workflow for a given release tag, the
 # moq.sh deploy for a moq-cli tag, and the winget submission for a moq-cli or
 # moq-relay tag.
 # Called from each per-binary release workflow after `gh release create`,
@@ -9,7 +9,7 @@
 #
 # Every dispatch names its ref: their credentials live in the `publish`
 # Environment, which admits `release` and the release tags but not `main`,
-# where a dispatch without --ref would run. apt and rpm run on `release`, which
+# where a dispatch without --ref would run. pkg-repo runs on `release`, which
 # serves every tag, including `moq-gst-v*`, which `publish` does not admit.
 #
 # Required env:
@@ -20,11 +20,8 @@ set -euo pipefail
 
 TAG="${TAG:?TAG must be set}"
 
-echo "Dispatching apt-repo.yml on release for tag $TAG..."
-gh workflow run apt-repo.yml --ref release -f "tag=$TAG"
-
-echo "Dispatching rpm-repo.yml on release for tag $TAG..."
-gh workflow run rpm-repo.yml --ref release -f "tag=$TAG"
+echo "Dispatching pkg-repo.yml on release for tag $TAG..."
+gh workflow run pkg-repo.yml --ref release -f "tag=$TAG"
 
 # moq.sh bakes in the newest moq-cli as its default version. Deploy from
 # `release`, which holds the installer that ships.

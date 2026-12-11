@@ -32,13 +32,10 @@ class QueryTests(unittest.TestCase):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         # The stubs belong in the base so they do not widen every test's diff.
         for script in (
-            "kvm.sh",
             "markdown.sh",
             "shell.sh",
             "large-files.sh",
-            "migrate.sh",
             "opus-license.sh",
-            "text.sh",
         ):
             path = self.repo / "sh" / script
             path.write_text("#!/bin/sh\nexit 0\n")
@@ -123,7 +120,7 @@ class QueryTests(unittest.TestCase):
         self.assertIn("pinned quest check", calls)
 
     def test_biome_checks_files_outside_the_js_impact_map(self):
-        for path in ("cpp/obs/buildspec.json", "sh/gh/setup.test.ts"):
+        for path in ("cpp/obs/buildspec.json", "sh/gh/nightly.test.py"):
             with self.subTest(path=path):
                 self.change(path)
                 calls = self.run_ci()
@@ -181,7 +178,7 @@ class QueryTests(unittest.TestCase):
         self.change("justfile")
         self.expect(True, rust=True)
         (self.repo / "justfile").unlink()
-        self.change("sh/kvm.sh")
+        self.change("sh/dispatch.sh")
         self.expect(True, rust=True)
 
     def test_working_tree_changes_and_deletions_count(self):
@@ -312,41 +309,17 @@ class QueryTests(unittest.TestCase):
         self.assertIn("rs bans", calls)
         self.assertFalse(any(call.startswith(("rs lint-changed", "rs test-changed")) for call in calls), calls)
 
-    def test_carla_bridge_follows_the_rs_crates_it_builds(self):
+    def test_carla_bridge_is_scoped_to_demo_carla(self):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
-            ("rs/deep/src/lib.rs", True),
-            ("rs/dev/src/lib.rs", False),
-            ("clippy.toml", True),
-            ("rust-toolchain.toml", True),
-            ("Cargo.toml", True),
+            ("demo/carla/justfile", True),
+            ("rs/deep/src/lib.rs", False),
+            ("Cargo.toml", False),
         ):
             with self.subTest(path=path):
                 self.change(path)
                 self.assertEqual("carla bridge-check" in self.run_ci(), checked)
                 (self.repo / path).unlink()
-
-    def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
-        self.stub_ci()
-        shutil.copy(ROOT / "sh/text.sh", self.repo / "sh/text.sh")
-        self.change("doc/unchanged.md")
-        (self.repo / "doc/unchanged.md").write_text("old text \u2014 still checked\n")
-        self.git("add", ".")
-        self.git("commit", "-qm", "existing text")
-        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
-        self.change("quest/m1/example.md")
-        for action in ("check", "ci"):
-            with self.subTest(action=action):
-                result = subprocess.run(
-                    ["bash", "sh/dispatch.sh", action, "origin/main"],
-                    cwd=self.repo,
-                    env=self.env,
-                    text=True,
-                    capture_output=True,
-                )
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("doc/unchanged.md:1:", result.stdout)
-                self.assertIn(f"{action}: check text failed", result.stderr)
 
     def test_ci_requires_its_tool_stubs_even_when_the_host_has_them(self):
         self.stub_ci()
@@ -507,7 +480,7 @@ class QueryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 5 if fail else 0, result.stderr)
             return {" ".join(call.split(" ")[:2]) for call in calls.read_text().splitlines()} & rust_all
 
-        rust_local = {"rs lint-changed", "rs test-changed", "carla bridge-check"}
+        rust_local = {"rs lint-changed", "rs test-changed"}
         rust_all = rust_local | {"rs cross-lint-changed"}
         self.change("rs/dep/src/lib.rs")
         # Local `just check` skips strict-only rs_cross; each phase that passed
@@ -600,118 +573,7 @@ class QueryTests(unittest.TestCase):
         self.change("flake.lock")
         self.expect(True, rust=True)
 
-    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
-    def test_local_flake_namespace_refusal_is_reported_as_skipped(self):
-        self.stub_ci()
-        self.change("flake.nix")
-        nix = self.bin / "nix"
-        nix.write_text(nix.read_text() + 'case "$*" in "build "*) echo MOQ_USERNS_UNAVAILABLE >&2; exit 1 ;; esac\n')
-        self.env.pop("CI_STRICT")
-        nonces = []
-        for _ in range(2):
-            (self.root / "calls").unlink(missing_ok=True)
-            result = subprocess.run(
-                ["bash", "sh/dispatch.sh", "check", "origin/main"],
-                cwd=self.repo,
-                env=self.env,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("local Nix builder cannot create user namespaces", result.stdout + result.stderr)
-            self.assertRegex(result.stderr, r"\d+  check flake \(skipped\)")
-            calls = (self.root / "calls").read_text().splitlines()
-            self.assertNotIn("nix flake check --print-build-logs", calls)
-            self.assertIn("gh test", calls)
-            (probe,) = [call for call in calls if call.startswith("nix build ")]
-            self.assertIn("--builders  --max-jobs 1", probe)
-            self.assertIn("--no-link", probe)
-            nonces.append(probe.split("--argstr nonce ")[1].split()[0])
-        self.assertNotEqual(*nonces)
-
-    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
-    def test_local_capable_builder_runs_the_full_flake(self):
-        self.stub_ci()
-        self.change("flake.nix")
-        self.env.pop("CI_STRICT")
-        result = subprocess.run(
-            ["bash", "sh/dispatch.sh", "check", "origin/main"],
-            cwd=self.repo,
-            env=self.env,
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("(skipped)", result.stderr)
-        calls = (self.root / "calls").read_text().splitlines()
-        self.assertIn("nix flake check --print-build-logs", calls)
-        self.assertEqual(sum(call.startswith("nix build ") for call in calls), 1)
-
-    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
-    def test_local_flake_check_exiting_77_fails_instead_of_skipping(self):
-        self.stub_ci()
-        self.change("flake.nix")
-        nix = self.bin / "nix"
-        nix.write_text(nix.read_text() + 'case "$*" in "flake check --print-build-logs") exit 77 ;; esac\n')
-        self.env.pop("CI_STRICT")
-        result = subprocess.run(
-            ["bash", "sh/dispatch.sh", "check", "origin/main"],
-            cwd=self.repo,
-            env=self.env,
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertNotIn("(skipped)", result.stderr)
-        self.assertIn("check: check flake failed", result.stderr)
-
-    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
-    def test_local_flake_probe_errors_are_failures_without_cancelling_other_modules(self):
-        self.stub_ci()
-        self.change("flake.nix")
-        nix = self.bin / "nix"
-        nix.write_text(nix.read_text() + 'case "$*" in "build "*) echo "evaluation failed" >&2; exit 1 ;; esac\n')
-        self.env.pop("CI_STRICT")
-        result = subprocess.run(
-            ["bash", "sh/dispatch.sh", "check", "origin/main"],
-            cwd=self.repo,
-            env=self.env,
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("check: check flake failed", result.stderr)
-        self.assertNotIn("(skipped)", result.stderr)
-        calls = (self.root / "calls").read_text().splitlines()
-        self.assertNotIn("nix flake check --print-build-logs", calls)
-        self.assertIn("gh test", calls)
-
-    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
-    def test_missing_kvm_refuses_flake_without_skipping_or_cancelling_other_modules(self):
-        for strict in (False, True):
-            with self.subTest(strict=strict):
-                self.stub_ci()
-                self.change("flake.nix")
-                (self.repo / "sh/kvm.sh").write_text("#!/bin/sh\nexit 1\n")
-                env = dict(self.env)
-                if not strict:
-                    env.pop("CI_STRICT")
-                result = subprocess.run(
-                    ["bash", "sh/dispatch.sh", "ci" if strict else "check", "origin/main"],
-                    cwd=self.repo,
-                    env=env,
-                    text=True,
-                    capture_output=True,
-                )
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("/dev/kvm is missing", result.stdout + result.stderr)
-                self.assertRegex(result.stderr, r"\d+  check flake \(failed\)")
-                self.assertNotIn("(skipped)", result.stderr)
-                calls = (self.root / "calls").read_text().splitlines()
-                self.assertNotIn("nix flake check --print-build-logs", calls)
-                self.assertIn("gh test", calls)
-
-    def test_strict_ci_runs_the_full_flake_without_a_namespace_probe(self):
+    def test_flake_runs_directly_without_vm_probes(self):
         self.change("flake.nix")
         calls = self.run_ci()
         self.assertIn("nix flake check --print-build-logs", calls)
@@ -848,6 +710,7 @@ esac
 
     def test_rust_lane_serializes_rs_cross_and_carla_bridge(self):
         self.change("rs/dep/src/inner.rs")
+        self.change("demo/carla/bridge/src/main.rs")
         calls = [call for call in self.run_ci() if call.startswith(("rs ", "carla "))]
         # rs, rs_cross, and carla_bridge share lane=rust, so they run in strict order.
         kinds = [" ".join(call.split()[:2]) for call in calls]

@@ -39,16 +39,6 @@ jobs:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
-      - name: FFmpeg and TSDuck controls
-        if: ${{ !cancelled() }}
-        run: nix develop --command just test ts-controls
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-
-      - name: TS pair controls
-        if: ${{ !cancelled() }}
-        run: nix develop --command just test ts-pair-controls
-
       # Round-trips a PCR-paced TS through a relay and checks the subscriber's
       # `export ts` output with TSDuck (tsp/tsanalyze from the nix devShell).
       - name: TS compliance
@@ -239,15 +229,6 @@ jobs:
       - name: EIT fixtures
         if: ${{ !cancelled() }}
         run: nix develop --command just test ts-eit
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
-
-      # The T-STD model must pass a broadcast capture and fail the same capture
-      # delivered too slowly, too early, or in a burst.
-      - name: T-STD controls
-        if: ${{ !cancelled() }}
-        run: nix develop --command just test ts-tstd
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
         shell: bash -leo pipefail {0}

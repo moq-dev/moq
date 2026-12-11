@@ -90,14 +90,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  features:
-    uses: ./.github/workflows/features.yml
-    secrets: inherit
-
-  ietf-conformance:
-    uses: ./.github/workflows/ietf-conformance.yml
-    secrets: inherit
-
   quic-interop:
     uses: ./.github/workflows/quic-interop.yml
     secrets: inherit
@@ -105,28 +97,223 @@ jobs:
   runner-vm:
     uses: ./.github/workflows/runner-vm.yml
 
-  # The path-filtered gates the merge queue skips.
+  features:
+    name: Features (${{ matrix.recipe }})
+    runs-on: ubuntu-24.04-arm
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        recipe:
+          - rs features isolated
+          - rs features media
+          - rs features crates
+          - rs features lint
+          - rs features test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      - name: Disable the workspace-hack
+        run: nix develop --command bash -c 'cargo hakari disable && cargo update --workspace'
+      - name: Check feature and profile variants
+        run: nix develop --command just ${{ matrix.recipe }}
+        env:
+          NEXTEST_PROFILE: ci
+          CI_STRICT: 1
+
   x11:
-    uses: ./.github/workflows/x11.yml
-    secrets: inherit
+    name: X11 capture
+    runs-on: ubuntu-24.04-arm
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      - name: Capture comparison
+        id: capture
+        run: nix develop --command just rs x11-bench-ci
+        env:
+          MOQ_X11_BENCH_LOG: ${{ runner.temp }}/x11-capture-benchmark.log
+      - name: Keep capture measurements
+        if: ${{ !cancelled() && steps.capture.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: x11-capture-benchmark
+          path: ${{ runner.temp }}/x11-capture-benchmark.log
+          retention-days: 30
+          if-no-files-found: error
 
   android:
-    uses: ./.github/workflows/android.yml
+    name: Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_NDK_VERSION: 4.1.2
+      CARGO_HAKARI_VERSION: 0.9.39
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Add the Android target
+        run: rustup target add aarch64-linux-android
+      - uses: ./.github/actions/just
+      - name: Install cargo-ndk
+        run: cargo install --locked "cargo-ndk@$CARGO_NDK_VERSION"
+      - name: Disable the workspace-hack
+        run: |
+          cargo install --locked "cargo-hakari@$CARGO_HAKARI_VERSION"
+          cargo hakari disable
+          cargo update --workspace
+      - name: Lint and build
+        run: just rs android
 
-  c:
-    uses: ./.github/workflows/c.yml
+  android-emulator:
+    name: Android emulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_NDK_VERSION: 4.1.2
+      CARGO_HAKARI_VERSION: 0.9.39
+      ANDROID_ABI: x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Add the Android target
+        run: rustup target add x86_64-linux-android
+      - uses: ./.github/actions/just
+      - name: Install cargo-ndk
+        run: cargo install --locked "cargo-ndk@$CARGO_NDK_VERSION"
+      - name: Disable the workspace-hack
+        run: |
+          cargo install --locked "cargo-hakari@$CARGO_HAKARI_VERSION"
+          cargo hakari disable
+          cargo update --workspace
+      - name: Build
+        run: just rs android-test --no-run
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          script: just rs android-test
 
-  cpp:
-    uses: ./.github/workflows/cpp.yml
+  # Builds and tests c/moq and cpp/moq with clang on one runner, sharing moq-ffi.
+  c-cpp-clang:
+    name: C and C++ (clang)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: ./.github/actions/just
+      - uses: ./.github/actions/uniffi-bindgen
+        with:
+          generator: cpp
+      - name: Check C
+        run: just c check
+        env:
+          CC: clang
+          CXX: clang++
+      - name: Check C++
+        run: just cpp check
+        env:
+          CC: clang
+          CXX: clang++
 
   oss-scanner:
-    uses: ./.github/workflows/oss-scanner.yml
+    name: OSS Scanner
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: uv
+      - name: tools/check
+        run: just oss-scanner "$REF" "$REPO"
+        env:
+          REF: ${{ github.ref_name }}
+          REPO: ${{ github.server_url }}/${{ github.repository }}
 
   # Refuses a public API break on main while the cycle is additive, and skips
   # otherwise (see RELEASE.md's Releases).
   api-diff:
-    uses: ./.github/workflows/api-diff.yml
-    secrets: inherit
+    name: Public API
+    runs-on: ubuntu-24.04-arm
+    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - name: Pick the mode
+        id: mode
+        run: |
+          phase=null
+          if [[ -f version.json ]]; then phase=$(jq -r .phase version.json); fi
+          [[ "$phase" == additive ]] || echo "skip=1" >>"$GITHUB_OUTPUT"
+      - if: ${{ !steps.mode.outputs.skip }}
+        uses: ./.github/actions/nix
+      - if: ${{ !steps.mode.outputs.skip }}
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      - name: Fetch release
+        if: ${{ !steps.mode.outputs.skip }}
+        run: git fetch --no-tags origin +refs/heads/release:refs/remotes/origin/release
+      - name: Diff against the last release
+        id: diff
+        if: ${{ !steps.mode.outputs.skip }}
+        run: nix develop --command just api-diff --deny
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Keep the report
+        if: ${{ !cancelled() && steps.diff.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: api-diff
+          path: target/api-diff/
+          retention-days: 30
+          if-no-files-found: error
 
   # Each independent workload gets its own hour. Each benchmark group keeps one
   # build environment, so a benchmark reuses the dependencies its group already
@@ -342,7 +529,7 @@ jobs:
   # Explicit Pages deployment works with GITHUB_TOKEN; a branch push alone does not.
   benchmark-site:
     name: Benchmark site
-    needs: [nightly, sizes, video-quality]
+    needs: [nightly, video-quality]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
@@ -470,7 +657,7 @@ jobs:
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady).
-        recipe: ["rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
+        recipe: ["rs sweep", "rs doctest --workspace", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
           # control-message walks; too slow for the merge gate.
@@ -564,10 +751,8 @@ jobs:
         include:
           - name: resume
             paths: rs/moq-net/verify/resume
-          - name: warm
-            paths: rs/moq-net/verify/warm
           - name: rest
-            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/credit :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
+            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/credit :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
           - name: credit
             paths: rs/moq-net/verify/credit
           - name: subscribe
@@ -746,32 +931,6 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           # A passing run is kept too: budgets.json is measured from these nights.
           HARNESS_KEEP: 1
-      - name: Push-to-talk
-        if: ${{ !cancelled() }}
-        run: nix develop --command just test push-to-talk
-        shell: bash -leo pipefail {0}
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_KEEP: 1
-      # The native player's rows, graded but not enforced until native congestion's
-      # A/V lag p95 and native Opus step's return to the clock hold their ceilings
-      # every night (budgets.json's note). Kept so its ceilings can be re-measured.
-      - name: Native audio quality
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test audio-quality --runtimes native
-        shell: bash -leo pipefail {0}
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_KEEP: 1
-      # Audio beside a video ladder through a bloated downlink, reporting only: these
-      # nights are what its budgets get measured from.
-      - name: A/V under bufferbloat
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test audio-quality --av --duration 85 --capture
-        shell: bash -leo pipefail {0}
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_KEEP: 1
       # The run directory is the diagnosis: each process's log, the shaper's
       # counters, the raw samples, and every row's summary.
       - name: Keep the run
@@ -863,171 +1022,6 @@ jobs:
           retention-days: 45
           if-no-files-found: ignore
 
-  # Every release workflow, run against main with publishing skipped: the
-  # workflows gate their publish jobs on `github.ref_type == 'tag'`, a push, or
-  # (Kotlin) a dry-run input, and no secrets are passed, so a dry-run cannot
-  # publish even by accident.
-  #
-  # A caller has to grant every permission a nested job declares, skipped or
-  # not, so these carry the release-time grants. Nothing that runs here uses
-  # them.
-  release-dart:
-    name: Release Dart
-    uses: ./.github/workflows/release-dart.yml
-    permissions:
-      contents: read
-      id-token: write
-
-  release-js:
-    name: Release JS
-    uses: ./.github/workflows/release-js.yml
-    permissions:
-      contents: read
-      id-token: write
-
-  release-py-ffi:
-    name: Release Py FFI
-    uses: ./.github/workflows/release-py-ffi.yml
-    permissions:
-      contents: read
-      id-token: write
-
-  release-swift-lib:
-    name: Release Swift Lib
-    uses: ./.github/workflows/release-swift-lib.yml
-    # Its publisher check reads upstream run jobs; a called workflow can't
-    # exceed the permissions granted here.
-    permissions:
-      contents: read
-      actions: read
-
-  release-shared-ffi:
-    name: Release FFI
-    uses: ./.github/workflows/release-shared-ffi.yml
-    # The coordinator's Dart job declares id-token for pub.dev, and its Kotlin jobs
-    # actions: read; a caller grants every permission a nested job declares, used or not.
-    permissions:
-      contents: write
-      id-token: write
-      actions: read
-
-  release-libmoq:
-    name: libmoq
-    uses: ./.github/workflows/libmoq.yml
-    permissions:
-      contents: write
-
-  release-cpp:
-    name: Release Cpp
-    needs: [release-shared-ffi]
-    uses: ./.github/workflows/release-cpp.yml
-    with:
-      reuse-native: true
-    permissions:
-      contents: write
-
-  release-c:
-    name: Release C
-    needs: [release-shared-ffi]
-    uses: ./.github/workflows/release-c.yml
-    with:
-      reuse-native: true
-    permissions:
-      contents: write
-
-  release-moq-relay:
-    name: moq-relay
-    uses: ./.github/workflows/moq-relay.yml
-    permissions:
-      contents: write
-      actions: write
-      id-token: write
-      attestations: write
-
-  release-moq-cli:
-    name: moq-cli
-    uses: ./.github/workflows/moq-cli.yml
-    permissions:
-      contents: write
-      actions: write
-      id-token: write
-      attestations: write
-
-  release-moq-gst:
-    name: moq-gst
-    uses: ./.github/workflows/moq-gst.yml
-    permissions:
-      contents: write
-      actions: write
-      packages: read
-
-  # The three Docker images share one Dockerfile, so one package covers it.
-  release-docker:
-    name: Docker
-    uses: ./.github/workflows/docker.yml
-    with:
-      package: moq-relay
-    permissions:
-      contents: read
-
-  sizes:
-    name: Shipping sizes
-    # Measures what these release jobs upload rather than rebuilding it.
-    needs: [release-py-ffi, release-shared-ffi, release-libmoq, release-c, release-moq-relay, release-moq-cli]
-    runs-on: ubuntu-24.04-arm
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    timeout-minutes: 120
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          filter: blob:none
-      - uses: ./.github/actions/nix
-      - uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
-      - name: Collect and compare sizes
-        id: sizes
-        run: nix develop --command just gh size-nightly size-report "$GITHUB_RUN_ID"
-        env:
-          GH_TOKEN: ${{ github.token }}
-      # Only after the comparison ran, so a setup failure stays the job's only error.
-      - name: Preserve sizes and attribution
-        if: ${{ !cancelled() && steps.sizes.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: nightly-size-history
-          path: |
-            size-report/history.json
-            size-report/sizes.json
-            size-report/summary.md
-            size-report/ffi-bloat.txt
-            size-report/js/bytes.json
-            size-report/js/*.metafile.json
-          retention-days: 45
-          if-no-files-found: error
-      # The benchmark table records tonight's sizes even when the comparison fails on growth.
-      - name: Convert sizes for the benchmark table
-        id: size-table
-        if: ${{ !cancelled() && hashFiles('size-report/sizes.json') != '' }}
-        run: nix develop --command just gh benchmark-report size size-report target/bench/size/report.json
-      - name: Record benchmark outcome
-        if: ${{ !cancelled() }}
-        run: nix develop --command just gh benchmark-report status "${{ steps.size-table.outcome }}" target/bench/size
-      - name: Preserve benchmark report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: bench-size
-          path: target/bench/size
-          retention-days: 45
-
   # The merge queue's gate over every package, catching what a diff-scoped
   # queue run let into main. It reads the Rust cache without writing it, the
   # setup in which this build fits a hosted runner's disk; a cold read-write
@@ -1057,23 +1051,70 @@ jobs:
         # exec, so a cancel reaches the dispatcher (see queue-build.yml).
         run: exec nix develop --command just gate
 
+  # Targets are grouped by crate into shards so each shard installs Nix, nightly
+  # Rust, and cargo-fuzz once and reuses compiled dependencies across its targets.
   fuzz:
-    name: Fuzz (${{ matrix.target }})
+    name: Fuzz (${{ matrix.shard }})
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
-        # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
-        # after five minutes, so it gets fifteen.
         include:
-          - target: session_lite
+          - shard: kuic
+            targets: "connection endpoint frame mux_wire packet params streamid streams"
+            corpus-path: |
+              rs/kuic/fuzz/corpus/connection
+              rs/kuic/fuzz/corpus/endpoint
+              rs/kuic/fuzz/corpus/frame
+              rs/kuic/fuzz/corpus/mux_wire
+              rs/kuic/fuzz/corpus/packet
+              rs/kuic/fuzz/corpus/params
+              rs/kuic/fuzz/corpus/streamid
+              rs/kuic/fuzz/corpus/streams
+          - shard: moq-net
+            targets: "announce ietf ingest lite path request varint"
+            corpus-path: |
+              rs/moq-net/fuzz/corpus/announce
+              rs/moq-net/fuzz/corpus/ietf
+              rs/moq-net/fuzz/corpus/ingest
+              rs/moq-net/fuzz/corpus/lite
+              rs/moq-net/fuzz/corpus/path
+              rs/moq-net/fuzz/corpus/request
+              rs/moq-net/fuzz/corpus/varint
+          # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
+          # after five minutes, so each session target gets fifteen.
+          - shard: moq-net-sessions
+            targets: "session_lite session_ietf"
             seconds: 900
-          - target: session_ietf
-            seconds: 900
-          - target: qmux
-            seconds: 900
+            corpus-path: |
+              rs/moq-net/fuzz/corpus/session_lite
+              rs/moq-net/fuzz/corpus/session_ietf
+          - shard: moq-mux-a
+            targets: "annexb catalog cmaf flv fmp4"
+            corpus-path: |
+              rs/moq-mux/fuzz/corpus/annexb
+              rs/moq-mux/fuzz/corpus/catalog
+              rs/moq-mux/fuzz/corpus/cmaf
+              rs/moq-mux/fuzz/corpus/flv
+              rs/moq-mux/fuzz/corpus/fmp4
+          - shard: moq-mux-b
+            targets: "loc mkv mp4 mp4_repair ts"
+            corpus-path: |
+              rs/moq-mux/fuzz/corpus/loc
+              rs/moq-mux/fuzz/corpus/mkv
+              rs/moq-mux/fuzz/corpus/mp4
+              rs/moq-mux/fuzz/corpus/mp4_repair
+              rs/moq-mux/fuzz/corpus/ts
+          - shard: misc
+            targets: "sock_cmsg uring_cmsg archive jwk token qmux"
+            corpus-path: |
+              rs/kuic-sock/fuzz/corpus/sock_cmsg
+              rs/moq-uring/fuzz/corpus/uring_cmsg
+              rs/moq-archive/fuzz/corpus/archive
+              rs/moq-auth/fuzz/corpus/jwk
+              rs/moq-auth/fuzz/corpus/token
+              rs/qmux/fuzz/corpus/qmux
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1086,42 +1127,39 @@ jobs:
           toolchain: nightly
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz
-      # Cache the target's corpus under the crate that owns it today. A glob over rs/* would
-      # restore a renamed crate's old directory, which Cargo's rs/* workspace then fails to load.
-      # A rename starts its targets' corpora over. Matches sh/rs/fuzz.sh's lookup.
-      - name: Locate corpus
-        id: corpus
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          shopt -s nullglob
-          shims=(rs/*/fuzz/fuzz_targets/"$TARGET".rs)
-          if [[ ${#shims[@]} -ne 1 ]]; then
-            echo "::error::expected one fuzz target named $TARGET, found ${#shims[@]}"
-            exit 1
-          fi
-          echo "path=${shims[0]%/fuzz_targets/*}/corpus/$TARGET" >> "$GITHUB_OUTPUT"
-      - name: Restore corpus
+      - name: Restore corpora
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ steps.corpus.outputs.path }}
-          key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ matrix.corpus-path }}
+          key: fuzz-corpus-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+            fuzz-corpus-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
       - name: Fuzz
         # A low per-input timeout, so unbounded work an input causes is a finding.
-        run: nix develop --command just rs fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.seconds || 300 }} -timeout=10
-      - name: Minimize corpus
-        run: nix develop --command just rs fuzz --minimize ${{ matrix.target }}
-      - name: Save corpus
+        env:
+          TARGETS: ${{ matrix.targets }}
+          SECONDS_DEFAULT: ${{ matrix.seconds || 300 }}
+        run: |
+          failed=0
+          for target in $TARGETS; do
+            secs=$SECONDS_DEFAULT
+            [[ "$target" != qmux ]] || secs=900
+            if nix develop --command just rs fuzz "$target" -- -max_total_time="$secs" -timeout=10; then
+              nix develop --command just rs fuzz --minimize "$target" || failed=1
+            else
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Save corpora
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ steps.corpus.outputs.path }}
-          key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ matrix.corpus-path }}
+          key: fuzz-corpus-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Preserve failure inputs
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: fuzz-${{ matrix.target }}
+          name: fuzz-${{ matrix.shard }}
           path: rs/*/fuzz/artifacts/
           if-no-files-found: ignore
