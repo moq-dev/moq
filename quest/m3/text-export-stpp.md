@@ -5,7 +5,7 @@
 The fMP4 and MP4 exporters write a `ttml` text rendition as an IMSC1 (`stpp`)
 track carrying each TTML document, so its styling survives the export.
 Once [text export](/quest/0.23/text-export.md) re-lands, they leave `ttml`
-out while Matroska, HLS/DASH, and the `moq export vtt` and `moq export subrip`
+out while Matroska, HLS, and the `moq export vtt` and `moq export subrip`
 sidecars convert it to WebVTT or SubRip cues.
 
 ## Plan

@@ -14,7 +14,7 @@ do:
 - libmoq's `MOQ_CONTAINER_FORMAT_MP4` (4, appended to `moq_container_format`),
   moq-ffi's `MoqContainerFormat::mp4`, and the Go wrapper's
   `media.Mp4ContainerFormat()` select `import::ContainerFormat::Mp4`, and the
-  Python, Swift, Kotlin, Dart, C, and C++ docs say so.
+  Python, Swift, Kotlin, C, and C++ docs say so.
 
 Non-goals: changing what the MP4 import publishes or refuses.
 
