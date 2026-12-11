@@ -79,7 +79,9 @@ class SelectionTest(unittest.TestCase):
             GITHUB_BASE_REF="missing",
             GITHUB_STEP_SUMMARY=str(summary),
         ):
+            # The merge queue's path: a local run hands js to quest.toml's tasks instead.
             env = dispatch_env(
+                GITHUB_ACTIONS="true",
                 PATH=f"{tools}:{os.environ['PATH']}",
                 ALLOW_HOST_TOOLCHAIN="1",
                 DEV_SHELL_QUEST=str(tools / "quest"),
@@ -207,6 +209,16 @@ class SelectionTest(unittest.TestCase):
         plan = selector.selection(selector.ROOT, ["doc/concept/audio-jitter/fixed.json"])
         self.assertIn("@moq/hang", plan["packages"])
         self.assertEqual(selector.unmapped(selector.ROOT, plan["inputs"]), [])
+
+    def test_units_run_exactly_the_named_packages(self):
+        # quest test passes the packages its cache missed, dependents already chosen.
+        plan = selector.selection(self.root, None, units=["@example/core"])
+        self.assertEqual(list(plan["packages"]), ["@example/core"])
+        self.assertFalse(plan["all"])
+        everything = [package["name"] for package in self.packages.values()]
+        self.assertTrue(selector.selection(self.root, None, units=everything)["all"])
+        with self.assertRaisesRegex(ValueError, "unknown workspace packages: @example/missing"):
+            selector.selection(self.root, None, units=["@example/missing"])
 
     def test_cycles_terminate(self):
         self.packages["js/core"]["dependencies"] = {"docs": "workspace:*"}

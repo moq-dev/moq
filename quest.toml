@@ -176,13 +176,13 @@ paths = [
   "**/.gitignore",
   "sh/js/biome.sh",
 ]
-inputs = ["package.json", "bun.lock", "sh/js/install.py"]
+inputs = ["**/bun.lock", "sh/js/install.py"]
 run = "just biome"
 
 [tests.markdown]
 tier = "pr"
-paths = ["**/*.md", "**/*.markdown", ".rumdl.toml", "**/.gitignore"]
-run = "git ls-files -z --cached --others --exclude-standard -- '*.md' '*.markdown' | xargs -0 rumdl check --quiet --"
+paths = ["**/*.md", "**/*.markdown", ".rumdl.toml", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh '*.md' '*.markdown' | xargs -0 -r rumdl check --quiet --"
 
 # Any file can be a script, which shfmt finds by shebang, so every file is an input.
 [tests.shell]
@@ -191,18 +191,18 @@ run = "sh/shell.sh check"
 
 [tests.toml]
 tier = "pr"
-paths = ["**/*.toml", "**/.gitignore"]
-run = "git ls-files -z --cached --others --exclude-standard -- '*.toml' | RUST_LOG=error xargs -0 taplo format --check"
+paths = ["**/*.toml", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh '*.toml' | RUST_LOG=error xargs -0 -r taplo format --check"
 
 [tests.nix]
 tier = "pr"
-paths = ["**/*.nix", "**/.gitignore"]
-run = "git ls-files -z --cached --others --exclude-standard -- '*.nix' | xargs -0 nixfmt --check"
+paths = ["**/*.nix", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh '*.nix' | xargs -0 -r nixfmt --check"
 
 [tests.justfile]
 tier = "pr"
-paths = ["justfile", "**/justfile", "**/.gitignore"]
-run = "git ls-files -z --cached --others --exclude-standard -- justfile '*/justfile' | xargs -0 -n1 just --fmt --check --justfile"
+paths = ["justfile", "**/justfile", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh justfile '*/justfile' | xargs -0 -r -n1 just --fmt --check --justfile"
 
 # Every repository tooling test (`just gh test`), over the dispatcher's tooling scope. A diff that
 # sh/gh/tooling-tests.py narrows to a few tests runs those directly instead.

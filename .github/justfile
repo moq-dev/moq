@@ -105,6 +105,7 @@ test changed="--all":
     job python3 sh/tlc.test.py
     job python3 sh/tla.test.py
     job python3 sh/dispatch-query.test.py
+    job python3 sh/quest-tasks.test.py
     job python3 sh/gh/test-inventory.test.py
     job python3 sh/gh/tooling-tests.test.py
     job bun test ./sh/gh/remeasure.test.ts
