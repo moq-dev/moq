@@ -29,8 +29,7 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 /// Start `moq import ts`, publishing `demo` from stdin to the relay at `url` and keeping the
 /// finished broadcast up for `linger` after EOF.
 fn import(url: &str, fingerprint: &str, linger: &str) -> Child {
-	let mut command =
-		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
+	let mut command = super::moq();
 	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
 	command.env_remove("KIO_DENY_HOST_WALL");

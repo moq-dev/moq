@@ -15,17 +15,17 @@ const BBB: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/s
 /// import then runs its decoder to EOF on the main thread.
 #[tokio::test]
 async fn a_listening_import_fits_a_one_mebibyte_main_stack() {
-	let moq = std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq");
 	// Windows already gives the main thread 1 MiB; elsewhere the limit comes from RLIMIT_STACK.
 	#[cfg(windows)]
-	let mut command = tokio::process::Command::new(moq);
+	let mut command = super::moq();
 	#[cfg(not(windows))]
 	let mut command = {
 		let mut command = tokio::process::Command::new("sh");
-		command.args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#]).arg(moq);
+		command.args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#]).arg(super::exe());
 		// Linux caps argv plus environment at a quarter of the stack limit (256 KiB here), which a
-		// dev shell's environment alone can exceed, so the child gets only PATH.
-		command.env_clear();
+		// dev shell's environment alone can exceed, so the child gets only PATH and the flag that
+		// makes it the CLI.
+		command.env_clear().env(super::EXEC, "1");
 		if let Some(path) = std::env::var_os("PATH") {
 			command.env("PATH", path);
 		}

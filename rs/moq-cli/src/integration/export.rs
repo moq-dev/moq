@@ -111,8 +111,7 @@ async fn relay() -> Relay {
 const LITE_07: &str = "moq-lite-07";
 
 fn moq(relay: &Relay, args: &[&str]) -> tokio::process::Command {
-	let mut command =
-		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
+	let mut command = super::moq();
 	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
 	command.env_remove("KIO_DENY_HOST_WALL");
@@ -1149,8 +1148,7 @@ async fn repair_refuses_a_locked_recording() {
 
 /// Run `moq repair mp4` on the file.
 async fn moq_repair(path: &std::path::Path) -> std::process::Output {
-	let output =
-		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"))
+	let output = super::moq()
 			.env_remove("KIO_DENY_HOST_TIMERS")
 			.env_remove("KIO_DENY_HOST_WALL")
 			.args(["repair", "mp4"])
