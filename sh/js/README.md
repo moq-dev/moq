@@ -32,11 +32,9 @@ continue to run. The `js/common` helpers' tests are the `@moq/common` package's 
 so they run when it is selected, and the selector's own tooling tests run with every package.
 The CI setup query still uses the common module map, without requiring a JS toolchain before setup.
 
-Every selected package's checks and builds run side by side, at most one per CPU: a
-workspace dependency resolves to its sources, so no build reads a `dist/` another writes,
-and the suite is admitted to the host once as a whole. Package tests run the same way in CI,
-but one suite at a time locally until
-[js-release-test-spawns](/quest/0.22.x/test-flakes-6/js-release-test-spawns.md) lands. Static checks overlap the builds; the API reports
+Every selected package's checks, builds and tests run at once: a workspace dependency
+resolves to its sources, so no build reads a `dist/` another writes, and the suite is
+admitted to the host once as a whole. Static checks overlap the builds; the API reports
 and Node load checks follow them.
 
 Two local caches skip work whose inputs are unchanged; the merge gate (`GITHUB_ACTIONS`)
