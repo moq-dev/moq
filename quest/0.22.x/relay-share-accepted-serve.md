@@ -10,7 +10,7 @@ Raised by the final review round of [moq-dev/moq#10666](https://github.com/moq-d
 
 - Route `Admitted::serve` through the `Incoming` trait (`rs/moq-relay/src/incoming.rs`), using `incoming::Accepted` (today behind `test-support`) as the bare-`Handshake` impl, and factor the post-admission tail of `start` into one helper both callers use.
 - Keep the differences explicit, not lost: `serve` also narrows by the handshake's SETUP role (an embedder may call `scope` before reading the SETUP), `start` applies `with_quic_limits` and drives through `R::drive` on its connection's runtime, and the two bound the SETUP reply with `until_deadline` vs a `select!` on `expired`.
-- The existing tests on both paths (`tests/integration/peer_link.rs`, the default-origin tests, `a_stalled_setup_reply_ends_at_the_drain_deadline`, and the relay's own accept tests) cover the shared tail; each must still fail with the origin clearing removed from the shared helper.
+- The existing tests on both paths ([moq-dev/moq#10666](https://github.com/moq-dev/moq/pull/10666)'s `tests/integration/peer_link.rs` and its stalled-SETUP and default-origin tests, plus the relay's own accept tests) keep passing, and the default-origin tests still fail with the origin clearing removed from the shared helper.
 
 Public API: none. Wire: none.
 
