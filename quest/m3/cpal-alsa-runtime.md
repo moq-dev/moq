@@ -43,6 +43,11 @@ Guidance:
   API, with `cpal` a dependency for macOS and Windows only. Cover what
   moq-audio takes from cpal today (devices, the default device, input and
   output streams with a period, sample formats), not a general audio API.
+  Move Linux system and per-application loopback capture
+  (`rs/moq-audio/src/capture/pipewire.rs`) off the `pipewire` crate onto
+  `kodecs-pipewire` as well, so `moq-audio` drops its direct `pipewire`
+  dependency and carries no load-time `libpipewire-0.3.so.0` dependency even
+  when the `pipewire` feature is enabled.
 - Host order: PipeWire (`kodecs-pipewire`), then ALSA (`kodecs-alsa`), so a
   modern Linux desktop keeps PipeWire's routing and device names, a
   headless or embedded host reaches kernel ALSA directly, and a
