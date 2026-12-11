@@ -5060,10 +5060,12 @@ test("lite-06: a datagram request failing behind the shared writer resets rather
 function legacyPublisher(version: Version) {
 	const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
 	const sent: Uint8Array[] = [];
+	const firstDatagram = Promise.withResolvers<void>();
 	Object.defineProperty(pair.server.datagrams, "writable", {
 		value: new WritableStream<Uint8Array>({
 			write(chunk) {
 				sent.push(chunk);
+				firstDatagram.resolve();
 			},
 		}),
 	});
@@ -5093,7 +5095,7 @@ function legacyPublisher(version: Version) {
 				new Subscribe({ id: 0n, broadcast: Path.from("test"), track: "events", priority }),
 				server,
 			);
-			for (let i = 0; i < 20 && sent.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+			await firstDatagram.promise;
 		},
 		close() {
 			for (const stream of streams) stream.close();
