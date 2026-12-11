@@ -2,8 +2,9 @@
 //! the packets the sender must receive and decrypt, against what the delivery costs
 //!
 //! Each workload runs on each seed twice, once as a sender does by default and once with the
-//! sender treating the peer as not supporting the extension, which then gets no ACK_FREQUENCY and
-//! stays on RFC 9000's ACK every other packet, as it did before the sender adapted. The gate runs
+//! sender treating the peer as not supporting the extension from the handshake on, which then gets
+//! no ACK_FREQUENCY and stays on RFC 9000's ACK every other packet, as every peer did before the
+//! sender adapted. The gate runs
 //! the short cases on one seed; `just rs quic-sim` runs the `#[ignore]`d sweeps, which report the
 //! means every PR measurement cites.
 
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 
 use super::*;
 
-/// The paths' bottleneck rate, 3 Mbit/s
+/// The usual bottleneck rate, 3 Mbit/s
 const RATE: u64 = 375_000;
 /// Media frames per second
 const FPS: u64 = 30;
@@ -66,12 +67,25 @@ struct Workload {
 	seed: u64,
 	/// One-way propagation delay
 	latency: Duration,
+	/// The bottleneck's rate in bytes per second
+	rate: u64,
 	/// The bottleneck queue in bytes, or `None` for no bottleneck
 	buffer: Option<u32>,
 	source: Source,
 	duration: Duration,
 	/// Whether the sender may send ACK_FREQUENCY
 	adaptive: bool,
+	/// The sender's congestion controller
+	congestion: Congestion,
+}
+
+/// A sender's congestion controller
+#[derive(Debug, Clone, Copy)]
+enum Congestion {
+	/// The default, BBR3
+	Bbr,
+	/// No Startup and no window, so the request adapts from the first packet
+	Unlimited,
 }
 
 /// What a run measured
@@ -111,12 +125,16 @@ fn run(workload: Workload) -> Measured {
 	server_config.transport.limits.max_streams = NonZeroU64::new(1 << 16);
 	let mut pair = Pair::new(Default::default(), server_config);
 	pair.latency = workload.latency;
-	let (client_ch, server_ch) = pair.connect();
-	if !workload.adaptive {
-		pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
+	let mut client = client_config();
+	if let Congestion::Unlimited = workload.congestion {
+		client.transport.congestion = Arc::new(congestion::Unlimited);
 	}
+	let (client_ch, server_ch) = match workload.adaptive {
+		true => pair.connect_with(client),
+		false => connect_without_ack_frequency(&mut pair, client),
+	};
 	if let Some(buffer) = workload.buffer {
-		pair.to_server.bottleneck = Some(Bottleneck::new(RATE, buffer, false));
+		pair.to_server.bottleneck = Some(Bottleneck::new(workload.rate, buffer, false));
 	}
 
 	let client_before = pair.client_conn_mut(client_ch).stats();
@@ -231,6 +249,24 @@ fn run(workload: Workload) -> Measured {
 	measured
 }
 
+/// Connects a client that treats the server as lacking the extension from the moment it learns
+/// the server's transport parameters, before it could send an ACK_FREQUENCY
+fn connect_without_ack_frequency(pair: &mut Pair, config: client::Config) -> (ConnectionHandle, ConnectionHandle) {
+	let client_ch = pair.begin_connect(config);
+	loop {
+		let now = pair.time;
+		pair.client.receive_only(now, pair.server.addr);
+		pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
+		if !pair.step() {
+			break;
+		}
+	}
+	let server_ch = pair.server.assert_accept();
+	pair.finish_connect(client_ch, server_ch);
+	pair.settle_pacing();
+	(client_ch, server_ch)
+}
+
 /// One seed's run each way
 struct Trial {
 	adaptive: Measured,
@@ -310,10 +346,12 @@ fn video(bdps: u32) -> Workload {
 	Workload {
 		seed: 1,
 		latency: Duration::from_millis(20),
+		rate: RATE,
 		buffer: Some(15_000 * bdps),
 		source: Source::VIDEO,
 		duration: Duration::from_secs(20),
 		adaptive: true,
+		congestion: Congestion::Bbr,
 	}
 }
 
@@ -335,12 +373,15 @@ fn video_halves_acks() {
 }
 
 /// 50 packets a second of audio over a 40 ms RTT, a packet every 20 ms, never draws more ACKs
-/// than RFC 9000's every other packet: a quarter-RTT delay of 10 ms would acknowledge each
+/// than RFC 9000's every other packet: a quarter-RTT delay of 10 ms would acknowledge each. BBR3
+/// holds so sparse a flow in Startup, which asks nothing, so a controller without one makes the
+/// request.
 #[test]
 fn sparse_audio_never_doubles_acks() {
 	let workload = Workload {
 		source: Source::AUDIO,
 		buffer: None,
+		congestion: Congestion::Unlimited,
 		..video(1)
 	};
 	for trial in compare("audio", workload, 1..=1) {
@@ -375,12 +416,24 @@ fn bulk_keeps_its_rate() {
 #[ignore = "nightly: just rs quic-sim"]
 fn sweep() {
 	const SEEDS: ops::RangeInclusive<u64> = 1..=5;
-	// 2 Mbit/s of video to a 50 Mbit/s path, as most viewers of a relay have
+	// A path far faster than the media, as most of a relay's viewers have, where it stays
+	// application-limited
 	let fast = Workload {
-		buffer: None,
+		rate: 6_250_000,
+		buffer: Some(1_000_000),
 		..video(1)
 	};
-	compare("video unconstrained", fast, SEEDS);
+	compare("video 50 Mbit/s", fast, SEEDS);
+	// Keyframes larger than the queue, so each loses packets
+	let bursty = Workload {
+		source: Source::Media {
+			bitrate: 250_000,
+			fps: FPS,
+			keyframe: 80_000,
+		},
+		..video(1)
+	};
+	compare("video 80 kB keyframes 1 BDP", bursty, SEEDS);
 	for bdps in [1, 4, 16] {
 		compare(&format!("video {bdps} BDP"), video(bdps), SEEDS);
 		let bulk = Workload {
@@ -403,4 +456,9 @@ fn sweep() {
 		..video(1)
 	};
 	compare("audio", audio, SEEDS);
+	let audio = Workload {
+		congestion: Congestion::Unlimited,
+		..audio
+	};
+	compare("audio without Startup", audio, SEEDS);
 }

@@ -353,3 +353,34 @@ fn migration_restores_startup_feedback() {
 	pair.server_conn_mut(server_ch).ping();
 	assert_eq!(thresholds(&received_ack_frequency(&mut pair, Pair::drive)), [(4, 3)]);
 }
+
+/// A late ACK that shows the path reorders past the packet threshold raises it, and the
+/// Reordering Threshold the peer is asked for with it, so the same reordering again elicits fewer
+/// ACKs
+#[test]
+fn spurious_loss_raises_reordering_threshold() {
+	let _guard = subscribe();
+	let scripts = Arc::new(Scripts::default());
+	let mut pair = pair_with(|_| {});
+	// Every packet in flight at once arrives at once, so the reordering takes time to unfold
+	pair.latency = Duration::from_millis(10);
+	let (client_ch, server_ch) = pair.connect_with(client_with(|transport| transport.congestion = scripts.clone()));
+	pair.drive();
+	let window = quarters(pair.client_conn_mut(client_ch), 4);
+	scripts.set(0, false, window);
+	assert_eq!(ping(&mut pair, client_ch), [(4, 3)]);
+
+	// Each round delivers a PING behind five later ones, which the late ACK shows only partly
+	// before the loss is declared, so the threshold climbs over two rounds
+	let round = |pair: &mut Pair| {
+		let before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+		let lost = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+		let sent = thresholds(&sent_ack_frequency(pair, |pair| overtake(pair, client_ch, &[3, 2])));
+		let acks = pair.server_conn_mut(server_ch).stats().frame_tx.acks - before;
+		let lost = pair.client_conn_mut(client_ch).stats().path.lost_packets - lost;
+		(sent, acks, lost)
+	};
+	assert_eq!(round(&mut pair), (vec![(4, 4)], 4, 1));
+	// Asked to wait out deeper reordering, the peer acknowledges the same round less often
+	assert_eq!(round(&mut pair), (vec![(4, 6)], 3, 1));
+}

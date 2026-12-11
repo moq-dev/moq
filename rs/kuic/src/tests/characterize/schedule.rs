@@ -26,8 +26,6 @@ fn assert_golden(pair: &mut Pair, golden: &str) {
 					line.push(format!("s{id}@{}+{}{fin}", s.offset, s.data.len()));
 				}
 				Frame::Datagram(d) => line.push(format!("d+{}", d.data.len())),
-				// Takes room from the stream frames beside it
-				Frame::AckFrequency(_) => line.push("af".to_owned()),
 				_ => {}
 			}
 		}
@@ -141,8 +139,7 @@ fn retransmit_behind_higher_priority() {
         s6@0+1424
         s6@1424+1422
         s6@2846+154!
-        af s2@0+1415
-        s2@1415+9
+        s2@0+1424
         ",
 	);
 }
@@ -199,11 +196,11 @@ fn retransmit_within_stream() {
         s2@7112+1422
         s2@8534+1422
         s2@9956+1422
-        af s2@1424+1413
-        s2@2837+9 s2@11378+1408
-        s2@12786+1422
-        s2@14208+1422
-        s2@15630+370
+        s2@1424+1422
+        s2@11378+1422
+        s2@12800+1422
+        s2@14222+1422
+        s2@15644+356
         ",
 	);
 }
