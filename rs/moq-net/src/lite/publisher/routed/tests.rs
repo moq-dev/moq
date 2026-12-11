@@ -844,6 +844,54 @@ fn a_claim_is_shown_no_broader_than_its_grant() {
 	assert_eq!(presented(origin.consume(), "a/b/c"), [("a/b/c".to_string(), 2)]);
 }
 
+/// A handle limited to exact `room` shows a lite-07 peer the claims that serve `room`, never one
+/// beneath it, though what it asks about and its grant stay the prefix `room`.
+#[test]
+fn an_exact_scope_shows_no_claim_beneath_its_paths() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _all = origin.announce("", origin::RouteInfo::new()).unwrap();
+	let _room = origin.announce("room", origin::RouteInfo::new()).unwrap();
+	let _private = origin.announce("room/private", origin::RouteInfo::new()).unwrap();
+	origin.route_node();
+	let exact = || origin.consume().scope_exact("", &[path("room")]).unwrap();
+	assert_eq!(presented(exact(), ""), [("".to_string(), 0), ("room".to_string(), 0)]);
+	// Asked for `room`, the claim of everything is shown there, one segment above it.
+	assert_eq!(
+		presented(exact(), "room"),
+		[("room".to_string(), 0), ("room".to_string(), 1)]
+	);
+	assert!(presented(exact(), "room/private").is_empty());
+	assert!(presented(exact(), "lobby").is_empty());
+	// Scoped to the prefix, the peer is shown the claim beneath it too.
+	let prefixed = origin.consume().scope("", &prefixes(&["room"])).unwrap();
+	assert_eq!(
+		presented(prefixed, "room"),
+		[
+			("room".to_string(), 0),
+			("room".to_string(), 1),
+			("room/private".to_string(), 0)
+		]
+	);
+}
+
+/// An exact mount shows the claim at its target at its point, never one beneath the target.
+#[test]
+fn an_exact_mount_shows_no_claim_beneath_its_target() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _target = origin.announce("t", origin::RouteInfo::new()).unwrap();
+	let _beneath = origin.announce("t/b", origin::RouteInfo::new()).unwrap();
+	origin.route_node();
+	let mounted = || {
+		(origin.mount_exact("m", "t").unwrap())
+			.scope("", &prefixes(&["m"]))
+			.unwrap()
+			.consume()
+	};
+	assert_eq!(presented(mounted(), "m"), [("m".to_string(), 0)]);
+	assert_eq!(presented(mounted(), ""), [("m".to_string(), 0)]);
+	assert!(presented(mounted(), "m/b").is_empty());
+}
+
 /// A mount names the claim beneath its point: filed at its grant beneath the target, it is
 /// shown at the same place beneath the mount point.
 #[test]

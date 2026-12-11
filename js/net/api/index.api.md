@@ -570,6 +570,7 @@ export namespace Origin {
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
 		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
+		scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Origin.Producer;
 		withPriority(priority: number): Origin.Producer;
 	}
 	export interface ProducerOptions {

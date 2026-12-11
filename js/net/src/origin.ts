@@ -55,10 +55,17 @@ class Scope {
 	readonly root: Path.Valid;
 	/** The absolute prefixes this handle reaches; unset for every path. */
 	readonly allowed?: Path.Prefixes;
+	/**
+	 * The absolute exact paths this handle is limited to within `allowed`: each reaches itself but
+	 * nothing beneath it, unless that is one of them too. Unset for no limit. Only local filtering:
+	 * what the handle asks its peer about stays `allowed`.
+	 */
+	readonly exact?: ReadonlySet<Path.Valid>;
 
-	constructor(root: Path.Valid, allowed?: Path.Prefixes) {
+	constructor(root: Path.Valid, allowed?: Path.Prefixes, exact?: ReadonlySet<Path.Valid>) {
 		this.root = root;
 		this.allowed = allowed;
+		this.exact = exact;
 	}
 
 	narrow(root: Path.Valid, prefixes: Path.Prefixes): Scope {
@@ -66,11 +73,42 @@ class Scope {
 		const rooted = prefixes.rooted(joined);
 		const allowed = this.allowed?.intersect(rooted) ?? rooted;
 		if (allowed.size === 0) throw new Error("origin scopes do not overlap");
-		return new Scope(joined, allowed);
+		return new Scope(joined, allowed, this.exact && this.#exactWithin(allowed, this.exact));
+	}
+
+	/** {@link narrow}, limited to exactly the root-relative `paths`. Mirrors rs/moq-net's `scope_exact`. */
+	narrowExact(root: Path.Valid, paths: Iterable<Path.Valid>): Scope {
+		const joined = Path.encode(Path.join(this.root, root));
+		const absolute = [...paths].map((path) => Path.encode(Path.join(joined, path)));
+		const rooted = new Path.Prefixes(absolute.map((path) => Path.Prefix.parse(path)));
+		const allowed = this.allowed?.intersect(rooted) ?? rooted;
+		return new Scope(joined, allowed, this.#exactWithin(allowed, absolute));
+	}
+
+	/** The `paths` within `allowed` that this scope's exact paths, if any, include. */
+	#exactWithin(allowed: Path.Prefixes, paths: Iterable<Path.Valid>): Set<Path.Valid> {
+		const exact = new Set<Path.Valid>();
+		for (const path of paths) {
+			if (allowed.matches(path) && (this.exact?.has(path) ?? true)) exact.add(path);
+		}
+		if (exact.size === 0) throw new Error("origin scopes do not overlap");
+		return exact;
 	}
 
 	matches(path: Path.Valid): boolean {
-		return this.allowed?.matches(path) ?? true;
+		return (this.allowed?.matches(path) ?? true) && this.admits(path);
+	}
+
+	/** Whether the absolute `path` itself survives the exact paths: one of them. */
+	admits(path: Path.Valid): boolean {
+		return this.exact?.has(path) ?? true;
+	}
+
+	/** Whether a route at the absolute `prefix` covers one of the exact paths: one at or beneath it. */
+	reaches(prefix: Path.Valid): boolean {
+		if (!this.exact) return true;
+		for (const exact of this.exact) if (Path.hasPrefix(prefix, exact)) return true;
+		return false;
 	}
 
 	/**
@@ -109,9 +147,13 @@ class Scope {
 		const rooted = new Path.Prefixes([Path.Prefix.parse(Path.encode(Path.join(this.root, prefix)))]);
 		if (!this.allowed) return rooted;
 		// A grant can still name a path the wire refuses, past its limits or ending in an escaped
-		// `/`; no session could ask about it.
+		// `/`; no session could ask about it. Nor is a member holding no exact path listed.
 		const listed = this.allowed.intersect(rooted).toArray();
-		return new Path.Prefixes(listed.filter((member) => Path.tryDecode(member.text) !== undefined));
+		return new Path.Prefixes(
+			listed.filter(
+				(member) => Path.tryDecode(member.text) !== undefined && this.reaches(member.text as Path.Valid),
+			),
+		);
 	}
 
 	/** The root-relative prefixes this scope asks its peer about: its own, already disjoint. */
@@ -144,15 +186,21 @@ class Scope {
 
 	/** Whether this scope allows everything beneath the root-relative `prefix`. */
 	covers(prefix: Path.Valid): boolean {
-		if (!this.allowed) return true;
+		// An exact path never reaches what lies beneath it.
+		return !this.exact && this.allows(prefix);
+	}
+
+	/** Whether this scope allows the root-relative `path` itself. */
+	allows(path: Path.Valid): boolean {
+		if (this === Scope.all) return true;
 		// A peer's prefix may fit the wire alone and overflow once joined: nothing allowed lies there.
-		const path = Path.tryJoin(this.root, prefix);
-		return path !== undefined && Path.check(path) === undefined && this.allowed.matches(path);
+		const joined = Path.tryJoin(this.root, path);
+		return joined !== undefined && Path.check(joined) === undefined && this.matches(joined);
 	}
 
 	/** Whether this scope allows anything beneath the absolute `prefix`. */
 	overlaps(prefix: Path.Valid): boolean {
-		return this.allowed?.overlaps(prefix) ?? true;
+		return (this.allowed?.overlaps(prefix) ?? true) && this.reaches(prefix);
 	}
 
 	/** The exact paths within this scope, relative to its root. */
@@ -177,14 +225,13 @@ class Scope {
 		if (!values || this === Scope.all) return values;
 		const out = new Map<Path.Valid, readonly Advertised[]>();
 		const covering: [Path.Valid, Advertised[]][] = [];
-		const allowed = this.allowed;
 		const rootDepth = Path.parts(this.root).length;
 		for (const [path, candidates] of values) {
 			const relative = Path.stripPrefix(this.root, path);
 			const above = relative === null || relative === Path.empty();
 			if (above && !Path.hasPrefix(path, this.root)) continue;
 			// A route serves the whole subtree it is filed at, so it may serve this scope when the two overlap.
-			if (allowed && !allowed.overlaps(path)) continue;
+			if (!this.overlaps(path)) continue;
 			const visible = candidates;
 			if (visible.length === 0) continue;
 			if (!above) {
@@ -1844,6 +1891,18 @@ export class Producer implements Table {
 	}
 
 	/**
+	 * Narrow this handle to exactly `paths` beneath `root`, presenting paths relative to that root:
+	 * each path itself, but nothing beneath it unless that is in `paths` too. As {@link scope}, but a
+	 * broadcast beneath one of the paths is neither published, read, nor discovered through the
+	 * result; what a session asks its peer about still names each path as a prefix. The result
+	 * borrows the origin; see {@link close}.
+	 */
+	scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Producer {
+		if (this.#borrowed?.closed) throw new Error("origin handle is closed");
+		return this.#derive(this.#scope.narrowExact(root, paths), this.#priority);
+	}
+
+	/**
 	 * Rank the link a session given this handle as its `consume` origin lands its routes
 	 * through: higher wins, and every handle starts at the neutral 0. An integer from -128 to 127.
 	 *
@@ -3090,7 +3149,7 @@ export class Consumer implements Reader {
 		let listed = this.#scope.listed(prefix);
 		// An exact listing asks what could serve the path itself, which a scope reaching only
 		// beneath it never lets this handle request: nothing to list or wait on.
-		if (reach === "above" && !this.#scope.covers(prefix)) listed = new Path.Prefixes();
+		if (reach === "above" && !this.#scope.allows(prefix)) listed = new Path.Prefixes();
 		void producer.closed.then(this.#state.watch(listed.toArray().map((member) => member.text as Path.Valid)));
 		void this.#runAnnounced(producer, listed, options?.hidden ?? false, reach);
 		const consumer = producer.consume();
@@ -3101,7 +3160,8 @@ export class Consumer implements Reader {
 
 	/** What one announcement listing presents of the table, by path or in full. */
 	#view(listed: Path.Prefixes, hidden: boolean, reach: Reach): ListingView {
-		const root = this.#scope.root;
+		const scope = this.#scope;
+		const root = scope.root;
 		// The members are disjoint, so at most one lies at or above a path: found among the path's
 		// own prefixes. Those beneath a path are a contiguous run of the sorted texts.
 		const heads = listed.toArray().map((member) => member.text as Path.Valid);
@@ -3128,10 +3188,12 @@ export class Consumer implements Reader {
 		// segment hidden beneath the member the path falls under hides it; a member beneath the path
 		// sees it whole.
 		const seen = (path: Path.Valid) => {
+			// A route beneath an exact path, and not one itself, serves nothing in scope.
+			if (!scope.reaches(path)) return false;
 			if (reach !== "beneath" && beneath(path)) return true;
 			if (reach === "above") return false;
 			const head = covering(path);
-			return head !== undefined && (hidden || !hiddenBelow(head, path));
+			return head !== undefined && scope.admits(path) && (hidden || !hiddenBelow(head, path));
 		};
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
