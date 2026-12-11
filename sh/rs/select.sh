@@ -32,8 +32,12 @@ select_packages() {
     # The root manifest and lockfile seed the crates their change reaches
     # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
     # diffed from (sh/dispatch.sh sets it). Without one, every crate.
-    local lock_seeds=
+    # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
+    # beside a crate, so a root manifest or lockfile change that selects none,
+    # such as a bump only the fuzz crates use, still selects every crate.
+    local lock_seeds='' lockfile=''
     if grep -qxE 'Cargo\.(toml|lock)' "$list"; then
+        lockfile=1
         if [[ -z "${CHANGED_BASE:-}" ]]; then
             echo ALL
             return
@@ -144,7 +148,10 @@ select_packages() {
 	' <<<"$edges")
     selected=$(printf '%s\n%s\n' "$selected" "$targets" | sed '/^$/d' | sort -u)
 
-    [[ -n "$selected" ]] || return 0
+    if [[ -z "$selected" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
 
     # Cargo's own package ids, not bare names: a workspace crate that is also
     # pulled from crates.io (kio) makes `--package kio` ambiguous, and cargo
@@ -156,7 +163,10 @@ select_packages() {
 		| select(.name as $name | $want | index($name) != null)
 		| "--package \(.id)"
 	' <<<"$metadata" | sort -u | tr '\n' ' ')
-    [[ -n "$pkg_flags" ]] || return 0
+    if [[ -z "$pkg_flags" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
     printf '%s\n%s\n' "$pkg_flags" "$(printf '%s\n' "$seeds" | tr '\n' ' ')"
 }
 

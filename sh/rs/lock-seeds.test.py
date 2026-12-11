@@ -34,8 +34,9 @@ def lock(*packages):
 def bumped(parsed, name):
     """`parsed` with `name`'s registry package given a new checksum, as a version bump would."""
     moved = copy.deepcopy(parsed)
-    (entry,) = [entry for entry in moved["package"] if entry["name"] == name and "source" in entry]
-    entry["checksum"] = "bumped"
+    for entry in moved["package"]:
+        if entry["name"] == name and "source" in entry:
+            entry["checksum"] = "bumped"
     return moved
 
 
@@ -96,6 +97,16 @@ class LockSeedsTest(unittest.TestCase):
             package("dep", source=f"{git}#bbbb"),
         )
         self.assertEqual(seeds.lock_seeds(old, new), {"app"})
+
+    def test_a_bare_entry_names_the_path_crate_beside_a_registry_one(self):
+        # A workspace crate also pulled from crates.io at the same version, as kio has been.
+        old = lock(
+            package("app", "kio 1.0.0", f"kio 1.0.0 ({REGISTRY})", source=None),
+            package("kio", "leaf", source=None),
+            package("kio"),
+            package("leaf"),
+        )
+        self.assertEqual(seeds.lock_seeds(old, bumped(old, "leaf")), {"kio"})
 
     def test_the_real_lockfile_follows_optional_features(self):
         # winit reaches moq-cli only through its optional `play` feature.

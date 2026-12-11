@@ -68,22 +68,6 @@ else
     fi
 fi
 
-# A flake.lock change that moves only inputs few modules read (sh/flake-inputs.py)
-# selects the modules naming those inputs in `flake=`, and drops out of the list
-# the patterns, rs, and js select from, so a quest bump checks quest alone.
-# Any other flake.lock change keeps flake.lock, and every module it selects.
-cat "$changed" >"$selecting"
-flake_moved=
-if [[ -z "$all" ]] && grep -qx 'flake\.lock' "$changed"; then
-    flake_moved=$(python3 sh/flake-inputs.py "$CHANGED_BASE")
-    # Only input names narrow it: `full`, or no output at all, keeps flake.lock.
-    if [[ "$flake_moved" == full || ! "$flake_moved" =~ ^[a-z-]+( [a-z-]+)*$ ]]; then
-        flake_moved=
-    else
-        grep -vx 'flake\.lock' "$changed" >"$selecting" || true
-    fi
-fi
-
 # The impact map: each module registers once, in the order its lane starts, so
 # the slowest come first. A module is in scope when a changed path matches its
 # pattern; an empty pattern is a repository-wide lint that runs on every diff.
@@ -103,8 +87,9 @@ fi
 #   fix             `just fix` runs it too; check and ci run every module.
 #   strict          Runs only under CI_STRICT (just ci / merge queue), unless
 #                   named explicitly in CHECK_MODULES; still selected by --query.
-#   flake='...'     The narrow flake.lock inputs (sh/flake-inputs.py) it reads,
-#                   which select it when a flake.lock change moves only those.
+#   flake='...'     The flake.lock root inputs it reads that few modules do,
+#                   which select it, and only the modules naming them, when a
+#                   flake.lock change moves only such inputs.
 #   memo            A local check or ci skips a phase of it that passed before
 #                   in this worktree when no file in the working tree, nor the
 #                   diff, its tools, or the environment, changed since (see
@@ -367,6 +352,25 @@ for word in ${CHECK_MODULES:-}; do
     fi
     if [[ "$word" == -* ]]; then skip[$name]=1; else only[$name]=1; fi
 done
+
+# A flake.lock change that moves only root inputs some module names in `flake=`
+# (sh/flake-inputs.py) selects those modules, and drops out of the list the
+# patterns, rs, and js select from, so a quest bump checks quest alone. Any
+# other flake.lock change keeps flake.lock, and every module it selects.
+cat "$changed" >"$selecting"
+flake_moved=
+if [[ -z "$all" ]] && grep -qx 'flake\.lock' "$changed"; then
+    flake_moved=$(python3 sh/flake-inputs.py "$CHANGED_BASE")
+    declare -A narrow=()
+    for each in "${flake[@]}"; do
+        for input in $each; do narrow[$input]=1; done
+    done
+    for input in $flake_moved; do
+        # `full`, which names no input, lands here too.
+        [[ -v "narrow[$input]" ]] || flake_moved=
+    done
+    [[ -z "$flake_moved" ]] || grep -vx 'flake\.lock' "$changed" >"$selecting" || true
+fi
 
 # True when the module reads a narrow flake.lock input the change moved.
 reads_moved_input() {
@@ -692,7 +696,8 @@ snapshot() (
 # whole working tree, not the files its pattern matches, since a phase reads
 # more than selects it (moq-net's unit tests run test/interop's scripts, which
 # import js/), and no list of those reads stays complete. Beside the tree: the
-# diff, which picks the crates a phase covers, its tools, and the environment.
+# diff and its base, which pick the crates a phase covers, its tools, and the
+# environment.
 # Every exported variable counts except the shell's, systemd's, `quest gate`'s,
 # and agent-harness per-run bookkeeping, the dispatcher's own CHECK_* controls,
 # NEXTEST_NO_FAIL_FAST, and the default/ci NEXTEST_PROFILE values (which only
@@ -706,7 +711,11 @@ memo_key() (
     phase=$1 module=$2 tree=$3
     {
         echo "$phase $module $tree ${all:+all}"
-        [[ -n "$all" ]] || cat "$changed"
+        # The base's lockfiles narrow the selection too, beyond the changed paths.
+        [[ -n "$all" ]] || {
+            echo "$CHANGED_BASE"
+            cat "$changed"
+        }
         grep -Ev '^declare -x ((PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"
         tool_identity "${list[@]}"

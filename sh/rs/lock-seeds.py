@@ -47,6 +47,10 @@ def resolver(index):
             # A git source's entry leaves off the `#<commit>` its package's source ends with.
             if (version is None or key[1] == version) and (source is None or (key[2] or "").split("#")[0] == source)
         ]
+        # A path package has no source to name, so an entry without one means it when a
+        # registry package shares its name and version.
+        if len(found) > 1 and source is None:
+            found = [key for key in found if key[2] is None]
         if len(found) != 1:
             raise ValueError(f"Cargo.lock entry {entry!r} matches {len(found)} packages")
         return found[0]

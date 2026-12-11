@@ -1,13 +1,13 @@
-"""Print the root flake inputs a flake.lock change moves, when only narrow ones move, else `full`.
+"""Print the root flake inputs a flake.lock change moves, or `full` when its shape changed.
 
 Usage: python3 sh/flake-inputs.py BASE
 
 Compares BASE's flake.lock with the working tree's. Each root input is compared by
 its whole resolved tree: its own lock and, recursively, every input it reads, with
 `follows` paths resolved, so a `quest` bump that also moves the nixpkgs moq follows
-from it moves `nixpkgs` too. Prints the moved inputs, space-separated, when every
-one is in NARROW; otherwise, or when the lockfile's shape changed, prints `full`,
-which keeps every module flake.lock selects.
+from it moves `nixpkgs` too. Prints the moved inputs, space-separated, or `full` when
+the lockfile's version or root inputs changed or BASE has none. sh/dispatch.sh
+narrows the selection only when every moved input is one a module names in `flake=`.
 """
 
 import json
@@ -16,10 +16,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-
-# Root inputs whose bump reaches only the modules that name them in sh/dispatch.sh
-# (`flake=`): the quest CLI, and swole's binary and Valgrind.
-NARROW = {"quest", "swole"}
 
 
 def resolve(lock, target):
@@ -60,14 +56,6 @@ def moved(old, new):
     return {name for name in before if tree(old, resolve(old, before[name])) != tree(new, resolve(new, after[name]))}
 
 
-def classify(old, new):
-    """The narrow inputs a change moves, space-separated, or `full`."""
-    inputs = moved(old, new)
-    if inputs is None or not inputs <= NARROW:
-        return "full"
-    return " ".join(sorted(inputs)) or "full"
-
-
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: python3 sh/flake-inputs.py BASE")
@@ -76,7 +64,8 @@ def main():
     if shown.returncode != 0 or not path.exists():
         print("full")
         return
-    print(classify(json.loads(shown.stdout), json.loads(path.read_text())))
+    inputs = moved(json.loads(shown.stdout), json.loads(path.read_text()))
+    print("full" if inputs is None else " ".join(sorted(inputs)))
 
 
 if __name__ == "__main__":

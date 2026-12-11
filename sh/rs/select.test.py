@@ -583,8 +583,9 @@ class SelectTest(unittest.TestCase):
         for path in ("Cargo.lock", "Cargo.toml"):
             with self.subTest(path=path):
                 self.assertEqual(self.selected_crates(path, lock_seeds=["moq-stats"]), source)
-        self.assertEqual(self.selected_crates("Cargo.lock", lock_seeds=[]), set())
-        for seeds in (["ALL"], None):
+        # The workspace's own lints run only beside a crate, so reaching none, or only the
+        # excluded fuzz crates, still runs everything.
+        for seeds in (["ALL"], None, [], FUZZ_CRATES[:1]):
             with self.subTest(seeds=seeds):
                 calls = self.selected("Cargo.lock", action="test", lock_seeds=seeds)
                 self.assertTrue(any(call.startswith("rs test --workspace ") for call in calls), calls)
