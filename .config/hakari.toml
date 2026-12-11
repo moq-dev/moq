@@ -21,18 +21,6 @@ platforms = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-pc-win
 # Write out exact versions rather than a semver range. (Defaults to false.)
 # exact-versions = true
 
-[traversal-excludes]
-workspace-members = [
-    "moq-mux-fuzz",
-    "moq-net-fuzz",
-    "kuic-fuzz",
-    "kuic-sock-fuzz",
-    "moq-uring-fuzz",
-    "qmux-fuzz",
-    "moq-auth-fuzz",
-    "moq-archive-fuzz",
-]
-
 [final-excludes]
 workspace-members = ["kio-macros"]
 # Keep native media dependencies out of unrelated test builds. Final excludes

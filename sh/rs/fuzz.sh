@@ -2,9 +2,10 @@
 # Coverage-guided fuzzing: sh/rs/fuzz.sh [--minimize] TARGET [ARGS...]
 #
 # TARGET names a file in some crate's fuzz/fuzz_targets/, such as moq-net's lite or
-# moq-mux's fmp4; names are unique across crates. ARGS pass to
-# `cargo fuzz run`, so `just rs fuzz lite -- -max_total_time=300` bounds a run.
-# See the README in each rs/<crate>/fuzz/.
+# moq-mux's fmp4; names are unique across crates, since fuzz/Cargo.toml builds them all
+# as one package. ARGS pass to `cargo fuzz run`, so
+# `just rs fuzz lite -- -max_total_time=300` bounds a run.
+# See fuzz/Cargo.toml and the README in each rs/<crate>/fuzz/.
 #
 # Seeds are regenerated first so the corpus follows the code rather than a
 # stale run, and libFuzzer writes what it discovers to the FIRST corpus
@@ -50,6 +51,15 @@ if [[ "$action" == run ]]; then
 fi
 mkdir -p "$dir"/corpus/"$target"
 
+# fuzz/ is its own workspace, so nothing building the root one compiles libFuzzer. Its
+# gitignored lockfile starts from the root's every time, so the crates under test resolve
+# as every other build pins them, but not the root's release profile, whose fat LTO drops
+# the sanitizer-coverage globals ASan references and whose stripping hides symbol names
+# from crash reports. It builds into the root's target directory rather than a second one
+# in fuzz/target. libFuzzer writes failure inputs to fuzz/artifacts/TARGET.
+cp Cargo.lock fuzz/Cargo.lock
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+
 # Nightly by PATH rather than by `cargo +nightly`: the dev shell puts a
 # Nix-provided cargo ahead of the rustup shim, so the `+` form is not
 # understood, and cargo-fuzz shells out to a bare `cargo` and `rustc` anyway.
@@ -61,13 +71,8 @@ export PATH="$sysroot/bin:$PATH"
 # Fail here before an overflow becomes a hard error on stable.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D recursion_depth_exceeding_limit"
 
-# Fat LTO drops sanitizer-coverage globals referenced by ASan. Keep symbol
-# names too, so sanitizer and libFuzzer reports identify the crashing code.
-export CARGO_PROFILE_RELEASE_LTO=false
-export CARGO_PROFILE_RELEASE_STRIP=none
-
 corpora=("$dir"/corpus/"$target")
 if [[ "$action" == run ]]; then
     corpora+=("$dir"/seeds/"$target")
 fi
-cargo fuzz "$action" --fuzz-dir "$dir" "$target" "${corpora[@]}" "$@"
+cargo fuzz "$action" --fuzz-dir fuzz "$target" "${corpora[@]}" "$@"

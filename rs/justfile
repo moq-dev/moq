@@ -9,12 +9,6 @@
 
 set working-directory := '..'
 
-# The `*-fuzz` crates are workspace members only so they share the root lockfile; libFuzzer
-# needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
-# that may compile it. Every `--workspace` below therefore carries this, as does
-# sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz --exclude moq-archive-fuzz"
-
 default:
     just check
 
@@ -203,7 +197,7 @@ no-async:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kixel-net -p moq-net --no-default-features --lib --tests
     [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net -p moq-net --no-default-features --no-deps
 
-# moq-net's `fuzz` module alone, as the fuzz crates build it: every other build
+# moq-net's `fuzz` module alone, as the fuzz harness builds it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
 net-fuzz:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features fuzz --lib
@@ -340,7 +334,7 @@ features *shards:
                 run just rs media-features --all
                 ;;
             crates)
-                run bash sh/local.sh cargo check --locked --workspace {{ no_fuzz }} --all-targets --no-default-features
+                run bash sh/local.sh cargo check --locked --workspace --all-targets --no-default-features
                 run bash sh/local.sh cargo check --locked -p moq-cli --no-default-features
                 run just rs test -p moq-cli --no-default-features --features capture -E 'test(capture_window)'
                 run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(capture_window)'
@@ -349,11 +343,11 @@ features *shards:
                 run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
                 ;;
             lint)
-                run bash sh/local.sh cargo clippy --locked --workspace {{ no_fuzz }} --all-targets --all-features -- -D warnings
-                run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace {{ no_fuzz }} --all-features --no-deps
+                run bash sh/local.sh cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+                run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace --all-features --no-deps
                 ;;
             test)
-                run bash sh/rs/nextest.sh cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --all-features
+                run bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
                 ;;
         esac
     done
@@ -593,7 +587,7 @@ audio-devices:
         just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
 
 # Needs nightly and cargo-fuzz; CI replays the corpus on stable through each
-# crate's own tests instead. See the README in each rs/<crate>/fuzz/.
+# crate's own tests instead. See fuzz/Cargo.toml and the README in each rs/<crate>/fuzz/.
 
 # Fuzz a target of any rs/<crate>/fuzz/ by name: `just rs fuzz lite -- -max_total_time=300`.
 # `just rs fuzz --minimize lite` shrinks its corpus instead.

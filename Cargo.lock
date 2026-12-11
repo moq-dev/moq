@@ -3775,14 +3775,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kuic-fuzz"
-version = "0.0.0"
-dependencies = [
- "kuic",
- "libfuzzer-sys",
-]
-
-[[package]]
 name = "kuic-sock"
 version = "0.1.0"
 dependencies = [
@@ -3801,14 +3793,6 @@ dependencies = [
  "tracing-test",
  "windows-sys 0.61.2",
  "workspace-hack",
-]
-
-[[package]]
-name = "kuic-sock-fuzz"
-version = "0.0.0"
-dependencies = [
- "kuic-sock",
- "libfuzzer-sys",
 ]
 
 [[package]]
@@ -3850,16 +3834,6 @@ checksum = "095f778be28b50af4c32887b31c8cc1911c8cd3cb3d51529232f17434cb90c20"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
-]
-
-[[package]]
-name = "libfuzzer-sys"
-version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
-dependencies = [
- "arbitrary",
- "cc",
 ]
 
 [[package]]
@@ -4187,14 +4161,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-archive-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-archive",
-]
-
-[[package]]
 name = "moq-audio"
 version = "0.22.0"
 dependencies = [
@@ -4275,14 +4241,6 @@ dependencies = [
  "url",
  "wiremock",
  "workspace-hack",
-]
-
-[[package]]
-name = "moq-auth-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-auth",
 ]
 
 [[package]]
@@ -4607,14 +4565,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-mux-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-mux",
-]
-
-[[package]]
 name = "moq-net"
 version = "0.22.0"
 dependencies = [
@@ -4641,14 +4591,6 @@ dependencies = [
  "tracing",
  "url",
  "workspace-hack",
-]
-
-[[package]]
-name = "moq-net-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-net",
 ]
 
 [[package]]
@@ -4983,14 +4925,6 @@ dependencies = [
  "url",
  "web-transport-proto 0.7.0",
  "workspace-hack",
-]
-
-[[package]]
-name = "moq-uring-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-uring",
 ]
 
 [[package]]
@@ -6581,14 +6515,6 @@ dependencies = [
  "tracing",
  "web-transport-trait",
  "workspace-hack",
-]
-
-[[package]]
-name = "qmux-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "qmux 0.8.0",
 ]
 
 [[package]]

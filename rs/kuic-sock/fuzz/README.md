@@ -47,12 +47,12 @@ would split a coalesced receive into empty datagrams forever.
 
 ## When something fails
 
-libFuzzer writes the input to `artifacts/sock_cmsg/crash-<hash>` and prints the `cargo fuzz`
+libFuzzer writes the input to `fuzz/artifacts/sock_cmsg/crash-<hash>` and prints the `cargo fuzz`
 command to reproduce it. Fix the bug, then commit the input:
 
 ```bash
 mkdir -p rs/kuic-sock/fuzz/regressions/sock_cmsg
-cp rs/kuic-sock/fuzz/artifacts/sock_cmsg/crash-<hash> rs/kuic-sock/fuzz/regressions/sock_cmsg/
+cp fuzz/artifacts/sock_cmsg/crash-<hash> rs/kuic-sock/fuzz/regressions/sock_cmsg/
 ```
 
 `udp::fuzz::tests::regressions` replays everything under `regressions/<target>/` as part
