@@ -9,7 +9,7 @@
 Decided 2026-12-01 (maintainer, cross-repo release model, [kixel-ai/quest#1154](https://github.com/kixel-ai/quest/pull/1154)):
 
 - ✅ Aim the release checks at about 20 minutes on self-hosted runners with aggressive caching, without a hard limit (rejected: a hard 20-minute gate; running the full nightly unchanged). The maintainer, on backports: "CI shouldn't take longer than 20".
-- ✅ Keep slow signal-only work (mutants, miri, fuzz, benches, long measurements) out of the release checks, in the weekly tier.
+- ✅ Keep slow signal-only work (miri, fuzz, benches, long measurements) out of the release checks, in the weekly tier.
 - ✅ Drop x86_64 macOS from CI, the release checks, and release artifacts ([drop x86_64 macOS](https://github.com/moq-dev/moq/pull/10302)).
 
 Carried from 2026-11-30 (maintainer, [kixel-ai/quest#1150](https://github.com/kixel-ai/quest/pull/1150)): the Windows PC takes public release candidates' Windows legs, and macOS release legs stay on hosted runners.
