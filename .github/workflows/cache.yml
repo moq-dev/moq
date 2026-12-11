@@ -1,6 +1,8 @@
 name: Cache
 
-# Publish dev shells and the packages Smoke and deploys pin independently of the landing worker's local caches.
+# Publish the packages Smoke and deploys pin independently of the landing worker's local caches.
+# Every push builds the crates they contain, so it runs on each; the dev shells that Cache warm
+# publishes change rarely, so they have their own workflow.
 permissions:
   contents: read
 
@@ -10,64 +12,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  # Warm publishes the dev shell and @moq/libav, which most pushes leave unchanged, so it
-  # runs only for a push that touched their inputs (or a dispatch). Runtime has no such
-  # gate: every push changes the crates it builds, and `just gh cache-rev` pins its closures.
-  changes:
-    name: Changes
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      warm: ${{ steps.warm.outputs.warm }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/just
-      - name: Did the push change what warm publishes?
-        id: warm
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          BEFORE: ${{ github.event.before }}
-          SHA: ${{ github.sha }}
-        run: just gh cache-warm
-
-  warm:
-    name: Warm (${{ matrix.runner }})
-    needs: changes
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.warm == 'true'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    environment: cache-write
-    # One active and one pending run per runner: rapid pushes stop queueing a whole
-    # matrix each on the five macOS runners GitHub allows at once. A pending run is
-    # replaced, never the active one, so a cold macOS upload is not starved on busy
-    # `main`; the newest push's warm builds the newest inputs anyway.
-    concurrency:
-      group: cache-warm-${{ matrix.runner }}-${{ github.ref }}
-      cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/nix
-      - uses: ./.github/actions/just
-      - name: Cache the dev shell and @moq/libav
-        env:
-          NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.NIX_B2_CI_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.NIX_B2_CI_SECRET_ACCESS_KEY }}
-        run: just gh cache
-
   runtime:
     name: Runtime (ubuntu-24.04)
     if: github.ref == 'refs/heads/main'
