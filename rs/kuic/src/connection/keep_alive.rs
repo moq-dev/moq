@@ -6,6 +6,8 @@
 //! or record the peer sends counts as hearing from it, so a busy connection never probes. Only
 //! the idle timeout closes a quiet peer.
 
+use rand::{RngExt, rngs::StdRng};
+
 use crate::Duration;
 
 /// How many probe intervals the peer may go unheard before it counts as stale
@@ -21,4 +23,29 @@ pub(crate) const MUX_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the peer may go unheard before it counts as stale, probing every `interval`
 pub(crate) fn stale_after(interval: Duration) -> Duration {
 	interval.saturating_mul(STALE_INTERVALS)
+}
+
+/// How much earlier than the probe interval one connection probes
+///
+/// A shared stall leaves every idle connection last hearing its peer at the same instant, so on
+/// a common interval their probes would fire in lockstep from then on. Each connection draws its
+/// own share once, and only ever probes early: the gap the idle timeout relies on already carries
+/// the round trip and the peer's max_ack_delay on top of the interval, whichever side probes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Jitter(u32);
+
+impl Jitter {
+	/// The finest step, as a share of the interval
+	const SCALE: u32 = 1 << 16;
+	/// The most taken off the interval, an eighth of it
+	const MAX: u32 = Self::SCALE / 8;
+
+	pub(crate) fn new(rng: &mut StdRng) -> Self {
+		Self(rng.random_range(0..=Self::MAX))
+	}
+
+	/// When to probe a peer unheard for `interval`
+	pub(crate) fn probe_after(self, interval: Duration) -> Duration {
+		interval - interval / Self::SCALE * self.0
+	}
 }

@@ -239,6 +239,8 @@ pub(crate) struct Conn<R: Route> {
 	idle_timeout: Option<Duration>,
 	/// The configured PING interval, from [`Limits::ping_interval`]; see [`Self::probe_interval`]
 	ping_interval: Option<Duration>,
+	/// How much earlier than [`Self::probe_interval`] this connection probes
+	keep_alive_jitter: keep_alive::Jitter,
 	/// The peer went unheard for [`keep_alive::stale_after`] the probe interval
 	stale: bool,
 	/// When the peer was last heard: the latest authenticated packet
@@ -331,6 +333,7 @@ impl<R: Route> Conn<R> {
 		};
 		#[cfg(not(test))]
 		let packet_number_filter = PacketNumberFilter::new(&mut rng);
+		let keep_alive_jitter = keep_alive::Jitter::new(&mut rng);
 		let mut this = Self {
 			route: R::state(),
 			grease_quic_bit,
@@ -376,6 +379,7 @@ impl<R: Route> Conn<R> {
 				Some(dur) => Some(Duration::from_millis(dur.0)),
 			},
 			ping_interval: config.limits.ping_interval,
+			keep_alive_jitter,
 			stale: false,
 			heard: now,
 			timers: TimerTable::default(),
@@ -2710,9 +2714,10 @@ impl<R: Route> Conn<R> {
 			return;
 		};
 		let heard = self.heard;
+		let after = self.keep_alive_jitter.probe_after(interval);
 		self.paths.for_each_mut(|p| {
 			// A deadline too far out to represent never fires.
-			match p.route.heard(heard).checked_add(interval).filter(|_| p.is_open()) {
+			match p.route.heard(heard).checked_add(after).filter(|_| p.is_open()) {
 				Some(at) => p.timers.set(PathTimer::KeepAlive, at),
 				None => p.timers.stop(PathTimer::KeepAlive),
 			}
@@ -2730,7 +2735,10 @@ impl<R: Route> Conn<R> {
 	/// so this bounds the gap between probes: a path that heals is heard within an interval, even
 	/// with the congestion window full.
 	fn probe(&mut self, now: Instant, path: R::Path) {
-		let Some(after) = self.probe_interval() else {
+		let Some(after) = self
+			.probe_interval()
+			.map(|interval| self.keep_alive_jitter.probe_after(interval))
+		else {
 			return;
 		};
 		let sent = self.paths[path].spaces[SpaceId::Data].time_of_last_ack_eliciting_packet;
