@@ -23,7 +23,7 @@ Implementation steps:
 2. **Refactor if the prototype wins**:
    - Move `rs/moq-cli`'s implementation into `rs/moq-cli/src/lib.rs` (marked `#[doc(hidden)]`, `doc = false`, `test = false`) with a thin `src/main.rs` (`test = false`) calling `moq_cli::run()`.
    - Move `moq-cli`'s unit tests into `rs/moq-cli/tests/` (grouped into the existing integration binary or one `tests/unit.rs` harness so Cargo links one test binary against the single compiled `rlib` instead of recompiling all 28.8k LOC with `cfg(test)`).
-   - Update `rs/Cargo.nix` (`just rs cargo-nix`), `rs/justfile`'s `play` recipe (`--bins` -> `--test <unit-target>` so `moq-cli`'s `play` unit tests still run), and `rs/justfile:150` (`windows-test` `devices::tests::video_enumeration_after_wasapi` target flag).
+   - Update `rs/Cargo.nix` (`just rs cargo-nix`), `rs/justfile`'s `play` recipe (`--bins` -> `--test <unit-target>` so `moq-cli`'s `play` unit tests still run), `rs/justfile:150` (`windows-test` `devices::tests::video_enumeration_after_wasapi` target flag), and `sh/gh/nightly.sh:131` (which selects `--bin moq` to run `benchmark_stream_import` from `rs/moq-cli/src/publish.rs` and record its JUnit entry).
 3. **Verify**: confirm identical unit + integration test counts across default, `play,openh264`, and `capture` features, confirm `just api-diff --deny` passes cleanly, and record before/after `cargo-timings` unit-seconds and wall time in `## Validation`.
 
 Public API: none (`moq-cli` remains a binary crate with no public Rust library API). Wire: none.
@@ -31,4 +31,4 @@ Public API: none (`moq-cli` remains a binary crate with no public Rust library A
 ## Related
 
 - [Cut development and merge-queue CPU 10x](/quest/0.22.0/dev-cpu/README.md) - parent epic
-- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - companion `0.23` split of `moq-net` into `moq-model` + `moq-lite` + `moq-ietf` + `moq-wire`
+- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - companion `0.23` split of `moq-net` into `moq-net` + `moq-wire-lite` + `moq-wire-ietf` + `moq-wire`
