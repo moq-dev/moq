@@ -42,9 +42,9 @@ The maintainer's reasoning, to keep in view:
   its own last hop.
 - The right order may depend on the maximum latency.
 
-The starting hypothesis to measure mirrors
-[Buffered playback subscribes in ascending order](/quest/m3/buffered-ascending.md):
-an export with a nonzero playout delay (`Delay::min`) wants its window from
+The starting hypothesis to measure mirrors buffered `<moq-watch>` playback,
+which subscribes Ascending with a nonzero lookahead (`mediaOrder` in
+`js/watch/src/media.ts`): an export with a nonzero playout delay (`Delay::min`) wants its window from
 the start, and goes Ascending; one that chases the live edge stays
 Descending.
 
