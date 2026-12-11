@@ -100,7 +100,10 @@ async fn relay() -> Relay {
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	// The unit tests sharing this process raise SIGINT and SIGTERM, which must not stop it.
-	let relay = moq_relay::Relay::load(config).await.expect("test relay").with_signals(false);
+	let relay = moq_relay::Relay::load(config)
+		.await
+		.expect("test relay")
+		.with_signals(false);
 	let url = format!("https://{}/", relay.quic_addr().expect("QUIC address"));
 	let ready = relay.ready();
 	let origin = relay.cluster().origin.consume();
