@@ -64,18 +64,9 @@ class SelectTest(unittest.TestCase):
     def test_the_workspace_never_resolves_libfuzzer(self):
         # libFuzzer needs nightly and sanitizer flags, so the harness lives in fuzz/'s own
         # workspace and every `--workspace` build here stays on stable.
-        metadata = json.loads(
-            subprocess.run(
-                ["cargo", "metadata", "--locked", "--format-version", "1"],
-                cwd=ROOT,
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-        )
-        names = {package["name"] for package in metadata["packages"]}
-        self.assertIn("moq-net", names)
-        self.assertNotIn("libfuzzer-sys", names)
+        lock = (ROOT / "Cargo.lock").read_text()
+        self.assertIn('name = "moq-net"', lock)
+        self.assertNotIn('name = "libfuzzer-sys"', lock)
 
     # CI runs target lints before its test build.
     def selected(self, *paths, action="lint", github_actions=False, strict=False):

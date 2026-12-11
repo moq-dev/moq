@@ -58,6 +58,8 @@ lint *args:
         [ "$rc" -eq 1 ] || { echo "error: a write to the process environment: pass the value down, or run a test in a child with test_env::Env" >&2; exit 1; }
     ) & pids+=($!)
     run cargo fmt --all --check & pids+=($!)
+    # The fuzz/ harness is its own workspace, so `--all` misses its shims.
+    run rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs & pids+=($!)
     # Rustdoc is never shared across checkouts by the build cache, so only
     # `just ci` (CI_STRICT), which the merge queue runs, builds the docs.
     if [[ -n "${CI_STRICT:-}" ]]; then
@@ -197,7 +199,7 @@ no-async:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kixel-net -p moq-net --no-default-features --lib --tests
     [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net -p moq-net --no-default-features --no-deps
 
-# moq-net's `fuzz` module alone, as the fuzz harness builds it: every other build
+# moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
 net-fuzz:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features fuzz --lib
@@ -589,7 +591,7 @@ audio-devices:
 # Needs nightly and cargo-fuzz; CI replays the corpus on stable through each
 # crate's own tests instead. See fuzz/Cargo.toml and the README in each rs/<crate>/fuzz/.
 
-# Fuzz a target of any rs/<crate>/fuzz/ by name: `just rs fuzz lite -- -max_total_time=300`.
+# Fuzz a target in fuzz/fuzz_targets/<crate>/ by name: `just rs fuzz lite -- -max_total_time=300`.
 # `just rs fuzz --minimize lite` shrinks its corpus instead.
 [positional-arguments]
 fuzz target *args:

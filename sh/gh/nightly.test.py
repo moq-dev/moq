@@ -443,7 +443,8 @@ class NightlyTest(unittest.TestCase):
 class FuzzTest(unittest.TestCase):
     def run_fuzz(self, *args):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            # Resolved, since fuzz.sh works from `git rev-parse`'s path (macOS's /var is a symlink).
+            root = Path(directory).resolve()
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             script = root / "sh/rs/fuzz.sh"
             script.parent.mkdir(parents=True)
