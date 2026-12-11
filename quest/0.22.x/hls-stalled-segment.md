@@ -37,4 +37,4 @@ Wire: none.
 
 ## Related
 
-- [A library recorder gets the takeover cut](/quest/m3/mux-source-cut.md) - the other [moq-dev/moq#7399](https://github.com/moq-dev/moq/pull/7399) follow-up
+- [A library recorder gets the takeover cut](/quest/0.22.x/mux-source-cut.md) - the other [moq-dev/moq#7399](https://github.com/moq-dev/moq/pull/7399) follow-up

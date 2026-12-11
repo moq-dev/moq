@@ -25,4 +25,4 @@ Public API: breaking `moq-net`, `@moq/net`, `moq-ffi`, and `moq-relay` routing/s
 
 ## Related
 
-- [Document announcements requirement](/quest/m3/ietf-require-announcements-doc.md) - `0.22` Standards page note superseded by this quest in `0.23`
+- [Document announcements requirement](/quest/0.22.x/ietf-require-announcements-doc.md) - `0.22` Standards page note superseded by this quest in `0.23`

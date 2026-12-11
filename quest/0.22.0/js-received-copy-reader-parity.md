@@ -24,4 +24,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A JS reader drains a burst of drop runs in one pass](/quest/m3/js-drop-drain-linear.md) - touches the same drop queue
+- [A JS reader drains a burst of drop runs in one pass](/quest/0.22.0/js-drop-drain-linear.md) - touches the same drop queue

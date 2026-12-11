@@ -22,4 +22,4 @@ Reproduce with the fixture `%s: a fill's recovery answers a group its subscripti
 
 ## Related
 
-- [js-received-copy-reader-parity](/quest/m3/js-received-copy-reader-parity.md) - other received-copy reader behavior the two languages should share
+- [js-received-copy-reader-parity](/quest/0.22.0/js-received-copy-reader-parity.md) - other received-copy reader behavior the two languages should share

@@ -29,4 +29,4 @@ Public API: none (UX and capture lifecycle bug fix). Wire: none.
 
 ## Related
 
-- [@moq/publish: fit source picker in narrow players and hide Screen without getDisplayMedia](/quest/m3/publish-picker-layout.md) - touches the same source picker component
+- [@moq/publish: fit source picker in narrow players and hide Screen without getDisplayMedia](/quest/0.22.0/publish-picker-layout.md) - touches the same source picker component

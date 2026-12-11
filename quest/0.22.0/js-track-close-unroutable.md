@@ -27,4 +27,4 @@ Public API: none (behavior parity fix). Wire: none.
 
 ## Related
 
-- [Bring @moq/net direct and relayed gap reporting into parity with Rust](/quest/m3/js-publisher-accounting-parity.md) - sibling `js/net` track lifecycle parity work
+- [Bring @moq/net direct and relayed gap reporting into parity with Rust](/quest/0.22.0/js-publisher-accounting-parity.md) - sibling `js/net` track lifecycle parity work

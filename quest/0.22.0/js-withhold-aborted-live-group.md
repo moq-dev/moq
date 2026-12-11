@@ -21,7 +21,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix four @moq/net and moq-net skip/abort parity gaps from #10112 review](/quest/m3/js-skip-abort-parity.md) - sibling `#10112` parity fixes
+- [Fix four @moq/net and moq-net skip/abort parity gaps from #10112 review](/quest/0.22.0/js-skip-abort-parity.md) - sibling `#10112` parity fixes
 - [JS route resume](/quest/m4/js-route-resume.md) - frame-level resume on switch
 
 ## Closes
