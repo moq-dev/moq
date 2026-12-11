@@ -35,8 +35,8 @@ fn grant(claims: &Claims) -> Value {
 	wire
 }
 
-#[test]
-fn grants_are_written_as_subtree_patterns() {
+#[kio::test]
+async fn grants_are_written_as_subtree_patterns() {
 	for (claims, expected) in [
 		(
 			Claims::default()
@@ -125,8 +125,8 @@ fn key_scopes_are_written_as_subtree_patterns() {
 }
 
 /// A token `@moq/auth` minted in the `moq-token` prefix form, before tokens were patterns.
-#[test]
-fn legacy_prefixes_verify_as_prefixes() {
+#[kio::test]
+async fn legacy_prefixes_verify_as_prefixes() {
 	let key: Key = r#"{"kty":"oct","alg":"HS256","k":"xm6xsSkfFqzPU3KfcbAcF2_h0OkStxQ_nNqVPYl0ync","kid":"js-test-key","key_ops":["sign","verify"]}"#
 		.parse()
 		.unwrap();
@@ -145,8 +145,8 @@ fn legacy_prefixes_verify_as_prefixes() {
 
 /// A capped role is an object every published verifier refuses in full, so an old
 /// relay never admits the paths while dropping the cap.
-#[test]
-fn capped_roles_are_written_as_objects() {
+#[kio::test]
+async fn capped_roles_are_written_as_objects() {
 	let rate = moq_auth::Rate::from_bps(8_000_000).unwrap();
 	let claims = Claims::default()
 		.with_publish(prefixes(&["alice"]))

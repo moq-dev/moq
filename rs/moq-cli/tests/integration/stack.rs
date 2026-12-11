@@ -32,10 +32,11 @@ async fn a_listening_import_fits_a_one_mebibyte_main_stack() {
 		command
 	};
 	// Windows needs its system variables (Winsock reads `SystemRoot`), so drop only what
-	// reconfigures the child: the test-only host timer guard, logging, and any `MOQ_*` setting.
+	// reconfigures the child: the test-only host clock guards, logging, and any `MOQ_*` setting.
 	#[cfg(windows)]
 	{
 		command.env_remove("KIO_DENY_HOST_TIMERS");
+		command.env_remove("KIO_DENY_HOST_WALL");
 		command.env_remove("RUST_LOG");
 		for (var, _) in std::env::vars_os() {
 			if var.to_string_lossy().starts_with("MOQ_") {

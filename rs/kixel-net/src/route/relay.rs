@@ -136,6 +136,7 @@ pub type ClaimOrder = (Rank, bool, usize, NodeName);
 
 /// What a route says.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub struct Offer {
 	/// Every node it crossed, the forwarding node it leads to first and the sender last.
 	pub path: Arc<[Hop]>,
@@ -296,6 +297,7 @@ fn hops_of(node: NodeName) -> std::ops::RangeInclusive<Hop> {
 
 /// A claim as a forwarding node announces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub struct Claim<A> {
 	/// What the publisher says of it, such as its Epoch.
 	pub item: A,
@@ -473,6 +475,7 @@ fn given_of<A: Item>(claim: &Claim<A>) -> Option<Of> {
 /// as a claimant's floors and a neighbour's stream order them, so a claim announced
 /// again is never held back.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 struct Ended<N> {
 	/// The newest epoch ended.
 	epoch: u64,
@@ -498,6 +501,7 @@ pub type Claims<I, A> = BTreeMap<Broadcast<I>, Claim<A>>;
 
 /// A change to one claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub enum Change<A> {
 	/// The claim is live with these attributes.
 	Live(Claim<A>),
@@ -510,6 +514,7 @@ pub enum Change<A> {
 /// An edit of the prefixes a node asks a neighbour for: the live ones it removes, then the
 /// ones it adds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub struct Edit {
 	/// Prefixes to stop watching.
 	pub remove: Vec<Path>,
@@ -519,6 +524,7 @@ pub struct Edit {
 
 /// A message on the announce stream, either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub enum Msg<I, A> {
 	/// A route to forwarding node `origin`, or its end.
 	Route {
@@ -564,6 +570,7 @@ pub enum Msg<I, A> {
 
 /// What a neighbour is to this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub enum Role {
 	/// A forwarding node trusted with the whole tree, named so: routes are exchanged.
 	Routing(NodeName),
@@ -576,6 +583,7 @@ pub enum Role {
 
 /// One side's configuration of a link.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
 pub struct Port {
 	/// Strictly positive to a forwarding node, so extending a route never leaves it as
 	/// cheap.
@@ -616,6 +624,7 @@ pub const fn debounce(hop: Duration) -> Duration {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
 struct Peer<I, A> {
 	port: Port,
 	/// How this node numbers the session in the hops of the routes it learns there.
@@ -646,6 +655,7 @@ struct Peer<I, A> {
 
 /// What a neighbour was told at one path.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 struct Told<A> {
 	claim: Claim<A>,
 	/// The path of the claim it stands for: the one told at, or a broader one presented
@@ -656,6 +666,7 @@ struct Told<A> {
 /// The claim a lost broadcast showed, kept while it waits out the debounce so a
 /// neighbour that asks meanwhile is told it as one that asked before is.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 struct Gone<N, A> {
 	claimant: NodeName,
 	claim: Claim<A>,
@@ -688,6 +699,7 @@ impl<I, A> Peer<I, A> {
 
 /// What one neighbour offers for one forwarding node, and its copy of that node's claims.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
 struct Heard<I, A> {
 	offer: Offer,
 	/// The neighbour named a closed session on this path, which ends the route until it
@@ -699,6 +711,7 @@ struct Heard<I, A> {
 
 /// A forwarding node's claims as this node knows them, complete as of `floor`.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
 struct Known<I, A> {
 	floor: Rev,
 	items: Claims<I, A>,
@@ -750,6 +763,7 @@ impl Loose {
 /// The route this node uses, as it stands here: the heard offer with the link added.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(test, derive(Hash))]
 pub struct Best<N> {
 	/// Next-hop neighbour key.
 	pub via: N,
@@ -3540,7 +3554,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// Hash what decides this node's future as of its clock, leaving out the indexes,
 	/// which follow from the rest, and the work counter. Its output and reader events
 	/// must already be taken.
-	pub fn fingerprint(&self, hasher: &mut impl std::hash::Hasher) {
+	pub fn fingerprint(&self, hasher: &mut impl std::hash::Hasher)
+	where
+		N: std::hash::Hash,
+		I: std::hash::Hash,
+		A: std::hash::Hash,
+	{
 		let Self {
 			me,
 			me_marked: _,
@@ -3605,7 +3624,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			(sources, ended, dirty, waiting, since, gone, reader.shown(), out),
 			withdrawn,
 		);
-		super::digest(hasher, &state);
+		std::hash::Hash::hash(&state, hasher);
 	}
 
 	/// Rebuild every index from what it indexes, and compare.

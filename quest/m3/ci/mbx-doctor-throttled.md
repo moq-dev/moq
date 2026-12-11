@@ -2,13 +2,13 @@
 
 ## Goal
 
-`.github/actions/rust-cache/action.yml`'s "Check the cache" step tells a throttled B2 remote (`503 SlowDown`) from a rejected key by a typed field of `mbx doctor --json`, not by matching `detail` text. A key or configuration error still fails the job; throttling alone doesn't.
+`kixel-ai/quest`'s `setup-mbx` action, which `.github/actions/rust-cache/action.yml` runs on hosted runners, tells a throttled B2 remote (`503 SlowDown`) from a rejected key by a typed field of `mbx doctor --json` in its "Check the mbx cache" step, not by matching `detail` text. A key or configuration error still fails the job; throttling alone doesn't.
 
 ## Plan
 
 The throttling fix ([moq-dev/moq#9986](https://github.com/moq-dev/moq/pull/9986)) raises `MBX_HTTP_RETRIES` to 6, so the probe waits up to about 50 s before failing. That cuts the failures without telling the two apart: `mbx doctor --json` reports both as `{"severity":"fail","name":"remote","detail":"…"}`.
 
-When mbx ships the verdict ([discussion #1044](https://github.com/jdx/mr-boxington/discussions/1044)): the step runs only on hosted jobs, which install the latest mbx, so have it read the verdict and drop `MBX_HTTP_RETRIES=6` if the verdict makes it unnecessary.
+The probe now lives upstream, and `rust-cache/action.yml` passes `MBX_HTTP_RETRIES=6` to it. When mbx ships the verdict ([discussion #1044](https://github.com/jdx/mr-boxington/discussions/1044)): have `setup-mbx` read it ([kixel-ai/quest#1795](https://github.com/kixel-ai/quest/issues/1795)), bump its pin in `rust-cache/action.yml`, and drop `MBX_HTTP_RETRIES=6` if the verdict makes it unnecessary.
 
 ## Waiting
 
