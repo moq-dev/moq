@@ -1446,7 +1446,7 @@ COLUMNS = (
 
 NOTE = (
     "Quiet is how long after the fault ended until the last route or announce message moved, once "
-    "every link up before the fault was back and nothing more moved for the script's quiet window, "
+    "every link the dialers' builds dial was up and nothing more moved for the script's quiet window, "
     "and Fed until every reader whose relay shows its live broadcast, or whose follow holds it "
     "online, read a group sent after the fault; `-` never settled. Message counts are "
     "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
@@ -1609,7 +1609,8 @@ def main() -> int:
     run.add_argument("--old", default="")
     run.add_argument("--old-versions", default="")
     run.add_argument("--report", type=Path, required=True)
-    run.add_argument("--log", default="info", help="the relays' log level")
+    # Link versions are read from the relays' INFO `negotiated` lines, so nothing quieter.
+    run.add_argument("--log", default="info", choices=["info", "debug", "trace"], help="the relays' log level")
     args = parser.parse_args()
     if args.command == "run" and args.follow < 0:
         parser.error("--follow must be 0 (all) or more")
