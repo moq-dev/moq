@@ -309,7 +309,11 @@ impl Followed {
 		let mut identities = self.identities.lock().unwrap();
 		// Checked first: an identity returning after a gap names a replaced entry until it starts.
 		if let Current::Pending(broadcast) = &identities.current
-			&& broadcast.info().identity.as_ref().is_some_and(|identity| *export::token(identity) == *id)
+			&& broadcast
+				.info()
+				.identity
+				.as_ref()
+				.is_some_and(|identity| *export::token(identity) == *id)
 		{
 			identities.started(inner);
 		}
@@ -884,7 +888,11 @@ mod tests {
 			.route("gone", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
 		settle().await;
-		let broadcast = origin.consume().request("gone", None).await.expect("the broadcast resolves");
+		let broadcast = origin
+			.consume()
+			.request("gone", None)
+			.await
+			.expect("the broadcast resolves");
 		producer.broadcast().close();
 		settle().await;
 		broadcast
