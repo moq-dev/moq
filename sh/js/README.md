@@ -34,7 +34,8 @@ configuration, excluding unselected workspace packages. Harnesses outside every
 workspace remain checked because they have no dependency metadata; the all-package
 fallback keeps the whole harness check. Shared dependency validation and environment scanning
 continue to run. The `js/common` helpers' tests are the `@moq/common` package's own,
-so they run when it is selected, and the selector's own tooling tests run with every package.
+so they run when it is selected. The Playwright pin validator's fixture tests
+(`sh/js/playwright.test.py`) run in the tooling suite, `just gh test`.
 The CI setup query still uses the common module map, without requiring a JS toolchain before setup.
 
 Every selected package's checks, builds and tests run at once: a workspace dependency
