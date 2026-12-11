@@ -285,6 +285,8 @@ def run(action, plan):
             if missing := sorted(runtime_closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT):
                 command("bun", "run", *(f"--filter={name}" for name in missing), "--elide-lines=0", "build")
             command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
+        if "@moq/clock" in packages:
+            command("bun", "sh/js/clock-copies.mjs")
         for name in ("@moq/watch", "@moq/publish"):
             if name in packages:
                 path = "./" + packages[name]["directory"] + "/dist/index.js"
