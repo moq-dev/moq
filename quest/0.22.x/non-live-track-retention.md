@@ -26,4 +26,4 @@ Public API: none (behavior only). Wire: none.
 
 ## Related
 
-- [A finished archive replay settles when its newest group was dropped](/quest/m3/archive-finish-pruned-newest.md) - sibling `moq-archive` replay settling for `End::Finish`
+- [A finished archive replay settles when its newest group was dropped](/quest/0.22.0/archive-finish-pruned-newest.md) - sibling `moq-archive` replay settling for `End::Finish`

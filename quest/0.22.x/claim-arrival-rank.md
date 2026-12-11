@@ -62,6 +62,6 @@ Public API and wire: none expected.
 
 ## Related
 
-- [Bound a lite-07 peer's per-announcement cost at the announce cap](/quest/m3/announce-state-cost.md) - overlaps `OriginState::sync_route` in `rs/moq-net/src/model/origin.rs` (check [moq-dev/moq#10998](https://github.com/moq-dev/moq/pull/10998) before changing `sync_route` to avoid duplicate work)
+- [Bound a lite-07 peer's per-announcement cost at the announce cap](/quest/0.22.x/announce-state-cost.md) - overlaps `OriginState::sync_route` in `rs/moq-net/src/model/origin.rs` (check [moq-dev/moq#10998](https://github.com/moq-dev/moq/pull/10998) before changing `sync_route` to avoid duplicate work)
 - [Route wakes](/quest/m3/route-wakes.md) - the fronts' half of a route change's cost
 - [Mesh session cost](/quest/m4/perf/mesh-session-cost.md) - per-session cost in the mesh tests, `sync_route` among it

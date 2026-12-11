@@ -43,7 +43,7 @@ presentation time is as old as the cadence fallback.
 Decided 2026-11-11 (maintainer, follow-up planning in /quest-complete):
 
 - ✅ Plan it as its own quest (rejected: drop it as too rare; fold it into
-  [fmp4-declared-clock](/quest/m3/fmp4-declared-clock.md), which only covers
+  [fmp4-declared-clock](/quest/0.22.0/fmp4-declared-clock.md), which only covers
   reordered video with a declared depth).
 - ✅ m3 (rejected: m1, m2): a bug fix in shipped code that only sources
   repeating a timestamp at a keyframe hit.
@@ -70,4 +70,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [fMP4 decode times from the declared depth](/quest/m3/fmp4-declared-clock.md) - replaces how reordered video's decode times are authored; this quest's rule must hold under it too
+- [fMP4 decode times from the declared depth](/quest/0.22.0/fmp4-declared-clock.md) - replaces how reordered video's decode times are authored; this quest's rule must hold under it too

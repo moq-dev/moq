@@ -9,7 +9,7 @@ A moq-side test proves both: a group whose frames arrive late within the reader'
 
 ## Plan
 
-Decided 2026-11-23 (maintainer, /quest-run in moq-dev/studio): ✅ a quest of its own here (rejected: folding it into [expire-by-higher-min](/quest/m3/expire-by-higher-min.md); dropping it).
+Decided 2026-11-23 (maintainer, /quest-run in moq-dev/studio): ✅ a quest of its own here (rejected: folding it into [expire-by-higher-min](/quest/0.22.x/expire-by-higher-min.md); dropping it).
 The studio holds [moq-dev/studio#231](https://github.com/moq-dev/studio/pull/231), which narrows a delayed layer's `Delay::max` to about its lag + 100 ms so a lost group stalls it no longer than it plays behind, until this lands: on a lossy link the narrow max made outage stalls worse.
 
 Evidence from #231's harness (loopback `netem` inside `unshare -rn`, a `moq_relay::test_relay`, two 320x180 30 fps openh264 broadcasts with a 1 s GOP, a layer about 400 ms behind, release builds; "stalled" sums gaps over 100 ms between new pictures per 60 s after a 5 s warmup):
@@ -31,11 +31,11 @@ What remains open is why that fires early on a lossy link, not its unit.
 The reader is not the only layer that gives up: `Delay::subscription` carries `max` on the lite subscription (`Anchor::Live` in `rs/moq-net/src/lite/subscribe.rs`), so the publisher, or a relay serving it, expires a group that falls `max` behind the live edge and resets its stream before the reader sees the late frames.
 A reader-only test can inject frames the sender would already have dropped, so first find which layer gives the group up during an outage (a sender reset or the reader's skip), then reproduce it at that layer.
 
-Recommended order: first reproduce that give-up in a test and find what it drops, then check whether [expire-by-higher-min](/quest/m3/expire-by-higher-min.md) already changes it, since it bounds a group that isn't whole by a higher group's lowest timestamp, keeping arrival age as a separate backstop that can still expire a superseded group; if it settles this, make this quest's test that quest's and delete this one.
+Recommended order: first reproduce that give-up in a test and find what it drops, then check whether [expire-by-higher-min](/quest/0.22.x/expire-by-higher-min.md) already changes it, since it bounds a group that isn't whole by a higher group's lowest timestamp, keeping arrival age as a separate backstop that can still expire a superseded group; if it settles this, make this quest's test that quest's and delete this one.
 Reproduce with a deterministic test (a paused clock and a scripted late delivery), not the netem harness.
 
 Public API and wire: unknown until the cause is found; say which in the PR.
 
 ## Related
 
-- [A group that isn't whole expires by a higher group's lowest timestamp](/quest/m3/expire-by-higher-min.md) - changes when an incomplete group expires, and may settle this
+- [A group that isn't whole expires by a higher group's lowest timestamp](/quest/0.22.x/expire-by-higher-min.md) - changes when an incomplete group expires, and may settle this
