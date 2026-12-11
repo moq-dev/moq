@@ -17,7 +17,3 @@ Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 Each child PR must run and report before/after benchmarks of test compile time, test runtime/slot time under `quest gate`, test LOC, and production line coverage (from `just rs coverage` or `just js coverage`), and confirm every remaining test uses mocked time where applicable (`AGENTS.md` / `quest context`).
 
 This epic has no work of its own beyond its three child quests (`js-net`, `moq-net`, `transport-and-relay`) and completes when they merge (`rs/moq-mux` and `test/ts` pruning is tracked separately in [prune-tests-moq-mux-ts](/quest/0.22.x/prune-tests-moq-mux-ts.md)).
-
-## Related
-
-- [Audit test coverage](/quest/m3/audit-tests.md) - tracks coverage baselines after pruning

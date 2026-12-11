@@ -110,8 +110,7 @@ Then:
 4. **Recurring audits (`quest/m3/audit-*.md`):**
    - Move `audit-ci.md`, `audit-code.md`, `audit-cost.md`, `audit-deps.md`,
      `audit-docs.md`, `audit-instructions.md`, `audit-interop.md`,
-     `audit-invariants.md`, `audit-perf.md`, `audit-tests.md`, and
-     `audit-tree.md` into `quest/0.22.x/` (and update each quest's next-run
+     `audit-invariants.md`, and `audit-perf.md` into `quest/0.22.x/` (and update each quest's next-run
      recurrence to `quest/0.24/` gated on `/quest/0.24/cycle-cut.md`).
 5. **Cut-gated quests:**
    - Move any unclaimed quests whose only prior blocker was

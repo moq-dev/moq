@@ -1,4 +1,4 @@
 * text=auto eol=lf
-quest/** merge=quest
+quest/**/*.md merge=quest
 .github/actions/nextest/VERSION text eol=lf
 rs/Cargo.nix linguist-generated
