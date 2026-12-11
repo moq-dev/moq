@@ -1932,10 +1932,18 @@ impl Cluster {
 				publisher.run().await;
 			}));
 		}
-		let stats = stats_producer.registry().clone();
+		// The private profile has neither a stats publisher nor a per-path registry.
+		let stats = if stats.private_media {
+			moq_net::stats::Registry::private_media()
+		} else {
+			stats_producer.registry().clone()
+		};
 		let nodes = crate::nodes::Nodes::default();
 		tracing::info!(hop_id = %origin.node(), "cluster initialized");
-		let refusals = crate::refusals::Refusals::new(&stats);
+		// With publication off (including private media mode), refusals retain
+		// their existing separate bounded aggregate rather than using an
+		// attributed registry whose session cells are intentionally absent.
+		let refusals = crate::refusals::Refusals::new(stats_producer.registry());
 		let cluster = Cluster {
 			origin,
 			stats,
@@ -3426,6 +3434,34 @@ mod tests {
 		let (cluster, driver) = Cluster::new(with_stats()).unwrap();
 		assert!(cluster.stats.is_enabled());
 		drop((cluster, driver));
+	}
+
+	#[test]
+	fn private_media_collects_without_a_publisher() {
+		let options = Options::default().with_stats(crate::stats::Config {
+			private_media: true,
+			..Default::default()
+		});
+		let (cluster, driver) = Cluster::new(options).unwrap();
+		assert!(cluster.stats.is_enabled());
+		assert!(!cluster.shared.stats_producer.registry().is_enabled());
+		assert!(cluster.shared.stats_paths.is_none());
+		cluster.shared.refusals.record(crate::refusals::RefusalKind::Forbidden);
+		assert_eq!(
+			cluster.shared.refusals.count(crate::refusals::RefusalKind::Forbidden),
+			1
+		);
+		drop((cluster, driver));
+	}
+
+	#[test]
+	fn private_media_refuses_public_stats() {
+		let options = Options::default().with_stats(crate::stats::Config {
+			private_media: true,
+			enabled: true,
+			..Default::default()
+		});
+		assert!(Cluster::new(options).is_err());
 	}
 
 	#[test]

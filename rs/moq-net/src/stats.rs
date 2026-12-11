@@ -1040,6 +1040,9 @@ impl Message {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Snapshot {
+	// Viewer identity bookkeeping is intentionally unmeasured in this profile.
+	private_media: bool,
+	retrieval: [u64; RetrievalEvent::NAMES.len()],
 	/// Traffic totals per tier, indexed by [`Role`] within each tier; read via
 	/// [`Self::traffic`].
 	traffic: HashMap<Tier, [Traffic; 2]>,
@@ -1051,6 +1054,21 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+	/// Whether only private aggregate media counters are collected.
+	pub fn is_private_media(&self) -> bool {
+		self.private_media
+	}
+
+	/// Fixed private retrieval series, absent in other collection modes.
+	pub fn private_retrieval(&self) -> Option<impl Iterator<Item = (&'static str, u64)> + '_> {
+		self.private_media.then(|| {
+			RetrievalEvent::NAMES
+				.iter()
+				.copied()
+				.zip(self.retrieval.iter().copied())
+		})
+	}
+
 	/// The `(tier, class, totals)` control-message rows with any traffic, sorted by tier and class.
 	/// Includes prefixes inside complete codec values, but excludes separately coded type selectors,
 	/// media payload, and transport framing, acknowledgements, and retransmissions.
@@ -1200,6 +1218,69 @@ impl Config {
 	}
 }
 
+/// Private retrieval observations. Local decisions, completed control flushes
+/// and returned readers are distinct events; none implies completed payload.
+#[derive(Clone, Copy)]
+pub(crate) enum RetrievalEvent {
+	CacheSelected,
+	CacheRejected,
+	FillQueued,
+	FillJoined,
+	FillUnavailable,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	FrameRangeFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	WholeRangeFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	TimeProbeFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	SharedOpenFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	SharedUpdateFlushed,
+	ReaderReturned,
+	ReaderFailed,
+}
+
+impl RetrievalEvent {
+	const NAMES: [&'static str; 12] = [
+		"cache_selected",
+		"cache_rejected",
+		"fill_queued",
+		"fill_joined",
+		"fill_unavailable",
+		"frame_range_flushed",
+		"whole_range_flushed",
+		"time_probe_flushed",
+		"shared_open_flushed",
+		"shared_update_flushed",
+		"reader_returned",
+		"reader_failed",
+	];
+}
+
+/// Decision-only handle passed through a logical front to its serving copy.
+/// Carries no session, path, payload meter, grant or route.
+#[derive(Clone, Default)]
+pub(crate) struct RetrievalObserver(Option<Arc<[AtomicU64; RetrievalEvent::NAMES.len()]>>);
+
+impl RetrievalObserver {
+	pub(crate) fn is_active(&self) -> bool {
+		self.0.is_some()
+	}
+
+	pub(crate) fn record(&self, event: RetrievalEvent) {
+		self.add(event, 1);
+	}
+
+	fn add(&self, event: RetrievalEvent, count: u64) {
+		if count != 0
+			&& let Some(counters) = &self.0
+		{
+			counters[event as usize].fetch_add(count, Ordering::Relaxed);
+		}
+	}
+}
+
 /// Counter collection registry. Cheap to clone (`Arc` inside for the shared
 /// state). One instance per relay; sessions get tier-scoped handles via
 /// [`Registry::tier`]. The `moq-stats` crate drains it with
@@ -1213,6 +1294,9 @@ pub struct Registry {
 	exclude_rooted: Prefixes,
 	/// `None` for a disabled registry: bumps are dropped and nothing is tracked.
 	shared: Option<Arc<Shared>>,
+	// Private media-only mode: one aggregate path/tier, no session identity map.
+	private_media: bool,
+	retrieval: RetrievalObserver,
 }
 
 /// State shared by every clone of a [`Registry`].
@@ -1278,6 +1362,8 @@ impl Registry {
 		Self {
 			exclude,
 			exclude_rooted,
+			private_media: false,
+			retrieval: RetrievalObserver::default(),
 			shared: Some(Arc::new(Shared {
 				retired: Lock::default(),
 				entries: Lock::default(),
@@ -1293,7 +1379,25 @@ impl Registry {
 			exclude: Prefixes::new(),
 			exclude_rooted: Prefixes::new(),
 			shared: None,
+			private_media: false,
+			retrieval: RetrievalObserver::default(),
 		}
+	}
+
+	/// Collect node-wide media counters by direction, without retaining broadcast
+	/// paths, tiers, session labels, or transport sources in the registry.
+	///
+	/// No per-path report is produced. Use snapshot() on a trusted internal
+	/// listener. Session presence/wire detail is intentionally untracked.
+	pub fn private_media() -> Self {
+		let mut registry = Self::new(Config::default());
+		registry.private_media = true;
+		registry.retrieval = RetrievalObserver(Some(Arc::new(Default::default())));
+		registry
+	}
+
+	fn aggregate_tier(&self, tier: Tier) -> Tier {
+		if self.private_media { Tier::default() } else { tier }
 	}
 
 	/// Whether this registry collects counters.
@@ -1313,7 +1417,7 @@ impl Registry {
 	pub fn tier(&self, tier: Tier) -> Handle {
 		Handle {
 			stats: self.clone(),
-			tier,
+			tier: self.aggregate_tier(tier),
 		}
 	}
 
@@ -1326,7 +1430,11 @@ impl Registry {
 		let Some(entry) = self.entry(path, &Path::empty()) else {
 			return;
 		};
-		entry.tier(tier).publisher.bytes.fetch_add(n, Ordering::Relaxed);
+		entry
+			.tier(&self.aggregate_tier(tier.clone()))
+			.publisher
+			.bytes
+			.fetch_add(n, Ordering::Relaxed);
 	}
 
 	/// Resolve the pre-label payload meter used as the stats write benchmark's baseline.
@@ -1334,7 +1442,9 @@ impl Registry {
 	#[cfg(feature = "async")]
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {
-			counters: self.entry(path, &Path::empty()).map(|entry| entry.tier(tier)),
+			counters: self
+				.entry(path, &Path::empty())
+				.map(|entry| entry.tier(&self.aggregate_tier(tier.clone()))),
 			traffic: None,
 			side: Side::Publisher,
 			delegated: false,
@@ -1359,6 +1469,7 @@ impl Registry {
 		{
 			return None;
 		}
+		let path = if self.private_media { Path::empty() } else { path };
 		let mut entries = shared.entries.lock();
 		Some(
 			entries
@@ -1372,6 +1483,9 @@ impl Registry {
 	/// for a disabled registry. Unlike [`Self::entry`], labels key sessions rather
 	/// than broadcasts, so no cycle-breaking filter is needed.
 	fn session_counters(&self, tier: &Tier, root: &Path, label: &Path) -> Option<Arc<SessionCounters>> {
+		if self.private_media {
+			return None;
+		}
 		let shared = self.shared.as_ref()?;
 		let mut sessions = shared.sessions.lock();
 		Some(
@@ -1403,6 +1517,10 @@ impl Registry {
 		};
 		let retired = shared.retired.lock();
 		let mut snap = retired.clone();
+		snap.private_media = self.private_media;
+		if let Some(counters) = &self.retrieval.0 {
+			snap.retrieval = std::array::from_fn(|i| counters[i].load(Ordering::Relaxed));
+		}
 		{
 			let entries = shared.entries.lock();
 			for entry in entries.values() {
@@ -1451,6 +1569,10 @@ impl Registry {
 		self.collect_wire();
 		report.traffic.clear();
 		report.sessions.clear();
+		// The private aggregate never emits a path or session report or prunes its sole counter row.
+		if self.private_media {
+			return;
+		}
 		let Some(shared) = self.shared.as_ref() else {
 			return;
 		};
@@ -1619,7 +1741,11 @@ impl Handle {
 	}
 
 	fn context(&self, info: SessionInfo, context: Context) -> Session {
-		let SessionInfo { label, root } = info;
+		let SessionInfo { mut label, mut root } = info;
+		if self.stats.private_media {
+			label = Path::empty();
+			root = Path::empty();
+		}
 		let presence = self.stats.session_counters(&self.tier, &root, &label);
 		if let Some(presence) = &presence {
 			match context {
@@ -1874,6 +2000,19 @@ struct Viewer {
 }
 
 impl Session {
+	#[cfg(feature = "async")]
+	pub(crate) fn is_private_media(&self) -> bool {
+		self.inner.as_ref().is_some_and(|inner| inner.registry.private_media)
+	}
+
+	/// Count only in the fixed private aggregate bank.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn private_retrieval(&self, event: RetrievalEvent, n: u64) {
+		if let Some(inner) = &self.inner {
+			inner.registry.retrieval.add(event, n);
+		}
+	}
+
 	/// This context with the subscriptions read through it counted in `audience`.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn with_audience(mut self, audience: Option<crate::track::Audience>) -> Self {
@@ -1897,6 +2036,9 @@ impl Session {
 		let Some(inner) = &self.inner else {
 			return Wire::default();
 		};
+		if inner.registry.private_media {
+			return Wire::default();
+		}
 		let Some(shared) = &inner.registry.shared else {
 			return Wire::default();
 		};
@@ -1933,6 +2075,9 @@ impl Session {
 	/// Record later traffic and session presence under `(tier, label)`; a request stays counted where admitted.
 	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
 		let Some(inner) = &self.inner else { return };
+		if inner.registry.private_media {
+			return;
+		}
 		let label = label.into();
 		let mut current = inner.current.lock().unwrap_or_else(PoisonError::into_inner);
 		if current.tier == tier && current.label == label {
@@ -2064,7 +2209,11 @@ impl Session {
 				..Scope::default()
 			};
 		};
-		let path = path.into();
+		let path = if inner.registry.private_media {
+			Path::empty()
+		} else {
+			path.into()
+		};
 		let resolved = inner.resolve(&path);
 		Scope {
 			session: self.clone(),
@@ -2618,6 +2767,7 @@ impl Scope {
 		let traffic = counters
 			.as_ref()
 			.and(self.session.inner.as_ref())
+			.filter(|inner| !inner.registry.private_media)
 			.map(|inner| inner.traffic.clone());
 		Meter {
 			counters,
@@ -2654,7 +2804,13 @@ impl Scope {
 				.fetch_add(1, Ordering::Relaxed);
 			// Viewer refcount is egress-only: `broadcasts_started` counts distinct sessions
 			// watching a broadcast.
-			if matches!(self.side, Side::Publisher) {
+			if matches!(self.side, Side::Publisher)
+				&& self
+					.session
+					.inner
+					.as_ref()
+					.is_some_and(|inner| !inner.registry.private_media)
+			{
 				self.session.viewer_open(&self.path, counters);
 				viewer = Some((self.session.clone(), self.path.clone()));
 			}
@@ -2664,6 +2820,14 @@ impl Scope {
 			side: self.side,
 			viewer,
 		}
+	}
+
+	pub(crate) fn retrieval_observer(&self) -> RetrievalObserver {
+		self.session
+			.inner
+			.as_ref()
+			.map(|inner| inner.registry.retrieval.clone())
+			.unwrap_or_default()
 	}
 
 	/// Bump the `fetches` counter once (a coalesced group fetch served).

@@ -131,6 +131,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: tail.clone(),
 		started: None,
 		went_live: false,
@@ -592,6 +593,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			fill_ids: Default::default(),
 			probe_ids: Default::default(),
 			fill_groups: Default::default(),
+			private_fill_updates: 0,
 			tail: Default::default(),
 			started: None,
 			went_live: false,
@@ -1056,6 +1058,7 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: Default::default(),
 		started: None,
 		went_live: false,
@@ -1121,6 +1124,7 @@ async fn a_probe_answered_before_a_restate_is_asked_afresh() {
 		fill_ids: Default::default(),
 		probe_ids: [1].into(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: Default::default(),
 		started: None,
 		went_live: false,
@@ -1190,6 +1194,7 @@ async fn a_join_range_retuned_wider_before_its_answer_is_probed() {
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: Default::default(),
 		started: None,
 		went_live: false,
@@ -1259,6 +1264,7 @@ async fn the_owed_floor_follows_the_demand() {
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: Default::default(),
 		started: None,
 		went_live: false,
@@ -1380,6 +1386,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: Default::default(),
 		started: Some(Some(4)),
 		went_live: false,
@@ -1451,6 +1458,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: Default::default(),
 		started: Some(Some(4)),
 		went_live: false,
@@ -3359,6 +3367,7 @@ async fn serving_at(
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: tail.clone(),
 		started: None,
 		went_live: false,
@@ -3730,10 +3739,20 @@ const RECOVERY_PRIORITY: i8 = 3;
 
 /// A track served over `session` at `version`.
 fn serve_over(session: impl crate::transport::poll::Boxable, version: Version) -> TrackServe {
+	serve_over_counted(session, version, Default::default())
+}
+
+fn serve_over_counted(
+	session: impl crate::transport::poll::Boxable,
+	version: Version,
+	stats: crate::stats::Session,
+) -> TrackServe {
 	let subscriber = Subscriber::new(SubscriberConfig {
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session),
-		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap())
+			.produce()
+			.with_stats(stats),
 		recv_bandwidth: None,
 		version,
 		peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
@@ -3864,7 +3883,11 @@ async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 			],
 		);
 		let session = crate::lite::test_transport::ScriptedSession::eof(responses);
-		let serve = serve_over(session, version);
+		let registry = crate::stats::Registry::private_media();
+		let stats = registry
+			.tier(crate::stats::Tier::default())
+			.session(crate::stats::SessionInfo::new(Path::empty()));
+		let serve = serve_over_counted(session, version, stats);
 		let copy = track::Producer::new(
 			Arc::new(crate::broadcast::Info {
 				cache_duration: bound,
@@ -3884,6 +3907,14 @@ async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 		let waiter = kio::Waiter::noop();
 		assert!(kio::Task::poll(&mut run, &waiter).is_ready());
 		assert!(matches!(fetch.await, Err(Error::Stream(crate::StreamError::Old))));
+		let snapshot = registry.snapshot();
+		assert_eq!(
+			snapshot
+				.private_retrieval()
+				.unwrap()
+				.find(|(name, _)| *name == "frame_range_flushed"),
+			Some(("frame_range_flushed", 1))
+		);
 
 		let lag = Some(Duration::from_secs(10));
 		let reader = |max| {
@@ -5789,6 +5820,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		fill_ids: Default::default(),
 		probe_ids: Default::default(),
 		fill_groups: Default::default(),
+		private_fill_updates: 0,
 		tail: Default::default(),
 		started: None,
 		went_live: false,

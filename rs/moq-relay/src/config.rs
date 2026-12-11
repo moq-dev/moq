@@ -412,6 +412,12 @@ impl Config {
 		self.check_runtime()?;
 		self.check_handoff()?;
 		self.stats.check(&self.cluster)?;
+		if self.stats.private_media {
+			anyhow::ensure!(
+				self.internal.listen.is_some_and(|addr| addr.ip().is_loopback()),
+				"--stats-private-media requires a loopback --internal-listen"
+			);
+		}
 		self.cluster.check_dials()?;
 		self.cluster.listen.check()?;
 		self.check_lan()?;
@@ -898,6 +904,23 @@ mod tests {
 			!help.contains("--connect <") && !help.contains("--connect-token"),
 			"{help}"
 		);
+	}
+
+	#[test]
+	fn private_media_requires_loopback_ops_listener() {
+		for args in [
+			vec!["moq-relay", "--stats-private-media"],
+			vec![
+				"moq-relay",
+				"--stats-private-media",
+				"--internal-listen",
+				"0.0.0.0:9464",
+			],
+			vec!["moq-relay", "--stats-private-media", "--internal-listen", "[::]:9464"],
+		] {
+			let err = Config::parse(args).unwrap().resolve().expect_err("must refuse");
+			assert!(err.to_string().contains("requires a loopback"));
+		}
 	}
 
 	/// A released config file is parsed where the tables used to live, so the relay

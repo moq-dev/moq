@@ -328,6 +328,73 @@ fn test_stats() -> Registry {
 }
 
 #[test]
+fn private_media_has_one_row_and_no_identity_reports() {
+	let stats = Registry::private_media();
+	for i in 0..100 {
+		let tenant = Path::try_from(format!("tenant/{i}")).unwrap();
+		let broadcast = Path::try_from(format!("camera/{i}")).unwrap();
+		let session = stats
+			.tier(Tier::new(tenant.clone()))
+			.session(SessionInfo::new(tenant.clone()).with_root(tenant));
+		let scope = session.egress(broadcast.clone());
+		assert!(scope.path.as_str().is_empty());
+		let guard = scope.subscribe();
+		assert!(guard.viewer.is_none());
+		assert!(session.inner.as_ref().unwrap().viewers.lock().unwrap().is_empty());
+		let meter = scope.meter();
+		assert!(meter.traffic.is_none());
+		meter.bytes(7);
+		session.retag(Tier::new(Path::from_static("other")), Path::from_static("other"));
+		session.ingress(broadcast).meter().bytes(3);
+	}
+	let shared = stats.shared();
+	assert_eq!(shared.entries.lock().len(), 1);
+	assert!(shared.sessions.lock().is_empty());
+	assert!(shared.wire.lock().is_empty());
+	let before = stats.snapshot();
+	assert!(before.is_private_media());
+	assert!(before.private_retrieval().unwrap().all(|(_, value)| value == 0));
+	let private = stats.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
+	private.private_retrieval(RetrievalEvent::FillJoined, 2);
+	assert_eq!(
+		stats
+			.snapshot()
+			.private_retrieval()
+			.unwrap()
+			.find(|(name, _)| *name == "fill_joined"),
+		Some(("fill_joined", 2))
+	);
+	let before = stats.snapshot();
+
+	let traffic = before.traffic();
+	assert_eq!(traffic.len(), 2);
+	assert!(traffic.iter().all(|(tier, _, _)| *tier == Tier::default()));
+	assert_eq!(
+		traffic
+			.iter()
+			.find(|(_, role, _)| *role == Role::Publisher)
+			.unwrap()
+			.2
+			.bytes,
+		700
+	);
+	assert_eq!(
+		traffic
+			.iter()
+			.find(|(_, role, _)| *role == Role::Subscriber)
+			.unwrap()
+			.2
+			.bytes,
+		300
+	);
+	assert!(before.sessions().is_empty());
+	let mut report = Report::default();
+	stats.report(&mut report, Instant::ZERO);
+	assert!(report.traffic.is_empty() && report.sessions.is_empty());
+	assert_eq!(before, stats.snapshot());
+}
+
+#[test]
 fn default_and_named_tiers_are_independent() {
 	let stats = test_stats();
 	let default = stats

@@ -673,6 +673,14 @@ impl Scrape {
 
 	fn encode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
 		self.encode_traffic(encoder)?;
+		if let Some(events) = self.stats.private_retrieval() {
+			counter(
+				encoder,
+				"moq_relay_private_retrieval_events",
+				"Private local fill decisions, completed native control flushes, and returned-reader outcomes; not payload completion.",
+				events.map(|(event, value)| ([("event", event)], value)),
+			)?;
+		}
 		self.encode_sessions(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
 		encode_uring(encoder, &self.uring)?;
@@ -789,6 +797,12 @@ impl Scrape {
 				|c| c.broadcasts_ended,
 			),
 		] {
+			// Private media collection does not maintain per-session broadcast
+			// viewer identity. Suppress those series rather than projecting zero.
+			if self.stats.is_private_media() && matches!(name, "moq_relay_viewers_opened" | "moq_relay_viewers_closed")
+			{
+				continue;
+			}
 			let rows = traffic
 				.iter()
 				.map(|(tier, role, totals)| ([("tier", tier.as_str()), ("role", role.as_str())], field(totals)));
@@ -1289,6 +1303,17 @@ mod tests {
 		uring: &[UringWorker],
 	) -> String {
 		Scrape::new(stats.clone(), listeners, uring).render()
+	}
+
+	#[test]
+	fn private_retrieval_metrics_have_fixed_scope_and_omit_viewer_identities() {
+		let private = moq_net::stats::Registry::private_media();
+		let body = render_metrics(&private.snapshot(), &[], &[]);
+		assert!(body.contains("moq_relay_private_retrieval_events_total{event=\"frame_range_flushed\"} 0"));
+		assert!(!body.contains("moq_relay_viewers_opened"));
+		assert!(!body.contains("moq_relay_viewers_closed"));
+		let off = render_metrics(&moq_net::stats::Registry::disabled().snapshot(), &[], &[]);
+		assert!(!off.contains("moq_relay_private_retrieval_events"));
 	}
 
 	#[test]

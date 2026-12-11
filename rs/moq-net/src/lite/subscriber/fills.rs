@@ -697,7 +697,15 @@ impl Recovery {
 				order: Order::Ascending,
 			}),
 		];
-		Self::open(serve, serving, groups, subscription, ranges, !one_start)
+		Self::open(
+			serve,
+			serving,
+			groups,
+			subscription,
+			ranges,
+			!one_start,
+			crate::stats::RetrievalEvent::WholeRangeFlushed,
+		)
 	}
 
 	/// Lite-07: a one-shot time-containment probe `[Time(time), Time(time)]` on a finished copy.
@@ -722,7 +730,15 @@ impl Recovery {
 				order: Order::Ascending,
 			}),
 		];
-		Self::open(serve, serving, groups, subscription, ranges, true)
+		Self::open(
+			serve,
+			serving,
+			groups,
+			subscription,
+			ranges,
+			true,
+			crate::stats::RetrievalEvent::TimeProbeFlushed,
+		)
 	}
 
 	fn open(
@@ -732,6 +748,7 @@ impl Recovery {
 		subscription: Subscription,
 		ranges: Vec<lite::Range>,
 		capped: bool,
+		private_retrieval: crate::stats::RetrievalEvent,
 	) -> Self {
 		let one_shot = serve.subscriber.version.keeps_subscribe_open();
 		let copy = super::Accepted {
@@ -747,6 +764,7 @@ impl Recovery {
 		};
 		let mut establish = serve.register(request, Some(copy));
 		establish.fin = one_shot;
+		establish.private_retrieval = Some(private_retrieval);
 		Self {
 			serve: serve.clone(),
 			serving: serving.clone(),

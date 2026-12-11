@@ -3340,8 +3340,16 @@ impl Cursor {
 		// The cursor judges the answer against its window when it hands it out.
 		// A group that arrived since this cursor's subscription asked may be its answer.
 		let opened = self.subscription.opened();
-		let mut fetching =
-			Fetching::cached_or_queued(self.state.clone(), key, request, stats::Scope::default(), opened).unjudged();
+		let mut fetching = Fetching::cached_or_queued(
+			self.state.clone(),
+			key,
+			request,
+			stats::Scope::default(),
+			stats::RetrievalObserver::default(),
+			false,
+			opened,
+		)
+		.unjudged();
 		let heads = self.heads.get_or_insert_default();
 		match kio::Task::poll(&mut fetching, waiter) {
 			Poll::Pending => {

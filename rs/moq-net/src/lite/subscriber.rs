@@ -3762,6 +3762,7 @@ struct SubStream {
 	probe_ids: std::collections::BTreeSet<u64>,
 	/// The groups the ranges ask for fills.
 	fill_groups: rangemap::RangeSet<u64>,
+	private_fill_updates: u64,
 	priority: i8,
 	order: crate::track::Order,
 	/// The start the SUBSCRIBE itself carried, fixed for the stream's life. A
@@ -4952,6 +4953,9 @@ impl TrackServe {
 								}
 							}
 						}
+						let private_added_fill = self.subscriber.version.has_ranges()
+							&& self.subscriber.origin.stats().is_private_media()
+							&& groups.iter().any(|run| active.fill_groups.gaps(run).next().is_some());
 						active.fill_groups = groups;
 						active.demand = demand;
 						active.start = subscription.start();
@@ -4980,6 +4984,9 @@ impl TrackServe {
 									entry.mark_capped(cap.group);
 								}
 								buffer_update(active, edit)?;
+								if private_added_fill {
+									active.private_fill_updates = active.private_fill_updates.saturating_add(1);
+								}
 							}
 						}
 						Ok(Begin::None)
@@ -5241,6 +5248,7 @@ impl TrackServe {
 			tail,
 			parked: false,
 			fin: false,
+			private_retrieval: None,
 			state: EstablishState::Start,
 		}
 	}
@@ -5270,6 +5278,10 @@ impl TrackServe {
 			Begin::None => {
 				if let Sub::Active(active) = sub {
 					kio::wait(|waiter| active.stream.writer.poll_flush(waiter)).await?;
+					self.subscriber.origin.stats().private_retrieval(
+						crate::stats::RetrievalEvent::SharedUpdateFlushed,
+						std::mem::take(&mut active.private_fill_updates),
+					);
 				}
 			}
 		}
@@ -5361,6 +5373,7 @@ struct Establish {
 	parked: bool,
 	/// Lite-07: send clean FIN right after flushing SUBSCRIBE (one-shot, 1 RTT total).
 	fin: bool,
+	private_retrieval: Option<crate::stats::RetrievalEvent>,
 	/// Holds the session busy while the SUBSCRIBE opens.
 	_working: crate::session::Working,
 	state: EstablishState,
@@ -5395,6 +5408,14 @@ impl Establish {
 		stream.writer.buffer(&lite::ControlType::Subscribe)?;
 		stream.writer.buffer(&msg)?;
 		wait!(Send => stream.writer.poll_flush(waiter))?;
+		if self.serve.subscriber.version.has_ranges() {
+			let event = self
+				.private_retrieval
+				.or_else(|| (!self.fill_groups.is_empty()).then_some(crate::stats::RetrievalEvent::SharedOpenFlushed));
+			if let Some(event) = event {
+				self.serve.subscriber.origin.stats().private_retrieval(event, 1);
+			}
+		}
 		if self.fin {
 			stream.writer.finish()?;
 		}
@@ -5452,6 +5473,7 @@ impl Establish {
 			probe_ids: (demand as u64..probes as u64).collect(),
 			fill_ids: (probes as u64..self.ranges.len() as u64).collect(),
 			fill_groups: self.fill_groups.clone(),
+			private_fill_updates: 0,
 			priority: policy.priority,
 			order: policy.order,
 			requested: self.subscription.start(),
@@ -7478,11 +7500,18 @@ impl ServeLoop {
 					// while it reads none of ours needs them read.
 					let flushing = match &mut self.sub {
 						Sub::Active(active) => match active.stream.writer.poll_flush(waiter) {
-							Poll::Ready(Ok(())) => false,
+							Poll::Ready(Ok(())) => {
+								serve.subscriber.origin.stats().private_retrieval(
+									crate::stats::RetrievalEvent::SharedUpdateFlushed,
+									std::mem::take(&mut active.private_fill_updates),
+								);
+								false
+							}
 							// The publisher stopped reading, as it does once it finishes the
 							// track. The update is dropped, and the responses decide how the
 							// subscription ends: cleanly at the FIN, or with a reset's error.
 							Poll::Ready(Err(err)) => {
+								active.private_fill_updates = 0;
 								tracing::debug!(track = %serve.name, %err, "subscribe update dropped");
 								false
 							}
@@ -8160,6 +8189,11 @@ impl kio::Task for SubFillRun {
 						self.finish_err(err);
 						return Poll::Ready(());
 					}
+					self.serve
+						.subscriber
+						.origin
+						.stats()
+						.private_retrieval(crate::stats::RetrievalEvent::FrameRangeFlushed, 1);
 					if let Err(err) = stream.writer.finish() {
 						self.finish_err(err);
 						return Poll::Ready(());

@@ -690,12 +690,14 @@ impl Consumer {
 		key: u64,
 		options: track::FetchOptions,
 		logical: kio::Consumer<track::TrackState>,
+		observer: stats::RetrievalObserver,
 	) -> Fetching {
 		Fetching {
 			route: self.clone(),
 			key,
 			options,
 			logical,
+			observer,
 			pending: None,
 			left: None,
 		}

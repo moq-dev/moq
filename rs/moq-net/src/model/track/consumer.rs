@@ -669,7 +669,31 @@ impl Consumer {
 	/// Fill a wire request, widening a cold or compressed group to a reusable prefix. It asks
 	/// on a reader's behalf, so a key the serving copy gave up for good is answered from
 	/// that drop rather than asked upstream again, as the copy's own readers are.
-	pub(crate) fn fetch_range(&self, key: u64, mut request: FetchOptions) -> kio::Pending<Fetching> {
+	pub(crate) fn fetch_range(&self, key: u64, request: FetchOptions) -> kio::Pending<Fetching> {
+		self.fetch_range_inner(key, request, self.stats.retrieval_observer(), true)
+	}
+
+	/// A logical front's decision-only observer follows its serving copy.
+	/// Leave the copy's payload meter, logical fetch accounting and policy intact.
+	pub(in super::super) fn fetch_range_observed(
+		&self,
+		key: u64,
+		request: FetchOptions,
+		observer: stats::RetrievalObserver,
+	) -> kio::Pending<Fetching> {
+		if !observer.is_active() {
+			return self.fetch_range(key, request);
+		}
+		self.fetch_range_inner(key, request, observer, false)
+	}
+
+	fn fetch_range_inner(
+		&self,
+		key: u64,
+		mut request: FetchOptions,
+		observer: stats::RetrievalObserver,
+		report_terminal: bool,
+	) -> kio::Pending<Fetching> {
 		let state = self.resolve(None).0;
 		{
 			let state = state.read();
@@ -684,10 +708,20 @@ impl Consumer {
 				request.end = None;
 			}
 		}
-		self.fetching(key, request)
+		self.fetching_observed(key, request, observer, report_terminal)
 	}
 
 	pub(super) fn fetching(&self, key: u64, request: FetchOptions) -> kio::Pending<Fetching> {
+		self.fetching_observed(key, request, self.stats.retrieval_observer(), true)
+	}
+
+	fn fetching_observed(
+		&self,
+		key: u64,
+		request: FetchOptions,
+		observer: stats::RetrievalObserver,
+		report_terminal: bool,
+	) -> kio::Pending<Fetching> {
 		let FetchOptions {
 			options,
 			end: frame_end,
@@ -701,6 +735,7 @@ impl Consumer {
 		// Nothing more feeds a whole group, so no route needs to stay up for it: the copy a
 		// front parked serves it without reviving the logical track for one read.
 		if let Some((state, group)) = self.parked_whole(key, options.frame_start) {
+			observer.record(stats::RetrievalEvent::CacheSelected);
 			let fills = state.read().fills.clone();
 			return kio::Pending::new(Fetching {
 				state,
@@ -713,6 +748,8 @@ impl Consumer {
 				result: None,
 				hit: Some(Box::new(group)),
 				stats: self.stats.clone(),
+				reported_terminal: !report_terminal,
+				observer: observer.clone(),
 				resume: None,
 			});
 		}
@@ -733,6 +770,8 @@ impl Consumer {
 				result: None,
 				hit: None,
 				stats: self.stats.clone(),
+				reported_terminal: !report_terminal,
+				observer: observer.clone(),
 				resume: Some(Box::new(resume.fetch_group(
 					key,
 					FetchOptions {
@@ -740,6 +779,7 @@ impl Consumer {
 						end: frame_end,
 					},
 					state.clone(),
+					observer,
 				))),
 			});
 		}
@@ -753,6 +793,8 @@ impl Consumer {
 				end: frame_end,
 			},
 			self.stats.clone(),
+			observer,
+			report_terminal,
 			opened,
 		))
 	}
@@ -1309,9 +1351,17 @@ impl kio::Task for Resolving {
 
 /// Join the fill covering `key`, or queue a one-group fill; `None` when no handler
 /// exists to take one, or for the reserved key `u64::MAX`, which no group holds.
-pub(super) fn queue(fills: &kio::Shared<FillState>, key: u64, request: &FetchOptions) -> Option<Box<fill::Join>> {
+pub(super) fn queue(
+	fills: &kio::Shared<FillState>,
+	key: u64,
+	request: &FetchOptions,
+	observer: &stats::RetrievalObserver,
+) -> Option<Box<fill::Join>> {
 	let options = &request.options;
-	let end = key.checked_add(1)?;
+	let Some(end) = key.checked_add(1) else {
+		observer.record(stats::RetrievalEvent::FillUnavailable);
+		return None;
+	};
 	let ask = fill::Ask {
 		start: Position {
 			group: key,
@@ -1327,9 +1377,17 @@ pub(super) fn queue(fills: &kio::Shared<FillState>, key: u64, request: &FetchOpt
 	};
 	// The handler gate is atomic with a handler dropping (no fill stranded on a queue
 	// nobody drains); with no handler, `Fetching::poll` fails fast.
-	let (joins, _) = fills.lock().join(fills, &ask);
+	let (joins, queued) = fills.lock().join_fetch(fills, &ask);
 	// A fetch reads this one group, so its fill holds it for the fetch.
-	let mut join = joins.into_iter().next()?;
+	let Some(mut join) = joins.into_iter().next() else {
+		observer.record(stats::RetrievalEvent::FillUnavailable);
+		return None;
+	};
+	observer.record(if queued {
+		stats::RetrievalEvent::FillQueued
+	} else {
+		stats::RetrievalEvent::FillJoined
+	});
 	join.set_front(true);
 	Some(Box::new(join))
 }
@@ -1368,6 +1426,8 @@ pub struct Fetching {
 	// Egress stats scope, so the resolved group carries a payload meter (and counts
 	// as one delivered group). Empty (no-op) for an untagged track.
 	pub(super) stats: stats::Scope,
+	pub(super) observer: stats::RetrievalObserver,
+	pub(super) reported_terminal: bool,
 	// A front's logical track: fetched from whichever route serves it. Boxed: rare.
 	pub(super) resume: Option<Box<super::super::resume::Fetching>>,
 }
@@ -1381,6 +1441,8 @@ impl Fetching {
 		key: u64,
 		request: FetchOptions,
 		stats: stats::Scope,
+		observer: stats::RetrievalObserver,
+		report_terminal: bool,
 		opened: crate::clock::Instant,
 	) -> Self {
 		let frames = group::Bounds {
@@ -1394,14 +1456,21 @@ impl Fetching {
 			(state.fills.clone(), state.poll_fetch_cached(key, frames))
 		};
 		let result = match cached.is_pending() {
-			true => queue(&fills, key, &request),
+			true => queue(&fills, key, &request, &observer),
 			false => None,
 		};
 		// Hold a hit until the caller polls: the held consumer keeps the group wanted,
 		// so an abandoned fetch filling it can't abort it in between.
 		let hit = match cached {
-			Poll::Ready(Ok(group)) => Some(Box::new(group)),
-			_ => None,
+			Poll::Ready(Ok(group)) => {
+				observer.record(stats::RetrievalEvent::CacheSelected);
+				Some(Box::new(group))
+			}
+			Poll::Ready(Err(_)) => {
+				observer.record(stats::RetrievalEvent::CacheRejected);
+				None
+			}
+			Poll::Pending => None,
 		};
 		Self {
 			state,
@@ -1414,6 +1483,8 @@ impl Fetching {
 			result,
 			hit,
 			stats,
+			observer,
+			reported_terminal: !report_terminal,
 			resume: None,
 		}
 	}
@@ -1432,6 +1503,13 @@ impl kio::Task for Fetching {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
 		let res = ready!(self.poll_answer(waiter));
+		if !std::mem::replace(&mut self.reported_terminal, true) {
+			self.observer.record(if res.is_ok() {
+				stats::RetrievalEvent::ReaderReturned
+			} else {
+				stats::RetrievalEvent::ReaderFailed
+			});
+		}
 		// Taken, so a batch fill this fetch joined may serve its next group, though the
 		// caller keeps the fetch and its join.
 		if let Some(join) = &self.result {
@@ -1459,6 +1537,7 @@ impl Fetching {
 					end: self.frame_end,
 				},
 				self.state.clone(),
+				self.observer.clone(),
 			)));
 		}
 		if let Some(resume) = &mut self.resume {
