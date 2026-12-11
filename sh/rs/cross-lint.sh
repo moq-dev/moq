@@ -43,8 +43,8 @@ for target in "${targets[@]}"; do
     export "CC_$var=zig-cc.sh" "CXX_$var=zig-c++.sh" "AR_$var=zig-ar.sh"
 done
 
-# Keep cross artifacts in their own target dir inside target/ so check rs_cross
-# does not hold target/.cargo-lock while check rs runs in parallel.
+# Keep cross artifacts in their own target dir inside target/ so the foreign
+# sysroot never thrashes host build fingerprints.
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}/cross"
 
 # Both targets in one build share its host build scripts and proc macros.

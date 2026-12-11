@@ -21,11 +21,11 @@ Scope:
 
 Notes:
 - Watch for breaking API quests (`error-matches.md`, `ffi-exporter.md`,
-  `gateway-import-export-align.md`, `capture-list.md`, etc.) vs patch-safe
+  `capture-list.md`, etc.) vs patch-safe
   additive features and bug fixes (`api-audit-rust-and-ffi-fixes.md`,
   `archive-*`, `audio-*`, `cpal-alsa-runtime.md`, `go-module-proxy.md`, etc.).
 - Skip any quest currently claimed by an open PR (`quest mv` refuses it) or
-  carrying a `Required` link to a quest still in `m1`/`m3` (such as
+  carrying a `Required` link to a quest still in `m3` (such as
   `/quest/m3/release/cut.md` or a quest in `[h-z]*.md`), and list skipped paths
   in the PR body for the closing sweep.
 - If `quest/m3/gpu-ci.md` moves, update its path in

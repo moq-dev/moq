@@ -14,7 +14,7 @@ impact), m2 (additive public API), and m3 (breaking API and wire changes).
 
 ## Plan
 
-Decided 2026-12-04 (maintainer, `/quest-plan` of the final pre-`0.22.0` API audit): ✅ deferred gateway `Import`/`Export` unification across `moq-srt`/`moq-rtmp`/`moq-rtsp`/`moq-webrtc` to [gateway-import-export-align](/quest/m3/gateway-import-export-align.md) (avoiding collision with [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185)) and folded 4 newly found non-breaking bugs (`moq_video::decode::Consumer::set_priority`, `moq_audio::bus::Strip::set_pan` `assert!`, Dart `Server.close()` native leak, `moq-gst` shared Tokio `RUNTIME`) into [api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md), while putting the pre-`0.22.0` breaking cuts, consolidations, and fences in `m2/api-cut` (rejected: pulling gateway unification into `m2`; filing a separate `m3` bug quest; skipping non-breaking bugfixes).
+Decided 2026-12-04 (maintainer, `/quest-plan` of the final pre-`0.22.0` API audit): ✅ deferred gateway `Import`/`Export` unification across `moq-srt`/`moq-rtmp`/`moq-rtsp`/`moq-webrtc` to [moq-dev/moq#11265](https://github.com/moq-dev/moq/issues/11265) (avoiding collision with [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185)) and folded 4 newly found non-breaking bugs (`moq_video::decode::Consumer::set_priority`, `moq_audio::bus::Strip::set_pan` `assert!`, Dart `Server.close()` native leak, `moq-gst` shared Tokio `RUNTIME`) into [api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md), while putting the pre-`0.22.0` breaking cuts, consolidations, and fences in `m2/api-cut` (rejected: pulling gateway unification into `m2`; filing a separate `m3` bug quest; skipping non-breaking bugfixes).
 
 Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works and milestone consistency): ✅ move active correctness, formal verification, fuzzing, simulation, and UX quality quests from `m4` into `m3` (so the `0.22.0` cut sorts them straight into `m1` internal ahead of `m2` additive and `m3` breaking), gate `moq-net-subscribe-machine` and `moq-net-resume-failover` on `simplify-net-model` and `resume-track-consolidation` (the latter deleted 2026-12-06 as unimplementable as planned, so that gate is removed; the idea lives on in [moq-dev/moq#10821](https://github.com/moq-dev/moq/issues/10821)), and add new `m3` quests for the remaining high-ROI verification, guardrail, and UX gaps ([sim-metamorphic-cache](/quest/m3/sim-metamorphic-cache.md), [agent-guardrails](/quest/m3/agent-guardrails.md), [fuzz-e2ee-rtmp-js](/quest/m3/fuzz-e2ee-rtmp-js.md), [tsan-ffi-media-relay](/quest/m3/tsan-ffi-media-relay.md), [watch-av-replay-gate](/quest/m3/watch-av-replay-gate.md), [js-verify-bfs](/quest/m3/js-verify-bfs.md)). See [quest/README.md](/quest/README.md) for the updated 3-tier post-cut milestone model.
 
@@ -82,7 +82,7 @@ them from `main` through a git submodule, so it needs them merged, not
 released. They stay out of m1 and m2 so the cut does not wait on them; each
 starts as soon as its prerequisites (sockets, fastest-reader pacing, outbound
 federation) land. Superseded 2026-11-12 (maintainer, /quest-audit): both moved
-to [m1](/quest/m1/README.md), since the cut no longer waits on m1. The mesh
+to m1, since the cut no longer waits on m1. The mesh
 libraries came back 2026-11-13, below; byte streams moved to Kixel 2026-11-14.
 The mesh libraries left moq for Kixel on 2026-11-14 (maintainer): moq keeps
 what a large live-media platform would use. Socket endpoints, the first of
@@ -113,7 +113,7 @@ would stall behind it.
 - ✅ The 14 m1 quests that waited on m2 work moved here, the cluster-routing
   and mesh epics whole (rejected: m2, where the cut would wait on them;
   pulling their 12 breaking m2 blockers into m1). The
-  [m1 README](/quest/m1/README.md) lists them.
+  m1 README lists them.
 - ✅ [cli-packaging](/quest/m3/cli-packaging.md)'s blockers,
   [capture-alsa-link](/quest/m3/capture-alsa-link.md) and the
   [Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md), moved here from m5 (rejected:

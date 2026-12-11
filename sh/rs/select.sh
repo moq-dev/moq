@@ -193,8 +193,7 @@ platform_crates() {
 # The `package/feature` pairs named by `required-features` on the targets of
 # the crates in $1 (every non-fuzz crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
-# (`.test`), `benches-examples` for benches and examples, or `all` for
-# `--all-targets`.
+# (`.test`), or `all` for `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -205,22 +204,31 @@ required_features() {
         | select(
             $which == "all"
             or ($which == "tests" and .test)
-            or ($which == "benches-examples" and (.kind // [] | any(. == "bench" or . == "example")))
         )
         | (.["required-features"] // [])[]
         | "\($name)/\(.)"' | LC_ALL=C sort -u | tr '\n' ' '
 }
 
-# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
-# defines a bench or example, else `false`.
-has_benches_or_examples() {
+# Prints Cargo arguments (`--package <id>`, `--bench <name>`, `--example <name>`,
+# and optional `--features <list>`) for every bench and example target of the
+# selected crates in $1 (every non-fuzz crate under ALL), one argument per line,
+# or nothing when no selected crate defines a bench or example. Naming targets
+# explicitly avoids `--benches`'s implicit `lib --test` compile on every crate.
+lint_target_args() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
-        | any(
-            .packages[];
-            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
-            and any(.targets[]; .kind // [] | any(. == "bench" or . == "example"))
-        )'
+        | [
+            .packages[]
+            | select(if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            | . + {be: [.targets[] | select(.kind // [] | any(. == "bench" or . == "example"))]}
+            | select(.be | length > 0)
+        ] as $pkgs
+        | if ($pkgs | length) == 0 then empty else
+            ($pkgs | map(.id) | unique | .[] | ("--package", .)),
+            ([$pkgs[].be[] | select(.kind // [] | index("bench")) | .name] | unique | .[] | ("--bench", .)),
+            ([$pkgs[].be[] | select(.kind // [] | index("example")) | .name] | unique | .[] | ("--example", .)),
+            ([$pkgs[] | .name as $name | .be[] | (.["required-features"] // [])[] | "\($name)/\(.)"] | unique | if length > 0 then ("--features", join(" ")) else empty end)
+        end'
 }
 
 # Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
@@ -265,49 +273,30 @@ fi
 
 case "$action" in
     check | check-test | lint)
-        # The session driver's Send proof runs on nightly in its own target dir
-        # (target/send-depth), so overlap it with the stable lint steps and
-        # print its buffered output once it finishes.
-        send_depth_pid=
-        send_depth_log=
-        trap 'rm -f "${send_depth_log:-}"' EXIT
-        if [[ "$action" == lint ]] && wants '(moq-net|moq-tokio)'; then
-            send_depth_log=$(mktemp)
-            just rs send-depth >"$send_depth_log" 2>&1 &
-            send_depth_pid=$!
-        fi
-
         fail=0
         # The isolated feature builds (`just rs features`) stay out of the
         # gate; the Features workflow runs them nightly.
         just rs "$action" "${flags[@]}" || fail=1
-        # Lint benches and examples in check mode (no codegen or linking) with
-        # their required features, since `test` runs nextest on `--tests` alone.
+        # Lint benches and examples in check mode (no codegen or linking) by
+        # naming their targets explicitly, so Cargo does not re-check every
+        # crate's `lib --test` unit suite before `test` builds it.
         if [[ "$fail" -eq 0 && ("$action" == lint || "$action" == check-test) ]]; then
-            has_targets=$(
+            target_args=$(
                 set -e
-                has_benches_or_examples "$names"
+                lint_target_args "$names"
             ) || fail=1
-            if [[ "$fail" -eq 0 && "$has_targets" == true ]]; then
-                target_flags=("${flags[@]}")
-                required=$(
-                    set -e
-                    required_features "$names" benches-examples
-                ) || fail=1
-                if [[ "$fail" -eq 0 ]]; then
-                    features=()
-                    for feature in $required; do
-                        [[ " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
-                    done
-                    if ((${#features[@]})); then target_flags+=(--features "${features[*]}"); fi
-                    just rs lint-targets "${target_flags[@]}" || fail=1
-                fi
+            if [[ "$fail" -eq 0 && -n "$target_args" ]]; then
+                mapfile -t target_flags <<<"$target_args"
+                just rs lint-targets "${target_flags[@]}" || fail=1
             fi
         fi
+        # Heavy isolated compiles run under CI_STRICT (`just ci` and the merge
+        # queue), matching `cargo doc`, so local `just check` stays lean and
+        # runs sequentially without concurrent Cargo oversubscription.
         # The test build enables device features, which can hide unused items
         # in the default-feature test cfg. Keep this compile isolated from the
         # selected dependents, whose features would unify capture back in.
-        if [[ "$fail" -eq 0 && "$action" == lint ]] && wants '(moq-video|moq-audio)'; then
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-video|moq-audio)'; then
             just rs media-defaults || fail=1
         fi
         # Device code behind the off-by-default `capture` feature. check-test
@@ -316,14 +305,19 @@ case "$action" in
             if [[ "$action" == check-test ]]; then just rs capture-test || fail=1; else just rs capture || fail=1; fi
         fi
         # moq-net without `async`, which every other build unifies back in.
-        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
+        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs no-async || fail=1; fi
         # moq-net's `fuzz` module without the `test-support` other builds unify in.
-        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
+        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
         # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
         # property that its dependencies can change too (a field gaining drop glue).
         # Matched as a whole name, since `wants` takes `kuic-sock` for kuic.
-        if [[ "$fail" -eq 0 && "$action" == lint ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             just rs frame-drop || fail=1
+        fi
+        # The session driver's Send proof runs on nightly in its own target dir
+        # (target/send-depth); keep it sequential so it never overlaps cargo doc.
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio)'; then
+            just rs send-depth || fail=1
         fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
@@ -335,12 +329,6 @@ case "$action" in
         # `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             just rs kuic-many || fail=1
-        fi
-        if [[ -n "$send_depth_pid" ]]; then
-            send_depth_rc=0
-            wait "$send_depth_pid" || send_depth_rc=$?
-            cat "$send_depth_log"
-            if [[ "$send_depth_rc" -ne 0 ]]; then fail=1; fi
         fi
         exit "$fail"
         ;;

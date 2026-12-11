@@ -10,14 +10,25 @@ type Step = {
 	if?: string;
 };
 
-test("self-hosted queue jobs use local caches without R2 credentials", async () => {
+test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without B2 credentials", async () => {
 	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
-	const setup = action.runs.steps.find((step: Step) => step.uses?.startsWith("jdx/mr-boxington-action@"));
-	const expression = setup.with.backend
-		.replaceAll("inputs.access-key-id", 'inputs["access-key-id"]')
-		.replaceAll("inputs.secret-access-key", 'inputs["secret-access-key"]')
-		.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
-	const backend = new Function("runner", "inputs", `return (${expression});`);
+	const setups = action.runs.steps.filter((step: Step) => step.uses?.startsWith("jdx/mr-boxington-action@"));
+	expect(setups).toHaveLength(2);
+	const selfHosted = setups.find((step: Step) => step.id === "mbx-self-hosted");
+	const hosted = setups.find((step: Step) => step.id === "mbx-hosted");
+	expect(selfHosted.if).toBe("runner.environment == 'self-hosted'");
+	expect(hosted.if).toBe("runner.environment != 'self-hosted'");
+	const evalExpr = (expr: string) =>
+		new Function(
+			"runner",
+			"inputs",
+			`return (${expr
+				.replaceAll("inputs.access-key-id", 'inputs["access-key-id"]')
+				.replaceAll("inputs.secret-access-key", 'inputs["secret-access-key"]')
+				.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`,
+		);
+	const selfHostedBackend = evalExpr(selfHosted.with.backend);
+	const hostedBackend = evalExpr(hosted.with.backend);
 	// GitHub's expression `startsWith`, so the guard evaluates as written.
 	const startsWith = (value: string, prefix: string) => value.startsWith(prefix);
 	const guard = new Function("runner", "github", "startsWith", `return (${action.runs.steps[0].if});`);
@@ -43,15 +54,27 @@ test("self-hosted queue jobs use local caches without R2 credentials", async () 
 			}
 		}
 	}
+	// Linux self-hosted runners inherit MBX_REMOTE_* from their ci-slot unit without overrides;
+	// non-Linux self-hosted runners (such as Windows) stay on local storage.
+	expect(selfHosted.with["remote-url"]).toBeUndefined();
+	expect(selfHosted.with["server-url"]).toBeUndefined();
+	expect(selfHosted.with.namespace).toBeUndefined();
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux" }, {})).toBe("remote");
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Windows" }, {})).toBe("local");
+	expect(selfHostedBackend({ environment: "self-hosted", os: "macOS" }, {})).toBe("local");
+	// Hosted runners keep B2 remote caching when credentials are supplied.
+	expect(hosted.with["remote-url"]).toBe("s3://mbx-moq-dev");
+	expect(hosted.with.namespace).toBe("${{ runner.os }}-${{ runner.arch }}");
 	for (const credentials of [
 		{ "access-key-id": "key", "secret-access-key": "secret" },
 		{ "access-key-id": "", "secret-access-key": "" },
 	]) {
-		expect(backend({ environment: "self-hosted" }, credentials)).toBe("local");
-		expect(backend({ environment: "github-hosted" }, credentials)).toBe(
+		expect(hostedBackend({ environment: "github-hosted", os: "Linux" }, credentials)).toBe(
 			credentials["access-key-id"] ? "remote" : "local",
 		);
 	}
+	const dropState = action.runs.steps.find((step: Step) => step.name === "Drop another mbx version's private state");
+	expect(dropState.env.VERSION).toBe("${{ steps.mbx-self-hosted.outputs.mbx-version }}");
 	for (const name of ["Cache credentials", "Check the cache"]) {
 		expect(action.runs.steps.find((step: Step) => step.name === name).if).toStartWith(
 			"runner.environment != 'self-hosted'",

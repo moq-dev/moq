@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every remaining `/quest/m3/release/cut.md` or legacy `m1`/`m3`/`m4` cut
+Every remaining `/quest/m3/release/cut.md` or legacy `m3`/`m4` cut
 artifact is retired or moved (keeping `m4`/`m5` gated until drained), every
 remaining quest in `quest/m3/release/`, all eleven `quest/m3/audit-*.md` quests,
 and any legacy quests blocked solely on `cut.md` are moved to the versioned
@@ -78,7 +78,7 @@ Then:
        `<v>=0.23`), including recurring audits and post-publication proofs:
        - Post-publication proofs whose artifacts `<v>` just shipped (such as
          `c-publish.md`) -> `<v>.0/release/` (dropping their cut `Required`).
-       - Patch-safe bug fixes -> `<v>.0/`.
+       - Patch-safe bug fixes and development velocity -> `<v>.0/`.
        - Patch-safe additive work and recurring audits -> `<v>.x/` (updating
          each audit's and `vendor-sync/README.md`'s next-run recurrence to
          `<v+2>` requiring `/quest/<v+2>/cycle-cut.md`).
@@ -88,10 +88,10 @@ Then:
          finished cut `Required`) -> stays in `<v+1>`.
        - Low-priority work nobody waits on yet -> `<v+2>`.
      - Move any remaining quests still open in `0.22.0` and `0.22.x` (such as
-       `test-flakes-N`, `interop-green`, still-relevant fixes/additive work, or
-       deferred items) into `<v>.0` / `<v>.x` (or `<v+2>` if deferred) so the
-       retired patch milestones empty cleanly and never linger ahead of
-       `<v>.0`.
+       `test-flakes-N`, `interop-green`, velocity work, still-relevant
+       fixes/additive work, or deferred items) into `<v>.0` / `<v>.x` (or
+       `<v+2>` if deferred) so the retired patch milestones empty cleanly and
+       never linger ahead of `<v>.0`.
      - Move the recurring on-demand cut into `<v>.0/release/cut.md` and create
        the new non-breaking cut gate in `<v>.x/cut-gate/` so both `<v>.0` and
        `<v>.x` are populated.

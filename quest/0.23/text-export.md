@@ -37,11 +37,6 @@ open, which on 0.22.x holds the open cluster until the next frame.
 Public API: breaking in `moq-hls`, additive in `moq-mux` and the CLI. Wire:
 none.
 
-## Waiting
-
-- Maintainer (action): open the breaking phase before this re-lands. Check: `version.json`'s
-  `"phase"` is `"breaking"`.
-
 ## Related
 
 - [moq-dev/moq#10965](https://github.com/moq-dev/moq/issues/10965) - edge cases deferred from that PR's review, which apply again once this re-lands
