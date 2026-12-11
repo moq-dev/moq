@@ -2,30 +2,40 @@
 
 ## Goal
 
-On Linux, moq-audio's capture, playback, and device listing run on three
+On Linux, moq-audio's capture, playback, and device listing run on two
 hosts it drives itself, each loaded at runtime and skipped when its library
-is missing: PipeWire through `kodecs-pipewire`, PulseAudio through the
-pure-Rust `pulseaudio` crate (a protocol client, no library), and ALSA
-through `kodecs-alsa`. A Linux build then needs no system headers,
-pkg-config, or libclang, carries no load-time requirement on libasound or
-libpipewire, and still finds devices on a host with no sound server. macOS
-and Windows stay on `cpal` (CoreAudio, WASAPI), which leaves the Linux
-dependency graph.
+is missing: PipeWire through `kodecs-pipewire` and ALSA through
+`kodecs-alsa`, dropping the pure-Rust PulseAudio host. A Linux build then
+needs no system headers, pkg-config, or libclang, carries no load-time
+requirement on libasound or libpipewire, and still finds devices on a host
+with no sound server. Keep the existing `pulseaudio` Cargo feature in
+`moq-audio` and `moq-cli` as a no-op until `0.23` (`version.json`
+`phase = "additive"`). macOS and Windows stay on `cpal` (CoreAudio,
+WASAPI), which leaves the Linux dependency graph.
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, /quest-import of
+Decided 2026-12-11 (maintainer, `/quest-import` of
+[moq-dev/moq#11312](https://github.com/moq-dev/moq/issues/11312)),
+superseding the 2026-12-01 three-host plan: ✅ simplify Linux audio from
+three hosts to two, PipeWire (`kodecs-pipewire`) then ALSA (`kodecs-alsa`),
+dropping the pure-Rust `pulseaudio` host; keep the existing `pulseaudio`
+Cargo feature in `moq-audio` and `moq-cli` as a no-op until `0.23`
+(`version.json` `phase = "additive"`); and delete
+`quest/m3/pulseaudio-capture-period.md` as moot (rejected: keeping
+`pulseaudio-capture-period.md` as an interim fix; keeping the 2026-12-01
+three-host plan). Accepted trade-off: PulseAudio-only systems fall back to
+ALSA's `default` device through the `pulse` plugin (requires
+`alsa-plugins`, offers no named device selection, has coarser latency, and
+emits transient `EIO`s already tolerated by `playback::Engine` in
+`rs/moq-audio/src/playback/driver.rs`).
+
+Earlier context (2026-12-01, maintainer, `/quest-import` of
 [moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
-follow-up): ✅ Linux audio moves off upstream `cpal` onto `kodecs-pipewire`,
-pure-Rust `pulseaudio`, and `kodecs-alsa`, waiting on kodecs's publishes
-(rejected: replanning only once both publish; keeping the wait on
-[RustAudio/cpal#1421](https://github.com/RustAudio/cpal/issues/1421)). This
-replaces the 2026-10-08 plan to park until cpal loads libasound at runtime
-and the 2026-11-15 one to fork cpal, alsa, and alsa-sys once that wait
-blocked: #1421 got no decision (a cpal maintainer replied that an optional
-ALSA host would break existing builds), and kodecs now plans both crates,
-loaded with `dlopen` and built from checked-in bindings (rejected there: a
-cpal fork; a cross-platform `kodecs-audio` wrapper).
+follow-up): Linux audio moves off upstream `cpal` onto kodecs's
+`dlopen`-loaded crates built from checked-in bindings, waiting on
+kodecs's publishes rather than [RustAudio/cpal#1421](https://github.com/RustAudio/cpal/issues/1421)
+or a cpal fork.
 
 Guidance:
 
@@ -33,31 +43,39 @@ Guidance:
   API, with `cpal` a dependency for macOS and Windows only. Cover what
   moq-audio takes from cpal today (devices, the default device, input and
   output streams with a period, sample formats), not a general audio API.
-- Host order: PipeWire, PulseAudio, then ALSA, so a machine running a sound
-  server keeps its routing and device names and a headless one still reaches
-  ALSA. Both kodecs crates expose `load() -> Result<(), LoadError>` with an
-  injectable loader, as `kodecs-nvenc` does: call it at setup, fall through
-  on a `LoadError` or when a sound server refuses the connection (PulseAudio
-  has no `load()`, and a loaded libpipewire on a headless host has no server),
-  and fail loudly only when no host connects.
-- PulseAudio periods: ask for about 20 ms in both directions, since the
-  server's default is 2 s
-  ([PulseAudio capture periods](/quest/m3/pulseaudio-capture-period.md));
-  carry that quest's rule over if it landed on cpal's host first.
-- moq-audio's `pipewire` and `pulseaudio` features only customize cpal
-  today. With every host loaded at runtime they may have nothing left to
-  pick; decide in the PR whether they stay as host opt-outs or go (removing
-  a feature breaks moq-audio's dependents), with moq-cli's matching flags.
-- Tests: each host for real in `just rs audio-devices` (the private null
-  sink serves PulseAudio; kodecs tests ALSA's `null` PCM and a private
-  headless PipeWire daemon the same way), a missing-library test per host,
-  and `readelf -d` on a `capture,playback` build listing neither
-  `libasound.so.2` nor `libpipewire-0.3.so.0` under `NEEDED`.
-- Update moq-audio's and moq-cli's feature comments that call libasound a
-  build-time link.
+- Host order: PipeWire (`kodecs-pipewire`), then ALSA (`kodecs-alsa`), so a
+  modern Linux desktop keeps PipeWire's routing and device names, a
+  headless or embedded host reaches kernel ALSA directly, and a
+  PulseAudio-only host falls back to ALSA's `default` device via the
+  `pulse` plugin. Both kodecs crates expose `load() -> Result<(), LoadError>`
+  with an injectable loader, as `kodecs-nvenc` does: call it at setup, fall
+  through on a `LoadError` or when a loaded `libpipewire` has no running
+  server and refuses the connection, and fail loudly only when no host
+  connects.
+- Remove cpal's Linux PulseAudio period special case in
+  `playback::device::buffer_size` (`rs/moq-audio/src/playback/device.rs`)
+  once Linux leaves `cpal`, since macOS and Windows do not use PulseAudio.
+- Cargo features: keep `moq-audio`'s and `moq-cli`'s `pulseaudio` feature
+  as a documented no-op while `version.json` `phase = "additive"`, filing a
+  `0.23` follow-up to remove it (or removing it directly if this quest
+  lands in `0.23`). Keep `moq-audio`'s `pipewire` feature additive-safe
+  while `phase = "additive"` (folding runtime-loaded PipeWire into
+  `capture`/`playback` and keeping `pipewire` as an alias/no-op until
+  `0.23`, matching [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md)),
+  alongside `moq-cli`'s matching flags.
+- Tests: exercise both hosts for real in `just rs audio-devices`
+  (`rs/justfile`: private headless PipeWire daemon via `test/lib/pipewire.py`,
+  and ALSA via `null` PCM plus ALSA's `pulse` plugin against
+  `test/lib/pulse.py` to cover the PulseAudio fallback), a missing-library
+  test per host, and `readelf -d` on a `capture,playback` build listing
+  neither `libasound.so.2` nor `libpipewire-0.3.so.0` under `NEEDED`.
+- Update feature comments in `rs/moq-audio/Cargo.toml`,
+  `rs/moq-cli/Cargo.toml`, and `doc/lib/rs/moq-audio.md` to drop libasound
+  build-time link notes and document `pulseaudio` as a no-op until `0.23`.
 
-Public API: `capture` and `playback` are unchanged; moq-audio's host
-features may change (above). Wire: none.
+Public API: `capture` and `playback` are unchanged; `pulseaudio` (and
+`pipewire` while `phase = "additive"`) stay as no-op/alias Cargo features
+until `0.23`. Wire: none.
 
 ## Waiting
 
