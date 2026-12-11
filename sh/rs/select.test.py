@@ -15,20 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import parallel_tests
 
 ROOT = Path(__file__).resolve().parents[2]
-FUZZ_CRATES = sorted(
-    package["name"]
-    for package in json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )["packages"]
-    if package["name"].endswith("-fuzz")
-)
-FUZZ_EXCLUDES = " ".join(f"--exclude {crate}" for crate in FUZZ_CRATES)
 DEVICE_FEATURES = (
     "moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-cli/play moq-cli/openh264"
 )
@@ -49,7 +35,6 @@ def target_features(which="tests"):
         {
             f"{package['name']}/{feature}"
             for package in metadata["packages"]
-            if not package["name"].endswith("-fuzz")
             for target in package["targets"]
             if (target["test"] if which == "tests" else bool({"bench", "example"} & set(target["kind"])))
             for feature in target.get("required-features", [])
@@ -75,18 +60,33 @@ def read_probes(glob):
     return [glob.replace("**/", nested).replace("**", "added").replace("*", "added") for nested in ("", "added/")]
 
 
+def tested(call):
+    """The crates a test call runs, by name: its nextest filter's packages, or else its `--package` ids."""
+    names = re.findall(r"package\(=([^)]+)\)", call)
+    # An id is `<url>#<name>@<version>`, or `<url>#<version>` for a directory named after its crate.
+    ids = re.findall(r"--package (\S+)", call)
+    return set(names) or {re.sub(r"^.*#([^@]+)@.*$|^.*/([^/#]+)#.*$", lambda m: m[1] or m[2], id) for id in ids}
+
+
+def test_calls(calls, kuic_many=False):
+    """The `rs test` calls among a selection's recipe calls, besides kuic's many-path rerun unless asked."""
+    return [
+        call
+        for call in calls
+        if call.startswith("rs test ") and (kuic_many or not call.endswith("package(=kuic) & kind(lib)"))
+    ]
+
+
 class SelectTest(unittest.TestCase):
-    def test_every_fuzz_crate_is_excluded(self):
-        # More than one, so a derivation that finds none cannot pass.
-        self.assertGreater(len(FUZZ_CRATES), 1)
-        # rs/justfile cannot call sh/rs/no-fuzz.sh, so its list is checked against the members.
-        recipe = re.search(r'^no_fuzz := "([^"]*)"', (ROOT / "rs/justfile").read_text(), re.M).group(1)
-        self.assertEqual(sorted(re.findall(r"--exclude (\S+)", recipe)), FUZZ_CRATES)
-        listed = subprocess.run(["bash", "sh/rs/no-fuzz.sh"], cwd=ROOT, check=True, capture_output=True, text=True)
-        self.assertEqual(listed.stdout.split(), FUZZ_CRATES)
+    def test_the_workspace_never_resolves_libfuzzer(self):
+        # libFuzzer needs nightly and sanitizer flags, so the harness lives in fuzz/'s own
+        # workspace and every `--workspace` build here stays on stable.
+        lock = (ROOT / "Cargo.lock").read_text()
+        self.assertIn('name = "moq-net"', lock)
+        self.assertNotIn('name = "libfuzzer-sys"', lock)
 
     # CI runs target lints before its test build.
-    def selected(self, *paths, action="lint", github_actions=False, strict=False):
+    def selected(self, *paths, action="lint", github_actions=False, strict=False, lock_seeds=None):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
@@ -100,6 +100,14 @@ class SelectTest(unittest.TestCase):
                 "os.write(fd, (' '.join(sys.argv[1:]) + '\\n').encode())\n"
             )
             just.chmod(0o755)
+            if lock_seeds is not None:
+                # Stands in for the lockfile diff, which reads this checkout's own history.
+                python = scratch / "python3"
+                python.write_text(
+                    f'#!/bin/sh\n[ "$1" != sh/rs/lock-seeds.py ] || {{ printf "%s" "$LOCK_SEEDS"; exit; }}\n'
+                    f'exec {sys.executable} "$@"\n'
+                )
+                python.chmod(0o755)
             changed = scratch / "changed"
             changed.write_text("\n".join(paths) + "\n")
             env = dict(
@@ -111,6 +119,10 @@ class SelectTest(unittest.TestCase):
                 GITHUB_ACTIONS=str(github_actions).lower(),
             )
             env.pop("CI_STRICT", None)
+            # Without a base, a lockfile change selects everything; sh/dispatch.sh exports one.
+            env.pop("CHANGED_BASE", None)
+            if lock_seeds is not None:
+                env.update(CHANGED_BASE="HEAD", LOCK_SEEDS="".join(f"{seed}\n" for seed in lock_seeds))
             if strict:
                 env["CI_STRICT"] = "1"
             subprocess.run(
@@ -126,14 +138,14 @@ class SelectTest(unittest.TestCase):
     def test_nextest_launcher_selects_workspace(self):
         features = [*DEVICE_FEATURES.split(), "moq-relay/test-support", "moq-net/async"]
         features += [feature for feature in target_features("tests") if feature not in features]
-        bench_features = target_features("benches-examples")
+        bench_features = sorted({feature.split("/", 1)[1] for feature in target_features("benches-examples")})
         for github_actions in (False, True):
             for action in ("check", "check-test", "lint", "test"):
                 with self.subTest(action=action, github_actions=github_actions):
                     suffix = f" --features {' '.join(features)}" if action == "test" else ""
                     suffix += " --timings" if github_actions and action == "test" else ""
                     calls = self.selected("sh/rs/nextest.sh", action=action, github_actions=github_actions)
-                    self.assertIn(f"rs {action} --workspace {FUZZ_EXCLUDES}{suffix}", calls)
+                    self.assertIn(f"rs {action} --workspace{suffix}", calls)
                     if action in ("lint", "check-test"):
                         (lint_call,) = [call for call in calls if call.startswith("rs lint-targets ")]
                         self.assertNotIn("--benches", lint_call)
@@ -150,12 +162,12 @@ class SelectTest(unittest.TestCase):
             for action in ("lint", "test"):
                 with self.subTest(path=path, action=action):
                     calls = self.selected(path, action=action)
-                    self.assertTrue(any(call.startswith(f"rs {action} --workspace ") for call in calls), calls)
+                    self.assertTrue(any(call.split()[:3] == ["rs", action, "--workspace"] for call in calls), calls)
 
     def test_hakari_configuration_selects_workspace(self):
         # It shapes the workspace-hack every crate depends on, and the lint checks it.
         calls = self.selected(".config/hakari.toml")
-        self.assertTrue(any(call.startswith("rs lint --workspace ") for call in calls), calls)
+        self.assertTrue(any(call.split()[:3] == ["rs", "lint", "--workspace"] for call in calls), calls)
         self.assertRegex(".config/hakari.toml", dispatch_scope())
 
     def test_workspace_clippy_configuration_selects_workspace(self):
@@ -163,7 +175,7 @@ class SelectTest(unittest.TestCase):
         for paths in (("clippy.toml",), ("clippy.toml", "rs/moq-stats/src/lib.rs")):
             with self.subTest(paths=paths):
                 calls = self.selected(*paths)
-                self.assertTrue(any(call.startswith("rs lint --workspace ") for call in calls), calls)
+                self.assertTrue(any(call.split()[:3] == ["rs", "lint", "--workspace"] for call in calls), calls)
         scope = dispatch_scope()
         self.assertRegex("clippy.toml", scope)
 
@@ -228,7 +240,8 @@ class SelectTest(unittest.TestCase):
         # Upstream crate edits cannot alter rs/libmoq/src (where cbindgen reads moq.h),
         # so they skip the extra libmoq header check while still testing libmoq.
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/moq-net/src/lib.rs"))
-        self.assertTrue(any("/rs/libmoq#" in call for call in self.selected("rs/moq-net/src/lib.rs", action="test")))
+        (call,) = test_calls(self.selected("rs/moq-net/src/lib.rs", action="test"))
+        self.assertIn("libmoq", tested(call))
         # Only the lint phase runs it, and only when libmoq is seeded.
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/libmoq/src/lib.rs", action="test"))
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/moq-auth/src/lib.rs"))
@@ -279,25 +292,43 @@ class SelectTest(unittest.TestCase):
                 for recipe in recipes + ("rs send-depth",):
                     self.assertNotIn(recipe, calls)
 
-    def test_device_features_join_the_one_test_build(self):
-        for path, features in (
-            ("rs/moq-audio/src/lib.rs", DEVICE_FEATURES),
-            ("rs/moq-cli/src/main.rs", "moq-cli/play moq-cli/openh264"),
-            ("rs/moq-relay/tests/integration/cluster_drain.rs", "moq-relay/test-support"),
+    def test_every_selection_compiles_the_full_test_build(self):
+        # A selection narrows only which tests run, so its crates and their
+        # dependencies compile with the full build's features and share its cache keys.
+        (full,) = test_calls(self.selected("sh/rs/nextest.sh", action="test"))
+        self.assertIn(f" --features {DEVICE_FEATURES} ", full)
+        for path, crates in (
+            ("rs/moq-audio/src/lib.rs", {"moq-audio", "moq-cli"}),
+            ("rs/moq-transcode/src/lib.rs", {"moq-transcode", "moq-cli"}),
+            ("rs/moq-relay/tests/integration/cluster_drain.rs", {"moq-relay"}),
+            ("rs/moq-boy/src/main.rs", {"moq-boy"}),
         ):
             with self.subTest(path=path):
-                calls = [call for call in self.selected(path, action="test") if call.startswith("rs test ")]
-                self.assertEqual(len(calls), 1, calls)
-                # The targets' required features follow the device ones.
-                self.assertIn(f" --features {features}", calls[0])
-        # A dependency of the media crates still runs both their device tests,
-        # after building the example library the plugin host's tests load.
+                (call,) = test_calls(self.selected(path, action="test"))
+                # Less moq-gst, which needs GStreamer and adds no feature to another crate.
+                build = call.split(" --no-tests=pass -E ", 1)[0]
+                self.assertEqual(build.replace(" --exclude moq-gst", ""), full)
+                self.assertTrue(crates <= tested(call), call)
+                self.assertNotIn("moq-net", tested(call))
+        (call,) = test_calls(self.selected("rs/moq-boy/src/main.rs", action="test"))
+        self.assertIn(" --exclude moq-gst ", call)
+        (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
+        self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
+        # The plugin host's tests load an example library, built only when they run.
         calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
         self.assertEqual(calls[0], "rs test-plugins", calls)
-        self.assertIn("--package moq-video --package moq-audio", calls[1])
-        self.assertIn(" moq-audio/plugin-host", calls[1])
-        # A run without the plugin host's feature skips the example build.
         self.assertNotIn("rs test-plugins", self.selected("rs/moq-cli/src/main.rs", action="test"))
+
+    def test_kuic_many_reruns_the_test_build(self):
+        # The same packages and features, so Cargo compiles nothing again.
+        kuic = " -E package(=kuic) & kind(lib)"
+        for path in ("rs/kuic/src/lib.rs", "sh/rs/nextest.sh"):
+            with self.subTest(path=path):
+                build, rerun = test_calls(self.selected(path, action="test"), kuic_many=True)
+                self.assertEqual(rerun, build.split(" --no-tests=pass -E ", 1)[0] + kuic)
+        calls = self.selected("rs/kuic/src/lib.rs", action="check-test")
+        build = next(call for call in calls if call.startswith("rs check-test "))
+        self.assertIn(build.replace("rs check-test ", "rs test --no-tests=pass ") + kuic, calls)
 
     def test_a_local_cross_lint_keeps_the_crates_that_name_a_platform(self):
         def cross(strict):
@@ -379,7 +410,6 @@ class SelectTest(unittest.TestCase):
                     package("ffi", "cdylib", "staticlib"),
                     package("cli", "bin"),
                     package("boy", "bin", "example"),
-                    package("lib-fuzz", "lib"),
                 ]
             }
         )
@@ -410,13 +440,13 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path):
                 calls = self.selected(path, action="test")
                 self.assertEqual(len(calls), 1, calls)
-                self.assertIn("/rs/moq-relay#", calls[0])
+                self.assertIn("moq-relay", tested(calls[0]))
 
     def test_net_session_tests_follow_the_library(self):
         for path in ("rs/moq-net/src/lib.rs", "rs/moq-json/src/lib.rs", "rs/moq-net-tests/tests/integration/main.rs"):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
-                self.assertTrue(any("/rs/moq-net-tests#" in call for call in calls), calls)
+                (call,) = test_calls(self.selected(path, action="test"))
+                self.assertIn("moq-net-tests", tested(call))
 
     def test_out_of_crate_target_selects_its_crate(self):
         # moq-interop builds the Rust interop clients from outside its crate.
@@ -442,8 +472,8 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-net/benches/session/added.rs", "moq-relay"),
         ):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
-                self.assertTrue(any(f"/rs/{crate}#" in call for call in calls), calls)
+                (call,) = test_calls(self.selected(path, action="test"))
+                self.assertIn(crate, tested(call))
         for path in ("test/interop/clients/js/added.ts", "doc/concept/audio-jitter/clock/reference.ts"):
             with self.subTest(path=path):
                 self.assertEqual(self.selected(path), [])
@@ -544,22 +574,35 @@ class SelectTest(unittest.TestCase):
 
     def test_a_bench_selects_only_its_crate(self):
         bench = "rs/moq-stats/benches/producer_tick.rs"
-        for action in ("lint", "test"):
-            with self.subTest(action=action):
-                calls = self.selected(bench, action=action)
-                self.assertTrue(any("#moq-stats@" in call or "/rs/moq-stats#" in call for call in calls), calls)
-                self.assertFalse(any("moq-relay" in call or "moq-cli" in call for call in calls), calls)
-        calls = self.selected(bench, "rs/moq-stats/src/lib.rs", action="test")
-        self.assertTrue(any("/rs/moq-relay#" in call for call in calls), calls)
+        calls = self.selected(bench)
+        self.assertTrue(any("#moq-stats@" in call or "/rs/moq-stats#" in call for call in calls), calls)
+        self.assertFalse(any("moq-relay" in call or "moq-cli" in call for call in calls), calls)
+        (call,) = test_calls(self.selected(bench, action="test"))
+        self.assertEqual(tested(call), {"moq-stats"})
+        (call,) = test_calls(self.selected(bench, "rs/moq-stats/src/lib.rs", action="test"))
+        self.assertIn("moq-relay", tested(call))
 
-    def selected_crates(self, *paths):
-        """The crates the test build holds for a diff, by name."""
-        (call,) = [call for call in self.selected(*paths, action="test") if call.startswith("rs test ")]
-        # An id is `<url>#<name>@<version>`, or `<url>#<version>` for a directory named after its crate.
-        return {
-            re.sub(r"^.*#([^@]+)@.*$|^.*/([^/#]+)#.*$", lambda m: m[1] or m[2], id)
-            for id in re.findall(r"--package (\S+)", call)
-        }
+    def selected_crates(self, *paths, lock_seeds=None):
+        """The crates whose tests a diff runs, by name."""
+        calls = test_calls(self.selected(*paths, action="test", lock_seeds=lock_seeds))
+        if not calls:
+            return set()
+        (call,) = calls
+        return tested(call)
+
+    def test_a_lockfile_change_selects_the_crates_it_reaches(self):
+        # A seed selects what a change to its source would: itself and its dependents.
+        source = self.selected_crates("rs/moq-stats/src/lib.rs")
+        self.assertIn("moq-relay", source)
+        self.assertNotIn("moq-net", source)
+        for path in ("Cargo.lock", "Cargo.toml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(path, lock_seeds=["moq-stats"]), source)
+        # The workspace's own lints run only beside a crate, so reaching none still runs everything.
+        for seeds in (["ALL"], None, []):
+            with self.subTest(seeds=seeds):
+                calls = self.selected("Cargo.lock", action="test", lock_seeds=seeds)
+                self.assertTrue(any(call.split()[:3] == ["rs", "test", "--workspace"] for call in calls), calls)
 
     def test_a_target_change_selects_only_its_crate(self):
         # No crate depends on another's tests or examples, so their changes stop there.
@@ -578,6 +621,12 @@ class SelectTest(unittest.TestCase):
                 self.assertNotIn("moq-cli", crates)
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
+
+    def test_a_fuzz_shim_selects_the_crate_it_fuzzes(self):
+        # fuzz/ is outside the workspace, so its shims would otherwise select nothing.
+        self.assertIn("moq-net", self.selected_crates("fuzz/fuzz_targets/moq-net/lite.rs"))
+        self.assertTrue({"kuic-sock", "moq-auth"} <= self.selected_crates("fuzz/Cargo.toml"))
+        self.assertRegex("fuzz/fuzz_targets/moq-net/lite.rs", dispatch_scope())
 
     def test_a_nested_crate_owns_its_files(self):
         # kio-macros sits at rs/kio/macros, inside kio's directory.
@@ -606,19 +655,45 @@ class SelectTest(unittest.TestCase):
         # skip the targets without a word. Benches are linted in check mode
         # during `lint`, not linked during `test`.
         for bench, feature in (
-            ("rs/moq-stats/benches/producer_tick.rs", "moq-stats/bench"),
-            ("rs/moq-net/benches/codec.rs", "moq-net/fuzz"),
-            ("rs/moq-relay/benches/session.rs", "moq-relay/test-support"),
-            ("rs/kuic/benches/wire.rs", "kuic/fuzz"),
+            ("rs/moq-stats/benches/producer_tick.rs", "bench"),
+            ("rs/moq-net/benches/codec.rs", "fuzz"),
+            ("rs/moq-relay/benches/session.rs", "test-support"),
+            ("rs/kuic/benches/wire.rs", "fuzz"),
         ):
             with self.subTest(bench=bench):
                 (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
                 self.assertIn(feature, call.split(" --features ", 1)[1].split())
                 self.assertIn("--bench ", call)
                 self.assertNotIn("--benches", call)
-                (test_call,) = [call for call in self.selected(bench, action="test") if call.startswith("rs test ")]
+                (test_call,) = test_calls(self.selected(bench, action="test"))
                 self.assertNotIn("--benches", test_call)
                 self.assertNotIn("--examples", test_call)
+
+    def test_lint_targets_plan_every_target_with_required_features(self):
+        # The arguments name every bench and example, so Cargo refuses a target
+        # whose required features are off rather than skipping it, and macOS
+        # refuses a qualified `package/feature` under `--package`. Planning the
+        # real arguments (the unit graph needs no compile) fails on either.
+        script = (ROOT / "sh/rs/select.sh").read_text()
+        function = re.search(r"^lint_target_args\(\) \{\n.*?^\}\n", script, re.M | re.S).group(0)
+        env = dict(os.environ, BASH_ENV=os.devnull)
+        args = subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\npackages=ALL\n{function}lint_target_args ''"],
+            cwd=ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertIn("--example", args)
+        subprocess.run(
+            ["cargo", "check", "--locked", "--unit-graph", "-Zunstable-options", *args],
+            cwd=ROOT,
+            env=dict(env, RUSTC_BOOTSTRAP="1"),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
     def test_a_binary_alone_enables_its_required_features(self):
         # moq-boy's only target is its binary, so without openh264 the build
@@ -693,10 +768,9 @@ class MetadataTest(unittest.TestCase):
         result = self.run_selection(fixture=self.metadata())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
-        self.assertEqual(
-            self.calls.read_text().splitlines(),
-            ["rs test --package path+file:///rs/dependent#1.0.0 --package path+file:///rs/seed#1.0.0 --no-tests=pass"],
-        )
+        (call,) = self.calls.read_text().splitlines()
+        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=seed)"), call)
 
     def test_malformed_metadata_stops_before_running_tests(self):
         for field in ("json", "manifest_path", "workspace_root", "targets", "dependencies"):
@@ -714,26 +788,14 @@ class MetadataTest(unittest.TestCase):
         seed = metadata["packages"][0]
         seed.update(name="renamed", id="path+file:///rs/seed#renamed@1.0.0")
         metadata["packages"][1]["dependencies"] = [{"name": "renamed"}]
-        # A fuzz crate nested in the seed's directory owns nothing and is never selected.
-        metadata["packages"].append(
-            {
-                **seed,
-                "name": "seed-fuzz",
-                "id": "path+file:///rs/seed/fuzz#seed-fuzz@0.0.0",
-                "manifest_path": "/rs/seed/fuzz/Cargo.toml",
-            }
-        )
-        self.changed.write_text("rs/seed/src/lib.rs\nrs/seed/fuzz/src/lib.rs\n")
+        # A committed fuzz regression belongs to the crate whose tests replay it.
+        self.changed.write_text("rs/seed/fuzz/regressions/target/crash\n")
         result = self.run_selection(fixture=metadata)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("rs: selecting dependent renamed", result.stdout)
-        self.assertEqual(
-            self.calls.read_text().splitlines(),
-            [
-                "rs test --package path+file:///rs/dependent#1.0.0"
-                " --package path+file:///rs/seed#renamed@1.0.0 --no-tests=pass"
-            ],
-        )
+        (call,) = self.calls.read_text().splitlines()
+        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
     def test_every_jq_failure_stops_selection_even_after_partial_output(self):
         jq = self.scratch / "jq"

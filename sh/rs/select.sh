@@ -6,7 +6,9 @@
 # Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
-# workspace, as is a change to anything every crate is built or tested by.
+# workspace, as is a change to anything every crate is built or tested by. A
+# root Cargo.toml or Cargo.lock change selects the crates it reaches when
+# CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
 
 usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all"
@@ -22,20 +24,37 @@ select_packages() {
         echo ALL
         return
     fi
-    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|Cargo\.(toml|lock)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|\.config/(nextest|hakari)\.toml)$' "$list"; then
+    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
         echo ALL
         return
+    fi
+
+    # The root manifest and lockfile seed the crates their change reaches
+    # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
+    # diffed from (sh/dispatch.sh sets it). Without one, every crate.
+    # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
+    # beside a crate, so a root manifest or lockfile change that selects none
+    # still selects every crate.
+    local lock_seeds='' lockfile=''
+    if grep -qxE 'Cargo\.(toml|lock)' "$list"; then
+        lockfile=1
+        if [[ -z "${CHANGED_BASE:-}" ]]; then
+            echo ALL
+            return
+        fi
+        lock_seeds=$(python3 sh/rs/lock-seeds.py "$CHANGED_BASE")
+        if [[ "$lock_seeds" == ALL ]]; then
+            echo ALL
+            return
+        fi
     fi
 
     # `--no-deps` keeps this to workspace members and off the network.
     local metadata
     metadata=$(cargo metadata --format-version 1 --no-deps)
 
-    # The `*-fuzz` crates (at `rs/<crate>/fuzz`) are never selected: a change
-    # there selects their crate instead, which would otherwise pull them in as a
-    # dependent and compile libFuzzer. The separator is normalized first so
-    # Windows paths split too.
-    metadata=$(jq '.workspace_root |= gsub("\\\\"; "/") | .packages |= map((.manifest_path |= gsub("\\\\"; "/")) | select(.name | endswith("-fuzz") | not))' <<<"$metadata")
+    # The separator is normalized first so Windows paths split too.
+    metadata=$(jq '.workspace_root |= gsub("\\\\"; "/") | .packages |= map(.manifest_path |= gsub("\\\\"; "/"))' <<<"$metadata")
 
     local seeds targets readers edges selected
     # A crate's `benches/`, `tests/`, and `examples/` build only its own
@@ -81,12 +100,17 @@ select_packages() {
     # selector's tests check that.
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
+        [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
         # The gate's Send-depth proof of moq-net's session driver is this script.
         sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
         # So is its proof that kuic's receive loop drops no decoded frame whole.
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
+        # The fuzz/ harness's shims sit in a directory named after the crate they fuzz,
+        # and its manifest builds them all; the crate's lint checks and resolves them.
+        sed -nE 's#^fuzz/fuzz_targets/([^/]+)/.*#\1#p' "$list"
+        if grep -qx 'fuzz/Cargo\.toml' "$list"; then ls fuzz/fuzz_targets; fi
         jq -r --rawfile list "$list" '
             def resolve: gsub("\\\\"; "/") | reduce split("/")[] as $s ([];
                 if $s == ".." then .[:-1] elif $s == "." then . else . + [$s] end) | join("/");
@@ -125,7 +149,10 @@ select_packages() {
 	' <<<"$edges")
     selected=$(printf '%s\n%s\n' "$selected" "$targets" | sed '/^$/d' | sort -u)
 
-    [[ -n "$selected" ]] || return 0
+    if [[ -z "$selected" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
 
     # Cargo's own package ids, not bare names: a workspace crate that is also
     # pulled from crates.io (kio) makes `--package kio` ambiguous, and cargo
@@ -137,7 +164,10 @@ select_packages() {
 		| select(.name as $name | $want | index($name) != null)
 		| "--package \(.id)"
 	' <<<"$metadata" | sort -u | tr '\n' ' ')
-    [[ -n "$pkg_flags" ]] || return 0
+    if [[ -z "$pkg_flags" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
     printf '%s\n%s\n' "$pkg_flags" "$(printf '%s\n' "$seeds" | tr '\n' ' ')"
 }
 
@@ -185,20 +215,20 @@ platform_crates() {
     local files rc=0
     files=$(git grep --untracked -lE \
         'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))' \
-        -- 'rs/*.rs' 'rs/*/Cargo.toml' ':!rs/*/fuzz/**') || rc=$?
+        -- 'rs/*.rs' 'rs/*/Cargo.toml') || rc=$?
     ((rc <= 1)) || return "$rc"
     cut -d/ -f2 <<<"$files" | sort -u
 }
 
 # The `package/feature` pairs named by `required-features` on the targets of
-# the crates in $1 (every non-fuzz crate under ALL). Cargo skips a target whose
+# the crates in $1 (every crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
 # (`.test`), or `all` for `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | .packages[]
-        | select(if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+        | select($all == "ALL" or (.name as $n | $want | index($n) != null))
         | .name as $name
         | .targets[]
         | select(
@@ -211,15 +241,17 @@ required_features() {
 
 # Prints Cargo arguments (`--package <id>`, `--bench <name>`, `--example <name>`,
 # and optional `--features <list>`) for every bench and example target of the
-# selected crates in $1 (every non-fuzz crate under ALL), one argument per line,
+# selected crates in $1 (every crate under ALL), one argument per line,
 # or nothing when no selected crate defines a bench or example. Naming targets
 # explicitly avoids `--benches`'s implicit `lib --test` compile on every crate.
+# Features are bare names, which Cargo enables on each selected package that has
+# them, since a qualified `moq-uring/fuzz` is refused under `--package` on macOS.
 lint_target_args() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | [
             .packages[]
-            | select(if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            | select($all == "ALL" or (.name as $n | $want | index($n) != null))
             | . + {be: [.targets[] | select(.kind // [] | any(. == "bench" or . == "example"))]}
             | select(.be | length > 0)
         ] as $pkgs
@@ -227,11 +259,11 @@ lint_target_args() {
             ($pkgs | map(.id) | unique | .[] | ("--package", .)),
             ([$pkgs[].be[] | select(.kind // [] | index("bench")) | .name] | unique | .[] | ("--bench", .)),
             ([$pkgs[].be[] | select(.kind // [] | index("example")) | .name] | unique | .[] | ("--example", .)),
-            ([$pkgs[] | .name as $name | .be[] | (.["required-features"] // [])[] | "\($name)/\(.)"] | unique | if length > 0 then ("--features", join(" ")) else empty end)
+            ([$pkgs[].be[] | (.["required-features"] // [])[]] | unique | if length > 0 then ("--features", join(" ")) else empty end)
         end'
 }
 
-# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
+# Prints `true` when any selected crate in $1 (or any crate under ALL)
 # has a library target, else `false`. `cargo clippy --lib` fails on a selection
 # of bin-only crates, such as moq-cli, rather than skipping them.
 has_lib() {
@@ -239,7 +271,7 @@ has_lib() {
         ($names | split(" ") | map(select(. != ""))) as $want
         | any(
             .packages[];
-            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            ($all == "ALL" or (.name as $n | $want | index($n) != null))
             and any(.targets[]; .kind // [] | any(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
         )'
 }
@@ -259,12 +291,9 @@ if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
     exec bash sh/local.sh bash sh/rs/select.sh "$@"
 fi
 
-# The `*-fuzz` crates need a nightly toolchain; only `just rs fuzz` compiles them.
+workspace=(--workspace)
 if [[ "$packages" == ALL ]]; then
-    # Assigned apart so a failure stops the script.
-    fuzz_crates=$(bash sh/rs/no-fuzz.sh)
-    flags=(--workspace)
-    for fuzz in $fuzz_crates; do flags+=(--exclude "$fuzz"); done
+    flags=("${workspace[@]}")
 else
     # Space-separated `--package <id>` pairs; ids contain no spaces.
     # shellcheck disable=SC2206
@@ -328,7 +357,7 @@ case "$action" in
         # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
         # `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
-            just rs kuic-many || fail=1
+            KUIC_TEST_MAX_PATHS=1 just rs test --no-tests=pass "${flags[@]}" -E 'package(=kuic) & kind(lib)' || fail=1
         fi
         exit "$fail"
         ;;
@@ -336,48 +365,54 @@ case "$action" in
         just rs fix "${flags[@]}"
         ;;
     test)
-        # A selection can hold nothing testable, and
-        # nextest exits 4 on that; the whole workspace finding none really is wrong.
-        [[ "$packages" == ALL ]] || flags+=(--no-tests=pass)
+        # One build for every selection: the whole workspace with the full
+        # build's features, narrowed only in which tests run. Cargo names features
+        # of selected crates alone, so a selection's dependencies otherwise
+        # compile with whatever features its crates unify (cargo-hakari unifies
+        # third-party features, not workspace ones), keying moq-net and everything
+        # above it apart from the full build and missing the cache it filled. A
+        # selection's dependency closure holds most of the workspace anyway.
+        # The device and runtime features only add code, so every test still runs.
+        build=("${workspace[@]}")
+        # moq-gst links GStreamer via pkg-config, which a host outside the dev
+        # shell may lack; it adds no feature to any other crate.
+        wants moq-gst || build+=(--exclude moq-gst)
         # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
-        # The tests behind the off-by-default device and runtime features join this build
-        # rather than compiling the workspace again per feature set. Those
-        # features only add code, so every test still runs. Cargo rejects a
-        # feature of a package outside the selection, hence the explicit picks.
-        features=()
-        # The crates the build holds, for their targets' features below.
-        building=$names
-        if wants '(moq-video|moq-audio)'; then
-            [[ "$packages" == ALL ]] || flags+=(--package moq-video --package moq-audio)
-            building+=" moq-video moq-audio"
-            features+=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback)
-        fi
-        if wants moq-cli; then features+=(moq-cli/play moq-cli/openh264); fi
-        if wants moq-relay; then features+=(moq-relay/test-support); fi
+        features=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-cli/play moq-cli/openh264 moq-relay/test-support)
         # moq-net's own dev-dependency leaves `async` off so `just rs no-async`
         # still builds without it, yet most of its integration tests open with
         # `#![cfg(feature = "async")]`, so a test-only diff would compile them away.
-        if wants moq-net; then features+=(moq-net/async); fi
+        features+=(moq-net/async)
         # Cargo skips a target whose `required-features` are off without a word,
         # and a crate alone in the selection (such as moq-boy, whose one target
         # is its binary) has no dependent to turn them on. Turn on every one
-        # named by a tested target this build holds; benches and examples are
-        # linted in check mode during `lint` instead of linked here.
+        # named by a tested target; benches and examples are linted in check
+        # mode during `lint` instead of linked here.
         required=$(
             set -e
-            required_features "$building" tests
+            packages=ALL required_features "" tests
         )
         for feature in $required; do
-            [[ " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
+            [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
         done
-        if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
+        build+=(--features "${features[*]}")
+        run=()
+        if [[ "$packages" != ALL ]]; then
+            filter=
+            for name in $names; do filter+="${filter:+ | }package(=$name)"; done
+            # A selection can hold nothing testable, and nextest exits 4 on
+            # that; the whole workspace finding none really is wrong.
+            run=(--no-tests=pass -E "$filter")
+        fi
         # The plugin host's tests load an example library, which nextest never builds.
-        if [[ " ${features[*]-} " == *" moq-audio/plugin-host "* ]]; then just rs test-plugins; fi
-        just rs test "${flags[@]}" ${timings[@]+"${timings[@]}"}
-        # kuic's suite again on the many-path route.
-        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then just rs kuic-many; fi
+        if wants moq-audio; then just rs test-plugins; fi
+        just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
+        # kuic's suite again on the many-path route, from the same build.
+        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            KUIC_TEST_MAX_PATHS=1 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
+        fi
         ;;
     platform | cross)
         # A local cross lint covers only the selected crates that name a
@@ -385,7 +420,7 @@ case "$action" in
         # (CI_STRICT), which the merge queue runs, lints every selected crate.
         if [[ "$action" == cross && -z "${CI_STRICT:-}" ]]; then
             if [[ "$packages" == ALL ]]; then
-                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | select(.name | endswith("-fuzz") | not) | "--package \(.id)"' | tr '\n' ' ')
+                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
             fi
             platform=" $(
                 set -e

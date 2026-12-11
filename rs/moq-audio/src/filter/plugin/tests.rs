@@ -1,13 +1,16 @@
 //! A chain against the real `moq-audio-plugin-host` binary and the `test_plugins` example.
 //!
-//! Real time: the host is another process, so each test paces its blocks like
-//! a capture callback would.
+//! A block's deadline counts the source's audio, not the wall clock, so each
+//! test paces the host by its answers: a test that waits for them sees every
+//! block filtered however slowly the host is scheduled, and one that does not
+//! wait sees the deadline pass at once.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
-use super::super::{Chain, Filter, Status};
-use super::{Host, Plugin, Standard};
+use super::super::{Chain, Filter, Runner, Status};
+use super::{Answer, Host, Phase, Plugin, PluginStage, QUEUE, Standard};
 use crate::Layout;
 use crate::encode::Input;
 use moq_net::clock::Instant;
@@ -88,19 +91,59 @@ fn block(start: usize) -> Vec<f32> {
 		.collect()
 }
 
-/// Feed `count` blocks at the capture's own pace, and return what came out.
+/// Feed the blocks numbered `blocks`, and return what came out.
 ///
-/// A chain that waited on a hung host would never get through these.
-async fn feed(runner: &mut crate::filter::Runner, count: usize) -> (Vec<f32>, Vec<f32>) {
+/// With `answered`, the host answers each block before the next arrives, as a
+/// host keeping up with its source does. Without, the blocks arrive faster
+/// than any host answers. A chain that waited on a hung host would never get
+/// through these.
+fn feed(runner: &mut Runner, blocks: std::ops::Range<usize>, answered: bool) -> (Vec<f32>, Vec<f32>) {
+	let pace = answered.then(|| Pace::new(runner));
 	let mut input = Vec::new();
 	let mut output = Vec::new();
-	for index in 0..count {
+	for index in blocks {
 		let block = block(index * BLOCK * CHANNELS);
 		output.extend_from_slice(runner.process(&block, Instant::now()).data);
 		input.extend(block);
-		kio::clock::sleep(Duration::from_millis(10)).await;
+		if let Some(pace) = &pace {
+			pace.answer(runner);
+		}
 	}
 	(input, output)
+}
+
+/// The plugin stage running a chain's first filter.
+fn stage(runner: &mut Runner) -> &mut PluginStage {
+	let stage: &mut dyn std::any::Any = &mut *runner.stages[0];
+	stage.downcast_mut::<PluginStage>().expect("a plugin stage")
+}
+
+/// Stands between the host's answers and the stage, so each answer reaches
+/// the stage before the next block, which then takes it as it always does.
+struct Pace {
+	host: Receiver<Answer>,
+	stage: SyncSender<Answer>,
+}
+
+impl Pace {
+	fn new(runner: &mut Runner) -> Self {
+		let (Phase::Loading { io, .. } | Phase::Running { io, .. }) = &mut stage(runner).phase else {
+			panic!("the plugin has no host");
+		};
+		let (stage, responses) = std::sync::mpsc::sync_channel(QUEUE);
+		let host = std::mem::replace(&mut io.responses, responses);
+		Self { host, stage }
+	}
+
+	/// Wait for the host's answer to the block the stage just sent, if it sent one.
+	fn answer(&self, runner: &mut Runner) {
+		if stage(runner).pending.back().and_then(|chunk| chunk.seq).is_none() {
+			return;
+		}
+		// A host that died ends its reader, which closes this channel.
+		let answer = self.host.recv().expect("the host answers");
+		self.stage.send(answer).unwrap();
+	}
 }
 
 /// Split the output into the blocks that went in, delayed by `delay` frames,
@@ -134,15 +177,9 @@ async fn halves(standard: Standard, id: &str) {
 		status(&mut chain, |status| *status != Status::Loading).await,
 		Status::Running
 	);
-	let (input, output) = feed(&mut runner, 100).await;
+	let (input, output) = feed(&mut runner, 0..100, true);
 	let filtered = classify(&input, &output, 960);
-	// Every block is either filtered or passed whole; a loaded host answers nearly all.
-	let hits = filtered.iter().filter(|hit| **hit).count();
-	assert!(
-		hits * 10 >= filtered.len() * 9,
-		"only {hits} of {} blocks filtered",
-		filtered.len()
-	);
+	assert!(filtered.iter().all(|hit| *hit), "{filtered:?}");
 	assert_eq!(chain.status(), vec![Status::Running]);
 }
 
@@ -169,16 +206,11 @@ async fn a_plugin_delay_is_followed() {
 		status(&mut chain, |status| *status != Status::Loading).await,
 		Status::Running
 	);
-	let (input, output) = feed(&mut runner, 100).await;
+	let (input, output) = feed(&mut runner, 0..100, true);
 	// `DELAY` in `examples/test_plugins/clap.rs`. The first shifted block skips that much.
 	let delay = 240;
 	let filtered = classify_from(&input, &output, 960, BLOCK - delay);
-	let hits = filtered.iter().filter(|hit| **hit).count();
-	assert!(
-		hits * 10 >= filtered.len() * 9,
-		"only {hits} of {} blocks filtered",
-		filtered.len()
-	);
+	assert!(filtered.iter().all(|hit| *hit), "{filtered:?}");
 	assert_eq!(chain.status(), vec![Status::Running]);
 
 	let captured = Instant::now();
@@ -214,7 +246,7 @@ async fn a_hung_plugin_is_bypassed_and_reported() {
 		status(&mut chain, |status| *status != Status::Loading).await,
 		Status::Running
 	);
-	let (input, output) = feed(&mut runner, 20).await;
+	let (input, output) = feed(&mut runner, 0..20, false);
 	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
 	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
 	assert!(
@@ -232,13 +264,19 @@ async fn a_crashed_plugin_is_bypassed_and_reported() {
 		status(&mut chain, |status| *status != Status::Loading).await,
 		Status::Running
 	);
-	let (input, output) = feed(&mut runner, 20).await;
-	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
+	// The plugin crashes on the first block. No block falls due before it is
+	// reported, so the report is the crash's, however slowly the host dies.
+	let (mut input, mut output) = feed(&mut runner, 0..1, false);
 	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
 	assert!(
 		matches!(&failed, Status::Failed(message) if message.contains("exited")),
 		"{failed:?}"
 	);
+	let (more, out) = feed(&mut runner, 1..21, false);
+	input.extend(more);
+	output.extend(out);
+	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
+	assert_eq!(chain.status(), vec![failed]);
 }
 
 #[tokio::test]

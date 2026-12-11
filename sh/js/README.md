@@ -1,7 +1,10 @@
 # JavaScript checks
 
-`just check` and `just ci` pass the dispatcher’s JS-impacting paths to
-`just js check-changed|test-changed`. The selector reads the root Bun workspace
+In GitHub Actions, `just check` and `just ci` pass the dispatcher’s JS-impacting paths to
+`just js check-changed|test-changed`. In the dev shell they run `quest.toml`'s `js-check`,
+`js-test`, and `js-doc` tasks instead: `quest test` selects packages the same way, skips each
+one whose inputs match a pass recorded on this host, and hands the rest to
+`workspace.py check|test --units NAME...`. The selector reads the root Bun workspace
 list and each package manifest, then selects changed packages and their
 transitive dependents across runtime, development, peer and optional dependencies.
 Only scripts declared by a selected package run; harnesses without scripts still
@@ -29,13 +32,30 @@ Unrelated paths are filtered by the dispatcher first.
 Harness type-checking uses the shared test
 configuration, excluding unselected workspace packages. Harnesses outside every
 workspace remain checked because they have no dependency metadata; the all-package
-fallback keeps the whole harness check. Shared dependency validation, environment scanning and
-common helper tests continue to run. The CI setup query still uses the common
-module map, without requiring a JS toolchain before setup.
+fallback keeps the whole harness check. Shared dependency validation and environment scanning
+continue to run. The `js/common` helpers' tests are the `@moq/common` package's own,
+so they run when it is selected. The Playwright pin validator's fixture tests
+(`sh/js/playwright.test.py`) run in the tooling suite, `just gh test`.
+The CI setup query still uses the common module map, without requiring a JS toolchain before setup.
+
+Every selected package's checks, builds and tests run at once: a workspace dependency
+resolves to its sources, so no build reads a `dist/` another writes, and the suite is
+admitted to the host once as a whole. Static checks overlap the builds; the API reports
+and Node load checks follow them.
+
+Two local caches skip work whose inputs are unchanged; the merge gate (`GITHUB_ACTIONS`)
+always runs both. `js/common/api.ts` reuses a package's API reports while every file its
+last render loaded is unchanged, keyed under `node_modules/.cache/moq-api/`. The `moq-doc`
+site build is skipped while its pages, drafts, Python reference, shared configuration, and
+the documented packages are unchanged since its last local pass (`node_modules/.cache/moq-doc-site`).
+A documented package built in the same run counts by its emitted declarations instead of its
+sources, since they carry every type and comment the reference validates: an edit that keeps
+them changes only what it shows from sources alone, such as source-line links and parameter defaults. `python3 bench/js-loop.py` times the loop
+after a `@moq/net` edit that keeps or changes its declarations, and from a clean build.
 
 The root devShell supplies Chromium and exports its Playwright version. Checks
 require every npm `playwright` dependency outside `test/smoke` to pin that exact
-version. A root `flake.nix` or `flake.lock` change selects JS checks too: when
+version. A root `flake.nix` or `flake.lock` change selects JS checks too, unless it moves only inputs a narrower module names (`flake=` in `sh/dispatch.sh`, such as `quest`): when
 nixpkgs moves Playwright, update the reported manifests and regenerate `bun.lock`
 with `uv run --no-project python sh/js/install.py update` in the new shell. Smoke has its own flake and freshness check.
 
