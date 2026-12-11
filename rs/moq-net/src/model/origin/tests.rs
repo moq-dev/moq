@@ -10113,7 +10113,7 @@ proptest::proptest! {
 		}
 		// A cursor that sees every route, and one that hides some, as a split horizon does.
 		let visible = |entry: &RouteEntry| entry.live() && (hide == 0 || entry.id % 4 != hide);
-		proptest::prop_assert_eq!(entries.best(visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+		proptest::prop_assert_eq!(entries.best(false, visible, |_| false).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
 		for (pick, seed) in edits {
 			let ids: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
 			let Some(&id) = ids.get(usize::from(pick) % ids.len().max(1)) else {
@@ -10127,7 +10127,7 @@ proptest::proptest! {
 					entries.edit(id, |entry| *entry = ranked_entry(&prefix, id, seed));
 				}
 			}
-			proptest::prop_assert_eq!(entries.best(visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+			proptest::prop_assert_eq!(entries.best(false, visible, |_| false).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
 			// The indexes hold exactly what the routes do.
 			let live = entries.iter().filter(|entry| entry.live()).count();
 			proptest::prop_assert_eq!(entries.ranked.len(), live);
@@ -10147,7 +10147,7 @@ proptest::proptest! {
 			proptest::prop_assert_eq!(entries.own_ranked.len(), own_live);
 			let own_visible = |entry: &RouteEntry| entry.node.is_none() && visible(entry);
 			proptest::prop_assert_eq!(
-				entries.best_own(own_visible).map(|entry| entry.id),
+				entries.best(true, own_visible, |_| false).map(|entry| entry.id),
 				sorted_best(&prefix, &entries, own_visible)
 			);
 			for entry in entries.iter() {
@@ -10972,7 +10972,8 @@ fn scanned_best_at_root(
 }
 
 /// A route for [`rooted_ranking_matches_a_full_scan`]: [`ranked_entry`] at one of the prefixes
-/// covering `a/b` (or beneath it), some serving, some lite-06 transit or local.
+/// covering `a/b` (or beneath it), some serving, some lite-06 transit or local, some excluding
+/// the root.
 fn rooted_entry(id: u64, seed: [u8; 8], place: u8) -> RouteEntry {
 	const PREFIXES: [&str; 4] = ["", "a", "a/b", "a/b/c"];
 	let prefix = Path::from_static(PREFIXES[usize::from(place % 4)]);
@@ -10984,6 +10985,12 @@ fn rooted_entry(id: u64, seed: [u8; 8], place: u8) -> RouteEntry {
 		0 => Link::Upstream,
 		1 => Link::Local,
 		_ => Link::Peer,
+	};
+	// Some producers may not serve the root, or only beneath it.
+	entry.excluded = match place / 48 {
+		0 => Arc::from([Path::from_static("a/b")]),
+		1 => Arc::from([Path::from_static("a/b/c")]),
+		_ => Arc::from([]),
 	};
 	// A claim is never shown above the root of the table.
 	entry.lane.above = entry.lane.above.min(prefix.parts().count() as u8);

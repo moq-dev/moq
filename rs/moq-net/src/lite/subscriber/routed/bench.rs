@@ -29,7 +29,7 @@ pub enum ClaimShape {
 	Rooted,
 	/// As [`Self::Rooted`], with one more claim, never churned, at a prefix above that path:
 	/// the rooted cursor ranks the stacked claims against it too.
-	RootedBelow,
+	RootedCovered,
 }
 
 /// A relay session holding `claims` live claims from a peer that declared no Node ID, with
@@ -41,7 +41,7 @@ pub struct ClaimBench {
 	subscriber: Subscriber,
 	cursor: crate::origin::Routes,
 	/// The cursor rooted at the stacked path, for [`ClaimShape::Rooted`] and
-	/// [`ClaimShape::RootedBelow`].
+	/// [`ClaimShape::RootedCovered`].
 	rooted: Option<crate::origin::Routes>,
 	shape: ClaimShape,
 	/// The bytes of each claim's path.
@@ -68,11 +68,14 @@ impl ClaimBench {
 		let cursor = origin.consume().routes();
 		let rooted = match shape {
 			ClaimShape::Shared | ClaimShape::Distinct => None,
-			ClaimShape::Rooted | ClaimShape::RootedBelow => {
+			ClaimShape::Rooted | ClaimShape::RootedCovered => {
 				let root = Self::shared(bytes);
 				Some(
+					// Serving, as a lite-06 session's cursor is, so it sees the claims covering
+					// its root too.
 					(origin.consume().scope(&root, &crate::Prefixes::all()))
 						.expect("the stacked path is in scope")
+						.serving()
 						.routes(),
 				)
 			}
@@ -107,7 +110,7 @@ impl ClaimBench {
 			_driver: driver,
 		};
 		this.pump();
-		if let ClaimShape::RootedBelow = shape {
+		if let ClaimShape::RootedCovered = shape {
 			// A claim at the stacked path's first segment, which covers it.
 			let above = Path::new(SHARED).expect("a valid path");
 			this.announce(above);
@@ -161,7 +164,7 @@ impl ClaimBench {
 	fn path(&self, n: u64) -> Path {
 		match self.shape {
 			ClaimShape::Distinct => Self::padded(format!("claim{n}"), self.bytes),
-			ClaimShape::Shared | ClaimShape::Rooted | ClaimShape::RootedBelow => Self::shared(self.bytes),
+			ClaimShape::Shared | ClaimShape::Rooted | ClaimShape::RootedCovered => Self::shared(self.bytes),
 		}
 	}
 
