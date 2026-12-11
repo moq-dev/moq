@@ -2000,7 +2000,9 @@ async fn feed_input<S: Stream>(
 /// the client's final handshake packet (the start of the chunk stream).
 async fn run_handshake<S: Stream>(stream: &mut S, peer: SocketAddr) -> anyhow::Result<Vec<u8>> {
 	let handshake = Handshake::new(PeerType::Server);
-	let remaining = drive_handshake(stream, |bytes| handshake.process_bytes(bytes)).await?;
+	let remaining = drive_handshake(stream, |bytes| handshake.process_bytes(bytes))
+		.await
+		.map_err(|e| e.context(format!("rtmp handshake with {peer}")))?;
 	tracing::debug!(%peer, "rtmp handshake complete");
 	Ok(remaining)
 }
