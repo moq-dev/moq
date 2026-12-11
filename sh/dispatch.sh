@@ -47,7 +47,8 @@ cd "$(git rev-parse --show-toplevel)"
 
 changed=$(mktemp)
 js_changed=$(mktemp)
-trap 'rm -f "$changed" "$js_changed"' EXIT
+tooling_changed=$(mktemp)
+trap 'rm -f "$changed" "$js_changed" "$tooling_changed"' EXIT
 
 all=
 if [[ "$base" == --all ]]; then
@@ -88,7 +89,13 @@ fi
 #                   memo_key). It is for modules that cost minutes even on a
 #                   rerun: Rust's tests, and its builds once mbx evicts an idle
 #                   worktree's target directory.
-declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=()
+#   full='...'      A lint that reads one file at a time checks only the
+#                   changed files its pattern matches, unless a path matching
+#                   this pattern changed, such as its config, its runner, or the
+#                   flake.lock pinning its version, which can move every file's
+#                   verdict, and selects the module too. --all and modules
+#                   without it check every file.
+declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=() full=()
 checks=()
 fixes=()
 module() {
@@ -106,6 +113,7 @@ module() {
             fix) fixes+=("$name") ;;
             strict) strict[$name]=1 ;;
             memo) memo[$name]=1 ;;
+            full=*) full[$name]=${option#full=} ;;
             *)
                 echo "error: module $name has an unknown option '$option'" >&2
                 exit 2
@@ -113,6 +121,8 @@ module() {
         esac
     done
     [[ -z "$solo" ]] || alone[${lane[$name]:-$name}]=1
+    # A change that makes a lint check every file selects it too.
+    [[ -z "${scope[$name]}" || ! -v "full[$name]" ]] || scope[$name]="(${scope[$name]})|(${full[$name]})"
 }
 
 # maturin bundles rs/moq-ffi into the moq-ffi wheel, and the other bindings
@@ -164,11 +174,15 @@ module obs_compile '^(\.cargo/config\.toml$|cpp/obs/|cpp/moq/|sh/obs/|rs/moq-ffi
     tools='cargo cmake pkg-config uniffi-bindgen-cpp' compiles=check lane=cpp
 # Dependency setup uses sh/js/install.py (locked) across every entry point,
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
-# Biome checks the whole repository. It registers before js so
-# that fix runs it first, since Biome can fix sources that the package build
+# Biome lints every file type below. Its type-aware rules (noFloatingPromises,
+# useExhaustiveSwitchCases) and noImportCycles read across files, so a change
+# to a script, a GritQL rule, or what resolves imports checks the whole
+# repository, while data and docs check alone. It registers before js so that
+# fix runs it first, since Biome can fix sources that the package build
 # rejects, such as a type-only export.
-module biome '' \
-    tools='bun uv' fix
+module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|md|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$' \
+    tools='bun uv' fix \
+    full='\.([mc]?[jt]sx?|vue|svelte|astro|grit)$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
 # The JS tests also read Rust's shared JSON vectors; sh/js/workspace.py
 # fails a check that reads a cross-tree input this pattern misses.
 # Root Nix inputs own the browser version every npm Playwright pin matches.
@@ -240,8 +254,9 @@ module go '^(\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/sa
     tools='cargo go uniffi-bindgen-go' compiles=check fix
 module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'
-module markdown '' \
-    tools='bun uv' fix
+# rumdl, configured in .rumdl.toml.
+module markdown '\.(md|markdown)$' \
+    tools='rumdl' fix full='^(\.rumdl\.toml|flake\.lock)$'
 # Workflow lints and repository-wide policy, such as every opt-in test having a
 # caller, so they gate every diff.
 module gh '' \
@@ -250,7 +265,8 @@ module gh '' \
 # including the selectors under sh/, the release-plz configuration, the nfpm
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
 # that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
-# runs in `gh check` instead. Nightly's full gate runs them whatever changed.
+# runs in `gh check` instead. A diff runs the tests sh/gh/tooling-tests.py
+# picks for it; Nightly's full gate runs them all whatever changed.
 module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm'
 # The drill mutations patch Rust source, so a Rust change can move the code
@@ -272,8 +288,10 @@ module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
 # Ruff lints and formats every Python file under the nearest pyproject.toml.
 module python '(\.pyi?|(^|/)pyproject\.toml)$' \
     tools='ruff' fix
+# Any file can be a script: shfmt finds the extensionless ones by shebang and
+# .editorconfig. shellcheck -x reads the scripts a changed one sources.
 module shell '' \
-    tools='shellcheck shfmt' fix
+    tools='shellcheck shfmt' fix full='^(sh/shell\.sh|\.editorconfig|flake\.lock)$'
 module large_files ''
 # Only the release cut edits a MIGRATE.md. A widened run still has a diff to
 # check; only an explicit --all has none.
@@ -293,12 +311,12 @@ module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
     tools='python3 bun uv'
-module toml '' \
-    tools='taplo' fix
-module nix '' \
-    tools='nixfmt' fix
-module justfile '' \
-    fix
+module toml '\.toml$' \
+    tools='taplo' fix full='^(\.taplo\.toml|flake\.lock)$'
+module nix '\.nix$' \
+    tools='nixfmt' fix full='^flake\.lock$'
+module justfile '(^|/)justfile$' \
+    fix full='^flake\.lock$'
 # dart pins the cdylib generate.sh builds via hooks.user_defines.moq_ffi.library
 # so the Dart build hook never invokes Cargo again. It shares target/ffi-testing
 # (and its lane) with py so both reuse one testing,openh264 dependency build
@@ -397,6 +415,14 @@ if [[ -z "$all" ]]; then
     js_list=$js_changed
 fi
 
+# Likewise for the tooling tests, which run every test for a path no
+# test names (see sh/gh/tooling-tests.py).
+tooling_list=--all
+if [[ -z "$all" ]]; then
+    grep -E "${scope[tooling]}" "$changed" >"$tooling_changed" || true
+    tooling_list=$tooling_changed
+fi
+
 # A trapped shell defers its trap while a foreground command runs, and a TERM
 # that lands just before the fork never reaches the command, so a cancel would
 # wait for the whole phase. A lane and its phase therefore fork every command
@@ -422,14 +448,26 @@ stop() {
     until wait; do :; done
 }
 
-# Writes the tracked and new files matching the patterns to $listed,
-# NUL-separated, skipping whatever .gitignore does (node_modules, target) and
-# tracked files deleted from the working tree, which no formatter can read.
+# Whether a lint checks every file rather than the changed ones (see full=).
+whole() {
+    [[ -n "$all" || ! -v "full[$1]" ]] || grep -qE "${full[$1]}" "$changed"
+}
+
+# Writes the files a module's lint checks to $listed, NUL-separated: the
+# tracked and new files matching the globs, skipping whatever .gitignore does
+# (node_modules, target), or only the changed files its pattern matches (see
+# whole). Either way it skips files deleted from the working tree, which no
+# formatter can read. Each lint still applies its own config's exclusions.
 files() {
-    local file
-    run git ls-files -z --cached --others --exclude-standard -- "$@" >"$listed.all"
+    local module=$1 file
+    shift
+    if whole "$module"; then
+        run git ls-files -z --cached --others --exclude-standard -- "$@" >"$listed.all"
+    else
+        { grep -E "${scope[$module]}" "$changed" || true; } | tr '\n' '\0' >"$listed.all"
+    fi
     while IFS= read -r -d '' file; do
-        [[ ! -e "$file" ]] || printf '%s\0' "$file"
+        [[ ! -f "$file" ]] || printf '%s\0' "$file"
     done <"$listed.all" >"$listed"
 }
 
@@ -452,7 +490,7 @@ step() {
             run bash sh/local.sh cargo check --locked --package moq-relay --package moq-bench
             ;;
         check:quest) run bash sh/quest.sh check ;;
-        check:tooling) run just gh test ;;
+        check:tooling) run just gh test "$tooling_list" ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
@@ -488,10 +526,13 @@ step() {
             }
             ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
-        check:biome) run just biome ;;
+        check:biome)
+            files biome
+            [[ ! -s "$listed" ]] || run just biome --files="$listed"
+            ;;
         check:markdown)
-            run uv run --no-project python sh/js/install.py frozen
-            run sh/markdown.sh check
+            files markdown '*.md' '*.markdown'
+            [[ ! -s "$listed" ]] || run xargs -0 rumdl check --quiet -- <"$listed"
             ;;
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
@@ -504,18 +545,21 @@ step() {
             run python3 sh/coverage-tables.py js/room/verify/README.md
             ;;
         check:python)
-            files '*.py' '*.pyi'
+            files python '*.py' '*.pyi'
             run xargs -0 ruff check --force-exclude <"$listed"
             run xargs -0 ruff format --check --force-exclude <"$listed"
             ;;
-        check:toml) RUST_LOG=error run taplo format --check ;;
+        check:toml)
+            files toml '*.toml'
+            [[ ! -s "$listed" ]] || RUST_LOG=error run xargs -0 taplo format --check <"$listed"
+            ;;
         check:nix)
-            files '*.nix'
-            run xargs -0 nixfmt --check <"$listed"
+            files nix '*.nix'
+            [[ ! -s "$listed" ]] || run xargs -0 nixfmt --check <"$listed"
             ;;
         check:justfile)
-            files justfile '*/justfile'
-            run xargs -0 -n1 just --fmt --check --justfile <"$listed"
+            files justfile justfile '*/justfile'
+            [[ ! -s "$listed" ]] || run xargs -0 -n1 just --fmt --check --justfile <"$listed"
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
         test:js) run just js test-changed "$js_list" ;;
@@ -524,26 +568,35 @@ step() {
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;
         fix:js) run just js fix-changed "$js_list" ;;
-        fix:biome) run just biome-fix ;;
+        fix:biome)
+            files biome
+            [[ ! -s "$listed" ]] || run just biome-fix --files="$listed"
+            ;;
         fix:markdown)
-            run uv run --no-project python sh/js/install.py update
-            run sh/markdown.sh fix
+            files markdown '*.md' '*.markdown'
+            [[ ! -s "$listed" ]] || run xargs -0 rumdl fmt --quiet -- <"$listed"
             ;;
         fix:python)
-            files '*.py' '*.pyi'
+            files python '*.py' '*.pyi'
             run xargs -0 ruff check --fix --force-exclude <"$listed"
             run xargs -0 ruff format --force-exclude <"$listed"
             ;;
-        fix:toml) RUST_LOG=error run taplo format ;;
+        fix:toml)
+            files toml '*.toml'
+            [[ ! -s "$listed" ]] || RUST_LOG=error run xargs -0 taplo format <"$listed"
+            ;;
         fix:nix)
-            files '*.nix'
-            run xargs -0 nixfmt <"$listed"
+            files nix '*.nix'
+            [[ ! -s "$listed" ]] || run xargs -0 nixfmt <"$listed"
             ;;
         fix:justfile)
-            files justfile '*/justfile'
-            run xargs -0 -n1 just --fmt --justfile <"$listed"
+            files justfile justfile '*/justfile'
+            [[ ! -s "$listed" ]] || run xargs -0 -n1 just --fmt --justfile <"$listed"
             ;;
-        *:shell) run sh/shell.sh "$1" ;;
+        *:shell)
+            files shell
+            [[ ! -s "$listed" ]] || run sh/shell.sh "$1" --files="$listed"
+            ;;
         *) run just "$2" "$1" ;;
     esac
 }

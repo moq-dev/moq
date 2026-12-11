@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
-# Lint or format every tracked shell script: sh/shell.sh check|fix
+# Lint or format every tracked shell script: sh/shell.sh check|fix [--files=LIST]
+# --files=LIST considers only the NUL-separated paths in LIST instead, as
+# sh/dispatch.sh passes for a diff; shfmt still decides which are scripts.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+
+action=${1:-}
+list=
+case "${2:-}" in
+    --files=*) list=${2#--files=} ;;
+    "") ;;
+    *) action= ;;
+esac
 
 # Ask shfmt about tracked files only: walking the tree races any tool creating and removing
 # untracked directories, such as a concurrent `bun install` under node_modules.
@@ -12,7 +22,7 @@ while IFS= read -r -d '' file; do
     if [[ -f $file ]]; then
         tracked+=("$file")
     fi
-done < <(git ls-files -z)
+done < <(if [[ -n "$list" ]]; then cat -- "$list"; else git ls-files -z; fi)
 ((${#tracked[@]})) || exit 0
 
 scripts=()
@@ -23,7 +33,7 @@ done < <(shfmt -f=0 -- "${tracked[@]}")
 wait "$!"
 ((${#scripts[@]})) || exit 0
 
-case "${1:-}" in
+case "$action" in
     check)
         shfmt --diff "${scripts[@]}"
         # Without `-x`, shellcheck follows a `source` only to a file in the same invocation,
@@ -36,7 +46,7 @@ case "${1:-}" in
         shfmt --write "${scripts[@]}"
         ;;
     *)
-        echo "usage: sh/shell.sh check|fix" >&2
+        echo "usage: sh/shell.sh check|fix [--files=LIST]" >&2
         exit 2
         ;;
 esac

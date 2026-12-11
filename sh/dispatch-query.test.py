@@ -19,6 +19,21 @@ from test_env import dispatch_env
 
 ROOT = Path(__file__).resolve().parent.parent
 JQ = shutil.which("jq")
+# A stub's body that appends its name and arguments to $LISTED, reading out a
+# `--files=LIST` (NUL-separated) or an absolute path (a changed-path list), so a
+# test sees the files each lint was given after dispatch deletes the lists.
+LISTS = r"""
+[ -n "${LISTED:-}" ] || exit 0
+words=()
+for arg; do
+    case "$arg" in
+        --files=*) while IFS= read -r -d '' file; do words+=("$file"); done <"${arg#--files=}" ;;
+        /*) while IFS= read -r file; do words+=("$file"); done <"$arg" ;;
+        *) words+=("$arg") ;;
+    esac
+done
+printf '%s %s\n' "${0##*/}" "${words[*]}" >>"$LISTED"
+"""
 
 
 class QueryTests(unittest.TestCase):
@@ -31,10 +46,11 @@ class QueryTests(unittest.TestCase):
         for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         # The stubs belong in the base so they do not widen every test's diff.
+        shell = self.repo / "sh/shell.sh"
+        shell.write_text("#!/usr/bin/env bash" + LISTS)
+        shell.chmod(0o755)
         for script in (
             "kvm.sh",
-            "markdown.sh",
-            "shell.sh",
             "large-files.sh",
             "migrate.sh",
             "opus-license.sh",
@@ -127,7 +143,7 @@ class QueryTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.change(path)
                 calls = self.run_ci()
-                self.assertIn("biome", calls)
+                self.assertTrue(any(call.startswith("biome ") for call in calls), calls)
                 self.assertFalse(any(call.startswith("js check-changed ") for call in calls), calls)
                 (self.repo / path).unlink()
 
@@ -256,6 +272,7 @@ class QueryTests(unittest.TestCase):
             "xml2rfc",
             "zig",
             "cargo-deny",
+            "rumdl",
         ):
             path = self.bin / tool
             path.write_text("#!/bin/sh\nexit 0\n")
@@ -298,8 +315,8 @@ class QueryTests(unittest.TestCase):
         self.env.update(IN_MOQ_DEV_SHELL="1", DEV_SHELL_QUEST=str(quest), CALLS=str(self.root / "calls"))
         (self.root / "calls").unlink(missing_ok=True)
 
-    def run_ci(self, base="origin/main"):
-        self.stub_ci()
+    def run_ci(self, base="origin/main", just=""):
+        self.stub_ci(just)
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", base], cwd=self.repo, env=self.env, text=True, capture_output=True
         )
@@ -376,7 +393,7 @@ class QueryTests(unittest.TestCase):
         )
         reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
         releases = "; ".join(f'echo >"{released}"' for _, _, released in blocked.values())
-        self.stub_ci(f'case "$*" in\n{stub}    "biome") {reads}; exit 3 ;;\n    "go check") {releases} ;;\nesac\n')
+        self.stub_ci(f'case "$*" in\n{stub}    "biome "*) {reads}; exit 3 ;;\n    "go check") {releases} ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")
@@ -411,7 +428,7 @@ class QueryTests(unittest.TestCase):
             f'    {call}) echo >"{started}"; read -r <"{released}" ;;\n' for call, started, released in blocked.values()
         )
         reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
-        self.stub_ci(f'case "$*" in\n{stub}    "biome") {reads}; exit 3 ;;\nesac\n')
+        self.stub_ci(f'case "$*" in\n{stub}    "biome "*) {reads}; exit 3 ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")
@@ -622,7 +639,7 @@ class QueryTests(unittest.TestCase):
             self.assertRegex(result.stderr, r"\d+  check flake \(skipped\)")
             calls = (self.root / "calls").read_text().splitlines()
             self.assertNotIn("nix flake check --print-build-logs", calls)
-            self.assertIn("gh test", calls)
+            self.assertTrue(any(call.startswith("gh test ") for call in calls), calls)
             (probe,) = [call for call in calls if call.startswith("nix build ")]
             self.assertIn("--builders  --max-jobs 1", probe)
             self.assertIn("--no-link", probe)
@@ -684,7 +701,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("(skipped)", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertNotIn("nix flake check --print-build-logs", calls)
-        self.assertIn("gh test", calls)
+        self.assertTrue(any(call.startswith("gh test ") for call in calls), calls)
 
     @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
     def test_missing_kvm_refuses_flake_without_skipping_or_cancelling_other_modules(self):
@@ -709,7 +726,7 @@ class QueryTests(unittest.TestCase):
                 self.assertNotIn("(skipped)", result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
                 self.assertNotIn("nix flake check --print-build-logs", calls)
-                self.assertIn("gh test", calls)
+                self.assertTrue(any(call.startswith("gh test ") for call in calls), calls)
 
     def test_strict_ci_runs_the_full_flake_without_a_namespace_probe(self):
         self.change("flake.nix")
@@ -889,10 +906,88 @@ esac
                 self.change(path)
                 calls = self.run_ci()
                 (self.repo / path).unlink()
-                self.assertEqual("gh test" in calls, expected)
+                self.assertEqual(any(call.startswith("gh test ") for call in calls), expected)
                 # The workflow lints and repository-wide policy still gate every diff.
                 self.assertIn("gh check", calls)
-        self.assertIn("gh test", self.run_ci("--all"))
+        self.assertIn("gh test --all", self.run_ci("--all"))
+
+    def commit_base(self, *paths):
+        for path in paths:
+            self.change(path)
+        self.git("add", ".")
+        self.git("commit", "-qm", "files")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def run_lints(self, base="origin/main"):
+        """Runs ci and returns each lint's call with the files it was given."""
+        listed = self.root / "listed"
+        listed.unlink(missing_ok=True)
+        self.env["LISTED"] = str(listed)
+        self.stub_ci(LISTS)
+        for tool in ("rumdl", "taplo", "nixfmt"):
+            stub = self.bin / tool
+            stub.write_text("#!/usr/bin/env bash" + LISTS)
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", base], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return listed.read_text().splitlines() if listed.exists() else []
+
+    def test_repository_lints_check_only_the_changed_files_they_cover(self):
+        self.commit_base("doc/a.md", "doc/b.md", "c.toml", "d.nix", "e.json", "f.ts", "g.yml")
+        for path in ("doc/a.md", "c.toml", "d.nix", "e.json"):
+            self.change(path)
+        calls = self.run_lints()
+        self.assertIn("rumdl check --quiet -- doc/a.md", calls)
+        self.assertIn("taplo format --check c.toml", calls)
+        self.assertIn("nixfmt --check d.nix", calls)
+        # Biome reads data and docs one file at a time.
+        self.assertIn("just biome doc/a.md e.json", calls)
+        # Any file can be an extensionless script; shell.sh asks shfmt which are.
+        self.assertIn("shell.sh check c.toml d.nix doc/a.md e.json", calls)
+        self.assertFalse(any(call.startswith("just --fmt") for call in calls), calls)
+
+    def test_a_lint_checks_every_file_when_its_config_or_pin_changes(self):
+        self.commit_base("doc/a.md", "doc/b.md", "c.toml", "d.nix", "e.json", "f.ts")
+        for path, expected in (
+            (".rumdl.toml", ["rumdl check --quiet -- doc/a.md doc/b.md"]),
+            ("flake.lock", ["rumdl check --quiet -- doc/a.md doc/b.md", "nixfmt --check d.nix"]),
+            # A script change can break a type-aware rule in an unchanged caller.
+            ("f.ts", ["just biome"]),
+            ("biome.jsonc", ["just biome"]),
+            ("sh/shell.sh", ["shell.sh check"]),
+            (".editorconfig", ["shell.sh check"]),
+        ):
+            with self.subTest(path=path):
+                existed = (self.repo / path).exists()
+                self.change(path)
+                calls = self.run_lints()
+                if existed:
+                    self.git("checkout", "--", path)
+                else:
+                    (self.repo / path).unlink()
+                for prefix in expected:
+                    (call,) = [call for call in calls if call.startswith(prefix)]
+                    # Unchanged files are in the list too.
+                    if prefix.startswith(("just biome", "shell.sh")):
+                        self.assertIn("e.json", call.split())
+        calls = self.run_lints("--all")
+        self.assertIn("rumdl check --quiet -- doc/a.md doc/b.md", calls)
+        self.assertIn("taplo format --check c.toml", calls)
+
+    def test_a_deleted_file_runs_no_lint(self):
+        self.commit_base("doc/a.md", "c.toml")
+        (self.repo / "doc/a.md").unlink()
+        (self.repo / "c.toml").unlink()
+        calls = self.run_lints()
+        self.assertFalse(any(call.startswith(("rumdl", "taplo", "just biome", "shell.sh")) for call in calls), calls)
+
+    def test_tooling_tests_get_only_the_paths_they_follow(self):
+        self.commit_base("sh/rs/select.sh", "rs/moq-net/src/lib.rs")
+        self.change("sh/rs/select.sh")
+        self.change("rs/moq-net/src/lib.rs")
+        self.assertIn("just gh test sh/rs/select.sh", self.run_lints())
+        self.assertIn("just gh test --all", self.run_lints("--all"))
 
     def test_module_filter_splits_the_gate(self):
         modules = {"rs": ["rs lint-changed --all", "rs test-changed --all"], "-rs": []}
