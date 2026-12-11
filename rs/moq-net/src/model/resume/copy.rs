@@ -551,3 +551,16 @@ pub(super) enum Retains {
 	/// Not at all.
 	No,
 }
+
+#[cfg(test)]
+impl Copy {
+	/// What this copy is asked for, every range as [`Self::wire`] has it, a ready copy's
+	/// resolution its own.
+	pub(super) fn wire_all(&mut self, reader: &Mirrored) -> Subscription {
+		if let Sub::Ready(sub) = &mut self.sub {
+			let keys = reader.ranges.keys().copied();
+			self.resolved = keyed_resolution(keys.clone(), sub.resolved_keys(keys));
+		}
+		reader.wire(self.floor, self.end(), &self.resolved)
+	}
+}

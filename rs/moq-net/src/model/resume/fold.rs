@@ -229,6 +229,21 @@ pub(super) fn split(asked: impl IntoIterator<Item = AskedRange>) -> (Vec<track::
 	(ranges, placed)
 }
 
+#[cfg(test)]
+impl Mirrored {
+	/// `subscription`, its ranges keyed by position.
+	pub(super) fn of(subscription: &Subscription) -> Self {
+		let mut mirrored = Self {
+			feed: subscription.feed,
+			..Default::default()
+		};
+		for (key, range) in (0..).zip(&subscription.ranges) {
+			mirrored.insert(key, *range, Joining::default());
+		}
+		mirrored
+	}
+}
+
 /// Whether the window's groups `new` take in a key of `span` that `old` left out, or came or
 /// went as the window settled or unsettled.
 pub(super) fn widens(old: Option<&Cover>, new: Option<&Cover>, span: &std::ops::Range<u64>) -> bool {

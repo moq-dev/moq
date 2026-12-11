@@ -216,6 +216,78 @@ fn only_the_closest_newest_copy_is_served() {
 	}
 }
 
+/// A session refused a claim it may not carry leaves the request unroutable instead of
+/// waiting forever.
+#[test]
+fn a_refused_claim_answers_the_request() {
+	let (node, _clock) = node();
+	let room = cast("room");
+	let publisher = publisher(&node, 1);
+	announce(&publisher, &room, live(0));
+	for serve in serves(&publisher) {
+		if let Output::Serve {
+			origin, path, identity, ..
+		} = serve
+		{
+			publisher.serving(origin, &(path, identity), false);
+		}
+	}
+	assert_eq!(
+		node.poll_forward(2, None, &room, &kio::Waiter::noop()),
+		Poll::Ready(None)
+	);
+}
+
+/// A forwarding neighbour's claim is served naming the node that claims it, and a
+/// request naming that node follows the session the route leaves on.
+#[test]
+fn a_routed_claim_names_its_node() {
+	let (node, _clock) = node();
+	let room = cast("room");
+	let far = id(9);
+	let relay = node.connect(1, port(Role::Routing(id(7)))).unwrap();
+	relay.recv(Msg::Edited).unwrap();
+	let offer = Offer {
+		path: [
+			Hop { node: far, session: 0 },
+			Hop {
+				node: id(7),
+				session: 4,
+			},
+		]
+		.into(),
+		draining: false,
+		priority: i8::MAX,
+		cost: 3,
+		marked: false,
+	};
+	let offer = Some(offer);
+	relay.recv(Msg::Route { origin: far, offer }).unwrap();
+	let changes = vec![(room.clone(), live(0))];
+	let claims = Msg::Claims {
+		origin: far,
+		changes,
+		floor: 1,
+	};
+	relay.recv(claims).unwrap();
+	relay.flush();
+
+	let serves = serves(&relay);
+	let [Output::Serve { origin, served, .. }] = serves.as_slice() else {
+		panic!("one claim to serve: {serves:?}");
+	};
+	assert_eq!((*origin, served.named), (far, Some(far)));
+	// The link's cost is added to the route's.
+	assert_eq!(served.cost, 4);
+	relay.serving(far, &room, true);
+	let waiter = kio::Waiter::noop();
+	assert_eq!(
+		node.poll_forward(2, Some(far), &room, &waiter),
+		Poll::Ready(Some(Via::Route { node: far }))
+	);
+	assert_eq!(node.poll_forward(2, Some(id(8)), &room, &waiter), Poll::Ready(None));
+}
+
 /// A routed claim told unavailable while its route stays is served unavailable, once
 /// however often it changes, and a request naming its node goes nowhere until a flush
 /// serves it available again.
@@ -405,6 +477,19 @@ fn a_muted_session_is_sent_nothing() {
 	assert!(viewer.try_wire().is_none(), "nothing more is queued");
 }
 
+/// A request from a session still goes nowhere back to it once another session closes.
+#[test]
+fn a_closed_session_leaves_the_others_requests_alone() {
+	let (node, _clock) = node();
+	let room = cast("room");
+	let publisher = publisher(&node, 1);
+	announce(&publisher, &room, live(0));
+	assert_eq!(confirm(&publisher), 1);
+	drop(viewer(&node, 2));
+	let waiter = kio::Waiter::noop();
+	assert_eq!(node.poll_forward(1, None, &room, &waiter), Poll::Ready(None));
+}
+
 /// When one of two sessions serving a claim closes, the other keeps serving it as it
 /// was, unchanged, and requests go to it at once.
 #[test]
@@ -449,6 +534,32 @@ fn flag() -> (Arc<Flag>, kio::Waiter) {
 	let flag = Arc::new(Flag(AtomicBool::new(false)));
 	let waiter = kio::Waiter::new(std::task::Waker::from(flag.clone()));
 	(flag, waiter)
+}
+
+/// A request waiting on a claim wakes when the session confirms it, and when the claim
+/// changes, and not when nothing it follows does.
+#[test]
+fn a_waiting_request_wakes_when_its_claim_moves() {
+	let (node, _clock) = node();
+	let room = cast("room");
+	let (flag, waiter) = flag();
+	let publisher = publisher(&node, 1);
+	let _viewer = viewer(&node, 2);
+	announce(&publisher, &room, live(0));
+	assert!(node.poll_forward(2, None, &room, &waiter).is_pending());
+	publisher.flush();
+	assert!(!flag.woken(), "nothing changed");
+	assert_eq!(confirm(&publisher), 1);
+	assert!(flag.woken(), "the session serves the claim");
+
+	assert!(node.poll_forward(2, None, &cast("other"), &waiter).is_ready());
+	let hall = cast("hall");
+	announce(&publisher, &hall, live(0));
+	assert!(node.poll_forward(2, None, &hall, &waiter).is_pending());
+	flag.woken();
+	announce(&publisher, &hall, Change::Ended);
+	assert!(flag.woken(), "the claim went");
+	assert_eq!(node.poll_forward(2, None, &hall, &waiter), Poll::Ready(None));
 }
 
 /// Between a peer's `recv` bringing in a better route and its `flush` creating the new
@@ -678,6 +789,45 @@ fn stats_callbacks_run_outside_the_node_lock() {
 		}),
 	);
 	assert!(stats.looped.load(Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn stats_observers_drop_outside_the_node_lock() {
+	struct Reentrant {
+		node: Node,
+		dropped: Arc<std::sync::atomic::AtomicU64>,
+	}
+
+	impl crate::route::Stats for Reentrant {
+		fn refuse_looped(&self, _: u64) {}
+		fn route_changed(&self, _: u64) {}
+	}
+
+	impl Drop for Reentrant {
+		fn drop(&mut self) {
+			let _ = self.node.me();
+			self.dropped.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	let (node, _clock) = node();
+	let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+	let observer = || {
+		Arc::new(Reentrant {
+			node: node.clone(),
+			dropped: dropped.clone(),
+		})
+	};
+	// The stream holds the only reference, so replacing it and dropping the stream each
+	// drop an observer whose destructor locks the node.
+	let relay = node
+		.connect(1, port(Role::Routing(id(7))))
+		.unwrap()
+		.with_stats(observer())
+		.with_stats(observer());
+	assert_eq!(dropped.load(Ordering::Relaxed), 1);
+	drop(relay);
+	assert_eq!(dropped.load(Ordering::Relaxed), 2);
 }
 
 /// A routing neighbour asking for the whole tree, synced and ready to receive `Msg::Claims`.

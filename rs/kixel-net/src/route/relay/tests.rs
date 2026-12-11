@@ -942,6 +942,34 @@ fn a_marked_request_never_follows_a_marked_claim() {
 	assert!(router.admits(4, marked_me, &room));
 }
 
+/// What a neighbour holds of what this node sent it: each route with its origin's
+/// claims, and each claim told.
+#[test]
+fn a_neighbour_holds_each_route_and_claim_sent() {
+	let mut router = relay(1);
+	open(&mut router, 2, Role::Endpoint);
+	let changes = ["a", "b", "c"].map(|path| ((p(path), 7), live(0)));
+	router
+		.recv(
+			2,
+			Msg::Announce {
+				changes: changes.into(),
+			},
+		)
+		.unwrap();
+	open(&mut router, 3, Role::Endpoint);
+	let edit = Edit {
+		remove: Vec::new(),
+		add: vec![p(ROOT)],
+	};
+	router.edit(3, edit).unwrap();
+	open(&mut router, 4, Role::Routing(node(4)));
+	router.drain();
+	assert_eq!(router.held(3), 3, "three claims told");
+	assert_eq!(router.held(4), 4, "its route to this node, with three claims");
+	assert_eq!(router.held(5), 0, "no such neighbour");
+}
+
 /// A lost claim waiting out the debounce, or one no route reaches, is shown unavailable
 /// to a neighbour that asks, even one unmarked when its source was marked, but never
 /// back to its source, marked or not.
@@ -1231,6 +1259,25 @@ fn a_lost_claim_keeps_the_mark_of_its_route() {
 	}
 }
 
+/// A claim outside what this node asked a scoped neighbour for is refused whole.
+#[test]
+fn a_claim_outside_the_grant_is_refused() {
+	let mut router = relay(1);
+	open(&mut router, 2, Role::Scoped(vec![p("a")]));
+	let inside = ((p("a/x"), 7), live(0));
+	let outside = ((p("b/x"), 7), live(0));
+	let err = router.recv(
+		2,
+		Msg::Announce {
+			changes: vec![inside.clone(), outside],
+		},
+	);
+	assert_eq!(err, Err(Error::Unasked));
+	assert!(router.shown().is_empty(), "nothing of it applied");
+	router.recv(2, Msg::Announce { changes: vec![inside] }).unwrap();
+	assert_eq!(router.shown().len(), 1);
+}
+
 /// A routing neighbour forwards for the whole domain, so it asks for all of it.
 #[test]
 fn a_routing_neighbour_asks_for_the_whole_tree() {
@@ -1450,6 +1497,88 @@ fn a_claim_told_unavailable_waits_from_then() {
 	router.recv(2, claim(Change::Lost)).unwrap();
 	assert_eq!(kinds(&mut router), [Kind::Start, Kind::Unavailable, Kind::Offline]);
 	assert_eq!(router.deadline(), None);
+}
+
+/// A scoped neighbour's claim first told unavailable is not there: nothing can serve
+/// it, so it is not taken until it is told available. Of the claims neighbours gave at
+/// one precedence, an available one is announced and serves, and with every one
+/// unavailable a request naming this node fails closed. A newer run first told
+/// unavailable leaves an older one standing, as one never told would, whether a new
+/// neighbour tells it or one that gave the older run, which no longer gives that run.
+/// Taken, the newer run outranks the older one, unavailable or not.
+#[test]
+fn a_claim_first_told_unavailable_is_not_there() {
+	use super::super::Kind;
+	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+	for peer in [2, 3, 4] {
+		open(&mut router, peer, Role::Scoped(vec![p(ROOT)]));
+	}
+	let broadcast = (p("live"), 7);
+	let told = |epoch, unavailable| {
+		let Change::Live(claim) = claim(run(epoch), 0) else {
+			unreachable!()
+		};
+		Msg::Announce {
+			changes: vec![(broadcast.clone(), Change::Live(Claim { unavailable, ..claim }))],
+		}
+	};
+	let me = router.me();
+	let own = |router: &Router<usize, u64, Run>| {
+		(router.own().1.get(&broadcast)).map(|claim| (claim.item.epoch, claim.unavailable))
+	};
+
+	router.recv(2, told(1, true)).unwrap();
+	assert_eq!(own(&router), None, "first told unavailable");
+	assert_eq!(router.pick(&broadcast), None);
+	assert!(router.events().is_empty());
+	router.recv(2, told(1, false)).unwrap();
+	assert_eq!(own(&router), Some((1, false)), "then available");
+	assert_eq!(router.step(me, &broadcast, None), Some(Next::Local(2)));
+
+	// Two neighbours give the run; the one still available serves.
+	router.recv(3, told(1, false)).unwrap();
+	router.recv(2, told(1, true)).unwrap();
+	assert_eq!(own(&router), Some((1, false)));
+	assert_eq!(router.step(me, &broadcast, None), Some(Next::Local(3)));
+	router.recv(3, told(1, true)).unwrap();
+	assert_eq!(own(&router), Some((1, true)), "every one unavailable");
+	assert_eq!(router.step(me, &broadcast, None), None, "fails closed");
+	assert_eq!(router.pick(&broadcast), None, "fails closed");
+	router.recv(2, told(1, false)).unwrap();
+	assert_eq!(router.step(me, &broadcast, None), Some(Next::Local(2)));
+	assert_eq!(
+		(router.events().into_iter().map(|event| event.kind)).collect::<Vec<_>>(),
+		[Kind::Start, Kind::Unavailable, Kind::Available]
+	);
+
+	// A newer run first told unavailable is not there either, from a neighbour that
+	// gave the older run, which it no longer gives, or from a new one.
+	router.recv(3, told(1, false)).unwrap();
+	router.recv(2, told(2, true)).unwrap();
+	assert_eq!(own(&router), Some((1, false)), "the older run stands");
+	assert_eq!(
+		router.step(me, &broadcast, None),
+		Some(Next::Local(3)),
+		"where it is still given"
+	);
+	router.recv(4, told(2, true)).unwrap();
+	assert_eq!(own(&router), Some((1, false)), "the older run stands");
+	assert_eq!(router.step(me, &broadcast, None), Some(Next::Local(3)));
+	router.recv(4, told(2, false)).unwrap();
+	assert_eq!(own(&router), Some((2, false)), "taken, the newer run outranks");
+	assert_eq!(router.step(me, &broadcast, None), Some(Next::Local(4)));
+	router.recv(4, told(2, true)).unwrap();
+	assert_eq!(own(&router), Some((2, true)), "unavailable or not");
+	assert_eq!(router.step(me, &broadcast, None), None);
+	// The last neighbour giving the older run moves to the newer one unavailable: the
+	// older run is lost, and the newer one, which neighbour 4 gave, stays.
+	router.recv(3, told(2, true)).unwrap();
+	assert_eq!(own(&router), Some((2, true)));
+	let lost = Msg::Announce {
+		changes: vec![(broadcast.clone(), Change::Lost)],
+	};
+	router.recv(4, lost).unwrap();
+	assert_eq!(own(&router), None, "no neighbour gives either run");
 }
 
 /// An endpoint asking for a prefix under a broader claim is shown that claim at the
