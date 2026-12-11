@@ -45,9 +45,12 @@ pub(super) struct CidState {
 	retire_seq: u64,
 	/// Connection IDs asked of the endpoint and not issued yet, which take room under the peer's
 	/// limit as issued ones do, so a retirement heard meanwhile asks for no more than is left
-	requested: u64,
-	/// cid length used to decode short packet
-	cid_len: usize,
+	///
+	/// A `u32` beside the one-byte length, so both fit the eight bytes the length took alone and a
+	/// connection stays its size
+	requested: u32,
+	/// cid length used to decode short packet, at most `MAX_CID_SIZE`
+	cid_len: u8,
 	//// cid lifetime
 	cid_lifetime: Option<Duration>,
 }
@@ -71,7 +74,7 @@ impl CidState {
 			prev_retire_seq: 0,
 			retire_seq: 0,
 			requested: 0,
-			cid_len,
+			cid_len: u8::try_from(cid_len).expect("a connection ID is at most 20 bytes"),
 			cid_lifetime,
 		};
 		// Track lifetime of CIDs used in handshaking
@@ -190,18 +193,18 @@ impl CidState {
 
 	/// Note `n` more connection IDs asked of the endpoint
 	pub(crate) fn request(&mut self, n: u64) {
-		self.requested = self.requested.saturating_add(n);
+		self.requested = self.requested.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
 	}
 
 	/// How many more connection IDs the peer's `limit` leaves room for, counting those asked for
 	pub(crate) fn room(&self, limit: u64) -> u64 {
-		limit.saturating_sub((self.active_seq.len() as u64).saturating_add(self.requested))
+		limit.saturating_sub((self.active_seq.len() as u64).saturating_add(self.requested.into()))
 	}
 
 	/// Update cid state when `NewIdentifiers` event is received, answering `asked` of those
 	/// requested
 	pub(crate) fn new_cids(&mut self, asked: u64, ids: &[IssuedCid], now: Instant) {
-		self.requested = self.requested.saturating_sub(asked);
+		self.requested = self.requested.saturating_sub(u32::try_from(asked).unwrap_or(u32::MAX));
 		// `ids` could be `None` once active_connection_id_limit is set to 1 by peer
 		let Some(last_cid) = ids.last() else {
 			return;
@@ -255,7 +258,7 @@ impl CidState {
 
 	/// Length of local Connection IDs
 	pub(crate) fn cid_len(&self) -> usize {
-		self.cid_len
+		self.cid_len.into()
 	}
 
 	/// The value for `retire_prior_to` field in `NEW_CONNECTION_ID` frame

@@ -416,12 +416,14 @@ mod tests {
 
 	/// The one-path route's records stay within the budgets they had before routes, so a route
 	/// added later cannot grow what every connection holds unnoticed: raising one is a measured
-	/// decision. The ceilings are the test layout's, where `StreamsState::scans` adds 16 B to the
-	/// connection (7,728 B in production). The path holds its 56 B `kongest::Delivery` counters,
-	/// which moved out of BBR3's boxed state (1,344 B to 1,296 B), so a connection grew 8 B net.
+	/// decision. The ceilings are the test layout's, where `StreamsState::scans` adds 16 B: a
+	/// connection is 7,664 B here and 7,648 B in a production build, which this test cannot see
+	/// and whose padding differs, so a field added to the connection is measured in both. The path
+	/// holds its 56 B `kongest::Delivery` counters, which moved out of BBR3's boxed state (1,344 B
+	/// to 1,296 B).
 	#[test]
 	fn one_path_layout() {
-		assert!(size_of::<Conn<One>>() <= 7744);
+		assert!(size_of::<Conn<One>>() <= 7664);
 		assert!(size_of::<PathData>() <= 568);
 		assert!(size_of::<SentPacket>() <= 128);
 		assert!(size_of::<ConnectionMeta>() <= 168);

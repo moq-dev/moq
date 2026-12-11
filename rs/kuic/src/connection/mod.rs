@@ -937,6 +937,8 @@ impl<R: Route> Conn<R> {
 			let tag_len = self.spaces[space_id].crypto.as_ref().unwrap().packet.local.tag_len();
 			// The least room this packet needs past the buffer's end, excluding its tag
 			let mut packet_space = min_packet_space(space_id);
+			// Whether this packet starts a datagram that took one of the space's loss probes
+			let mut probe = false;
 			if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
 				// We need to send 1 more datagram and extend the buffer for that.
 
@@ -1067,7 +1069,7 @@ impl<R: Route> Conn<R> {
 				if space_id == SpaceId::Data
 					&& !ack_eliciting
 					&& !close && segment_size < MIN_ACKS_ALONE_SPACE
-					&& !self.acks_fit_alone(now, path, self.room_1rtt(path, dst_cid.len(), segment_size))
+					&& !self.acks_fit_alone::<DATA>(now, path, self.room_1rtt(path, dst_cid.len(), segment_size))
 				{
 					break;
 				}
@@ -1139,18 +1141,22 @@ impl<R: Route> Conn<R> {
 						// first datagram or potentially pad it to `min_mtu`.
 						// A probe's duplicates split to fit any segment.
 						if space_id == SpaceId::Data && !bandwidth_probe {
-							// The number the next segment takes, which the first moved on
-							let p = &self.paths[path];
-							let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
+							// `pn` is already the next segment's: the first took its number when
+							// its packet was begun
 							let frame_space_1rtt =
 								segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
 							let can_send = self.space_can_send::<DATA>(path, space_id, frame_space_1rtt);
-							// A limit holding the data back leaves the segment to ACKs alone, and
-							// acknowledgements too large for it would leave it with no frame, so
-							// they wait for a batch of their own
-							let fits = (!held && (can_send.other || route_due.other))
-								|| ((can_send.acks || route_due.acks)
-									&& self.acks_fit_alone(now, path, frame_space_1rtt));
+							// What was planned must still fit, or it waits for the next batch at full
+							// size rather than leave the segment to ACKs and a PING; ACKs alone, as a
+							// limit holding the data back leaves them, must fit their newest range,
+							// or they too wait for a batch of their own
+							let fits = match ack_eliciting {
+								true => can_send.other || route_due.other,
+								false => {
+									(can_send.acks || route_due.acks)
+										&& self.acks_fit_alone::<DATA>(now, path, frame_space_1rtt)
+								}
+							};
 							if !fits {
 								break;
 							}
@@ -1159,7 +1165,7 @@ impl<R: Route> Conn<R> {
 				}
 
 				// ACKs going alone are no probe, so they leave the probe to a later datagram
-				let probe = !held && self.paths[path].spaces[space_id].loss_probes > 0;
+				probe = !held && self.paths[path].spaces[space_id].loss_probes > 0;
 				datagram_cleared = ack_eliciting || padded || close || probe;
 
 				// Allocate space for another datagram
@@ -1216,12 +1222,14 @@ impl<R: Route> Conn<R> {
 					held = true;
 					ack_eliciting = false;
 				}
-				// As above, for a packet coalesced into what room the datagram has left
+				// As above, for a packet coalesced into what room the datagram has left: at least
+				// `MIN_PACKET_SPACE` and a tag, which only a key with a tag under 12 bytes leaves too
+				// small (every QUIC version 1 AEAD's is 16)
 				let room = buf_capacity - buf_end;
 				if space_id == SpaceId::Data
 					&& !ack_eliciting
 					&& !close && room < MIN_ACKS_ALONE_SPACE
-					&& !self.acks_fit_alone(now, path, self.room_1rtt(path, dst_cid.len(), room))
+					&& !self.acks_fit_alone::<DATA>(now, path, self.room_1rtt(path, dst_cid.len(), room))
 				{
 					break;
 				}
@@ -1403,7 +1411,7 @@ impl<R: Route> Conn<R> {
 			// Whether it elicits an acknowledgement follows what went in, not what was planned,
 			// which may not fit the room left or may have gone stale (RFC 9002 section 7)
 			if space_id == SpaceId::Data && builder.ack_eliciting && !sent.elicits {
-				self.planned_frames_missing(&mut sent, buf, builder);
+				self.planned_frames_missing(path, probe, &mut sent, buf, builder);
 			}
 			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
 			// Padding alone is no packet worth a number: every 1-RTT packet carries a frame
@@ -5137,6 +5145,8 @@ impl<R: Route> Conn<R> {
 	#[inline(never)]
 	fn planned_frames_missing(
 		&mut self,
+		path: R::Path,
+		probe: bool,
 		sent: &mut SentFrames,
 		buf: &mut Vec<u8>,
 		builder: &mut PacketBuilder<R::Path>,
@@ -5150,6 +5160,10 @@ impl<R: Route> Conn<R> {
 		} else {
 			trace!("ACKs alone, as nothing planned went in");
 			builder.ack_eliciting = false;
+			// A packet of ACKs alone is no probe, so the probe it took goes in the next one
+			if probe {
+				self.paths[path].spaces[SpaceId::Data].loss_probes += 1;
+			}
 		}
 	}
 
@@ -5174,13 +5188,14 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Whether a packet of ACKs alone on `path` with `room` bytes of frames carries one of the
-	/// acknowledgements due there, its own or an abandoned path's, so it never goes out empty
+	/// acknowledgements due there, its own or, on the data path, an abandoned path's, which only
+	/// the data path writes, so it never goes out empty
 	#[cold]
 	#[inline(never)]
-	fn acks_fit_alone(&self, now: Instant, path: R::Path, room: usize) -> bool {
+	fn acks_fit_alone<const DATA: bool>(&self, now: Instant, path: R::Path, room: usize) -> bool {
 		let numbers = &self.paths[path].spaces[SpaceId::Data];
 		(numbers.pending_acks.can_send() && self.ack_fits(now, path, SpaceId::Data, room))
-			|| R::many_ref(self).is_some_and(|conn| conn.abandoned_acks_fit(now, room))
+			|| (DATA && R::many_ref(self).is_some_and(|conn| conn.abandoned_acks_fit(now, room)))
 	}
 
 	/// Write an ACK, or a PATH_ACK of `path`, of the most of `ranges`, the newest, that end by

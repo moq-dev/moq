@@ -482,7 +482,7 @@ impl Conn<Many> {
 		}
 		let chosen = paths
 			.ids()
-			.find(|&id| paths[id].state() == State::Live)
+			.find(|&id| paths[id].state() == State::Live && sendable(id))
 			.or_else(|| paths.ids().find(|&id| paths[id].is_open() && sendable(id)))
 			.or_else(|| paths.ids().find(|&id| paths[id].is_open()))
 			.unwrap_or(current);
@@ -493,6 +493,8 @@ impl Conn<Many> {
 			// numbers its packets apart from the old one, which the probe counted
 			self.datagrams().drop_oversized();
 			self.bandwidth_probe.move_path();
+			// What waited on the old path may go on the new one now
+			self.streams.waits.wake_transmit();
 		}
 		chosen
 	}
@@ -676,6 +678,8 @@ impl Conn<Many> {
 				.push_back(EndpointEventInner::NeedIdentifiers(id, now, more));
 		}
 		self.register_reset_token(id);
+		// A data path that cannot send gives way to this one if it holds the peer's connection ID
+		self.move_data_path();
 		// Each open path idles out on its own now, from when it was last heard: one whose timer
 		// already runs, or ran out, keeps it
 		let mut next = Some(self.paths.lowest());
@@ -1833,6 +1837,14 @@ impl<R: Route> Conn<R> {
 			ce: 1 << 40,
 		};
 		numbers.pending_acks.widest(Instant::ZERO);
+	}
+
+	/// Leave path `id`'s anti-amplification limit `budget` more bytes to send
+	pub(crate) fn set_path_anti_amplification_budget(&mut self, id: PathId, budget: u64) {
+		let path = R::path(id).expect("a path the route names");
+		let data = &mut self.paths[path].data;
+		assert!(!data.validated, "a validated path has no anti-amplification limit");
+		data.total_sent = data.total_recvd * 3 - budget;
 	}
 
 	/// Drop path ID `id`'s connection IDs of the peer's, as if none had come yet
