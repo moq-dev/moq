@@ -125,17 +125,17 @@ kodecs-h264 = "0.4.0"
 kodecs-h265 = "0.2.2"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
-kodecs-nvenc = "0.3.0"
+kodecs-nvenc = "0.4.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
 kodecs-opus = "0.1.5"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
-kodecs-rtmp = "0.2.2"
+kodecs-rtmp = "0.3.0"
 # Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.
-kodecs-srt = "0.3.0"
+kodecs-srt = "0.4.0"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
-kodecs-v4l = "0.2.2"
+kodecs-v4l = "0.3.0"
 # Fork of cros-libva + cros-codecs (moq-dev/kodecs) with the libva bindings
 # checked in. dlopen's libva at runtime (no libva-dev at build, no NEEDED libva
 # in the binary).

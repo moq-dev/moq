@@ -82,6 +82,7 @@ class FakeVideoEncoder {
 
 		const supported =
 			config.codec.startsWith("avc1") &&
+			(config.framerate === undefined || config.framerate > 0) &&
 			(config.bitrateMode !== "quantizer" || FakeVideoEncoder.quantizer !== "refused");
 		if (supported)
 			FakeVideoEncoder.accepted.push({ codec: config.codec, width: config.width, height: config.height });
@@ -819,6 +820,60 @@ test("software-only AV1 is refused even when explicitly requested", async () => 
 		encoder.close();
 		probe.mockRestore();
 		error.mockRestore();
+	}
+});
+
+test.each([
+	["a manual canvas track", { getSettings: () => ({ frameRate: 0 }), getConstraints: () => ({}) }],
+	["a frame stream with no nominal rate", { frames: new ReadableStream<VideoFrame>(), frameRate: 0 }],
+] as const)("%s defaults to 30 fps", async (_, source) => {
+	using _videoEncoder = installFakeVideoEncoder();
+	const capture = {
+		in: { source: new Signal(source) },
+		out: { display: new Signal({ width: 320, height: 180 }) },
+	};
+	const encoder = new Encoder("video", { capture: capture as never });
+	try {
+		await settle();
+		expect(encoder.out.resolved.peek()?.framerate).toBe(30);
+
+		encoder.config.set({ frameRate: 23.976 });
+		await settle();
+		expect(encoder.out.resolved.peek()?.framerate).toBe(23.976);
+	} finally {
+		encoder.close();
+	}
+});
+
+test.each([0, -1, NaN, Infinity])("refuses an explicit frameRate of %p before probing", async (frameRate) => {
+	using _videoEncoder = installFakeVideoEncoder();
+	using error = spyOn(console, "error").mockImplementation(() => {});
+	using probe = spyOn(FakeVideoEncoder, "isConfigSupported");
+	const capture = {
+		in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+		out: { display: new Signal({ width: 320, height: 180 }) },
+	};
+	const encoder = new Encoder("video", { capture: capture as never, config: { frameRate } });
+	try {
+		await settle();
+		expect(encoder.settled.peek()).toBe(true);
+		expect(encoder.out.resolved.peek()).toBeUndefined();
+		expect(error.mock.calls.flat()).toContainEqual(
+			new Error(`frameRate must be a finite number greater than 0: ${frameRate}`),
+		);
+		expect(probe).not.toHaveBeenCalled();
+
+		encoder.config.set({ frameRate: 24 });
+		await settle();
+		expect(encoder.out.resolved.peek()?.framerate).toBe(24);
+
+		probe.mockClear();
+		encoder.config.set({ frameRate });
+		await settle();
+		expect(encoder.out.resolved.peek()).toBeUndefined();
+		expect(probe).not.toHaveBeenCalled();
+	} finally {
+		encoder.close();
 	}
 });
 

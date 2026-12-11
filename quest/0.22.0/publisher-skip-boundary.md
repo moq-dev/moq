@@ -23,7 +23,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Exact fill drops](/quest/m3/exact-fill-drops.md) - bounded fill-drop record retention
+- [Exact fill drops](/quest/0.22.x/exact-fill-drops.md) - bounded fill-drop record retention
 
 ## Closes
 
