@@ -289,11 +289,12 @@ if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
 fi
 
 # The `*-fuzz` crates need a nightly toolchain; only `just rs fuzz` compiles them.
+# Assigned apart so a failure stops the script.
+fuzz_crates=$(bash sh/rs/no-fuzz.sh)
+workspace=(--workspace)
+for fuzz in $fuzz_crates; do workspace+=(--exclude "$fuzz"); done
 if [[ "$packages" == ALL ]]; then
-    # Assigned apart so a failure stops the script.
-    fuzz_crates=$(bash sh/rs/no-fuzz.sh)
-    flags=(--workspace)
-    for fuzz in $fuzz_crates; do flags+=(--exclude "$fuzz"); done
+    flags=("${workspace[@]}")
 else
     # Space-separated `--package <id>` pairs; ids contain no spaces.
     # shellcheck disable=SC2206
@@ -357,7 +358,7 @@ case "$action" in
         # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
         # `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
-            just rs kuic-many || fail=1
+            KUIC_TEST_MAX_PATHS=1 just rs test --no-tests=pass "${flags[@]}" -E 'package(=kuic) & kind(lib)' || fail=1
         fi
         exit "$fail"
         ;;
@@ -365,48 +366,54 @@ case "$action" in
         just rs fix "${flags[@]}"
         ;;
     test)
-        # A selection can hold nothing testable, and
-        # nextest exits 4 on that; the whole workspace finding none really is wrong.
-        [[ "$packages" == ALL ]] || flags+=(--no-tests=pass)
+        # One build for every selection: the whole workspace with the full
+        # build's features, narrowed only in which tests run. Cargo names features
+        # of selected crates alone, so a selection's dependencies otherwise
+        # compile with whatever features its crates unify (cargo-hakari unifies
+        # third-party features, not workspace ones), keying moq-net and everything
+        # above it apart from the full build and missing the cache it filled. A
+        # selection's dependency closure holds most of the workspace anyway.
+        # The device and runtime features only add code, so every test still runs.
+        build=("${workspace[@]}")
+        # moq-gst links GStreamer via pkg-config, which a host outside the dev
+        # shell may lack; it adds no feature to any other crate.
+        wants moq-gst || build+=(--exclude moq-gst)
         # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
-        # The tests behind the off-by-default device and runtime features join this build
-        # rather than compiling the workspace again per feature set. Those
-        # features only add code, so every test still runs. Cargo rejects a
-        # feature of a package outside the selection, hence the explicit picks.
-        features=()
-        # The crates the build holds, for their targets' features below.
-        building=$names
-        if wants '(moq-video|moq-audio)'; then
-            [[ "$packages" == ALL ]] || flags+=(--package moq-video --package moq-audio)
-            building+=" moq-video moq-audio"
-            features+=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback)
-        fi
-        if wants moq-cli; then features+=(moq-cli/play moq-cli/openh264); fi
-        if wants moq-relay; then features+=(moq-relay/test-support); fi
+        features=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-cli/play moq-cli/openh264 moq-relay/test-support)
         # moq-net's own dev-dependency leaves `async` off so `just rs no-async`
         # still builds without it, yet most of its integration tests open with
         # `#![cfg(feature = "async")]`, so a test-only diff would compile them away.
-        if wants moq-net; then features+=(moq-net/async); fi
+        features+=(moq-net/async)
         # Cargo skips a target whose `required-features` are off without a word,
         # and a crate alone in the selection (such as moq-boy, whose one target
         # is its binary) has no dependent to turn them on. Turn on every one
-        # named by a tested target this build holds; benches and examples are
-        # linted in check mode during `lint` instead of linked here.
+        # named by a tested target; benches and examples are linted in check
+        # mode during `lint` instead of linked here.
         required=$(
             set -e
-            required_features "$building" tests
+            packages=ALL required_features "" tests
         )
         for feature in $required; do
-            [[ " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
+            [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
         done
-        if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
+        build+=(--features "${features[*]}")
+        run=()
+        if [[ "$packages" != ALL ]]; then
+            filter=
+            for name in $names; do filter+="${filter:+ | }package(=$name)"; done
+            # A selection can hold nothing testable, and nextest exits 4 on
+            # that; the whole workspace finding none really is wrong.
+            run=(--no-tests=pass -E "$filter")
+        fi
         # The plugin host's tests load an example library, which nextest never builds.
-        if [[ " ${features[*]-} " == *" moq-audio/plugin-host "* ]]; then just rs test-plugins; fi
-        just rs test "${flags[@]}" ${timings[@]+"${timings[@]}"}
-        # kuic's suite again on the many-path route.
-        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then just rs kuic-many; fi
+        if wants moq-audio; then just rs test-plugins; fi
+        just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
+        # kuic's suite again on the many-path route, from the same build.
+        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            KUIC_TEST_MAX_PATHS=1 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
+        fi
         ;;
     platform | cross)
         # A local cross lint covers only the selected crates that name a
