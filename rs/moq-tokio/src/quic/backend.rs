@@ -257,7 +257,6 @@ impl crate::failover::Aggregate for Error {
 crate::error::from_message! {
 	driver::endpoint::ConnectError => Connect,
 	driver::connection::Error => Connection,
-	hex::FromHexError => InvalidFingerprint,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -498,9 +497,8 @@ impl Client {
 					.text()
 					.await
 					.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?;
-				let fingerprint: [u8; 32] = hex::decode(fingerprint.trim())?.try_into().map_err(|bytes: Vec<u8>| {
-					Error::InvalidFingerprint(format!("expected 32 bytes (SHA-256), got {}", bytes.len()))
-				})?;
+				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
+					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
 
 				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint]);
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));

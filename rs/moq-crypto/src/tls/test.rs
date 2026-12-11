@@ -423,8 +423,9 @@ fn dropping_the_reload_guard_releases_the_certificates() {
 		}
 	};
 	drop(certs);
-	assert!(weak.upgrade().is_none(), "the watcher must not hold the certificates");
+	// Stop the watcher first, so an event it reports late can't hold the certificates mid-reload.
 	drop(reload);
+	assert!(weak.upgrade().is_none(), "the watcher must not hold the certificates");
 }
 
 /// Rotating a file-backed pair on disk reaches the served certificates through the

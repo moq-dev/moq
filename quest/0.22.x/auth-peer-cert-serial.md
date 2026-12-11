@@ -19,10 +19,10 @@ Implementation guidance:
 - Add `#[serde(default)] pub serial: Option<String>` to `moq_auth::Peer` (`rs/moq-auth/src/request.rs`) and optional `serial: z.optional(z.string())` to `PeerSchema` (`js/auth/src/contract.ts`), regenerating `js/auth/api/index.api.md` (Cross-Package Sync in the same PR).
 - Add `pub fn serial(&self) -> Option<String>` on `moq_crypto::tls::PeerIdentity` (re-exported as `moq_tokio::tls::PeerIdentity`; `rs/moq-crypto/src/tls/mod.rs`), formatting the leaf X.509 certificate's serial bytes as lowercase hex with leading zero bytes/nibbles stripped (and `"0"` if all bytes are zero; handle DER positive-integer leading `0x00` sign padding cleanly).
 - Populate `peer.serial = identity.serial()` in `rs/moq-relay/src/auth.rs:1211-1224` (`auth::peer`), covering every mTLS transport in one place.
-- Add unit tests in `moq-tokio` (multi-byte serials, leading `0x00` DER sign byte, single-nibble leading zero, zero serial), `moq-auth` / `js/auth` (serde round-trip and missing-field backward compatibility with older relays), and `moq-relay` mTLS admission.
+- Add unit tests in `rs/moq-crypto/src/tls/test.rs`, where `PeerIdentity` lives (multi-byte serials, leading `0x00` DER sign byte, single-nibble leading zero, zero serial), `moq-auth` / `js/auth` (serde round-trip and missing-field backward compatibility with older relays), and `moq-relay` mTLS admission.
 - Run `just api-diff --deny` to confirm additive-only compatibility across Rust and JS.
 
-Public API: additive `serial: Option<String>` on `moq_auth::Peer`, `PeerIdentity::serial(&self) -> Option<String>` in `moq-tokio`, and optional `serial?: string` on `@moq/auth`'s `PeerSchema`. Wire: none (auth JSON contract addition with `#[serde(default)]`).
+Public API: additive `serial: Option<String>` on `moq_auth::Peer`, `PeerIdentity::serial(&self) -> Option<String>` in `moq-crypto` (re-exported by `moq-tokio`), and optional `serial?: string` on `@moq/auth`'s `PeerSchema`. Wire: none (auth JSON contract addition with `#[serde(default)]`).
 
 ## Closes
 
