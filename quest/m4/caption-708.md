@@ -55,7 +55,7 @@ Implementation guidance:
   sequence gap, track switch, or discontinuity, covered by an end-to-end
   import-to-watch test.
 - **Exporter (`moq-mux` and `moq-hls`):** extend
-  [caption export](/quest/m3/transcribe/caption-export.md)'s push container
+  [caption export](/quest/m3/caption-export.md)'s push container
   SEI insertion (`fmp4/export.rs`, `ts/export.rs`, `flv/export.rs`, and
   `mkv/export.rs`) to reserve every raw `format: "cea708"` track's
   `TextConfig.channel` (`SERVICE1`..`SERVICE63`) upfront, lift `m3`'s blanket
@@ -78,4 +78,4 @@ Wire: new `"cea708"` value for `TextConfig.format` in
 
 ## Required
 
-- [Re-insert captions into exported video](/quest/m3/transcribe/caption-export.md) - push container SEI writer and `moq-hls` passthrough manifest signalling this extends for raw `cea708` service blocks
+- [Re-insert captions into exported video](/quest/m3/caption-export.md) - push container SEI writer and `moq-hls` passthrough manifest signalling this extends for raw `cea708` service blocks

@@ -134,8 +134,7 @@ budget rather than dropping it, which roll-up absorbs by delaying its words.
 For text-native cues, insert an SEI NAL into the access unit at the captions'
 presentation time, or, when a cue arrives after that frame went out, into the
 next frame written, as live broadcast captions lag the speech; no cue is
-dropped for arriving late. A transcript's final lands a pause after its speech
-([crate](/rs/moq-transcribe/README.md)), so a container sink's existing
+dropped for arriving late. A transcript's final lands a pause after its speech, so a container sink's existing
 release delay (`--delay`) is the caption budget: a cue inside it lands on
 time, and an export that wants every caption aligned raises it past the
 transcript's lag. A cue that missed its frame starts from the next one,

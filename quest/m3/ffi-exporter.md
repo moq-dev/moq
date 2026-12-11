@@ -173,9 +173,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     UniFFI-era `moq-ffi-v*` release the `api.json` an export of that tag
     writes, so later releases keep the baseline check (found re-reviewing
     [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)).
-  - [Dart on iOS](/quest/m4/dart-ios.md)'s verdict then applies to rust2's
-    package: dropping the iOS targets, if it comes to that, is a change in
-    rust2's builder rather than in `release-dart-ffi.yml`.
+  - Dart bindings are being deleted in [delete-dart](/quest/0.22.0/delete-dart.md), so `rust2`'s exporter does not need a Dart target here.
 - **Kotlin FFI release and Android debug symbols** (from
   [kixel-ai/rust2#1104](https://github.com/kixel-ai/rust2/pull/1104), folded
   here 2026-11-29): `rust2`'s `bindings.yml` strips DWARF from Android AARs
