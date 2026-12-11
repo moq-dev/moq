@@ -229,7 +229,7 @@ def site_key(root, plan, built):
 
 @contextlib.contextmanager
 def dist_lock():
-    """Hold the checkout's lock on every workspace dist/.
+    """Serialize this script's builds, and the checks reading their dist/, across concurrent runs.
 
     `quest test` runs each package as its own concurrent workspace.py, and each one rebuilds
     dist/ for itself and the dependencies its checks load, so one run's build must not delete
@@ -261,8 +261,9 @@ def run(action, plan):
         subprocess.run(args, cwd=cwd, check=True)
 
     # Package scripts run side by side, at most one per CPU across every phase: a workspace
-    # dependency resolves to its sources, so no build reads a dist/ another one writes, and more
-    # at once would only queue on the CPUs and stretch the tests' wall-clock deadlines.
+    # dependency resolves to its sources, so no build in this run reads a dist/ another one writes
+    # (dist_lock covers concurrent runs), and more at once would only queue on the CPUs and
+    # stretch the tests' wall-clock deadlines.
     slots = threading.BoundedSemaphore(os.cpu_count() or 1)
     printing = threading.Lock()
 
