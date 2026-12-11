@@ -1,5 +1,6 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are literal strings.
 // Runner timing and action execution stay in CI. These tests check the cache and corpus setup.
+import { readdir } from "node:fs/promises";
 import { expect, test } from "bun:test";
 
 type Step = {
@@ -13,22 +14,13 @@ type Step = {
 test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without B2 credentials", async () => {
 	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
 	const setups = action.runs.steps.filter((step: Step) => step.uses?.startsWith("jdx/mr-boxington-action@"));
-	expect(setups).toHaveLength(2);
-	const selfHosted = setups.find((step: Step) => step.id === "mbx-self-hosted");
-	const hosted = setups.find((step: Step) => step.id === "mbx-hosted");
+	expect(setups).toHaveLength(1);
+	const selfHosted = setups[0];
+	expect(selfHosted.id).toBe("mbx-self-hosted");
 	expect(selfHosted.if).toBe("runner.environment == 'self-hosted'");
-	expect(hosted.if).toBe("runner.environment != 'self-hosted'");
 	const evalExpr = (expr: string) =>
-		new Function(
-			"runner",
-			"inputs",
-			`return (${expr
-				.replaceAll("inputs.access-key-id", 'inputs["access-key-id"]')
-				.replaceAll("inputs.secret-access-key", 'inputs["secret-access-key"]')
-				.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`,
-		);
+		new Function("runner", `return (${expr.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`);
 	const selfHostedBackend = evalExpr(selfHosted.with.backend);
-	const hostedBackend = evalExpr(hosted.with.backend);
 	// GitHub's expression `startsWith`, so the guard evaluates as written.
 	const startsWith = (value: string, prefix: string) => value.startsWith(prefix);
 	const guard = new Function("runner", "github", "startsWith", `return (${action.runs.steps[0].if});`);
@@ -59,28 +51,63 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 	expect(selfHosted.with["remote-url"]).toBeUndefined();
 	expect(selfHosted.with["server-url"]).toBeUndefined();
 	expect(selfHosted.with.namespace).toBeUndefined();
-	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux" }, {})).toBe("remote");
-	expect(selfHostedBackend({ environment: "self-hosted", os: "Windows" }, {})).toBe("local");
-	expect(selfHostedBackend({ environment: "self-hosted", os: "macOS" }, {})).toBe("local");
-	// Hosted runners keep B2 remote caching when credentials are supplied.
-	expect(hosted.with["remote-url"]).toBe("s3://mbx-moq-dev");
-	expect(hosted.with.namespace).toBe("${{ runner.os }}-${{ runner.arch }}");
-	for (const credentials of [
-		{ "access-key-id": "key", "secret-access-key": "secret" },
-		{ "access-key-id": "", "secret-access-key": "" },
-	]) {
-		expect(hostedBackend({ environment: "github-hosted", os: "Linux" }, credentials)).toBe(
-			credentials["access-key-id"] ? "remote" : "local",
-		);
-	}
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux" })).toBe("remote");
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Windows" })).toBe("local");
+	expect(selfHostedBackend({ environment: "self-hosted", os: "macOS" })).toBe("local");
 	const dropState = action.runs.steps.find((step: Step) => step.name === "Drop another mbx version's private state");
 	expect(dropState.env.VERSION).toBe("${{ steps.mbx-self-hosted.outputs.mbx-version }}");
-	for (const name of ["Cache credentials", "Check the cache"]) {
-		expect(action.runs.steps.find((step: Step) => step.name === name).if).toStartWith(
-			"runner.environment != 'self-hosted'",
-		);
-	}
+	expect(action.runs.steps.find((step: Step) => step.name === "Cargo shim").if).toBe(
+		"runner.environment == 'self-hosted'",
+	);
 	expect(action.runs.steps[0].run).toContain("exit 1");
+});
+
+test("hosted jobs trade their OIDC token for the shared public mbx cache, and no repository key", async () => {
+	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
+	expect(Object.keys(action.inputs)).toEqual(["write"]);
+	const hosted = action.runs.steps.find((step: Step) => step.name === "Set up mbx (hosted)");
+	expect(hosted.if).toBe("runner.environment != 'self-hosted'");
+	expect(hosted.uses).toMatch(/^kixel-ai\/quest\/\.github\/actions\/setup-mbx@[0-9a-f]{40}(?: |$)/);
+	expect(hosted.with.auth).toBe("oidc");
+	expect(Object.keys(hosted.with).sort()).toEqual(["auth", "mbx-version"]);
+	// B2 answers the action's probe with bursts of 503 SlowDown when every Nightly job probes at once.
+	expect(hosted.env.MBX_HTTP_RETRIES).toBe("6");
+	// A writer's Cargo.lock manifest seeds from Git history, and a job that must not publish lowers the mode.
+	const mode = action.runs.steps.find((step: Step) => step.name === "Settle the cache's write mode");
+	expect(mode.if).toBe("runner.environment != 'self-hosted'");
+	expect(mode.env.WRITE).toBe("${{ inputs.write }}");
+	expect(mode.run).toContain("--is-shallow-repository");
+	expect(mode.run).toContain("MBX_REMOTE_MODE=read-only");
+	expect(JSON.stringify(action)).not.toContain("secrets.");
+});
+
+test("every hosted job using the Rust cache can request an OIDC token and holds no mbx key", async () => {
+	const names = (await readdir(".github/workflows")).filter((name) => name.endsWith(".yml"));
+	const hostedUsers: string[] = [];
+	for (const name of names) {
+		const text = await Bun.file(`.github/workflows/${name}`).text();
+		expect(text, `${name} must not read the retired MBX_B2_* secrets`).not.toContain("MBX_B2_");
+		const workflow = Bun.YAML.parse(text);
+		const uses = (job: { steps?: Step[] }) =>
+			(job.steps ?? []).some((step) => step.uses === "./.github/actions/rust-cache");
+		for (const [id, job] of Object.entries<any>(workflow.jobs ?? {})) {
+			if (!uses(job) || JSON.stringify(job["runs-on"] ?? "").includes("self-hosted")) continue;
+			hostedUsers.push(`${name}:${id}`);
+			expect(job.permissions?.["id-token"], `${name}:${id} must grant id-token: write`).toBe("write");
+			expect(JSON.stringify(job.environment ?? ""), `${name}:${id} needs no write environment`).not.toContain(
+				"cache-write",
+			);
+		}
+		// A reusable workflow's caller cannot raise its token above what the caller grants.
+		for (const [id, job] of Object.entries<any>(workflow.jobs ?? {})) {
+			const callee = /^\.\/\.github\/workflows\/(.+\.yml)$/.exec(job.uses ?? "")?.[1];
+			if (callee === undefined) continue;
+			const called = Bun.YAML.parse(await Bun.file(`.github/workflows/${callee}`).text());
+			const needs = Object.values<any>(called.jobs).some((inner) => inner.permissions?.["id-token"] === "write");
+			if (needs) expect(job.permissions?.["id-token"], `${name}:${id} calls ${callee}`).toBe("write");
+		}
+	}
+	expect(hostedUsers.length).toBeGreaterThan(10);
 });
 
 test("nightly fuzzing restores and saves minimized target-specific corpora", async () => {

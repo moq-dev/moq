@@ -25,8 +25,9 @@ jobs:
   interop:
     name: Interop
     runs-on: ubuntu-latest
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     # The matrix runs in real time (ffmpeg -re pacing + per-subscriber timeouts);
     # this is a safety net against a hung relay/client plus a cold first build.
     # A full run takes 40 to 60 minutes, so 60 cancelled a run that never hung.
@@ -50,9 +51,6 @@ jobs:
       - name: Rust cache
         id: rust-cache
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       - name: Workspace dependencies
         id: setup
