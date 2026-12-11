@@ -218,11 +218,19 @@ pub(crate) type ParameterSets = BTreeMap<(u8, u32), Bytes>;
 /// Adopt the parameter sets of one type that an access unit or init defined: each layer it
 /// defined any for replaces that layer's retained sets, dropping ids the new configuration no
 /// longer uses, while every other layer keeps its own. An empty `sets` changes nothing.
-pub(crate) fn adopt_parameter_sets(retained: &mut ParameterSets, mut sets: ParameterSets) {
+///
+/// Returns whether the retained sets changed. Only the replaced layers are compared, so this
+/// reads no more bytes than `sets` holds.
+pub(crate) fn adopt_parameter_sets(retained: &mut ParameterSets, mut sets: ParameterSets) -> bool {
 	let defined = layers(&sets);
+	let changed = retained
+		.iter()
+		.filter(|&(&(layer, _), _)| defined & 1 << layer != 0)
+		.ne(sets.iter());
 	retained.retain(|&(layer, _), _| defined & 1 << layer == 0);
 	// Appending to an emptied map moves `sets` in rather than inserting each set.
 	retained.append(&mut sets);
+	changed
 }
 
 /// The layers `sets` holds any for, as a bitmask: `nuh_layer_id` has six bits.
@@ -291,8 +299,8 @@ impl InBandCodec {
 	/// Annex-B init defines. A type the init omits keeps its retained sets.
 	///
 	/// Each init replaces the last one's sets rather than accumulating onto them, as a keyframe's
-	/// inline sets do in [`reconcile_keyframe_params`].
-	pub(crate) fn adopt_init(self, data: &[u8], retained: &mut [&mut ParameterSets]) -> Result<()> {
+	/// inline sets do in [`reconcile_keyframe_params`]. Returns whether the retained sets changed.
+	pub(crate) fn adopt_init(self, data: &[u8], retained: &mut [&mut ParameterSets]) -> Result<bool> {
 		let types = self.parameter_sets();
 		debug_assert_eq!(types.len(), retained.len());
 		let mut sets = vec![ParameterSets::new(); types.len()];
@@ -305,10 +313,11 @@ impl InBandCodec {
 				self.insert_parameter_set(&mut sets[index], &nal)?;
 			}
 		}
+		let mut changed = false;
 		for (retained, set) in retained.iter_mut().zip(sets) {
-			adopt_parameter_sets(retained, set);
+			changed |= adopt_parameter_sets(retained, set);
 		}
-		Ok(())
+		Ok(changed)
 	}
 
 	fn delimiter(self) -> u8 {
@@ -437,21 +446,22 @@ fn length_prefix(out: &mut BytesMut, nal: &[u8]) -> Result<()> {
 ///   and each after those it references.
 ///
 /// `seen` is this AU's inline NALs (already appended to `chunks`); `retained` is
-/// the cross-GOP set re-injected on bare keyframes.
+/// the cross-GOP set re-injected on bare keyframes. Returns whether the retained sets changed.
 pub(crate) fn reconcile_keyframe_params(
 	codec: InBandCodec,
 	chunks: &mut BytesMut,
 	retained: &mut [&mut ParameterSets],
 	seen: &mut [&mut ParameterSets],
-) -> Result<()> {
+) -> Result<bool> {
 	let mut missing = false;
+	let mut changed = false;
 	for (retained, seen) in retained.iter_mut().zip(seen.iter_mut()) {
 		missing |= layers(retained) & !layers(seen) != 0;
-		adopt_parameter_sets(retained, std::mem::take(*seen));
+		changed |= adopt_parameter_sets(retained, std::mem::take(*seen));
 		seen.clone_from(retained);
 	}
 	if !missing {
-		return Ok(());
+		return Ok(changed);
 	}
 
 	let block = build_prefix(retained.iter().flat_map(|sets| sets.values()));
@@ -475,7 +485,7 @@ pub(crate) fn reconcile_keyframe_params(
 	if !injected {
 		chunks.extend_from_slice(&block);
 	}
-	Ok(())
+	Ok(changed)
 }
 
 /// Every NAL in a complete Annex-B buffer, including the final one that no start code terminates.

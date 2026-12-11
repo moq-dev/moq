@@ -2760,7 +2760,7 @@ fn a_reader_answers_cache_queries_from_every_copy() {
 	write(&a, 2);
 	a.skip_groups(3..5);
 	routes.serve(a.consume());
-	let sub = routes.consume().subscribe(Subscription::default().into());
+	let sub = routes.consume().subscribe(Subscription::default().into(), None);
 	let b = copy();
 	write(&b, 4);
 	write(&b, 5);
@@ -8388,7 +8388,7 @@ fn edited_ranges_reach_every_copy_as_given_whole() {
 	// Key 0 is the default subscription's one range.
 	let mut live = BTreeMap::from([(0, track::Range::from(track::Start::LATEST))]);
 	let (mut next, mut placed) = (0, 0);
-	let edited = routes.consume().subscribe(Subscription::default().into());
+	let edited = routes.consume().subscribe(Subscription::default().into(), None);
 	for step in 0..300 {
 		match step {
 			50 => answer(&edited),
@@ -8446,7 +8446,7 @@ fn edited_ranges_reach_every_copy_as_given_whole() {
 		}
 		let whole = routes
 			.consume()
-			.subscribe(Subscription::default().with_ranges(live.values().copied()).into());
+			.subscribe(Subscription::default().with_ranges(live.values().copied()).into(), None);
 		answer(&whole);
 		let resolved = edited.resolved_keys(live.keys().copied());
 		assert_eq!(resolved, whole.resolved_keys(0..live.len() as u64), "step {step}");
@@ -8693,7 +8693,7 @@ fn a_replacement_keeps_an_updated_time_start() {
 	let routes = Producer::new();
 	let a = copy();
 	routes.serve(a.consume());
-	let sub = routes.consume().subscribe(Subscription::default().into());
+	let sub = routes.consume().subscribe(Subscription::default().into(), None);
 	let mut reader = sub.reader.lock().unwrap();
 	let copy = &mut reader.copies[0];
 	copy.floor = Some(0);
@@ -8721,7 +8721,7 @@ fn an_answered_copy_resolves_replaced_ranges() {
 		write(&a, sequence);
 	}
 	routes.serve(a.consume());
-	let sub = routes.consume().subscribe(Subscription::default().into());
+	let sub = routes.consume().subscribe(Subscription::default().into(), None);
 	let mut reader = sub.reader.lock().unwrap();
 	let copy = &mut reader.copies[0];
 	copy.floor = Some(0);
@@ -9898,7 +9898,7 @@ fn capping_a_replaced_copy_keeps_its_time_end() {
 	let subscription = Subscription::default()
 		.with_ranges([range])
 		.with_max(Duration::from_secs(30));
-	let sub = routes.consume().subscribe(subscription.into());
+	let sub = routes.consume().subscribe(subscription.into(), None);
 	let mut reader = sub.reader.lock().unwrap();
 	let (groups, mirrored) = (reader.groups, reader.mirrored.clone());
 	let old = &mut reader.copies[0];
@@ -9944,7 +9944,7 @@ fn a_capped_copy_places_only_what_its_cap_leaves_whole() {
 			..Default::default()
 		};
 		let subscription = Subscription::default().with_ranges([range]).with_max(HOUR);
-		let sub = routes.consume().subscribe(subscription.into());
+		let sub = routes.consume().subscribe(subscription.into(), None);
 		let mut reader = sub.reader.lock().unwrap();
 		let (groups, mirrored) = (reader.groups, reader.mirrored.clone());
 		let old = &mut reader.copies[0];
@@ -9973,7 +9973,7 @@ fn capping_a_replaced_copy_keeps_where_its_live_join_resolved() {
 		max: None,
 	};
 	let subscription = Subscription::default().with_ranges([track::Range::from(join)]);
-	let sub = routes.consume().subscribe(subscription.into());
+	let sub = routes.consume().subscribe(subscription.into(), None);
 	let mut reader = sub.reader.lock().unwrap();
 	let (groups, mirrored) = (reader.groups, reader.mirrored.clone());
 	let old = &mut reader.copies[0];
@@ -10001,7 +10001,7 @@ fn a_replaced_copy_at_the_last_key_has_no_overflow_cap() {
 		let routes = Producer::new();
 		let a = copy();
 		routes.serve(a.consume());
-		let sub = routes.consume().subscribe(Subscription::default().into());
+		let sub = routes.consume().subscribe(Subscription::default().into(), None);
 		let mut reader = sub.reader.lock().unwrap();
 		let old = &mut reader.copies[0];
 		old.until = Some(last);
@@ -10171,7 +10171,7 @@ fn the_fronts_subscription_keeps_a_placed_join_across_an_unmirrored_edit() {
 				.ordered(track::Order::Ascending)
 		};
 		let preferences = track::Preferences::from(placed(vec![join]));
-		let mut sub = routes.consume().subscribe(preferences.clone());
+		let mut sub = routes.consume().subscribe(preferences.clone(), None);
 		// Peeked, not taken: the reader handed out nothing, so no boundary raises the join.
 		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
@@ -10213,7 +10213,7 @@ fn the_fronts_subscription_keeps_where_a_live_join_resolved() {
 		}])
 	};
 	let preferences = track::Preferences::from(ranges(5));
-	let mut sub = routes.consume().subscribe(preferences.clone());
+	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) =
 		sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
@@ -10268,7 +10268,7 @@ fn the_fronts_subscription_leaves_changed_ranges_past_a_failed_copy() {
 			.ordered(track::Order::Ascending)
 	};
 	let preferences = track::Preferences::from(ranges(5));
-	let mut sub = routes.consume().subscribe(preferences.clone());
+	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) =
 		sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
@@ -10321,7 +10321,7 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 				.with_ranges(ranges)
 				.ordered(track::Order::Ascending),
 		);
-		let mut sub = routes.consume().subscribe(preferences.clone());
+		let mut sub = routes.consume().subscribe(preferences.clone(), None);
 		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
 			sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
@@ -10396,7 +10396,7 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 				.with_ranges([join])
 				.ordered(track::Order::Ascending),
 		);
-		let mut sub = routes.consume().subscribe(preferences.clone());
+		let mut sub = routes.consume().subscribe(preferences.clone(), None);
 		let mut record = Record::default();
 		let mut next = |sub: &mut Subscriber| {
 			let Poll::Ready(Ok(Some(candidate))) =

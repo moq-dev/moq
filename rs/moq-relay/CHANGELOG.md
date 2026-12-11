@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A connection lease revoked with `Reason::Reconnect` drains its session as a shutdown does, with a GOAWAY back to this relay, while the relay keeps running: the session keeps its grant until the client leaves or the deadline passes, `drain_timeout` from the revocation or the deadline of a shutdown already under way. An in-band credential revoked with it is withdrawn like any other unless it is the last one holding the session, which drains the same way; a shutdown starting mid-drain counts the session in its `Drained` summary. Otherwise `connection::supervise` aborts the session for every other reason.
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
 - QUIC and WebTransport sessions on the tokio and io_uring listeners enforce a grant's bitrate caps: a `publish` cap paces what the relay receives and a `subscribe` cap what it sends. Unions take the highest cap and an uncapped grant lifts it; a re-checked cap reaches the live session. WebSocket and HTTP refuse a capped grant at connect, in band, and at revalidation. Every QUIC session starts with only the SETUP's flow-control credit, opened once admitted.
 

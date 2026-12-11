@@ -19,14 +19,7 @@ author:
 normative:
   moqmsf: I-D.ietf-moq-msf
   moql: I-D.lcurley-moq-lite
-  moqflate:
-    title: "DEFLATE Compressed Tracks for MoQ"
-    target: https://datatracker.ietf.org/doc/draft-lcurley-moq-flate/
-    author:
-      -
-        ins: L. Curley
-        name: Luke Curley
-    date: false
+  moqflate: I-D.lcurley-moq-flate
   webcodecs:
     title: "WebCodecs"
     target: https://www.w3.org/TR/webcodecs/
@@ -154,11 +147,14 @@ Consumers MAY configure a decoder, demuxer, or cue parser once per track from th
 All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
 
 ## Malformed Renditions {#malformed}
-A consumer MUST refuse a catalog if any `renditions` value is not an object, or if any audio or video rendition it does not skip for its `version` ({{catalog-version}}) is not an object or has a defined field with the wrong type or out of range (unknown fields never make a rendition malformed).
+A consumer MUST refuse a catalog if any `renditions`, `tracks`, or `include` value is not an object, or if any entry it does not skip for its `version` ({{catalog-version}}) is not an object or has a defined field with the wrong type or out of range (unknown fields never make an entry malformed).
 
 Integer ranges:
-- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, `sampleRate`, `numberOfChannels`: `1..=2^32-1`.
-- `bitrate`, `jitter`, `warmup`, `delay`: `0..=2^53-1`.
+- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, `sampleRate`, `numberOfChannels`, `sync.clock.timescale`: `1..=2^32-1`.
+- `display.width`, `display.height`: `0..=2^32-1`.
+- `sync.interval`: `1..=2^53-1`.
+- `bitrate`, `jitter`, `warmup`, `delay`, `sync.clock.wall`: `0..=2^53-1`.
+- `color.primaries`, `color.transfer`, `color.matrix`: `0..=255`; `color.contentLight.maxCll`, `maxFall`: `0..=65535`.
 
 A `codec` starting with a known prefix below MUST match its parameter syntax (unsigned decimal/hex digits) or the rendition is malformed; any other string is an unrecognized codec, not malformed:
 
@@ -323,6 +319,7 @@ Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `A
 - `lang`: BCP-47 {{!RFC5646}} language tag, if known. MSF {{moqmsf}} conversion preserves it and assigns separate alternate groups to different audio languages.
 - `layout`: decoded channel layout (not part of track identity; absent = codec default; unrecognized MUST be treated as absent). `"ambisonic"` selects full-sphere AmbiX (ACN order, SN3D normalization) of order `N` where `numberOfChannels == (N+1)^2 >= 4` (otherwise malformed).
 - Opus timestamps include OpusHead pre-skip: consumers present decoded samples earlier by `pre_skip` at 48 kHz so the first kept sample plays at the first frame's timestamp.
+- An AAC frame's timestamp is the presentation time of its first decoded sample, encoder priming included: a publisher stamps frames earlier by its encoder's priming, so the priming lands before the first source sample, and consumers present decoded output at the frame timestamp without trimming.
 
 ### warmup {#field-warmup}
 Integer pre-roll in milliseconds (rounded up; absent or `0` = none) after a group start before decoded output is presentable without the previous group (e.g., `80` for Opus).
@@ -379,7 +376,7 @@ Each frame replaces the preceding revision of the same segment in that group. A 
 ~~~
 
 The required members are a nonnegative integer segment `id`, boolean `final`, string `text`, and `start` and `end` in nonnegative seconds on the source broadcast clock. No word or segment ends before its start. The frame timestamp carries `start`.
-A player displaying live captions compares each revision's end with the shared playhead, including on a join. A revision that has ended within the transcription lag can display for its own duration from arrival. Older revisions are history. The rendition's `delay`, when available, supplies the lag in milliseconds. Without it, watch allows three seconds.
+A player displaying live captions compares each revision's end with the shared playhead, including on a join. A revision that has ended within the transcription lag can display for its own duration from arrival. Older revisions are history. The rendition's `delay`, when available, supplies the lag in milliseconds. Without it, consumers SHOULD allow 3 seconds.
 
 Optional members are a BCP-47 `lang`, nonnegative integer `speaker` local to this recognition session, `words`, and `entities`.
 Each word has `text`, `start` and `end`, and MAY have a `speaker` and a `confidence` from zero to one.
@@ -437,12 +434,11 @@ type TimelineSchema = {
 ~~~
 
 ### Clock {#clock}
-Maps the broadcast's shared PTS timeline to wall-clock time: `wall` is the wall time of PTS `0` in `timescale` units (default `1000000`, microseconds; `0` is invalid) since the MoQ epoch `2020-01-01T00:00:00Z`.
-`wall` MUST be a JSON-safe integer.
+Maps the broadcast's shared PTS timeline to wall-clock time: `wall` (`0..=2^53-1`) is the wall time of PTS `0` in `timescale` units (`1..=2^32-1`, default `1000000`, microseconds) since the MoQ epoch `2020-01-01T00:00:00Z`.
 The mapping is fixed for the broadcast's lifetime (unaffected by discontinuities or system clock adjustments).
 
 ### Interval {#sync-interval}
-Promises that every audio and video track starts a group at least every `interval` milliseconds (rounded up; `0` is invalid) outside pauses.
+Promises that every audio and video track starts a group at least every `interval` milliseconds (`1..=2^53-1`, rounded up) outside pauses.
 Fixed for the broadcast's lifetime so HLS/DASH edges derive an identical segment grid ({{hls}}); occasional overruns are tolerated.
 
 ## Includes {#include}
@@ -578,10 +574,10 @@ Compression is signaled by the transport, not the catalog or track name; session
 
 
 # HLS and DASH {#hls}
-An edge serves a broadcast as HLS/DASH using a fixed segment grid derived solely from `sync.interval` ({{sync-interval}}); broadcasts without `sync.interval` are not served.
+An edge serves a broadcast as HLS/DASH using a fixed segment grid derived solely from `sync.interval` ({{sync-interval}}); broadcasts without `sync.interval` are not served, and `cts` renditions are excluded because their group starts are decode times rather than presentation times.
 
 - **Segment length**: smallest whole multiple of `sync.interval` that is at least 1 second. Grid lines fall at every multiple of segment length in PTS time.
-- **Placement**: each group spans `[group_start, next_group_start)` (or first frame timestamp if untimed) and belongs to the segment of the first grid line it contains, or if it contains none, the line it starts after. Segments hold whole groups and share numbering across all renditions. A segment starts at its first group's start, or at its grid line when that group starts after it; a gap starts at its line; each lasts until the next segment starts. HLS addresses segments by segment number (media sequence and URL), DASH by `$Time$`.
+- **Placement**: each group spans `[group_start, next_group_start)` (or first frame timestamp if untimed). A group starting within `segment_length / 16` after a grid line belongs to that line's segment; otherwise it belongs to the first grid line it contains, or if it contains none, the line it starts after. Segments hold whole groups and share numbering across all renditions. A segment starts at its first group's start, or at its grid line when that group starts after it; a gap starts at its line; each lasts until the next segment starts. HLS addresses segments by segment number (media sequence and URL), DASH by `$Time$`.
 - **Gaps & overruns**: a grid line where no group starts a segment is emitted as HLS `EXT-X-GAP` and omitted from DASH `SegmentTimeline`. Overrunning groups stay at their first line; surrounding duration policy is up to the edge.
 - **Durations & listing**: `EXT-X-TARGETDURATION` is `ceil(2 * segment_length / 1000)` seconds (where `segment_length` is in milliseconds). A segment is listed once a later segment starts and, where the edge learns where groups end, its last group has ended, or once the track ends (joining mid-segment waits for the next segment start), so its duration and its media agree on where its content ends. Backwards timestamps start a per-rendition discontinuity (`EXT-X-PROGRAM-DATE-TIME` resynchronizes across renditions).
 
@@ -620,6 +616,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
+- An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - Added the `cea608` text `format` and the text `channel` field, which is part of a text track's identity.

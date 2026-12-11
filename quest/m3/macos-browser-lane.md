@@ -13,8 +13,9 @@ and Firefox have no AAC encoder.
 
 Decided 2026-11-04 (maintainer, /quest-plan): a nightly lane rather than a
 manual run, covering Chrome and Safari. Chrome encodes AAC through
-AudioToolbox, with 2112 samples of priming. Safari is the outlier at 3136
-samples. Playwright's WebKit is not Safari, so it does not count.
+AudioToolbox, with 2112 samples of priming. Safari 26.6 measured 2112 too
+(earlier Safari releases reportedly primed 3136). Playwright's WebKit is not
+Safari, so it does not count.
 
 - Add the job to `.github/workflows/nightly.yml` beside `media-firefox`.
   Check whether the Nix dev shell works on the macOS runner; `platform.yml`'s
@@ -28,12 +29,9 @@ samples. Playwright's WebKit is not Safari, so it does not count.
 - Build the Safari driving so the
   [Safari WebTransport](/quest/m5/safari-webtransport.md) quest's Safari
   publisher can join this lane later.
-- Show that the lane fails with the fix's timestamp shift reverted. Record
-  each browser's measured delay in the PR.
-
-## Required
-
-- [js/publish corrects WebCodecs audio encoder priming](/quest/m3/webcodecs-priming.md) - the test this lane runs, which passes only once the fix lands
+- Show that the lane fails with the AAC timestamp shift (`shift` in
+  `js/publish/src/audio/encoder.ts`) reverted. Record each browser's measured
+  delay in the PR.
 
 ## Related
 

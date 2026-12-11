@@ -11,6 +11,8 @@ mod auth_lifetime;
 // Its listeners are the simulator (`test-support`) and the io_uring workers.
 #[cfg(any(feature = "test-support", uring))]
 mod bitrate_caps;
+#[cfg(feature = "test-support")]
+mod cache_pins;
 mod cluster_close;
 #[cfg(feature = "test-support")]
 mod cluster_drain;

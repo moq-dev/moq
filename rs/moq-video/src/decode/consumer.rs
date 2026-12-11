@@ -199,8 +199,8 @@ struct Reader {
 	pending: VecDeque<Item>,
 	/// The presentation time, in microseconds, and arrival of each access unit
 	/// fed to the decoder that no picture has come back for, in decode order.
-	/// Keyed by timestamp, because a decoder may return pictures in presentation
-	/// or decode order. Microseconds, because a backend may hand a picture back
+	/// Keyed by timestamp, because a decoder returns pictures in presentation
+	/// order, which B-frames make differ from decode order. Microseconds, because a backend may hand a picture back
 	/// at another scale than its access unit's.
 	arrivals: VecDeque<(u128, Instant)>,
 	/// Whether the ended track's decoder has already been drained.
@@ -1668,7 +1668,6 @@ mod tests {
 	/// A read dropped while a threaded flush is in flight loses nothing: the
 	/// next read finishes that same flush rather than issuing another into a
 	/// poisoned sink, and only then reports the end.
-	#[cfg(not(apple))]
 	#[tokio::test]
 	async fn a_cancelled_read_resumes_the_flush_in_flight() {
 		probe::prepare_blocking_flush();

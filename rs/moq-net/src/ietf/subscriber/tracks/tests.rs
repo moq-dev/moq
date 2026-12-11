@@ -216,9 +216,10 @@ impl Harness {
 async fn churn_under_withheld_credit_buffers_one_resume_and_pause() {
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 		// One message in flight per stream, so a peer that stops reading withholds credit.
-		let config = memory::Config {
-			stream_buffer: 0,
-			..Default::default()
+		let config = {
+			let mut config = memory::Config::default();
+			config.stream_buffer = 0;
+			config
 		};
 		let mut h = harness_with(version, config);
 		let _listing = h.establish().await;
