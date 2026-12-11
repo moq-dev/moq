@@ -9,7 +9,7 @@ use tokio::process::Child;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a finished import stays up: long enough for a subscriber to request its media
-/// after reading the final catalog, short enough that the process exits within `TIMEOUT`.
+/// after reading the final catalog. A test interrupts it once it has what it waited for.
 const LINGER: &str = "5s";
 const BBB: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 
@@ -23,6 +23,19 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 		status = child.wait() => panic!("moq exited with {} before {what}", status.expect("wait for moq")),
 		_ = kio::clock::sleep(TIMEOUT) => panic!("{what} timed out"),
 	}
+}
+
+/// End the linger the way an operator does, once the test has what it waited for, and expect
+/// a clean exit: waiting the linger out proves nothing more and costs its whole length.
+async fn interrupt(child: &mut Child) {
+	let pid = child.id().expect("moq still running") as libc::pid_t;
+	// SAFETY: `kill` has no memory-safety preconditions; the pid is our unreaped child.
+	assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0, "failed to signal moq");
+	let status = kio::clock::timeout(TIMEOUT, child.wait())
+		.await
+		.expect("moq never exited")
+		.expect("wait for moq");
+	assert!(status.success(), "moq exited with {status}");
 }
 
 /// Start `moq import ts`, publishing `demo` from stdin to the relay at `url`.
@@ -108,12 +121,6 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 		.expect("a catalog");
 
 	drop(stdin);
-	let status = kio::clock::timeout(TIMEOUT, child.wait())
-		.await
-		.expect("moq never exited")
-		.expect("wait for moq");
-	assert!(status.success(), "moq exited with {status}");
-
 	loop {
 		match kio::clock::timeout(TIMEOUT, catalogs.next())
 			.await
@@ -124,6 +131,7 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 			Err(err) => panic!("the catalog ends with {err} instead of finishing"),
 		}
 	}
+	interrupt(&mut child).await;
 }
 
 /// About one second of CBR HEVC and Opus: shorter than the two-second mux-rate window, so
@@ -205,10 +213,5 @@ async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
 		}
 	}
 	assert!(frames > 0, "the subscriber received no video");
-
-	let status = kio::clock::timeout(TIMEOUT, child.wait())
-		.await
-		.expect("moq never exited")
-		.expect("wait for moq");
-	assert!(status.success(), "moq exited with {status}");
+	interrupt(&mut child).await;
 }
