@@ -31,7 +31,8 @@ fn moq() -> tokio::process::Command {
 /// Run the CLI's `main` instead of the test harness when [`moq`] spawned this process.
 ///
 /// Rust's entry point ignores `SIGPIPE` before calling `main`, so this does too: a reader
-/// closing stdout then fails the write rather than killing the process.
+/// closing stdout then fails the write rather than killing the process. It skips the rest of
+/// Rust's startup, so a stack overflow here dies as a bare `SIGSEGV` with no overflow message.
 #[ctor::ctor(unsafe)]
 fn exec() {
 	if std::env::var_os(EXEC).is_none() {
