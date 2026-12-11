@@ -18,7 +18,8 @@ the `release tags` ruleset (it keeps the published tags immutable).
 ## Plan
 
 - Verify `git ls-tree origin/release .github/workflows/` lists no
-  `release-dart*.yml` before either action below.
+  `release-dart*.yml` before either `Maintainer (action):` item under
+  `## Waiting`.
 - Delete the `pub.dev` row from the Environment table in `infra/README.md`
   once the Environment itself is gone.
 
