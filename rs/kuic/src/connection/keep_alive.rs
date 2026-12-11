@@ -32,20 +32,25 @@ pub(crate) fn stale_after(interval: Duration) -> Duration {
 /// own share once, and only ever probes early: the gap the idle timeout relies on already carries
 /// the round trip and the peer's max_ack_delay on top of the interval, whichever side probes.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Jitter(u32);
+pub(crate) struct Jitter(u64);
 
 impl Jitter {
-	/// The finest step, as a share of the interval
-	const SCALE: u32 = 1 << 16;
+	/// The finest step, as a power-of-two share of the interval
+	const SHIFT: u32 = 16;
 	/// The most taken off the interval, an eighth of it
-	const MAX: u32 = Self::SCALE / 8;
+	const MAX: u64 = 1 << (Self::SHIFT - 3);
 
 	pub(crate) fn new(rng: &mut StdRng) -> Self {
 		Self(rng.random_range(0..=Self::MAX))
 	}
 
 	/// When to probe a peer unheard for `interval`
+	///
+	/// Every packet heard rearms the probe, so this stays a shift and a multiply. An interval past
+	/// `u64` nanoseconds, some 584 years, is capped there, which never fires either.
+	#[inline]
 	pub(crate) fn probe_after(self, interval: Duration) -> Duration {
-		interval - interval / Self::SCALE * self.0
+		let nanos = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+		Duration::from_nanos(nanos - (nanos >> Self::SHIFT) * self.0)
 	}
 }
