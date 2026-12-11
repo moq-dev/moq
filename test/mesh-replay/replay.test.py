@@ -192,6 +192,21 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(totals.changed, 0.0)
         totals.observe({"moq_relay_control_tx_messages_total|class=announce": 1.0}, now=2.0)
         self.assertEqual(totals.changed, 2.0)
+        # A release counts announce bytes but no messages.
+        totals.observe({"moq_relay_control_tx_bytes_total|class=announce": 9.0}, now=3.0)
+        self.assertEqual(totals.changed, 3.0)
+
+
+class ShaperBytesTest(unittest.TestCase):
+    def test_reads_both_ways_of_the_newest_counter_line(self):
+        log = mesh_file("")
+        self.assertEqual(replay.shaper_bytes(log), 0)
+        line = '{"profile":"a-b","seed":1,"up":{"bytes":%d},"down":{"bytes":%d}}\n'
+        log.write_text("==== start moq-shaper\nshaper: 127.0.0.1:1 -> 127.0.0.1:2\n" + line % (5, 7) + line % (50, 70))
+        self.assertEqual(replay.shaper_bytes(log), 120)
+        # A long log is read from its tail, whose first line the window may cut in two.
+        log.write_text(line % (1, 1) * 1000 + line % (100, 1))
+        self.assertEqual(replay.shaper_bytes(log), 101)
 
 
 class ReaderTest(unittest.TestCase):
@@ -670,6 +685,30 @@ class EventTest(unittest.TestCase):
         self.assertFalse(replay.Run.baseline(run(True, "new"), "start"))
         # The old build is written no mark, so nothing may hide its routes.
         self.assertTrue(replay.Run.baseline(run(True, "old"), "start"))
+
+    def test_quiet_waits_for_links_back_and_restarts_when_one_drops(self):
+        clock = SimpleNamespace(now=0.0)
+        fake = SimpleNamespace(time=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s))
+
+        def versions():
+            # a-b connects at 1, drops at 2, and is back at 3.
+            up = 1.0 <= clock.now < 2.0 or clock.now >= 3.0
+            return {"a-b": "moq-lite-07" if up else "down"}
+
+        run = SimpleNamespace(
+            script=SimpleNamespace(settle=10.0, quiet=1.0),
+            versions=versions,
+            changed=lambda: 0.0,
+            hungry=lambda now, restored: ([], []),
+        )
+        original = replay.time
+        replay.time = fake
+        try:
+            quiet_at, fed_at, _, _ = replay.Run.settle(run, 0.0, False)
+        finally:
+            replay.time = original
+        self.assertEqual(quiet_at, 3.0)
+        self.assertEqual(fed_at, 0.0)
 
 
 if __name__ == "__main__":
