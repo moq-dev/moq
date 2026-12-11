@@ -5,8 +5,8 @@
 `moq-net`'s `origin::Config::standby` and the relay's `cluster.standby` ship on
 `main`, but libmoq and the bindings can't turn the standby on. Add the opt-in back
 to `moq_origin_config` (`rs/libmoq/src/api.rs`), the UniFFI `MoqOriginConfig`
-(`rs/moq-ffi/src/origin.rs`), and every language wrapper (Python, Swift, Go,
-Kotlin, Dart, and C++ per `AGENTS.md` Cross-Package Sync), with the docs and
+(`rs/moq-ffi/src/origin.rs`), and every retained language wrapper (Python, Swift, Go,
+Kotlin, and C++ per `AGENTS.md` Cross-Package Sync), with the docs and
 FFI tests [moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314) had.
 
 ## Plan
@@ -19,8 +19,9 @@ positionally, so this waits for the API phase. Re-apply #10314's diff to those
 files.
 
 Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ cover Go, Kotlin,
-Dart, and C++ wrappers alongside Python and Swift when adding the field to
-`MoqOriginConfig` (per `AGENTS.md` Cross-Package Sync).
+and C++ wrappers alongside Python and Swift when adding the field to
+`MoqOriginConfig` (per `AGENTS.md` Cross-Package Sync; Dart dropped 2026-12-10
+per [delete-dart](/quest/0.22.0/delete-dart.md)).
 
 Public API: `standby` on `moq_origin_config`, `MoqOriginConfig`, and every
 language wrapper's origin constructor/config. Wire: none.

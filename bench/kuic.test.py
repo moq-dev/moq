@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import unittest
+from unittest import mock
 
 import kuic
 
@@ -84,6 +85,89 @@ class Bounds(unittest.TestCase):
         self.assertTrue(kuic.bench_only(["rs/kuic/benches/receive.rs", "rs/kuic/benches/common/mod.rs"]))
         self.assertFalse(kuic.bench_only(["rs/kuic/benches/receive.rs", "rs/kuic/src/lib.rs"]))
         self.assertFalse(kuic.bench_only([]))
+
+
+NEGOTIATED = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negotiated"
+LEASE = "rs/kuic/benches/receive.rs::receive_lease_counted[read/streams_1/packets_2]"
+LEASE_NEGOTIATED = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated[read/streams_1/packets_2]"
+
+
+class Negotiated(unittest.TestCase):
+    def judge(self, rows):
+        return {kuic.row_id(r.name): r for r in kuic.rows(report(rows), set())}
+
+    def test_one_path_names(self):
+        self.assertEqual(kuic.one_path(NEGOTIATED), HANDSHAKE)
+        self.assertEqual(kuic.one_path(LEASE_NEGOTIATED), LEASE)
+        self.assertIsNone(kuic.one_path(HANDSHAKE))
+        self.assertIsNone(kuic.one_path(LEASE))
+
+    def test_a_negotiated_row_pairs_with_its_one_path_row_at_the_head(self):
+        result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1085)})
+        row = result["endpoint_handshake::plaintext_negotiated"]
+        self.assertEqual(row.paired.head, 1005)
+        self.assertEqual(row.bound, "paired (below)")
+        self.assertFalse(row.miss)
+        self.assertIsNone(result["endpoint_handshake::plaintext"].paired)
+
+    def test_a_negotiated_row_is_held_to_its_pair_not_the_merge_base(self):
+        # Ten times its base, and within the budget of its pair at the head
+        result = self.judge({LEASE: (1000, 10_000), LEASE_NEGOTIATED: (1000, 10_800)})
+        self.assertFalse(result["receive_lease_counted_negotiated[read/streams_1/packets_2]"].miss)
+
+    def test_a_negotiated_row_over_the_budget_misses(self):
+        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1081)})
+        self.assertTrue(result["endpoint_handshake::plaintext_negotiated"].miss)
+        self.assertFalse(result["endpoint_handshake::plaintext"].miss)
+
+    def test_a_negotiated_row_without_its_pair_is_refused(self):
+        with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
+            self.judge({NEGOTIATED: (None, 1100)})
+        with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
+            self.judge({HANDSHAKE: (1000, None), NEGOTIATED: (None, 1100)})
+
+    def test_a_removed_negotiated_row_reads_removed(self):
+        rows = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (1100, None)})
+        row = rows["endpoint_handshake::plaintext_negotiated"]
+        self.assertEqual(row.bound, "removed")
+        self.assertIsNone(row.paired)
+        self.assertFalse(row.miss)
+
+    def test_the_table_reports_each_ratio(self):
+        counted = kuic.rows(report({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1056)}), set())
+        sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)
+        # The host line reads /proc/cpuinfo, which only Linux has
+        with mock.patch.object(kuic, "host", return_value="host"):
+            text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
+        self.assertIn(
+            "| endpoint: endpoint_handshake::plaintext_negotiated | 1000 | 1056 | +5.60% | ≤ +8.00% | ok |", text
+        )
+
+
+class Environment(unittest.TestCase):
+    def environment(self, paths):
+        """`environment()` in an environment holding only `paths`, so nothing a developer exported (a
+        wrapper, encoded flags) is refused first."""
+        env = {"HOME": kuic.os.environ.get("HOME", "/")}
+        if paths is not None:
+            env["KUIC_BENCH_MAX_PATHS"] = paths
+        with mock.patch.dict(kuic.os.environ, env, clear=True):
+            return kuic.environment()
+
+    def test_a_limit_on_both_ends_is_refused(self):
+        with self.assertRaisesRegex(kuic.Refused, "negotiates multipath on every row"):
+            self.environment("1")
+
+    def test_a_limit_on_one_end_or_none_counts(self):
+        for paths in ("server:1", "client:1", "server:255", None):
+            self.assertEqual(self.environment(paths).get("KUIC_BENCH_MAX_PATHS"), paths)
+
+    def test_a_count_the_benches_cannot_read_is_refused_before_building(self):
+        for paths in ("server:0", "client:256", "server:x", "client:", "server:-1"):
+            with self.assertRaisesRegex(kuic.Refused, "from 1 to 255", msg=paths):
+                self.environment(paths)
+        with self.assertRaisesRegex(kuic.Refused, "neither"):
+            self.environment("peer:1")
 
 
 class Hardware(unittest.TestCase):

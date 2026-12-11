@@ -63,8 +63,9 @@ What exists, to build on and not beside:
   rule, not a second one.
 - **Real crypto.** Bench coverage (finished in
   [moq-dev/moq#10869](https://github.com/moq-dev/moq/pull/10869)) added the
-  `rind` AEAD and header-protection benches, and the multipath protocol quest
-  adds a real-TLS handshake and seal and open first. The series takes
+  `rind` AEAD and header-protection benches, and the `endpoint_tls/*` rows
+  ([moq-dev/moq#10445](https://github.com/moq-dev/moq/pull/10445)) added a
+  real-TLS handshake and seal and open. The series takes
   whichever exist.
 
 What this quest adds:

@@ -316,6 +316,7 @@
             zizmor
             taplo
             nixfmt
+            rumdl
             # Formats and lints every Python file; the same version uv.lock pins.
             ruff
           ]
@@ -669,13 +670,15 @@
           # the dev shell, which every CI job downloads.
           rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
 
-          # The gate's `just rs cross-lint` runs clippy for the macOS and Windows
-          # targets from Linux with it: the dev shell's compiler plus those
-          # targets' std, kept out of the dev shell, which every CI job downloads.
+          # The gate's `just rs cross-lint` runs clippy for the macOS, iOS, and
+          # Windows targets from Linux with it: the dev shell's compiler plus
+          # those targets' std, kept out of the dev shell, which every CI job
+          # downloads.
           rust-cross = rust-stable.override {
             extensions = [ "clippy" ];
             targets = [
               "aarch64-apple-darwin"
+              "aarch64-apple-ios"
               "x86_64-pc-windows-msvc"
             ];
           };

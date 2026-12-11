@@ -39,13 +39,10 @@
 		"doc/.vitepress/api/package.json"
 	],
 	"ignoreDependencies": [
-		// Used by path, never imported: justfiles run concurrently, sh/markdown.sh
-		// reads markdown-extensions, .remarkrc.mjs names its plugins as strings,
+		// Used by path, never imported: justfiles run concurrently,
 		// test/worklet/matrix.ts resolves webpack with Bun.resolveSync, and doc runs
 		// moq-doc-api's generator.
 		"concurrently",
-		"markdown-extensions",
-		"remark-*",
 		"webpack",
 		"webpack-cli",
 		"moq-doc-api",

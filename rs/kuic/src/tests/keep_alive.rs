@@ -623,7 +623,8 @@ fn unprotected_packet_leaves_the_peer_stale() {
 		true,
 	)
 	.unwrap();
-	// Empty client CIDs, so a hardcoded Version Negotiation packet reaches the connection.
+	// Empty client CIDs, so a hardcoded Version Negotiation packet reaches the connection, which
+	// multipath refuses.
 	let cid_generator: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
 	let client = Endpoint::new(
 		endpoint::Config {
@@ -634,7 +635,7 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, _) = pair.connect();
+	let (client_ch, _) = pair.connect_with(one_path_client_config());
 	probe_every(&mut pair, client_ch, PROBE);
 	pair.drive();
 

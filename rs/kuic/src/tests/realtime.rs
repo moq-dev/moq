@@ -131,6 +131,8 @@ const DELAY_BOUND: Candidate = Candidate {
 		transport::Config {
 			congestion: Arc::new(bbr),
 			receive_timestamps: NonZeroU32::new(TIMESTAMPS),
+			// Multipath refuses a client's receive timestamps until per-path ones land
+			max_paths: None,
 			..transport::Config::default()
 		}
 	},

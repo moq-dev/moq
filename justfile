@@ -132,6 +132,7 @@ check $BASE="":
 # failed module.
 
 # Run the landing worker's Linux gate over the branch diff against BASE.
+# Local runs skip unchanged Rust phases on matching CI_STRICT; CHECK_RERUN=1 forces a rerun.
 ci $BASE="":
     CI_STRICT=1 NEXTEST_PROFILE=ci sh/dispatch.sh ci "$BASE"
 
@@ -150,15 +151,15 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file; exclusions live in biome.jsonc.
+# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
     sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
-biome-fix:
+biome-fix *args:
     uv run --no-project python sh/js/install.py update
-    sh/js/biome.sh --write
+    sh/js/biome.sh --write {{ args }}
 
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":

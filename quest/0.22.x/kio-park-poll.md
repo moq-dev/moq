@@ -10,7 +10,7 @@ Non-goals: deleting `Park::hold` yet (done in [remove deprecated Park::hold in k
 
 Imported 2026-12-06 from [moq-dev/moq#10810](https://github.com/moq-dev/moq/issues/10810).
 
-Decided 2026-12-06 (maintainer, `/quest-import` of [#10810](https://github.com/moq-dev/moq/issues/10810)): ✅ add `Park::poll(cx, |w| -> Poll<T>)` and `#[deprecated]` `Park::hold` in `kio 0.7.x` (no `Park::settle`), then delete `Park::hold` in `kio 0.8` during `phase = "api"` so the long-term API is `Park::poll` only and waker pinning after `Ready` is unrepresentable (rejected: `Park::poll` + `Park::settle` keeping `Park::hold`; `Park::poll` + `Park::release`).
+Decided 2026-12-06 (maintainer, `/quest-import` of [#10810](https://github.com/moq-dev/moq/issues/10810)): ✅ add `Park::poll(cx, |w| -> Poll<T>)` and `#[deprecated]` `Park::hold` in `kio 0.7.x` (no `Park::settle`), then delete `Park::hold` in `kio 0.8` during `phase = "breaking"` so the long-term API is `Park::poll` only and waker pinning after `Ready` is unrepresentable (rejected: `Park::poll` + `Park::settle` keeping `Park::hold`; `Park::poll` + `Park::release`).
 
 Steps:
 - Add `Park::poll<T>(&mut self, cx: &Context<'_>, f: impl FnOnce(&Waiter) -> Poll<T>) -> Poll<T>` to `rs/kio/src/waiter.rs` (reuses `Waiter` on `Pending`, clears `self.0 = None` on `Ready`), and mark `Park::hold` `#[deprecated(note = "use Park::poll")]`.
@@ -25,4 +25,4 @@ Public API: additive in `kio` (`Park::poll` + `#[deprecated]` on `Park::hold`). 
 
 ## Related
 
-- [Remove deprecated Park::hold in kio 0.8](/quest/0.23/kio-drop-park-hold.md) - deletes `Park::hold` in `phase = "api"`
+- [Remove deprecated Park::hold in kio 0.8](/quest/0.23/kio-drop-park-hold.md) - deletes `Park::hold` in `phase = "breaking"`

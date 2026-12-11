@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-transcode` transcodes audio renditions on demand using `moq-audio` (decoding a shared source audio track once and encoding each subscribed target audio rung, without waiting for video on audio-only broadcasts), immediately enabling AAC-LC -> Opus on every platform including Linux (bridging RTMP/SRT/HLS ingests to WHEP and browsers) and Opus -> AAC on Windows (via Media Foundation) and macOS (via AudioToolbox), while failing loudly when a requested target codec has no encoder or decoder on the current host (such as AAC encoding on Linux until `kodecs-aac` lands). Non-goals: FFmpeg linkage, loudness normalization (LUFS), or Linux AAC encoding / AC-3 decoding (delivered once `kodecs-aac` and `kodecs-ac3` publish).
+`moq-transcode` transcodes audio renditions on demand using `moq-audio` (decoding a shared source audio track once and encoding each subscribed target audio rung, without waiting for video on audio-only broadcasts), immediately enabling AAC-LC -> Opus on every platform including Linux (bridging RTMP/SRT/HLS ingests to WHEP and browsers) and Opus -> AAC on Windows (via Media Foundation) and macOS (via AudioToolbox), while failing loudly when a requested target codec has no encoder or decoder on the current host (such as AAC encoding on Linux until pure-Rust AAC lands). Non-goals: FFmpeg linkage, loudness normalization (LUFS), or Linux AAC encoding / AC-3 decoding (delivered by [pure-rust-aac-ac3](/quest/0.22.x/transcode-broadcast/pure-rust-aac-ac3.md)).
 
 ## Plan
 

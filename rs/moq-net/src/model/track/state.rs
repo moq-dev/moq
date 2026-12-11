@@ -1,5 +1,13 @@
 use super::*;
 
+/// How a new group enters the track's cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+	Append,
+	Publish,
+	Backfill,
+}
+
 impl TrackState {
 	/// The copy serving the cached group `key`, if the cache holds it.
 	pub(in super::super) fn cached_handle(&self, key: u64) -> Option<group::Handle> {
@@ -790,8 +798,9 @@ impl TrackState {
 				left.remove(run.clone());
 			}
 		}
-		for run in left.iter().cloned().collect::<Vec<_>>() {
-			self.drop_groups(run, Hole::Skip);
+		for run in left.iter() {
+			self.cache.wakes().arrived(run.clone());
+			self.change_drops(run.clone(), Some(Hole::Skip));
 		}
 		cached
 	}
@@ -806,10 +815,10 @@ impl TrackState {
 	/// no one will produce. A received copy records nothing it produced, so it skips nothing
 	/// before its first append.
 	pub(super) fn appended(&mut self, key: u64) {
-		// The append's own group is in `produced` already.
 		self.skip_to(key);
-		self.production.appended = key.checked_add(1);
-		if let Some(appended) = self.production.appended {
+		let appended = key + 1;
+		self.production.appended = Some(appended);
+		if !self.production.produced.is_empty() {
 			self.production.produced.remove(0..appended);
 		}
 	}
@@ -874,8 +883,8 @@ impl TrackState {
 		for (run, _) in self.drops.map.overlapping(&(from..end)) {
 			left.remove(run.clone());
 		}
-		for run in left.iter().cloned().collect::<Vec<_>>() {
-			self.settle_run(run);
+		for run in left.iter() {
+			self.settle_run(run.clone());
 		}
 		self.production.produced.remove(0..end);
 		self.production.appended = Some(end);
@@ -2699,15 +2708,6 @@ impl TrackState {
 		}
 	}
 
-	/// Record that the live feed delivered `key`, then fold the gaps that aged out.
-	pub(super) fn record_arrival(&mut self, key: u64, now: crate::clock::Instant) {
-		self.production.arrivals.arrive(key, now);
-		self.record_produced(key);
-		// A feed still delivering keeps the gap above its last arrival open.
-		self.refresh_tail(now);
-		self.fold_arrivals(now);
-	}
-
 	/// Fold every gap in the arrivals a subscription's grace stopped waiting for: the grace
 	/// the session's tail uses, from the max delay the track's subscribers ask for.
 	pub(super) fn fold_arrivals(&mut self, now: crate::clock::Instant) {
@@ -2907,10 +2907,11 @@ impl TrackState {
 	///
 	/// Updates the live edge, demoting the previous latest into the eviction order;
 	/// the current latest is never enqueued, which is what protects it from
-	/// eviction. `visible` controls arrival-order delivery: publisher-produced
-	/// groups reach subscribers, fetched backfill is served by key only. A group
-	/// counts as content only once [`Self::reveal`] reports its first frame or finish.
-	pub(super) fn insert_group(&mut self, group: &group::Handle, visible: bool) {
+	/// eviction. Published groups reach arrival-order subscribers. A fetched backfill
+	/// is served by key only. A group counts as content only once [`Self::reveal`]
+	/// reports its first frame or finish.
+	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
+		let visible = placement != Placement::Backfill;
 		self.latch_settled();
 		let key = group.start;
 		self.eviction.lost.cached(key);
@@ -2966,7 +2967,15 @@ impl TrackState {
 		}
 		let now = self.cache.pool().now_wall();
 		if visible {
-			self.record_arrival(key, now);
+			self.production.arrivals.arrive(key, now);
+			// The append advances its production floor past this key under the same
+			// lock, so only an independently published group needs a run entry.
+			if placement == Placement::Publish {
+				self.record_produced(key);
+			}
+			// A feed still delivering keeps the gap above its last arrival open.
+			self.refresh_tail(now);
+			self.fold_arrivals(now);
 		}
 		self.cached += 1;
 		let replaced = self.lookup.insert(
@@ -3074,9 +3083,9 @@ impl TrackState {
 	/// Admit a freshly-created group: settle eviction debt first (so the newcomer
 	/// can never be a victim of the very write that created it), insert it, then
 	/// expire idle groups.
-	pub(super) fn commit_group(&mut self, group: &group::Handle) {
+	pub(super) fn commit_group(&mut self, group: &group::Handle, placement: Placement) {
 		self.charge_debt();
-		self.insert_group(group, true);
+		self.insert_group(group, placement);
 		self.evict_expired();
 	}
 
@@ -4452,7 +4461,8 @@ impl TrackState {
 					&& frames.start == 0
 					&& frames.end.is_none()
 					&& self.newest_produced.is_none_or(|newest| key > newest);
-				self.insert_group(&group.handle(), live)
+				let placement = if live { Placement::Publish } else { Placement::Backfill };
+				self.insert_group(&group.handle(), placement)
 			}
 		}
 		self.evict_expired();

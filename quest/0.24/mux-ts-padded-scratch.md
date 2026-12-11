@@ -16,10 +16,6 @@ Implementation guidance:
 
 Public API: none (private to `rs/moq-mux/src/container/ts/schedule.rs`). Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10987](https://github.com/moq-dev/moq/pull/10987) (`quest/m3/ts-si-grid`) and [moq-dev/moq#10980](https://github.com/moq-dev/moq/pull/10980) (`psi-and-tstd`) are actively modifying `rs/moq-mux/src/container/ts/schedule.rs`. Check both merged into `main`, then delete this item.
-
 ## Closes
 
 - [#10958](https://github.com/moq-dev/moq/issues/10958)

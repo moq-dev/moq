@@ -21555,6 +21555,12 @@ fn an_untimed_sparse_feed_keeps_its_gaps() {
 ///   and budget retirement keeps `delivered` + `misses` bounded to the budget window.
 /// - Under an unlimited budget and finite cache capacity, pool debt folds both reporting and
 ///   non-reporting readers to O(1) runs.
+///
+/// A healthy record peaks at 15 runs (the budget's window of groups), and one left unbounded
+/// grows by a run or two per group: without budget retirement (`forget_past_budget`) the
+/// budgeted readers reach about `GROUPS` runs, and without debt folding (`Record::fold`) the
+/// pooled ones about twice that. `LIMIT` sits just above the healthy peak, so a leak of one
+/// run every eight groups still fails.
 #[test]
 #[cfg(feature = "async")]
 fn a_sparse_live_track_keeps_a_bounded_record() {
@@ -21566,7 +21572,8 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 		Receive,
 		Ordered,
 	}
-	const GROUPS: u64 = 2000;
+	const GROUPS: u64 = 200;
+	const LIMIT: u64 = 24;
 	const SPACING: u64 = 17;
 	// Live groups start well above key 0, as a timestamp does.
 	const BASE: u64 = 1_000_003;
@@ -21578,14 +21585,14 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 		Reader::Ordered,
 	] {
 		for received in [false, true] {
-			// (pool_capacity, max_delay, max_expected_runs)
-			let configs: &[(u64, Option<Duration>, u64)] = &[
+			// (pool_capacity, max_delay)
+			let configs: &[(u64, Option<Duration>)] = &[
 				// Finite freshness budget on a roomy pool (no debt folding needed).
-				(1 << 40, Some(Duration::from_millis(200)), 40),
+				(1 << 40, Some(Duration::from_millis(200))),
 				// Unlimited budget under finite pool capacity (debt folding keeps it O(1)).
-				(1 << 14, None, 200),
+				(1 << 11, None),
 			];
-			for &(capacity, max_delay, limit) in configs {
+			for &(capacity, max_delay) in configs {
 				let (producer, pool) = pooled_producer(capacity);
 				if received {
 					producer.received();
@@ -21659,8 +21666,8 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 					most = most.max(pool.recorded() / super::super::record::RUN_OVERHEAD);
 				}
 				assert!(
-					most <= limit,
-					"{reader:?} received={received} max_delay={max_delay:?}: the record grew to {most} runs (limit {limit})"
+					most <= LIMIT,
+					"{reader:?} received={received} max_delay={max_delay:?}: the record grew to {most} runs (limit {LIMIT})"
 				);
 			}
 		}

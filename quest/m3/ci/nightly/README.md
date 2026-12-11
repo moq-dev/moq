@@ -1,4 +1,4 @@
-# [M] Scheduled CI passes on main
+# Scheduled CI passes on main
 
 ## Goal
 
@@ -573,7 +573,7 @@ Triaged 2026-11-30 (agent, run unattended; recommendations for review), the late
 - TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056)); that stays the one-night failure the 11-28 triage dropped, so re-check it if it repeats. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856), and `EIT fixtures` failed only on 11-23 and 11-24.
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
 
-Planned 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): [moq's release checks](/quest/m3/ci/release-checks.md) joined m0 (moved to m3 on 2026-12-03) and [the x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302) joined m2, and the ci epic took [the 6-hour batches](/quest/m3/ci/nightly-batch.md), [the release checks' 20-minute target](/quest/m3/ci/release-checks-fast.md), and [Cache's cadence](/quest/m3/ci/cache-per-batch.md). Interop green and test-flakes-5 moved to m3.
+Planned 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): [moq's release checks](/quest/m3/ci/release-checks.md) joined m0 (moved to m3 on 2026-12-03) and [the x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302) joined m2, and the ci epic took [the 6-hour batches](/quest/m3/ci/nightly-batch.md), [the release checks' 20-minute target](/quest/m3/ci/release-checks-fast.md), and Cache's cadence. Interop green and test-flakes-5 moved to m3.
 
 Triaged 2026-12-02 (maintainer, /quest-plan), from Nightly
 [46804888103](https://github.com/moq-dev/moq/actions/runs/46804888103) (`8d36b4c11a`), scheduled Interop
@@ -597,7 +597,7 @@ Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
 - `Features (rs features)`: Features finishes inside its job limit ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
 - `Tests (rs v4l2)`, which failed its cache check on B2's `503 SlowDown`: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
-- Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md).
+- Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296).
 
 Not a failure on `main`: `Nightly (Relay session benchmarks)` failed only its paired base build at `64ff4bb1d2` (`one upstream request per group`, 6 against 5), fixed since by [moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092). The next base carries the fix.
 
@@ -635,7 +635,7 @@ unowned. Decided (maintainer): ✅ one child per regression in this epic (reject
 four crates; Drop).
 
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
-  [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by maintainer as noise).
+  `moq-e2ee` protection (accepted 2026-12-10 with no owner; the crate and bench leave in [delete-e2ee](/quest/0.23/delete-e2ee.md)), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by maintainer as noise).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)

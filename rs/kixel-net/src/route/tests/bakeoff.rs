@@ -332,7 +332,7 @@ pub(super) fn fail(arm: Arm, mesh: &Mesh, coarse: bool) -> Vec<(Failure, Row)> {
 
 /// Run only the requested subset of failures (or all when `only` is `None`), skipping
 /// unrelated scenario groups while keeping prerequisite steps (such as Goaway before Drained).
-fn fail_only(arm: Arm, mesh: &Mesh, coarse: bool, only: Option<&[Failure]>) -> Vec<(Failure, Row)> {
+pub(super) fn fail_only(arm: Arm, mesh: &Mesh, coarse: bool, only: Option<&[Failure]>) -> Vec<(Failure, Row)> {
 	let want = |f: Failure| only.is_none_or(|set| set.contains(&f));
 	let want_any = |fs: &[Failure]| fs.iter().copied().any(want);
 	let tree = mesh.tree();
@@ -488,9 +488,11 @@ fn fail_only(arm: Arm, mesh: &Mesh, coarse: bool, only: Option<&[Failure]>) -> V
 }
 
 /// Every failure on every shape under `arm`: it settles, every relay with a path
-/// routes to its publisher, and no reader sees an end the publisher never made or a
-/// life it had seen end. On three meshes in a ring that includes the chain stopping
-/// a claim circling: once the publisher leaves, every relay lets go.
+/// routes to its publisher, no reader sees an end the publisher never made or a
+/// life it had seen end, and, the readers' debounce outlasting the hunting, a failure
+/// that brings nothing back never shows a reader a claim start again. On three meshes
+/// in a ring that includes the chain stopping a claim circling: once the publisher
+/// leaves, every relay lets go.
 pub(super) fn carries(arm: Arm, relays: usize) {
 	for shape in shapes(relays, 2) {
 		for (failure, row) in fail(arm, &shape.mesh, relays > 16) {
@@ -500,6 +502,9 @@ pub(super) fn carries(arm: Arm, relays: usize) {
 			// A relay that sent GOAWAY stays named while routes cross it.
 			if failure != Failure::Goaway {
 				assert_eq!(row.pending, 0, "{case}");
+			}
+			if !matches!(failure, Failure::Heal | Failure::Restart) {
+				assert_eq!(row.cost.sent.starts, 0, "{case}: a reader saw a claim start again");
 			}
 		}
 	}

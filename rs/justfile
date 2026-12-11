@@ -200,22 +200,22 @@ capture *args:
 
 # kixel-net and moq-net without their `async` feature: the libs, tests, and (under CI_STRICT, as for `lint`) docs.
 no-async:
-    bash sh/local.sh cargo clippy --locked -p kixel-net -p moq-net --no-default-features --lib --tests -- -D warnings
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kixel-net -p moq-net --no-default-features --lib --tests
     [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net -p moq-net --no-default-features --no-deps
 
 # moq-net's `fuzz` module alone, as the fuzz crates build it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
 net-fuzz:
-    bash sh/local.sh cargo clippy --locked -p moq-net --features fuzz --lib -- -D warnings
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features fuzz --lib
 
 # Lint media tests without the device features the gate's test build enables.
 media-defaults:
-    bash sh/local.sh cargo clippy --locked -p moq-audio -p moq-video --tests -- -D warnings
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-audio -p moq-video --tests
 
 # Build the `test_plugins` example library that the plugin host's tests load.
 # nextest never builds examples, so every test run with `moq-audio/plugin-host` builds it first.
 test-plugins:
-    bash sh/local.sh cargo build --locked -p moq-audio --example test_plugins
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo build --locked -p moq-audio --example test_plugins
 
 # Test the capture, playback, and plugin host features, which the default test pass skips.
 # The capture and playback tests drive synthetic devices, so they need no hardware.
@@ -413,7 +413,8 @@ quic-features *args:
     }
     run dependencies
     run bash sh/local.sh cargo clippy --locked -p kuic "${targets[@]}" --no-default-features -- -D warnings
-    # The tests' self dev-dependency turns `_quiesce` on, so check the library without it too.
+    # The tests' self dev-dependency turns `_quiesce` and `_multipath` on, so check the library
+    # without them too.
     run bash sh/local.sh cargo clippy --locked -p kuic --lib --no-default-features -- -D warnings
     finish
 
@@ -440,10 +441,16 @@ media-features *args:
 test *args:
     {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
 
-# Lint benches and examples in check mode without codegen or linking.
+# kuic's tests again with both ends negotiating multipath at a limit of one path, so each
+# single-path test also runs the many-path route; a test that cannot keeps one path and says why.
+[positional-arguments]
+kuic-many *args:
+    KIO_DENY_HOST_TIMERS=1 KUIC_TEST_MAX_PATHS=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p kuic --lib "$@"
+
+# Lint explicit bench and example targets in check mode without codegen, linking, or re-checking lib unit tests.
 [positional-arguments]
 lint-targets *args:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked --benches --examples "$@"
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked "$@"
 
 # Exercise the ignored hardware tests for every GPU vendor on this Linux host.
 gpu:
@@ -526,12 +533,12 @@ rung-disable:
     just rs test -p moq-ffi --lib --run-ignored only --no-capture -E 'test(/^test::rung::/)'
 
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
-# flake's pinned nightly. The gate's rs lint phase runs it when moq-net is selected; Nightly runs it too.
+# flake's pinned nightly. `just ci` (CI_STRICT) runs it when moq-net is selected; Nightly runs it too.
 send-depth:
     bash sh/rs/send-depth.sh
 
 # Prove kuic's receive loop drops no decoded `Frame` outside unwinding, from an unoptimized
-# build's MIR. The gate's rs lint phase runs it when kuic is selected.
+# build's MIR. `just ci` (CI_STRICT) runs it when kuic is selected.
 frame-drop:
     bash sh/rs/frame-drop.sh
 

@@ -6,7 +6,7 @@ use crate::VarInt;
 
 /// Identifies a path within its connection: 32 bits, since RFC 10069 section 2.4 folds it into
 /// the AEAD nonce
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Id(pub(crate) u32);
 
 impl Id {

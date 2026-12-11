@@ -45,8 +45,8 @@ moq-lite-07 only by listing it. A list that names the retired
 change between builds, so name it only on relays built from the same source.
 
 A track from a moq-transport publisher keeps its Object IDs, object properties,
-and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays
-always offer the [ietf extension](/draft/moq-ietf) that carries them. Over an
+and END\_OF\_GROUP status objects across a moq-lite-07 link between `moq-relay`
+instances via an internal relay bridge. Over an
 older moq-lite link they are lost: a moq-transport subscriber behind it sees
 consecutive objects with no properties.
 
@@ -250,6 +250,13 @@ the local relay's path to the CDN, and keep it as a fallback. Its reads of a
 CDN broadcast move onto the local relay without a restart once that session
 is up, since both reach the same stream, so the CDN serves each track once,
 to the local relay, and holds no unused subscription for the client.
+
+While a mesh mixes versions, a peer or upstream link that negotiates a version
+older than moq-lite-07 ranks one step below its `priority` (a positive one
+counts as 0), so a route through an older relay ranks below any moq-lite-07
+path at the same priority while the older links keep their order. Every path
+behind such a link drops with it, so while the CDN is older than moq-lite-07,
+rank a client's CDN fallback one step lower too (-2 rather than -1).
 
 Two uplinks from one local relay to two CDN relays are two claims of one
 stream there, so a CDN reader moves to the other claim without a restart

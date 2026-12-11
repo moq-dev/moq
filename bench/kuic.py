@@ -33,6 +33,13 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = 0.01
+# A `*_negotiated` row counts a connection that negotiated multipath, on its own budget rather than
+# ROW_BOUND: it may cost at most this much more than the one-path row of its workload at the head,
+# the row named without `_negotiated`. The maintainer set 8% per packet and 8% per handshake at a
+# path limit of one (moq-dev/moq#11208, 2026-12-09); the path lifecycle proposes the figure for a
+# limit of four.
+NEGOTIATED_BOUND = 0.08
+NEGOTIATED = "_negotiated"
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
 # then held to ROW_BOUND.
@@ -117,6 +124,22 @@ def environment():
             raise Refused(f"{name} is set, so a build could reuse another tree's artifacts; unset it")
     if "CARGO_ENCODED_RUSTFLAGS" in os.environ:
         raise Refused("CARGO_ENCODED_RUSTFLAGS is set, which overrides the remapped RUSTFLAGS; set RUSTFLAGS instead")
+    # One end's limit (`server:1`, `client:1`) leaves every connection on the one-path route; a
+    # limit on both would negotiate the one-path rows too, which the base and each `*_negotiated`
+    # row's pair are then compared against.
+    paths = os.environ.get("KUIC_BENCH_MAX_PATHS", "")
+    if paths:
+        end, colon, count = paths.partition(":")
+        if not colon:
+            raise Refused(
+                f"KUIC_BENCH_MAX_PATHS={paths} negotiates multipath on every row, so no one-path row is left to "
+                "compare with; set `server:` or `client:` before it to advertise from one end, or unset it"
+            )
+        if end not in ("server", "client"):
+            raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} names neither `server:` nor `client:`")
+        # The benches read it as a nonzero u8, and would panic on anything else after building
+        if not (count.isdigit() and 1 <= int(count) <= 255):
+            raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} needs a path count from 1 to 255 after `{end}:`")
     # rind reads VALGRIND_BUG_494162 at compile time to skip the ADX check Valgrind's CPUID fails
     # (sh/rs/instructions.sh), so Callgrind can run the native builds for attribution.
     env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0", VALGRIND_BUG_494162="1")
@@ -201,18 +224,24 @@ class Row:
     head: int | None
     bound: str = ""  # what the row is held to
     miss: bool = False
+    # A negotiated row's one-path row, whose count at the head it is compared with
+    paired: "Row | None" = None
 
     @property
     def moved(self):
         return self.base is not None and self.head is not None and self.base != self.head
 
 
-def count(sides, scratch):
+def count(sides, scratch, env):
     report = scratch / "instructions.json"
+
+    # instructions.sh remaps Cargo's home into RUSTFLAGS itself, as CI's count does, so it gets the
+    # caller's own RUSTFLAGS back rather than the native builds' remapped ones.
+    env = dict(env, RUSTFLAGS=os.environ.get("RUSTFLAGS", ""))
 
     def attempt():
         command = [ROOT / "sh/rs/instructions.sh", "compare", sides.counted, "--package", PACKAGE, "--report", report]
-        run(command, stdout=sys.stderr)
+        run(command, stdout=sys.stderr, env=env)
 
     try:
         attempt()
@@ -252,14 +281,25 @@ def target(name):
     return name.split("::", 1)[0].rsplit("/", 1)[-1].removesuffix(".rs")
 
 
+def one_path(name):
+    """The one-path row a `*_negotiated` row pairs with, or None for any other row:
+    `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with `...::plaintext`, and
+    `receive.rs::receive_lease_counted_negotiated[read/...]` with `...::receive_lease_counted[read/...]`."""
+    paired = re.sub(f"{NEGOTIATED}(?=\\[|$)", "", name, count=1)
+    return None if paired == name else paired
+
+
 def rows(report, touched):
-    """Each counted row's instructions both sides, judged against the bounds."""
+    """Each counted row's instructions both sides, judged against the bounds, and each negotiated
+    row paired with its one-path row at the head."""
     result = []
     for name, sides in sorted(report["benchmarks"].items()):
         value = lambda side: sides.get(side, {}).get("instructions", {}).get("value")  # noqa: E731
         row = Row(name, value("base"), value("head"))
         control = next((prefix for prefix in CONTROLS if local(name).startswith(prefix)), None)
-        if row.base is None or row.head is None:
+        if one_path(name) and row.head is not None:
+            row.bound = "paired (below)"
+        elif row.base is None or row.head is None:
             row.bound = "head only" if row.base is None else "removed"
         elif control and control not in touched:
             row.bound = "unmoved (control)"
@@ -271,6 +311,16 @@ def rows(report, touched):
         result.append(row)
     if not result:
         raise Refused("the count reported no kuic rows")
+    by_name = {row.name: row for row in result}
+    for row in result:
+        paired = one_path(row.name)
+        if paired is None or row.head is None:
+            continue
+        row.paired = by_name.get(paired)
+        if row.paired is None or row.paired.head is None:
+            raise Refused(f"{row_id(row.name)} has no one-path row {row_id(paired)} at the head to pair with")
+        # Compared as a difference, so exactly the budget is inside it.
+        row.miss = row.head - row.paired.head > NEGOTIATED_BOUND * row.paired.head
     return result
 
 
@@ -764,6 +814,21 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             )
     else:
         lines.append("No row moved.")
+    negotiated = [r for r in counted if r.paired is not None]
+    if negotiated:
+        lines += [
+            "",
+            "#### Negotiated multipath (head, against the one-path row)",
+            "",
+            "| row | one-path | negotiated | ratio | bound | |",
+            "|---|---:|---:|---:|---|---|",
+        ]
+        for r in negotiated:
+            ratio = pct(change(r.paired.head, r.head))
+            lines.append(
+                f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} | "
+                f"≤ {pct(NEGOTIATED_BOUND)} | {'**miss**' if r.miss else 'ok'} |"
+            )
     if sizes:
         lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]
         for name, (a, b) in sorted(sizes.items()):
@@ -842,7 +907,7 @@ def main(argv=None):
             # Its builds and counts would load the host under another session's hardware pass.
             lock()
         sides = resolve(args.base, scratch)
-        counted = count(sides, scratch)
+        counted = count(sides, scratch, env)
         missed = [r for r in counted if r.miss]
         sizes, hardware, relays, attribution = {}, None, [], []
         binaries = {}

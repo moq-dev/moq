@@ -1,4 +1,4 @@
-# [XS] Interop passes on main
+# Interop passes on main
 
 ## Goal
 

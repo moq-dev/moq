@@ -12,6 +12,7 @@ use crate::{
 	connection::Connection,
 	crypto::{HandshakeTokenKey, provider::TokenKey},
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
+	sim::Clock,
 	token::{Token, TokenPayload},
 };
 
@@ -33,9 +34,6 @@ fn token_key() -> TokenKey {
 fn server() -> Endpoint {
 	let mut server = Plaintext::server();
 	server.token_key = Some(Arc::new(token_key()));
-	// Tokens are stamped with the host's wall time, so the Retry token a seed run issued must
-	// outlive every later replay of it.
-	server.retry_token_lifetime = crate::Duration::from_secs(100 * 365 * 24 * 60 * 60);
 	let mut config = endpoint::Config {
 		server: Some(server),
 		rng_seed: Some([1; 32]),
@@ -58,6 +56,8 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 	let mut ep = Endpoint::new(config, true).unwrap();
 	let mut dial = Plaintext::client();
 	dial.initial_dst_cid_provider = Arc::new(|| ConnectionId::new(&[0x1d; CID_LEN]));
+	// Multipath refuses zero-length CIDs, whatever path limit the tests give every config
+	dial.transport.max_paths = None;
 	let (handle, mut conn) = ep
 		.connect(
 			Instant::ZERO,
@@ -81,6 +81,9 @@ pub fn endpoint(data: &[u8]) -> bool {
 		return false;
 	};
 	let now = Instant::ZERO;
+	// A fixed wall time, so the tokens a run checks expire alike on every replay
+	let clock = Clock::new(now);
+	let _clock = clock.enter(now);
 	let mut buf = Vec::new();
 	match mode & 3 {
 		0 => {
@@ -160,6 +163,8 @@ pub(super) fn seeds(datagrams: &[Vec<u8>]) -> Vec<Seed> {
 	}
 
 	let now = Instant::ZERO;
+	let clock = Clock::new(now);
+	let _clock = clock.enter(now);
 	let mut buf = Vec::new();
 
 	// The server retries the client, which answers with an Initial carrying the Retry token.
@@ -230,6 +235,8 @@ mod tests {
 	#[test]
 	fn seeds_replay() {
 		let seeds = seeds(&super::super::connection::datagrams());
+		let clock = Clock::new(Instant::ZERO);
+		let _clock = clock.enter(Instant::ZERO);
 		let mut flight = 0;
 		let mut validated = false;
 		for seed in &seeds {

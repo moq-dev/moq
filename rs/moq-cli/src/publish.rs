@@ -2038,26 +2038,26 @@ pub(crate) mod tests {
 				.with_publisher(origin.consume())
 				.connect(fixture.url.clone())
 				.await
-				.unwrap();
+				.unwrap_or_else(|err| panic!("{version}: connecting the publisher: {err}"));
 			let remote = moq_tokio::origin::spawn();
 			let _subscriber = client()
 				.with_subscriber(remote.clone())
 				.connect(fixture.url.clone())
 				.await
-				.unwrap();
+				.unwrap_or_else(|err| panic!("{version}: connecting the subscriber: {err}"));
 
 			// The catalog names the track once the lead opens its first group.
 			const WAIT: Duration = Duration::from_secs(10);
 			decoder.decode_chunk(lead).unwrap();
 			let consumer = kio::clock::timeout(WAIT, remote.consume().follow("pt.hang", None).unwrap().available())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the broadcast: {err}"))
 				.unwrap()
 				.unwrap();
 			let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&consumer).await.unwrap();
 			let catalog = kio::clock::timeout(WAIT, catalogs.next())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the catalog: {err}"))
 				.unwrap()
 				.expect("a catalog")
 				.value;
@@ -2073,7 +2073,7 @@ pub(crate) mod tests {
 				.unwrap();
 			let first = kio::clock::timeout(WAIT, recording.recv_group())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the first group: {err}"))
 				.unwrap();
 			decoder.decode_chunk(&second).unwrap();
 			let _decoder = decoder.finish().unwrap();
