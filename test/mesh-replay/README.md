@@ -117,6 +117,9 @@ where a new relay sits between a new one and an old one.
   event.
 - **shown**: once an event settles, a relay still shows a broadcast whose publisher stopped.
 - **hung**: a rolled relay still had not exited 20s after its 10s drain, so the run killed it.
+- **down**: once an event settles or its `settle` runs out, a link its dialer's build
+  dials holds no session, so the event never went quiet. A build that does not log
+  `negotiated version=` fails every event this way.
 - **died**: once an event settles, a relay, publisher, reader, or shaper the run meant to
   be running has exited.
 - **noisy**: once every publisher stopped and the mesh settled, a route or announce
@@ -132,11 +135,20 @@ to its run directory or `--report`, and the nightly job adds them to its summary
 passing run deletes its run directory, so keep its reports with `--report DIR`, or the
 reports and logs together with `HARNESS_KEEP=1`. For each event:
 
-- **Quiet**: seconds after the fault ended until the last route or announce message
-  moved, once nothing more moved for `quiet`; **Fed**: until every reader with a route, or
-  with a follow online, read a group sent after the fault ended.
+- **Quiet**: seconds after the fault ended until the later of the last route or
+  announce message and the return of every link its dialer's build dials, once those
+  all hold a session and nothing more moved for `quiet`, so a reconnect's cost lands in
+  its own event; **Fed**: until every
+  reader with a route, or with a follow online, read a group sent after the fault ended.
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
+- **Link bytes**: every UDP payload byte the links' shapers received either way during
+  the event, including datagrams loss or a full queue then dropped and those the kernel
+  held while a reopen stopped the shaper, so QUIC's framing, acknowledgments, and retransmissions count too, read from
+  the counters each shaper prints every 250ms, so an event's boundaries are approximate
+  to that sample. The media readers pull through
+  the event counts too, so compare one event across builds; a sweep with `--follow`
+  small and `--broadcasts` large keeps that media small beside the routes a fault moves.
 - **Changed**, **Rewritten**, **DEAD**, **DRAIN**: the route counters
   (`moq_relay_route_*`, see `doc/concept/stats.md`), sent and received. They count only
   moq-lite-07 sessions, so relays with no link on it before or after the event are left
@@ -155,7 +167,7 @@ accepted, so its starred links read DEAD.
 Each link's version is the one its accepting relay logged negotiating on the newest
 session there, not yet ended, that the dialer's running process opened (`down` when none,
 or while the dialer is down). A build that does not log `negotiated version=` reads `down`
-on every link it accepts. The report lists, for each
+on every link it accepts, which fails the run (see **down** above). The report lists, for each
 event that changed one, how many links are on each version and which moved.
 
 `report.json` holds the same per relay, each link's version after each event, the worst
