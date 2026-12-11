@@ -43,8 +43,8 @@ last render loaded is unchanged, keyed under `node_modules/.cache/moq-api/`. The
 site build is skipped while its pages, drafts, Python reference, shared configuration, and
 the documented packages are unchanged since its last local pass (`node_modules/.cache/moq-doc-site`).
 A documented package built in the same run counts by its emitted declarations instead of its
-sources, since they carry every type and comment the reference renders: an edit that keeps
-them only moves the reference's source-line links. `python3 bench/js-loop.py` times the loop
+sources, since they carry every type and comment the reference validates: an edit that keeps
+them changes only what it shows from sources alone, such as source-line links and parameter defaults. `python3 bench/js-loop.py` times the loop
 after a `@moq/net` edit that keeps or changes its declarations, and from a clean build.
 
 The root devShell supplies Chromium and exports its Playwright version. Checks

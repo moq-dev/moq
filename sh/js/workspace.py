@@ -175,9 +175,10 @@ def site_key(root, plan, built):
     """A digest of what the doc site build reads, naming each documented package built this run by its
     emitted declarations instead of its sources.
 
-    The declarations carry every type and TSDoc comment the reference renders, so a source edit that
-    keeps them moves only the reference's source-line links, which no check reads. An unbuilt
-    package keeps its sources, as nothing refreshed its declarations.
+    The declarations carry every type and TSDoc comment the reference validates, so a source edit that
+    keeps them changes only what it shows from sources alone, such as source-line links and parameter
+    defaults, in gitignored output no check reads. An unbuilt package keeps its sources, as nothing
+    refreshed its declarations.
     """
     directories = plan["directories"]
     documented = [

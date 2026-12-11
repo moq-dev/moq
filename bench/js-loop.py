@@ -18,6 +18,7 @@ import argparse
 import json
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -81,13 +82,17 @@ def main():
     parser.add_argument("--samples", type=int, default=3)
     args = parser.parse_args()
 
+    # Exit through each sample's `finally` on SIGTERM, as from `quest gate`, so track.ts is restored.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+    # Every scenario, cold too, measures with the install already in place.
+    subprocess.run(["uv", "run", "--no-project", "python", "sh/js/install.py", "frozen"], cwd=ROOT, check=True)
     changed = ROOT / ".tmp/js-loop.list"
     changed.parent.mkdir(exist_ok=True)
     changed.write_text("js/net/src/track.ts\n")
     for scenario in args.scenarios:
         for action in args.actions:
             if scenario != "cold":
-                # Warm the install, builds, and caches for this scenario, as the one before it may
+                # Warm the builds and caches for this scenario, as the one before it may
                 # have left the doc site's stamp keyed on another edit.
                 sample(action, scenario, changed)
             for _ in range(args.samples if scenario != "cold" else 1):
