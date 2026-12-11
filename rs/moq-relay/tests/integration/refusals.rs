@@ -197,6 +197,8 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	config.stats.enabled = true;
 	config.stats.depth = 1;
 	config.stats.node = Some("test".into());
+	// Totals publish on this interval, which each wait below would otherwise sit out.
+	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
@@ -263,6 +265,8 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.enabled = true;
 	config.stats.node = Some("test".into());
+	// Totals publish on this interval, which each wait below would otherwise sit out.
+	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
 	let broadcast = relay
 		.origin
