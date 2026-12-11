@@ -192,6 +192,7 @@ try {
 	Bun.spawnSync(["mkdir", bin]);
 	// `nix develop --command <cmd...>` runs the command; `just` prints its arguments.
 	writeFileSync(join(bin, "nix"), '#!/usr/bin/env bash\nshift 2\nexec "$@"\n', { mode: 0o755 });
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion, not a template.
 	writeFileSync(join(bin, "just"), '#!/usr/bin/env bash\necho "$*${API_DIFF_BASE:+ base=$API_DIFF_BASE}"\n', {
 		mode: 0o755,
 	});
