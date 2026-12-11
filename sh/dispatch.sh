@@ -228,6 +228,9 @@ module bench '^bench/' \
 # package, so that module covers it.
 module carla '^demo/carla/(sim/|justfile$)' \
     tools='uv'
+# The self-hosted Voice AI demo worker and launchers.
+module voice '^demo/voice/' \
+    tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
 # API changes compile it while other rs/ changes skip it.
