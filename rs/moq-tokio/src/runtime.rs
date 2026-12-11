@@ -7,10 +7,6 @@
 
 use std::{pin::Pin, sync::OnceLock};
 
-/// A spawned future, boxed so tokio's task machinery (vtable, harness, panic
-/// catching) compiles once per output type instead of once per future type.
-pub(crate) type Task<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
-
 /// Enter the fallback runtime until the guard drops, unless the caller is already in one
 /// or in the `kio::clock` simulator, which runs what the guard would hand the fallback.
 pub(crate) fn enter() -> Option<tokio::runtime::EnterGuard<'static>> {
@@ -50,11 +46,7 @@ impl Spawner {
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
-		self.spawn_task(Box::pin(async move { drop(future.await) }));
-	}
-
-	#[inline(never)]
-	fn spawn_task(&self, task: Task<()>) {
+		let task = boxed(async move { drop(future.await) });
 		match self {
 			Self::Tokio(handle) => drop(handle.spawn(task)),
 			#[cfg(feature = "test-support")]
@@ -106,32 +98,14 @@ where
 	F::Output: Send + 'static,
 {
 	let _runtime = enter();
-	spawn_task(Box::pin(future))
+	tokio::spawn(boxed(future))
 }
 
-#[inline(never)]
-fn spawn_task<T: Send + 'static>(task: Task<T>) -> tokio::task::JoinHandle<T> {
-	tokio::spawn(task)
-}
-
-/// Box `future` as a [`Task`], for spawners such as `JoinSet` with no helper here.
-pub(crate) fn boxed<F>(future: F) -> Task<F::Output>
+/// Box `future` before spawning it, so tokio's task machinery (vtable, harness, panic
+/// catching) compiles once per output type instead of once per future type.
+pub(crate) fn boxed<F>(future: F) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'static>>
 where
 	F: Future + Send + 'static,
 {
 	Box::pin(future)
-}
-
-/// Spawn `future` on `handle`, boxed as [`Task`].
-pub(crate) fn spawn_on<F>(handle: &tokio::runtime::Handle, future: F) -> tokio::task::JoinHandle<F::Output>
-where
-	F: Future + Send + 'static,
-	F::Output: Send + 'static,
-{
-	spawn_task_on(handle, Box::pin(future))
-}
-
-#[inline(never)]
-fn spawn_task_on<T: Send + 'static>(handle: &tokio::runtime::Handle, task: Task<T>) -> tokio::task::JoinHandle<T> {
-	handle.spawn(task)
 }

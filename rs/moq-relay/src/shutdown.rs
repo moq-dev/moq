@@ -635,15 +635,15 @@ mod tests {
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let shutdown = relay.shutdown().clone();
-		let running = crate::task::spawn(relay.run());
-		let connecting = crate::task::spawn(async move {
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
+		let connecting = tokio::spawn(crate::task::boxed(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
 				.await
-		});
+		}));
 		let admission = admissions.next().await.unwrap();
 		trigger.start();
 		let waited = shutdown.drained().now_or_never().is_none();
@@ -671,7 +671,7 @@ mod tests {
 		let addr = relay.web_addrs().http.unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let admission = relay.shutdown().admission.clone();
-		let running = crate::task::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 
 		// Upgraded, then silent: no MoQ SETUP ever follows.
 		let (_session, driver) = qmux::ws::Client::new()
@@ -679,7 +679,7 @@ mod tests {
 			.connect(&format!("ws://{addr}/room"))
 			.await
 			.unwrap();
-		crate::task::spawn(driver);
+		tokio::spawn(crate::task::boxed(driver));
 
 		// Only timers decide what follows.
 		tokio::time::pause();
@@ -700,7 +700,7 @@ mod tests {
 		let _admissions = relay.admissions().unwrap();
 		let active = relay.shutdown().admission().enter().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = crate::task::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		trigger.start();
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert!(!running.is_finished(), "drain ended under an embedder's admission");
@@ -737,15 +737,15 @@ mod tests {
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = crate::task::spawn(relay.run());
-		let connecting = crate::task::spawn(async move {
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
+		let connecting = tokio::spawn(crate::task::boxed(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
 				.await
-		});
+		}));
 		let mut admission = admissions.next().await.unwrap();
 
 		// Only timers decide what follows; the embedded admission's own timeout
@@ -771,15 +771,15 @@ mod tests {
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = crate::task::spawn(relay.run());
-		let connecting = crate::task::spawn(async move {
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
+		let connecting = tokio::spawn(crate::task::boxed(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
 				.await
-		});
+		}));
 		let admission = admissions.next().await.unwrap();
 		trigger.start();
 		let all = moq_auth::Prefix::all;
@@ -802,10 +802,10 @@ mod tests {
 		assert_eq!(changes.changed().await, Tally { open: 2, ending: 0 });
 		trigger.start();
 
-		let drained = crate::task::spawn({
+		let drained = tokio::spawn(crate::task::boxed({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
-		});
+		}));
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		drop(first);
 		tokio::task::yield_now().await;
@@ -883,10 +883,10 @@ mod tests {
 		trigger.start();
 		shutdown.admission.close().await;
 		let serving = shutdown.serve();
-		let drained = crate::task::spawn({
+		let drained = tokio::spawn(crate::task::boxed({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
-		});
+		}));
 		tokio::task::yield_now().await;
 		assert!(!drained.is_finished(), "drained under a counted session");
 
@@ -906,10 +906,10 @@ mod tests {
 		kio::clock::sleep(window / 2).await;
 		established.closed();
 		drop(draining);
-		let drained = crate::task::spawn({
+		let drained = tokio::spawn(crate::task::boxed({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
-		});
+		}));
 
 		kio::clock::sleep(window / 2).await;
 		let mut late = shutdown.serve();

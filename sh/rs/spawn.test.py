@@ -13,7 +13,6 @@ LIB = """\
 pub fn run() {
     tokio::spawn(async {});
     tokio::task::spawn_blocking(|| ());
-    crate::runtime::spawn_on(&handle, async {});
     // tokio::spawn(async {}) in a comment
     let _ = "tokio::spawn(";
     let _ = r#"spawn_blocking("#;
@@ -82,8 +81,8 @@ class SpawnTest(unittest.TestCase):
     def test_counts_only_library_code(self):
         self.assertEqual(self.run_script("--write").returncode, 0)
         listed = [line for line in self.allow().splitlines() if not line.startswith("#")]
-        # lib.rs: the three calls and the `any(test, ...)` module; mod.rs: the imported spawn_local.
-        self.assertEqual(listed, ["rs/lib/src/lib.rs 4", "rs/lib/src/net/mod.rs 1"])
+        # lib.rs: the two calls and the `any(test, ...)` module; mod.rs: the imported spawn_local.
+        self.assertEqual(listed, ["rs/lib/src/lib.rs 3", "rs/lib/src/net/mod.rs 1"])
 
     def test_a_listed_count_passes(self):
         self.run_script("--write")
@@ -96,7 +95,7 @@ class SpawnTest(unittest.TestCase):
         lib.write_text(lib.read_text() + "fn more() { tokio::spawn(async {}); }\n")
         result = self.run_script()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("rs/lib/src/lib.rs: 5 raw tokio spawns, 4 allowed", result.stderr)
+        self.assertIn("rs/lib/src/lib.rs: 4 raw tokio spawns, 3 allowed", result.stderr)
 
     def test_a_converted_spawn_must_lower_its_count(self):
         self.run_script("--write")

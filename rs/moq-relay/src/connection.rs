@@ -334,10 +334,9 @@ impl Lifecycle {
 		match runtime {
 			Some(runtime) => {
 				let lifecycle = self.clone();
-				crate::task::spawn_on(
-					runtime,
+				runtime.spawn(crate::task::boxed(
 					async move { lifecycle.run(supervision).await }.with_current_subscriber(),
-				);
+				));
 			}
 			None => self.run(supervision).await,
 		}
@@ -402,12 +401,11 @@ impl Lifecycle {
 			}
 		}
 
-		let task = crate::task::spawn_on(
-			runtime,
+		let task = runtime.spawn(crate::task::boxed(
 			moq_tokio::panic::isolate(task)
 				.instrument(self.span.clone())
 				.with_current_subscriber(),
-		);
+		));
 		let _abort = AbortOnDrop(task.abort_handle());
 		task.await
 			.context("connection task failed")?

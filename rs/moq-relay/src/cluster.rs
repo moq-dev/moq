@@ -3237,11 +3237,11 @@ impl Cluster {
 	/// test edge runs it. A failed driver panics its task.
 	pub(crate) fn spawn(options: Options) -> anyhow::Result<Self> {
 		let (cluster, driver) = Self::new(options)?;
-		crate::task::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			if let Err(err) = driver.run().await {
 				panic!("cluster driver failed: {err:#}");
 			}
-		});
+		}));
 		Ok(cluster)
 	}
 }
@@ -4863,16 +4863,16 @@ mod tests {
 		// The id the acceptor's session assigns the dialer, pinned so the route it lands
 		// can be matched against it.
 		let accepted_node = moq_net::NodeId::random();
-		crate::task::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			let mut listener = listener;
 			while let Ok(request) = listener.accept().await {
 				let request = request.with_peer_node(accepted_node);
 				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
-				crate::task::spawn(async move {
+				tokio::spawn(crate::task::boxed(async move {
 					conn.run().await;
-				});
+				}));
 			}
-		});
+		}));
 
 		let connect = moq_tokio::connect::Config::default();
 		let fingerprint = fingerprint
@@ -4984,12 +4984,12 @@ mod tests {
 		let token = ClusterToken(Some(path.clone()));
 		let files = moq_tokio::watch::Files::new(std::slice::from_ref(&path)).expect("watch");
 		let (rotated, mut current) = tokio::sync::watch::channel(token.read().unwrap());
-		let watch = crate::task::spawn(Cluster::run_token_rotation(
+		let watch = tokio::spawn(crate::task::boxed(Cluster::run_token_rotation(
 			token,
 			files,
 			rotated,
 			crate::shutdown::Observer::disabled(),
-		));
+		)));
 
 		std::fs::write(&path, "second").unwrap();
 		current
@@ -5356,7 +5356,7 @@ mod tests {
 		quic.idle_timeout = Some((IDLE).into());
 		let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
 		let started = cluster.clone().start().await.expect("start");
-		let running = crate::task::spawn(started.run());
+		let running = tokio::spawn(crate::task::boxed(started.run()));
 
 		let _conn = kio::clock::timeout(TIMEOUT, server.accept())
 			.await
@@ -5405,7 +5405,7 @@ mod tests {
 			.spawn(async move {
 				let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
 				let started = cluster.clone().start().await.expect("start");
-				(cluster, crate::task::spawn(started.run()))
+				(cluster, tokio::spawn(crate::task::boxed(started.run())))
 			})
 			.await
 			.expect("dialer task");
@@ -5451,10 +5451,10 @@ mod tests {
 			})),
 			DialersPhase::Closing(_) => panic!("closed"),
 		}
-		let first = crate::task::spawn({
+		let first = tokio::spawn(crate::task::boxed({
 			let dialers = dialers.clone();
 			async move { dialers.close().await }
-		});
+		}));
 		while matches!(*dialers.lock(), DialersPhase::Open(_)) {
 			tokio::task::yield_now().await;
 		}
@@ -5498,13 +5498,13 @@ mod tests {
 		let listener = server.listen().await.expect("listen");
 		node.set_lan_credential("listener-proof");
 		let accept = node.clone();
-		crate::task::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			let mut listener = listener;
 			while let Ok(request) = listener.accept().await {
 				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
-				crate::task::spawn(conn.run());
+				tokio::spawn(crate::task::boxed(conn.run()));
 			}
-		});
+		}));
 
 		let url: Url = format!("moqt://127.0.0.1:{port}{CLUSTER_PATH}/listener-proof")
 			.parse()
@@ -5537,7 +5537,9 @@ mod tests {
 					.expect("create");
 				let dial = dialer.shared.nodes.dial(&target.key);
 				let credential = Credential::new(&target, no_token(), &no_token());
-				crate::task::spawn(dialer.clone().supervise_remote(credential, target, dial));
+				tokio::spawn(crate::task::boxed(
+					dialer.clone().supervise_remote(credential, target, dial),
+				));
 				(dialer, broadcast)
 			})
 			.await

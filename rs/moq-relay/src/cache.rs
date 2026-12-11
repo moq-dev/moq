@@ -512,11 +512,11 @@ mod tests {
 	fn drive(mut driver: crate::cluster::Driver) -> Arc<AtomicUsize> {
 		let running = Arc::new(AtomicUsize::new(driver.len()));
 		let report = running.clone();
-		crate::task::spawn(kio::wait(move |waiter| {
+		tokio::spawn(crate::task::boxed(kio::wait(move |waiter| {
 			let poll = driver.poll(waiter);
 			report.store(driver.len(), Ordering::SeqCst);
 			poll
-		}));
+		})));
 		running
 	}
 
@@ -591,13 +591,13 @@ mod tests {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 		let memory = Memory::new(1 << 40);
 		let headroom = 4 * STEP_MIN;
-		let governor = crate::task::spawn(governor(
+		let governor = tokio::spawn(crate::task::boxed(governor(
 			memory.sampler(),
 			pool.downgrade(),
 			None,
 			headroom,
 			Pressure::Interval,
-		));
+		)));
 		run().await;
 		assert_eq!(memory.samples(), 1, "the governor samples once at start");
 
@@ -621,13 +621,13 @@ mod tests {
 	async fn governor_shrink_evicts_idle_groups() {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 		let memory = Memory::new(1 << 40);
-		let governor = crate::task::spawn(governor(
+		let governor = tokio::spawn(crate::task::boxed(governor(
 			memory.sampler(),
 			pool.downgrade(),
 			None,
 			1 << 20,
 			Pressure::Interval,
-		));
+		)));
 		run().await;
 
 		let (_broadcast, track) = track(&pool);
@@ -669,7 +669,13 @@ mod tests {
 			let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 			let memory = Memory::new(1 << 40);
 			let pressure = Pressure::Psi(psi::Watch::idle(covers_cgroup));
-			let governor = crate::task::spawn(governor(memory.sampler(), pool.downgrade(), None, 1 << 20, pressure));
+			let governor = tokio::spawn(crate::task::boxed(governor(
+				memory.sampler(),
+				pool.downgrade(),
+				None,
+				1 << 20,
+				pressure,
+			)));
 			run().await;
 			assert_eq!(memory.samples(), 1, "the governor samples once at start");
 
@@ -689,7 +695,13 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn governor_stops_when_pool_drops() {
 		let pool = cache::Pool::unbounded();
-		let governor = crate::task::spawn(governor(|| 1 << 30, pool.downgrade(), None, 1024, Pressure::Interval));
+		let governor = tokio::spawn(crate::task::boxed(governor(
+			|| 1 << 30,
+			pool.downgrade(),
+			None,
+			1024,
+			Pressure::Interval,
+		)));
 
 		settle().await;
 		assert!(!governor.is_finished(), "governor should run while the pool lives");
@@ -702,7 +714,13 @@ mod tests {
 	async fn governor_runs_while_any_pool_clone_lives() {
 		let pool = cache::Pool::unbounded();
 		let clone = pool.clone();
-		let governor = crate::task::spawn(governor(|| 1 << 30, pool.downgrade(), None, 1024, Pressure::Interval));
+		let governor = tokio::spawn(crate::task::boxed(governor(
+			|| 1 << 30,
+			pool.downgrade(),
+			None,
+			1024,
+			Pressure::Interval,
+		)));
 
 		drop(pool);
 		settle().await;

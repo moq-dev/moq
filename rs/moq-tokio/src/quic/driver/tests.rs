@@ -87,9 +87,9 @@ async fn close_endpoint() {
 		.dial(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234), "localhost")
 		.unwrap();
 
-	crate::runtime::spawn(async move {
+	tokio::spawn(crate::runtime::boxed(async move {
 		let _ = conn.await;
-	});
+	}));
 
 	let conn = endpoint
 		.dial(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234), "localhost")
@@ -189,7 +189,7 @@ async fn ip_blocking() {
 	let client_2 = endpoint_factory.endpoint();
 	let server = endpoint_factory.endpoint();
 	let server_addr = server.local_addr();
-	let server_task = crate::runtime::spawn(async move {
+	let server_task = tokio::spawn(crate::runtime::boxed(async move {
 		loop {
 			let accepting = server.accept().await.unwrap();
 			if accepting.remote_address() == client_1_addr {
@@ -198,7 +198,7 @@ async fn ip_blocking() {
 				accepting.accept().expect("accept").await.expect("connection");
 			}
 		}
-	});
+	}));
 	tokio::join!(
 		async move {
 			let e = client_1
@@ -531,14 +531,14 @@ fn blocked_handshake_with_socket(
 	let (client, server, blocker) = blocking_server_pair(server_alpn, client_alpn, server_socket);
 	let server_addr = server.local_addr();
 
-	let accept = crate::runtime::spawn({
+	let accept = tokio::spawn(crate::runtime::boxed({
 		let server = server.clone();
 		async move { accept_with_blocked_start_session(server).await }
-	});
-	let connect = crate::runtime::spawn({
+	}));
+	let connect = tokio::spawn(crate::runtime::boxed({
 		let client = client.clone();
 		async move { client.dial(server_addr, "localhost").unwrap().await }
-	});
+	}));
 
 	BlockedHandshake {
 		client,
@@ -863,11 +863,11 @@ fn run_echo(args: EchoArgs) {
 			}
 
 			let new_conn = incoming.accept().expect("accept").await.unwrap();
-			crate::runtime::spawn(async move {
+			tokio::spawn(crate::runtime::boxed(async move {
 				while let Ok(stream) = new_conn.accept_bi().await {
-					crate::runtime::spawn(echo(stream));
+					tokio::spawn(crate::runtime::boxed(echo(stream)));
 				}
-			});
+			}));
 			server.wait_idle().await;
 		});
 
@@ -1021,7 +1021,7 @@ async fn rebind_recv() {
 	let write_recv = write_send.clone();
 	let connected_send = Arc::new(tokio::sync::Notify::new());
 	let connected_recv = connected_send.clone();
-	let server = crate::runtime::spawn(async move {
+	let server = tokio::spawn(crate::runtime::boxed(async move {
 		let connection = server.accept().await.unwrap().accept().unwrap().await.unwrap();
 		info!("got conn");
 		connected_send.notify_one();
@@ -1031,7 +1031,7 @@ async fn rebind_recv() {
 		let stream = stream.finish();
 		// Wait for the stream to be closed, one way or another.
 		_ = stream.closed().await;
-	});
+	}));
 
 	let connection = {
 		let _guard = tracing::error_span!("client").entered();
@@ -1354,7 +1354,7 @@ async fn remote_address_follows_migration() {
 	let trigger_migration = Arc::new(tokio::sync::Notify::new());
 	let trigger_migration_clone = trigger_migration.clone();
 
-	let server_task = crate::runtime::spawn(async move {
+	let server_task = tokio::spawn(crate::runtime::boxed(async move {
 		let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
 		let old_remote = conn.remote_address();
 
@@ -1375,7 +1375,7 @@ async fn remote_address_follows_migration() {
 		let addr_b = conn.remote_address();
 		assert_eq!(addr_b.port(), 23_003);
 		assert_ne!(addr_a, addr_b);
-	});
+	}));
 
 	let client_conn = client.dial(server_addr, "localhost").unwrap().await.unwrap();
 
@@ -1450,7 +1450,7 @@ async fn forwarded_packets_reach_their_owner() {
 	let back = tokio::net::UdpSocket::bind(localhost).await.unwrap();
 	let back_addr = back.local_addr().unwrap();
 	let target = Arc::new(Mutex::new(servers[0].local_addr()));
-	let front_task = crate::runtime::spawn({
+	let front_task = tokio::spawn(crate::runtime::boxed({
 		let target = target.clone();
 		async move {
 			let (mut up, mut down) = ([0; 1500], [0; 1500]);
@@ -1470,10 +1470,10 @@ async fn forwarded_packets_reach_their_owner() {
 				}
 			}
 		}
-	});
+	}));
 
 	let owner = servers[0].clone();
-	let server_task = crate::runtime::spawn(async move {
+	let server_task = tokio::spawn(crate::runtime::boxed(async move {
 		let conn = owner.accept().await.unwrap().accept().unwrap().await.unwrap();
 		loop {
 			let Ok(stream) = conn.accept_bi().await else { break };
@@ -1482,7 +1482,7 @@ async fn forwarded_packets_reach_their_owner() {
 			assert_eq!(conn.remote_address(), back_addr);
 			echo(stream).await;
 		}
-	});
+	}));
 
 	let client = factory.endpoint();
 	let conn = client.dial(front_addr, "localhost").unwrap().await.unwrap();
@@ -1897,7 +1897,7 @@ async fn stream_stopped_pending_across_reset() {
 		let offset = send.offset();
 		send.write_all(&b"llo"[..]).await.unwrap();
 		let unpolled = send.closed();
-		let polled = crate::runtime::spawn(send.closed());
+		let polled = tokio::spawn(crate::runtime::boxed(send.closed()));
 		tokio::task::yield_now().await;
 		assert!(!polled.is_finished());
 		if partial {
@@ -1964,7 +1964,7 @@ async fn dropped_read_leaves_no_waiter() {
 		let server_address = server.local_addr();
 		let client = endpoint_factory.endpoint();
 
-		let server_task = crate::runtime::spawn(async move {
+		let server_task = tokio::spawn(crate::runtime::boxed(async move {
 			let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
 			let mut stream = conn.accept_uni().await.unwrap();
 
@@ -1993,7 +1993,7 @@ async fn dropped_read_leaves_no_waiter() {
 				conn.close(0u32.into(), "done");
 				assert_eq!(wake_counter.wakes(), 0, "no wakeups should have occurred");
 			}
-		});
+		}));
 
 		let conn = client.dial(server_address, "localhost").unwrap().await.unwrap();
 		let mut stream = conn.open_uni(Default::default()).await.unwrap();
@@ -2236,10 +2236,10 @@ async fn leases_spend_the_connection_window() {
 	})
 	.unwrap();
 	let mut send = client.open_uni(Default::default()).await.unwrap();
-	let writer = crate::runtime::spawn(async move {
+	let writer = tokio::spawn(crate::runtime::boxed(async move {
 		send.write_all(&[7; WINDOW + 500][..]).await.unwrap();
 		send.finish();
-	});
+	}));
 
 	let mut recv = server.accept_uni().await.unwrap();
 	assert_eq!(leased(&mut recv, WINDOW).await, WINDOW);
@@ -2284,14 +2284,14 @@ async fn stuck_window_evicts_the_lower_priority() {
 	let low_id = streams[0].id();
 	let writers = streams.map(|mut send| {
 		let id = send.id();
-		let writer = crate::runtime::spawn(async move {
+		let writer = tokio::spawn(crate::runtime::boxed(async move {
 			// Keep the low stream open: an acknowledged FIN wins over a later STOP_SENDING.
 			if send.write_all(&[7; WINDOW][..]).await.is_ok() && id != low_id {
 				send.finish().closed().await.unwrap()
 			} else {
 				send.closed().await.unwrap()
 			}
-		});
+		}));
 		(id, writer)
 	});
 

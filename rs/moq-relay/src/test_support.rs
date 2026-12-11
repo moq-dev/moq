@@ -82,7 +82,7 @@ mod tests {
 		assert_eq!(fixture.fingerprint.len(), 64);
 		let ready = fixture.relay.ready();
 		let trigger = fixture.relay.shutdown_trigger().clone();
-		let running = crate::task::spawn(fixture.relay.run());
+		let running = tokio::spawn(crate::task::boxed(fixture.relay.run()));
 		ready.wait().await.expect("relay ready");
 		let served = reqwest::get(format!("http://{}/certificate.sha256", fixture.http))
 			.await
