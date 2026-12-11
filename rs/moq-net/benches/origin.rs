@@ -2314,8 +2314,8 @@ const HIDDEN_CHURN: [(usize, usize); 9] = [
 	(4_000, 64),
 ];
 
-/// `(cycles, scoped cursors)` shapes for [`ephemeral_retained`]. Both wave sizes sit past
-/// the table's one-time growth (a few hundred cycles), so a per-cycle leak reads as a slope.
+/// `(cycles, scoped cursors)` shapes for [`ephemeral_retained`]. A per-cycle leak grows the
+/// total tenfold between them; a one-time capacity step of tens of KB may land in either.
 const EPHEMERAL_WAVES: [(usize, usize); 4] = [(1_000, 1), (1_000, 64), (10_000, 1), (10_000, 64)];
 
 /// Background broadcasts beneath [`ephemeral_retained`]'s churn.
@@ -2346,11 +2346,11 @@ struct Ephemeral {
 	consumer: origin::Consumer,
 	/// Cursors that include hidden routes: each sees every ephemeral broadcast.
 	hidden: Vec<origin::Routes>,
-	/// Cursors that leave hidden routes out, each parked on a waiter counting its wakes.
-	_public: Vec<origin::Routes>,
+	/// Cursors that leave hidden routes out, each parked on its own waiter counting into
+	/// `wakes`. Held, since a cursor keeps only a weak reference to its waiter, and one per
+	/// cursor, since a waiter remembers only 16 lists and re-parking on more stacks duplicates.
+	public: Vec<(origin::Routes, kio::Waiter)>,
 	wakes: std::sync::Arc<Wakes>,
-	/// Held: a cursor keeps only a weak reference to the waiter parked on it.
-	_waiter: kio::Waiter,
 	_background: Vec<origin::Route>,
 	runtime: tokio::runtime::Runtime,
 	next: u64,
@@ -2388,17 +2388,20 @@ impl Ephemeral {
 			while cursor.try_next().is_some() {}
 		}
 		let wakes = std::sync::Arc::new(Wakes::default());
-		let waiter = kio::Waiter::new(std::task::Waker::from(wakes.clone()));
-		for cursor in &mut public {
-			assert!(cursor.poll_next(&waiter).is_pending(), "public cursor replay drained");
-		}
+		let public = public
+			.into_iter()
+			.map(|mut cursor| {
+				let waiter = kio::Waiter::new(std::task::Waker::from(wakes.clone()));
+				assert!(cursor.poll_next(&waiter).is_pending(), "public cursor replay drained");
+				(cursor, waiter)
+			})
+			.collect();
 		Self {
 			producer,
 			consumer: scoped,
 			hidden,
-			_public: public,
+			public,
 			wakes,
-			_waiter: waiter,
 			_background: background,
 			runtime,
 			next: 0,
@@ -2441,11 +2444,21 @@ impl Ephemeral {
 			);
 			assert!(cursor.try_next().is_none(), "one start and one end");
 		}
+		// Past every linger (a track idles out after 30s), on the paused clock, so each cycle
+		// pays its whole teardown and leaves nothing for the next.
+		self.runtime
+			.block_on(async { kio::clock::sleep(Duration::from_secs(60)).await });
 		assert_eq!(
 			self.wakes.0.load(std::sync::atomic::Ordering::Relaxed),
 			0,
 			"public cursor woken"
 		);
+		for (cursor, waiter) in &mut self.public {
+			assert!(
+				cursor.poll_next(waiter).is_pending(),
+				"public cursor saw a hidden route"
+			);
+		}
 	}
 }
 
@@ -2469,9 +2482,10 @@ fn hidden_churn(ephemeral: &mut Ephemeral) {
 	ephemeral.cycle();
 }
 
-/// A wave of `cycles` ephemeral broadcasts, then every linger run out: `retained_bytes` is
-/// what the churn leaves behind in the table, the fronts, and the cursors, so it stays flat
-/// over `cycles` unless something leaks per broadcast.
+/// A wave of `cycles` ephemeral broadcasts, each running out its linger: `retained_bytes` is
+/// what the churn leaves behind in the table, the fronts, and the cursors. Its total stays
+/// flat over `cycles` unless something leaks per broadcast, which makes it grow with them
+/// (and `retained_bytes/item` stay constant instead of falling).
 #[bench(
 	args = cases(EPHEMERAL_WAVES, |(n, c)| format!("{n}n_{c}c")),
 	setup = waving_ephemeral,
@@ -2481,10 +2495,6 @@ fn ephemeral_retained((mut ephemeral, cycles): (Ephemeral, usize)) -> Ephemeral 
 	for _ in 0..cycles {
 		ephemeral.cycle();
 	}
-	// Past every linger (a track idles out after 30s), on the paused clock.
-	ephemeral
-		.runtime
-		.block_on(async { kio::clock::sleep(Duration::from_secs(60)).await });
 	ephemeral
 }
 
