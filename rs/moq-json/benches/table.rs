@@ -3,9 +3,11 @@
 //! (100 rows at 100%, 10k at 1%) separate a cost that grows with the table from one that grows with
 //! the changed rows.
 //!
-//! Deltas, explicitly forced snapshots with deltas enabled, and delta-free snapshots are separate
-//! cases. Before each delta, restate the baseline outside the measurement to reset the group caps
-//! while retaining the warm memo. Every call measures one tick and one update of its kind.
+//! Deltas, explicitly forced snapshots with deltas enabled, byte-cap rollovers, and delta-free
+//! snapshots are separate cases. Before each delta, restate the baseline outside the measurement to
+//! reset the group caps while retaining the warm memo. Before each rollover, reseed an encoder whose
+//! byte cap the tick's delta would pass, so the encoder diffs the tick and then rolls a snapshot.
+//! Every call measures one tick and one update of its kind.
 //!
 //! Run with `cargo bench -p moq-json --bench table`.
 use std::fmt;
@@ -71,13 +73,14 @@ impl Table {
 enum Mode {
 	Deltas,
 	ForcedSnapshots,
+	Rollovers,
 	Snapshots,
 }
 
 impl Mode {
 	fn config(self) -> Config {
 		match self {
-			Self::Deltas | Self::ForcedSnapshots => Config::default(),
+			Self::Deltas | Self::ForcedSnapshots | Self::Rollovers => Config::default(),
 			Self::Snapshots => Config::default().with_deltas(false),
 		}
 	}
@@ -96,6 +99,7 @@ impl fmt::Display for Case {
 		let mode = match self.mode {
 			Mode::Deltas => "deltas",
 			Mode::ForcedSnapshots => "forced-snapshots",
+			Mode::Rollovers => "rollovers",
 			Mode::Snapshots => "snapshots",
 		};
 		write!(f, "{mode}/{}%/{}", self.changed, self.rows)
@@ -104,7 +108,7 @@ impl fmt::Display for Case {
 
 fn cases() -> Vec<Case> {
 	let mut cases = Vec::new();
-	for mode in [Mode::Deltas, Mode::ForcedSnapshots, Mode::Snapshots] {
+	for mode in [Mode::Deltas, Mode::ForcedSnapshots, Mode::Rollovers, Mode::Snapshots] {
 		for rows in [100, 1_000, 10_000, 20_000] {
 			for changed in [1, 10, 100] {
 				cases.push(Case { mode, rows, changed });
@@ -125,7 +129,7 @@ fn state(case: Case) -> State {
 	let table = Table::new(case.rows, case.changed);
 	let mut encoder = Encoder::<Table>::new(case.mode.config());
 	encoder.update(&table).unwrap().expect("an initial snapshot").commit();
-	if let Mode::Deltas = case.mode {
+	if let Mode::Deltas | Mode::Rollovers = case.mode {
 		// Populate the memo so every timed delta has the steady-state fast path.
 		assert!(encoder.update(&table).unwrap().is_none());
 	}
@@ -141,6 +145,16 @@ fn prepare(state: &mut State) {
 		Mode::ForcedSnapshots => state.encoder.reset(),
 		// Restating resets both caps without discarding the parsed baseline or memo.
 		Mode::Deltas => state.encoder.snapshot().unwrap().expect("a seeded baseline").commit(),
+		Mode::Rollovers => {
+			// A tick grows each changed row's counters by at most a digit each, while its patch
+			// restates the row's key and fields, so this slack fits the next snapshot but not the delta.
+			let len = serde_json::to_vec(&state.table).unwrap().len() as u64;
+			let slack = 4 * (state.table.rows.len() / state.table.stride) as u64;
+			let config = Config::default().with_max_group_bytes(len + slack);
+			state.encoder = Encoder::new(config);
+			state.encoder.update(&state.table).unwrap().expect("an initial snapshot").commit();
+			assert!(state.encoder.update(&state.table).unwrap().is_none());
+		}
 		Mode::Snapshots => {}
 	}
 }
