@@ -5,18 +5,7 @@
 exclude = ["rs/moq-loc", "rs/moq-sock"]
 # Keep source-only members discoverable in Maturin's dependency-pruned archive,
 # including the separately packaged UniFFI generator.
-members = [
-    "rs/*",
-    "rs/kio/macros",
-    "rs/kuic-sock/fuzz",
-    "rs/kuic/fuzz",
-    "rs/moq-archive/fuzz",
-    "rs/moq-auth/fuzz",
-    "rs/moq-mux/fuzz",
-    "rs/moq-net/fuzz",
-    "rs/moq-uring/fuzz",
-    "rs/qmux/fuzz",
-]
+members = ["rs/*", "rs/kio/macros"]
 default-members = [
     "rs/kio",
     "rs/kio/macros",
@@ -50,7 +39,6 @@ default-members = [
     "rs/moq-stats",
     "rs/moq-tokio",
     "rs/moq-transcode",
-    "rs/moq-transcribe",
     "rs/moq-uring",
     "rs/moq-video",
     "rs/moq-webrtc",
@@ -77,6 +65,10 @@ rust-version = "1.91"
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
+# A guard held across an `.await` blocks every other task on its lock while this one sleeps,
+# and deadlocks one that takes it on the same thread; clippy.toml names kio's guards.
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"
 
 [workspace.dependencies]
 anyhow = "1"

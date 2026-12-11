@@ -89,7 +89,7 @@ jobs:
         uses: ./.github/actions/rust-cache
 
       - name: Release
-        run: nix develop --command just rs release
+        run: nix develop .#rs --command just rs release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -116,6 +116,7 @@ jobs:
           fi
           git fetch --no-tags origin "refs/heads/$branch"
           git checkout --detach FETCH_HEAD
+          # The release-plz branch can predate the named dev shells.
           nix develop --command just rs cargo-nix
           if git diff --quiet -- rs/Cargo.nix rs/crate-hashes.json; then
             echo "rs/Cargo.nix is current."

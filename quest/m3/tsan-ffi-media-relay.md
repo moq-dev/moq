@@ -27,4 +27,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [FFI close wakes outside locks](/quest/m3/ffi-close-wakes-outside-locks.md) - related FFI shutdown/locking correctness work
-- [Static agent guardrails and kio debug lock-order detector](/quest/m3/agent-guardrails.md) - catches lock-order deadlocks deterministically alongside TSan's data-race checks

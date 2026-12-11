@@ -33,7 +33,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - companion polyglot task-caching rollout
 - [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) - remaining fast-linker portion of the original dev-loops quest
 - [Dogfood vango on kixel-net and moq-net pure sync tests](/quest/parked/dogfood-vango-sync-tests.md) - long-term `vango test` successor
 - [moq-dev/moq#11255](https://github.com/moq-dev/moq/pull/11255) - open PR inheriting runner remote `mbx` cache on self-hosted Linux
