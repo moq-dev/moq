@@ -45,6 +45,15 @@ fn session_idle(room: &mut Running<IdleRoom>) {
 	session::idle(room);
 }
 
+#[bench(
+	args = session::group_open_cases(),
+	setup = session::group_opening,
+	items = session::GroupOpenCase::frames
+)]
+fn session_group_open(fixture: &mut Running<session::GroupOpen>) {
+	session::group_open_round(fixture);
+}
+
 fn main() {
 	swole::main();
 }

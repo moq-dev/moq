@@ -1053,8 +1053,9 @@ for that until A/A runs on the hosted runner measure how far it reaches.
 The table page shows tonight's comparison above the trend: regressions,
 faster benchmarks, those measured on one side only, and the rest.
 `bench/paired.json` on the site holds every benchmark. A dispatched Nightly's
-`bench-base` input compares against another revision; its own commit gives an
-A/A run.
+`bench-base` input compares against another revision in `main`'s history (the
+job refuses any other, since it holds an OIDC token); its own commit on `main`
+gives an A/A run.
 
 Reproduce a paired group locally against any revision; `previous-nightly`
 resolves the last scheduled Nightly's commit through `gh`:

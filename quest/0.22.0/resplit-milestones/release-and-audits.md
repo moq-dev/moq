@@ -41,7 +41,7 @@ Then:
      `/quest/0.22.x/cut-gate/README.md` directly).
 2. **Release epic (`quest/m3/release/`):**
    - Move `0.22.0` post-publication proofs and adoption quests (`assets-release`,
-     `cpp-release`, `dart-publish`, `demos-deploy`, `doc-markdown`,
+     `cpp-release`, `demos-deploy`, `doc-markdown`,
      `moq-sh-deploy`, `qmux-js-retire`, `qmux-rs-retire`, `retired-names`,
      `runner-client-bump`, plus `README.md`) into `quest/0.22.0/release/`.
    - Move `c-publish.md` to `quest/0.24/` requiring `/quest/0.24/cycle-cut.md`

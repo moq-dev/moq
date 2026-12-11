@@ -1624,6 +1624,8 @@ mod tests {
 	/// so this covers a nudge during backoff too.
 	#[tokio::test]
 	async fn a_nudge_while_idle_posts_at_once() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		let log = Log::default();
 		let server = server(log.clone(), |_| {
 			ResponseTemplate::new(200)
@@ -1644,6 +1646,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_nudge_during_inflight_posts_once_more_when_the_reply_lands() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		let log = Log::default();
 		let server = server(log.clone(), |request| match request.event {
 			Event::Connect | Event::Attach { .. } => ResponseTemplate::new(200)

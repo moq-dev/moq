@@ -310,6 +310,7 @@
             actionlint
             zizmor
             taplo
+            rumdl
             # Formats and lints every Python file; the same version uv.lock pins.
             ruff
           ]

@@ -4,7 +4,7 @@
 
 Replace `cargo nextest`, `sh/rs/nextest.sh`, and `.config/nextest.toml` in `moq` with `swole test` (and `swole check` for build-only compile/lint steps), enabling content-addressed Rust ELF test caching over `mbx-cache` across local runs and `.github/workflows/queue-build.yml` and retiring the Rust `memo` whole-tree snapshots in `sh/dispatch.sh` (`rs`, `rs_cross`, `carla_bridge`), as the near-term Rust test-caching bridge until `kixel-ai/rust2`'s `vango test` reaches `moq` parity.
 
-Non-goals: duplicating `swole test`'s runner/sandbox/caching logic inside `moq`; changing merge-queue gate semantics; duplicating self-hosted `mbx` remote caching or unpinning `mbx` 2.0.0.
+Non-goals: duplicating `swole test`'s runner/sandbox/caching logic inside `moq`; changing merge-queue gate semantics; duplicating self-hosted `mbx` remote caching.
 
 ## Plan
 
@@ -37,5 +37,3 @@ Public API: none. Wire: none.
 - [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) - remaining fast-linker portion of the original dev-loops quest
 - [Dogfood vango on kixel-net and moq-net pure sync tests](/quest/parked/dogfood-vango-sync-tests.md) - long-term `vango test` successor
 - [moq-dev/moq#11255](https://github.com/moq-dev/moq/pull/11255) - open PR inheriting runner remote `mbx` cache on self-hosted Linux
-- [moq-dev/moq#11203](https://github.com/moq-dev/moq/pull/11203) - open PR unpinning `mbx` 2.0.0 on `main`
-- [moq-dev/moq#11204](https://github.com/moq-dev/moq/pull/11204) - open PR unpinning `mbx` 2.0.0 on `release`

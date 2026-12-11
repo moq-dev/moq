@@ -113,8 +113,9 @@ const LITE_07: &str = "moq-lite-07";
 fn moq(relay: &Relay, args: &[&str]) -> tokio::process::Command {
 	let mut command =
 		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
-	// The guard on host timers is for tests, not the binaries they run.
+	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
+	command.env_remove("KIO_DENY_HOST_WALL");
 	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
 	for (name, _) in std::env::vars_os() {
 		if name.to_string_lossy().starts_with("MOQ_") {
@@ -1151,6 +1152,7 @@ async fn moq_repair(path: &std::path::Path) -> std::process::Output {
 	let output =
 		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"))
 			.env_remove("KIO_DENY_HOST_TIMERS")
+			.env_remove("KIO_DENY_HOST_WALL")
 			.args(["repair", "mp4"])
 			.arg(path)
 			.output();

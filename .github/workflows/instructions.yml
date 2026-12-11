@@ -32,8 +32,9 @@ jobs:
     # swole's fingerprint names the simulated CPU in each measure, so
     # counts compare only within one runner image's hardware class.
     runs-on: ubuntu-24.04
-    # Only `main` writes the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     # Each benchmark counts once, as none starts another thread: 1,320 jobs
     # took 17 minutes of Valgrind on a 32-core desktop, so a hosted runner's
     # build and count fit about an hour.
@@ -49,9 +50,6 @@ jobs:
           filter: blob:none
       - uses: ./.github/actions/nix
       - uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       - name: Count
         env:

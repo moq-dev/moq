@@ -3768,6 +3768,7 @@ dependencies = [
  "swole",
  "thiserror 2.0.21",
  "tinyvec",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "workspace-hack",

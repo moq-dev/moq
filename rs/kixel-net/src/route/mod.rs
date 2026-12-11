@@ -100,24 +100,10 @@ impl Key for u64 {}
 /// message carries.
 pub const MAX_HOPS: usize = 32;
 
-/// Feed `value`'s `Debug` form to `hasher`: how the exhaustive search fingerprints
-/// router state without a `Hash` impl on every type it holds.
-#[cfg(test)]
-pub(crate) fn digest(hasher: &mut impl std::hash::Hasher, value: &impl fmt::Debug) {
-	struct Feed<'a, H>(&'a mut H);
-	impl<H: std::hash::Hasher> fmt::Write for Feed<'_, H> {
-		fn write_str(&mut self, s: &str) -> fmt::Result {
-			self.0.write(s.as_bytes());
-			Ok(())
-		}
-	}
-	fmt::write(&mut Feed(&mut *hasher), format_args!("{value:?}")).expect("Debug never fails");
-	hasher.write_u8(0xff);
-}
-
 /// How a node's reader sees one announced claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(test, derive(Hash))]
 pub struct Shown<A> {
 	/// Claim attributes reported by the announcer.
 	pub item: A,
