@@ -239,7 +239,6 @@ export default defineConfig({
 								{ text: "@moq/signals", link: "/lib/js/signals" },
 								{ text: "@moq/clock", link: "/lib/js/clock" },
 								{ text: "@moq/json", link: "/lib/js/json" },
-								{ text: "@moq/obs", link: "/lib/js/api/obs" },
 								{ text: "API reference", link: "/lib/js/api/" },
 							],
 						},

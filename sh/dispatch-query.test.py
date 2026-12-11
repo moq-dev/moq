@@ -139,7 +139,7 @@ class QueryTests(unittest.TestCase):
         self.assertIn("pinned quest check", calls)
 
     def test_biome_checks_files_outside_the_js_impact_map(self):
-        for path in ("cpp/obs/buildspec.json", "sh/gh/setup.test.ts"):
+        for path in ("cpp/moq/FFI_SHA256.json", "sh/gh/setup.test.ts"):
             with self.subTest(path=path):
                 self.change(path)
                 calls = self.run_ci()
@@ -413,7 +413,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("(cancelled)", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertIn("go check", calls)
-        self.assertIn("obs compile", calls)
+        self.assertIn("cpp check", calls)
         self.assertIn("dart check", calls)
 
     def test_fail_fast_cancels_running_lanes_and_starts_no_more(self):

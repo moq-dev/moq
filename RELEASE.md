@@ -80,4 +80,3 @@ Each package's version lives in one place:
 - **Go**: `go/wrapper/VERSION` holds a human-owned `MAJOR.MINOR` line; CI derives the independent patch; the shared cut sets the minor. Leave the placeholder FFI version in `go.mod` alone.
 - **C**: `c/moq/VERSION`, human-owned; a `c-v<version>` tag releases it.
 - **C++**: `cpp/moq/VERSION`, human-owned; a `cpp-v<version>` tag releases it.
-- **OBS**: `cpp/obs/VERSION`, human-owned; each C++ release also cuts `obs-moq-v<version>`, and refuses one whose version already names an earlier release.

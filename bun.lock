@@ -137,7 +137,6 @@
         "@moq/libav": "workspace:*",
         "@moq/msf": "workspace:*",
         "@moq/net": "workspace:*",
-        "@moq/obs": "workspace:*",
         "@moq/publish": "workspace:*",
         "@moq/qmux": "workspace:*",
         "@moq/room": "workspace:*",
@@ -278,19 +277,6 @@
         "@types/node": "^26.6.11",
         "fast-check": "^4.11.0",
         "playwright": "1.64.1",
-        "typescript": "7.0.2",
-      },
-    },
-    "js/obs": {
-      "name": "@moq/obs",
-      "version": "0.22.0",
-      "dependencies": {
-        "@moq/clock": "workspace:^",
-        "@moq/signals": "workspace:^",
-        "zod": "^4.6.7",
-      },
-      "devDependencies": {
-        "@types/bun": "^1.4.5",
         "typescript": "7.0.2",
       },
     },
@@ -879,8 +865,6 @@
     "@moq/msf": ["@moq/msf@workspace:js/msf"],
 
     "@moq/net": ["@moq/net@workspace:js/net"],
-
-    "@moq/obs": ["@moq/obs@workspace:js/obs"],
 
     "@moq/publish": ["@moq/publish@workspace:js/publish"],
 

@@ -53,7 +53,6 @@ WRAPPERS = {
     "go": ("moq", "go/wrapper/VERSION", r"^([^\n]+)$"),
     "c": ("moq", "c/moq/VERSION", r"^([^\n]+)$"),
     "cpp": ("moq", "cpp/moq/VERSION", r"^([^\n]+)$"),
-    "obs": ("moq", "cpp/obs/VERSION", r"^([^\n]+)$"),
 }
 
 
