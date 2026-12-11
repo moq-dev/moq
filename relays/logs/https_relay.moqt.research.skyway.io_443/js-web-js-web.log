@@ -1,5 +1,6 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
+[page] https://relay.moqt.research.skyway.io:443 WebTransport not open after 500ms; dialing a second
 [page] negotiated protocol: moqt-18
 [page] https://relay.moqt.research.skyway.io:443 connected via WebTransport
 [page] https://relay.moqt.research.skyway.io:443 negotiated ALPN: moqt-18
@@ -7,5 +8,5 @@
 [page] subscribe_namespace written: requestId=0
 [page] subscribe_namespace error: SubscribeNamespace rejected: typeId=0x5
 [page] broadcast discovery failed; broadcasts resolve on request only. Error: SubscribeNamespace rejected: typeId=0x5
-    at http://localhost:40793/assets/connection-uLIkDRAK.js:1:79501
-decoded 0 frames from smoke-js-web-4608-16877.hang (vite)
+    at http://localhost:41107/assets/connection-uLIkDRAK.js:1:79501
+decoded 0 frames from smoke-js-web-4449-13348.hang (vite)

@@ -1,10 +1,10 @@
-publishing smoke-js-web-4608-14846.hang (fake camera, vite) to https://lminiero.it:9000
+publishing smoke-js-web-4449-29039.hang (fake camera, vite) to https://lminiero.it:9000
 [page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] https://lminiero.it:9000 WebTransport not open after 500ms; dialing a second
 [page] negotiated protocol: moqt-22
 [page] https://lminiero.it:9000 connected via WebTransport
 [page] https://lminiero.it:9000 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[0x6=10, 0x8=1] bytes=[0x7:18B]
-[page] publish ok: broadcast=smoke-js-web-4608-14846.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4608-14846.hang track=audio
-[page] publish ok: broadcast=smoke-js-web-4608-14846.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4449-29039.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4449-29039.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4449-29039.hang track=audio

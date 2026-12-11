@@ -5,10 +5,10 @@
 [page] https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[] bytes=[]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4608-13303.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4608-13303.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4608-13303.hang track=catalog.json
-[page] subscribe error: id=2 broadcast=smoke-js-web-4608-13303.hang track=catalog.json error=SUBSCRIBE error: not_supported (code=3) 
-[page] error fetching catalog smoke-js-web-4608-13303.hang SubscribeRefused: SUBSCRIBE error: not_supported (code=3) 
-    at #K (http://localhost:45957/assets/connection-uLIkDRAK.js:1:93869)
-decoded 0 frames from smoke-js-web-4608-13303.hang (vite)
+[page] announced: broadcast=smoke-js-web-4449-25651.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4449-25651.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4449-25651.hang track=catalog.json
+[page] subscribe error: id=2 broadcast=smoke-js-web-4449-25651.hang track=catalog.json error=SUBSCRIBE error: not_supported (code=3) 
+[page] error fetching catalog smoke-js-web-4449-25651.hang SubscribeRefused: SUBSCRIBE error: not_supported (code=3) 
+    at #K (http://localhost:38081/assets/connection-uLIkDRAK.js:1:93869)
+decoded 0 frames from smoke-js-web-4449-25651.hang (vite)

@@ -1,17 +1,12 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
-[page] negotiated protocol: moqt-22
-[page] https://quichemoq.dev:443 connected via WebTransport
-[page] https://quichemoq.dev:443 negotiated ALPN: moqt-22
-[page] peer SETUP options: vars=[] bytes=[0x7:27B]
-[page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4608-21277.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4608-21277.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4608-21277.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4608-21277.hang track=catalog.json
-[page] received catalog hang smoke-rust-4608-21277.hang {video: Object, sync: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4608-21277.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4608-21277.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4608-21277.hang track=0.avc3
-[page] received catalog hang smoke-rust-4608-21277.hang {video: Object, sync: Object}
-decoded 5 frames from smoke-rust-4608-21277.hang (vite)
+[page] https://quichemoq.dev:443 WebTransport not open after 500ms; dialing a second
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4002084us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000697us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
+    at http://localhost:34669/assets/index-DyXZtlGF.js:1:530885
+    at async y6 (http://localhost:34669/assets/index-DyXZtlGF.js:1:530744)
+    at async v6 (http://localhost:34669/assets/index-DyXZtlGF.js:1:529333)
+    at async h6 (http://localhost:34669/assets/index-DyXZtlGF.js:1:527918)
+    at async http://localhost:34669/assets/index-DyXZtlGF.js:1:628327
+decoded 0 frames from smoke-rust-4449-31921.hang (vite)

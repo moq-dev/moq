@@ -6,13 +6,15 @@
 [page] https://lminiero.it:9000 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[0x6=10, 0x8=1] bytes=[0x7:18B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4608-9300.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4608-9300.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4608-9300.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4608-9300.hang track=catalog.json
-[page] received catalog hang smoke-rust-4608-9300.hang {video: Object, sync: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4608-9300.hang track=0.avc3
-[page] join head: group=10323 objects=1
-[page] subscribe written: id=4 broadcast=smoke-rust-4608-9300.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4608-9300.hang track=0.avc3
-decoded 22 frames from smoke-rust-4608-9300.hang (vite)
+[page] announced: broadcast=smoke-rust-4449-30424.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4449-30424.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4449-30424.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4449-30424.hang track=catalog.json
+[page] received catalog hang smoke-rust-4449-30424.hang {video: Object, sync: Object}
+[page] subscribe start: id=4 broadcast=smoke-rust-4449-30424.hang track=0.avc3
+[page] join head: group=10339 objects=1
+[page] subscribe written: id=4 broadcast=smoke-rust-4449-30424.hang track=0.avc3
+[page] subscribe ok: id=4 broadcast=smoke-rust-4449-30424.hang track=0.avc3
+[page] received catalog hang smoke-rust-4449-30424.hang {video: Object, sync: Object}
+[page] join head: group=1014507 objects=0
+decoded 9 frames from smoke-rust-4449-30424.hang (vite)

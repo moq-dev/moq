@@ -1,24 +1,23 @@
 https://moqx-main.ci.openmoq.org:4433 connected via WebTransport
 https://moqx-main.ci.openmoq.org:4433 negotiated ALPN: moqt-18
-peer SETUP options: vars=[0xa=100, 0x40b54=11516527843844801969] bytes=[0x7:24B]
+peer SETUP options: vars=[0xa=100, 0x40b54=13501756145495632335] bytes=[0x7:24B]
 connected version=moq-transport-18
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-js-web-4608-28318.hang active=true
-subscribe start: id=2 broadcast=smoke-js-web-4608-28318.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-js-web-4608-28318.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-js-web-4608-28318.hang track=catalog.json
-joining fetch: id=4 group=431
-subscribe start: id=6 broadcast=smoke-js-web-4608-28318.hang track=video
-join head: group=431 objects=1
-subscribe written: id=6 broadcast=smoke-js-web-4608-28318.hang track=video
-subscribe ok: id=6 broadcast=smoke-js-web-4608-28318.hang track=video
-joining fetch: id=8 group=467400
-received 7036 bytes from smoke-js-web-4608-28318.hang
-subscribe error: id=6 broadcast=smoke-js-web-4608-28318.hang track=video error=remote error: 386759528
-dropping a group with no head: alias=6 group=467400 start=99300
-subscribe error: id=2 broadcast=smoke-js-web-4608-28318.hang track=catalog.json error=remote error: 386759528
+announced: broadcast=smoke-js-web-4449-20324.hang active=true
+subscribe start: id=2 broadcast=smoke-js-web-4449-20324.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-js-web-4449-20324.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-js-web-4449-20324.hang track=catalog.json
+joining fetch: id=4 group=519
+subscribe start: id=6 broadcast=smoke-js-web-4449-20324.hang track=video
+subscribe written: id=6 broadcast=smoke-js-web-4449-20324.hang track=video
+join head: group=519 objects=0
+subscribe ok: id=6 broadcast=smoke-js-web-4449-20324.hang track=video
+joining fetch: id=8 group=563700
+received 7230 bytes from smoke-js-web-4449-20324.hang
+subscribe error: id=6 broadcast=smoke-js-web-4449-20324.hang track=video error=remote error: 386759528
+subscribe error: id=2 broadcast=smoke-js-web-4449-20324.hang track=catalog.json error=remote error: 386759528
 subscribe_namespace error: remote error: 386759528
-announced: broadcast=smoke-js-web-4608-28318.hang active=false
+announced: broadcast=smoke-js-web-4449-20324.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. Stream: remote error: 386759528
  code: 0,
 

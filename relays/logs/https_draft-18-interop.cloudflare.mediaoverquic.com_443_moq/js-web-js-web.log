@@ -5,10 +5,10 @@
 [page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4608-26616.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4608-26616.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4608-26616.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4608-26616.hang track=catalog.json
-[page] joining fetch: id=4 group=350
+[page] announced: broadcast=smoke-js-web-4449-31603.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4449-31603.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4449-31603.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4449-31603.hang track=catalog.json
+[page] joining fetch: id=4 group=621
 [page] joining FETCH failed, joining at the next whole group: joining FETCH refused: not_supported (code=3) FETCH is not supported
-decoded 0 frames from smoke-js-web-4608-26616.hang (vite)
+decoded 0 frames from smoke-js-web-4449-31603.hang (vite)

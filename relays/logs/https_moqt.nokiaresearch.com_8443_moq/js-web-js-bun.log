@@ -1,1 +1,2 @@
+https://moqt.nokiaresearch.com:8443 WebTransport not open after 500ms; dialing a second
 error: no transport connected: failed to exchange h3 connect: protocol error: expected 200, got: Some(500)

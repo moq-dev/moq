@@ -4,24 +4,26 @@
 [page] https://relay.moqtail.dev:443 connected via WebTransport
 [page] https://relay.moqtail.dev:443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[0x6=32, 0x8=0, 0x40b54=980118522272201067, 0x40b56=1] bytes=[0x7:22B]
-[page] announced: broadcast=moqtail/ch06 active=true
-[page] announced: broadcast=moqtail/ch00 active=true
-[page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=moqtail/testsrc active=true
-[page] announced: broadcast=smoke-rust-4608-8776.hang active=true
+[page] announced: broadcast=moqtail/ch07 active=true
+[page] announced: broadcast=moqtail/ch01 active=true
 [page] announced: broadcast=moqtail/ch05 active=true
-[page] announced: broadcast=moqtail/ch02 active=true
+[page] subscribe_namespace written: requestId=0
 [page] announced: broadcast=moqtail/ch03 active=true
+[page] announced: broadcast=moqtail/ch06 active=true
+[page] announced: broadcast=smoke-rust-4449-13283.hang active=true
+[page] announced: broadcast=moqtail/ch02 active=true
 [page] announced: broadcast=moqtail/ch00_all active=true
 [page] announced: broadcast=moqtail/ch07_all active=true
-[page] announced: broadcast=moqtail/ch01 active=true
-[page] announced: broadcast=moqtail/ch04 active=true
-[page] announced: broadcast=moqtail/ch07 active=true
 [page] announced: broadcast=moqtail/ch07_vod active=true
-[page] announced: broadcast=smoke-js-web-4608-26520.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4608-26520.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4608-26520.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4608-26520.hang track=catalog.json
-[page] announced: broadcast=smoke-js-web-4608-26520.hang rerouted
-[page] announced: broadcast=smoke-rust-4608-8776.hang active=false
-decoded 0 frames from smoke-js-web-4608-26520.hang (vite)
+[page] announced: broadcast=moqtail/testsrc active=true
+[page] announced: broadcast=moqtail/ch00 active=true
+[page] announced: broadcast=moqtail/ch04 active=true
+[page] announced: broadcast=smoke-js-web-4449-29337.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4449-29337.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4449-29337.hang track=catalog.json
+[page] announced: broadcast=smoke-js-web-4449-29337.hang rerouted
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4449-29337.hang track=catalog.json
+[page] announced: broadcast=smoke-rust-4449-13283.hang active=false
+[page] announced: broadcast=moqtail/testsrc rerouted
+[page] announced: broadcast=moqtail/testsrc rerouted
+decoded 0 frames from smoke-js-web-4449-29337.hang (vite)
