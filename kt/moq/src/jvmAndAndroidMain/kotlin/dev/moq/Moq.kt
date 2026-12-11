@@ -132,11 +132,10 @@ internal constructor(
         /**
          * Connect to a relay at [url], returning once the first session is established.
          *
-         * Throws the first dial's error instead, such as `MoqException.Connect`,
-         * `MoqException.Refused` for one every later dial repeats, or a refused credential (see
-         * `isAuth`), and never retries it: call again to retry. Once established, the session
-         * reconnects with backoff unless [ClientConfig.once] is set; watch `session.state()` for
-         * its reconnects. Cancelling the call stops the dial.
+         * Throws the first dial's error instead, such as `MoqException.Connect` or a refused
+         * credential (see `isAuth`), and never retries it: call again to retry. Once established,
+         * the session reconnects with backoff unless [ClientConfig.once] is set; watch
+         * `session.state()` for its reconnects. Cancelling the call stops the dial.
          *
          * [config] carries the TLS trust, bind address, protocol versions, QUIC and WebSocket
          * tuning, reconnect pacing, and origins; every field has a default. A value the native side

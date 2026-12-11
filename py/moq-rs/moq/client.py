@@ -71,9 +71,8 @@ class Client:
         client = Client("https://relay.example.com", tls=ClientTls(cert="client.pem", key="client.key"))
 
     Entering returns once the first session is established. It raises the first dial's
-    error instead, such as ``moq.Error.Connect``, ``moq.Error.Refused`` for one every later
-    dial repeats, or a relay refusing the credential (see ``moq.is_auth``), and never
-    retries it: enter again to retry.
+    error instead, such as ``moq.Error.Connect`` or a relay refusing the credential
+    (see ``moq.is_auth``), and never retries it: enter again to retry.
 
     Once established, the session reconnects with backoff when the transport drops, and
     broadcasts consumed through it ride out the gap. Pass ``once=True`` for a one-shot

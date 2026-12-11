@@ -9,11 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `MoqError::Refused` reports a connect failure that every later dial repeats, so
-  `moq_error_retry` answers `MoqRetry::Never` for it: a URL none of the client's
-  transports dials, a refused or pinned redirect, or an HTTP status the server
-  settled on (such as `404`). `MoqError::Connect` keeps the failures a later dial
-  may get past.
 - `MoqSession::viewers` returns a `MoqViewers` that divides the receive estimate
   among watched broadcasts: `MoqViewers::watch` returns a `MoqViewer` reading its
   slice, and the viewers' ceilings summed are the PROBE target sent to the peer.

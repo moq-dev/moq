@@ -288,9 +288,8 @@ type Client struct {
 // Dial connects to url and returns once the first session is established: the peer
 // accepted its credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
 // never answer it, it stayed up 1s. It returns the error instead if the first dial
-// fails or the peer closes the session before then, such as ErrConnect, ErrRefused for
-// one every later dial repeats, or a refused credential (see IsAuth), and never retries
-// it: call Dial again. Once established,
+// fails or the peer closes the session before then, such as ErrConnect or a refused
+// credential (see IsAuth), and never retries it: call Dial again. Once established,
 // the session reconnects with Backoff unless Once is set. Cancel ctx to abort the dial.
 func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error) {
 	native, err := config.ffi()

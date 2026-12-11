@@ -503,18 +503,10 @@ pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 		err => match err.connect_error() {
 			Some(moq_tokio::ConnectError::Unauthorized) => MoqError::Unauthorized,
 			Some(moq_tokio::ConnectError::Forbidden) => MoqError::Forbidden,
-			_ => connect_failure(&err),
+			_ => MoqError::Connect {
+				reason: format!("{err}"),
+			},
 		},
-	}
-}
-
-/// A connect failure the bindings can retry or not by moq-tokio's own verdict: `Refused` when
-/// every later dial repeats it, `Connect` otherwise.
-pub(crate) fn connect_failure(err: &moq_tokio::Error) -> MoqError {
-	let reason = format!("{err}");
-	match err.retry() {
-		moq_net::Retry::Never => MoqError::Refused { reason },
-		_ => MoqError::Connect { reason },
 	}
 }
 
@@ -643,31 +635,6 @@ mod tests {
 		};
 		tokens.set(vec!["a".into(), "b".into()]).unwrap();
 		assert!(matches!(tokens.set(vec![String::new()]), Err(MoqError::Config { .. })));
-	}
-
-	/// A connect failure answers moq-tokio's retry verdict: one every dial repeats is `Refused`.
-	#[test]
-	fn connect_failures_keep_moq_tokio_retry() {
-		let cases = [
-			moq_tokio::Error::ConnectFailed,
-			moq_tokio::Error::ConnectTimeout(std::time::Duration::from_secs(1)),
-			moq_tokio::Error::Reconnect("gave up".into()),
-			moq_tokio::Error::PinnedRedirect,
-			moq_tokio::Error::RefusedRedirect("bad url".into()),
-			moq_tokio::Error::NoBackend("none"),
-		];
-		for err in cases {
-			let expected = match err.retry() {
-				moq_net::Retry::Never => crate::error::MoqRetry::Never,
-				_ => crate::error::MoqRetry::Same,
-			};
-			let label = err.to_string();
-			assert_eq!(map_closed_error(err).retry(), expected, "{label}");
-		}
-		assert!(matches!(
-			map_closed_error(moq_tokio::Error::NoBackend("none")),
-			MoqError::Refused { .. }
-		));
 	}
 
 	/// The first connect resolves to the dial's error rather than a session that later closes.

@@ -225,9 +225,8 @@ final class Moq {
   /// Resolves once the first session is established: the peer accepted its
   /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
   /// never answer it, it stayed up 1s. Throws the first dial's error instead,
-  /// such as `ConnectMoqException`, `RefusedMoqException` for one every later
-  /// dial repeats, or a refused credential (see `isAuth`), and never retries
-  /// it: call again to retry. Once established, watch
+  /// such as `ConnectMoqException` or a refused credential (see `isAuth`),
+  /// and never retries it: call again to retry. Once established, watch
   /// `session.state()` for reconnects. A config the native side cannot use
   /// throws too.
   ///

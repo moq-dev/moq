@@ -287,7 +287,7 @@ pub enum MoqError {
 	#[error("busy")]
 	Busy,
 
-	/// A connection could not be established this time; dialing again may succeed.
+	/// A connection could not be established.
 	#[error("connect: {reason}")]
 	Connect {
 		/// A diagnostic message describing the failure.
@@ -403,16 +403,6 @@ pub enum MoqError {
 		/// A diagnostic message describing the refusal.
 		reason: String,
 	},
-
-	/// A connection was refused in a way every later dial repeats, so retrying never helps: a
-	/// URL none of the client's transports dials, a refused or pinned redirect, or an HTTP status
-	/// the server settled on. Credential refusals are [`Self::Unauthorized`] and
-	/// [`Self::Forbidden`] instead.
-	#[error("refused: {reason}")]
-	Refused {
-		/// A diagnostic message describing the refusal.
-		reason: String,
-	},
 }
 
 /// What to do after a request failed, as [`moq_error_retry`] answers it. Mirrors
@@ -438,9 +428,9 @@ impl MoqError {
 	/// What to do after a request failed with this error: moq-net's `Error::retry` verdict.
 	///
 	/// Rebuilds the moq-net error this one came from, so moq-net's table decides. Any other
-	/// local failure, [`Self::Internal`] and [`Self::Refused`] included, repeats on every
-	/// attempt, except a failed dial ([`Self::Connect`]), a transport failure before the session
-	/// existed, and [`Self::Busy`], which asks the caller to try again. A session close answers [`MoqRetry::Same`] whatever its code,
+	/// local failure, [`Self::Internal`] included, repeats on every attempt, except a failed
+	/// dial, a transport failure before the session existed, and [`Self::Busy`], which asks
+	/// the caller to try again. A session close answers [`MoqRetry::Same`] whatever its code,
 	/// so a caller deciding whether to reconnect checks [`Self::is_auth`] first.
 	pub fn retry(&self) -> MoqRetry {
 		let err = match self {
