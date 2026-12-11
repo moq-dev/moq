@@ -87,39 +87,58 @@ async fn receive_hello(sub_consumer: &moq_net::origin::Consumer, announcements: 
 }
 
 async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<Item = (&'static str, &'static str)>) {
+	use moq_tokio::Transport;
+
 	let (pub_origin, _broadcast, _track) = hello_track();
 	let (mut server, addr) = test_server_version(server_version.map(|version| version.parse().unwrap())).await;
-	let mut closing = tokio::task::JoinSet::new();
+	let mut expected = std::collections::HashSet::new();
+	let mut subscribers = tokio::task::JoinSet::new();
 	for (scheme, version) in cases {
-		let expected = version.parse().unwrap();
-		let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
-		let publisher = async {
-			let request = server.accept().await.expect("no incoming connection");
-			let session = request.with_publisher(&pub_origin).ok().await.expect("accept session");
-			assert_eq!(session.version(), expected, "{scheme} {version}");
-			session
+		let version: moq_net::Version = version.parse().unwrap();
+		let transport = match scheme {
+			"moqt" => Transport::Quic,
+			"https" => Transport::WebTransport,
+			_ => panic!("unexpected broadcast scheme: {scheme}"),
 		};
-		let subscriber = async {
+		assert!(
+			expected.insert((transport, version)),
+			"duplicate {scheme} {version} case"
+		);
+		let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
+		subscribers.spawn(async move {
 			let sub_origin = moq_tokio::origin::spawn();
 			let sub_consumer = sub_origin.consume();
 			let mut announcements = sub_consumer.announced();
-			let client = test_client_version(Some(expected)).with_subscriber(sub_origin);
-			let (_client, connection) = connect_once(client, url).await.expect("client connect failed");
-			assert_eq!(connection.version(), Some(expected), "{scheme} {version}");
-			receive_hello(&sub_consumer, &mut announcements).await;
-			drop(connection);
-		};
-		let (session, ()) = kio::clock::timeout(TIMEOUT, async { tokio::join!(publisher, subscriber) })
-			.await
-			.unwrap_or_else(|_| panic!("{scheme} {version} broadcast timed out"));
-		// Let the old session finish closing while the listener handles the next dial.
-		closing.spawn(async move {
-			let _ = kio::clock::timeout(TIMEOUT, session.closed())
+			let client = test_client_version(Some(version)).with_subscriber(sub_origin);
+			let (_client, connection) = connect_once(client, url)
 				.await
-				.unwrap_or_else(|_| panic!("{scheme} {version} close timed out"));
+				.unwrap_or_else(|err| panic!("{scheme} {version} connect failed: {err}"));
+			assert_eq!(connection.version(), Some(version), "{scheme} {version}");
+			receive_hello(&sub_consumer, &mut announcements).await;
 		});
 	}
-	closing.join_all().await;
+
+	// Clients dial concurrently, so check the set of transport/version pairs accepted by the listener.
+	let publisher = async {
+		let mut sessions = Vec::with_capacity(expected.len());
+		while !expected.is_empty() {
+			let request = server.accept().await.expect("no incoming connection");
+			let transport = request.transport();
+			let session = request.with_publisher(&pub_origin).ok().await.expect("accept session");
+			let version = session.version();
+			assert!(
+				expected.remove(&(transport, version)),
+				"unexpected {transport} {version}"
+			);
+			sessions.push(session);
+		}
+		for session in sessions {
+			let _ = session.closed().await;
+		}
+	};
+	kio::clock::timeout(TIMEOUT, async { tokio::join!(publisher, subscribers.join_all()) })
+		.await
+		.expect("broadcast matrix timed out");
 }
 
 /// Lite05 publisher↔subscriber round-trip: the publisher stamps every frame with a timestamp
@@ -1254,6 +1273,7 @@ async fn broadcast_route_reannounce_lite_06() {
 
 #[tokio::test]
 async fn broadcast_pinned_versions() {
+	let mut listeners = tokio::task::JoinSet::new();
 	for (version, schemes) in [
 		("moq-lite-01", &["moqt", "https"][..]),
 		("moq-lite-02", &["moqt", "https"][..]),
@@ -1263,8 +1283,12 @@ async fn broadcast_pinned_versions() {
 		("moq-transport-18", &["moqt", "https"][..]),
 		("moq-transport-22", &["moqt", "https"][..]),
 	] {
-		broadcast_test(Some(version), schemes.iter().map(|&scheme| (scheme, version))).await;
+		listeners.spawn(broadcast_test(
+			Some(version),
+			schemes.iter().map(move |&scheme| (scheme, version)),
+		));
 	}
+	listeners.join_all().await;
 }
 
 #[tokio::test]
