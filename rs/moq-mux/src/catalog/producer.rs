@@ -314,9 +314,9 @@ fn shifted(
 /// Take the shared state, ignoring a poisoned lock.
 ///
 /// A panic under this lock comes from code we hand the catalog to: a [`RenditionConfig::insert`]
-/// implementation, or serializing an extension during a publish. Neither leaves the state
-/// inconsistent (at worst the catalog is missing an entry, while `owned` and `gate` still
-/// describe exactly what is live), so poisoning protects nothing here. It would only turn the next
+/// implementation, or serializing an extension during a publish. At worst the catalog keeps a
+/// partial entry that the next publish sends, while `owned` and `gate` still describe exactly what
+/// is live, so poisoning protects nothing here. It would only turn the next
 /// [`Rendition`](super::Rendition) drop into a panic during unwinding, which aborts the process.
 fn take<E: CatalogExt>(state: &Mutex<State<E>>) -> MutexGuard<'_, State<E>> {
 	state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -148,13 +148,15 @@ pub enum moq_protocol_kind {
 }
 
 /// What to do after a request failed, as [`crate::moq_error_retry`] answers it. Mirrors
-/// moq-net's `Retry`, moq-ffi's `MoqRetry`, and js/net's `retry`.
+/// moq-net's `Retry` and js/net's `retry`. moq-ffi's `MoqRetry` agrees except for a dial that can
+/// never work, which it still answers `SAME`.
 ///
 /// It judges the request, not the session: a session closed with any code, an unauthorized
 /// close included, answers `SAME`, since whether the session comes back is the connection's
 /// call. A dial refused as `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `NEVER`, as
-/// does one that can never work: a URL none of the client's transports dials, or a GOAWAY redirect
-/// the connection refuses.
+/// does one that can never work: a URL none of the client's transports dials, a GOAWAY redirect
+/// the connection refuses, or an HTTP status the server settled on (such as `404`; `408`, `429`,
+/// `502`, `503`, and `504` answer `SAME`).
 #[repr(C)]
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -705,8 +707,8 @@ mod tests {
 		assert_eq!(overflow.code(), super::MOQ_ERROR_TIMESTAMP_OVERFLOW);
 	}
 
-	/// The verdict is moq-net's wherever its error sits, a failed dial asks again, and any
-	/// other local failure repeats.
+	/// The verdict is moq-net's wherever its error sits, a dial follows moq-tokio's verdict, and
+	/// any other local failure repeats.
 	#[test]
 	fn retry_follows_moq_net() {
 		use super::moq_retry::*;
