@@ -10,11 +10,22 @@ import statistics
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
 NIX = ["nix", "--accept-flake-config"]
+
+
+class _StatusProcessor(urllib.request.HTTPErrorProcessor):
+    """Return every HTTP response so callers read a narinfo miss from its status."""
+
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+HTTP = urllib.request.build_opener(_StatusProcessor)
 WORKLOADS = {
     "leaf": ["-p", "kio", "--tests"],
     "workspace": ["--workspace", "--all-targets", "--exclude", "*-fuzz"],
@@ -41,13 +52,13 @@ def flake(ref, shell):
 def download_size(path):
     key = path.removeprefix("/nix/store/").split("-", 1)[0]
     for cache in ("https://nix.moq.dev", "https://cache.nixos.org"):
-        try:
-            with urllib.request.urlopen(f"{cache}/{key}.narinfo", timeout=15) as result:
-                fields = dict(line.split(": ", 1) for line in result.read().decode().splitlines())
-            return int(fields["FileSize"])
-        except urllib.error.HTTPError as err:
-            if err.code not in (403, 404):
-                raise
+        with HTTP.open(f"{cache}/{key}.narinfo", timeout=15) as result:
+            if result.status in (403, 404):
+                continue
+            if result.status != 200:
+                raise RuntimeError(f"{cache}/{key}.narinfo: HTTP {result.status}")
+            fields = dict(line.split(": ", 1) for line in result.read().decode().splitlines())
+        return int(fields["FileSize"])
     return None
 
 
@@ -81,11 +92,14 @@ def shells(base, names, downloads):
     print("shell paths nar_MiB cached_download_MiB missing timings_seconds(median[min,max])")
     for name, _, _ in refs:
         closure = all_paths[name]
-        compressed = [sizes.get(path) for path in closure]
+        if downloads:
+            compressed = [sizes[path] for path in closure]
+            cached = f"{sum(size or 0 for size in compressed) / 2**20:.1f} {compressed.count(None)}"
+        else:
+            cached = "- -"
         timings = " ".join(f"{statistics.median(ts):.3f}[{min(ts):.3f},{max(ts):.3f}]" for ts in zip(*results[name]))
         print(
-            f"{name} {len(closure)} {sum(info['narSize'] for info in closure.values()) / 2**20:.1f} "
-            f"{sum(size or 0 for size in compressed) / 2**20:.1f} {compressed.count(None)} {timings}"
+            f"{name} {len(closure)} {sum(info['narSize'] for info in closure.values()) / 2**20:.1f} {cached} {timings}"
         )
     print("Timing columns: eval wall, eval CPU, develop wall, develop CPU. Errors: 0.")
 
