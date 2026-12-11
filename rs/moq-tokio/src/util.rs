@@ -5,6 +5,7 @@ use std::path::PathBuf;
 pub(crate) type Watcher = notify::RecommendedWatcher;
 /// Without the `watch` feature files are read once, so there is no watch to hold.
 #[cfg(not(feature = "watch"))]
+#[derive(Debug)]
 pub(crate) struct Watcher;
 
 /// Call `changed` after one of `paths` changes, for as long as the returned [`Watcher`] lives.

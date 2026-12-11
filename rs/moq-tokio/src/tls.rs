@@ -9,7 +9,6 @@
 //! loaded from disk are hot reloaded for new handshakes; without it they are read once.
 //! [`Certificates`] reads the current served set back out.
 
-use crate::abort::AbortOnDrop;
 use crate::crypto;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -1358,8 +1357,7 @@ pub(crate) struct ListenDeprecated {
 impl Listen {
 	/// Load one served identity and client-auth policy, sharing reloads across listeners.
 	///
-	/// File-backed certificates reload on the caller's Tokio runtime, else the fallback,
-	/// which must outlive every listener using the result.
+	/// File-backed certificates reload on the file watcher's thread, so this needs no runtime.
 	pub fn load(&self) -> Result<Serve> {
 		self.refuse_deprecated()?;
 		let provider = crypto::provider();
@@ -2259,14 +2257,14 @@ mod tests {
 		);
 	}
 
-	/// Outside a runtime, file-backed certificates still reload, on the fallback runtime.
+	/// Outside a runtime, file-backed certificates still load and watch.
 	#[cfg(feature = "watch")]
 	#[test]
-	fn loading_outside_a_runtime_watches_on_the_fallback() {
+	fn loading_outside_a_runtime_watches() {
 		let dir = tempfile::tempdir().unwrap();
 		pem_identity(dir.path())
 			.load()
-			.expect("file-backed certificates reload on the fallback runtime");
+			.expect("file-backed certificates watch without a runtime");
 	}
 
 	/// A self-signed identity written as PEM files under `dir`.
@@ -2296,10 +2294,10 @@ mod tests {
 		}
 	}
 
-	/// Inside kio's simulator, file-backed certificates load once, with no watcher.
+	/// Inside kio's simulator, file-backed certificates load and watch without a runtime.
 	#[cfg(all(feature = "watch", feature = "test-support"))]
 	#[test]
-	fn loading_in_the_simulator_serves_the_fixtures_unwatched() {
+	fn loading_in_the_simulator_needs_no_runtime() {
 		let dir = tempfile::tempdir().unwrap();
 		let config = pem_identity(dir.path());
 		kio::clock::sim::run_seeded(1, async move {
@@ -2531,74 +2529,66 @@ mod tests {
 		assert_eq!(before, after);
 	}
 
-	/// Dropping the listener has to stop its reload watcher. The watcher parks in
-	/// `Files::changed` and never returns on its own, so without the abort it
-	/// keeps its task, an OS directory watch, and the certificate keys alive for the
-	/// rest of the process. The `Arc` is the observable half: while the task lives it
-	/// holds one, so a `Weak` that still upgrades is a watcher that never stopped.
+	/// The reload watcher never keeps the certificates alive: dropping the listener
+	/// releases them and stops the watcher, which would otherwise hold an OS directory
+	/// watch and the keys for the rest of the process.
 	#[cfg(feature = "watch")]
-	#[tokio::test]
-	async fn dropping_the_reload_guard_stops_the_watcher() {
-		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-		let params = rcgen::CertificateParams::new(vec!["file.invalid".to_string()])
-			.map(|mut params| {
-				params.serial_number = Some(1u64.into());
-				params
-			})
-			.unwrap();
-		let cert = params.self_signed(&key).unwrap();
-
+	#[test]
+	fn dropping_the_reload_guard_releases_the_certificates() {
 		// A dedicated directory, not `/tmp`: the watcher registers the parent, and
 		// `/tmp` is shared by every other tempfile in the process (and the host), so
 		// it is the first path to hit inotify's per-user cap.
 		let dir = tempfile::TempDir::new().unwrap();
-		let cert_path = dir.path().join("cert.pem");
-		let key_path = dir.path().join("key.pem");
-		std::fs::write(&cert_path, cert.pem()).unwrap();
-		std::fs::write(
-			&key_path,
-			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-		)
-		.unwrap();
-
-		// File-backed, so the watcher actually parks rather than returning early.
-		let config = Listen {
-			cert: vec![cert_path],
-			key: vec![key_path],
-			..Default::default()
-		};
-
+		let config = pem_identity(dir.path());
 		let certs = Arc::new(ServeCerts::new(crypto::provider()));
 		certs.load_certs(&config).unwrap();
 		let weak = Arc::downgrade(&certs);
 
-		if let Err(err) = crate::watch::Files::new(&config.cert) {
-			// The host is out of inotify watches; Reload::spawn would refuse startup and
-			// this test cannot observe the abort. CI still exercises the real path.
-			eprintln!("skipping dropping_the_reload_guard_stops_the_watcher: {err}");
-			return;
-		}
-
-		let reload = Reload::spawn(certs.clone(), config).unwrap();
-		// Let the task run far enough to be parked on the watcher, holding its Arc.
-		tokio::task::yield_now().await;
-
-		drop(certs);
-		assert!(
-			weak.upgrade().is_some(),
-			"the watcher should still hold the certificates"
-		);
-
-		drop(reload);
-
-		// The abort lands when the runtime next gets to the task, not on the drop.
-		for _ in 0..100 {
-			if weak.upgrade().is_none() {
+		let reload = match Reload::spawn(certs.clone(), config) {
+			Ok(reload) => reload,
+			Err(err) => {
+				// The host is out of inotify watches; startup would refuse, and this
+				// test cannot observe the release. CI still exercises the real path.
+				eprintln!("skipping dropping_the_reload_guard_releases_the_certificates: {err}");
 				return;
 			}
-			tokio::task::yield_now().await;
+		};
+		drop(certs);
+		assert!(weak.upgrade().is_none(), "the watcher must not hold the certificates");
+		drop(reload);
+	}
+
+	/// Rotating a file-backed pair on disk reaches the served certificates through the
+	/// real file watcher, with no reload called by hand.
+	#[cfg(feature = "watch")]
+	#[tokio::test]
+	async fn rotating_the_files_reloads_the_served_certificate() {
+		kio::clock::host_time(); // a real OS file watcher
+		let dir = tempfile::TempDir::new().unwrap();
+		let config = pem_identity(dir.path());
+		let serve = config.load().expect("file-backed certificates load");
+		let certificates = serve.certificates();
+		let before = certificates.fingerprints();
+
+		// Write the new pair beside the old one, then rename each into place, as
+		// cert-manager does. The first rename leaves a mismatched pair, which keeps
+		// serving the old one; the second completes the rotation.
+		let staged = dir.path().join("staged");
+		std::fs::create_dir(&staged).unwrap();
+		let next = pem_identity(&staged);
+		std::fs::rename(&next.key[0], &config.key[0]).unwrap();
+		std::fs::rename(&next.cert[0], &config.cert[0]).unwrap();
+
+		// A real OS watcher reports on its own thread, so wait on the host clock.
+		let start = kio::clock::now();
+		while certificates.fingerprints() == before {
+			assert!(
+				start.elapsed() < std::time::Duration::from_secs(30),
+				"the rotation was never reloaded"
+			);
+			kio::clock::sleep(std::time::Duration::from_millis(10)).await;
 		}
-		panic!("the watcher outlived the listener that spawned it");
+		assert_eq!(certificates.fingerprints(), serve.certificates().fingerprints());
 	}
 
 	/// Only one client certificate can go on the wire, so asking for two is a
@@ -3480,85 +3470,56 @@ impl rustls::server::ResolvesServerCert for ServeCerts {
 	}
 }
 
-// ── reload_certs ────────────────────────────────────────────────────
+// ── Reload ──────────────────────────────────────────────────────────
 
-/// Holds the certificate reload watcher for as long as the listener that spawned it.
+/// Holds the certificate reload watcher for as long as the listener that started it.
 ///
-/// The watcher parks in `watch::Files::changed` and never returns on
-/// its own, so a listener that goes away without this leaves the task, the keys it
-/// holds, and an OS directory watch behind. An embedder that builds listeners
-/// repeatedly in one process would accumulate all three.
+/// Reacting to the filesystem means cert-manager, Kubernetes secret mounts, and
+/// `mv`-into-place rotate certs with no external signal. The reload runs on the
+/// watcher's own thread, like the client-side reloads, so it needs no runtime.
 #[derive(Debug)]
 pub(crate) struct Reload {
 	/// Named for the drop alone: nothing reads it, and losing it stops the watcher.
-	/// `None` when nothing is on disk to watch, which needs no runtime.
-	_task: Option<AbortOnDrop>,
+	/// `None` when nothing is on disk to watch.
+	_watcher: Option<crate::util::Watcher>,
 }
 
 impl Reload {
 	/// Start watching the file-backed pairs in `config`, if it has any.
 	///
-	/// The watch is registered here rather than inside the task, so it covers the
-	/// listener from the moment this returns. Registering it in the spawned future
-	/// would leave a window between the listener going live and its first poll, and a
-	/// rotation landing in that window would go unseen until the next unrelated change.
-	///
-	/// The returned guard stops the watcher if listener construction fails.
-	///
-	/// The task runs on the caller's Tokio runtime, else the fallback, which must
-	/// outlive the listeners: a reload watcher that dies with a temporary runtime
-	/// would stop rotation silently.
-	#[cfg(feature = "watch")]
+	/// The watch is registered before this returns, so it covers the listener from
+	/// the moment it goes live. The watcher holds only a weak reference, so it never
+	/// keeps the certificates alive after the listener is gone.
 	pub(crate) fn spawn(certs: Arc<ServeCerts>, config: Listen) -> Result<Self> {
 		let paths: Vec<PathBuf> = config.cert.iter().chain(config.key.iter()).cloned().collect();
 		if paths.is_empty() {
-			return Ok(Self { _task: None });
+			return Ok(Self { _watcher: None });
 		}
-		// A filesystem watcher wakes from its own thread, at moments no seed replays, so
-		// the simulator serves the fixtures as loaded.
-		#[cfg(feature = "test-support")]
-		if kio::clock::sim::is_running() {
-			return Ok(Self { _task: None });
-		}
-		let watcher = crate::watch::Files::watch(&paths).map_err(|err| Error::Watch(err.to_string()))?;
+		let weak = Arc::downgrade(&certs);
+		let reload = config.clone();
+		let watcher = crate::util::watch(&paths, move || {
+			let Some(certs) = weak.upgrade() else { return };
+			tracing::info!("reloading server certificates");
+			if let Err(err) = certs.load_certs(&reload) {
+				tracing::warn!(%err, "failed to reload server certificates");
+			}
+		})
+		.map_err(Error::Watch)?;
 
 		// The certificates were loaded before the watch existed, so anything that
 		// landed in between produced no event and would sit unseen until the next
 		// unrelated change. Read once more now that nothing further can be missed.
-		if let Err(err) = certs.load_certs(&config) {
+		if cfg!(feature = "watch")
+			&& let Err(err) = certs.load_certs(&config)
+		{
 			// The previously loaded set is still being served, so this is not fatal:
 			// a rotation caught mid-write reloads again on the event it will emit.
 			tracing::warn!(%err, "failed to re-read server certificates after watching");
 		}
 
 		Ok(Self {
-			_task: Some(AbortOnDrop::new(crate::runtime::spawn(reload_certs(
-				watcher, certs, config,
-			)))),
+			_watcher: Some(watcher),
 		})
-	}
-
-	/// Without the `watch` feature the certificates are read once, so there is nothing to hold.
-	#[cfg(not(feature = "watch"))]
-	pub(crate) fn spawn(_certs: Arc<ServeCerts>, _config: Listen) -> Result<Self> {
-		Ok(Self { _task: None })
-	}
-}
-
-/// Reload the certificates every time `watcher` reports a change.
-///
-/// Reacting to the filesystem means cert-manager, Kubernetes secret mounts, and
-/// `mv`-into-place rotate certs with no external signal. [`Reload::spawn`] owns
-/// registering the watch and is the only caller.
-#[cfg(feature = "watch")]
-async fn reload_certs(mut watcher: crate::watch::Files, certs: Arc<ServeCerts>, tls_config: Listen) {
-	loop {
-		watcher.changed().await;
-		tracing::info!("reloading server certificates");
-
-		if let Err(err) = certs.load_certs(&tls_config) {
-			tracing::warn!(%err, "failed to reload server certificates");
-		}
 	}
 }
 
