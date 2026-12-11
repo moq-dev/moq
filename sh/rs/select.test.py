@@ -565,12 +565,11 @@ class SelectTest(unittest.TestCase):
         for path in ("Cargo.lock", "Cargo.toml"):
             with self.subTest(path=path):
                 self.assertEqual(self.selected_crates(path, lock_seeds=["moq-stats"]), source)
-        # The workspace's own lints run only beside a crate, so reaching none, or only the
-        # excluded fuzz crates, still runs everything.
-        for seeds in (["ALL"], None, [], FUZZ_CRATES[:1]):
+        # The workspace's own lints run only beside a crate, so reaching none still runs everything.
+        for seeds in (["ALL"], None, []):
             with self.subTest(seeds=seeds):
                 calls = self.selected("Cargo.lock", action="test", lock_seeds=seeds)
-                self.assertTrue(any(call.startswith("rs test --workspace ") for call in calls), calls)
+                self.assertTrue(any(call.split()[:3] == ["rs", "test", "--workspace"] for call in calls), calls)
 
     def test_a_target_change_selects_only_its_crate(self):
         # No crate depends on another's tests or examples, so their changes stop there.

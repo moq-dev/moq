@@ -33,8 +33,8 @@ select_packages() {
     # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
     # diffed from (sh/dispatch.sh sets it). Without one, every crate.
     # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
-    # beside a crate, so a root manifest or lockfile change that selects none,
-    # such as a bump only the fuzz crates use, still selects every crate.
+    # beside a crate, so a root manifest or lockfile change that selects none
+    # still selects every crate.
     local lock_seeds='' lockfile=''
     if grep -qxE 'Cargo\.(toml|lock)' "$list"; then
         lockfile=1
