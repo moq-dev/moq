@@ -62,7 +62,7 @@ else
 
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
-    if grep -qE '^(justfile|sh/(dispatch|changed|kvm)\.sh|sh/local\.(sh|ts))$' "$changed"; then
+    if grep -qE '^(justfile|sh/(dispatch|changed)\.sh|sh/local\.(sh|ts))$' "$changed"; then
         echo "$action: root orchestration changed; running everything." >&2
         all=1
     fi
@@ -537,34 +537,9 @@ step() {
         check:drill) run just test drill-sensitivity --apply-only ;;
         check:obs_compile) run just obs compile ;;
         check:flake)
-            if [[ -z "${CI_STRICT:-}" && "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]]; then
-                # Repart creates its namespace as a Nix builder, whose policy can
-                # differ from this shell's. A fresh name prevents cached success.
-                read -r nonce </proc/sys/kernel/random/uuid
-                if ! run bash sh/local.sh nix build --impure --file nix/runner/userns-probe.nix \
-                    --argstr nonce "$nonce" --no-link --builders '' --max-jobs 1 --print-build-logs >"$logs/flake.probe" 2>&1; then
-                    mapfile -t result <"$logs/flake.probe"
-                    printf '%s\n' "${result[@]}" >&2
-                    [[ "${result[*]}" == *MOQ_USERNS_UNAVAILABLE* ]] || return 1
-                    echo "$action: skipping flake; the local Nix builder cannot create user namespaces" >&2
-                    return 77
-                fi
-            fi
-            # Without KVM, QEMU falls back to emulation and the VM tests time
-            # out long after. Refuse rather than skip, so a local gate never
-            # reads as passing without them.
-            if [[ "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]] && ! run bash sh/kvm.sh; then
-                echo "$action: flake's NixOS VM tests need KVM, but /dev/kvm is missing; run them on a KVM host, as CI does" >&2
-                return 1
-            fi
-            # 77 marks the probe's skip, so the check's own 77 is a failure.
-            # Full build logs name a failing VM subtest; Nix otherwise keeps
-            # only the last 25 lines, which are QEMU's cleanup.
-            run bash sh/local.sh nix flake check --print-build-logs || {
-                local status=$?
-                [[ -n "${CI_STRICT:-}" ]] || ((status != 77)) || status=1
-                return "$status"
-            }
+            # Full build logs name a failing check; Nix otherwise keeps only
+            # the last 25 lines.
+            run bash sh/local.sh nix flake check --print-build-logs
             ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome)
@@ -604,7 +579,8 @@ step() {
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
         test:js) run just js test-changed "$js_list" ;;
-        test:py) run just py test ;;
+        # A check's own build already installed the test features.
+        test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;
@@ -802,11 +778,6 @@ run_lane() {
             status=$?
             set -e
             ! github || echo "::endgroup::"
-            if ((status == 77)) && [[ "$module" == flake && -z "${CI_STRICT:-}" ]]; then
-                record skipped
-                current=
-                break
-            fi
             if ((status)); then
                 [[ -z "$memo_dir" || ! -v "memo[$module]" ]] || rm -f "$memo_dir/$phase-$module"
                 record failed
