@@ -789,6 +789,12 @@ impl Scrape {
 				|c| c.broadcasts_ended,
 			),
 		] {
+			// Private media collection does not maintain per-session broadcast
+			// viewer identity. Suppress those series rather than projecting zero.
+			if self.stats.is_private_media() && matches!(name, "moq_relay_viewers_opened" | "moq_relay_viewers_closed")
+			{
+				continue;
+			}
 			let rows = traffic
 				.iter()
 				.map(|(tier, role, totals)| ([("tier", tier.as_str()), ("role", role.as_str())], field(totals)));
@@ -1289,6 +1295,14 @@ mod tests {
 		uring: &[UringWorker],
 	) -> String {
 		Scrape::new(stats.clone(), listeners, uring).render()
+	}
+
+	#[test]
+	fn private_media_omits_unmeasured_viewer_series() {
+		let private = moq_net::stats::Registry::private_media();
+		let body = render_metrics(&private.snapshot(), &[], &[]);
+		assert!(!body.contains("moq_relay_viewers_opened"));
+		assert!(!body.contains("moq_relay_viewers_closed"));
 	}
 
 	#[test]
