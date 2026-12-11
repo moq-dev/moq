@@ -503,8 +503,8 @@ mod tests {
 		assert!(stats.ready());
 	}
 
-	#[test]
-	fn json_readiness_waits_for_each_target_and_survives_later_loss() {
+	#[tokio::test(start_paused = true)]
+	async fn json_readiness_waits_for_each_target_and_survives_later_loss() {
 		let stats = Stats::new(Targets {
 			connections: 1,
 			broadcasts: 1,
@@ -575,8 +575,8 @@ mod tests {
 		assert!(result.is_err(), "report must surface the output failure");
 	}
 
-	#[test]
-	fn latency_reports_percentiles_and_clock_skew() {
+	#[tokio::test(start_paused = true)]
+	async fn latency_reports_percentiles_and_clock_skew() {
 		let latency = Latency::default();
 		for value in 1..=100 {
 			latency.observe(1_000, 1_000 + value);
@@ -595,8 +595,8 @@ mod tests {
 	/// A ramp of slow first groups must stay in the cumulative percentiles and
 	/// drop out of the next interval. The interval's own sample count is the
 	/// delta, not `latency_samples`.
-	#[test]
-	fn interval_delta_drops_the_ramp() {
+	#[tokio::test(start_paused = true)]
+	async fn interval_delta_drops_the_ramp() {
 		let stats = Stats::default();
 		for _ in 0..10 {
 			stats.latency.observe(0, 500);
@@ -666,8 +666,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn quiet_interval_omits_percentiles() {
+	#[tokio::test(start_paused = true)]
+	async fn quiet_interval_omits_percentiles() {
 		let stats = Stats::default();
 		stats.latency.observe(0, 4);
 		let first = Snapshot::take(&stats);
@@ -695,8 +695,8 @@ mod tests {
 
 	/// The overflow bucket is one value for interval max. Cumulative max still
 	/// keeps the exact sample, including one past 60 seconds.
-	#[test]
-	fn interval_max_saturates_at_the_overflow_bucket() {
+	#[tokio::test(start_paused = true)]
+	async fn interval_max_saturates_at_the_overflow_bucket() {
 		let latency = Latency::default();
 		latency.observe(0, 70_000);
 		let slow = latency.snapshot();
@@ -715,8 +715,8 @@ mod tests {
 		assert_eq!(interval.latency_interval_p50_ms, Some(2));
 	}
 
-	#[test]
-	fn report_bounds_belong_to_captured_samples() {
+	#[tokio::test(start_paused = true)]
+	async fn report_bounds_belong_to_captured_samples() {
 		let stats = Stats::default();
 		let mut previous = Snapshot::take(&stats);
 		previous.captured_at = Wall::UNIX_EPOCH + Duration::from_millis(1_000);
@@ -741,8 +741,8 @@ mod tests {
 
 	/// An observation whose clock read precedes a capture but whose update follows
 	/// it lands in the next interval and keeps its measured latency.
-	#[test]
-	fn observation_racing_a_capture_keeps_its_latency() {
+	#[tokio::test(start_paused = true)]
+	async fn observation_racing_a_capture_keeps_its_latency() {
 		let latency = Latency::default();
 		let first = latency.snapshot();
 		let captured_ms = first

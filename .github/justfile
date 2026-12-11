@@ -113,6 +113,7 @@ test:
     slot; run python3 sh/gh/test-inventory.test.py & pids+=($!)
     slot; run bun test ./sh/gh/remeasure.test.ts & pids+=($!)
     slot; run bun test ./sh/gh/setup.test.ts & pids+=($!)
+    slot; run bun test ./sh/gh/cache.test.ts & pids+=($!)
     slot; run bun sh/gh/queue.test.ts & pids+=($!)
     slot; run python3 sh/gh/install-formula.test.py & pids+=($!)
     slot; run sh/gh/release.test.sh & pids+=($!)
