@@ -35,8 +35,9 @@ esac
 
 # A host toolchain fails deep in a build instead: its gcc keeps the
 # _FORTIFY_SOURCE the dev shell disables, which breaks jemalloc's -Werror
-# configure probes. This flake's dev shell sets IN_MOQ_DEV_SHELL. Windows has no
-# Nix, so it always runs on the host.
+# configure probes. Only this flake's default dev shell sets IN_MOQ_DEV_SHELL,
+# since a narrow one lacks other modules' tools. Windows has no Nix, so it
+# always runs on the host.
 if [[ -z "$query" && -z "${IN_MOQ_DEV_SHELL:-}" && -z "${ALLOW_HOST_TOOLCHAIN:-}" && "$OSTYPE" != msys && "$OSTYPE" != cygwin ]]; then
     echo "error: run inside the Nix dev shell ('nix develop' or direnv) so tools match CI" >&2
     echo "       or set ALLOW_HOST_TOOLCHAIN=1 to use the host toolchain anyway" >&2

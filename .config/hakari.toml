@@ -25,4 +25,13 @@ platforms = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-pc-win
 workspace-members = ["kio-macros"]
 # Keep native media dependencies out of unrelated test builds. Final excludes
 # preserve feature unification for their other dependencies.
-third-party = [{ name = "pipewire" }, { name = "libspa" }, { name = "clang-sys" }, { name = "gstreamer" }, { name = "gstreamer-sys" }]
+third-party = [
+    { name = "pipewire" },
+    { name = "libspa" },
+    { name = "clang-sys" },
+    { name = "gstreamer" },
+    { name = "gstreamer-sys" },
+    # Storage consumers declare the backends they need. The full workspace
+    # already unifies them through moq-cli; unrelated tests need none.
+    { name = "object_store" },
+]
