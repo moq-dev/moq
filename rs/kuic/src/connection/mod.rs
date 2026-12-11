@@ -4370,9 +4370,9 @@ impl<R: Route> Conn<R> {
 		// has a request to resend
 		if ack_eliciting
 			&& mem::replace(&mut space.pending.ack_frequency, false)
-			&& let Some(request) = self
-				.ack_frequency
-				.request(&p.data, self.config.ack_frequency.as_ref(), &self.peer_params)
+			&& let Some(request) =
+				self.ack_frequency
+					.request(&p.data, self.config.ack_frequency.as_ref(), &self.peer_params)
 		{
 			let sequence_number = self.ack_frequency.next_sequence_number();
 			trace!(?request, "ACK_FREQUENCY");

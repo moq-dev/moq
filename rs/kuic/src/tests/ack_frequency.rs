@@ -154,7 +154,10 @@ fn run(workload: Workload) -> Measured {
 	};
 	let total = match workload.source {
 		Source::Bulk { bytes } => {
-			let id = pair.client_streams(client_ch).open(Dir::Uni, Default::default()).unwrap();
+			let id = pair
+				.client_streams(client_ch)
+				.open(Dir::Uni, Default::default())
+				.unwrap();
 			written.insert(id, (start, bytes));
 			backlog.push((id, vec![0; bytes]));
 			1
@@ -355,13 +358,18 @@ fn video(bdps: u32) -> Workload {
 	}
 }
 
-/// Video egress, application-limited below the path's rate, sends at most half the ACKs it did,
-/// with no frame later
+/// Video egress whose keyframes fill the path's queue leaves Startup and draws at most half the
+/// ACKs it did, with no more late frames and its p99 within the 25 ms an ACK may now wait
 #[test]
 fn video_halves_acks() {
 	for trial in compare("video", video(4), 1..=1) {
 		let (a, b) = (&trial.adaptive, &trial.baseline);
-		assert!(a.received * 2 <= b.received, "{} ACK packets, {} before", a.received, b.received);
+		assert!(
+			a.received * 2 <= b.received,
+			"{} ACK packets, {} before",
+			a.received,
+			b.received
+		);
 		assert!(a.late <= b.late, "{} late frames, {} before", a.late, b.late);
 		assert!(
 			a.percentile(0.99) <= b.percentile(0.99) + Duration::from_millis(25),
@@ -391,7 +399,8 @@ fn sparse_audio_never_doubles_acks() {
 	}
 }
 
-/// A bulk upload into a bufferbloated queue finishes as soon, on a fraction of the ACKs
+/// A bulk upload into a bufferbloated queue finishes within a round trip as soon, on a fraction of
+/// the ACKs
 #[test]
 fn bulk_keeps_its_rate() {
 	let workload = Workload {
@@ -400,9 +409,14 @@ fn bulk_keeps_its_rate() {
 	};
 	for trial in compare("bulk", workload, 1..=1) {
 		let (a, b) = (&trial.adaptive, &trial.baseline);
-		assert!(a.received * 2 <= b.received, "{} ACK packets, {} before", a.received, b.received);
 		assert!(
-			a.elapsed.as_secs_f64() <= b.elapsed.as_secs_f64() * 1.05,
+			a.received * 2 <= b.received,
+			"{} ACK packets, {} before",
+			a.received,
+			b.received
+		);
+		assert!(
+			a.elapsed <= b.elapsed + 2 * workload.latency,
 			"took {:?}, {:?} before",
 			a.elapsed,
 			b.elapsed
