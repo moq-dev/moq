@@ -239,24 +239,24 @@ class ArchLintTest(unittest.TestCase):
         self.assertEqual(
             errors,
             [
-                "error: moq-relay: dev-dependency `kio-macros` (^0.0.0) must be path-only "
-                "(drop `workspace = true` / `version` so `cargo publish` strips it)"
+                "error: rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must be path-only "
+                "(drop `workspace = true` so `cargo publish` strips it)"
             ],
         )
 
-        # Inline version + path on a publishable crate is rejected by the same rule, without
-        # asking the author to switch to `{ workspace = true }`.
-        inline = BASE["rs/moq-relay/Cargo.toml"] + (
-            '[dev-dependencies]\nkio-macros = { version = "0.0.0", path = "../kio/macros" }\n'
-        )
-        errors = self.run_arch(base | {"rs/moq-relay/Cargo.toml": inline})
-        self.assertEqual(
-            errors,
-            [
-                "error: moq-relay: dev-dependency `kio-macros` (^0.0.0) must be path-only "
-                "(drop `workspace = true` / `version` so `cargo publish` strips it)"
-            ],
-        )
+        # Inline version + path (including wildcard `*`) on a publishable crate is rejected.
+        for ver in ("0.0.0", "*"):
+            inline = BASE["rs/moq-relay/Cargo.toml"] + (
+                f'[dev-dependencies]\nkio-macros = {{ version = "{ver}", path = "../kio/macros" }}\n'
+            )
+            errors = self.run_arch(base | {"rs/moq-relay/Cargo.toml": inline})
+            self.assertEqual(
+                errors,
+                [
+                    "error: rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must be path-only "
+                    "(drop `version` so `cargo publish` strips it)"
+                ],
+            )
 
         # Target-specific dev-dependencies are checked too.
         target_dev = BASE["rs/moq-relay/Cargo.toml"] + (
@@ -266,10 +266,33 @@ class ArchLintTest(unittest.TestCase):
         self.assertEqual(
             errors,
             [
-                "error: moq-relay: dev-dependency `kio-macros` (^0.0.0) must be path-only "
-                "(drop `workspace = true` / `version` so `cargo publish` strips it)"
+                "error: rs/moq-relay/Cargo.toml: [target.'cfg(unix)'.dev-dependencies] `kio-macros` "
+                "must be path-only (drop `workspace = true` so `cargo publish` strips it)"
             ],
         )
+
+        # A registry-only dev-dependency on a workspace member is rejected too (cannot run offline
+        # through `cargo generate-lockfile`, so call `workspace_inheritance` directly).
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("arch", ROOT / "sh/rs/arch.py")
+        assert spec and spec.loader
+        arch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(arch)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text(base["Cargo.toml"])
+            manifest = root / "rs/moq-relay/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(BASE["rs/moq-relay/Cargo.toml"] + '[dev-dependencies]\nkio-macros = "0.0.0"\n')
+            errors = arch.workspace_inheritance(root, [(manifest, True)])
+            self.assertEqual(
+                errors,
+                [
+                    "rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must be path-only "
+                    '(use `path = "..."` without `version` so `cargo publish` strips it)'
+                ],
+            )
 
         # Unpublished crates are exempt because they are never published to crates.io.
         unpub = package("moq-unpub", "publish = false\n[dev-dependencies]\nkio-macros = { workspace = true }\n")
