@@ -2265,8 +2265,8 @@ enum Part {
 impl Part {
 	/// Which counter bytes of this part counted under `flags` fall in, for a track whose session
 	/// has a budget when `bounded`: a live edge's fixed bytes and a whole one's content are
-	/// pinned (unless a flight refills what it sheds), as are a consumer's pin and a budgeted floor, then an unbudgeted floor and a
-	/// fill's hold, in that order. The pin budget counts pinned bytes apart (see
+	/// pinned (unless a flight refills what it sheds), as are a consumer's pin and a budgeted
+	/// floor, then an unbudgeted floor and a fill's hold, in that order. The pin budget counts pinned bytes apart (see
 	/// [`Pool::count_pins`]).
 	fn class(self, flags: u64, bounded: bool) -> Class {
 		let edge = match self {

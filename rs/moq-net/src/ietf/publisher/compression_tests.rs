@@ -561,7 +561,10 @@ async fn a_shed_timed_group_ends_past_its_last_tied_id() {
 			GroupSlice::default(),
 		);
 		let waiter = kio::Waiter::noop();
-		assert!(serve.poll_serve(&waiter).is_pending(), "{version}: the group is still open");
+		assert!(
+			serve.poll_serve(&waiter).is_pending(),
+			"{version}: the group is still open"
+		);
 		pool.resize(0);
 		let consumer = group.consume();
 		assert!(
