@@ -56,6 +56,9 @@
 //! resident viewer keeps live, subscribes to every one in one burst, and reads each track's
 //! first snapshot; the session stays held until after the call, so `retained_bytes` per item
 //! is the heap one subscribed track costs.
+//! Both grant stream credit without limit, so they measure software cost: each lite-07
+//! subscription holds a bidi stream, and a production endpoint's 10,000-stream grant
+//! (`moq_tokio::quic::DEFAULT_MAX_STREAMS`) stalls a 10,000-track session's last subscribe.
 //!
 //! `session_idle` times one second of idle viewer sessions, swept over sessions.
 //! Sweep held consumers per session too: only held consumers request PROBE or transport estimates.
@@ -2485,8 +2488,8 @@ const DENSE_VERSION: &str = "moq-lite-07";
 /// Tracks per broadcast in the high stream-count sweeps, about what a stats broadcast holds.
 const DENSE_TRACKS: usize = 25;
 
-/// Distinct snapshots a dense track cycles through by group start, so a crossed, stale, or
-/// corrupt delivery fails.
+/// Distinct snapshots the dense tracks cycle through, picked by track and group start, so a
+/// crossed, stale, or corrupt delivery fails.
 const SNAPSHOTS: usize = 16;
 
 /// `moq-json` snapshot frames: with deltas off, each frame is the whole value as JSON, here a
@@ -2516,19 +2519,22 @@ fn snapshots() -> Vec<Bytes> {
 		.collect()
 }
 
-/// Write the next single-frame group on `track`, carrying the snapshot its start picks.
-fn write_snapshot(track: &track::Producer, snapshots: &[Bytes]) {
-	let key = track.largest().map_or(0, |largest| largest.group + 1);
-	append_next(track, &snapshots[key as usize % SNAPSHOTS])
-		.finish()
-		.unwrap();
+/// The snapshot track `index` carries in the group starting at `start`.
+fn snapshot(snapshots: &[Bytes], index: usize, start: u64) -> &Bytes {
+	&snapshots[(index + start as usize) % SNAPSHOTS]
 }
 
-/// Read the next group on `subscriber`, asserting it holds exactly the snapshot its start picks.
-async fn read_snapshot(subscriber: &mut track::Subscriber, snapshots: &[Bytes]) {
+/// Write the next single-frame group on track `index`, carrying the snapshot it picks.
+fn write_snapshot(track: &track::Producer, index: usize, snapshots: &[Bytes]) {
+	let start = track.largest().map_or(0, |largest| largest.group + 1);
+	append_next(track, snapshot(snapshots, index, start)).finish().unwrap();
+}
+
+/// Read the next group of track `index`, asserting it holds exactly the snapshot it picks.
+async fn read_snapshot(subscriber: &mut track::Subscriber, index: usize, snapshots: &[Bytes]) {
 	let mut group = subscriber.recv_group().await.unwrap().expect("track ended");
 	let frame = group.read_frame().await.unwrap().expect("a snapshot frame");
-	assert_eq!(frame.payload, snapshots[group.start as usize % SNAPSHOTS]);
+	assert_eq!(&frame.payload, snapshot(snapshots, index, group.start));
 	assert!(
 		group.read_frame().await.unwrap().is_none(),
 		"one frame per snapshot group"
@@ -2577,7 +2583,7 @@ impl<B: Backend> Dense<B> {
 					.broadcast()
 					.create_track(name.as_str(), timed().with_compression(compression))
 					.unwrap();
-				write_snapshot(&track, &snapshots);
+				write_snapshot(&track, producers.len(), &snapshots);
 				producers.push(track);
 			}
 			paths.push(path(broadcast));
@@ -2611,11 +2617,10 @@ impl<B: Backend> Dense<B> {
 		viewer
 	}
 
-	/// Expire every cached group older than the window, outside timing.
-	fn tick<'a>(&mut self, viewers: impl IntoIterator<Item = &'a Viewer>) {
+	/// Expire every cached group older than the window, `viewer`'s included, outside timing.
+	fn tick(&mut self, viewer: &Viewer) {
 		self.cache_now = self.cache_now.saturating_add(cache::DEFAULT_EXPIRY);
-		let viewers = viewers.into_iter().map(|viewer| &viewer.pool);
-		for pool in self.cluster.pools.iter().chain(viewers) {
+		for pool in self.cluster.pools.iter().chain([&viewer.pool]) {
 			pool.poll(self.cache_now, &kio::Waiter::noop());
 		}
 	}
@@ -2682,10 +2687,10 @@ impl<B: Backend> SparseRoom<B> {
 		let total = self.dense.tracks.len();
 		let turn = || (0..self.updated).map(|i| (self.next + i) % total);
 		for track in turn() {
-			write_snapshot(&self.dense.tracks[track], &self.dense.snapshots);
+			write_snapshot(&self.dense.tracks[track], track, &self.dense.snapshots);
 		}
 		for track in turn() {
-			read_snapshot(&mut self.viewer.subscribers[track], &self.dense.snapshots).await;
+			read_snapshot(&mut self.viewer.subscribers[track], track, &self.dense.snapshots).await;
 		}
 		self.next = (self.next + self.updated) % total;
 	}
@@ -2695,8 +2700,8 @@ pub(crate) fn sparse<B: Backend>(case: Sparse) -> Running<SparseRoom<B>> {
 	Running::retired(runtime(), async move {
 		let mut dense = Dense::<B>::new(case.tracks, case.compress).await;
 		let mut viewer = dense.viewer().await;
-		for (subscriber, _) in viewer.subscribers.iter_mut().zip(&dense.tracks) {
-			read_snapshot(subscriber, &dense.snapshots).await;
+		for (index, subscriber) in viewer.subscribers.iter_mut().enumerate() {
+			read_snapshot(subscriber, index, &dense.snapshots).await;
 		}
 		SparseRoom {
 			dense,
@@ -2710,7 +2715,7 @@ pub(crate) fn sparse<B: Backend>(case: Sparse) -> Running<SparseRoom<B>> {
 pub(crate) fn sparse_tick<B: Backend>(room: &mut Running<SparseRoom<B>>) {
 	let (runtime, room) = room.parts();
 	let _context = runtime.enter();
-	room.dense.tick([&room.viewer]);
+	room.dense.tick(&room.viewer);
 }
 
 pub(crate) fn sparse_round<B: Backend>(room: &mut Running<SparseRoom<B>>) {
@@ -2754,8 +2759,8 @@ pub(crate) fn storming<B: Backend>(case: Storm) -> Running<Storming<B>> {
 	Running::retired(runtime(), async move {
 		let mut dense = Dense::<B>::new(case.tracks, false).await;
 		let mut resident = dense.viewer().await;
-		for subscriber in &mut resident.subscribers {
-			read_snapshot(subscriber, &dense.snapshots).await;
+		for (index, subscriber) in resident.subscribers.iter_mut().enumerate() {
+			read_snapshot(subscriber, index, &dense.snapshots).await;
 		}
 		Storming {
 			dense,
@@ -2789,7 +2794,8 @@ pub(crate) fn storm<B: Backend>(fixture: &mut Running<Storming<B>>) {
 			viewer
 				.subscribers
 				.iter_mut()
-				.map(|subscriber| read_snapshot(subscriber, &dense.snapshots)),
+				.enumerate()
+				.map(|(index, subscriber)| read_snapshot(subscriber, index, &dense.snapshots)),
 		)
 		.await;
 		viewer
@@ -2797,7 +2803,8 @@ pub(crate) fn storm<B: Backend>(fixture: &mut Running<Storming<B>>) {
 	fixture.joined = Some(viewer);
 }
 
-/// Teardown is a leaving session's cost, and expiry the cache's, neither a storm's.
+/// Teardown is a leaving session's cost, not a storm's. A storm writes nothing, so no
+/// history builds up between calls to expire.
 pub(crate) fn unstorm<B: Backend>(fixture: &mut Running<Storming<B>>) {
 	let (runtime, fixture) = fixture.parts();
 	let joined = fixture.joined.take();
@@ -2805,8 +2812,6 @@ pub(crate) fn unstorm<B: Backend>(fixture: &mut Running<Storming<B>>) {
 		drop(joined);
 		tokio::task::yield_now().await;
 	});
-	let _context = runtime.enter();
-	fixture.dense.tick([]);
 }
 
 /// Stamp the scenarios both the model and the relay run as benchmarks on `$backend`, a
