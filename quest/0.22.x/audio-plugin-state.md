@@ -20,6 +20,11 @@ the filter chain lands with default parameters only, and plugin state plus an
 out-of-process editor window follow here (rejected: an opaque `Plugin::state`
 blob in that PR without an editor, since nothing in the studio could make one).
 
+Decided 2026-12-11 (maintainer, /quest-run): index methods on `Chain`:
+`Chain::editor(index) -> Editor` (a handle that closes the window on drop) and
+`Chain::state(index) -> Result<plugin::State, Error>`, mirroring the per-index
+`Chain::status()` (rejected: a per-plugin handle returned by `Chain::set`).
+
 Implementation guidance:
 
 - **State**: CLAP through the `state` extension (`save`/`load` on the main
@@ -47,11 +52,4 @@ Implementation guidance:
 
 Public API: additive in `moq_audio::filter` (`Plugin` is `#[non_exhaustive]`).
 Wire: none. moq-ffi does not expose capture, so no binding mirrors it.
-
-## Waiting
-
-- Maintainer: How should the app read a plugin's state and open its editor? The chain is a cheap-to-clone handle configured with `Chain::set(Vec<Filter>)`; plugins run in host processes the chain's runner owns.
-  - Methods on `Chain` addressed by the filter's index, `Chain::editor(index) -> Editor` (a handle that closes the window on drop) and `Chain::state(index) -> Result<plugin::State, Error>` (Recommended) - mirrors `Chain::status()`, which is already per index, and needs no new handle type per filter
-  - A per-plugin handle returned when the chain is set, carrying `editor()` and `state()` - addresses the plugin directly rather than by position, but changes `Chain::set`'s return type for every filter kind
-- moq-dev/moq: [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026) (the filter chain and plugin host) merges; check with `gh pr view 11026 --json state`
 
