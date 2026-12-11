@@ -298,8 +298,6 @@ class SelectionTest(unittest.TestCase):
     def test_tests_do_not_build_unselected_packages(self):
         calls = self.calls(["doc/index.md"], "test")
         self.assertEqual(calls[1:], [["bun", "run", "test", "doc"]])
-        # Only a change to the selector's own tooling, which selects everything, tests it.
-        self.assertIn(["python3", "sh/js/playwright.test.py"], self.calls(None, "test"))
 
     def test_owned_package_without_scripts_keeps_harness_check(self):
         self.packages["doc"].pop("scripts")

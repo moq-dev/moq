@@ -118,7 +118,8 @@ run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
 
 # The doc site renders every published package's API from its sources through moq-doc-api, a
 # dev-dependency chain a package's digest leaves out, and Sphinx reads py/, so it caches as one
-# task over the dispatcher's whole js scope.
+# task over the dispatcher's whole js scope, plus the Python project and Bun patches the site build
+# reads (sh/js/workspace.py's SITE_INPUTS).
 [tests.js-doc]
 tier = "pr"
 paths = [
@@ -137,6 +138,9 @@ paths = [
     "package.json",
     "bun.lock",
     "biome.jsonc",
+    "pyproject.toml",
+    "uv.lock",
+    "patches/",
 ]
 run = """
 python3 sh/js/workspace.py check --units moq-doc
@@ -220,32 +224,10 @@ tier = "pr"
 paths = ["justfile", "**/justfile", "**/.gitignore", "sh/ls-files.sh"]
 run = "sh/ls-files.sh justfile '*/justfile' | xargs -0 -r -n1 just --fmt --check --justfile"
 
-# Every repository tooling test (`just gh test`), over the dispatcher's tooling scope. A diff that
-# sh/gh/tooling-tests.py narrows to a few tests runs those directly instead.
+# Every repository tooling test (`just gh test`). Every file is an input: sh/quest-tasks.test.py
+# reads every tracked file and sh/js/workspace.test.py the real JS tree, so a narrower digest could
+# replay a stale pass. A diff that sh/gh/tooling-tests.py narrows to a few tests runs those
+# directly instead.
 [tests.tooling]
 tier = "pr"
-paths = [
-    "quest.toml",
-    "sh/",
-    "bench/",
-    "test/smoke/",
-    "packaging/",
-    ".github/",
-    ".cargo/",
-    ".config/hakari.toml",
-    ".release-plz.toml",
-    "Cargo.toml",
-    "Cargo.lock",
-    "rs/*/Cargo.toml",
-    "rs/*/verify/",
-    "rs/moq-ffi/build.sh",
-    "go/wrapper/",
-    "infra/maven/",
-    "js/common/coverage-symbols.ts",
-    "js/*/bench/",
-    "js/*/package.json",
-    "package.json",
-    "bun.lock",
-    "**/justfile",
-]
 run = "just gh test --all"

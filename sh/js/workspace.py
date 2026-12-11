@@ -294,11 +294,7 @@ def run(action, plan):
 
     command("uv", "run", "--no-project", "python", str(ROOT / "sh/js/install.py"), "frozen")
     if action == "test":
-        # The selector's own tooling is unowned, so a change to it selects every package.
-        parallel(
-            *([lambda: command("python3", "sh/js/playwright.test.py")] if plan["all"] else []),
-            lambda: scripts("test"),
-        )
+        scripts("test")
         return
     if action == "build":
         scripts("build")
