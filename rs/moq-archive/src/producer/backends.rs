@@ -244,6 +244,33 @@ async fn recordings_are_byte_identical_on_every_backend() {
 	assert!(!requests.iter().any(|request| request.conditional));
 }
 
+/// A refreshing recording overwrites `.info` with plain PUTs on the S3 adapter, in create-only
+/// and exclusive mode alike, and stores exactly what one that never refreshes stores.
+#[tokio::test]
+async fn info_refresh_overwrites_on_s3() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let memory = Store::new(InMemory::new(), "rec");
+	record(&memory, Config::default()).await;
+	let expected = objects(&memory).await;
+
+	// Held clock and no interval: every object rewrites `.info` first.
+	let refresh = Config::default().with_info_refresh(Duration::ZERO);
+	for (limited, config) in [(false, refresh.clone()), (true, refresh.with_exclusive(true))] {
+		let server = Server::new(limited).await;
+		record(&server.store, config).await;
+		assert_eq!(objects(&server.store).await, expected, "limited: {limited}");
+		let requests = server.requests.lock().unwrap();
+		let info = |request: &&Request| request.method == Method::PUT && request.uri.path().ends_with("/.info");
+		let rewrites = requests
+			.iter()
+			.filter(info)
+			.filter(|request| !request.conditional)
+			.count();
+		// Each track's first write is create-only unless exclusive, and the rewrites never are.
+		assert!(rewrites >= 4, "limited: {limited}, {rewrites} plain .info PUTs");
+	}
+}
+
 struct Request {
 	method: Method,
 	uri: Uri,
