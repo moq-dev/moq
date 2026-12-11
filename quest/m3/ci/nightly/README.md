@@ -635,7 +635,11 @@ unowned. Decided (maintainer): ✅ one child per regression in this epic (reject
 four crates; Drop).
 
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
-  `moq-e2ee` protection (accepted 2026-12-10 with no owner; the crate and bench leave in [delete-e2ee](/quest/0.23/delete-e2ee.md)), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by maintainer as noise).
+  `moq-e2ee` protection (accepted 2026-12-10 with no owner as the per-group and per-datagram-run key derivation
+  `moq-e2ee-01` requires ([moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184)) plus a more realistic
+  datagram bench, measured in [moq-dev/moq#11058](https://github.com/moq-dev/moq/pull/11058); the crate and bench leave
+  in [delete-e2ee](/quest/0.23/delete-e2ee.md)), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by
+  maintainer as noise).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)
@@ -708,7 +712,7 @@ New children:
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
-- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
+- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): moq-auth's key lookup, +14.5% (fixed by [moq-dev/moq#11054](https://github.com/moq-dev/moq/pull/11054)).
 - `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
   `mux-cmaf-import` (accepted and quest deleted 2026-12-07 by maintainer as unconfirmed noise), +13.6% with one flat round.
 Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`

@@ -975,11 +975,25 @@ export class Effect {
 		}
 
 		const abort = new AbortController();
+		const cancel = () => abort.abort();
 		// The wakeup can already be queued when cleanup aborts, so check again before running.
 		void sleep(duration, { signal: abort.signal }).then(() => {
-			if (!abort.signal.aborted) fn();
+			if (abort.signal.aborted) return;
+			this.#release(cancel);
+			fn();
 		}, noop);
-		this.cleanup(() => abort.abort());
+		this.cleanup(cancel);
+	}
+
+	/**
+	 * Drops a cleanup that has nothing left to cancel, so a self-rearming timer or frame loop keeps
+	 * one entry per pending callback instead of one per run. Newest first: it is almost always last.
+	 * Safe mid-drain: the drain pops from the end, so every entry left is still pending.
+	 */
+	#release(dispose: Dispose) {
+		const disposers = this.#dispose;
+		const index = disposers?.lastIndexOf(dispose) ?? -1;
+		if (disposers !== undefined && index !== -1) disposers.splice(index, 1);
 	}
 
 	/** Runs `fn` on the next animation frame, unless the effect reruns or closes first. */
@@ -990,13 +1004,16 @@ export class Effect {
 		}
 
 		const frames = globalThis as unknown as AnimationFrames;
-		let animate: number | undefined = frames.requestAnimationFrame((now) => {
-			fn(now);
-			animate = undefined;
-		});
-		this.cleanup(() => {
+		let animate: number | undefined;
+		const cancel = () => {
 			if (animate !== undefined) frames.cancelAnimationFrame(animate);
+		};
+		animate = frames.requestAnimationFrame((now) => {
+			animate = undefined;
+			this.#release(cancel);
+			fn(now);
 		});
+		this.cleanup(cancel);
 	}
 
 	/**
@@ -1054,10 +1071,7 @@ export class Effect {
 			effect.close();
 
 			// Drop our disposer from the parent so repeated run()/dispose() cycles don't pile up.
-			// Safe mid-drain too: the drain pops from the end, so every entry left is still pending.
-			const disposers = this.#dispose;
-			const index = disposers?.indexOf(dispose) ?? -1;
-			if (disposers !== undefined && index !== -1) disposers.splice(index, 1);
+			this.#release(dispose);
 		};
 	}
 

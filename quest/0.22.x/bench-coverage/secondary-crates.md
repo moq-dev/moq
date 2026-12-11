@@ -14,8 +14,8 @@ Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ include secondary crate
 gaps directly in `0.22.x` using `swole` and wire them into Nightly. Updated
 2026-12-10 (maintainer, `/quest-plan` feature audit): dropped the `moq-e2ee`
 and `moq-transcribe` benchmark items because `moq-e2ee` is scheduled for
-deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md) and `moq-transcribe` is
-moving to `moq.pro` ([delete-moq-transcribe](/quest/0.22.0/delete-moq-transcribe.md)).
+deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md) and `moq-transcribe`
+moved to `moq.pro` ([moq-dev/moq.pro#6138](https://github.com/moq-dev/moq.pro/issues/6138)).
 
 Add workspace-unique `swole::bench` targets:
 
