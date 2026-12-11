@@ -9,6 +9,7 @@
 
 #![warn(missing_docs)]
 
+#[cfg(feature = "tls")]
 pub mod cli;
 #[cfg(feature = "cpu")]
 pub mod cpu;

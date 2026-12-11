@@ -9,7 +9,12 @@
 //! loaded from disk are hot reloaded for new handshakes; without it they are read once.
 //! [`Certificates`] reads the current served set back out.
 
-pub use moq_crypto::tls::*;
+// Enumerated rather than globbed, so a new `pub` item in moq-crypto doesn't silently join this API.
+#[cfg(target_os = "android")]
+pub use moq_crypto::tls::init_android;
+pub use moq_crypto::tls::{
+	Certificates, Connect, Error, Identity, KeyLog, Listen, PeerIdentity, Result, Serve, parse_fingerprint,
+};
 
 #[cfg(test)]
 #[path = "tls/test.rs"]

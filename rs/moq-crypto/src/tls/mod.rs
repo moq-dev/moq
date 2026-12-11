@@ -2125,6 +2125,9 @@ pub(crate) struct ServeCerts {
 	provider: crypto::Provider,
 	/// The self-signed certificate, kept so a reload doesn't mint a new one.
 	generated: RwLock<Option<Arc<Certified>>>,
+	/// Held across each read and install, so the startup reread and a watcher reload
+	/// on another thread never let an older read replace a newer one.
+	serial: std::sync::Mutex<()>,
 }
 
 impl ServeCerts {
@@ -2133,6 +2136,7 @@ impl ServeCerts {
 			info: Arc::new(RwLock::new(Info::default())),
 			provider,
 			generated: RwLock::new(None),
+			serial: std::sync::Mutex::new(()),
 		}
 	}
 
@@ -2147,6 +2151,7 @@ impl ServeCerts {
 			return Err(Error::NoCertSource);
 		}
 
+		let _serial = self.serial.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		let mut certs = Vec::new();
 
 		// Load the certificate and key files based on their index.

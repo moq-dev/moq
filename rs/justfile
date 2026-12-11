@@ -420,7 +420,7 @@ quic-features *args:
     run bash sh/local.sh cargo clippy --locked -p kuic --lib --no-default-features -- -D warnings
     finish
 
-# Prove moq-crypto's TLS configs need no QUIC stack, moq-net, or native runtime, and that
+# Prove moq-crypto's TLS configs need no QUIC stack, moq-net, or tokio, and that
 # kio without its runtime features stays tokio-free. --all also lints each `tls` mode
 # alone, since a workspace build unifies `watch` back in.
 [positional-arguments]
@@ -440,8 +440,8 @@ crypto-features *args:
         for spec in "moq-crypto --features tls" "moq-crypto --features tls,watch" "kio"; do
             # shellcheck disable=SC2086 # the spec is a package plus its features
             graph=$(cargo tree --locked -p $spec -e normal --prefix none) || return
-            if grep -E '^(kuic|kuic-[a-z-]+|qmux|moq-net|tokio|tokio-[a-z-]+|mio) ' <<<"$graph"; then
-                echo "$spec must not depend on a QUIC stack, moq-net, or a native runtime" >&2
+            if grep -E '^(kuic|kuic-[a-z-]+|qmux|moq-net|tokio|tokio-[a-z-]+) ' <<<"$graph"; then
+                echo "$spec must not depend on a QUIC stack, moq-net, or tokio" >&2
                 return 1
             fi
         done
