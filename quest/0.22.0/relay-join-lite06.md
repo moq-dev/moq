@@ -32,7 +32,7 @@ relay-to-relay hop.
 Criterion to swole, so bisect it with paired Criterion runs from a checkout
 inside the window, using that checkout's own recipe (`BENCH_BASE=<commit>`),
 and measure the fix on `main` with swole against a swole-era base
-(`just bench <base> --benchmarks <file> -- -p moq-relay --bench session`, the
+(`just bench <base> --benchmarks <file> -- -p moq-relay --features test-support --bench session`, the
 file naming the lite-06 `session_join_broadcasts` case as `swole list` prints it; see [Paired comparison](/bench/README.md#paired-comparison)),
 since swole times a Criterion-era base as none. Then either fix the slowdown,
 or accept it if the culprit traded the time for a correctness fix. Record the
