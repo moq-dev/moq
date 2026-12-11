@@ -1072,7 +1072,14 @@ impl Subscriber {
 	/// right before its end, and a fresh track's answer, first datagram and end can all share a
 	/// receive pass. A peer keeping the queue full delays its tracks' ends, holding nothing more.
 	fn end_datagrams(&self) {
-		let ends = std::mem::take(&mut *self.datagram_ends.lock());
+		let ends = {
+			let mut ends = self.datagram_ends.lock();
+			// Nothing queued: keep `applied`, whose drop would publish a close nobody awaits.
+			if ends.tracks.is_empty() && ends.shared.is_empty() && ends.subscribes.is_empty() {
+				return;
+			}
+			std::mem::take(&mut *ends)
+		};
 		for (id, producer) in ends.tracks {
 			self.datagrams.lock().remove(&id);
 			producer.finish();

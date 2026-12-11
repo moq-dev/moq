@@ -38,7 +38,7 @@ Not members, and why:
 - Smoke (27): its registry and upstream lanes test what is published and other implementations.
 - The emulated legs: `android / Android emulator` (an x86_64 AVD under KVM, 3 min) runs moq-video's MediaCodec tests, and no Android phone is attached to a runner (`just rs android-test` runs on a local one); `runner-vm / check` (a NixOS VM test under qemu, 4 min) tests the runner image, not a candidate. No other leg emulates: the aarch64 Linux legs run on native `ubuntu-24.04-arm`, and the armv7 moq-cli build cross-compiles without running anything.
 - Slow signal-only work, weekly in [nightly batch](/quest/m3/ci/nightly-batch.md): TLA+ (72, 46), Audio quality (61), miri (55, 31), fuzz (up to 29 a target), the benches and Benchmark site, `Tests (test route-bench)` (35), `Tests (test steady)` (about 65 over lite-07 and lite-06), `Tests (test drill-sensitivity)` (19), Rust (27) and JS coverage, the mesh replays (22, 19), and the time-based audits.
-- Cache, Shipping sizes, and the OSS scanner build: batch signal.
+- Shipping sizes and the OSS scanner build: batch signal (`cache.yml` stays on `push: [main]` with path-filtered `warm` debouncing per [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296)).
 
 Agent: released wire compatibility is a member. It checks this tree against moq's own published releases, which `AGENTS.md` requires wire changes to stay compatible with, so it is not the Interop the maintainer excluded.
 

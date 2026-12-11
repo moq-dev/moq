@@ -29,7 +29,7 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/m3/formal-invariants/README.md) - sibling `kla` invariant proofs for the core protocol pillars
-- [Provision sealed test archive and read-only credential for invariants audit](/quest/0.22.x/invariants-test-archive.md) - real-bucket audit sampling complementing this exhaustive model
+- [Provision sealed test archive and read-only credential for invariants audit](/quest/0.22.0/invariants-test-archive.md) - real-bucket audit sampling complementing this exhaustive model
 - [Archive hole verdicts](/quest/m3/archive-hole-verdicts.md) - live vs historical hole-verdict parity
 - [Archive finish pruned newest](/quest/m3/archive-finish-pruned-newest.md) - finish handling when the newest group was pruned
 - [Archive producer finish](/quest/0.22.x/archive-producer-finish.md) - producer finish and `.info` refresh

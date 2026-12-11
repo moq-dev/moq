@@ -98,8 +98,9 @@ impl FrameStats {
 			Frame::AckFrequency(_) => self.ack_frequency += 1,
 			Frame::ImmediateAck => self.immediate_ack += 1,
 			Frame::HandshakeDone => self.handshake_done = self.handshake_done.saturating_add(1),
-			// No counter: `frame::Iter` refuses these without multipath, which no connection
-			// negotiates yet
+			// No counter until failover and the public API adds the five RFC 10069 frame counters
+			// to `FrameStats`; PATH_ACK and the `PATH_` connection ID frames count as their RFC
+			// 9000 forms above
 			Frame::PathAbandon(_)
 			| Frame::PathStatus(_)
 			| Frame::MaxPathId(_)

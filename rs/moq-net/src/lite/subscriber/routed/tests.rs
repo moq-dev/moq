@@ -978,3 +978,64 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	let refused = routes(&registry).refused;
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
 }
+
+/// A session that once held a burst of the peer's routes and claims gives back the room for
+/// them once they end, rather than holding it for as long as the session lives.
+#[kio::test]
+async fn ended_routes_and_claims_give_back_their_room() {
+	const BURST: u64 = 1024;
+	// Far below room for the whole burst, whatever the table rounds to.
+	const DRAINED: usize = BURST as usize / 8;
+
+	let (subscriber, _consumer) = forwarding();
+	let mut routed = routing(&subscriber);
+	routed.receive(route(PEER)).unwrap();
+	for i in 0..BURST {
+		let suffix = PathRef::literal(Path::new(&format!("live/{i}")).unwrap());
+		let identity = Identity::random();
+		let claim = claim(0);
+		routed
+			.receive(Wire::Start {
+				suffix,
+				identity,
+				claim,
+			})
+			.unwrap();
+	}
+	assert_eq!(routed.pending.live.len(), BURST as usize);
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed).len(), BURST as usize);
+
+	for id in 0..BURST {
+		routed.receive(Wire::End { id, lost: false }).unwrap();
+	}
+	routed.receive(Wire::Floor { id: 0, revision: 2 }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert!(served(&routed).is_empty());
+
+	// Routes to as many other nodes, each ended.
+	for relay in 0..BURST {
+		let node = NodeName {
+			relay: 100 + relay,
+			marked: false,
+		};
+		routed.receive(route(node)).unwrap();
+	}
+	for id in 1..=BURST {
+		routed.receive(Wire::RouteEnd { id }).unwrap();
+	}
+	pump(&mut routed, &subscriber);
+
+	let tables = [
+		("claims", routed.claims.capacity()),
+		("served", routed.served.capacity()),
+		("batch", routed.pending.live.capacity()),
+		("slots", routed.held.capacity()),
+		("routes", routed.routes.capacity()),
+		("named", routed.named.capacity()),
+	];
+	for (table, capacity) in tables {
+		assert!(capacity <= DRAINED, "{table}: {capacity}");
+	}
+}

@@ -7,7 +7,7 @@
 ## Plan
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [moq-dev/moq#11000](https://github.com/moq-dev/moq/issues/11000)):
-- ✅ Plan in `0.23.0` (parked until `phase = "api"` opens) as a breaking JS API change for Rust/JS parity (rejected: closing as low urgency).
+- ✅ Plan in `0.23` (parked until `phase = "breaking"` opens) as a breaking JS API change for Rust/JS parity (rejected: closing as low urgency).
 - ✅ Keep `info(): Info` as a synchronous method (matching Rust `track::Producer::info(&self) -> &Info` and `track::Finished::info(&self) -> &Info`; `Track.Subscriber.info()` remains `Promise<Info>` because remote track info arrives asynchronously from the wire) and tighten `Track.Producer.timescale` from `Timescale | null | undefined` to `Timescale | null` (rejected: changing `info()` into a `get info(): Info` getter).
 
 Implementation guidance:

@@ -86,7 +86,7 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(listed.stdout.split(), FUZZ_CRATES)
 
     # CI runs target lints before its test build.
-    def selected(self, *paths, action="lint", github_actions=False):
+    def selected(self, *paths, action="lint", github_actions=False, strict=False):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
@@ -110,6 +110,9 @@ class SelectTest(unittest.TestCase):
                 BASH_ENV=os.devnull,
                 GITHUB_ACTIONS=str(github_actions).lower(),
             )
+            env.pop("CI_STRICT", None)
+            if strict:
+                env["CI_STRICT"] = "1"
             subprocess.run(
                 ["bash", "sh/rs/select.sh", action, str(changed)],
                 cwd=ROOT,
@@ -132,10 +135,12 @@ class SelectTest(unittest.TestCase):
                     calls = self.selected("sh/rs/nextest.sh", action=action, github_actions=github_actions)
                     self.assertIn(f"rs {action} --workspace {FUZZ_EXCLUDES}{suffix}", calls)
                     if action in ("lint", "check-test"):
-                        self.assertIn(
-                            f"rs lint-targets --workspace {FUZZ_EXCLUDES} --features {' '.join(bench_features)}",
-                            calls,
-                        )
+                        (lint_call,) = [call for call in calls if call.startswith("rs lint-targets ")]
+                        self.assertNotIn("--benches", lint_call)
+                        self.assertNotIn("--examples", lint_call)
+                        self.assertIn("--bench ", lint_call)
+                        self.assertIn("--example ", lint_call)
+                        self.assertIn(f" --features {' '.join(bench_features)}", lint_call)
         selected = self.selected("sh/rs/nextest.sh")
         # The gate's lint runs no extra feature builds beyond bench/example linting.
         self.assertNotIn("rs capture", selected)
@@ -176,31 +181,33 @@ class SelectTest(unittest.TestCase):
 
     def test_gate_proves_send_depth_for_net(self):
         # moq-net and its dependencies can deepen the session driver's Send proof.
-        # send-depth runs in parallel with the stable lint steps in its own target dir.
+        # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
         for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
-                calls = self.selected(path)
+                self.assertNotIn("rs send-depth", self.selected(path, strict=False))
+                calls = self.selected(path, strict=True)
                 self.assertEqual(calls.count("rs send-depth"), 1, calls)
         # The script that runs the proof selects moq-net, so an edit to it is proved too.
-        self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh"))
+        self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
         # Only the lint phase runs it, so the gate compiles it once.
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test"))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-auth/src/lib.rs"))
+        self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
+        self.assertNotIn("rs send-depth", self.selected("rs/moq-auth/src/lib.rs", strict=True))
         # moq-tokio spawns the driver, so its own changes are proved too.
-        self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs"))
+        self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
 
     def test_gate_proves_kuic_frame_drop(self):
         # kuic and its dependencies can make its receive loop drop a decoded frame whole.
         for path in ("rs/kuic/src/frame.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
-                self.assertEqual(self.selected(path).count("rs frame-drop"), 1)
+                self.assertNotIn("rs frame-drop", self.selected(path, strict=False))
+                self.assertEqual(self.selected(path, strict=True).count("rs frame-drop"), 1)
         # The script that runs the proof selects kuic, so an edit to it is proved too.
-        self.assertIn("rs frame-drop", self.selected("sh/rs/frame-drop.sh"))
+        self.assertIn("rs frame-drop", self.selected("sh/rs/frame-drop.sh", strict=True))
         # Only the lint phase runs it, and only with kuic selected.
-        self.assertNotIn("rs frame-drop", self.selected("rs/kuic/src/frame.rs", action="test"))
-        self.assertNotIn("rs frame-drop", self.selected("rs/moq-auth/src/lib.rs"))
+        self.assertNotIn("rs frame-drop", self.selected("rs/kuic/src/frame.rs", action="test", strict=True))
+        self.assertNotIn("rs frame-drop", self.selected("rs/moq-auth/src/lib.rs", strict=True))
         # kuic-sock's name contains kuic's, but kuic does not depend on it.
-        self.assertNotIn("rs frame-drop", self.selected("rs/kuic-sock/src/lib.rs"))
+        self.assertNotIn("rs frame-drop", self.selected("rs/kuic-sock/src/lib.rs", strict=True))
 
     def test_gate_compiles_c_callers_against_libmoq(self):
         # libmoq, the C callers' own inputs, and workspace-wide changes.
@@ -227,16 +234,17 @@ class SelectTest(unittest.TestCase):
     def test_media_defaults_are_isolated_from_device_features(self):
         for path, github_actions in (("rs/moq-audio/src/lib.rs", False), ("Cargo.lock", True)):
             with self.subTest(path=path, github_actions=github_actions):
-                calls = self.selected(path, github_actions=github_actions)
+                self.assertNotIn("rs media-defaults", self.selected(path, github_actions=github_actions, strict=False))
+                calls = self.selected(path, github_actions=github_actions, strict=True)
                 self.assertEqual(calls.count("rs media-defaults"), 1, calls)
         # A crate with no media dependents needs no extra compile.
-        self.assertNotIn("rs media-defaults", self.selected("rs/moq-auth/src/lib.rs"))
+        self.assertNotIn("rs media-defaults", self.selected("rs/moq-auth/src/lib.rs", strict=True))
         # The device-feature test build stays a single build.
-        self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test"))
+        self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test", strict=True))
 
     def test_gate_builds_net_alone(self):
         # Every other build unifies `async` and `test-support` back in, so the
-        # gate compiles moq-net without them, for moq-net and its dependencies.
+        # strict gate compiles moq-net without them, for moq-net and its dependencies.
         recipes = ("rs no-async", "rs net-fuzz")
         for path, action in (
             ("rs/moq-net/src/lib.rs", "check"),
@@ -244,8 +252,10 @@ class SelectTest(unittest.TestCase):
             ("Cargo.lock", "lint"),
         ):
             with self.subTest(path=path, action=action):
-                calls = self.selected(path, action=action)
+                non_strict = self.selected(path, action=action, strict=False)
+                calls = self.selected(path, action=action, strict=True)
                 for recipe in recipes:
+                    self.assertNotIn(recipe, non_strict)
                     self.assertEqual(calls.count(recipe), 1, calls)
         # A crate with no moq-net dependents needs no extra compile, and the
         # test and fix lanes build the default features only.
@@ -255,14 +265,14 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-net/src/lib.rs", "fix"),
         ):
             with self.subTest(path=path, action=action):
-                calls = self.selected(path, action=action)
+                calls = self.selected(path, action=action, strict=True)
                 for recipe in recipes:
                     self.assertNotIn(recipe, calls)
         # moq-net-tests builds against moq-net without changing it, and its
         # name only starts with moq-net's, so it runs none of moq-net's builds.
         for action in ("lint", "check-test"):
             with self.subTest(path="rs/moq-net-tests", action=action):
-                calls = self.selected("rs/moq-net-tests/tests/integration/main.rs", action=action)
+                calls = self.selected("rs/moq-net-tests/tests/integration/main.rs", action=action, strict=True)
                 self.assertTrue(any("/rs/moq-net-tests#" in call for call in calls), calls)
                 for recipe in recipes + ("rs send-depth",):
                     self.assertNotIn(recipe, calls)
@@ -602,6 +612,8 @@ class SelectTest(unittest.TestCase):
             with self.subTest(bench=bench):
                 (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
                 self.assertIn(feature, call.split(" --features ", 1)[1].split())
+                self.assertIn("--bench ", call)
+                self.assertNotIn("--benches", call)
                 (test_call,) = [call for call in self.selected(bench, action="test") if call.startswith("rs test ")]
                 self.assertNotIn("--benches", test_call)
                 self.assertNotIn("--examples", test_call)
@@ -807,6 +819,46 @@ class RecipeTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_lint_targets_checks_bench_without_compiling_lib_unit_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            (scratch / "src").mkdir()
+            (scratch / "benches").mkdir()
+            (scratch / "Cargo.toml").write_text(
+                '[package]\nname = "lint-target-probe"\nversion = "0.0.0"\nedition = "2024"\n'
+                '[workspace]\n[[bench]]\nname = "checked"\nharness = false\n'
+            )
+            (scratch / "Cargo.lock").write_text(
+                'version = 4\n[[package]]\nname = "lint-target-probe"\nversion = "0.0.0"\n'
+            )
+            (scratch / "src/lib.rs").write_text(
+                "pub fn ok() -> u32 { 1 }\n"
+                "#[cfg(test)]\n"
+                'mod tests { compile_error!("lint-targets must not compile lib unit tests"); }\n'
+            )
+            (scratch / "benches/checked.rs").write_text("fn main() { let v: &[u8] = &[]; let _ = v.len() == 0; }\n")
+            env = dict(os.environ, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull)
+            # Clippy warning in the bench is caught without compiling lib unit tests.
+            result = subprocess.run(
+                ["just", "rs", "lint-targets", "--manifest-path", str(scratch / "Cargo.toml"), "--bench", "checked"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("clippy::len_zero", result.stderr)
+            self.assertNotIn("must not compile lib unit tests", result.stderr)
+            (scratch / "benches/checked.rs").write_text("fn main() { let v: &[u8] = &[]; let _ = v.is_empty(); }\n")
+            result = subprocess.run(
+                ["just", "rs", "lint-targets", "--manifest-path", str(scratch / "Cargo.toml"), "--bench", "checked"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class FeatureTest(unittest.TestCase):

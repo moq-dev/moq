@@ -2,9 +2,9 @@
 
 ## Goal
 
-Every remaining `/quest/m3/release/cut.md` or legacy `m1`/`m3`/`m4` cut
+Every remaining `/quest/m3/release/cut.md` or legacy `m3`/`m4` cut
 artifact is retired or moved (keeping `m4`/`m5` gated until drained), every
-remaining quest in `quest/m3/release/`, all eleven `quest/m3/audit-*.md` quests,
+remaining quest in `quest/m3/release/`, all remaining `quest/m3/audit-*.md` quests,
 and any legacy quests blocked solely on `cut.md` are moved to the versioned
 milestones, and the recurring on-demand cut (`/quest/0.22.0/release/cut.md`)
 and ending cycle cut (`/quest/0.24/cycle-cut.md`) carry the canonical
@@ -69,7 +69,7 @@ Then:
        per [Releases](/RELEASE.md#releases): `0.23` after `0.22`).
      - Confirm `main`'s `quest/0/` holds no quest before queueing.
      - After `<v>` publishes, create the successor milestones without
-       `## Required` or `## Parked` yet so no `quest mv` or `quest rm` sees an
+       `## Required` or `## Waiting` yet so no `quest mv` or `quest rm` sees an
        empty prerequisite: `<v>.0` (fixes and release ports), `<v>.x` (additive
        features and hardening), and `<v+2>` (next holding bucket; `<v+1>`
        already exists as the current holding bucket and becomes the next
@@ -78,7 +78,7 @@ Then:
        `<v>=0.23`), including recurring audits and post-publication proofs:
        - Post-publication proofs whose artifacts `<v>` just shipped (such as
          `c-publish.md`) -> `<v>.0/release/` (dropping their cut `Required`).
-       - Patch-safe bug fixes -> `<v>.0/`.
+       - Patch-safe bug fixes and development velocity -> `<v>.0/`.
        - Patch-safe additive work and recurring audits -> `<v>.x/` (updating
          each audit's and `vendor-sync/README.md`'s next-run recurrence to
          `<v+2>` requiring `/quest/<v+2>/cycle-cut.md`).
@@ -88,17 +88,18 @@ Then:
          finished cut `Required`) -> stays in `<v+1>`.
        - Low-priority work nobody waits on yet -> `<v+2>`.
      - Move any remaining quests still open in `0.22.0` and `0.22.x` (such as
-       `test-flakes-N`, `interop-green`, still-relevant fixes/additive work, or
-       deferred items) into `<v>.0` / `<v>.x` (or `<v+2>` if deferred) so the
-       retired patch milestones empty cleanly and never linger ahead of
-       `<v>.0`.
+       `test-flakes-N`, `interop-green`, velocity work, still-relevant
+       fixes/additive work, or deferred items) into `<v>.0` / `<v>.x` (or
+       `<v+2>` if deferred) so the retired patch milestones empty cleanly and
+       never linger ahead of `<v>.0`.
      - Move the recurring on-demand cut into `<v>.0/release/cut.md` and create
        the new non-breaking cut gate in `<v>.x/cut-gate/` so both `<v>.0` and
        `<v>.x` are populated.
      - Update `<v+1>/README.md` to the breaking-milestone role and add the
        successor milestone gates before running `quest rm`:
-       - `<v+1>`: `## Parked` (`phase = "breaking"`) plus `## Required` on
-         `<v>.0` and `<v>.x` (both removed when opening `phase = "breaking"`).
+       - `<v+1>`: a `Maintainer (action):` item under `## Waiting` for
+         opening `phase = "breaking"`, plus `## Required` on `<v>.0` and
+         `<v>.x`. Remove the item and prerequisites when opening that phase.
        - `<v+2>`: `## Required` on `<v+1>`.
      - Create the successor cycle cut `/quest/<v+2>/cycle-cut.md` (requiring
        `<v+1>` and `<v>.x/cut-gate/README.md`), repoint
@@ -110,9 +111,10 @@ Then:
 4. **Recurring audits (`quest/m3/audit-*.md`):**
    - Move `audit-ci.md`, `audit-code.md`, `audit-cost.md`, `audit-deps.md`,
      `audit-docs.md`, `audit-instructions.md`, `audit-interop.md`,
-     `audit-invariants.md`, `audit-perf.md`, `audit-tests.md`, and
-     `audit-tree.md` into `quest/0.22.x/` (and update each quest's next-run
+     `audit-invariants.md`, and `audit-perf.md` into `quest/0.22.x/` (and update each quest's next-run
      recurrence to `quest/0.24/` gated on `/quest/0.24/cycle-cut.md`).
+   - Keep `audit-brainstorm.md` in `quest/0.22.x/` and give it the same
+     cycle-cut recurrence as the moved audits.
 5. **Cut-gated quests:**
    - Move any unclaimed quests whose only prior blocker was
      `/quest/m3/release/cut.md` (`ffi-exporter.md`, `c/`, `cpp-ffi-reuse.md`,

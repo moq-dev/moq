@@ -44,7 +44,7 @@ with immediate subscriber `FIN` rather than wire `FETCH`. Decided 2026-11-29
 ✅ start the bounded `SUBSCRIBE` at the first missing frame
 (`[Position(G, first_missing), Position(G + 1, 0))`) for known uncompressed
 groups instead of replaying from frame 0 when a prefix is already held, and use
-that as [takeover](/quest/m4/group-takeover.md)'s baseline (rejected:
+that as takeover's baseline (rejected:
 whole-group replay from frame 0). For compressed (lite-07 DEFLATE) groups (or
 before compression is known), keep the frame-zero fill
 (`[Position(G, 0), Position(G + 1, 0))`) and skip already-delivered frames,
@@ -58,11 +58,7 @@ the group whole through the ordered reader; `test/stream-credit` drops the
 tab's fetch and asserts the top two tiers read every group whole. Run
 `just test interop --all`.
 
-This also gives [takeover](/quest/m4/group-takeover.md)'s "Measure first"
+This also gives takeover's "Measure first"
 the drop plus bounded SUBSCRIBE baseline it compares a continuation against.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Takeover](/quest/m4/group-takeover.md) - measures this against a continuation before lite-08 brings one back

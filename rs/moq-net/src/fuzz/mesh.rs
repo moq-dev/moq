@@ -393,6 +393,7 @@ impl RouteMesh {
 			} => {
 				let lane = crate::origin::Lane {
 					primary: served.primary,
+					exported: served.exported,
 					priority: Some(served.priority),
 					above: u8::try_from(served.attr.above).unwrap_or(u8::MAX),
 					lifecycle: served.lifecycle,

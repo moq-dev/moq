@@ -97,10 +97,6 @@ Tests:
 - `moq-mux` lifecycle tests: a clean finish sets the window and keeps the entry,
   a reset removes it, and a data track entry gets the same window.
 
-## Waiting
-
-- moq-dev/moq: https://github.com/moq-dev/moq/pull/10642 merges, adding the `cea608` renderer, `Timeline.finish`, and `just test cc608` that the player step and tests change; check with `gh pr view 10642 --repo moq-dev/moq --json state`
-
 ## Required
 
 - [Hang rendition windows](/quest/0.23/hang-rendition-window.md) - defines `start`, `end`, `timescale`, and the retention cutoff this sets on a clean finish
