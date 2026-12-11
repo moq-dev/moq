@@ -33,7 +33,8 @@ pub enum ClaimShape {
 }
 
 /// A relay session holding `claims` live claims from a peer that declared no Node ID, with
-/// one announce cursor on the origin, as a relay always has. Each [`Self::churn`] ends the
+/// one announce cursor on the origin, as a relay always has, plus one rooted at the stacked path
+/// for [`ClaimShape::Rooted`] and [`ClaimShape::RootedCovered`]. Each [`Self::churn`] ends the
 /// oldest claim and starts a fresh one, so the live set keeps its size and a claim's cost
 /// shows up as a slope over it.
 pub struct ClaimBench {

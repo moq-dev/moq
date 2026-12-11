@@ -10113,7 +10113,7 @@ proptest::proptest! {
 		}
 		// A cursor that sees every route, and one that hides some, as a split horizon does.
 		let visible = |entry: &RouteEntry| entry.live() && (hide == 0 || entry.id % 4 != hide);
-		proptest::prop_assert_eq!(entries.best(false, visible, |_| false).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+		proptest::prop_assert_eq!(entries.best(false, visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
 		for (pick, seed) in edits {
 			let ids: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
 			let Some(&id) = ids.get(usize::from(pick) % ids.len().max(1)) else {
@@ -10127,7 +10127,7 @@ proptest::proptest! {
 					entries.edit(id, |entry| *entry = ranked_entry(&prefix, id, seed));
 				}
 			}
-			proptest::prop_assert_eq!(entries.best(false, visible, |_| false).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+			proptest::prop_assert_eq!(entries.best(false, visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
 			// The indexes hold exactly what the routes do.
 			let live = entries.iter().filter(|entry| entry.live()).count();
 			proptest::prop_assert_eq!(entries.ranked.len(), live);
@@ -10147,7 +10147,7 @@ proptest::proptest! {
 			proptest::prop_assert_eq!(entries.own_ranked.len(), own_live);
 			let own_visible = |entry: &RouteEntry| entry.node.is_none() && visible(entry);
 			proptest::prop_assert_eq!(
-				entries.best(true, own_visible, |_| false).map(|entry| entry.id),
+				entries.best(true, own_visible).map(|entry| entry.id),
 				sorted_best(&prefix, &entries, own_visible)
 			);
 			for entry in entries.iter() {
