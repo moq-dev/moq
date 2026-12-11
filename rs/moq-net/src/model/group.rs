@@ -3713,7 +3713,7 @@ impl Handle {
 
 	/// Record the first frame opening or the group finishing under the group lock, before
 	/// dropping the guard wakes `poll_started`. Returns `true` the first time, telling the
-	/// caller to notify the track with [`Self::reveal_started`] once the group lock is released.
+	/// caller to notify the track after releasing the group lock.
 	fn mark_started(&self) -> bool {
 		!self.alive.started.swap(true, Ordering::Release)
 	}
