@@ -4,7 +4,7 @@
 
 Every remaining `/quest/m3/release/cut.md` or legacy `m3`/`m4` cut
 artifact is retired or moved (keeping `m4`/`m5` gated until drained), every
-remaining quest in `quest/m3/release/`, all eleven `quest/m3/audit-*.md` quests,
+remaining quest in `quest/m3/release/`, all remaining `quest/m3/audit-*.md` quests,
 and any legacy quests blocked solely on `cut.md` are moved to the versioned
 milestones, and the recurring on-demand cut (`/quest/0.22.0/release/cut.md`)
 and ending cycle cut (`/quest/0.24/cycle-cut.md`) carry the canonical
@@ -112,6 +112,8 @@ Then:
      `audit-docs.md`, `audit-instructions.md`, `audit-interop.md`,
      `audit-invariants.md`, and `audit-perf.md` into `quest/0.22.x/` (and update each quest's next-run
      recurrence to `quest/0.24/` gated on `/quest/0.24/cycle-cut.md`).
+   - Keep `audit-brainstorm.md` in `quest/0.22.x/` and give it the same
+     cycle-cut recurrence as the moved audits.
 5. **Cut-gated quests:**
    - Move any unclaimed quests whose only prior blocker was
      `/quest/m3/release/cut.md` (`ffi-exporter.md`, `c/`, `cpp-ffi-reuse.md`,
