@@ -20,7 +20,7 @@ Sites, with recommendations (re-grep each on the head):
 - moq-mux importers: `ts/import.rs` and `flv/import.rs` continue on
   `Err(MissingKeyframe)`. Drop the deltas before the first keyframe by the
   importer's own keyframe flag before writing, as
-  [error-outcomes-rest](/quest/0.22.x/error-outcomes-rest.md) recommends for
+  [error-outcomes-rest](/quest/0.23/error-outcomes-rest.md) recommends for
   moqsink, so the producer is never asked. The same for `NotPublished` in
   `container/producer.rs`.
 - moq-transcode `choose_source` returns `Err(NoSource)` to mean "wait":
@@ -67,7 +67,7 @@ Sites, with recommendations (re-grep each on the head):
 
 Not here: moq-lite's control streams
 ([control-stream-recv](/quest/0.22.x/control-stream-recv.md)), the moq-json
-stream producer and moqsink ([error-outcomes-rest](/quest/0.22.x/error-outcomes-rest.md)),
+stream producer and moqsink ([error-outcomes-rest](/quest/0.23/error-outcomes-rest.md)),
 kuic's stream errors (reshaped in
 [moq-dev/moq#9152](https://github.com/moq-dev/moq/pull/9152)), `create_group`'s `Duplicate` (gone since
 [moq-dev/moq#9223](https://github.com/moq-dev/moq/pull/9223), which added
@@ -80,5 +80,5 @@ in the PR. Wire: none.
 
 ## Related
 
-- [error-outcomes-rest](/quest/0.22.x/error-outcomes-rest.md) - the two sites the previous run left
+- [error-outcomes-rest](/quest/0.23/error-outcomes-rest.md) - the two sites the previous run left
 - [control-stream-recv](/quest/0.22.x/control-stream-recv.md) - moq-lite's control-stream reads
