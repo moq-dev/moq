@@ -21,7 +21,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - owns non-Rust task selection and caching that `rs/xtask` complements
 - [Delete experimental Dart and Flutter bindings](/quest/0.22.0/delete-dart.md) - removes `dart/` before bindings move under `sdk/`
 - [Move root pyproject.toml and uv.lock into sdk/py/](/quest/0.24/py-manifest-into-sdk.md) - follow-up after `ffi-exporter` drops maturin
 - [Move remaining infra/ workers and bucket configs to moq-dev/moq.dev](/quest/0.24/extract-infra-to-moq-dev.md) - moves `infra/` once `retire-infra-nix` lands

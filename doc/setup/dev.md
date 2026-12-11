@@ -52,7 +52,11 @@ packages when it starts. Pass a base explicitly, such as
 another fails, and any failure keeps the run failing.
 [sh/dispatch.sh](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh)
 contains the module selection, with package selection delegated to the
-language runners.
+language runners. In the dev shell, outside GitHub Actions, the JS packages, the Go, C, and C++
+bindings, and the repository lints over every file run as the tasks
+[quest.toml](https://github.com/moq-dev/moq/blob/main/quest.toml) declares,
+through `quest test`, which skips a task or JS package whose inputs match a pass
+recorded on this host. `CHECK_RERUN=1 just check` runs them anyway.
 
 Repository gates and quest checks use the dev shell’s quest executable through
 `sh/quest.sh`, reporting its path. Enter this checkout’s dev shell to use its pin. Use

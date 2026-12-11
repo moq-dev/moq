@@ -27,4 +27,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Cut development and merge-queue CPU 10x](/quest/0.22.0/dev-cpu/README.md) - parent epic
-- [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - may host per-task caching instead

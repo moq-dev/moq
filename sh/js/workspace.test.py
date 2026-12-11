@@ -79,7 +79,9 @@ class SelectionTest(unittest.TestCase):
             GITHUB_BASE_REF="missing",
             GITHUB_STEP_SUMMARY=str(summary),
         ):
+            # The merge queue's path: a local run hands js to quest.toml's tasks instead.
             env = dispatch_env(
+                GITHUB_ACTIONS="true",
                 PATH=f"{tools}:{os.environ['PATH']}",
                 ALLOW_HOST_TOOLCHAIN="1",
                 DEV_SHELL_QUEST=str(tools / "quest"),
@@ -208,6 +210,16 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("@moq/hang", plan["packages"])
         self.assertEqual(selector.unmapped(selector.ROOT, plan["inputs"]), [])
 
+    def test_units_run_exactly_the_named_packages(self):
+        # quest test passes the packages its cache missed, dependents already chosen.
+        plan = selector.selection(self.root, None, units=["@example/core"])
+        self.assertEqual(list(plan["packages"]), ["@example/core"])
+        self.assertFalse(plan["all"])
+        everything = [package["name"] for package in self.packages.values()]
+        self.assertTrue(selector.selection(self.root, None, units=everything)["all"])
+        with self.assertRaisesRegex(ValueError, "unknown workspace packages: @example/missing"):
+            selector.selection(self.root, None, units=["@example/missing"])
+
     def test_cycles_terminate(self):
         self.packages["js/core"]["dependencies"] = {"docs": "workspace:*"}
         self.write()
@@ -286,8 +298,6 @@ class SelectionTest(unittest.TestCase):
     def test_tests_do_not_build_unselected_packages(self):
         calls = self.calls(["doc/index.md"], "test")
         self.assertEqual(calls[1:], [["bun", "run", "test", "doc"]])
-        # Only a change to the selector's own tooling, which selects everything, tests it.
-        self.assertIn(["python3", "sh/js/playwright.test.py"], self.calls(None, "test"))
 
     def test_owned_package_without_scripts_keeps_harness_check(self):
         self.packages["doc"].pop("scripts")

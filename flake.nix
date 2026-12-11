@@ -13,10 +13,17 @@
   # The CI paths expire 14 days after upload, possibly before a path
   # that depends on them; `fallback` builds whatever is missing instead of
   # failing the substitution.
+  #
+  # nix.kixel.quest serves the toolchains the quest input pins, and quest.toml
+  # requires it (`quest check`).
   nixConfig = {
-    extra-substituters = [ "https://nix.moq.dev" ];
+    extra-substituters = [
+      "https://nix.moq.dev"
+      "https://nix.kixel.quest"
+    ];
     extra-trusted-public-keys = [
       "nix.moq.dev-1:BZ0DtCypDFv1ESX3hxuB42yc0vitSA1YHojSmVwB5bk="
+      "nix.kixel.quest-2:VxG5pPqlpBKsAoH+pudaBvTehL5DRBbkMtblKZnK8qY="
     ];
     fallback = true;
   };
@@ -593,7 +600,23 @@
             + ''
               # Skills invoke quest directly, so keep it ahead of host installs.
               export PATH="${quest-cli}/bin:$PATH"
-
+            ''
+            # Names the checkout this shell was entered for, so `quest test` runs
+            # quest.toml's tasks here instead of entering the shell again; quest
+            # itself checks that the toolchain matches that checkout's shell. A
+            # narrow shell lacks other tasks' tools, so quest enters the default.
+            + pkgs.lib.optionalString full ''
+              QUEST_DEV_SHELL=$PWD
+              while [ ! -f "$QUEST_DEV_SHELL/flake.nix" ] && [ "$QUEST_DEV_SHELL" != / ]; do
+                QUEST_DEV_SHELL=$(dirname "$QUEST_DEV_SHELL")
+              done
+              if [ -f "$QUEST_DEV_SHELL/flake.nix" ]; then
+                export QUEST_DEV_SHELL
+              else
+                unset QUEST_DEV_SHELL
+              fi
+            ''
+            + ''
               # Nested shells repeat PATH entries. mbx encodes PATH in two
               # variables, which can then exceed Linux's per-variable size limit.
               PATH=$(printf '%s' "$PATH" | awk -v RS=: '!seen[$0]++ { printf "%s%s", sep, $0; sep = ":" }')
