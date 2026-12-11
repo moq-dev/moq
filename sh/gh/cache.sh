@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish what CI builds to run checks: the dev shell's build closure,
+# Publish what CI builds to run checks: every dev shell's build closure,
 # including its build-time inputs, and @moq/libav with its sources.
 set -euo pipefail
 

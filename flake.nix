@@ -301,7 +301,8 @@
         # Linters / formatters used by `just check` and `just fix`, which
         # skip a module whose tools aren't on $PATH. CI sets CI_STRICT=1,
         # which turns that skip into an error (see the tools map in
-        # sh/dispatch.sh), so this list and that one have to stay in step.
+        # sh/dispatch.sh), so this list plus rustDeps' nixfmt and that one have
+        # to stay in step.
         lintDeps =
           with pkgs;
           [
@@ -563,6 +564,7 @@
             rust ? false,
             browser ? false,
             obs ? false,
+            full ? false,
           }:
           pkgs.mkShell {
             packages = baseDeps ++ [ quest-cli ] ++ packages;
@@ -602,10 +604,6 @@
             env =
               let
                 vars = {
-                  # What sh/dispatch.sh checks before a scoped `just check` or `just
-                  # fix`. IN_NIX_SHELL would also pass inside another project's shell.
-                  IN_MOQ_DEV_SHELL = "1";
-
                   # Without it, stdenv links every binary with an RPATH to
                   # `<checkout>/outputs/out/lib`, which never exists, so the same
                   # code built in two checkouts differs by its path and counts
@@ -615,6 +613,12 @@
                   # Local launchers need the exact build without evaluating the flake again.
                   # QUEST_* belongs to quest itself.
                   DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
+                }
+                // pkgs.lib.optionalAttrs full {
+                  # What sh/dispatch.sh checks before a scoped `just check` or `just
+                  # fix`. IN_NIX_SHELL would also pass inside another project's shell,
+                  # and a narrow shell lacks the other modules' tools.
+                  IN_MOQ_DEV_SHELL = "1";
                 }
                 // pkgs.lib.optionalAttrs rust {
                   # Link vpx statically so the Rust binaries need no system codec library.
@@ -795,6 +799,7 @@
           drafts = mkDevShell { packages = draftsDeps; };
           infra = mkDevShell { packages = infraDeps; };
           default = mkDevShell {
+            full = true;
             rust = true;
             browser = true;
             obs = true;
