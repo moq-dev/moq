@@ -1,38 +1,28 @@
-# [S] Optimize the top slow Rust tests without weakening PR-gate coverage
+# [S] Decide how far to optimize the CPU-bound exhaustive Rust tests
 
 ## Goal
 
-Cut the ~200+ test-slot seconds and 16.25s single-test wall bottleneck spent in the slowest non-pruned Rust tests (`moq-cli::integration rtsp::every_rtsp_session_is_a_fresh_broadcast`, `kixel-net` `multicast_search`, `moq-net` `publisher_accounting`, and `moq-net` `mesh_sweep`) by 5-10x while preserving full PR-gate search depth and behavioral assertions.
+Settle, and then carry out, how the CPU-bound exhaustive tests that still dominate PR-gate test-slot time get faster without shrinking what they explore: `kixel-net` `route::tests::multicast_search::*` (triangle about 4.8 s, shared hop about 1.9 s), `moq-net` `publisher_accounting::parity::*` (about 21 CPU-s over five tests), and `mesh_sweep::*` (about 8 CPU-s).
 
-Non-goals: weakening exhaustive search bounds or moving PR-gate invariants to Nightly; pruning `rs/moq-net` test volume or shrinking `a_sparse_live_track_keeps_a_bounded_record` (already owned by [prune-tests/moq-net](/quest/0.22.0/prune-tests/moq-net.md)).
+Non-goals: weakening exhaustive search bounds or moving PR-gate invariants to Nightly; pruning `rs/moq-net` test volume (owned by [prune-tests/moq-net](/quest/0.22.0/prune-tests/moq-net.md)).
 
 ## Plan
 
-Decided 2026-12-10 (maintainer, `/quest-plan` 10x dev CPU):
+[moq-dev/moq#11304](https://github.com/moq-dev/moq/pull/11304) took the wall-clock waits and the explorers' algorithmic waste: the RTSP integration test (16 s to 1.4 s, its fake camera now sends sender reports), the lingering `import` tests (5.2 s to 0.2 s), the stats-driven `refusals` tests (2.1 s to 0.3 s), the `multicast_search` fingerprint (derived `Hash` instead of formatting the whole simulation with `Debug`, triangle 7.9 s to 4.8 s with identical state counts), and the duplicate debounce run (5 s to 0.04 s). What it measured about the rest:
 
-- ✅ Keep full PR-gate search depth and optimize the hot test paths (`[profile.dev.package.kla] opt-level = 3` for `publisher_accounting`, profile-driven optimization of the in-tree search/sweep explorers, and profiling + fixing the dominant wait in the 16.25s RTSP integration test) rather than dropping PR-gate coverage (rejected: shrinking PR-gate search depth to Nightly; leaving slow tests solely to `swole test` caching).
+- Profiles of the triangle search and the parity check put 60-75% of samples in `core`/`alloc` generics (BTreeMap, iterators, `fmt`, SipHash) monomorphized into the in-tree crates at `-O0`, and at most 5% in third-party crates. `[profile.dev.package.kla] opt-level = 3` changed nothing measurable.
+- `[profile.dev.package.kixel-net] opt-level = 3` cuts the three slow `kixel-net` tests from 17.0 to 3.7 CPU-s but adds 66 CPU-s to every rebuild of `kixel-net`'s lib test target (9.6 to 76 CPU-s, 6 to 25 s wall), and `opt-level = 1` trades +49 compile CPU-s for -10 test CPU-s. Every gate run that tests `kixel-net` also rebuilds it, so neither is a net win there; `moq-net` is the same trade on a larger crate.
+- The remaining `multicast_search` costs are the per-step clone (0.7 s), the routers' own work (1.6 s), and SipHash over the derived `Hash` (1.4 s) of the triangle's 90,807 steps.
 
-Baseline (2026-12-10 audit of all 15,835 tests in run `48681438527`, 905.4 test-slot seconds total; 90 tests = 0.6% consume 38.9% / 351.6s):
+## Waiting
 
-- `moq-cli::integration rtsp::every_rtsp_session_is_a_fresh_broadcast` (`rs/moq-cli/tests/integration/rtsp.rs:131`): **16.25s** on every `moq-cli` run (single-test critical path even on a 2-crate `moq-transcode` PR). `rs/moq-cli/src/rtsp.rs:13,41-47` sleeps only 1s on `BACKOFF_INITIAL` and continues immediately on a timeline jump, so backoff accounts for at most ~1s of the 16.25s; the dominant wait lives elsewhere (catalog finish, session teardown, relay/child startup, or RTP pacing/timeouts) and must be profiled first.
-- `kixel-net route::tests::multicast_search::every_order_on_a_triangle_keeps_the_multicast_rules` (**9-35s**) and `every_order_past_a_shared_hop_keeps_the_multicast_rules` (**4-10s**), plus `route::tests::multicast::the_debounce_outlasts_a_failure` (**7-25s**): hand-rolled exhaustive state-space searches over `std` collections running unoptimized at `opt-level = 0`.
-- `moq-net::integration publisher_accounting::parity::copies_read_as_the_source_after_expiry` (**13-29s**, plus 4 sibling parity tests at 4-6s each, backed by `kla`) and `mesh_sweep::seeded_meshes_hold_the_route_rules` (**11-23s**, `kio::clock::sim`): exhaustive exploration and simulation sweeps running unoptimized at `opt-level = 0`.
-
-Implementation steps:
-
-1. **Profile the 16.25s RTSP integration test first (`rs/moq-cli/tests/integration/rtsp.rs:131`)**:
-   - Instrument timestamps around each phase of `every_rtsp_session_is_a_fresh_broadcast` (relay start, `moq` subprocess start, first/second/third PLAY, `finished()`, `session.close()`, teardown) to find where the ~15s outside `BACKOFF_INITIAL` actually goes.
-   - Fix the dominant wait at its root cause (e.g., idle/EOF detection, teardown/catalog-finish timeout, or test fixture pacing; add a backoff override only if profiling shows the 1s sleep is still the main bottleneck afterward), targeting **16.25s -> <1-2s** while preserving the 3-session identity-uniqueness assertion (verifying a broken reconnect/reused identity still fails the test).
-2. **Optimize `kla` in `[profile.dev]` (`Cargo.toml`)**: add `[profile.dev.package.kla] opt-level = 3` (matching the existing `sonora`, `rubato`, and `zlib-rs` overrides in `Cargo.toml:287-317`) and measure its speedup on `moq-net`'s `kla`-backed state-machine tests (`publisher_accounting::parity::*`).
-3. **Profile and speed up the top exhaustive search & sweep tests (`kixel-net` `multicast_search`/`multicast`, `moq-net` `publisher_accounting` + `mesh_sweep`)**:
-   - Profile each of those 5 tests (`perf` / per-step timing) to separate `-O0` overhead (hashing/cloning/DFS state dedup, `BTreeMap`/collection checks) from algorithmic waste (redundant canonical states, repeated allocations, or unoptimized third-party helper crates).
-   - Add targeted `[profile.dev.package.<dep>] opt-level = 3` overrides for any pure-compute third-party hot crates and eliminate redundant per-state allocations/clones inside the in-tree test explorers (e.g., state canonicalization, scratch buffers, faster hashing) so each test runs in **<2-3s** without reducing the explored state space or case count.
-   - Audit the next ~15 tests in the 2-5s bucket (`moq-cli::integration report::*`/`import::*`, `moq-relay::integration quic_sim::*`/`refusals::*`, `moq-gst` reconnect test) for any similar wall-clock waits or `-O0` hot loops and fix obvious wins in the same pass.
-4. **Verify**: record before/after per-test times and total `nextest` slot-seconds for the affected binaries, and verify identical explored state counts (`stats.distinct`, explored states, seeds) before and after.
-
-Public API: none. Wire: none.
+- Maintainer: The exhaustive `kixel-net` and `moq-net` explorers spend most of their time in `-O0` std generics, and optimizing those in-tree crates costs more compile than it saves on every gate run that tests them. How should this quest continue?
+  - Accept the current cost and delete this quest (Recommended) - the waits and waste are gone; swole test caching and the `moq-net` pruning quest cover the rest without a compile-time trade
+  - Optimize `kixel-net` (and `moq-net`) in the test profile at `opt-level = 1` - the explorers get about 2x faster, every edit to those crates rebuilds about 6x slower
+  - Run the explorers in a separate optimized build in the gate - the tests get about 5x faster, the gate compiles `kixel-net` and `moq-net` a second time
 
 ## Related
 
 - [Cut development and merge-queue CPU 10x](/quest/0.22.0/dev-cpu/README.md) - parent epic
-- [Prune and consolidate rs/moq-net unit and integration tests](/quest/0.22.0/prune-tests/moq-net.md) - owns `a_sparse_live_track_keeps_a_bounded_record` and test-suite pruning
+- [Prune and consolidate rs/moq-net unit and integration tests](/quest/0.22.0/prune-tests/moq-net.md) - owns pruning `publisher_accounting` and `mesh_sweep`
+- [Let the moq-gst redial tests skip real reconnect backoff](/quest/0.22.0/dev-cpu/gst-redial-backoff.md) - the moq-gst redial tests' real backoff waits
