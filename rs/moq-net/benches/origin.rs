@@ -37,6 +37,11 @@
 //!
 //! Peer claims land through the `fuzz` module, as a session lands them.
 //!
+//! An ephemeral hidden broadcast's life, published, subscribed, delivered, and torn down, is
+//! swept over the broadcasts around it (half hidden) and the scoped cursors watching them
+//! (half including hidden routes), which must never wake the public ones. A wave of them
+//! returns its origin, so `retained_bytes` guards against what the churn leaks.
+//!
 //! Run with `cargo bench -p moq-net --features fuzz --bench origin`.
 
 #[path = "../tests/integration/support/mod.rs"]
@@ -2293,6 +2298,194 @@ mod resume_overlap {
 	order!(key, key_rig, true, false);
 	order!(arrival_waiting, arrival_waiting_rig, false, true);
 	order!(key_waiting, key_waiting_rig, true, true);
+}
+
+/// `(background broadcasts, scoped cursors)` shapes for [`hidden_churn`]: half the
+/// background sits under a hidden `.` prefix, and the cursors alternate hidden and public.
+const HIDDEN_CHURN: [(usize, usize); 9] = [
+	(100, 1),
+	(100, 16),
+	(100, 64),
+	(1_000, 1),
+	(1_000, 16),
+	(1_000, 64),
+	(4_000, 1),
+	(4_000, 16),
+	(4_000, 64),
+];
+
+/// `(cycles, scoped cursors)` shapes for [`ephemeral_retained`]. Both wave sizes sit past
+/// the table's one-time growth (a few hundred cycles), so a per-cycle leak reads as a slope.
+const EPHEMERAL_WAVES: [(usize, usize); 4] = [(1_000, 1), (1_000, 64), (10_000, 1), (10_000, 64)];
+
+/// Background broadcasts beneath [`ephemeral_retained`]'s churn.
+const EPHEMERAL_BACKGROUND: usize = 1_000;
+
+/// Counts the wakes of the waiter a public cursor parked on.
+#[derive(Default)]
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Wakes {
+	fn wake(self: std::sync::Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &std::sync::Arc<Self>) {
+		self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+/// A project scope `p0/` holding public broadcasts under `room/` and hidden ones under
+/// `.ovl/`, watched by scoped cursors that alternate including and excluding hidden routes,
+/// while ephemeral hidden broadcasts come and go under `.ctl/`.
+///
+/// This is a platform's shape: one hidden overlay broadcast per ingested broadcast, and
+/// short-lived hidden control broadcasts, beside apps listing the public ones.
+struct Ephemeral {
+	producer: origin::Producer,
+	consumer: origin::Consumer,
+	/// Cursors that include hidden routes: each sees every ephemeral broadcast.
+	hidden: Vec<origin::Routes>,
+	/// Cursors that leave hidden routes out, each parked on a waiter counting its wakes.
+	_public: Vec<origin::Routes>,
+	wakes: std::sync::Arc<Wakes>,
+	/// Held: a cursor keeps only a weak reference to the waiter parked on it.
+	_waiter: kio::Waiter,
+	_background: Vec<origin::Route>,
+	runtime: tokio::runtime::Runtime,
+	next: u64,
+}
+
+impl Ephemeral {
+	fn new(background: usize, cursors: usize) -> Self {
+		// Paused, so a wave can run every linger out without waiting for it.
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.start_paused(true)
+			.build()
+			.unwrap();
+		let (producer, driver) = origin::Producer::new(origin::Config::default());
+		runtime.spawn(moq_net::clock::run(driver));
+		let background = (0..background)
+			.map(|i| {
+				let path = match i % 2 {
+					0 => format!("p0/room/{i}"),
+					_ => format!("p0/.ovl/room/{i}"),
+				};
+				producer.route(path, moq_net::origin::RouteOptions::default()).unwrap()
+			})
+			.collect();
+		let scoped = producer.consume().scope("p0", &Prefixes::all()).unwrap();
+		let (mut hidden, mut public) = (Vec::new(), Vec::new());
+		// Even cursors include hidden routes, so a single cursor still sees the churn.
+		for i in 0..cursors {
+			match i % 2 {
+				0 => hidden.push(scoped.clone().with_hidden(true).routes()),
+				_ => public.push(scoped.clone().with_hidden(false).routes()),
+			}
+		}
+		for cursor in hidden.iter_mut().chain(&mut public) {
+			while cursor.try_next().is_some() {}
+		}
+		let wakes = std::sync::Arc::new(Wakes::default());
+		let waiter = kio::Waiter::new(std::task::Waker::from(wakes.clone()));
+		for cursor in &mut public {
+			assert!(cursor.poll_next(&waiter).is_pending(), "public cursor replay drained");
+		}
+		Self {
+			producer,
+			consumer: scoped,
+			hidden,
+			_public: public,
+			wakes,
+			_waiter: waiter,
+			_background: background,
+			runtime,
+			next: 0,
+		}
+	}
+
+	/// Publish a hidden broadcast, subscribe its one track, deliver a group, and tear it
+	/// all down: hidden cursors see it start and end, and public ones never wake.
+	fn cycle(&mut self) {
+		let name = format!(".ctl/{}", self.next);
+		self.next += 1;
+		let route = self
+			.producer
+			.route(format!("p0/{name}"), moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let source = route.broadcast().create_track("0", timed()).unwrap();
+		let consumer = &self.consumer;
+		self.runtime.block_on(async {
+			let resolved = consumer.request(name.as_str(), None).await.unwrap();
+			let mut subscription = resolved.track("0").unwrap().subscribe(None).await.unwrap();
+			let group = source.append_group(Frame::new(at(0), b"reply".as_ref())).unwrap();
+			group.finish().unwrap();
+			let mut group = subscription.recv_group().await.unwrap().expect("group");
+			group.read_frame().await.unwrap().expect("frame");
+		});
+		for cursor in &mut self.hidden {
+			let event = cursor.try_next().expect("hidden start delivered");
+			assert_eq!(
+				(event.kind, event.announce.prefix.as_str()),
+				(origin::RouteKind::Start, name.as_str())
+			);
+		}
+		drop(source);
+		drop(route);
+		for cursor in &mut self.hidden {
+			let event = cursor.try_next().expect("hidden end delivered");
+			assert_eq!(
+				(event.kind, event.announce.prefix.as_str()),
+				(origin::RouteKind::End, name.as_str())
+			);
+			assert!(cursor.try_next().is_none(), "one start and one end");
+		}
+		assert_eq!(
+			self.wakes.0.load(std::sync::atomic::Ordering::Relaxed),
+			0,
+			"public cursor woken"
+		);
+	}
+}
+
+fn churning_hidden(case: Case<(usize, usize)>) -> Ephemeral {
+	Ephemeral::new(case.of.0, case.of.1)
+}
+
+fn waving_ephemeral(case: Case<(usize, usize)>) -> (Ephemeral, usize) {
+	(Ephemeral::new(EPHEMERAL_BACKGROUND, case.of.1), case.of.0)
+}
+
+/// One ephemeral hidden broadcast's whole life, published, subscribed, delivered, and torn
+/// down, beside `background` broadcasts and the scoped cursors watching them. Only the
+/// hidden cursors may pay for it: a cost per public cursor or per background broadcast
+/// shows up as a slope.
+#[bench(
+	args = cases(HIDDEN_CHURN, |(b, c)| format!("{b}b_{c}c")),
+	setup = churning_hidden,
+)]
+fn hidden_churn(ephemeral: &mut Ephemeral) {
+	ephemeral.cycle();
+}
+
+/// A wave of `cycles` ephemeral broadcasts, then every linger run out: `retained_bytes` is
+/// what the churn leaves behind in the table, the fronts, and the cursors, so it stays flat
+/// over `cycles` unless something leaks per broadcast.
+#[bench(
+	args = cases(EPHEMERAL_WAVES, |(n, c)| format!("{n}n_{c}c")),
+	setup = waving_ephemeral,
+	items = |case: Case<(usize, usize)>| case.of.0,
+)]
+fn ephemeral_retained((mut ephemeral, cycles): (Ephemeral, usize)) -> Ephemeral {
+	for _ in 0..cycles {
+		ephemeral.cycle();
+	}
+	// Past every linger (a track idles out after 30s), on the paused clock.
+	ephemeral
+		.runtime
+		.block_on(async { kio::clock::sleep(Duration::from_secs(60)).await });
+	ephemeral
 }
 
 fn main() {
