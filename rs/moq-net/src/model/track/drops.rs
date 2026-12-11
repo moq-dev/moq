@@ -48,9 +48,9 @@ impl Drops {
 		{
 			self.stale_revision += 1;
 		}
-		let mut affected = groups.start.saturating_sub(1)..groups.end.saturating_add(1);
-		let old: Vec<_> = self.map.overlapping(&affected).map(|(run, _)| run.clone()).collect();
-		for run in &old {
+		let touching = groups.start.saturating_sub(1)..groups.end.saturating_add(1);
+		let mut affected = touching.clone();
+		for (run, _) in self.map.overlapping(&touching) {
 			self.changes.remove(run.start);
 			affected.start = affected.start.min(run.start);
 			affected.end = affected.end.max(run.end);

@@ -42,8 +42,9 @@ as per-tenant accounts in the pool with debt charged to the tenant over its
 share, before building.
 
 Open, for the design: what keys a tenant, such as the grant root, which
-exists today. Pick the same key as
-[broadcast fairness's tenant keying](https://github.com/moq-dev/moq/issues/11267).
+exists today (cluster broadcast fairness in
+[moq-dev/moq#11267](https://github.com/moq-dev/moq/issues/11267) was closed as
+speculative until auth carries tenant identity).
 
 Decided 2026-11-22 (/quest-plan on evicting the latest group and reordering
 the LRU; the maintainer confirmed that goal, then asked the agent to judge

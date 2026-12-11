@@ -20,7 +20,7 @@ Public API: the local pin handle (`moq_net::cache::Pin`) reports whether the ori
 
 ## Waiting
 
-- Maintainer (action): run a dedicated `/quest-plan` session to settle the cluster-pin wire carrier (dedicated peer-session message vs subscription parameter) and open `version.json` `phase = "breaking"` before implementation starts (verify: wire design is recorded in Plan, `version.json` `"phase"` is `"breaking"`, and this wait is deleted).
+- Maintainer (action): settle the cluster-pin wire carrier (dedicated peer-session message vs subscription parameter) and open `version.json` `phase = "breaking"` before implementation starts (verify: wire design is recorded in Plan, `version.json` `"phase"` is `"breaking"`, and this wait is deleted).
 
 ## Closes
 
