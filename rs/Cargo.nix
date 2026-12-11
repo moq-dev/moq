@@ -60803,18 +60803,6 @@ rec {
             ];
           }
           {
-            name = "object_store";
-            packageId = "object_store";
-            usesDefaultFeatures = false;
-            features = [
-              "aws-base"
-              "azure-base"
-              "fs"
-              "gcp-base"
-              "reqwest"
-            ];
-          }
-          {
             name = "once_cell";
             packageId = "once_cell";
           }
@@ -62308,18 +62296,6 @@ rec {
               "objc2-core-graphics"
               "objc2-metal"
               "std"
-            ];
-          }
-          {
-            name = "object_store";
-            packageId = "object_store";
-            usesDefaultFeatures = false;
-            features = [
-              "aws-base"
-              "azure-base"
-              "fs"
-              "gcp-base"
-              "reqwest"
             ];
           }
           {
