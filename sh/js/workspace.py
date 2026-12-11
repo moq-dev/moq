@@ -27,11 +27,13 @@ INSTALL_BUILT = frozenset({"@moq/libav"})
 SITE = "moq-doc"
 SITE_REFERENCE = "moq-doc-api"
 # What else the site build reads: its pages and generators (under doc/, which holds SITE_REFERENCE),
-# the drafts it renders, the Python reference, and the configuration and lockfiles they share.
+# the drafts it renders, the Python reference, and the configuration, shared declarations and
+# lockfiles they read.
 SITE_INPUTS = (
     "doc",
     "drafts",
     "py",
+    "js/common",
     "js/tsconfig.json",
     "package.json",
     "bun.lock",

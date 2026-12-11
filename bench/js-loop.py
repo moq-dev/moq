@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Time the local JS edit loop: `just js check-changed` and `test-changed` after a `@moq/net` edit.
+"""Time the local JS edit loop: `sh/js/workspace.py check` and `test` after a `@moq/net` edit.
 
 Each sample edits js/net/src/track.ts, runs the action on that one-file change list, and restores
 the file. Scenarios:
 
 - internal: a trailing comment, so the emitted `.d.ts` files stay the same.
 - dts: a new export from the internal track.ts, so its `.d.ts` changes but no API report does.
-- cold: the internal edit after deleting every package's dist/ (but the install's) and TypeScript
-  build info.
+- cold: the internal edit after deleting every package's dist/ (but the install's), TypeScript build
+  info, and the local API report and doc site caches. The doc site's machine-wide TypeDoc reference
+  cache stays, as a fresh checkout shares it.
 
 Wall time is the action's; CPU is the user and system time of every process it waited for.
 Run it admitted once, as `quest gate python3 bench/js-loop.py`, so the actions inside run at once.
@@ -43,6 +44,7 @@ def cold():
         if "node_modules" not in info.parts:
             info.unlink()
     shutil.rmtree(ROOT / "node_modules/.cache/moq-api", ignore_errors=True)
+    (ROOT / "node_modules/.cache/moq-doc-site").unlink(missing_ok=True)
 
 
 def sample(action, scenario, changed):

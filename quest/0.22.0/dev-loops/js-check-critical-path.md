@@ -15,8 +15,15 @@ Approach:
 
 1. Run `api.ts` as one long-lived process for the check and hand it each package as soon as that package's build finishes, so reports render beside the remaining builds; keep one process so the parsed standard library stays shared.
 2. Profile `package.ts` and cut its repeated work, such as parsing each file once for both the constructor and import checks, and run publint only where the manifest or file list changed.
+3. Only if the maintainer picks it below: the two approaches the original quest named that [moq-dev/moq#11280](https://github.com/moq-dev/moq/pull/11280) measured and left out, persistent `.tsbuildinfo` builds without `rm -rf dist` (pruning only orphaned outputs) and a Bun-native install check in place of `uv run --no-project python sh/js/install.py frozen`.
 
 Public API: none. Wire: none.
+
+## Waiting
+
+- Maintainer: Drop the original quest's persistent `.tsbuildinfo` builds and Bun-native install check, which moq-dev/moq#11280 measured as no gain? With TypeScript 7, `@moq/net`'s `tsc -b` emits from scratch in 0.30 s against 0.45 s incrementally, and the `uv`-started install check takes 0.06 to 0.26 s per call, against a check of about 10 s.
+  - Drop both (Recommended) - no measurable gain, and incremental builds would add stale-output pruning to every package build
+  - Implement both in this quest - follows the original plan at the cost of that pruning and a second install-check implementation
 
 ## Related
 

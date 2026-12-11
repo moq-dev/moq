@@ -1026,7 +1026,9 @@ interface Entry {
 // The reports of the built package in `dir`, reused while every input of their last render is
 // unchanged: this renderer, the lockfile and patches that pin TypeDoc and every installed package,
 // each loaded file outside node_modules (the package's declarations and its workspace dependencies'
-// sources), and the manifest that resolved each, as well as each declared dependency's.
+// sources), and the manifest that resolved each, as well as each declared dependency's. A failed
+// lookup is not recorded, so a new file that would win module resolution over a loaded one keeps the
+// entry until another input changes; the merge gate always renders afresh.
 export async function cached(
 	dir: string,
 	cache = join(ROOT, "node_modules/.cache/moq-api"),
