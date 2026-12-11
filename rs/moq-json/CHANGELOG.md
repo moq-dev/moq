@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-json-v0.22.1...moq-json-v0.22.2) - 2026-12-11
+
+### Added
+
+- *(net)* cap compressed frames like plain ones and inflate as a bounded stream ([#10884](https://github.com/moq-dev/moq/pull/10884))
+
 ## [0.22.1](https://github.com/moq-dev/moq/compare/moq-json-v0.22.0...moq-json-v0.22.1) - 2026-12-08
 
 ### Other

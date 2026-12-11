@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-net-v0.22.1...moq-net-v0.22.2) - 2026-12-11
+
+### Added
+
+- *(net)* cap compressed frames like plain ones and inflate as a bounded stream ([#10884](https://github.com/moq-dev/moq/pull/10884))
+
+### Fixed
+
+- *(net)* strand minted lite-07 claims on Unroutable and hold unflushed route switches ([#11244](https://github.com/moq-dev/moq/pull/11244))
+- *(net)* count only each claimant's exported way as a lite-06 dominator ([#11233](https://github.com/moq-dev/moq/pull/11233))
+- *(net)* gate Node::own to test and fuzz builds on release
+- *(net)* suppress dominated lite-06 transit claims and batch own revisions ([#11221](https://github.com/moq-dev/moq/pull/11221))
+- *(net)* a route's loss arriving after its news strands no reader ([#11219](https://github.com/moq-dev/moq/pull/11219))
+- *(net)* shrink per-session route and announce tables after churn ([#11217](https://github.com/moq-dev/moq/pull/11217))
+- *(net)* size an inflating segment's capacity to its length
+- *(net)* grow an inflating frame's segment with its output
+- *(net)* rank pre-lite-07 relay links below lite-07 paths ([#11193](https://github.com/moq-dev/moq/pull/11193))
+- *(net)* lite-06 history names only final verdicts, withdrawable until sent (Rust and JS) ([#10867](https://github.com/moq-dev/moq/pull/10867))
+- *(net,tokio)* sample an idle session only while its send estimate is read ([#10122](https://github.com/moq-dev/moq/pull/10122))
+
+### Other
+
+- *(net)* bound a lite-07 peer's per-announcement cost at the announce cap ([#10998](https://github.com/moq-dev/moq/pull/10998))
+
 ## [0.22.1](https://github.com/moq-dev/moq/compare/moq-net-v0.22.0...moq-net-v0.22.1) - 2026-12-08
 
 ### Fixed

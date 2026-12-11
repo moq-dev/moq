@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.1...moq-relay-v0.22.2) - 2026-12-11
+
+### Other
+
+- *(net)* bound a lite-07 peer's per-announcement cost at the announce cap ([#10998](https://github.com/moq-dev/moq/pull/10998))
+
 ## [0.22.1](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.0...moq-relay-v0.22.1) - 2026-12-08
 
 ### Other
