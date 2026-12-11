@@ -277,9 +277,10 @@ lookahead, and the opening arrives before its live edge rather than after it.
 A track joined mid-stream starts up to `lookahead` behind its newest content. Live
 playback asks for the newest group first, which lets it skip a backlog after a
 stall. The order needs moq-lite-07 end to end; an older hop sends newest first.
-A relay serving both kinds of viewer from one upstream subscription asks
-upstream for newest first, so a track with a mixed audience reaches a buffered
-viewer newest first too, and audio sorts the opening before decoding it.
+The order is a send preference: a relay serving both kinds of viewer at the
+same priority asks upstream for newest first wherever their ranges overlap, so
+a track with a mixed audience can reach a buffered viewer newest first too, and
+audio sorts the opening before decoding it.
 
 Durations need a unit; a bare number other than zero is rejected. From script,
 the `delay`, `lookahead`, and `stretch` properties take a `Duration` from

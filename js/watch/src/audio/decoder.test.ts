@@ -646,16 +646,16 @@ for (const cmaf of [false, true]) {
 	it(`decodes a ${cmaf ? "CMAF" : "legacy"} buffered subscription head in timestamp order`, async () => {
 		const playback = await play(Duration.millis(100), true, cmaf);
 		try {
-			for (const ms of [80, 60, 40, 20, 0]) {
+			for (const ms of [60, 40, 20, 0]) {
 				frameTimestamp = (ms - 20) * 1000;
 				playback.push({ ...frame(), group: BigInt(ms / 20) });
 				await playback.caughtUp();
 			}
 			expect(playback.inserted()).toEqual([]);
 
-			// The head spans the 100 ms floor, so it plays from its oldest frame.
-			frameTimestamp = 80_000;
-			playback.push({ ...frame(), group: 5n });
+			// Five 20 ms packets span the 100 ms floor, so the head plays from its oldest frame.
+			frameTimestamp = 60_000;
+			playback.push({ ...frame(), group: 4n });
 			await waitFor(playback.inserted, (value) => value.length >= 5);
 			expect(playback.inserted().slice(0, 5)).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
 		} finally {
@@ -2252,8 +2252,8 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 // and a zero stretch turns the time stretch off in either mode. The subscription reaches the
 // estimator's 2 s ceiling past the delay whatever the stretch is, while the ordered reader that
 // delivers the audio waits a hole out for as long as the ring could still play it: the delay it holds
-// plus that bound, never less than one stretch window, nor less than the join's lag, which a buffered
-// player sets at `delay + lookahead`.
+// plus that bound, never less than one stretch window, nor, for a buffered player whose join reaches
+// back `delay + lookahead`, less than the lookahead past what the ring holds.
 for (const buffered of [false, true]) {
 	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone`, async () => {
 		// The max delay each subscription last asked for, in the order they opened.

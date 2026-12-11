@@ -334,7 +334,9 @@ export class Renderer {
 				broadcast: active,
 				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
-				delay: new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max })),
+				// Joins as audio and video do, the shared max delay back, so a buffered player shows the
+				// cues of a reply written in one burst from its opening.
+				delay: new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max })),
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };

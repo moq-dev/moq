@@ -217,8 +217,8 @@ export class Decoder {
 	// publisher starts a live join.
 	#subscribeMinDelay = new Signal<Duration>(Duration.ZERO);
 	// The ordered reader's max delay, how long it waits for a missing group before reporting a gap:
-	// as long as the ring could still play it, and no less than the join's lag, plus the warmup the
-	// subscription adds.
+	// as long as the ring could still play it, and no less than the lookahead past what it holds, plus
+	// the warmup the subscription adds.
 	#readMaxDelay = new Signal<Duration>(Duration.ZERO);
 	// The container consumer's delay: the join's lag to start at and the shared budget. Its warmup
 	// reaches the start further back, to the media the decoder primes on.
@@ -390,13 +390,15 @@ export class Decoder {
 		const held = ring ? ring.held(delay) : delay;
 		// A cold join starts the shared max delay behind the live edge: the delay when live, and the
 		// delay plus the lookahead when buffered, so a reply written in one burst ahead of its playback
-		// starts at its opening. The ordered read waits at least that long, since a max below the join's
-		// lag would skip the join's own oldest groups.
+		// starts at its opening. The ordered read waits a hole out for at least the lookahead past what
+		// the ring holds, which a nonzero stretch already does, since a max below the join's lag would
+		// skip the join's own oldest groups: a reply that fits the lookahead is never cut.
 		const join = budget.maxDelay;
 		this.#delay.set({ min: join, max });
 		this.#subscribeMinDelay.set(join.add(warmup));
 		this.#subscribeMaxDelay.set(max.add(warmup));
-		this.#readMaxDelay.set(holeWait(held, bound(budget)).max(join).add(warmup));
+		const lookahead = join.saturatingSub(delay);
+		this.#readMaxDelay.set(holeWait(held, bound(budget)).max(held.add(lookahead)).add(warmup));
 	}
 
 	// The shared delay and max delay, and the stretch threshold the ring skips past.
@@ -755,7 +757,7 @@ export class Decoder {
 			};
 			decoder.configure(decoderConfig);
 
-			const order = this.#order();
+			const order = this.#order(config);
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
 				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
@@ -846,7 +848,7 @@ export class Decoder {
 			};
 			decoder.configure(decoderConfig);
 
-			const order = this.#order();
+			const order = this.#order(config);
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
 				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
@@ -969,12 +971,15 @@ export class Decoder {
 
 	// A buffered subscription holds its head until it spans the floor, which playback waits for
 	// anyway, or has waited the live join's max.
-	#order(): Order<FrameRead> {
+	#order(config: DecoderConfig): Order<FrameRead> {
 		if (!this.sync.out.buffered.peek()) return new Order(undefined);
-		return new Order(() => ({
-			floor: this.sync.out.delay.peek().asMicros(),
-			maxDelay: this.#subscribeMaxDelay.peek().asMicros(),
-		}));
+		return new Order({
+			bounds: () => ({
+				floor: this.sync.out.delay.peek().asMicros(),
+				maxDelay: this.#subscribeMaxDelay.peek().asMicros(),
+			}),
+			duration: ({ frame }) => readDuration(frame, config).asMicros(),
+		});
 	}
 
 	// Reads `ordered` in key order, playing each gap it reports as the hole, and observes every arrival
@@ -1280,12 +1285,16 @@ function spawnFatal(effect: Effect, failure: Signal<Error | undefined>, task: ()
 
 // Released reads are timestamp ordered and remain owned by the decode loop while it waits. Count
 // their actual duration, not the distance to the next packet, which could include missing audio.
+// How long a frame plays: its packet's own duration, else the codec's frame, else nothing.
+function readDuration(frame: Container.Frame, config: DecoderConfig): Duration {
+	return packetDuration(config.codec, frame) ?? frameDuration(config) ?? Duration.ZERO;
+}
+
 function queuedRanges(reads: FrameRead[], config: DecoderConfig): Container.BufferedRanges {
 	const ranges: Container.BufferedRanges = [];
 	for (const { frame } of reads) {
 		const start = frame.timestamp;
-		const duration = packetDuration(config.codec, frame) ?? frameDuration(config) ?? Duration.ZERO;
-		const end = start.add(duration);
+		const end = start.add(readDuration(frame, config));
 		const last = ranges.at(-1);
 		if (last && start.le(last.end.add(ADJACENT))) last.end = last.end.max(end);
 		else ranges.push({ start, end });

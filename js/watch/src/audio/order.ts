@@ -1,5 +1,11 @@
 import { type Duration, type Instant, now } from "@moq/clock";
 
+/** What a buffered {@link Order} holds for: its bounds and each frame's duration, in microseconds. */
+export interface Hold<T> {
+	bounds: () => { floor: number; maxDelay: number };
+	duration: (read: T) => number;
+}
+
 /**
  * Puts one subscription's frames in timestamp order for the audio decoder.
  *
@@ -17,36 +23,38 @@ import { type Duration, type Instant, now } from "@moq/clock";
  * admitted.
  */
 export class Order<T extends { frame: { timestamp: Duration } }> {
-	// The current bounds in microseconds, while the head is still arriving.
-	#hold: (() => { floor: number; maxDelay: number }) | undefined;
+	// The current bounds in microseconds, and each frame's duration, while the head is still arriving.
+	#hold: Hold<T> | undefined;
 	// The head, in arrival order.
 	#held: T[] = [];
 	// When the head's first frame arrived.
 	#arrived?: Instant;
-	// The oldest and newest held timestamps.
-	#span?: { oldest: number; newest: number };
+	// The oldest and newest held timestamps, and where the held audio ends.
+	#span?: { oldest: number; newest: number; end: number };
 	// The newest frame admitted since the decoder was last reset.
 	#newest?: number;
 
 	/** Hold the head within the bounds `hold` reports, or pass each frame straight through. */
-	constructor(hold: (() => { floor: number; maxDelay: number }) | undefined) {
+	constructor(hold: Hold<T> | undefined) {
 		this.#hold = hold;
 	}
 
 	/** Accept a frame, returning the frames released for decoding, oldest first. */
 	push(read: T): T[] {
-		const hold = this.#hold?.();
-		if (!hold) return [read];
+		if (!this.#hold) return [read];
+		const { floor, maxDelay } = this.#hold.bounds();
 
 		const timestamp = read.frame.timestamp.asMicros();
 		this.#arrived ??= now();
 		this.#held.push(read);
 		const oldest = Math.min(this.#span?.oldest ?? timestamp, timestamp);
 		const newest = Math.max(this.#span?.newest ?? timestamp, timestamp);
-		this.#span = { oldest, newest };
+		// Through the last packet's end, as playback measures what it holds.
+		const end = Math.max(this.#span?.end ?? timestamp, timestamp + this.#hold.duration(read));
+		this.#span = { oldest, newest, end };
 
 		const waited = now().since(this.#arrived).asMicros();
-		if (newest - oldest >= hold.floor || waited >= hold.maxDelay) return this.flush();
+		if (end - oldest >= floor || waited >= maxDelay) return this.flush();
 		return [];
 	}
 
