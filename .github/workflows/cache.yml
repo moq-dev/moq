@@ -10,12 +10,56 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Warm publishes the dev shell and @moq/libav, which most pushes leave unchanged, so it
+  # runs only for a push that touched their inputs (or a dispatch). Runtime has no such
+  # gate: every push changes the crates it builds, and `just gh cache-rev` pins its closures.
+  changes:
+    name: Changes
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      warm: ${{ steps.warm.outputs.warm }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Did the push change what warm publishes?
+        id: warm
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          # The gate only saves work, so anything it cannot decide (a dispatch, a push whose
+          # base GitHub cannot compare) warms.
+          warm=true
+          if [ "$EVENT" = push ]; then
+            if files=$(gh api --paginate "repos/$REPO/compare/$BEFORE...$SHA" --jq '.files[].filename'); then
+              bash sh/gh/cache-warm-inputs.sh <<< "$files" || warm=false
+            else
+              echo "::warning::could not compare $BEFORE...$SHA; warming"
+            fi
+          fi
+          echo "warm=$warm" >> "$GITHUB_OUTPUT"
+
   warm:
     name: Warm (${{ matrix.runner }})
-    if: github.ref == 'refs/heads/main'
+    needs: changes
+    if: github.ref == 'refs/heads/main' && needs.changes.outputs.warm == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     environment: cache-write
+    # One active and one pending run per runner: rapid pushes stop queueing a whole
+    # matrix each on the five macOS runners GitHub allows at once. A pending run is
+    # replaced, never the active one, so a cold macOS upload is not starved on busy
+    # `main`; the newest push's warm builds the newest inputs anyway.
+    concurrency:
+      group: cache-warm-${{ matrix.runner }}-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

@@ -8,17 +8,23 @@ cache:
 cache-runtime:
     bash sh/gh/cache-runtime.sh
 
-# Print the newest main commit whose Cache push run succeeded: its closures are all on nix.moq.dev.
+# Print the newest main commit whose Cache push run published its runtime closures to nix.moq.dev.
+# The runtime job decides, not the run: a warm job skipped, or replaced by a newer push, leaves the run cancelled
+# or skipped though the runtime closures went up.
 cache-rev:
     #!/usr/bin/env bash
     set -euo pipefail
-    rev=$(gh run list --repo moq-dev/moq --workflow cache.yml --branch main --event push \
-        --status success --limit 1 --json headSha --jq '.[0].headSha // empty')
-    if [[ -z "$rev" ]]; then
-        echo "no successful Cache run found on main" >&2
-        exit 1
-    fi
-    echo "$rev"
+    while read -r id rev; do
+        runtime=$(gh run view "$id" --repo moq-dev/moq --json jobs \
+            --jq '[.jobs[] | select(.name | startswith("Runtime")) | .conclusion] | first // ""')
+        if [[ "$runtime" == success ]]; then
+            echo "$rev"
+            exit 0
+        fi
+    done < <(gh run list --repo moq-dev/moq --workflow cache.yml --branch main --event push \
+        --limit 30 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
+    echo "no Cache run on main published its runtime closures" >&2
+    exit 1
 
 # Build the runner image with a temporary policy on a disposable hosted runner.
 runner-vm-ci:
@@ -113,6 +119,7 @@ test:
     slot; run python3 sh/gh/test-inventory.test.py & pids+=($!)
     slot; run bun test ./sh/gh/remeasure.test.ts & pids+=($!)
     slot; run bun test ./sh/gh/setup.test.ts & pids+=($!)
+    slot; run bun test ./sh/gh/cache.test.ts & pids+=($!)
     slot; run bun sh/gh/queue.test.ts & pids+=($!)
     slot; run python3 sh/gh/install-formula.test.py & pids+=($!)
     slot; run sh/gh/release.test.sh & pids+=($!)

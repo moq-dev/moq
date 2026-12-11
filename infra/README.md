@@ -309,6 +309,12 @@ rebuilds only the crates whose source, features, or dependencies changed. The ot
 platforms have no Smoke nix lane. Runtime warms serialize: the active run
 finishes and new pushes replace only the pending run, avoiding duplicate
 builds without starving publication or delaying the dev-shell matrix.
+The dev-shell matrix runs only for a push that changed its inputs
+(`sh/gh/cache-warm-inputs.sh`) or a dispatch, and likewise keeps one active and
+one pending run per runner. `just gh cache-rev` reads the runtime job's
+conclusion, so a replaced or skipped warm never hides a published commit.
+Skipped pushes refresh no dev-shell paths, so after 14 days without a change to
+its inputs they expire, and the next such push or dispatch republishes them.
 Its lifecycle rule (`infra/nix/lifecycle.json`) hides each object 14 days
 after its newest upload and deletes it a day later. `nix copy` never re-uploads a path the bucket already has, so a
 path many commits reuse keeps its first upload's age. Each job therefore
