@@ -23,14 +23,17 @@ first dial fail fast.
 - Reproduce first: slow the code under test (pin the test to one core with
   `taskset`, or inject a delay between the reconnect loop closing its phase and
   the sink's monitor reading it) rather than loading the host.
-- Leads, both silent paths in the sink's session monitor
-  (`rs/moq-gst/src/sink/session.rs`): it returns without a word when
-  `monitor.state().phase` is not `Closed { failure: Some(_) }` as the loop's end
-  reaches it (around line 505), and the ERROR goes out only when `fail_session`
-  returns a generation (around lines 514-519), so a failure that lands before
-  the Ready->Playing change opens one may post nothing. Also check
-  `publish_finished`'s "discarding a message from a replaced publication" path
-  in `rs/moq-gst/src/sink/imp.rs`.
+- Leads: every silent `return` in the sink's session monitor
+  (`rs/moq-gst/src/sink/session.rs`). The state arm returns without a word
+  when `monitor.state().phase` is not `Closed { failure: Some(_) }` as the
+  loop's end reaches it (around line 505). The `send_bandwidth`,
+  `recv_bandwidth`, and `connection_stats.presence_changed()` arms each return
+  on a closed channel (around lines 528-538), so if one closes before the
+  biased state arm sees the failure, the monitor ends with nothing posted.
+  Also check `publish_finished`'s "discarding a message from a replaced
+  publication" path in `rs/moq-gst/src/sink/imp.rs`. Ruled out: a dial failing
+  before the first generation exists, since `start_session` installs it before
+  `ReadyToPaused` calls `mark_registered` and `forward` waits for registration.
 - Fix whichever drops the ERROR in moq-gst itself: a failed first connect is
   reported however the threads interleave. Keep the test's assertions (ERROR
   posted, status `Failed`, ERROR after watchers read `Failed`, no redial).
