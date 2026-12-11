@@ -27162,21 +27162,21 @@ fn ordered_next_skip_reports_in_order_interrupted_late_and_trailing_skips() {
 	// poll_next_item, and arrives on poll_next_skip without repeating 1..3 or 5..7.
 	requests.skip_groups(3..5);
 	assert!(ordered.poll_next_item(&waiter).is_pending());
-	assert_eq!(drain_skips(&mut ordered), [3..5]);
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(3..5)));
 	assert!(ordered.poll_next_skip(&waiter).is_pending());
 
 	// Adjacent skips yield only the newly skipped part.
 	requests.skip_groups(8..10);
-	assert_eq!(drain_skips(&mut ordered), [8..10]);
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(8..10)));
 	requests.skip_groups(10..12);
-	assert_eq!(drain_skips(&mut ordered), [10..12]);
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(10..12)));
 
 	// Trailing skip before a declared end is drained before poll_next_skip ends with None.
 	requests.skip_groups(12..15);
 	// A skip past the declared end is clipped out once the end is known.
 	requests.skip_groups(20..25);
 	producer.finish_at(Position::group(15)).unwrap();
-	assert_eq!(drain_skips(&mut ordered), [12..15]);
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(12..15)));
 	assert!(
 		ordered.poll_next_skip(&waiter).is_pending(),
 		"Producer keeps track open"

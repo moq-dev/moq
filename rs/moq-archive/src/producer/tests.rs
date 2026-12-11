@@ -1212,7 +1212,7 @@ async fn default_writer_stays_v2_and_writes_no_skip_records() {
 	req.skip_groups(101..200);
 	req_group(&req, &[(200, "b")]);
 	req.skip_groups(201..300);
-	let _video = video.finish_at(Position::group(300)).unwrap();
+	video.finish_at(Position::group(300)).unwrap();
 	broadcast.close();
 	finished(task).await;
 
@@ -1289,11 +1289,11 @@ async fn v3_trailing_skips_flush_on_idle_and_track_end() {
 
 	// Trailing skips right before track end flush into the next skip-only record.
 	video_req.skip_groups(60..100);
-	let _video = video.finish_at(Position::group(100)).unwrap();
+	video.finish_at(Position::group(100)).unwrap();
 
 	// A track with only skips and no media groups persists its skips too.
 	empty_req.skip_groups(0..10);
-	let _empty = empty.finish_at(Position::group(10)).unwrap();
+	empty.finish_at(Position::group(10)).unwrap();
 
 	broadcast.close();
 	finished(task).await;
@@ -1396,7 +1396,7 @@ async fn v3_skip_below_continuation_writes_skip_record() {
 	assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), [key(100, 0), key(100, 1)]);
 	assert_eq!(stored[&key(100, 0)].skips, Some(Vec::new()));
 	assert_eq!(stored[&key(100, 1)].frame_start, 1);
-	assert_eq!(stored[&key(100, 1)].skips, Some(vec![101..200]));
+	assert_eq!(stored[&key(100, 1)].skips, Some(std::iter::once(101..200).collect()));
 
 	let records = skip_records(&store, "video").await;
 	assert_eq!(records.len(), 1);
@@ -1429,7 +1429,7 @@ async fn v3_restart_continues_skip_sequence_without_conflict() {
 	let task = spawn(&store, &broadcast, cfg);
 	settle().await;
 	req.skip_groups(10..20);
-	let _video = video.finish_at(Position::group(20)).unwrap();
+	video.finish_at(Position::group(20)).unwrap();
 	broadcast.close();
 	finished(task).await;
 

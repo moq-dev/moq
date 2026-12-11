@@ -161,7 +161,7 @@ pub fn seeds() -> Vec<Seed> {
 	};
 	push(Kind::Timed, &timed.encode(true).expect("a seed encodes"));
 	let v3_timed = Object {
-		skips: Some(vec![4..6]),
+		skips: Some(std::iter::once(4..6).collect()),
 		..timed.clone()
 	};
 	push(Kind::Timed, &v3_timed.encode(true).expect("a seed encodes"));

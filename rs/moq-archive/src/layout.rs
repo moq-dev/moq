@@ -430,6 +430,10 @@ impl SkipRecord {
 		Ok(buf.freeze())
 	}
 
+	#[cfg_attr(
+		not(any(test, feature = "fuzz")),
+		allow(dead_code, reason = "skip-only record replay lands in archive-hole-verdicts")
+	)]
 	pub(crate) fn decode(mut buf: impl Buf) -> Result<Self> {
 		let version = read(&mut buf)?;
 		if !(3..=MAX_VERSION).contains(&version) {
@@ -897,22 +901,22 @@ mod tests {
 					frames: vec![frame(None, b"b")],
 				},
 			],
-			skips: Some(vec![5..8]),
+			skips: Some(std::iter::once(5..8).collect()),
 		};
 		let bytes = continuation.encode(false).unwrap();
 		assert_eq!(Object::decode(bytes, false).unwrap(), continuation);
-		continuation.skips = Some(vec![0..3]);
+		continuation.skips = Some(std::iter::once(0..3).collect());
 		assert!(matches!(continuation.encode(false), Err(Error::Sequence)));
-		continuation.skips = Some(vec![3..4]);
+		continuation.skips = Some(std::iter::once(3..4).collect());
 		assert!(matches!(continuation.encode(false), Err(Error::Sequence)));
 
 		// Invalid inline skip tables are refused.
 		let invalid_cases = [
-			vec![5..5],       // empty
-			vec![1..3, 3..5], // adjacent (uncoalesced)
-			vec![4..6, 2..3], // unsorted
-			vec![2..4],       // overlaps entry 2
-			vec![9..11],      // past last entry 10
+			std::iter::once(5..5).collect(),  // empty
+			vec![1..3, 3..5],                 // adjacent (uncoalesced)
+			vec![4..6, 2..3],                 // unsorted
+			std::iter::once(2..4).collect(),  // overlaps entry 2
+			std::iter::once(9..11).collect(), // past last entry 10
 		];
 		for bad in invalid_cases {
 			let mut candidate = object.clone();
@@ -944,7 +948,7 @@ mod tests {
 		}
 		assert!(matches!(
 			SkipRecord {
-				skips: vec![ID_MAX + 1..ID_MAX + 2],
+				skips: std::iter::once(ID_MAX + 1..ID_MAX + 2).collect(),
 			}
 			.encode(),
 			Err(Error::Id(_))

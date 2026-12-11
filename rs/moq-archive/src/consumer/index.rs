@@ -274,8 +274,8 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 
 	let (listed, through, through_skip) = match offset == origin {
 		true => {
-			let (objects, skips, _) = parse(&dir, metas)?;
-			(Ok((objects, skips)), through, through_skip)
+			let parsed = parse(&dir, metas)?;
+			(Ok((parsed.objects, parsed.skips)), through, through_skip)
 		}
 		false => {
 			let (through, through_skip) = {
@@ -313,13 +313,13 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 /// order, so it is sorted here.
 pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, end: bool) -> Result<Listed> {
 	let metas: Vec<_> = store.list_with_offset(Some(dir), cursor).try_collect().await?;
-	let (objects, skips, found) = parse(dir, metas)?;
+	let parsed = parse(dir, metas)?;
 	let mut listed = Listed {
-		objects,
-		skips,
+		objects: parsed.objects,
+		skips: parsed.skips,
 		end: None,
 	};
-	if end && let Some(path) = found {
+	if end && let Some(path) = parsed.end {
 		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
 		// one stopped without finishing.
 		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
@@ -327,12 +327,18 @@ pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, e
 	Ok(listed)
 }
 
+struct Parsed {
+	objects: Vec<Listing>,
+	skips: Vec<(u64, Path)>,
+	end: Option<Path>,
+}
+
 /// Sort a listing of a track's directory into its objects, oldest first, its skip-only records,
 /// oldest first, and its `end` key, refusing anything the layout does not name.
-fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Vec<(u64, Path)>, Option<Path>)> {
+fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<Parsed> {
 	let mut objects = Vec::new();
 	let mut skips = Vec::new();
-	let mut found = None;
+	let mut end = None;
 	for meta in metas {
 		// A listing is recursive; anything deeper than the track's own entries is foreign.
 		if meta.location.prefix_match(dir).is_none_or(|parts| parts.count() != 1) {
@@ -344,14 +350,14 @@ fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Vec<(u64, 
 			.ok_or_else(|| Error::Path(meta.location.to_string()))?;
 		match Name::parse(filename)? {
 			Name::Info => {}
-			Name::End => found = Some(meta.location),
+			Name::End => end = Some(meta.location),
 			Name::Object(start) => objects.push(((start.group, start.frame), meta.location)),
 			Name::Skip(seq) => skips.push((seq, meta.location)),
 		}
 	}
 	objects.sort();
 	skips.sort();
-	Ok((objects, skips, found))
+	Ok(Parsed { objects, skips, end })
 }
 
 /// A track's `.info`.

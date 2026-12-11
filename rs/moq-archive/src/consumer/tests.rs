@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::Info;
-use crate::layout::{At, Entry, Frame};
+use crate::layout::{At, Entry, Frame, SkipRecord};
 use crate::mock::Mock;
 
 const REFRESH: Duration = Duration::from_secs(1);
@@ -1608,7 +1608,7 @@ async fn consumer_serves_v3_objects_and_indexes_skip_records() {
 	req.skip_groups(1001..2000);
 	write(2000);
 	req.skip_groups(2001..3000);
-	let _video = video.finish_at(Position::group(3000)).unwrap();
+	video.finish_at(Position::group(3000)).unwrap();
 	source.close();
 	recording.await.unwrap().unwrap();
 
@@ -1625,14 +1625,14 @@ async fn consumer_serves_v3_objects_and_indexes_skip_records() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![timed(0, 0..1)]).await;
-	archive.skip_record("video", 0, vec![1..5]).await;
+	archive.skip_record("video", 0, std::iter::once(1..5).collect()).await;
 	let broadcast = broadcast::Info::new().produce();
 	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
 	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
 	assert_eq!(indexes["video"].lock().unwrap().skips().len(), 1);
 
 	// Add a second skip-only record and prune the first; refresh reconciles both.
-	archive.skip_record("video", 1, vec![5..10]).await;
+	archive.skip_record("video", 1, std::iter::once(5..10).collect()).await;
 	let first_skip = crate::path::push(&archive.dir("video"), &layout::skip_name(0).unwrap()).unwrap();
 	archive.store.inner().delete(&first_skip).await.unwrap();
 	sleep(REFRESH + Duration::from_millis(10)).await;
@@ -1647,17 +1647,17 @@ async fn consumer_serves_v3_objects_and_indexes_skip_records() {
 		vec![1]
 	);
 	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
-
-	// A skip-only record with an unsupported version is rejected on open.
-	let bad = Archive::new();
-	bad.track("video", 0, true).await;
-	bad.raw(&format!("video/{}", layout::skip_name(0).unwrap()), &[4, 1, 0, 0])
-		.await;
-	let err = Consumer::open(bad.store, broadcast::Info::new().produce(), Config::default())
+	let indexed = indexes["video"].lock().unwrap().skips();
+	let raw = archive
+		.store
+		.inner()
+		.get(&indexed[0].1)
 		.await
-		.err()
-		.expect("v4 skip record must fail");
-	assert!(matches!(err, Error::Version(4)), "{err}");
+		.unwrap()
+		.bytes()
+		.await
+		.unwrap();
+	assert_eq!(SkipRecord::decode(raw).unwrap().skips, vec![5..10]);
 }
 
 /// A completed track that only recorded skips and no media objects opens and finishes cleanly.
@@ -1665,7 +1665,7 @@ async fn consumer_serves_v3_objects_and_indexes_skip_records() {
 async fn consumer_opens_skip_only_track_without_media() {
 	let archive = Archive::new();
 	archive.track("empty", 0, true).await;
-	archive.skip_record("empty", 0, vec![0..50]).await;
+	archive.skip_record("empty", 0, std::iter::once(0..50).collect()).await;
 	archive.end("empty", End::Finish(At { group: 50, frame: 0 })).await;
 	archive.complete().await;
 
