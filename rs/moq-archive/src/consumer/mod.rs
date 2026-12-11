@@ -247,7 +247,8 @@ impl<S: ObjectStore> Consumer<S> {
 				.broadcast
 				.create_track(name.as_str(), info)
 				.ok_or(moq_net::Error::Duplicate)?;
-			let dynamic = producer.requests();
+			// The store serves a fill from any frame of a stored group.
+			let dynamic = producer.requests().partial_groups();
 			self.tracks.insert(
 				name,
 				Track {

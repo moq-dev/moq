@@ -241,10 +241,6 @@ impl EcnCodepoint {
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct IssuedCid {
 	/// The path it addresses
-	#[allow(
-		dead_code,
-		reason = "only the many-path route reads it; the tests check it until then"
-	)]
 	pub(crate) path: PathId,
 	pub(crate) sequence: u64,
 	pub(crate) id: ConnectionId,

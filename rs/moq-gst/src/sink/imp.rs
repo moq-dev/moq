@@ -76,36 +76,113 @@ impl TryFrom<Settings> for ResolvedSettings {
 /// Live state for one READY to PAUSED run.
 struct State {
 	session: Session,
+	/// How long a clean end keeps the finished broadcast up before its EOS.
+	linger: Duration,
+	/// The publication the pads write into now. A flushing restart after its EOS replaces it.
+	generation: Generation,
+}
+
+/// One publication within a run: a broadcast under its own identity, its catalog, and the producers
+/// its pads build in it.
+///
+/// A run opens the first at READY -> PAUSED. The first FLUSH_STOP or STREAM_START after its EOS opens
+/// the next: pads already flushing join it at once, the rest as their own stream resumes (see
+/// [`rejoin_locked`]), never opening one of their own, so each generation aggregates EOS over one set
+/// of pads.
+struct Generation {
+	/// The end of this generation, mirrored for the pad threads that read it without the control lock.
+	/// Also its identity: a message or linger task from a replaced generation no longer matches.
+	completion: CompletionHandle,
 	route: moq_net::origin::Route,
-	catalog: Option<moq_mux::catalog::Producer>,
 	wall: std::sync::Arc<super::wall::Wall>,
 	/// Follows the published catalog, so a pad reports demand once its track is listed.
 	watch: Watch,
-	/// The configured track names this run ended, which it never publishes again.
+	/// The configured track names this generation ended, which it never publishes again.
 	names: Names,
-	/// How long a clean end keeps the finished broadcast up before its EOS.
-	linger: Duration,
-	/// How far a clean finish has wound the publication down.
-	drain: Drain,
+	stage: Stage,
 }
 
-/// How far a cleanly finished publication has wound down, ending in its one EOS.
-enum Drain {
-	/// The publication has not finished cleanly.
-	Open,
-	/// Serving the finished broadcast for its linger, until the task ends or a stop aborts it.
+/// How far a generation has wound down, ending in its one EOS.
+enum Stage {
+	/// Publishing into its catalog. A session failure ends the generation through `completion` alone
+	/// and leaves the catalog for the stop to finalize.
+	Open(Box<moq_mux::catalog::Producer>),
+	/// Finished cleanly; serving the broadcast for its linger, until the task ends, a restart, or a
+	/// stop aborts it.
 	Lingering(tokio::task::AbortHandle),
 	/// The finished broadcast closed, so the EOS it owes may go out.
 	Closed,
-	/// The EOS went out. One per publication, not per entry to PLAYING: a finished publication is
-	/// terminal here, so there is nothing to announce twice.
+	/// The EOS went out. One per generation, not per entry to PLAYING: a finished generation is
+	/// terminal, so there is nothing to announce twice.
 	Posted,
+	/// The session failed, holding the catalog it left for the stop to finalize, or a producer or the
+	/// catalog failed to finalize.
+	Failed(Option<Box<moq_mux::catalog::Producer>>),
 }
 
-impl State {
-	/// Whether this publication still accepts pads, negotiation and buffers.
+impl Generation {
+	/// Publish a new generation on `session`, reporting catalog listings to `element`.
+	fn start(session: &Session, element: &super::MoqSink) -> Result<Self> {
+		let (route, catalog) = session.publish()?;
+		let wall = super::wall::Wall::new(&catalog);
+		let element = element.downgrade();
+		let watch = Watch::start(&catalog, move |listed| {
+			if let Some(element) = element.upgrade() {
+				element.imp().expose_listed(listed);
+			}
+		})?;
+		Ok(Self {
+			completion: super::session::CompletionState::new(),
+			route,
+			wall,
+			watch,
+			names: Names::default(),
+			stage: Stage::Open(Box::new(catalog)),
+		})
+	}
+
+	/// Whether this generation still accepts pads, negotiation and buffers.
 	fn is_open(&self) -> bool {
-		self.session.completion().is_open()
+		self.completion.is_open()
+	}
+
+	/// The catalog pads publish into, while the generation is open.
+	fn catalog(&self) -> Option<&moq_mux::catalog::Producer> {
+		match &self.stage {
+			Stage::Open(catalog) => Some(&**catalog),
+			_ => None,
+		}
+	}
+
+	/// End an open generation on a session failure, keeping its catalog for the stop to finalize.
+	/// False if it already ended.
+	fn fail(&mut self) -> bool {
+		if !self.completion.fail() {
+			return false;
+		}
+		self.stage = match std::mem::replace(&mut self.stage, Stage::Failed(None)) {
+			Stage::Open(catalog) => Stage::Failed(Some(catalog)),
+			other => other,
+		};
+		true
+	}
+
+	/// Whether `lifecycle` belongs to another generation, which it leaves for this one when its stream
+	/// resumes. An unlinked pad is not stale: it links once its admission or session confirms.
+	fn is_stale(&self, lifecycle: &PadLifecycle) -> bool {
+		lifecycle
+			.completion
+			.as_ref()
+			.is_some_and(|completion| !std::sync::Arc::ptr_eq(completion, &self.completion))
+	}
+
+	/// Close the broadcast, cutting a linger short. Its producers were already finished or are
+	/// finalized by the caller.
+	fn close(&self) {
+		if let Stage::Lingering(lingering) = &self.stage {
+			lingering.abort();
+		}
+		self.route.broadcast().close();
 	}
 }
 
@@ -121,9 +198,9 @@ struct Control {
 	playing: bool,
 }
 
-/// Claim this publication's EOS, if it is owed and may go out now.
+/// Claim this generation's EOS, if it is owed and may go out now.
 ///
-/// One claim per publication, so whichever arrives first (the transition into PLAYING, or the end of
+/// One claim per generation, so whichever arrives first (the transition into PLAYING, or the end of
 /// the linger) is the only one that posts. Called under `control`, which is what serializes the two.
 fn claim_eos(control: &mut Control) -> Posted {
 	if !control.playing {
@@ -132,13 +209,14 @@ fn claim_eos(control: &mut Control) -> Posted {
 	let Some(state) = control.live.as_mut() else {
 		return Posted::Nothing;
 	};
-	// Only a clean finish drains, so a drained publication ended with EOS.
-	if !matches!(state.drain, Drain::Closed) {
+	let generation = &mut state.generation;
+	// Only a clean finish drains, so a drained generation ended with EOS.
+	if !matches!(generation.stage, Stage::Closed) {
 		return Posted::Nothing;
 	}
-	state.drain = Drain::Posted;
+	generation.stage = Stage::Posted;
 	Posted::Message {
-		session: state.session.completion(),
+		generation: generation.completion.clone(),
 		kind: MessageKind::Eos,
 	}
 }
@@ -149,15 +227,15 @@ struct PadUpdate {
 	changes: Notifications,
 }
 
-/// A deferred element message together with the publishing session that earned it.
+/// A deferred element message together with the generation that earned it.
 #[derive(Default)]
 enum Posted {
 	/// Nothing to post: the pass did not run.
 	#[default]
 	Nothing,
-	/// A message earned by one publishing session, identified by that session's completion handle.
+	/// A message earned by one generation, identified by its completion handle.
 	Message {
-		session: CompletionHandle,
+		generation: CompletionHandle,
 		kind: MessageKind,
 	},
 }
@@ -170,6 +248,8 @@ enum MessageKind {
 	FinalizeError(String),
 	/// The reconnect task stopped on a terminal error.
 	SessionError(String),
+	/// The next generation could not be published after the last one's EOS.
+	RestartError(String),
 }
 
 /// Whether confirming an admission left a usable pad.
@@ -178,9 +258,10 @@ enum Admission {
 	Rejected,
 }
 
-/// The result of a finalize pass: which pads to report, and what the element owes the bus.
+/// The result of a finalize pass or a session failure: which pads to report, and what the element
+/// owes the bus.
 #[derive(Default)]
-struct Finished {
+pub(super) struct Finished {
 	updates: Vec<PadUpdate>,
 	message: Posted,
 }
@@ -459,14 +540,16 @@ impl ElementImpl for MoqSink {
 		};
 		{
 			let mut control = self.control.lock().unwrap();
-			if control.live.as_ref().is_some_and(|state| !state.is_open()) {
+			if control.live.as_ref().is_some_and(|state| !state.generation.is_open()) {
 				gst::warning!(CAT, "refusing a pad: the publication has ended");
 				return None;
 			}
-			if let Some(state) = control.live.as_ref()
-				&& let Some(catalog) = state.catalog.as_ref()
+			if let Some(generation) = control.live.as_ref().map(|state| &state.generation)
+				&& let Some(catalog) = generation.catalog()
 			{
-				pad.lifecycle().media.reserve(catalog, state.wall.clone(), &state.names);
+				pad.lifecycle()
+					.media
+					.reserve(catalog, generation.wall.clone(), &generation.names);
 			}
 			control.admissions.insert(pad.clone());
 		}
@@ -528,6 +611,22 @@ impl ElementImpl for MoqSink {
 			self.maybe_finish_locked(&mut control)
 		};
 		self.publish_finished(finished);
+	}
+
+	/// A pipeline seek reaches every sink element, so an upstream event goes out on every sink pad, as a
+	/// muxer forwards one. The default would hand it to a sink pad's own event function instead, which
+	/// sends nothing upstream, so a seek never reached the sources and the stream never resumed.
+	fn send_event(&self, event: gst::Event) -> bool {
+		// A flush also travels downstream, so one sent to this element is not pushed upstream.
+		if !event.is_upstream() || event.is_downstream() {
+			return self.parent_send_event(event);
+		}
+		// Every pad, not the first that succeeds: each may lead to a different source.
+		let mut sent = false;
+		for pad in self.obj().sink_pads() {
+			sent |= pad.push_event(event.clone());
+		}
+		sent
 	}
 
 	fn change_state(&self, transition: gst::StateChange) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
@@ -598,47 +697,35 @@ impl MoqSink {
 			gst::error!(CAT, obj = self.obj(), "invalid settings: {err:#}");
 			gst::StateChangeError
 		})?;
-		let (session, registration, route, catalog) =
-			Session::start(settings, self.obj().downgrade()).map_err(|err| {
-				gst::error!(CAT, obj = self.obj(), "failed to start session: {err:?}");
-				gst::StateChangeError
-			})?;
-		let completion = session.completion();
-		let wall = super::wall::Wall::new(&catalog);
-		let element = self.obj().downgrade();
-		let watch = Watch::start(&catalog, move |listed| {
-			if let Some(element) = element.upgrade() {
-				element.imp().expose_listed(listed);
-			}
-		})
-		.map_err(|err| {
+		let started = Session::start(settings, self.obj().downgrade()).and_then(|(session, registration)| {
+			let generation = Generation::start(&session, &self.obj())?;
+			Ok((session, registration, generation))
+		});
+		let (session, registration, generation) = started.map_err(|err| {
 			gst::error!(CAT, obj = self.obj(), "failed to start session: {err:?}");
 			gst::StateChangeError
 		})?;
 		let updates = {
 			let mut control = self.control.lock().unwrap();
-			control.live = Some(State {
-				session,
-				route,
-				catalog: Some(catalog),
-				wall,
-				watch,
-				names: Names::default(),
-				linger,
-				drain: Drain::Open,
-			});
 			let pads = self.pads_locked(&control);
-			let state = control.live.as_ref().unwrap();
-			let catalog = state.catalog.as_ref().unwrap();
-			let wall = &state.wall;
+			let state = control.live.insert(State {
+				session,
+				linger,
+				generation,
+			});
+			let generation = &state.generation;
 			pads.into_iter()
 				.map(|pad| {
 					let changes = {
 						let mut lifecycle = pad.lifecycle();
 						let changes = lifecycle.reset();
-						lifecycle.completion = Some(completion.clone());
-						if !lifecycle.is_released() {
-							lifecycle.media.reserve(catalog, wall.clone(), &state.names);
+						lifecycle.completion = Some(generation.completion.clone());
+						if !lifecycle.is_released()
+							&& let Some(catalog) = generation.catalog()
+						{
+							lifecycle
+								.media
+								.reserve(catalog, generation.wall.clone(), &generation.names);
 						}
 						changes
 					};
@@ -695,8 +782,9 @@ impl MoqSink {
 			],
 		);
 		let _rt = RUNTIME.enter();
-		state.wall.finish();
-		if let Some(mut catalog) = state.catalog.take()
+		let generation = &mut state.generation;
+		generation.wall.finish();
+		if let Stage::Open(catalog) | Stage::Failed(Some(catalog)) = &mut generation.stage
 			&& let Err(err) = catalog.finish().context("finalize catalog")
 			&& failure.is_none()
 		{
@@ -706,10 +794,7 @@ impl MoqSink {
 			gst::warning!(CAT, "finalize on stop: {err:?}");
 		}
 		// Close the broadcast before reaping the session task. This also ends a linger early.
-		if let Drain::Lingering(lingering) = &state.drain {
-			lingering.abort();
-		}
-		state.route.broadcast().close();
+		generation.close();
 		drop(closed);
 		state.session.stop();
 		self.notify_updates(updates);
@@ -821,24 +906,19 @@ impl MoqSink {
 					let changes = {
 						let _rt = RUNTIME.enter();
 						let control = self.control.lock().unwrap();
-						let terminal = control.live.as_ref().is_some_and(|state| !state.is_open());
-						match terminal {
-							true => None,
-							false => {
-								let mut lifecycle = sink_pad.lifecycle();
-								match lifecycle.is_released() {
-									true => None,
-									false => {
-										lifecycle.media.invalidate();
-										Some(lifecycle.fail(format!("unsupported caps: {caps}")))
-									}
-								}
-							}
+						let mut lifecycle = sink_pad.lifecycle();
+						let generation = control.live.as_ref().map(|state| &state.generation);
+						let mut changes = generation
+							.and_then(|generation| rejoin_locked(generation, &mut lifecycle))
+							.unwrap_or_default();
+						let terminal = generation.is_some_and(|generation| !generation.is_open());
+						if !terminal && !lifecycle.is_released() {
+							lifecycle.media.invalidate();
+							changes |= lifecycle.fail(format!("unsupported caps: {caps}"));
 						}
+						changes
 					};
-					if let Some(changes) = changes {
-						sink_pad.notify_changes(changes);
-					}
+					sink_pad.notify_changes(changes);
 					return false;
 				}
 				// Negotiated under the control lock, but `event_default` runs after it drops: a sync
@@ -846,61 +926,80 @@ impl MoqSink {
 				let negotiated = {
 					let _rt = RUNTIME.enter();
 					let control = self.control.lock().unwrap();
-					if let Some(state) = control.live.as_ref().filter(|state| state.is_open())
-						&& let Some(catalog) = state.catalog.as_ref()
-					{
-						let mut lifecycle = sink_pad.lifecycle();
-						if lifecycle.is_released() {
-							return false;
+					match control.live.as_ref() {
+						Some(state) => {
+							let mut lifecycle = sink_pad.lifecycle();
+							// These caps replace the sticky ones, so a joining pad builds only from them.
+							let mut changes = rejoin_locked(&state.generation, &mut lifecycle).unwrap_or_default();
+							match state.generation.catalog() {
+								Some(_) if lifecycle.is_released() => return false,
+								Some(catalog) => {
+									let (negotiated, accepted) =
+										observe_caps(state, catalog, sink_pad, &mut lifecycle, &caps);
+									if let Some(negotiated) = negotiated {
+										changes |= negotiated;
+									}
+									Some((changes, accepted))
+								}
+								// No open publication to negotiate against, so forward without building.
+								None => Some((changes, true)),
+							}
 						}
-						Some(observe_caps(state, catalog, sink_pad, &mut lifecycle, &caps))
-					} else {
-						None
+						None => None,
 					}
 				};
-				// No live publication to negotiate against, so forward without touching the pad.
 				let Some((changes, accepted)) = negotiated else {
 					return gst::Pad::event_default(pad, Some(&*self.obj()), event);
 				};
-				if let Some(changes) = changes {
-					sink_pad.notify_changes(changes);
-				}
+				sink_pad.notify_changes(changes);
 				accepted && gst::Pad::event_default(pad, Some(&*self.obj()), event)
 			}
 			gst::EventView::Segment(segment) => {
-				let control = self.control.lock().unwrap();
-				let completion = control.live.as_ref().map(|state| state.session.completion());
-				let mut lifecycle = sink_pad.lifecycle();
-				if !lifecycle.is_released() {
-					// The link is which publication the pad belongs to, not whether that publication is
-					// still open. Dropping it after the end would answer the next buffer with Flushing
-					// instead of the terminal result it earned.
-					lifecycle.completion = completion;
-					if lifecycle
-						.completion
-						.as_ref()
-						.is_some_and(|completion| completion.is_open())
-					{
-						lifecycle.media.observe_segment(segment.segment().to_owned());
+				let changes = {
+					let _rt = RUNTIME.enter();
+					let control = self.control.lock().unwrap();
+					let mut lifecycle = sink_pad.lifecycle();
+					match control.live.as_ref() {
+						_ if lifecycle.is_released() => Notifications::default(),
+						Some(state) => {
+							let mut changes = rejoin_locked(&state.generation, &mut lifecycle).unwrap_or_default();
+							// A joining pad builds from CAPS that came with its resumed stream, or else from
+							// the sticky ones here: neither a flush nor a new stream that kept its caps
+							// resends them.
+							if lifecycle.media.awaits_caps() {
+								changes |= build_sticky(state, sink_pad, &mut lifecycle);
+							}
+							// The link is which publication the pad belongs to, not whether that publication
+							// is still open. Dropping it after the end would answer the next buffer with
+							// Flushing instead of the terminal result it earned.
+							lifecycle.completion = Some(state.generation.completion.clone());
+							if state.generation.is_open() {
+								lifecycle.media.observe_segment(segment.segment().to_owned());
+							}
+							changes
+						}
+						None => {
+							lifecycle.completion = None;
+							Notifications::default()
+						}
 					}
-				}
-				drop(lifecycle);
-				drop(control);
+				};
+				sink_pad.notify_changes(changes);
 				gst::Pad::event_default(pad, Some(&*self.obj()), event)
 			}
 			gst::EventView::Eos(_) => {
 				let mut retired = None;
 				let finished = {
 					let mut control = self.control.lock().unwrap();
-					if let Some(state) = control.live.as_ref().filter(|state| state.is_open()) {
+					if let Some(state) = control.live.as_ref()
+						&& let Some(catalog) = state.generation.catalog()
+					{
 						let _rt = RUNTIME.enter();
 						let mut lifecycle = sink_pad.lifecycle();
 						if !lifecycle.is_released() {
 							lifecycle.phase = Phase::Eos;
 							retired = lifecycle.retire_bandwidth();
-							if let Some(catalog) = &state.catalog
-								&& let Err(err) = lifecycle.media.end_unresolved(catalog)
-							{
+							if let Err(err) = lifecycle.media.end_unresolved(catalog) {
 								lifecycle.media.invalidate();
 								let changes = lifecycle.fail(format!("{err:#}"));
 								drop(lifecycle);
@@ -925,20 +1024,30 @@ impl MoqSink {
 			// finishes. Waiting for FLUSH_STOP lets another pad's EOS complete the element inside the
 			// flush window, and the finalize that follows is not something FLUSH_STOP can undo. The
 			// first-catalog slot returns now for the same reason: a sibling resolving inside the window
-			// would otherwise publish a first catalog without this pad.
+			// would otherwise publish a first catalog without this pad. After the whole publication
+			// ended, the same keeps the next generation, opened by a sibling's FLUSH_STOP, from ending
+			// without this pad, which joins it here when it already opened.
 			gst::EventView::FlushStart(_) => {
-				let control = self.control.lock().unwrap();
-				if let Some(state) = control.live.as_ref().filter(|state| state.is_open()) {
+				let changes = {
 					let _rt = RUNTIME.enter();
+					let control = self.control.lock().unwrap();
 					let mut lifecycle = sink_pad.lifecycle();
-					if !lifecycle.is_released() {
-						lifecycle.phase = Phase::Streaming;
-						if let Some(catalog) = &state.catalog {
-							lifecycle.media.reserve(catalog, state.wall.clone(), &state.names);
+					match control.live.as_ref() {
+						Some(state) if !lifecycle.is_released() => {
+							lifecycle.phase = Phase::Streaming;
+							let changes = rejoin_locked(&state.generation, &mut lifecycle).unwrap_or_default();
+							let generation = &state.generation;
+							if let Some(catalog) = generation.catalog() {
+								lifecycle
+									.media
+									.reserve(catalog, generation.wall.clone(), &generation.names);
+							}
+							changes
 						}
+						_ => Notifications::default(),
 					}
-				}
-				drop(control);
+				};
+				sink_pad.notify_changes(changes);
 				gst::Pad::event_default(pad, Some(&*self.obj()), event)
 			}
 			// A new stream on this pad is a fresh start like a flush: it no longer counts as ended, and its
@@ -946,41 +1055,64 @@ impl MoqSink {
 			// stream restarting at zero reads as a rewind, which invalidates the pad and silently drops
 			// its buffers. A pad its EOS left unresolved takes back its first-catalog slot, and an
 			// importer that EOS finished is rebuilt from the sticky caps.
+			//
+			// After the whole publication ended, the first one opens the next generation and every pad
+			// joins it as its own stream resumes; GStreamer refuses a pad's buffers after its EOS until
+			// one of these.
 			gst::EventView::FlushStop(_) | gst::EventView::StreamStart(_) => {
-				let changes = {
-					let control = self.control.lock().unwrap();
-					match control.live.as_ref().filter(|state| state.is_open()) {
-						Some(state) => {
-							let _rt = RUNTIME.enter();
-							let mut lifecycle = sink_pad.lifecycle();
-							match lifecycle.is_released() {
-								true => None,
-								false => {
-									lifecycle.phase = Phase::Streaming;
-									lifecycle.media.flush();
-									let catalog = state.catalog.as_ref();
-									if let Some(catalog) = catalog {
-										lifecycle.media.reserve(catalog, state.wall.clone(), &state.names);
+				let resets_time = matches!(event.view(), gst::EventView::FlushStop(flush) if flush.resets_time());
+				let mut reset_time = false;
+				let finished = {
+					let _rt = RUNTIME.enter();
+					let mut control = self.control.lock().unwrap();
+					let restart = control
+						.live
+						.as_ref()
+						.is_some_and(|state| matches!(state.generation.completion.get(), Completion::Eos));
+					let pads = match restart {
+						true => self.pads_locked(&control),
+						false => Vec::new(),
+					};
+					match control.live.as_mut() {
+						Some(state) if !sink_pad.lifecycle().is_released() => {
+							let mut finished = match restart {
+								true => {
+									let ended = state.generation.completion.clone();
+									let finished = self.restart_locked(state, pads);
+									// A failed restart leaves the ended generation current, and its clock with it.
+									if resets_time && !std::sync::Arc::ptr_eq(&ended, &state.generation.completion) {
+										self.reset_running_time();
+										reset_time = true;
 									}
-									let caps = lifecycle.media.resumable_caps();
-									let changes = caps.zip(catalog).and_then(|(caps, catalog)| {
-										observe_caps(state, catalog, sink_pad, &mut lifecycle, &caps).0
-									});
-									changes.or_else(|| {
-										lifecycle.restore_bandwidth(
-											state.session.bandwidth(),
-											sink_pad,
-											state.watch.listed(),
-										)
-									})
+									finished
 								}
-							}
+								false => Finished::default(),
+							};
+							let mut lifecycle = sink_pad.lifecycle();
+							// A pad joining a new generation builds at its SEGMENT, from CAPS that may still
+							// come before it or else from its sticky ones, so new caps never rename its track.
+							let changes = match rejoin_locked(&state.generation, &mut lifecycle) {
+								Some(changes) => changes,
+								None => resume_locked(state, sink_pad, &mut lifecycle),
+							};
+							finished.updates.push(PadUpdate {
+								pad: sink_pad.clone(),
+								changes,
+							});
+							finished
 						}
-						None => None,
+						_ => Finished::default(),
 					}
 				};
-				if let Some(changes) = changes {
-					sink_pad.notify_changes(changes);
+				self.publish_finished(finished);
+				if reset_time {
+					// Outside the lock: the pipeline handles it in a bus sync handler.
+					let obj = self.obj();
+					let _ = obj.post_message(
+						gst::message::ResetTime::builder(gst::ClockTime::ZERO)
+							.src(&*obj)
+							.build(),
+					);
 				}
 				gst::Pad::event_default(pad, Some(&*self.obj()), event)
 			}
@@ -1016,7 +1148,7 @@ impl MoqSink {
 
 	fn confirm_admission(&self, pad: &MoqSinkPad) -> (Admission, Finished) {
 		let mut control = self.control.lock().unwrap();
-		let completion = control.live.as_ref().map(|state| state.session.completion());
+		let completion = control.live.as_ref().map(|state| state.generation.completion.clone());
 		let mut lifecycle = pad.lifecycle();
 		// Decided here, holding both locks. `owns_pad` cannot answer it: a pad stays the element's
 		// between being marked released and being removed, and a second look at the publication
@@ -1053,9 +1185,13 @@ impl MoqSink {
 			.filter_map(|pad| pad.downcast::<MoqSinkPad>().ok())
 			.collect::<Vec<_>>();
 		let all_ended = !pads.is_empty() && pads.iter().all(|pad| pad.lifecycle().phase == Phase::Eos);
-		if !all_ended || !state.is_open() {
+		if !all_ended || !state.generation.is_open() {
 			return Finished::default();
 		}
+		// Failed until the work below says otherwise.
+		let Stage::Open(mut catalog) = std::mem::replace(&mut state.generation.stage, Stage::Failed(None)) else {
+			return Finished::default();
+		};
 
 		let _rt = RUNTIME.enter();
 		let mut updates = Vec::new();
@@ -1084,10 +1220,8 @@ impl MoqSink {
 				updates.push(PadUpdate { pad, changes });
 			}
 		}
-		state.wall.finish();
-		let mut catalog = state.catalog.take();
-		if let Some(catalog) = &mut catalog
-			&& let Err(err) = catalog.finish().context("finalize catalog")
+		state.generation.wall.finish();
+		if let Err(err) = catalog.finish().context("finalize catalog")
 			&& failure.is_none()
 		{
 			failure = Some(err);
@@ -1095,11 +1229,11 @@ impl MoqSink {
 		// Claimed after the work, not before: the outcome decides which terminal state this pass takes.
 		// Losing the claim means the session task already ended the publication and posted its own
 		// error, so this pass owes the bus nothing.
-		let completion = state.session.completion();
+		let completion = state.generation.completion.clone();
 		let message = match failure {
 			Some(err) => match completion.fail() {
 				true => Posted::Message {
-					session: completion,
+					generation: completion,
 					kind: MessageKind::FinalizeError(format!("{err:?}")),
 				},
 				false => Posted::Nothing,
@@ -1107,7 +1241,8 @@ impl MoqSink {
 			None if completion.finish() => {
 				// The closed renditions and the catalog hold the finished tracks, so they go only
 				// once the broadcast closes.
-				let finished = moq_mux::Linger::new([state.route.broadcast().clone()], (closed, catalog), state.linger);
+				let broadcast = state.generation.route.broadcast().clone();
+				let finished = moq_mux::Linger::new([broadcast], (closed, catalog), state.linger);
 				self.linger_locked(control, finished)
 			}
 			None => Posted::Nothing,
@@ -1123,9 +1258,10 @@ impl MoqSink {
 	fn linger_locked<T: Send + 'static>(&self, control: &mut Control, finished: moq_mux::Linger<T>) -> Posted {
 		let state = control.live.as_mut().expect("a finished publication is live");
 		let linger = state.linger;
+		let generation = &mut state.generation;
 		if linger.is_zero() {
 			drop(finished);
-			state.drain = Drain::Closed;
+			generation.stage = Stage::Closed;
 			return claim_eos(control);
 		}
 		gst::info!(
@@ -1136,22 +1272,86 @@ impl MoqSink {
 		let task = RUNTIME.spawn(linger_task(
 			finished,
 			self.obj().downgrade(),
-			state.session.completion(),
+			generation.completion.clone(),
 		));
-		state.drain = Drain::Lingering(task.abort_handle());
+		generation.stage = Stage::Lingering(task.abort_handle());
 		Posted::Nothing
 	}
 
-	/// Owe the EOS now that the finished broadcast closed, unless a newer run replaced `session`.
-	fn drained(&self, session: &CompletionHandle) {
+	/// Start this element's running time at zero now, as a flush that resets the stream's running time
+	/// expects. This element never waits on the clock, so no flushing seek makes the pipeline re-base it
+	/// (only an async sink losing its state does); left alone, a restarted publication would place its
+	/// wall clock the run's elapsed running time in the past. The caller also posts `RESET_TIME`, as a
+	/// base sink does, so a paused pipeline does not hand back its old running time on resume.
+	fn reset_running_time(&self) {
+		if let Some(clock) = self.obj().clock() {
+			self.obj().set_base_time(clock.time());
+		}
+	}
+
+	/// Open the next generation once the first pad resumes after the current one's EOS.
+	///
+	/// The new broadcast is announced before the finished one closes, so the path never goes dark, and
+	/// closing it cuts a linger short: the EOS it still owed is void, since the flush cleared it. Every
+	/// pad already flushing joins at once, so the first catalog waits for its rendition as it would at
+	/// the start of a run, and builds at its SEGMENT; one still at its EOS joins once its own stream
+	/// resumes.
+	fn restart_locked(&self, state: &mut State, pads: Vec<MoqSinkPad>) -> Finished {
+		let generation = match Generation::start(&state.session, &self.obj()) {
+			Ok(generation) => generation,
+			Err(err) => {
+				gst::warning!(CAT, obj = self.obj(), "failed to restart the publication: {err:?}");
+				return Finished {
+					updates: Vec::new(),
+					message: Posted::Message {
+						generation: state.generation.completion.clone(),
+						kind: MessageKind::RestartError(format!("{err:?}")),
+					},
+				};
+			}
+		};
+		std::mem::replace(&mut state.generation, generation).close();
+		gst::info!(
+			CAT,
+			obj = self.obj(),
+			"the stream resumed after EOS, publishing a new generation"
+		);
+		// A session that gave up after the last generation ended had nothing to fail then.
+		if state.session.failed() && state.generation.fail() {
+			return Finished {
+				updates: Vec::new(),
+				message: Posted::Message {
+					generation: state.generation.completion.clone(),
+					kind: MessageKind::SessionError("the session failed before the publication restarted".to_string()),
+				},
+			};
+		}
+		let updates = pads
+			.into_iter()
+			.filter_map(|pad| {
+				let mut lifecycle = pad.lifecycle();
+				let changes = (lifecycle.phase == Phase::Streaming)
+					.then(|| rejoin_locked(&state.generation, &mut lifecycle))??;
+				drop(lifecycle);
+				Some(PadUpdate { pad, changes })
+			})
+			.collect();
+		Finished {
+			updates,
+			message: Posted::Nothing,
+		}
+	}
+
+	/// Owe the EOS now that the finished broadcast closed, unless a newer generation replaced `ended`.
+	fn drained(&self, ended: &CompletionHandle) {
 		let message = {
 			let mut control = self.control.lock().unwrap();
-			match control.live.as_mut() {
-				Some(state)
-					if std::sync::Arc::ptr_eq(&state.session.completion(), session)
-						&& matches!(state.drain, Drain::Lingering(_)) =>
+			match control.live.as_mut().map(|state| &mut state.generation) {
+				Some(generation)
+					if std::sync::Arc::ptr_eq(&generation.completion, ended)
+						&& matches!(generation.stage, Stage::Lingering(_)) =>
 				{
-					state.drain = Drain::Closed
+					generation.stage = Stage::Closed
 				}
 				_ => return,
 			}
@@ -1167,11 +1367,9 @@ impl MoqSink {
 	fn expose_listed(&self, listed: &std::sync::Arc<Listed>) {
 		let updates = {
 			let control = self.control.lock().unwrap();
-			let Some(state) = control
-				.live
-				.as_ref()
-				.filter(|state| state.is_open() && std::sync::Arc::ptr_eq(state.watch.listed(), listed))
-			else {
+			let Some(state) = control.live.as_ref().filter(|state| {
+				state.generation.is_open() && std::sync::Arc::ptr_eq(state.generation.watch.listed(), listed)
+			}) else {
 				return;
 			};
 			self.pads_locked(&control)
@@ -1217,53 +1415,67 @@ impl MoqSink {
 		}
 	}
 
-	fn publish_finished(&self, finished: Finished) {
+	pub(super) fn publish_finished(&self, finished: Finished) {
 		self.notify_updates(finished.updates);
 		self.post_current(finished.message);
 	}
 
-	/// Route a terminal reconnect error through the same session gate as finalization messages.
-	pub(super) fn post_session_error(&self, session: &CompletionHandle, error: String) {
-		let updates = {
-			let control = self.control.lock().unwrap();
-			let current = control
+	/// End the current generation on a terminal reconnect error from `session`, identified by its
+	/// status, failing the pads in that generation. Returns the pad updates and the error, which the
+	/// caller publishes once watchers saw the failed status; None if the generation already ended,
+	/// which keeps its end (the next one opens failed instead, see `restart_locked`).
+	pub(super) fn fail_session(
+		&self,
+		session: &std::sync::Arc<super::session::Status>,
+		error: String,
+	) -> Option<Finished> {
+		let (updates, completion) = {
+			let mut control = self.control.lock().unwrap();
+			let generation = control
 				.live
-				.as_ref()
-				.is_some_and(|state| std::sync::Arc::ptr_eq(&state.session.completion(), session));
-			if !current {
-				Vec::new()
-			} else {
-				self.obj()
-					.sink_pads()
-					.into_iter()
-					.filter_map(|pad| pad.downcast::<MoqSinkPad>().ok())
-					.filter_map(|pad| {
-						let mut lifecycle = pad.lifecycle();
-						let belongs = lifecycle
-							.completion
-							.as_ref()
-							.is_some_and(|completion| std::sync::Arc::ptr_eq(completion, session));
-						(!lifecycle.is_released() && belongs).then(|| PadUpdate {
-							pad: pad.clone(),
-							changes: lifecycle.fail(format!("session failed: {error}")),
-						})
-					})
-					.collect()
+				.as_mut()
+				.filter(|state| std::sync::Arc::ptr_eq(state.session.status(), session))
+				.map(|state| &mut state.generation)?;
+			if !generation.fail() {
+				gst::warning!(
+					CAT,
+					obj = self.obj(),
+					"the session failed after the publication ended: {error}"
+				);
+				return None;
 			}
+			let updates = self
+				.obj()
+				.sink_pads()
+				.into_iter()
+				.filter_map(|pad| pad.downcast::<MoqSinkPad>().ok())
+				.filter_map(|pad| {
+					let mut lifecycle = pad.lifecycle();
+					let belongs = lifecycle
+						.completion
+						.as_ref()
+						.is_some_and(|completion| std::sync::Arc::ptr_eq(completion, &generation.completion));
+					(!lifecycle.is_released() && belongs).then(|| PadUpdate {
+						pad: pad.clone(),
+						changes: lifecycle.fail(format!("session failed: {error}")),
+					})
+				})
+				.collect();
+			(updates, generation.completion.clone())
 		};
-		self.publish_finished(Finished {
+		Some(Finished {
 			updates,
 			message: Posted::Message {
-				session: session.clone(),
+				generation: completion,
 				kind: MessageKind::SessionError(error),
 			},
-		});
+		})
 	}
 
-	/// Post a message only while the publishing session that produced it remains current. The control
-	/// lock is released first because bus sync handlers can re-enter element and pad properties.
+	/// Post a message only while the generation that produced it remains current. The control lock is
+	/// released first because bus sync handlers can re-enter element and pad properties.
 	fn post_current(&self, message: Posted) {
-		let Posted::Message { session, kind } = message else {
+		let Posted::Message { generation, kind } = message else {
 			return;
 		};
 		let current = self
@@ -1272,12 +1484,12 @@ impl MoqSink {
 			.unwrap()
 			.live
 			.as_ref()
-			.is_some_and(|state| std::sync::Arc::ptr_eq(&state.session.completion(), &session));
+			.is_some_and(|state| std::sync::Arc::ptr_eq(&state.generation.completion, &generation));
 		if !current {
 			gst::debug!(
 				CAT,
 				obj = self.obj(),
-				"discarding a message from a stopped publishing session"
+				"discarding a message from a replaced publication"
 			);
 			return;
 		}
@@ -1294,6 +1506,14 @@ impl MoqSink {
 			MessageKind::SessionError(err) => {
 				gst::element_error!(self.obj(), gst::CoreError::Failed, ("session error"), ["{err}"]);
 			}
+			MessageKind::RestartError(err) => {
+				gst::element_error!(
+					self.obj(),
+					gst::CoreError::Failed,
+					("could not restart the publication"),
+					["{err}"]
+				);
+			}
 		}
 	}
 }
@@ -1302,11 +1522,11 @@ impl MoqSink {
 async fn linger_task<T>(
 	finished: moq_mux::Linger<T>,
 	element: glib::WeakRef<super::MoqSink>,
-	session: CompletionHandle,
+	generation: CompletionHandle,
 ) {
 	finished.wait().await;
 	if let Some(element) = element.upgrade() {
-		element.imp().drained(&session);
+		element.imp().drained(&generation);
 	}
 }
 
@@ -1319,22 +1539,73 @@ fn observe_caps(
 	lifecycle: &mut PadLifecycle,
 	caps: &gst::Caps,
 ) -> (Option<Notifications>, bool) {
-	lifecycle.media.reserve(catalog, state.wall.clone(), &state.names);
+	let generation = &state.generation;
+	lifecycle
+		.media
+		.reserve(catalog, generation.wall.clone(), &generation.names);
 	let requested = lifecycle.requested().map(str::to_owned);
 	let mut options = ProducerOptions::new(caps).with_container(lifecycle.container().into());
 	if let Some(track) = requested.as_deref() {
 		options = options.with_track(track);
 	}
-	let outcome = lifecycle.media.observe_caps(state.route.broadcast(), catalog, options);
-	lifecycle.completion = Some(state.session.completion());
+	let outcome = lifecycle
+		.media
+		.observe_caps(generation.route.broadcast(), catalog, options);
+	lifecycle.completion = Some(generation.completion.clone());
 	match outcome {
 		CapsOutcome::Active(track) => {
-			let changes = lifecycle.activate(track, state.session.bandwidth(), pad, state.watch.listed());
+			let changes = lifecycle.activate(track, state.session.bandwidth(), pad, generation.watch.listed());
 			(Some(changes), true)
 		}
 		CapsOutcome::Failed(reason) => (Some(lifecycle.fail(reason)), false),
 		CapsOutcome::Unchanged => (None, true),
 	}
+}
+
+/// Move a pad still linked to a replaced generation into the current one: a fresh lifecycle linked to
+/// it and a slot in its catalog. Its producer belonged to the finished generation, so nothing is ever
+/// written into it again. Returns None for a pad already current, unlinked, or released.
+fn rejoin_locked(generation: &Generation, lifecycle: &mut PadLifecycle) -> Option<Notifications> {
+	if lifecycle.is_released() || !generation.is_stale(lifecycle) {
+		return None;
+	}
+	let changes = lifecycle.reset();
+	lifecycle.completion = Some(generation.completion.clone());
+	if let Some(catalog) = generation.catalog() {
+		lifecycle
+			.media
+			.reserve(catalog, generation.wall.clone(), &generation.names);
+	}
+	Some(changes)
+}
+
+/// Build the pad's producer from its sticky caps, if it has supported ones.
+fn build_sticky(state: &State, pad: &MoqSinkPad, lifecycle: &mut PadLifecycle) -> Notifications {
+	state
+		.generation
+		.catalog()
+		.zip(pad.current_caps().filter(|caps| caps_supported(caps)))
+		.and_then(|(catalog, caps)| observe_caps(state, catalog, pad, lifecycle, &caps).0)
+		.unwrap_or_default()
+}
+
+/// Resume a pad's stream within its own open generation: it counts as live again, its timeline
+/// re-anchors, it takes back a first-catalog slot its EOS returned, and an importer its EOS finished
+/// is rebuilt from the sticky caps.
+fn resume_locked(state: &State, pad: &MoqSinkPad, lifecycle: &mut PadLifecycle) -> Notifications {
+	let generation = &state.generation;
+	let Some(catalog) = generation.catalog() else {
+		return Notifications::default();
+	};
+	lifecycle.phase = Phase::Streaming;
+	lifecycle.media.flush();
+	lifecycle
+		.media
+		.reserve(catalog, generation.wall.clone(), &generation.names);
+	let caps = lifecycle.media.resumable_caps();
+	caps.and_then(|caps| observe_caps(state, catalog, pad, lifecycle, &caps).0)
+		.or_else(|| lifecycle.restore_bandwidth(state.session.bandwidth(), pad, generation.watch.listed()))
+		.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1385,6 +1656,7 @@ mod tests {
 				.live
 				.as_ref()
 				.unwrap()
+				.generation
 				.wall
 				.place(
 					&gst::Buffer::new(),
@@ -1409,6 +1681,7 @@ mod tests {
 				.live
 				.as_ref()
 				.unwrap()
+				.generation
 				.route
 				.broadcast()
 				.consume();
@@ -1423,6 +1696,13 @@ mod tests {
 	impl Drop for CatalogRun {
 		fn drop(&mut self) {
 			self.0.set_state(gst::State::Null).unwrap();
+		}
+	}
+
+	/// Fail `session` as its status task does once the reconnect loop gives up.
+	fn post_session_error(sink: &super::super::MoqSink, session: &Arc<super::super::session::Status>, error: &str) {
+		if let Some(failed) = sink.imp().fail_session(session, error.to_string()) {
+			sink.imp().publish_finished(failed);
 		}
 	}
 
@@ -1558,8 +1838,8 @@ mod tests {
 				let control = run.0.imp().control.lock().unwrap();
 				let state = control.live.as_ref().unwrap();
 				(
-					state.route.broadcast().consume(),
-					state.catalog.as_ref().unwrap().snapshot().sync.clock.unwrap(),
+					state.generation.route.broadcast().consume(),
+					state.generation.catalog().unwrap().snapshot().sync.clock.unwrap(),
 				)
 			};
 			assert_eq!(
@@ -1585,6 +1865,167 @@ mod tests {
 			}
 			run.0.set_state(gst::State::Null).unwrap();
 		}
+	}
+
+	// moqsink never waits on the clock, so a flushing seek leaves the pipeline's running time counting
+	// while the resumed stream's restarts at zero. The publication that seek opens places its wall clock
+	// at the restart, not the run's elapsed running time in the past.
+	#[test]
+	fn a_restart_that_resets_time_places_its_wall_clock_at_the_restart() {
+		let run = CatalogRun::new();
+		let video = run.pad("video");
+		let _catalog = run.start_unplaced();
+		let clock = gst::SystemClock::obtain();
+		run.0.set_clock(Some(&clock)).unwrap();
+		run.0.set_base_time(clock.time() - gst::ClockTime::from_seconds(120));
+		assert!(negotiate(&video, &h264_caps()));
+		video_frame(&video);
+		assert!(video.send_event(gst::event::Eos::new()));
+
+		assert!(video.send_event(gst::event::FlushStart::new()));
+		let before = kio::clock::wall();
+		assert!(video.send_event(gst::event::FlushStop::new(true)));
+		video_frame(&video);
+		assert_zero_placed_since(&run, before);
+	}
+
+	// A pipeline paused across the seek hands its saved running time back to every element on resume,
+	// so the element's own re-base alone would still backdate the new catalog. The restart posts
+	// RESET_TIME, as a base sink does, so the pipeline resumes from zero.
+	#[test]
+	fn a_paused_restart_that_resets_time_resumes_from_zero() {
+		let run = CatalogRun::new();
+		let video = run.pad("video");
+		let pipeline = gst::Pipeline::new();
+		pipeline.add(&run.0).unwrap();
+		let clock = gst_check::TestClock::new();
+		pipeline.use_clock(Some(&clock));
+		pipeline.set_state(gst::State::Playing).unwrap();
+		assert!(negotiate(&video, &h264_caps()));
+		video_frame(&video);
+		clock.set_time(gst::ClockTime::from_seconds(120));
+		assert!(video.send_event(gst::event::Eos::new()));
+
+		pipeline.set_state(gst::State::Paused).unwrap();
+		assert!(video.send_event(gst::event::FlushStart::new()));
+		assert!(video.send_event(gst::event::FlushStop::new(true)));
+		let before = kio::clock::wall();
+		pipeline.set_state(gst::State::Playing).unwrap();
+		video_frame(&video);
+		assert_eq!(
+			run.0.current_running_time(),
+			Some(gst::ClockTime::ZERO),
+			"the resumed pipeline kept its old running time"
+		);
+		assert_zero_placed_since(&run, before);
+		pipeline.set_state(gst::State::Null).unwrap();
+	}
+
+	/// Assert the current generation placed running-time zero between `before` and now.
+	fn assert_zero_placed_since(run: &CatalogRun, before: kio::clock::Wall) {
+		let after = kio::clock::wall();
+		let wall = {
+			let control = run.0.imp().control.lock().unwrap();
+			let generation = &control.live.as_ref().unwrap().generation;
+			let catalog = match &generation.stage {
+				Stage::Open(catalog) | Stage::Failed(Some(catalog)) => catalog,
+				_ => panic!("the generation has no catalog"),
+			};
+			catalog.snapshot().sync.clock.unwrap().wall().as_micros().unwrap()
+		};
+		let micros = |at: kio::clock::Wall| at.saturating_duration_since(moq_net::clock::EPOCH).as_micros();
+		assert!(
+			(micros(before)..=micros(after)).contains(&wall),
+			"running-time zero placed at {wall}, not within the restart's {}..={}",
+			micros(before),
+			micros(after)
+		);
+	}
+
+	// A flush after the end resends no CAPS, but new ones may follow it before the SEGMENT, as from a
+	// playlist whose next item is mono. A joining pad builds from those, keeping its configured track
+	// name, however it joined: by opening the restart, by flushing when a sibling opened it, or by
+	// flushing after. With no new CAPS, its SEGMENT builds from the sticky ones.
+	#[test]
+	fn a_flush_after_the_end_builds_from_the_caps_that_follow_it() {
+		gst::init().unwrap();
+		let mono = gst::Caps::builder("audio/x-opus")
+			.field("rate", 48_000i32)
+			.field("channels", 1i32)
+			.build();
+		let flush = |pad: &gst::Pad| {
+			assert!(pad.send_event(gst::event::FlushStart::new()));
+			assert!(pad.send_event(gst::event::FlushStop::new(true)));
+		};
+		for join in ["opens", "flushing", "late"] {
+			let run = CatalogRun::new();
+			let video = run.pad("video");
+			let audio = run.pad("audio");
+			let _catalog = run.start();
+			assert!(negotiate(&video, &h264_caps()));
+			assert!(negotiate(&audio, &opus_caps()));
+			for pad in [&video, &audio] {
+				assert!(pad.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
+				assert!(pad.send_event(gst::event::Eos::new()));
+			}
+			match join {
+				"opens" => flush(&audio),
+				"flushing" => {
+					assert!(audio.send_event(gst::event::FlushStart::new()));
+					flush(&video);
+					assert!(audio.send_event(gst::event::FlushStop::new(true)));
+				}
+				_ => {
+					flush(&video);
+					flush(&audio);
+				}
+			}
+			assert_eq!(audio.property::<Status>("track-status"), Status::Pending, "{join}");
+			assert!(audio.send_event(gst::event::Caps::new(&mono)), "{join}");
+			assert_eq!(audio.property::<Status>("track-status"), Status::Active, "{join}");
+			assert_eq!(
+				audio.property::<Option<String>>("track").as_deref(),
+				Some("audio"),
+				"{join}"
+			);
+
+			if join != "opens" {
+				assert_eq!(video.property::<Status>("track-status"), Status::Pending, "{join}");
+				assert!(video.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
+				assert_eq!(video.property::<Status>("track-status"), Status::Active, "{join}");
+				assert_eq!(
+					video.property::<Option<String>>("track").as_deref(),
+					Some("video"),
+					"{join}"
+				);
+			}
+		}
+	}
+
+	// A new stream after the end brings its own CAPS, so the pad builds from those rather than the
+	// sticky caps of the stream that ended, and its track keeps its configured name in the new
+	// publication. A new stream that kept its caps sends none, so it builds from the sticky ones.
+	#[test]
+	fn a_new_stream_after_the_end_builds_from_its_own_caps() {
+		let run = CatalogRun::new();
+		let audio = run.pad("audio");
+		let _catalog = run.start();
+		assert!(negotiate(&audio, &opus_caps()));
+		assert!(audio.send_event(gst::event::Eos::new()));
+		let mono = gst::Caps::builder("audio/x-opus")
+			.field("rate", 48_000i32)
+			.field("channels", 1i32)
+			.build();
+		assert!(negotiate(&audio, &mono));
+		assert_eq!(audio.property::<Status>("track-status"), Status::Active);
+		assert_eq!(audio.property::<Option<String>>("track").as_deref(), Some("audio"));
+
+		assert!(audio.send_event(gst::event::Eos::new()));
+		assert!(audio.send_event(gst::event::StreamStart::new("same caps")));
+		assert_eq!(audio.property::<Status>("track-status"), Status::Pending);
+		assert!(audio.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
+		assert_eq!(audio.property::<Status>("track-status"), Status::Active);
+		assert_eq!(audio.property::<Option<String>>("track").as_deref(), Some("audio"));
 	}
 
 	#[test]
@@ -1796,6 +2237,7 @@ mod tests {
 			.live
 			.as_ref()
 			.unwrap()
+			.generation
 			.route
 			.broadcast()
 			.consume();
@@ -1869,6 +2311,7 @@ mod tests {
 			.live
 			.as_ref()
 			.unwrap()
+			.generation
 			.route
 			.broadcast()
 			.consume();
@@ -1917,6 +2360,7 @@ mod tests {
 			.live
 			.as_ref()
 			.unwrap()
+			.generation
 			.route
 			.broadcast()
 			.consume();
@@ -1965,6 +2409,7 @@ mod tests {
 			.live
 			.as_ref()
 			.unwrap()
+			.generation
 			.route
 			.broadcast()
 			.consume();
@@ -1997,13 +2442,13 @@ mod tests {
 		estimate
 			.set(Some(moq_net::bandwidth::Rate::from_bps(4_000_000)))
 			.unwrap();
-		let completion = {
+		let session = {
 			let mut control = run.0.imp().control.lock().unwrap();
 			let state = control.live.as_mut().unwrap();
 			state
 				.session
 				.replace_bandwidth(moq_net::bandwidth::Allocator::new(estimate.consume()));
-			state.session.completion()
+			state.session.status().clone()
 		};
 
 		assert!(negotiate(&first, &h264_caps()));
@@ -2017,6 +2462,7 @@ mod tests {
 			.live
 			.as_ref()
 			.unwrap()
+			.generation
 			.route
 			.broadcast()
 			.consume();
@@ -2027,10 +2473,8 @@ mod tests {
 		listed_demand(&first);
 		listed_demand(&second);
 
-		assert!(completion.fail());
-		run.0
-			.imp()
-			.post_session_error(&completion, "authentication refused".to_string());
+		post_session_error(&run.0, &session, "authentication refused");
+		assert_eq!(completion_of(&run.0).get(), Completion::Failed);
 
 		for pad in [&first, &second] {
 			assert!(pad.property::<Option<gst::Structure>>("track-demand").is_none());
@@ -2083,6 +2527,7 @@ mod tests {
 				.live
 				.as_ref()
 				.unwrap()
+				.generation
 				.route
 				.broadcast()
 				.consume();
@@ -2203,8 +2648,9 @@ mod tests {
 			.live
 			.as_ref()
 			.expect("live session")
-			.session
-			.completion()
+			.generation
+			.completion
+			.clone()
 	}
 
 	// A pad marked for release is still the element's until it is removed, so the confirmation has to
@@ -2359,8 +2805,9 @@ mod tests {
 			.live
 			.as_ref()
 			.expect("live session")
-			.session
-			.completion();
+			.generation
+			.completion
+			.clone();
 		let stale = CompletionState::new();
 		stale.fail();
 		pad.lifecycle().completion = Some(stale.clone());
@@ -2453,12 +2900,13 @@ mod tests {
 			.live
 			.as_ref()
 			.expect("live session")
-			.session
-			.completion();
+			.generation
+			.completion
+			.clone();
 		while bus.pop().is_some() {}
 
 		sink.imp().post_current(Posted::Message {
-			session,
+			generation: session,
 			kind: MessageKind::FinalizeError("finalize sink_1: closed".to_string()),
 		});
 
@@ -2489,7 +2937,10 @@ mod tests {
 		let (broadcast, session) = {
 			let control = sink.imp().control.lock().unwrap();
 			let state = control.live.as_ref().expect("live session");
-			(state.route.broadcast().clone(), state.session.completion())
+			(
+				state.generation.route.broadcast().clone(),
+				state.generation.completion.clone(),
+			)
 		};
 		let consumer = broadcast.consume();
 		let track = broadcast.create_track("video", None).unwrap();
@@ -2513,7 +2964,8 @@ mod tests {
 			.live
 			.as_mut()
 			.expect("live session")
-			.drain = Drain::Lingering(lingering.abort_handle());
+			.generation
+			.stage = Stage::Lingering(lingering.abort_handle());
 
 		kio::clock::sleep(linger - Duration::from_secs(1)).await;
 		let mut late = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2552,30 +3004,43 @@ mod tests {
 			.live
 			.as_ref()
 			.expect("first session")
-			.session
-			.completion();
+			.generation
+			.completion
+			.clone();
 
-		element.set_state(gst::State::Ready).expect("stop first session");
-		element
-			.set_state(gst::State::Paused)
-			.expect("start replacement session");
-		let replacement = sink
+		let first_session = sink
 			.imp()
 			.control
 			.lock()
 			.unwrap()
 			.live
 			.as_ref()
-			.expect("replacement session")
+			.unwrap()
 			.session
-			.completion();
+			.status()
+			.clone();
+		element.set_state(gst::State::Ready).expect("stop first session");
+		element
+			.set_state(gst::State::Paused)
+			.expect("start replacement session");
+		let replacement_session = sink
+			.imp()
+			.control
+			.lock()
+			.unwrap()
+			.live
+			.as_ref()
+			.unwrap()
+			.session
+			.status()
+			.clone();
 		assert!(negotiate(&pad, &h264_caps()));
 		while bus.pop().is_some() {}
 		sink.imp().post_current(Posted::Message {
-			session: first.clone(),
+			generation: first.clone(),
 			kind: MessageKind::FinalizeError("old finalization failed".to_string()),
 		});
-		sink.imp().post_session_error(&first, "old session failed".to_string());
+		post_session_error(&sink, &first_session, "old session failed");
 
 		assert!(
 			bus.pop_filtered(&[gst::MessageType::Error]).is_none(),
@@ -2587,8 +3052,7 @@ mod tests {
 			"the stopped session did not fail a replacement pad"
 		);
 
-		sink.imp()
-			.post_session_error(&replacement, "current session failed".to_string());
+		post_session_error(&sink, &replacement_session, "current session failed");
 		let message = bus
 			.pop_filtered(&[gst::MessageType::Error])
 			.expect("the current session posted its error");
@@ -2806,7 +3270,7 @@ mod tests {
 
 		let snapshot = {
 			let control = sink.imp().control.lock().unwrap();
-			control.live.as_ref().unwrap().catalog.as_ref().unwrap().snapshot()
+			control.live.as_ref().unwrap().generation.catalog().unwrap().snapshot()
 		};
 		assert_eq!(
 			snapshot.video.renditions.get("camera").unwrap().container,
@@ -2817,5 +3281,263 @@ mod tests {
 			hang::catalog::Container::Legacy
 		);
 		sink.set_state(gst::State::Null).unwrap();
+	}
+
+	const OPUS_PACKET: Bytes = Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+
+	/// The live generation's identity and broadcast, for reading what it published.
+	fn live_broadcast(sink: &super::super::MoqSink) -> (moq_net::Identity, moq_net::broadcast::Consumer) {
+		let control = sink.imp().control.lock().unwrap();
+		let route = &control.live.as_ref().expect("live session").generation.route;
+		(route.identity(), route.broadcast().consume())
+	}
+
+	fn catalog_of(broadcast: &moq_net::broadcast::Consumer) -> moq_mux::catalog::Consumer {
+		futures::executor::block_on(moq_mux::catalog::Consumer::new(
+			broadcast,
+			moq_mux::catalog::CatalogFormat::Hang,
+		))
+		.unwrap()
+	}
+
+	/// The first frame published on `track`.
+	fn first_frame(broadcast: &moq_net::broadcast::Consumer, track: &str) -> moq_net::frame::Frame {
+		use futures::FutureExt;
+		let mut track = broadcast
+			.track(track)
+			.expect("the track is published")
+			.subscribe(None)
+			.now_or_never()
+			.expect("subscribed without waiting")
+			.expect("subscribe to the track")
+			.ordered();
+		let mut group = track
+			.next_group()
+			.now_or_never()
+			.expect("a group is ready")
+			.unwrap()
+			.expect("a group is published");
+		group
+			.read_frame()
+			.now_or_never()
+			.expect("a frame is ready")
+			.unwrap()
+			.expect("a frame is published")
+	}
+
+	fn eos_count(bus: &gst::Bus) -> usize {
+		std::iter::from_fn(|| bus.pop_filtered(&[gst::MessageType::Eos])).count()
+	}
+
+	fn linked(pad: &gst::Pad) -> CompletionHandle {
+		pad.downcast_ref::<MoqSinkPad>()
+			.unwrap()
+			.lifecycle()
+			.completion
+			.clone()
+			.expect("linked to a generation")
+	}
+
+	// GStreamer resumes data flow at FLUSH_STOP after EOS. The finished generation's producers are never
+	// written again: the first pad to resume opens a new broadcast under a new identity, with its own
+	// catalog and its own EOS, and the pads already flushing join it, so its first catalog waits for
+	// their renditions, built at their own SEGMENT, as at the start of a run.
+	#[test]
+	fn a_flushing_restart_after_eos_publishes_a_new_generation() {
+		let run = CatalogRun::new();
+		let video = run.pad("video");
+		let audio = run.pad("audio");
+		let bus = gst::Bus::new();
+		run.0.set_bus(Some(&bus));
+		let _first_catalog = run.start();
+		assert!(negotiate(&video, &h264_caps()));
+		assert!(negotiate(&audio, &opus_caps()));
+		video_frame(&video);
+		frame(&audio, OPUS_PACKET);
+		let (first_identity, first_broadcast) = live_broadcast(&run.0);
+		let first = completion_of(&run.0);
+		for pad in [&video, &audio] {
+			assert!(pad.send_event(gst::event::Eos::new()));
+		}
+		run.0.set_state(gst::State::Playing).unwrap();
+		assert_eq!(eos_count(&bus), 1, "the first generation ended");
+		run.0.set_state(gst::State::Paused).unwrap();
+
+		// A flushing seek flushes every pad before any of them resumes.
+		for pad in [&video, &audio] {
+			assert!(pad.send_event(gst::event::FlushStart::new()));
+		}
+		assert!(video.send_event(gst::event::FlushStop::new(true)));
+		let second = completion_of(&run.0);
+		assert!(!Arc::ptr_eq(&first, &second), "the flush opened a new generation");
+		assert_eq!(first.get(), Completion::Eos, "the finished generation keeps its end");
+		assert!(first_broadcast.is_closed(), "and its broadcast closed");
+		let (second_identity, second_broadcast) = live_broadcast(&run.0);
+		assert_ne!(second_identity, first_identity, "new content, new identity");
+		assert!(Arc::ptr_eq(&linked(&audio), &second), "the flushing sibling joined");
+
+		let mut catalog = catalog_of(&second_broadcast);
+		video_frame(&video);
+		assert!(
+			next_catalog(&mut catalog).is_pending(),
+			"the first catalog waits for the flushing sibling"
+		);
+
+		assert!(audio.send_event(gst::event::FlushStop::new(true)));
+		assert!(
+			Arc::ptr_eq(&completion_of(&run.0), &second),
+			"the second FLUSH_STOP joins, it does not open a third"
+		);
+		frame(&audio, OPUS_PACKET);
+		let std::task::Poll::Ready(Ok(Some(published))) = next_catalog(&mut catalog) else {
+			panic!("the new generation publishes its own first catalog")
+		};
+		assert!(
+			published.video.renditions.contains_key("video"),
+			"a new broadcast starts its names afresh"
+		);
+		assert!(published.audio.renditions.contains_key("audio"));
+		assert!(!first_frame(&second_broadcast, "video").payload.is_empty());
+		assert!(!first_frame(&second_broadcast, "audio").payload.is_empty());
+
+		for pad in [&video, &audio] {
+			assert!(pad.send_event(gst::event::Eos::new()));
+		}
+		assert_eq!(second.get(), Completion::Eos);
+		run.0.set_state(gst::State::Playing).unwrap();
+		assert_eq!(eos_count(&bus), 1, "the second generation posts its own EOS");
+	}
+
+	// A pad still at its EOS when a sibling reopened the publication joins that generation once its own
+	// stream resumes, rebuilt from its sticky caps, rather than opening a third.
+	#[test]
+	fn a_pad_that_resumes_late_joins_the_current_generation() {
+		for resume in ["flush", "stream-start"] {
+			let run = CatalogRun::new();
+			let video = run.pad("video");
+			let audio = run.pad("audio");
+			let _catalog = run.start();
+			assert!(negotiate(&video, &h264_caps()));
+			assert!(negotiate(&audio, &opus_caps()));
+			for pad in [&video, &audio] {
+				assert!(pad.send_event(gst::event::Eos::new()));
+			}
+			let first = completion_of(&run.0);
+
+			assert!(video.send_event(gst::event::FlushStart::new()));
+			assert!(video.send_event(gst::event::FlushStop::new(true)));
+			let second = completion_of(&run.0);
+			assert!(!Arc::ptr_eq(&first, &second), "{resume}");
+			assert!(
+				Arc::ptr_eq(&linked(&audio), &first),
+				"a pad still at its EOS has not joined ({resume})"
+			);
+			video_frame(&video);
+
+			match resume {
+				"flush" => {
+					assert!(audio.send_event(gst::event::FlushStart::new()));
+					assert!(audio.send_event(gst::event::FlushStop::new(true)));
+				}
+				"stream-start" => assert!(audio.send_event(gst::event::StreamStart::new("audio-2"))),
+				_ => unreachable!(),
+			}
+			assert!(Arc::ptr_eq(&completion_of(&run.0), &second), "{resume}");
+			assert!(Arc::ptr_eq(&linked(&audio), &second), "{resume}");
+			// A new stream builds at its SEGMENT when no CAPS came first.
+			frame(&audio, OPUS_PACKET);
+			assert_eq!(audio.property::<Status>("track-status"), Status::Active, "{resume}");
+			let (_, broadcast) = live_broadcast(&run.0);
+			assert!(!first_frame(&broadcast, "audio").payload.is_empty(), "{resume}");
+		}
+	}
+
+	// Without a flush or a new stream nothing reopens. GStreamer's own pad check refuses a buffer after
+	// the pad's EOS first, so this calls the chain function directly.
+	#[test]
+	fn a_buffer_after_eos_without_a_flush_answers_eos() {
+		let run = CatalogRun::new();
+		let video = run.pad("video");
+		let _catalog = run.start();
+		assert!(negotiate(&video, &h264_caps()));
+		video_frame(&video);
+		assert!(video.send_event(gst::event::Eos::new()));
+		let ended = completion_of(&run.0);
+
+		let mut buffer = gst::Buffer::from_slice(super::super::pad::h264_keyframe_au());
+		buffer.get_mut().unwrap().set_pts(gst::ClockTime::from_seconds(1));
+		assert_eq!(run.0.imp().forward_buffer(&video, buffer), Err(gst::FlowError::Eos));
+		assert!(Arc::ptr_eq(&completion_of(&run.0), &ended), "a buffer opens nothing");
+	}
+
+	// A session that gave up after the publication ended had nothing to fail then. A restart opens the
+	// next generation already failed and says so once, rather than publishing into a dead session.
+	#[test]
+	fn a_restart_after_the_session_gave_up_fails_loudly() {
+		let run = CatalogRun::new();
+		let video = run.pad("video");
+		let bus = gst::Bus::new();
+		run.0.set_bus(Some(&bus));
+		// The status task records the hanging dial once on start; the give-up below must come after,
+		// or that first record overwrites it.
+		let (observed, first_status) = std::sync::mpsc::channel();
+		run.0.connect_notify(Some("status"), move |_, _| {
+			let _ = observed.send(());
+		});
+		let _catalog = run.start();
+		first_status
+			.recv_timeout(Duration::from_secs(10))
+			.expect("the status task observed the session");
+		assert!(negotiate(&video, &h264_caps()));
+		assert!(video.send_event(gst::event::Eos::new()));
+		let session = run
+			.0
+			.imp()
+			.control
+			.lock()
+			.unwrap()
+			.live
+			.as_ref()
+			.unwrap()
+			.session
+			.status()
+			.clone();
+		session.fail();
+		post_session_error(&run.0, &session, "gave up");
+		assert!(
+			bus.pop_filtered(&[gst::MessageType::Error]).is_none(),
+			"the ended generation keeps its clean end"
+		);
+
+		assert!(video.send_event(gst::event::FlushStart::new()));
+		assert!(video.send_event(gst::event::FlushStop::new(true)));
+		assert_eq!(completion_of(&run.0).get(), Completion::Failed);
+		assert!(
+			bus.pop_filtered(&[gst::MessageType::Error]).is_some(),
+			"the restart reported it"
+		);
+		assert!(bus.pop_filtered(&[gst::MessageType::Error]).is_none(), "once");
+		assert!(video.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
+		let mut buffer = gst::Buffer::from_slice(super::super::pad::h264_keyframe_au());
+		buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+		assert_eq!(video.chain(buffer), Err(gst::FlowError::Error));
+	}
+
+	// CAPS reaching a finished publication build nothing and rewrite neither `ended` nor `error`.
+	// GStreamer's own EOS check stops them first, so this calls the event function directly.
+	#[test]
+	fn caps_after_the_end_leave_the_pad_as_it_ended() {
+		let run = CatalogRun::new();
+		let video = run.pad("video");
+		let _catalog = run.start();
+		assert!(negotiate(&video, &h264_caps()));
+		assert!(video.send_event(gst::event::Eos::new()));
+		assert_eq!(video.property::<Status>("track-status"), Status::Ended);
+
+		let unsupported = gst::Caps::new_empty_simple("video/x-raw");
+		assert!(!run.0.imp().handle_event(&video, gst::event::Caps::new(&unsupported)));
+		let _ = run.0.imp().handle_event(&video, gst::event::Caps::new(&opus_caps()));
+		assert_eq!(video.property::<Status>("track-status"), Status::Ended);
+		assert_eq!(video.property::<Option<String>>("track-error"), None);
 	}
 }

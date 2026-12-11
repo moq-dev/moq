@@ -19,7 +19,7 @@ Check first next run:
 - Fuzz builds still compile cold: the maintainer picked the flake's dated nightly for them, but mbx bypasses cargo-fuzz's `-Cpasses=sancov-module` compilations ([moq-dev/moq#10258](https://github.com/moq-dev/moq/issues/10258#issuecomment-7470570095)). Check whether mbx models `-C passes` yet, and if so whether the pin landed.
 - Dispatches on `measure/*` branches edit `nightly.yml` down to one job first; they are scoped, not a bug.
 
-Owned elsewhere, so recheck rather than refile: Nightly's always-red jobs and daily triage ([scheduled CI passes](/quest/m3/ci/nightly/README.md)), Interop ([interop green](/quest/m3/interop-green/README.md)), the 6-hour scoped batches, tiers, and the 15-minute budget ([nightly batch](/quest/m3/ci/nightly-batch.md)), B2 throttling ([mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md), [cache per batch](/quest/m3/ci/cache-per-batch.md)), release-candidate checks ([release checks](/quest/m3/ci/release-checks.md)), fuzz build sharing ([moq-dev/moq#10258](https://github.com/moq-dev/moq/issues/10258)).
+Owned elsewhere, so recheck rather than refile: Nightly's always-red jobs and daily triage ([scheduled CI passes](/quest/m3/ci/nightly/README.md)), Interop ([interop green](/quest/m3/interop-green/README.md)), the 6-hour scoped batches, tiers, and the 15-minute budget ([nightly batch](/quest/m3/ci/nightly-batch.md)), B2 throttling ([mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md), [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296)), release-candidate checks ([release checks](/quest/m3/ci/release-checks.md)), fuzz build sharing ([moq-dev/moq#10258](https://github.com/moq-dev/moq/issues/10258)).
 
 ## Audit
 

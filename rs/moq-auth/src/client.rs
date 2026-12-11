@@ -54,8 +54,12 @@ impl Client<Http> {
 		// No client-wide timeout: `connect` runs under its caller's deadline, and the
 		// requests that run after the handshake are bounded one by one. Every request carries
 		// a credential in its body, which a followed 307 or 308 would resend to wherever it
-		// points, so a redirect is refused rather than followed.
-		let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+		// points, so a redirect is refused rather than followed. Nor does a request take a detour
+		// through `HTTP_PROXY` and friends: the auth server is configured explicitly, and a
+		// proxy would see the credential in plaintext on `http://` and could answer for the server.
+		let builder = reqwest::Client::builder()
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none());
 
 		let (builder, url) = match url.scheme() {
 			"http" => {
@@ -329,7 +333,8 @@ pub trait Server: Send + Sync + 'static {
 impl Server for Http {
 	/// A 2xx carries the grant, a 401 or 403 refuses, and everything else, a redirect
 	/// included, is an outage the caller decides about. A JSON refusal carries its reason and
-	/// verified attribution; legacy bodies refuse without attribution.
+	/// verified attribution; other bodies refuse without attribution, as `forbidden` on a 403
+	/// and `refused` on a 401.
 	async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 		let response = self
 			.http
@@ -340,12 +345,8 @@ impl Server for Http {
 			.map_err(http_unavailable)?;
 		let status = response.status();
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-			let refusal = reply(response)
-				.await
-				.ok()
-				.flatten()
-				.and_then(|body| serde_json::from_slice(&body).ok());
-			return Err(Failure::Refused(refusal.unwrap_or_default()));
+			let body = reply(response).await.ok().flatten().unwrap_or_default();
+			return Err(Failure::Refused(refused(status, &body)));
 		}
 		check(status)?;
 		// A reply over the bound is as unreadable as one that does not parse: asking again gets the same.
@@ -358,6 +359,27 @@ impl Server for Http {
 	async fn end(&self, request: &Request) -> crate::Result<()> {
 		let response = self.http.post(self.url.clone()).json(request).send().await?;
 		check(response.status()).map_err(Into::into)
+	}
+}
+
+/// Read a 401 or 403 body: the whole refusal, else its reason alone when its attribution
+/// does not parse, else the status, where a 403 knows the caller and a 401 does not.
+fn refused(status: reqwest::StatusCode, body: &[u8]) -> Refusal {
+	#[derive(serde::Deserialize)]
+	struct Reasoned {
+		reason: crate::refusal::Reason,
+	}
+	if let Ok(refusal) = serde_json::from_slice(body) {
+		return refusal;
+	}
+	let reason = match serde_json::from_slice::<Reasoned>(body) {
+		Ok(reasoned) => reasoned.reason,
+		Err(_) if status == reqwest::StatusCode::FORBIDDEN => crate::refusal::Reason::Forbidden,
+		Err(_) => crate::refusal::Reason::Refused,
+	};
+	Refusal {
+		reason,
+		..Default::default()
 	}
 }
 
@@ -441,8 +463,11 @@ async fn ask<S: Server>(server: &S, request: &Request) -> crate::Result<Grant> {
 		}
 	})?;
 	grant.validate().map_err(|err| match err {
-		// An empty grant is a refusal, not a malformed answer.
-		Error::UselessGrant => Error::Refused(Default::default()),
+		// An empty grant is a refusal, not a malformed answer: the credential reaches nothing.
+		Error::UselessGrant => Error::Refused(Refusal {
+			reason: crate::refusal::Reason::Forbidden,
+			..Default::default()
+		}),
 		other => other,
 	})?;
 	Ok(grant)
@@ -531,13 +556,7 @@ impl<S: Server> Driver<S> {
 					inflight = None;
 					match result {
 						Ok(fresh) => producer.update(fresh),
-						Err(Error::Refused(refusal)) => {
-							let reason = match refusal.reason {
-								crate::refusal::Reason::Expired => Reason::Expired,
-								_ => Reason::Refused,
-							};
-							break producer.finish(reason, Bytes::default());
-						},
+						Err(Error::Refused(refusal)) => break producer.finish(refusal.reason.lease(), Bytes::default()),
 						Err(err) if err.is_final_grant() => {
 							break producer.finish(Reason::Invalid, Bytes::default());
 						},
@@ -1140,7 +1159,14 @@ mod tests {
 			let server = server(Log::default(), move |_| ResponseTemplate::new(status)).await;
 			let err = client(&server).connect(request()).await.unwrap_err();
 			match status {
-				401 | 403 => assert!(matches!(err, Error::Refused(_)), "{status}: {err}"),
+				401 => assert!(
+					matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Refused),
+					"{status}: {err}"
+				),
+				403 => assert!(
+					matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Forbidden),
+					"{status}: {err}"
+				),
 				_ => assert!(matches!(err, Error::Unavailable(_)), "{status}: {err}"),
 			}
 		}
@@ -1160,7 +1186,10 @@ mod tests {
 		})
 		.await;
 		let err = client(&nothing).connect(request()).await.unwrap_err();
-		assert!(matches!(err, Error::Refused(_)), "{err}");
+		assert!(
+			matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Forbidden),
+			"{err}"
+		);
 	}
 
 	/// A reply of exactly `MAX_REPLY` bytes admits; one byte more is an unreadable grant, or a
@@ -1196,7 +1225,11 @@ mod tests {
 		let Error::Refused(actual) = client(&refused).connect(request()).await.unwrap_err() else {
 			panic!("expected refusal")
 		};
-		assert_eq!(actual, crate::Refusal::default());
+		let forbidden = crate::Refusal {
+			reason: crate::refusal::Reason::Forbidden,
+			..Default::default()
+		};
+		assert_eq!(actual, forbidden);
 	}
 
 	#[tokio::test]
@@ -1223,7 +1256,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn legacy_and_future_refusals_are_bounded() {
-		for status in [401, 403] {
+		for (status, reason) in [
+			(401, crate::refusal::Reason::Refused),
+			(403, crate::refusal::Reason::Forbidden),
+		] {
 			let server = server(Log::default(), move |_| {
 				ResponseTemplate::new(status).set_body_string("legacy refusal")
 			})
@@ -1231,8 +1267,21 @@ mod tests {
 			let Error::Refused(actual) = client(&server).connect(request()).await.unwrap_err() else {
 				panic!("expected refusal")
 			};
-			assert_eq!(actual, crate::Refusal::default());
+			let expected = crate::Refusal {
+				reason,
+				..Default::default()
+			};
+			assert_eq!(actual, expected, "{status}");
 		}
+		// Attribution that does not parse drops, keeping the explicit reason over the status.
+		let unattributed = server(Log::default(), |_| {
+			ResponseTemplate::new(403).set_body_json(serde_json::json!({"reason":"refused","tier":"a\"b"}))
+		})
+		.await;
+		let Error::Refused(actual) = client(&unattributed).connect(request()).await.unwrap_err() else {
+			panic!("expected refusal")
+		};
+		assert_eq!(actual, crate::Refusal::default());
 		let server = server(Log::default(), |_| {
 			ResponseTemplate::new(403)
 				.set_body_json(serde_json::json!({"reason":"future","root":"tenant","tier":"edge"}))
@@ -1354,13 +1403,23 @@ mod tests {
 		));
 	}
 
-	/// A 401 or 403 is the same refusal (`refusals_and_outages_refuse_at_connect` maps
-	/// them), and an empty grant is a no too.
+	/// A refusal ends the lease with its reason, and an empty grant is forbidden: the
+	/// credential still verifies but reaches nothing.
 	#[tokio::test(start_paused = true)]
 	async fn a_refusal_on_recheck_revokes() {
-		let refusals: [fn() -> Result<Grant, Failure>; 2] =
-			[|| Err(Failure::Refused(Default::default())), || Ok(Grant::default())];
-		for refuse in refusals {
+		type Answer = fn() -> Result<Grant, Failure>;
+		let forbidden = || {
+			Err(Failure::Refused(Refusal {
+				reason: crate::refusal::Reason::Forbidden,
+				..Default::default()
+			}))
+		};
+		let refusals: [(Answer, Reason); 3] = [
+			(|| Err(Failure::Refused(Default::default())), Reason::Refused),
+			(forbidden, Reason::Forbidden),
+			(|| Ok(Grant::default()), Reason::Forbidden),
+		];
+		for (refuse, expected) in refusals {
 			let script = Script::new(Log::default(), move |request| {
 				Some(match request.event {
 					Event::Connect | Event::Attach { .. } => {
@@ -1374,7 +1433,7 @@ mod tests {
 			let reason = kio::clock::timeout(Duration::from_secs(3), consumer.closed())
 				.await
 				.expect("revoked within the cadence");
-			assert_eq!(reason, Reason::Refused);
+			assert_eq!(reason, expected);
 		}
 	}
 
@@ -1565,6 +1624,8 @@ mod tests {
 	/// so this covers a nudge during backoff too.
 	#[tokio::test]
 	async fn a_nudge_while_idle_posts_at_once() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		let log = Log::default();
 		let server = server(log.clone(), |_| {
 			ResponseTemplate::new(200)
@@ -1585,6 +1646,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_nudge_during_inflight_posts_once_more_when_the_reply_lands() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		let log = Log::default();
 		let server = server(log.clone(), |request| match request.event {
 			Event::Connect | Event::Attach { .. } => ResponseTemplate::new(200)

@@ -6,7 +6,9 @@
 # Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
-# workspace, as is a change to anything every crate is built or tested by.
+# workspace, as is a change to anything every crate is built or tested by. A
+# root Cargo.toml or Cargo.lock change selects the crates it reaches when
+# CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
 
 usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all"
@@ -22,9 +24,29 @@ select_packages() {
         echo ALL
         return
     fi
-    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|Cargo\.(toml|lock)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|\.config/(nextest|hakari)\.toml)$' "$list"; then
+    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
         echo ALL
         return
+    fi
+
+    # The root manifest and lockfile seed the crates their change reaches
+    # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
+    # diffed from (sh/dispatch.sh sets it). Without one, every crate.
+    # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
+    # beside a crate, so a root manifest or lockfile change that selects none,
+    # such as a bump only the fuzz crates use, still selects every crate.
+    local lock_seeds='' lockfile=''
+    if grep -qxE 'Cargo\.(toml|lock)' "$list"; then
+        lockfile=1
+        if [[ -z "${CHANGED_BASE:-}" ]]; then
+            echo ALL
+            return
+        fi
+        lock_seeds=$(python3 sh/rs/lock-seeds.py "$CHANGED_BASE")
+        if [[ "$lock_seeds" == ALL ]]; then
+            echo ALL
+            return
+        fi
     fi
 
     # `--no-deps` keeps this to workspace members and off the network.
@@ -81,6 +103,7 @@ select_packages() {
     # selector's tests check that.
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
+        [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
         # The gate's Send-depth proof of moq-net's session driver is this script.
         sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
         # So is its proof that kuic's receive loop drops no decoded frame whole.
@@ -125,7 +148,10 @@ select_packages() {
 	' <<<"$edges")
     selected=$(printf '%s\n%s\n' "$selected" "$targets" | sed '/^$/d' | sort -u)
 
-    [[ -n "$selected" ]] || return 0
+    if [[ -z "$selected" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
 
     # Cargo's own package ids, not bare names: a workspace crate that is also
     # pulled from crates.io (kio) makes `--package kio` ambiguous, and cargo
@@ -137,7 +163,10 @@ select_packages() {
 		| select(.name as $name | $want | index($name) != null)
 		| "--package \(.id)"
 	' <<<"$metadata" | sort -u | tr '\n' ' ')
-    [[ -n "$pkg_flags" ]] || return 0
+    if [[ -z "$pkg_flags" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
     printf '%s\n%s\n' "$pkg_flags" "$(printf '%s\n' "$seeds" | tr '\n' ' ')"
 }
 
@@ -193,8 +222,7 @@ platform_crates() {
 # The `package/feature` pairs named by `required-features` on the targets of
 # the crates in $1 (every non-fuzz crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
-# (`.test`), `benches-examples` for benches and examples, or `all` for
-# `--all-targets`.
+# (`.test`), or `all` for `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -205,22 +233,31 @@ required_features() {
         | select(
             $which == "all"
             or ($which == "tests" and .test)
-            or ($which == "benches-examples" and (.kind // [] | any(. == "bench" or . == "example")))
         )
         | (.["required-features"] // [])[]
         | "\($name)/\(.)"' | LC_ALL=C sort -u | tr '\n' ' '
 }
 
-# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
-# defines a bench or example, else `false`.
-has_benches_or_examples() {
+# Prints Cargo arguments (`--package <id>`, `--bench <name>`, `--example <name>`,
+# and optional `--features <list>`) for every bench and example target of the
+# selected crates in $1 (every non-fuzz crate under ALL), one argument per line,
+# or nothing when no selected crate defines a bench or example. Naming targets
+# explicitly avoids `--benches`'s implicit `lib --test` compile on every crate.
+lint_target_args() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
-        | any(
-            .packages[];
-            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
-            and any(.targets[]; .kind // [] | any(. == "bench" or . == "example"))
-        )'
+        | [
+            .packages[]
+            | select(if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            | . + {be: [.targets[] | select(.kind // [] | any(. == "bench" or . == "example"))]}
+            | select(.be | length > 0)
+        ] as $pkgs
+        | if ($pkgs | length) == 0 then empty else
+            ($pkgs | map(.id) | unique | .[] | ("--package", .)),
+            ([$pkgs[].be[] | select(.kind // [] | index("bench")) | .name] | unique | .[] | ("--bench", .)),
+            ([$pkgs[].be[] | select(.kind // [] | index("example")) | .name] | unique | .[] | ("--example", .)),
+            ([$pkgs[] | .name as $name | .be[] | (.["required-features"] // [])[] | "\($name)/\(.)"] | unique | if length > 0 then ("--features", join(" ")) else empty end)
+        end'
 }
 
 # Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
@@ -265,49 +302,30 @@ fi
 
 case "$action" in
     check | check-test | lint)
-        # The session driver's Send proof runs on nightly in its own target dir
-        # (target/send-depth), so overlap it with the stable lint steps and
-        # print its buffered output once it finishes.
-        send_depth_pid=
-        send_depth_log=
-        trap 'rm -f "${send_depth_log:-}"' EXIT
-        if [[ "$action" == lint ]] && wants '(moq-net|moq-tokio)'; then
-            send_depth_log=$(mktemp)
-            just rs send-depth >"$send_depth_log" 2>&1 &
-            send_depth_pid=$!
-        fi
-
         fail=0
         # The isolated feature builds (`just rs features`) stay out of the
         # gate; the Features workflow runs them nightly.
         just rs "$action" "${flags[@]}" || fail=1
-        # Lint benches and examples in check mode (no codegen or linking) with
-        # their required features, since `test` runs nextest on `--tests` alone.
+        # Lint benches and examples in check mode (no codegen or linking) by
+        # naming their targets explicitly, so Cargo does not re-check every
+        # crate's `lib --test` unit suite before `test` builds it.
         if [[ "$fail" -eq 0 && ("$action" == lint || "$action" == check-test) ]]; then
-            has_targets=$(
+            target_args=$(
                 set -e
-                has_benches_or_examples "$names"
+                lint_target_args "$names"
             ) || fail=1
-            if [[ "$fail" -eq 0 && "$has_targets" == true ]]; then
-                target_flags=("${flags[@]}")
-                required=$(
-                    set -e
-                    required_features "$names" benches-examples
-                ) || fail=1
-                if [[ "$fail" -eq 0 ]]; then
-                    features=()
-                    for feature in $required; do
-                        [[ " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
-                    done
-                    if ((${#features[@]})); then target_flags+=(--features "${features[*]}"); fi
-                    just rs lint-targets "${target_flags[@]}" || fail=1
-                fi
+            if [[ "$fail" -eq 0 && -n "$target_args" ]]; then
+                mapfile -t target_flags <<<"$target_args"
+                just rs lint-targets "${target_flags[@]}" || fail=1
             fi
         fi
+        # Heavy isolated compiles run under CI_STRICT (`just ci` and the merge
+        # queue), matching `cargo doc`, so local `just check` stays lean and
+        # runs sequentially without concurrent Cargo oversubscription.
         # The test build enables device features, which can hide unused items
         # in the default-feature test cfg. Keep this compile isolated from the
         # selected dependents, whose features would unify capture back in.
-        if [[ "$fail" -eq 0 && "$action" == lint ]] && wants '(moq-video|moq-audio)'; then
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-video|moq-audio)'; then
             just rs media-defaults || fail=1
         fi
         # Device code behind the off-by-default `capture` feature. check-test
@@ -316,14 +334,19 @@ case "$action" in
             if [[ "$action" == check-test ]]; then just rs capture-test || fail=1; else just rs capture || fail=1; fi
         fi
         # moq-net without `async`, which every other build unifies back in.
-        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
+        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs no-async || fail=1; fi
         # moq-net's `fuzz` module without the `test-support` other builds unify in.
-        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
+        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
         # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
         # property that its dependencies can change too (a field gaining drop glue).
         # Matched as a whole name, since `wants` takes `kuic-sock` for kuic.
-        if [[ "$fail" -eq 0 && "$action" == lint ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             just rs frame-drop || fail=1
+        fi
+        # The session driver's Send proof runs on nightly in its own target dir
+        # (target/send-depth); keep it sequential so it never overlaps cargo doc.
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio)'; then
+            just rs send-depth || fail=1
         fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
@@ -331,11 +354,10 @@ case "$action" in
         if [[ "$fail" -eq 0 && "$action" == lint ]] && seeded libmoq; then just rs c-tests --syntax || fail=1; fi
         # moq-cli's media tasks are behind `play`; only check-test runs tests.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && wants moq-cli; then just rs play || fail=1; fi
-        if [[ -n "$send_depth_pid" ]]; then
-            send_depth_rc=0
-            wait "$send_depth_pid" || send_depth_rc=$?
-            cat "$send_depth_log"
-            if [[ "$send_depth_rc" -ne 0 ]]; then fail=1; fi
+        # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
+        # `kuic-sock` for kuic.
+        if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            just rs kuic-many || fail=1
         fi
         exit "$fail"
         ;;
@@ -380,7 +402,11 @@ case "$action" in
             [[ " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
         done
         if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
+        # The plugin host's tests load an example library, which nextest never builds.
+        if [[ " ${features[*]-} " == *" moq-audio/plugin-host "* ]]; then just rs test-plugins; fi
         just rs test "${flags[@]}" ${timings[@]+"${timings[@]}"}
+        # kuic's suite again on the many-path route.
+        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then just rs kuic-many; fi
         ;;
     platform | cross)
         # A local cross lint covers only the selected crates that name a

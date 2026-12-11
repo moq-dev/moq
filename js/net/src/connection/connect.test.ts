@@ -1,7 +1,7 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, type Manual } from "@moq/clock/test";
-import { Session as Qmux, selectSubprotocol, type WebSocketLike } from "@moq/qmux";
+import { selectSubprotocol } from "@moq/qmux";
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
@@ -9,7 +9,7 @@ import { ALPN, ALPN_05, ALPN_06, ALPN_07, ALPN_08_WIP, Version as Lite } from ".
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
-import { type ConnectProps, connect as connectSession } from "./connect.ts";
+import { type ConnectProps, carried, connect as connectSession } from "./connect.ts";
 
 const url = new URL("https://example.com/test");
 
@@ -129,29 +129,21 @@ test("a raw QUIC URL dials WebTransport over https", async () => {
 	expect(dialed).toBe("https://example.com:4443/anon?jwt=x");
 });
 
-// Serve `/certificate.sha256` from `respond`, recording when a request's client goes away.
+// Serve `/certificate.sha256` from `respond`.
 function fingerprintServer(respond: (request: Request) => Response | Promise<Response>) {
 	let requests = 0;
-	let aborted = 0;
 	const server = Bun.serve({
 		port: 0,
 		fetch(request) {
 			requests++;
-			request.signal.addEventListener("abort", () => aborted++, { once: true });
 			return respond(request);
 		},
 	});
 	return {
 		url: new URL(`http://127.0.0.1:${server.port}/anon`),
 		requests: () => requests,
-		aborted: () => aborted,
 		stop: () => server.stop(true),
 	};
-}
-
-// Wait, bounded, for `ready` to hold; a real socket needs more than a microtask turn.
-async function until(ready: () => boolean) {
-	for (let i = 0; i < 200 && !ready(); i++) await sleep(Duration.millis(5));
 }
 
 test("an http:// URL pins the fetched fingerprint and dials https", async () => {
@@ -272,23 +264,39 @@ test("an http:// fingerprint of the wrong length or status is refused", async ()
 
 test("aborting connect aborts a pending http:// fingerprint fetch", async () => {
 	hostTime(); // a real HTTP server
-	// Answer nothing, so only the abort ends the request.
-	const server = fingerprintServer(() => new Promise<Response>(() => {}));
+	const requested = Promise.withResolvers<void>();
+	const aborted = Promise.withResolvers<void>();
+	let aborts = 0;
+	const server = fingerprintServer(async (request) => {
+		request.signal.addEventListener(
+			"abort",
+			() => {
+				aborts++;
+				aborted.resolve();
+			},
+			{ once: true },
+		);
+		requested.resolve();
+		// Keep the fetch pending until the client goes away.
+		await aborted.promise;
+		return new Response();
+	});
 	stubTransport(function Unused(this: unknown): never {
 		throw new Error("unexpected dial");
 	});
 
 	const controller = new AbortController();
+	const pending = connect(server.url, { websocket: { enabled: false }, signal: controller.signal });
 	try {
-		const pending = connect(server.url, { websocket: { enabled: false }, signal: controller.signal });
-		await until(() => server.requests() > 0);
+		await Promise.race([requested.promise, pending]);
 		expect(server.requests()).toBe(1);
 
 		controller.abort(new Error("stop"));
 		await expect(pending).rejects.toThrow("stop");
-		await until(() => server.aborted() > 0);
-		expect(server.aborted()).toBe(1);
+		await aborted.promise;
+		expect(aborts).toBe(1);
 	} finally {
+		controller.abort();
 		server.stop();
 	}
 });
@@ -695,31 +703,38 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 	await expect(accepting).rejects.toThrow(`no common version found; client offered: ${version.toString(16)}`);
 });
 
-// The WebSocket subprotocols one connect() attempt asks a server for.
-async function websocketOffer(props: DialOptions): Promise<string[]> {
-	// No WebTransport, so the WebSocket attempt goes at once.
+// Run the fallback until the loopback peer has observed what the test needs.
+async function observeWebSocket<T>(server: Bun.Server<unknown>, props: DialOptions, observed: Promise<T>): Promise<T> {
 	stubTransport(undefined);
-	let offer: string[] = [];
+	const controller = new AbortController();
+	const attempt = connect(new URL(`http://127.0.0.1:${server.port}/`), {
+		...props,
+		signal: controller.signal,
+	});
+	try {
+		const unexpected = attempt.then(() => {
+			throw new Error("unexpected WebSocket connection");
+		});
+		return await Promise.race([observed, unexpected]);
+	} finally {
+		controller.abort();
+		(await attempt.catch(() => undefined))?.abort();
+		await server.stop(true);
+	}
+}
+
+// The WebSocket subprotocols one connect() attempt asks a server for.
+function websocketOffer(props: DialOptions): Promise<string[]> {
+	const offer = Promise.withResolvers<string[]>();
 	const server = Bun.serve({
 		port: 0,
 		fetch(request) {
-			offer = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map((protocol) => protocol.trim());
+			const protocols = request.headers.get("sec-websocket-protocol") ?? "";
+			offer.resolve(protocols.split(",").map((protocol) => protocol.trim()));
 			return new Response("no", { status: 400 });
 		},
 	});
-	const controller = new AbortController();
-	try {
-		const attempt = connect(new URL(`http://127.0.0.1:${server.port}/`), {
-			signal: controller.signal,
-			...props,
-		}).catch(() => undefined);
-		for (let i = 0; i < 100 && offer.length === 0; i++) await settle();
-		controller.abort();
-		await attempt;
-		return offer;
-	} finally {
-		server.stop(true);
-	}
+	return observeWebSocket(server, props, offer.promise);
 }
 
 test("the WebSocket fallback offers the same versions", async () => {
@@ -741,7 +756,9 @@ test("the WebSocket fallback offers the same versions", async () => {
 // Read wire parameters without making qmux's private codec part of net's TS project.
 const { decodeRecord } = require("../../../qmux/src/frame.ts");
 
-interface ReceiveWindows {
+interface ReceiveLimits {
+	initialMaxStreamsBidi: bigint;
+	initialMaxStreamsUni: bigint;
 	initialMaxData: bigint;
 	initialMaxStreamDataBidiLocal: bigint;
 	initialMaxStreamDataBidiRemote: bigint;
@@ -749,16 +766,10 @@ interface ReceiveWindows {
 	maxIdleTimeout: bigint;
 }
 
-// How many streams the WebSocket fallback lets a server open in each direction: a qmux
-// server accepts the dial and opens streams until the client's limit refuses one.
-async function websocketStreamLimits(props: DialOptions) {
-	// No WebTransport, so the WebSocket attempt goes at once.
-	stubTransport(undefined);
-	const accepted = Promise.withResolvers<Qmux>();
-	const parameters = Promise.withResolvers<ReceiveWindows>();
-	// Bun's server socket, shaped as the `WebSocketLike` that `Qmux.accept` adopts.
-	let adopted: WebSocketLike | undefined;
-	const server = Bun.serve<{ protocol: string }>({
+// Read the WebSocket fallback's advertised receive limits from its first QMux record.
+function websocketStreamLimits(props: DialOptions) {
+	const parameters = Promise.withResolvers<ReceiveLimits>();
+	const server = Bun.serve({
 		port: 0,
 		fetch(request, server) {
 			const protocol = selectSubprotocol(request.headers.get("sec-websocket-protocol"), {
@@ -767,86 +778,35 @@ async function websocketStreamLimits(props: DialOptions) {
 			});
 			if (!protocol) return new Response("no protocol", { status: 400 });
 			const headers = { "sec-websocket-protocol": protocol };
-			if (server.upgrade(request, { headers, data: { protocol } })) return;
+			if (server.upgrade(request, { headers })) return;
 			return new Response("no upgrade", { status: 400 });
 		},
 		websocket: {
 			open(socket) {
 				socket.binaryType = "arraybuffer";
-				adopted = {
-					binaryType: "arraybuffer",
-					get bufferedAmount() {
-						return socket.getBufferedAmount();
-					},
-					get readyState() {
-						return socket.readyState;
-					},
-					protocol: "",
-					extensions: "",
-					send: (data) => void socket.send(data as Uint8Array),
-					close: (code, reason) => socket.close(code, reason),
-					onopen: null,
-					onmessage: null,
-					onerror: null,
-					onclose: null,
-				};
-				accepted.resolve(Qmux.accept(adopted, { protocol: socket.data.protocol }));
 			},
 			message(_socket, data) {
 				if (typeof data === "string") throw new Error("expected binary QMux record");
 				for (const frame of decodeRecord(new Uint8Array(data))) {
 					if (frame.type === "transport_parameters") parameters.resolve(frame.params);
 				}
-				adopted?.onmessage?.({ data });
-			},
-			close(_socket, code, reason) {
-				adopted?.onclose?.({ code, reason });
 			},
 		},
 	});
-	const controller = new AbortController();
-	try {
-		// SETUP goes unanswered, so the attempt stays open until aborted.
-		const attempt = connect(new URL(`http://127.0.0.1:${server.port}/`), {
-			signal: controller.signal,
-			versions: ["moq-lite-06"],
-			...props,
-		}).catch(() => undefined);
-		const session = await accepted.promise;
-		const count = async (open: () => Promise<unknown>) => {
-			let opened = 0;
-			try {
-				for (; ; opened++) await open();
-			} catch {
-				return opened;
-			}
-		};
-		const now = { waitUntilAvailable: false };
-		const limits = {
-			bidi: await count(() => session.createBidirectionalStream(now)),
-			uni: await count(() => session.createUnidirectionalStream(now)),
-		};
-		controller.abort();
-		await attempt;
-		session.close();
-		return { ...limits, params: await parameters.promise };
-	} finally {
-		server.stop(true);
-	}
+	// The peer sends no QMux parameters back, so the client stays in the handshake.
+	return observeWebSocket(server, { versions: ["moq-lite-06"], ...props }, parameters.promise);
 }
 
 test("the WebSocket fallback grants stream limits and receive windows", async () => {
 	const defaults = await websocketStreamLimits({});
 	expect(defaults).toMatchObject({
-		bidi: 10_000,
-		uni: 10_000,
-		params: {
-			initialMaxData: 4_194_304n,
-			initialMaxStreamDataBidiLocal: 4_194_304n,
-			initialMaxStreamDataBidiRemote: 4_194_304n,
-			initialMaxStreamDataUni: 4_194_304n,
-			maxIdleTimeout: 30_000n,
-		},
+		initialMaxStreamsBidi: 10_000n,
+		initialMaxStreamsUni: 10_000n,
+		initialMaxData: 4_194_304n,
+		initialMaxStreamDataBidiLocal: 4_194_304n,
+		initialMaxStreamDataBidiRemote: 4_194_304n,
+		initialMaxStreamDataUni: 4_194_304n,
+		maxIdleTimeout: 30_000n,
 	});
 	expect(
 		await websocketStreamLimits({
@@ -858,15 +818,13 @@ test("the WebSocket fallback grants stream limits and receive windows", async ()
 			},
 		}),
 	).toMatchObject({
-		bidi: 3,
-		uni: 3,
-		params: {
-			initialMaxData: 65_537n,
-			initialMaxStreamDataBidiLocal: 16_385n,
-			initialMaxStreamDataBidiRemote: 16_385n,
-			initialMaxStreamDataUni: 16_385n,
-			maxIdleTimeout: 0n,
-		},
+		initialMaxStreamsBidi: 3n,
+		initialMaxStreamsUni: 3n,
+		initialMaxData: 65_537n,
+		initialMaxStreamDataBidiLocal: 16_385n,
+		initialMaxStreamDataBidiRemote: 16_385n,
+		initialMaxStreamDataUni: 16_385n,
+		maxIdleTimeout: 0n,
 	});
 });
 
@@ -1468,4 +1426,18 @@ test("a WebTransport win restores the head start", async () => {
 	// WebSocket won last, so it dials at once, but WebTransport opens first and wins.
 	expect(await raceOnce(clock, target, { openWhen: sleep(Duration.millis(100)) }, "hang")).toEqual([0]);
 	expect(await raceOnce(clock, target, "hang", "open")).toEqual([500]);
+});
+
+test("a moq-transport dial's requests carry SETUP's token, unless a Dials signer made it", () => {
+	const text = (token?: Uint8Array) => token && new TextDecoder().decode(token);
+	const setup = { url, setup: "jwt", connection: "jwt" };
+	expect(text(carried(setup, false).token)).toBe("jwt");
+	expect(carried(setup, false).pinned).toBe(false);
+	// A signed proof is presented once, in SETUP, and a token change brings nothing either.
+	expect(carried(setup, true)).toEqual({ pinned: true });
+	// A URL's own credential rides the requests, and a token change leaves it.
+	expect(carried({ url: authUrl, connection: SECRET }, false)).toEqual({
+		token: new TextEncoder().encode(SECRET),
+		pinned: true,
+	});
 });

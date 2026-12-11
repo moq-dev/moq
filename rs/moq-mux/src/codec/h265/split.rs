@@ -35,6 +35,8 @@ pub struct Split {
 	/// Retained PPS NALs. A keyframe may carry several (slices reference them by
 	/// id); all are kept and re-injected, but a new GOP's set supersedes them.
 	pps: ParameterSets,
+	/// Counts changes to the retained parameter sets' contents; a keyframe repeating them is none.
+	revision: u64,
 	zero: Option<kio::clock::Instant>,
 	pending: Vec<crate::container::Frame>,
 }
@@ -80,6 +82,7 @@ impl Split {
 			vps: ParameterSets::new(),
 			sps: ParameterSets::new(),
 			pps: ParameterSets::new(),
+			revision: 0,
 			zero: None,
 			pending: Vec::new(),
 		}
@@ -102,7 +105,9 @@ impl Split {
 		// The init is complete, so its final NAL ends with it.
 		self.end_tail(pts)?;
 		frames.append(&mut self.pending);
-		InBandCodec::H265.adopt_init(data, &mut [&mut self.vps, &mut self.sps, &mut self.pps])?;
+		if InBandCodec::H265.adopt_init(data, &mut [&mut self.vps, &mut self.sps, &mut self.pps])? {
+			self.revision += 1;
+		}
 		Ok(frames)
 	}
 
@@ -240,7 +245,7 @@ impl Split {
 			// Adopt this keyframe's inline sets (dropping any the new GOP no longer uses), or
 			// re-inject the retained ones it lacks. Run on the whole access unit, since a
 			// layered one may carry an enhancement layer's sets after the base slice.
-			crate::codec::annexb::reconcile_keyframe_params(
+			if crate::codec::annexb::reconcile_keyframe_params(
 				InBandCodec::H265,
 				&mut self.current.chunks,
 				&mut [&mut self.vps, &mut self.sps, &mut self.pps],
@@ -249,7 +254,9 @@ impl Split {
 					&mut self.current.sps_seen,
 					&mut self.current.pps_seen,
 				],
-			)?;
+			)? {
+				self.revision += 1;
+			}
 		}
 		let payload = std::mem::take(&mut self.current.chunks).freeze();
 		self.current.contains_idr = false;
@@ -275,6 +282,11 @@ impl Split {
 		self.current = Au::default();
 		self.tail.clear();
 		self.pending.clear();
+	}
+
+	/// Which contents the retained parameter sets hold: equal revisions hold equal [`params`](Self::params).
+	pub(crate) fn revision(&self) -> u64 {
+		self.revision
 	}
 
 	/// The retained parameter sets, which bootstrap a reset picture clock.

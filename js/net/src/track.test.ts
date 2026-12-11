@@ -7127,9 +7127,7 @@ test("an ordered lite-07 reader names the gap when it ages out a deferred fill r
 	}
 });
 
-// A fill asked for a kept-out key is withdrawn once the reader's range moves: what the new range
-// still owes is asked again only once that read would otherwise end.
-test("a kept-out fill is withdrawn when the range moves", async () => {
+test.each(["the range moves", "the feed ends"] as const)("a kept-out fill is withdrawn when %s", async (stop) => {
 	const clock = new Manual();
 	installs.push(clock.install());
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
@@ -7163,55 +7161,15 @@ test("a kept-out fill is withdrawn when the range moves", async () => {
 		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[3n, 6n]]);
 		expect(fills[0].isWanted(3n)).toBe(true);
 
-		sub.withRange({ start: { included: 7n }, end: { excluded: 8n } });
-		await clock.advance(Duration.ZERO);
-		// 7 has yet to arrive, and nobody waits on the kept-out fill.
-		expect(await isPending(ended)).toBe(true);
-		expect(fills[0].isWanted(3n)).toBe(false);
-		sub.close();
-	} finally {
-		requests.close();
-		producer.close();
-	}
-});
-
-// A fill asked for a kept-out key is withdrawn once the feed ends the read: nothing reads it, and a
-// read polled again asks anew. Mirrors the Rust `a_kept_out_fill_is_withdrawn_when_the_feed_ends`.
-test("a kept-out fill is withdrawn when the feed ends", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
-	const pool = new Pool({ expiry: Duration.millis(10_000) });
-	const unpooled = new TrackProducer("test", {});
-	hooks.poolTrack(unpooled, pool);
-	const producer = unpooled.accept({ maxAge: null });
-	hooks.receiveTrack(producer);
-	// Its wire names every start, so the feed owes a missing group however long it takes.
-	hooks.proveTrack(producer);
-	const requests = producer.requests();
-	const fills: FillGroups[] = [];
-	void (async () => {
-		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) fills.push(fill);
-	})();
-	try {
-		for (const key of [0n, 6n]) {
-			const group = hooks.createEmpty(producer, key);
-			group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.unscaled(key) });
-			group.finish();
+		if (stop === "the range moves") {
+			sub.withRange({ start: { included: 7n }, end: { excluded: 8n } });
+			await clock.advance(Duration.ZERO);
+			// 7 has yet to arrive, and nobody waits on the kept-out fill.
+			expect(await isPending(ended)).toBe(true);
+		} else {
+			producer.finishAt({ group: 7n, frame: 0 });
+			expect(await ended).toBeUndefined();
 		}
-		const sub = producer.subscribe({ ranges: [{ start: 0n, end: 6n }] });
-		expect(sub.tryRecvGroup()?.start).toBe(6n);
-		expect(sub.tryRecvGroup()?.start).toBe(0n);
-		sub.withRange({ start: { included: 6n }, end: { excluded: 7n } });
-		const ended = sub.recvGroup();
-		hooks.skipTrackGroups(producer, 3n, 6n);
-		await clock.advance(Duration.millis(60_000));
-		hooks.skipTrackGroups(producer, 1n, 3n);
-		await clock.advance(Duration.ZERO);
-		expect(await isPending(ended)).toBe(true);
-		expect(fills[0].isWanted(3n)).toBe(true);
-
-		producer.finishAt({ group: 7n, frame: 0 });
-		expect(await ended).toBeUndefined();
 		expect(fills[0].isWanted(3n)).toBe(false);
 		sub.close();
 	} finally {

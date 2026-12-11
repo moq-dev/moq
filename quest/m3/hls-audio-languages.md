@@ -4,8 +4,8 @@
 
 `moq import hls` publishes every `EXT-X-MEDIA` audio entry in the selected
 variant's audio group as its own audio rendition, with `lang` from `LANGUAGE`
-and `label` from `NAME`. The HLS and DASH exporters write those back as
-`LANGUAGE` and `lang`, so a multi-language source round-trips.
+and `label` from `NAME`. The HLS exporter writes those back as
+`LANGUAGE` and `NAME`, so a multi-language source round-trips.
 
 ## Plan
 
@@ -13,8 +13,8 @@ Planned 2026-11-05 (maintainer, follow-up of
 [moq-dev/moq#7963](https://github.com/moq-dev/moq/pull/7963)). Today
 `select_audio` (`rs/moq-hls/src/import.rs`) keeps one entry from the group
 (`DEFAULT=YES`, else the first) and drops `LANGUAGE` and `NAME`; the master
-playlist exporter (`rs/moq-hls/src/export/master.rs`) and the MPD exporter
-(`export/mpd.rs`) write no language.
+playlist exporter (`rs/moq-hls/src/export/master.rs`) writes no language
+(DASH MPD export is removed in [delete-hls-dash](/quest/0.23/delete-hls-dash.md)).
 
 Decided 2026-11-05 (maintainer): ✅ import every audio entry, each pulled as
 its own playlist, and write the language on export. Ingest then fetches

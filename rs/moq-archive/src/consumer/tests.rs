@@ -648,29 +648,55 @@ async fn a_pruned_start_reads_as_dropped() {
 	not_found(fetch(&broadcast, "video", 5).await);
 	assert_eq!(fetch(&broadcast, "video", 6).await.unwrap(), expected(true, 6, 0..2));
 
-	// An object pruned after it was listed reads as dropped too.
-	archive.store.inner().hide_gets("rec/video/0000000000000000007-");
+	// An object pruned after it was listed reads as dropped too, though a store scoped to a
+	// prefix refuses its GET rather than reporting it missing.
+	archive.store.inner().deny_missing();
+	archive.prune("video", 7).await;
 	not_found(fetch(&broadcast, "video", 7).await);
 }
 
 /// A GET that fails while the store still lists the object refuses its group only for now, so
-/// a later read asks again once the store recovers.
+/// a later read asks again once the store recovers. The object stays indexed, found by one
+/// listing from the indexed object before it rather than a listing of the whole track, or of
+/// its key as a prefix, which some stores list as a directory.
 #[tokio::test(start_paused = true)]
 async fn a_failed_get_refuses_its_group_for_now() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
-	archive.object("video", 0, vec![frames(true, 0, 0..2)]).await;
-	archive.object("video", 0, vec![frames(true, 1, 0..1)]).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+	archive.object("video", 0, vec![frames(true, 1, 0..2)]).await;
+	archive.object("video", 0, vec![frames(true, 2, 0..1)]).await;
 
-	let (broadcast, _run) = serve(&archive.store).await;
-	archive.store.inner().fail_gets("rec/video/0000000000000000000-");
-	let err = fetch(&broadcast, "video", 0).await.unwrap_err();
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	let mock = archive.store.inner().clone();
+	mock.fail_gets("rec/video/0000000000000000001-");
+	mock.take();
+	let err = fetch(&broadcast, "video", 1).await.unwrap_err();
 	assert!(
 		!matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 		"{err}"
 	);
-	archive.store.inner().heal_gets();
-	assert_eq!(fetch(&broadcast, "video", 0).await.unwrap(), expected(true, 0, 0..2));
+	assert_eq!(indexes["video"].lock().unwrap().len(), 3, "the object stays indexed");
+	let listings: Vec<_> = mock
+		.take()
+		.into_iter()
+		.filter_map(|op| match op {
+			crate::mock::Op::List { prefix, offset } => Some((prefix, offset.unwrap_or_default())),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(
+		listings,
+		[(
+			"rec/video".to_string(),
+			"rec/video/0000000000000000000-0000000000000000000".to_string()
+		)],
+		"one listing from the object before it"
+	);
+
+	mock.heal_gets();
+	assert_eq!(fetch(&broadcast, "video", 1).await.unwrap(), expected(true, 1, 0..2));
 }
 
 /// A growing archive is followed through each track's own cursor, a key sorting before
@@ -1424,30 +1450,37 @@ async fn a_seek_finds_objects_retention_replaced_the_index_with() {
 	);
 }
 
-/// A key the store still lists but no longer serves, as a listing that lags its deletes leaves
-/// it, costs a seek one GET: the listing its 404 starts never adds it back, so the lookup moves
-/// on to what the store serves instead of reading it again.
+/// An object retention deleted after the reader listed it costs a seek one GET, though a store
+/// scoped to a prefix refuses it rather than reporting it missing: the listing that confirms it
+/// gone never adds it back, so the lookup moves on to what the store serves instead of reading
+/// it again.
 #[tokio::test(start_paused = true)]
-async fn a_seek_reads_a_listed_but_missing_object_once() {
+async fn a_seek_reads_a_refused_pruned_object_once() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	stored(&archive, 0..10).await;
 
 	let broadcast = broadcast::Info::new().produce();
-	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
 	let mock = archive.store.inner().clone();
-	const STALE: &str = "rec/video/0000000000000002000-";
-	mock.hide_gets(STALE);
+	const PRUNED: &str = "rec/video/0000000000000002000-";
+	mock.deny_missing();
+	archive.prune("video", 2_000).await;
 	// Room for a second read, which a lookup that relisted it back would take and then wait on.
-	let gate = mock.stall_gets(STALE);
+	let gate = mock.stall_gets(PRUNED);
 	gate.add_permits(2);
 	mock.take();
 
 	let range = track::Range::from(track::Start::Time(2_500)).with_end(at(4_500));
 	// The newest group the store serves at or before the time, then the range's end.
 	assert_eq!(read_range(&broadcast, "video", range).await, [1_000, 4_000]);
-	let stale = mock.gets().iter().filter(|get| get.contains(STALE)).count();
-	assert_eq!(stale, 1, "the missing object is read once");
+	let pruned = mock.gets().iter().filter(|get| get.contains(PRUNED)).count();
+	assert_eq!(pruned, 1, "the pruned object is read once");
+	assert_eq!(
+		indexes["video"].lock().unwrap().len(),
+		4,
+		"only the pruned object is dropped"
+	);
 }
 
 /// Recorded through a real DVR producer while a reader stays attached for many rotations: its

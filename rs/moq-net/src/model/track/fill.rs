@@ -36,10 +36,9 @@ pub(super) const NEAR: u64 = 32;
 pub(in crate::model) struct FillState {
 	// Live `Requests` handles of the current generation: a fill queues only while one can take it.
 	handlers: usize,
-	// How many of `handlers` fill only whole groups: a relay over a wire with no request for
-	// part of one, which refuses every flight.
-	whole: usize,
-	// Whether a handler can fill part of a live group, so the cache may shed what its readers
+	// How many of `handlers` serve a fill from any frame; see `Requests::partial_groups`.
+	partial: usize,
+	// Whether a handler serves part of a live group, so the cache may shed what its readers
 	// took and refly it on demand; shared with the track's cache account.
 	refly: Arc<AtomicBool>,
 	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
@@ -514,29 +513,29 @@ impl FillState {
 		self.generation
 	}
 
-	/// Count in a clone of a handler of `generation`, filling only whole groups when `whole`,
-	/// unless a renewal retired it.
-	pub(super) fn join_handler(&mut self, generation: u64, whole: bool) {
+	/// Count in a clone of a handler of `generation`, serving a fill from any frame when
+	/// `partial`, unless a renewal retired it.
+	pub(super) fn join_handler(&mut self, generation: u64, partial: bool) {
 		if generation == self.generation {
 			self.handlers += 1;
-			self.whole += usize::from(whole);
+			self.partial += usize::from(partial);
 			self.sync_refly();
 		}
 	}
 
-	/// Count a handler of `generation` as filling only whole groups, unless a renewal retired it.
-	pub(super) fn whole_handler(&mut self, generation: u64) {
+	/// Count a handler of `generation` as serving a fill from any frame, unless a renewal
+	/// retired it.
+	pub(super) fn partial_handler(&mut self, generation: u64) {
 		if generation == self.generation {
-			self.whole += 1;
+			self.partial += 1;
 			self.sync_refly();
 		}
 	}
 
-	/// Whether a handler can fill part of a live group: an origin's own, or a relay's over a
-	/// wire that asks for part of one. What the cache sheds of a live group is then a
-	/// performance choice, never a loss.
+	/// Whether a handler serves part of a live group (see `Requests::partial_groups`): what
+	/// the cache sheds of one is then a performance choice, never a loss.
 	pub(super) fn reflyable(&self) -> bool {
-		self.has_handlers() && self.handlers > self.whole
+		self.has_handlers() && self.partial > 0
 	}
 
 	/// Keep [`Self::reflyable`] in `flag`, which the track's cache account reads.
@@ -562,7 +561,7 @@ impl FillState {
 	pub(super) fn retire(&mut self) -> u64 {
 		self.generation += 1;
 		self.handlers = 1;
-		self.whole = 0;
+		self.partial = 0;
 		self.sync_refly();
 		self.generation
 	}
@@ -570,12 +569,12 @@ impl FillState {
 	/// Count a handler of `generation` out. The last one leaving drops what it never took, so
 	/// every reader waiting on those fills finds them gone; a fill already taken stays with its
 	/// handler. One a renewal retired was already counted out.
-	pub(super) fn remove_handler(&mut self, generation: u64, whole: bool) {
+	pub(super) fn remove_handler(&mut self, generation: u64, partial: bool) {
 		if generation != self.generation {
 			return;
 		}
 		self.handlers -= 1;
-		self.whole -= usize::from(whole);
+		self.partial -= usize::from(partial);
 		self.sync_refly();
 		if self.handlers > 0 {
 			return;
@@ -1587,7 +1586,7 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn live_group(&self) -> Option<u64> {
 		let state = self.inner.state.read();
-		match state.feed.is_live() && !state.is_complete() {
+		match state.upstream.feed.is_live() && !state.is_complete() {
 			true => state.latest_live(),
 			false => None,
 		}
@@ -2071,7 +2070,7 @@ impl TrackState {
 	/// or the live feed may still deliver: a fill refused is no verdict on the feed.
 	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole) {
 		// Until the serving session resolves where the feed starts, it may deliver anything.
-		if matches!(self.start, super::FeedStart::Pending(_)) {
+		if matches!(self.upstream.start, super::FeedStart::Pending(_)) {
 			return;
 		}
 		let now = self.cache.pool().now_wall();

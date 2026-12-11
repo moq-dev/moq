@@ -558,6 +558,8 @@ pub struct Producer<E: CatalogExt = ()> {
 	order: super::estimate::Order,
 	/// What each media track minted under this catalog has written. See [`stats`](Self::stats).
 	pub(crate) sent: Arc<crate::stats::Registry<crate::stats::Sent>>,
+	/// Which importer publishes each CEA-608 caption channel of the broadcast.
+	captions: crate::container::captions::Owners,
 }
 
 // Manual Clone so a producer is cheaply clonable regardless of whether `E` is.
@@ -574,6 +576,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			bandwidth: self.bandwidth.clone(),
 			order: self.order.clone(),
 			sent: self.sent.clone(),
+			captions: self.captions.clone(),
 		}
 	}
 }
@@ -628,9 +631,12 @@ impl<E: CatalogExt> Config<E> {
 	///
 	/// The clock's wall mapping is advertised as the catalog's `sync.clock` and fixed from the start, so
 	/// every container importer (fMP4, MPEG-TS, FLV, MKV) shifts its stream's timestamps onto it,
-	/// its first frame landing at the clock's reading on arrival. Without this, the catalog starts
-	/// a fresh clock, and the first importer to receive a frame before anything fixes the clock
-	/// places it there instead, keeping its own timestamps verbatim (see [`Timebase`](super::Timebase)).
+	/// its first frame landing at the clock's reading on arrival, or at its send time for an MPEG-TS
+	/// import told it (see [`ts::Import::decode_at`](crate::container::ts::Import::decode_at)).
+	/// Without this, the
+	/// catalog starts a fresh clock, and the first importer to receive a frame before anything fixes
+	/// the clock places it there instead, keeping its own timestamps verbatim (see
+	/// [`Timebase`](super::Timebase)).
 	///
 	/// The `sync.clock` is this clock: a derivative that only learns its input's mapping later
 	/// writes it through [`Producer::modify`] instead, before anything fixes the clock.
@@ -751,6 +757,7 @@ impl<E: CatalogExt> Producer<E> {
 			bandwidth: config.bandwidth,
 			order: Default::default(),
 			sent,
+			captions: Default::default(),
 		})
 	}
 
@@ -960,6 +967,16 @@ impl<E: CatalogExt> Producer<E> {
 	/// through it directly, so they all shift by one offset. See [`Timebase`](super::Timebase).
 	pub fn timebase(&self) -> super::Timebase<E> {
 		super::Timebase::new(self.clone())
+	}
+
+	/// The broadcast this catalog publishes in, for an importer that mints tracks as it finds them.
+	pub(crate) fn broadcast(&self) -> moq_net::broadcast::Producer {
+		self.broadcast.clone()
+	}
+
+	/// Which importer publishes each CEA-608 caption channel, shared by every clone.
+	pub(crate) fn caption_owners(&self) -> crate::container::captions::Owners {
+		self.captions.clone()
 	}
 
 	/// Begin reserving the initial track set, returning a clonable [`Reserved`](super::Reserved).

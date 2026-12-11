@@ -233,17 +233,20 @@ impl RouteStream {
 				cost: 1,
 				priority: 0,
 				upstream: self.publish.origin.upstream() || !self.publish.origin.proxy(),
+				// It gives this node nothing.
+				local: false,
+				view_local: self.publish.origin.local_view(),
 				// This origin asks the peer for nothing.
 				role: relay::Role::Scoped(Vec::new()),
 			};
 			let stats = self.publish.origin.stats();
 			let stream = (answering.connect(subscriber.peer_setup.tag(), port))
 				.map_err(|err| {
-					stats.route_closed(err.close());
+					stats.route_closed(crate::route::close(err));
 					Error::ProtocolViolation
 				})?
 				.with_clock(subscriber.runtime.clone())
-				.with_stats(stats.clone());
+				.with_stats(Arc::new(stats.clone()));
 			streams.push(Arc::new(stream));
 		}
 		let main = streams.last().expect("the session's key").clone();
