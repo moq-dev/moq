@@ -4,8 +4,8 @@ use std::io::{self, BufWriter, Read, Write};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use moq_mux::catalog::{CatalogFormat, Config, Producer, hang::Catalog};
-use moq_mux::container::ts::{Export, Ext, Import};
+use moq_mux::catalog::{CatalogFormat, Config};
+use moq_mux::container::ts::{Export, Ext, Follower, Republish};
 
 #[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn main() -> anyhow::Result<()> {
@@ -15,14 +15,16 @@ async fn main() -> anyhow::Result<()> {
 	let delay = humantime::parse_duration(&args.next().context("expected the export delay")?)?;
 	ensure!(args.next().is_none(), "expected only the bitrate and export delay");
 
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-	let source = moq_mux::Source::new(origin.consume(), broadcast.consume());
-	let mut catalog = Producer::new(
-		&mut broadcast,
-		Config::default().with_catalog(Catalog::<Ext>::default()),
+	moq_tokio::Log::default().init()?;
+	let origin = moq_tokio::origin::spawn();
+	let name = moq_net::Path::new("revision")?;
+	let mut import = Republish::new(
+		origin.clone(),
+		name.clone(),
+		moq_net::Identity::random(),
+		Config::default(),
 	)?;
-	let mut import = Import::new(broadcast, catalog.reserve());
+	let reader = origin.consume();
 
 	let publish = async {
 		// A blocking read holds the paused clock while the input pipe or host stalls.
@@ -44,25 +46,33 @@ async fn main() -> anyhow::Result<()> {
 				break;
 			}
 			ensure!(bytes % 188 == 0, "input ended inside a TS packet");
-			import.decode_at(&chunk[..bytes], None)?;
+			ensure!(
+				import.decode_at(&chunk[..bytes], None)?.is_none(),
+				"generated TS changed broadcast identity"
+			);
 			bits += bytes as u64 * 8;
 			let elapsed = Duration::from_secs_f64(bits as f64 / rate as f64);
 			kio::clock::sleep_until(start.saturating_add(elapsed)).await;
 		}
 		let finished = import.finish()?;
-		catalog.finish()?;
 		Ok::<_, anyhow::Error>(finished)
 	};
 
 	let capture = async {
+		let broadcast = reader
+			.follow(name.as_str(), None)?
+			.available()
+			.await?
+			.context("the TS broadcast went offline before serving")?;
+		let source = moq_mux::Source::new(reader, broadcast);
 		let stream = source.catalog::<Ext>(CatalogFormat::Hang).await?;
-		let mut export = Export::new(source, stream, delay);
+		let mut export = Follower::new(Export::new(source, stream, delay))?;
 		let mut output = BufWriter::new(io::stdout().lock());
 		while let Some(frame) = export.next().await? {
 			output.write_all(&frame.payload)?;
 		}
 		output.flush()?;
-		let release = export.stats().release;
+		let release = export.export().stats().release;
 		eprintln!(
 			"TS export release clock dropped={} trimmed={} gaps={}",
 			release.dropped, release.trimmed, release.gaps,

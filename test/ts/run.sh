@@ -329,7 +329,7 @@ if [[ -n "$KLV" && -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAG
     exit 1
 fi
 if [[ -n "$REVISION" && -n "$PORT" && -z "$RATE" ]]; then
-    echo "error: --revision uses a paused clock without a relay; --port requires a live path" >&2
+    echo "error: --revision uses a paused clock without a relay; --port and TSC_PORT require a live path" >&2
     exit 1
 fi
 if [[ -n "$REVISION" && -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES$PAIR$LIVE$PASSTHROUGH$MPTS$KLV$CLOCKLESS$MPEG2" ]]; then
@@ -791,7 +791,7 @@ SCHEDULE=()
 # An explicitly impaired path still measures what the live transport sheds.
 if [[ -n "$REVISION" && -z "$RATE" ]]; then
     echo "### round-tripping PMT revisions on a paused clock"
-    if ! (cd "$WORKSPACE" && cargo run --locked "${flag[@]}" -p moq-cli --example ts-roundtrip -- \
+    if ! (cd "$WORKSPACE" && cargo run --locked ${flag[@]+"${flag[@]}"} -p moq-cli --example ts-roundtrip -- \
         "$BITRATE" "${EXPORT[1]:-1s}" <"$SRC_TS" >"$SUB_TS" 2>"$HARNESS_RUN/sub.log"); then
         dump_logs
         exit 1
