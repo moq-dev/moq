@@ -32,12 +32,37 @@ test("warm waits for the push's path check, per runner, and runtime waits for no
 	expect(jobs.runtime.if).toBe("github.ref == 'refs/heads/main'");
 });
 
-const input = async (paths: string[]) => {
-	const proc = Bun.spawn(["bash", "sh/gh/cache-warm-inputs.sh"], { stdin: new Blob([`${paths.join("\n")}\n`]) });
-	return (await proc.exited) === 0;
-};
+// The gate, run against a stub `gh` that answers the compare API with a fixture.
+async function warm(event: string, compare: string | null): Promise<{ warm: string; stdout: string }> {
+	const dir = mkdtempSync(join(tmpdir(), "moq-cache-warm-"));
+	try {
+		writeFileSync(
+			join(dir, "gh"),
+			compare === null ? "#!/usr/bin/env bash\nexit 1\n" : `#!/usr/bin/env bash\nprintf '%s\\n' "$GH_FILES"\n`,
+		);
+		chmodSync(join(dir, "gh"), 0o755);
+		const output = join(dir, "output");
+		writeFileSync(output, "");
+		const proc = Bun.spawn(["bash", "sh/gh/cache-warm.sh"], {
+			env: {
+				PATH: `${dir}:${process.env.PATH}`,
+				GITHUB_OUTPUT: output,
+				GH_FILES: compare ?? "",
+				EVENT: event,
+				REPO: "moq-dev/moq",
+				BEFORE: "a".repeat(40),
+				SHA: "b".repeat(40),
+			},
+			stdout: "pipe",
+		});
+		expect(await proc.exited).toBe(0);
+		return { warm: readFileSync(output, "utf8").trim(), stdout: await new Response(proc.stdout).text() };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
 
-test("only the dev shell, libav, and the job's own machinery warm", async () => {
+test("a push warms only when it changed the dev shell, libav, or the job's own machinery", async () => {
 	const warms = [
 		"flake.lock",
 		"flake.nix",
@@ -61,58 +86,23 @@ test("only the dev shell, libav, and the job's own machinery warm", async () => 
 		"doc/nix/flake.nix",
 	];
 	const verdicts = await Promise.all([
-		...warms.map(async (path) => [path, await input(["doc/readme.md", path])] as const),
-		...skips.map(async (path) => [path, await input([path])] as const),
+		...warms.map(async (path) => [path, (await warm("push", `doc/readme.md\n${path}`)).warm] as const),
+		...skips.map(async (path) => [path, (await warm("push", path)).warm] as const),
 	]);
 	expect(Object.fromEntries(verdicts)).toEqual({
-		...Object.fromEntries(warms.map((path) => [path, true])),
-		...Object.fromEntries(skips.map((path) => [path, false])),
+		...Object.fromEntries(warms.map((path) => [path, "warm=true"])),
+		...Object.fromEntries(skips.map((path) => [path, "warm=false"])),
 	});
-	expect(await input([])).toBe(false);
 });
 
-// The check step, run against a stub `gh` that answers the compare API from a fixture.
-async function check(event: string, compare: string | null): Promise<{ warm: string; stdout: string }> {
-	const dir = mkdtempSync(join(tmpdir(), "moq-cache-changes-"));
-	try {
-		const step = jobs.changes.steps?.find((candidate) => candidate.id === "warm");
-		if (step?.run === undefined) throw new Error("cache.yml's changes job lost its warm step");
-		writeFileSync(
-			join(dir, "gh"),
-			compare === null ? "#!/usr/bin/env bash\nexit 1\n" : `#!/usr/bin/env bash\nprintf '%s\\n' "$GH_FILES"\n`,
-		);
-		chmodSync(join(dir, "gh"), 0o755);
-		const output = join(dir, "output");
-		writeFileSync(output, "");
-		const proc = Bun.spawn(["bash", "-e", "-c", step.run], {
-			env: {
-				PATH: `${dir}:${process.env.PATH}`,
-				GITHUB_OUTPUT: output,
-				GH_FILES: compare ?? "",
-				EVENT: event,
-				REPO: "moq-dev/moq",
-				BEFORE: "a".repeat(40),
-				SHA: "b".repeat(40),
-			},
-			stdout: "pipe",
-		});
-		expect(await proc.exited).toBe(0);
-		return { warm: readFileSync(output, "utf8").trim(), stdout: await new Response(proc.stdout).text() };
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-}
-
-test("a push warms only when its changed files do, and anything undecidable warms", async () => {
-	const [docs, flake, dispatch, failed] = await Promise.all([
-		check("push", "rs/moq-net/src/lib.rs\ndoc/readme.md"),
-		check("push", "rs/moq-net/src/lib.rs\nflake.lock"),
-		check("workflow_dispatch", "rs/moq-net/src/lib.rs"),
-		check("push", null),
+test("anything the gate cannot decide warms", async () => {
+	const [dispatch, failed, empty] = await Promise.all([
+		warm("workflow_dispatch", "rs/moq-net/src/lib.rs"),
+		warm("push", null),
+		warm("push", ""),
 	]);
-	expect(docs.warm).toBe("warm=false");
-	expect(flake.warm).toBe("warm=true");
 	expect(dispatch.warm).toBe("warm=true");
 	expect(failed.warm).toBe("warm=true");
 	expect(failed.stdout).toContain("could not compare");
+	expect(empty.warm).toBe("warm=false");
 });

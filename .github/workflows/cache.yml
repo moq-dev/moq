@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/just
       - name: Did the push change what warm publishes?
         id: warm
         env:
@@ -33,18 +34,7 @@ jobs:
           REPO: ${{ github.repository }}
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
-        run: |
-          # The gate only saves work, so anything it cannot decide (a dispatch, a push whose
-          # base GitHub cannot compare) warms.
-          warm=true
-          if [ "$EVENT" = push ]; then
-            if files=$(gh api --paginate "repos/$REPO/compare/$BEFORE...$SHA" --jq '.files[].filename'); then
-              bash sh/gh/cache-warm-inputs.sh <<< "$files" || warm=false
-            else
-              echo "::warning::could not compare $BEFORE...$SHA; warming"
-            fi
-          fi
-          echo "warm=$warm" >> "$GITHUB_OUTPUT"
+        run: just gh cache-warm
 
   warm:
     name: Warm (${{ matrix.runner }})

@@ -8,6 +8,10 @@ cache:
 cache-runtime:
     bash sh/gh/cache-runtime.sh
 
+# Write `warm=true|false` to GITHUB_OUTPUT: whether cache.yml's warm job has work for this push.
+cache-warm:
+    bash sh/gh/cache-warm.sh
+
 # Print the newest main commit whose Cache push run published its runtime closures to nix.moq.dev.
 # The runtime job decides, not the run: a warm job skipped, or replaced by a newer push, leaves the run cancelled
 # or skipped though the runtime closures went up.
