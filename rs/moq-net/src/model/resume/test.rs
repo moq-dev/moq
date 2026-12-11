@@ -2510,6 +2510,50 @@ fn a_refused_fetch_of_the_rest_ends_a_failed_group_only_with_a_verdict() {
 	}
 }
 
+#[test]
+#[cfg(feature = "async")]
+fn private_observer_follows_routed_fetch_without_double_metering() {
+	let registry = stats::Registry::private_media();
+	let session = registry
+		.tier(stats::Tier::default())
+		.session(stats::SessionInfo::new(crate::Path::empty()));
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	let dynamic = a.requests();
+	routes.serve(a.consume());
+	let consumer = logical
+		.consume()
+		.with_stats(session.egress(crate::Path::from_static("test")));
+	let mut first = consumer.fetch_group(5, None);
+	let mut second = consumer.fetch_group(5, None);
+	assert!((&mut first).now_or_never().is_none());
+	assert!((&mut second).now_or_never().is_none());
+	let req = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	assert!(dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending());
+	let mut group = req.accept(crate::track::Info::timed()).unwrap().unwrap();
+	group
+		.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+		.unwrap();
+	group.finish().unwrap();
+	assert!(first.now_or_never().unwrap().is_ok());
+	assert!(second.now_or_never().unwrap().is_ok());
+	assert!(consumer.fetch_group(5, None).now_or_never().unwrap().is_ok());
+	let snap = registry.snapshot();
+	let events: std::collections::HashMap<_, _> = snap.private_retrieval().unwrap().collect();
+	assert_eq!(events["fill_queued"], 1);
+	assert_eq!(events["fill_joined"], 1);
+	assert_eq!(events["cache_selected"], 1);
+	assert_eq!(events["reader_returned"], 3);
+	let logical = snap
+		.traffic()
+		.into_iter()
+		.find(|(_, side, _)| *side == stats::Role::Publisher)
+		.unwrap()
+		.2;
+	assert_eq!(logical.fetches, 3);
+}
+
 /// A copy whose route became unroutable waits for another route rather than asking its own
 /// again, which could only replace the withdrawal's cause with a refusal. It keeps that
 /// cause once no route will come.

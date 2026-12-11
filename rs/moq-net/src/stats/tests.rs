@@ -353,6 +353,19 @@ fn private_media_has_one_row_and_no_identity_reports() {
 	assert!(shared.wire.lock().is_empty());
 	let before = stats.snapshot();
 	assert!(before.is_private_media());
+	assert!(before.private_retrieval().unwrap().all(|(_, value)| value == 0));
+	let private = stats.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
+	private.private_retrieval(RetrievalEvent::FillJoined, 2);
+	assert_eq!(
+		stats
+			.snapshot()
+			.private_retrieval()
+			.unwrap()
+			.find(|(name, _)| *name == "fill_joined"),
+		Some(("fill_joined", 2))
+	);
+	let before = stats.snapshot();
+
 	let traffic = before.traffic();
 	assert_eq!(traffic.len(), 2);
 	assert!(traffic.iter().all(|(tier, _, _)| *tier == Tier::default()));

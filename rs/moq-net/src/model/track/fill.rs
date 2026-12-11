@@ -616,6 +616,16 @@ impl FillState {
 
 	/// Join every fill covering `ask`, queueing a new one for each run none covers. Returns
 	/// the joins, and the runs nobody can fill: no handler is alive to take a new fill.
+	pub(super) fn join_fetch(&mut self, shared: &kio::Shared<FillState>, ask: &Ask) -> (Vec<Join>, bool) {
+		let next = self.next;
+		let (joins, _) = self.join(shared, ask);
+		// A fetch asks one group. An existing join has an older id; a newly
+		// queued fill receives the current next id. Return all joins, so none
+		// is dropped while the fill lock is held.
+		let queued = joins.first().is_some_and(|join| join.id == next);
+		(joins, queued)
+	}
+
 	pub(super) fn join(&mut self, shared: &kio::Shared<FillState>, ask: &Ask) -> (Vec<Join>, Vec<ops::Range<u64>>) {
 		let span = ask.start.group..ask.end;
 		let mut joins = Vec::new();

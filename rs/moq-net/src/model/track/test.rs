@@ -14718,6 +14718,41 @@ async fn a_fetch_from_another_frame_asks_its_own() {
 
 #[kio::test]
 #[cfg(feature = "async")]
+async fn private_fetch_decisions_separate_cache_and_shared_fill() {
+	let registry = stats::Registry::private_media();
+	let session = registry
+		.tier(stats::Tier::default())
+		.session(stats::SessionInfo::new(crate::Path::empty()));
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let consumer = producer
+		.consume()
+		.with_stats(session.egress(crate::Path::from_static("test")));
+	let first = consumer.fetch_group(5, None);
+	let second = consumer.fetch_group(5, None);
+	let req = dynamic.requested_fill_group().await.unwrap();
+	let third = consumer.fetch_group(5, None);
+	assert!(dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending());
+	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
+	group
+		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hi")))
+		.unwrap();
+	group.finish().unwrap();
+	let (a, b, c) = (first.await.unwrap(), second.await.unwrap(), third.await.unwrap());
+	assert_eq!((a.start, b.start, c.start), (5, 5, 5));
+	assert_eq!(consumer.fetch_group(5, None).await.unwrap().start, 5);
+	let snapshot = registry.snapshot();
+	let events: std::collections::HashMap<_, _> = snapshot.private_retrieval().unwrap().collect();
+	assert_eq!(events["fill_queued"], 1);
+	assert_eq!(events["fill_joined"], 2);
+	assert_eq!(events["cache_selected"], 1);
+	assert_eq!(events["reader_returned"], 4);
+	assert_eq!(events["frame_range_flushed"], 0);
+	assert_eq!(events["whole_range_flushed"], 0);
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
 async fn fetch_coalesces_concurrent() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();

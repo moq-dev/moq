@@ -1042,6 +1042,7 @@ impl Message {
 pub struct Snapshot {
 	// Viewer identity bookkeeping is intentionally unmeasured in this profile.
 	private_media: bool,
+	retrieval: [u64; RetrievalEvent::NAMES.len()],
 	/// Traffic totals per tier, indexed by [`Role`] within each tier; read via
 	/// [`Self::traffic`].
 	traffic: HashMap<Tier, [Traffic; 2]>,
@@ -1056,6 +1057,16 @@ impl Snapshot {
 	/// Whether only private aggregate media counters are collected.
 	pub fn is_private_media(&self) -> bool {
 		self.private_media
+	}
+
+	/// Fixed private retrieval series, absent in other collection modes.
+	pub fn private_retrieval(&self) -> Option<impl Iterator<Item = (&'static str, u64)> + '_> {
+		self.private_media.then(|| {
+			RetrievalEvent::NAMES
+				.iter()
+				.copied()
+				.zip(self.retrieval.iter().copied())
+		})
 	}
 
 	/// The `(tier, class, totals)` control-message rows with any traffic, sorted by tier and class.
@@ -1207,6 +1218,69 @@ impl Config {
 	}
 }
 
+/// Private retrieval observations. Local decisions, completed control flushes
+/// and returned readers are distinct events; none implies completed payload.
+#[derive(Clone, Copy)]
+pub(crate) enum RetrievalEvent {
+	CacheSelected,
+	CacheRejected,
+	FillQueued,
+	FillJoined,
+	FillUnavailable,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	FrameRangeFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	WholeRangeFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	TimeProbeFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	SharedOpenFlushed,
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only counter index"))]
+	SharedUpdateFlushed,
+	ReaderReturned,
+	ReaderFailed,
+}
+
+impl RetrievalEvent {
+	const NAMES: [&'static str; 12] = [
+		"cache_selected",
+		"cache_rejected",
+		"fill_queued",
+		"fill_joined",
+		"fill_unavailable",
+		"frame_range_flushed",
+		"whole_range_flushed",
+		"time_probe_flushed",
+		"shared_open_flushed",
+		"shared_update_flushed",
+		"reader_returned",
+		"reader_failed",
+	];
+}
+
+/// Decision-only handle passed through a logical front to its serving copy.
+/// Carries no session, path, payload meter, grant or route.
+#[derive(Clone, Default)]
+pub(crate) struct RetrievalObserver(Option<Arc<[AtomicU64; RetrievalEvent::NAMES.len()]>>);
+
+impl RetrievalObserver {
+	pub(crate) fn is_active(&self) -> bool {
+		self.0.is_some()
+	}
+
+	pub(crate) fn record(&self, event: RetrievalEvent) {
+		self.add(event, 1);
+	}
+
+	fn add(&self, event: RetrievalEvent, count: u64) {
+		if count != 0
+			&& let Some(counters) = &self.0
+		{
+			counters[event as usize].fetch_add(count, Ordering::Relaxed);
+		}
+	}
+}
+
 /// Counter collection registry. Cheap to clone (`Arc` inside for the shared
 /// state). One instance per relay; sessions get tier-scoped handles via
 /// [`Registry::tier`]. The `moq-stats` crate drains it with
@@ -1222,6 +1296,7 @@ pub struct Registry {
 	shared: Option<Arc<Shared>>,
 	// Private media-only mode: one aggregate path/tier, no session identity map.
 	private_media: bool,
+	retrieval: RetrievalObserver,
 }
 
 /// State shared by every clone of a [`Registry`].
@@ -1288,6 +1363,7 @@ impl Registry {
 			exclude,
 			exclude_rooted,
 			private_media: false,
+			retrieval: RetrievalObserver::default(),
 			shared: Some(Arc::new(Shared {
 				retired: Lock::default(),
 				entries: Lock::default(),
@@ -1304,6 +1380,7 @@ impl Registry {
 			exclude_rooted: Prefixes::new(),
 			shared: None,
 			private_media: false,
+			retrieval: RetrievalObserver::default(),
 		}
 	}
 
@@ -1315,6 +1392,7 @@ impl Registry {
 	pub fn private_media() -> Self {
 		let mut registry = Self::new(Config::default());
 		registry.private_media = true;
+		registry.retrieval = RetrievalObserver(Some(Arc::new(Default::default())));
 		registry
 	}
 
@@ -1440,6 +1518,9 @@ impl Registry {
 		let retired = shared.retired.lock();
 		let mut snap = retired.clone();
 		snap.private_media = self.private_media;
+		if let Some(counters) = &self.retrieval.0 {
+			snap.retrieval = std::array::from_fn(|i| counters[i].load(Ordering::Relaxed));
+		}
 		{
 			let entries = shared.entries.lock();
 			for entry in entries.values() {
@@ -1919,6 +2000,19 @@ struct Viewer {
 }
 
 impl Session {
+	#[cfg(feature = "async")]
+	pub(crate) fn is_private_media(&self) -> bool {
+		self.inner.as_ref().is_some_and(|inner| inner.registry.private_media)
+	}
+
+	/// Count only in the fixed private aggregate bank.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn private_retrieval(&self, event: RetrievalEvent, n: u64) {
+		if let Some(inner) = &self.inner {
+			inner.registry.retrieval.add(event, n);
+		}
+	}
+
 	/// This context with the subscriptions read through it counted in `audience`.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn with_audience(mut self, audience: Option<crate::track::Audience>) -> Self {
@@ -2726,6 +2820,14 @@ impl Scope {
 			side: self.side,
 			viewer,
 		}
+	}
+
+	pub(crate) fn retrieval_observer(&self) -> RetrievalObserver {
+		self.session
+			.inner
+			.as_ref()
+			.map(|inner| inner.registry.retrieval.clone())
+			.unwrap_or_default()
 	}
 
 	/// Bump the `fetches` counter once (a coalesced group fetch served).
