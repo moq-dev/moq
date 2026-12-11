@@ -1327,16 +1327,22 @@ describe("Effect", () => {
 					for (const [, fn] of due) fn(0);
 				},
 				restore() {
-					frames.requestAnimationFrame = saved.raf;
-					frames.cancelAnimationFrame = saved.caf;
+					// Bun has no frame API, so put back absence rather than an undefined property.
+					for (const [key, value] of [
+						["requestAnimationFrame", saved.raf],
+						["cancelAnimationFrame", saved.caf],
+					] as const) {
+						if (value === undefined) delete frames[key];
+						else frames[key] = value;
+					}
 				},
 			};
 		}
 
 		// The cleanup list is private, so measure what it retains: a leaked entry per frame is a
-		// closure of about 100 bytes, which at this many frames dwarfs the noise floor.
-		const FRAMES = 300_000;
-		const LEAK_BUDGET = 8 * 1024 * 1024;
+		// closure of 100+ bytes, so the leak is several MB at this many frames against ~10 KB without.
+		const FRAMES = 50_000;
+		const LEAK_BUDGET = 1024 * 1024;
 		const heap = () => {
 			Bun.gc(true);
 			return process.memoryUsage().heapUsed;
@@ -1376,7 +1382,7 @@ describe("Effect", () => {
 				};
 				effect.timer(tick, Duration.millis(1));
 
-				for (let i = 0; i < 1_000; i++) await clock.advance(Duration.millis(1));
+				for (let i = 0; i < 200; i++) await clock.advance(Duration.millis(1));
 				const before = heap();
 				while (remaining > 0) await clock.advance(Duration.millis(1));
 				const grown = heap() - before;
