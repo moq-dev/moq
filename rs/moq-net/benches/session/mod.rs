@@ -1152,6 +1152,141 @@ impl<T> Drop for Running<T> {
 	}
 }
 
+/// Frames per sample, enough to amortize the one group opening in the open-group control.
+const GROUP_OPEN_FRAMES: usize = 64;
+
+#[derive(Clone, Copy)]
+pub(crate) struct GroupOpenCase {
+	viewers: usize,
+	timed: bool,
+	frames_per_group: usize,
+}
+
+impl GroupOpenCase {
+	pub(crate) fn frames(self) -> usize {
+		GROUP_OPEN_FRAMES * self.viewers
+	}
+
+	fn stamp(self, group: u64, frame: u64) -> Timestamp {
+		if self.timed {
+			Timestamp::from_millis(group + frame).unwrap()
+		} else {
+			Timestamp::unscaled(group)
+		}
+	}
+}
+
+impl fmt::Display for GroupOpenCase {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(
+			f,
+			"viewers={},timed={},frames_per_group={}",
+			self.viewers, self.timed, self.frames_per_group
+		)
+	}
+}
+
+pub(crate) fn group_open_cases() -> impl Iterator<Item = GroupOpenCase> {
+	[1, 16].into_iter().flat_map(|viewers| {
+		[true, false].into_iter().flat_map(move |timed| {
+			[1, GROUP_OPEN_FRAMES].into_iter().map(move |frames_per_group| GroupOpenCase {
+				viewers,
+				timed,
+				frames_per_group,
+			})
+		})
+	})
+}
+
+/// A published track and its readers over direct lite-07 sessions, one hop with no relay.
+pub(crate) struct GroupOpen {
+	case: GroupOpenCase,
+	producer: track::Producer,
+	subscribers: Vec<track::Subscriber>,
+	_route: origin::Route,
+	_origins: Vec<origin::Producer>,
+	_pairs: Vec<MockPair>,
+	payload: Bytes,
+	next: u64,
+}
+
+pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
+	Running::retired(runtime(), async move {
+		let (publisher, _) = make_origin(1, Some(RELAY_CACHE), false);
+		let route = publisher.route("group-open", origin::RouteOptions::default()).unwrap();
+		let info = if case.timed { timed() } else { track::Info::default().with_max_age(None) };
+		let producer = route.broadcast().create_track(TRACK, info).unwrap();
+		let mut subscribers = Vec::with_capacity(case.viewers);
+		let mut pairs = Vec::with_capacity(case.viewers);
+		let mut origins = Vec::with_capacity(case.viewers + 1);
+		origins.push(publisher);
+		for viewer in 0..case.viewers {
+			let (origin, _) = make_origin(viewer as u64 + 2, Some(CLIENT_CACHE), false);
+			let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+			options.server_publish = Some(origins[0].consume());
+			options.client_subscribe = Some(origin.clone());
+			pairs.push(connect_mock(options).await);
+			let broadcast = origin.consume().follow("group-open", None).unwrap().available().await.unwrap().unwrap();
+			let subscriber = broadcast.track(TRACK).unwrap().subscribe(None).await.unwrap();
+			subscribers.push(subscriber);
+			origins.push(origin);
+		}
+
+		let payload = Bytes::from_static(&[15; 64]);
+		let first = producer.append_group(Frame::new(case.stamp(0, 0), payload.clone())).unwrap();
+		first.finish().unwrap();
+		for subscriber in &mut subscribers {
+			assert_eq!(read_group(subscriber).await, payload.len());
+		}
+		GroupOpen {
+			case,
+			producer,
+			subscribers,
+			_route: route,
+			_origins: origins,
+			_pairs: pairs,
+			payload,
+			next: 1,
+		}
+	})
+}
+
+/// Write and read each frame before writing the next, as a live publisher does.
+pub(crate) fn group_open_round(fixture: &mut Running<GroupOpen>) {
+	let (runtime, fixture) = fixture.parts();
+	runtime.block_on(async {
+		let case = fixture.case;
+		let mut groups = Vec::with_capacity(case.viewers);
+		for _ in 0..(GROUP_OPEN_FRAMES / case.frames_per_group) {
+			let key = fixture.next;
+			let first = Frame::new(case.stamp(key, 0), fixture.payload.clone());
+			let mut group = fixture.producer.append_group(first).unwrap();
+			for frame in 0..case.frames_per_group as u64 {
+				let stamp = case.stamp(key, frame);
+				if frame == 0 {
+					for subscriber in &mut fixture.subscribers {
+						let group = subscriber.recv_group().await.unwrap().unwrap();
+						assert_eq!(group.start, key);
+						groups.push(group);
+					}
+				} else {
+					group.write_frame(Frame::new(stamp, fixture.payload.clone())).unwrap();
+				}
+				for group in &mut groups {
+					let received = group.read_frame().await.unwrap().unwrap();
+					assert_eq!(received.timestamp, stamp);
+					assert_eq!(received.payload, fixture.payload);
+				}
+			}
+			group.finish().unwrap();
+			for mut group in groups.drain(..) {
+				assert!(group.read_frame().await.unwrap().is_none());
+			}
+			fixture.next += if case.timed { case.frames_per_group as u64 } else { 1 };
+		}
+	});
+}
+
 /// One delivery case: a version and a [`Shape`] it runs on, named by [`Shape::id`].
 #[derive(Clone, Copy)]
 pub(crate) struct Case {
