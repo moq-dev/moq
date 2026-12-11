@@ -34,7 +34,7 @@ declare -A edits=(
 
 edit() {
     local file nonce
-    read -r nonce </proc/sys/kernel/random/uuid
+    nonce=$(python3 -c 'import uuid; print(uuid.uuid4())')
     for file; do
         case "$file" in
             *.md) printf '\nScratch %s.\n' "$nonce" >>"$file" ;;
@@ -56,9 +56,15 @@ for scenario; do
         for run in cold warm; do
             times=$scratch/$variant-$scenario-$run.times
             status=0
+            rm -f "$times"
             CHECK_TIMES=$times bash "$scratch/$variant.sh" check HEAD >"$scratch/$variant-$scenario-$run.log" 2>&1 || status=$?
-            read -r wall cpu _ < <(tail -n1 "$times")
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$variant" "$scenario" "$run" "$wall" "$((cpu / 1000))" "$status"
+            # A dispatch that stops before timing anything, such as at its tool preflight, has no row.
+            wall=- cpu=-
+            if [[ -s "$times" ]]; then
+                read -r wall cpu _ < <(tail -n1 "$times")
+                cpu=$((cpu / 1000))
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$variant" "$scenario" "$run" "$wall" "$cpu" "$status"
         done
         # shellcheck disable=SC2086
         git checkout -q -- $files

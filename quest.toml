@@ -240,6 +240,7 @@ paths = [
     "rs/*/verify/",
     "rs/moq-ffi/build.sh",
     "go/wrapper/",
+    "infra/maven/",
     "js/common/coverage-symbols.ts",
     "js/*/bench/",
     "js/*/package.json",
