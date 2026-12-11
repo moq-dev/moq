@@ -11,7 +11,8 @@ Library code is the `src/` of every crate with a `src/lib.rs`, except `main.rs` 
 leaving out test modules: `test.rs`, `tests.rs`, `test/`, and `tests/` files, and modules gated
 on `cfg(test)` or `cfg(all(test, ...))`, whether in their own file or inline. Calls through a
 runtime handle (`handle.spawn(..)`) are not matched: a method named `spawn` is too common to
-tell apart without types.
+tell apart without types. Crate-private wrappers that box a future before spawning it count at
+their call sites, so routing a spawn through one never hides it.
 
 Run from `just rs check`; `--write` rewrites the list to the current counts.
 """
@@ -24,10 +25,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ALLOW = Path("sh/rs/spawn.allow")
 
-# `tokio::spawn(`, `tokio::task::spawn_blocking(`, or one imported from `tokio::task`
-# (`task::spawn(`, `spawn_blocking(`, `spawn_local(`), not a method call.
+# `tokio::spawn(`, `tokio::task::spawn_blocking(`, one imported from `tokio::task`
+# (`task::spawn(`, `spawn_blocking(`, `spawn_local(`), or a crate's boxing wrapper around them
+# (`runtime::spawn(`, `runtime::spawn_on(`), not a method call.
 SPAWN = re.compile(
-    r"(?<![\w.])(?:tokio::(?:task::)?spawn(?:_blocking|_local)?|task::spawn(?:_blocking|_local)?|spawn_blocking|spawn_local)\s*\("
+    r"(?<![\w.])(?:tokio::(?:task::)?spawn(?:_blocking|_local)?|runtime::spawn(?:_on)?|task::spawn(?:_blocking|_local)?|spawn_blocking|spawn_local)\s*\("
 )
 # A module compiled only for tests: `#[cfg(test)]` or `#[cfg(all(test, ...))]`, not `any(test, ...)`.
 TEST_GATE = r"#\[cfg\((?:test|all\(\s*test\b[^\]]*\))\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+"
