@@ -1616,7 +1616,7 @@ def main() -> int:
     run.add_argument("--old-versions", default="")
     run.add_argument("--report", type=Path, required=True)
     # Link versions are read from the relays' INFO `negotiated` lines, so nothing quieter.
-    run.add_argument("--log", default="info", choices=["info", "debug", "trace"], help="the relays' log level")
+    run.add_argument("--log", default="info", type=str.lower, choices=["info", "debug", "trace"], help="the relays' log level")
     args = parser.parse_args()
     if args.command == "run" and args.follow < 0:
         parser.error("--follow must be 0 (all) or more")
