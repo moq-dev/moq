@@ -2989,3 +2989,90 @@ fn path_without_data_bundles_its_ack() {
 	assert_eq!(local, Some(SECOND));
 	assert!(client.stats().frame_tx.acks > before, "answered without its ACK");
 }
+
+/// A packet of ACKs alone whose datagram, shrunk by the anti-amplification limit, has no room for
+/// even the newest range of an abandoned path's due PATH_ACK, its fields at their widest, waits
+/// rather than go out with no frame
+#[test]
+fn acks_too_wide_for_a_small_datagram_wait() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	// The server abandons path 1, its PATH_ABANDON lost, so the path waits on the client's
+	pair.to_client.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).abandon_path(now, id).unwrap();
+	pair.drive_server();
+	// The client moves path 0 to an address the server has yet to validate
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let now = pair.time;
+	let mut ping = vec![0x01];
+	ping.extend_from_slice(&[0; 40]);
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &ping);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.server.drive(now, moved);
+	pair.server.outbound.clear();
+	// Path 1's PATH_ACK falls due, too wide for a datagram the budget leaves 73 bytes
+	let server = pair.server_conn_mut(server_ch);
+	server.widest_acks(id);
+	server.set_anti_amplification_budget(73);
+	let before = server.stats();
+	let mut buf = Vec::new();
+	let _ = server.transmit(now, 1, &mut buf);
+	let after = server.stats();
+	let datagrams = after.udp_tx.datagrams - before.udp_tx.datagrams;
+	let acks = after.frame_tx.acks - before.frame_tx.acks;
+	assert!(acks >= datagrams, "{datagrams} datagrams, {acks} ACKs");
+}
+
+/// A path that moves, its connection IDs of the peer's spent, expects the stateless reset from
+/// its new address all the same
+#[test]
+fn reset_token_follows_a_path_out_of_connection_ids() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	// Path 1 moves again and again, past its last spare connection ID of the client's
+	let server_addr = pair.server.addr;
+	let mut last = pair.extra[0].addr;
+	for _ in 0..8 {
+		last = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+		pair.time = pair.time.saturating_add(Duration::from_micros(200));
+		let now = pair.time;
+		let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, id, &[0x01]);
+		pair.rules.received(now, last, server_addr, &packet);
+		pair.server.receive_from(now, None, &packet, last);
+		pair.server.drive(now, last);
+		pair.server.outbound.clear();
+	}
+	assert_eq!(pair.server_conn_mut(server_ch).path_remote(id), Some(last));
+	let token = pair.server_conn_mut(server_ch).reset_token(id).unwrap();
+	let mut reset = vec![0x40; 64];
+	reset[64 - crate::RESET_TOKEN_SIZE..].copy_from_slice(&token);
+	assert!(pair.server.endpoint.is_stateless_reset(last, &reset));
+}
+
+/// The data moves off a path that cannot send, with no connection ID of the peer's, as soon as
+/// another open path gets one
+#[test]
+fn data_moves_to_a_path_once_it_can_send() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(3, Link::default());
+	pair.add_path(Local(2));
+	let now = pair.time;
+	let client = pair.client_conn_mut(client_ch);
+	// Paths 1 and 2 open with none of the server's connection IDs yet
+	client.forget_remote_cids(PathId(1));
+	client.forget_remote_cids(PathId(2));
+	let (second, third) = (to_server(&pair, SECOND), to_server(&pair, Local(2)));
+	let client = pair.client_conn_mut(client_ch);
+	assert_eq!(client.open_path(now, second), Ok(PathId(1)));
+	assert_eq!(client.open_path(now, third), Ok(PathId(2)));
+	// The server abandons path 0, which leaves the data on path 1, unable to send
+	server_sends(&mut pair, server_ch, &abandon(0, VarInt::from_u32(0)));
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), PathId(1));
+	// Path 2 gets a connection ID of the server's
+	server_sends(&mut pair, server_ch, &new_cid(2, 0));
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), PathId(2));
+}
