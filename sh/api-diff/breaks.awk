@@ -10,15 +10,19 @@
 # does a new declaration in a namespace, a new member of a class other than an
 # abstract one, which every subclass must implement, and a zod `ZodOptional` field
 # in a zod object. A new overload of a function the baseline declares in the same
-# namespace breaks, since `Parameters` and `ReturnType` read the last one. Every
-# other added line breaks, such as a required property of an interface or a field
-# of a C struct.
+# namespace breaks, since `Parameters` and `ReturnType` read the last one. For FFI,
+# a new method of a UniFFI object adds, since its bindings are not implemented by
+# hand, but not one of a foreign trait, whose declaration says `virtual` because
+# users implement it. Every other added line breaks, such as a required property
+# of an interface, a field of a C struct, or a C function-pointer field.
 /^(@@|\\)/ { next }
 { lines[++n] = $0 }
 END {
-    # First the functions the baseline declares, each keyed by its enclosing declarations and name.
+    # First the functions the baseline declares, each keyed by its enclosing declarations and
+    # name, and the declarations users implement, which say `virtual`.
     for (i = 1; i <= n; i++) {
         if (!enter(i)) continue
+        if (depth && line ~ /(^|[[:space:]])virtual([[:space:]]|$)/) foreign[at[depth]] = 1
         if ((name = function_name(line)) != "") {
             key[i] = path() SUBSEP name
             if (mark != "+") declared[key[i]] = 1
@@ -33,7 +37,7 @@ END {
         closes = sibling == "+" && line ~ /^[[:space:]]*[]})]/
         if (mark == "+" && (!depth || parent[depth] == " ") && !closes) {
             if (i in key && key[i] in declared) exit 0
-            if (depth && !adds(text[depth], line)) exit 0
+            if (depth && !adds(at[depth], line)) exit 0
         }
         push()
     }
@@ -58,6 +62,7 @@ function push() {
     indent[++depth] = width
     parent[depth] = mark
     text[depth] = line
+    at[depth] = i
 }
 
 # The declarations enclosing the line `enter` read, as one key.
@@ -66,9 +71,12 @@ function path(   j, joined) {
     return joined
 }
 
-# Whether `member`, added inside the unchanged declaration `owner`, only adds.
-function adds(owner, member) {
+# Whether `member`, added inside the unchanged declaration on line `o`, only adds.
+function adds(o, member,   owner) {
+    owner = substr(lines[o], 2)
     if (member ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*\?:/) return 1
+    # A C++ member function: a name then `(` with no `=` before it, unlike a `(*` field.
+    if (lang == "ffi") return !(o in foreign) && member ~ /^[^=(]*[A-Za-z0-9_]\(/ && member !~ /\([[:space:]]*\*/
     if (lang != "js") return 0
     if (owner ~ /(^|[[:space:]])namespace[[:space:]]/) return 1
     if (owner ~ /(^|[[:space:]])class([[:space:]]|$)/) return member !~ /(^|[[:space:]])abstract[[:space:]]/

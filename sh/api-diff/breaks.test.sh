@@ -31,7 +31,6 @@ new='export class Connection {
 	watch(token: string): Signals.Getter<Connection.TokenStatus>;
 }'
 check additions js "a method added to a class"
-check break ffi "a line added inside a C declaration"
 
 new='export class Connection {
 	constructor();
@@ -245,5 +244,107 @@ new='struct moq_origin_config {
 	bool standby;
 };'
 check break ffi "a field added to a C struct"
+
+new='struct moq_origin_config {
+	bool hidden;
+	void (*on_announce)(void *user_data);
+};'
+check break ffi "a function-pointer field added to a C struct"
+
+new='struct moq_origin_config {
+	bool hidden;
+	void(*on_announce)(void *user_data);
+};'
+check break ffi "an unspaced function-pointer field added to a C struct"
+
+old='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    static std::shared_ptr<CongestionControl> kbr();
+    bool eq(const std::shared_ptr<CongestionControl> &other) const;
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check additions ffi "methods added to a UniFFI object"
+
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic(uint32_t window);
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check break ffi "a changed UniFFI object method"
+
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    uint64_t hash() const;
+    uint64_t generation = 0;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check break ffi "a field added to a UniFFI object"
+
+old='struct VideoFrame {
+    Timestamp timestamp;
+    std::vector<uint8_t> data;
+};'
+new='struct VideoFrame {
+    Timestamp timestamp;
+    std::vector<uint8_t> data;
+    Dimensions size = Dimensions();
+};'
+check break ffi "a field with an initializer call added to a UniFFI record"
+
+old='struct Logger {
+    virtual ~Logger() {}
+    virtual
+    void log(std::string message) = 0;
+};'
+new='struct Logger {
+    virtual ~Logger() {}
+    virtual
+    void log(std::string message) = 0;
+    virtual
+    void flush() = 0;
+};'
+check break ffi "a method added to a foreign trait"
+
+new='struct Logger {
+    virtual ~Logger() {}
+    virtual
+    void log(std::string message) = 0;
+    void flush();
+};'
+check break ffi "a non-virtual method added to a foreign trait"
 
 exit "$fail"
