@@ -32,7 +32,8 @@ async fn relay() -> Relay {
 		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	let relay = moq_relay::Relay::load(config).await.unwrap();
+	// The unit tests sharing this process raise SIGINT and SIGTERM, which must not stop it.
+	let relay = moq_relay::Relay::load(config).await.unwrap().with_signals(false);
 	let url = format!("https://{}/", relay.quic_addr().unwrap()).parse().unwrap();
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());

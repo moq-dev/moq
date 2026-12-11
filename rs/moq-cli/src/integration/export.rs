@@ -99,7 +99,11 @@ async fn relay() -> Relay {
 		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	let relay = moq_relay::Relay::load(config).await.expect("test relay");
+	// The unit tests sharing this process raise SIGINT and SIGTERM, which must not stop it.
+	let relay = moq_relay::Relay::load(config)
+		.await
+		.expect("test relay")
+		.with_signals(false);
 	let url = format!("https://{}/", relay.quic_addr().expect("QUIC address"));
 	let ready = relay.ready();
 	let origin = relay.cluster().origin.consume();
@@ -111,8 +115,7 @@ async fn relay() -> Relay {
 const LITE_07: &str = "moq-lite-07";
 
 fn moq(relay: &Relay, args: &[&str]) -> tokio::process::Command {
-	let mut command =
-		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
+	let mut command = super::moq();
 	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
 	command.env_remove("KIO_DENY_HOST_WALL");
@@ -1149,13 +1152,12 @@ async fn repair_refuses_a_locked_recording() {
 
 /// Run `moq repair mp4` on the file.
 async fn moq_repair(path: &std::path::Path) -> std::process::Output {
-	let output =
-		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"))
-			.env_remove("KIO_DENY_HOST_TIMERS")
-			.env_remove("KIO_DENY_HOST_WALL")
-			.args(["repair", "mp4"])
-			.arg(path)
-			.output();
+	let output = super::moq()
+		.env_remove("KIO_DENY_HOST_TIMERS")
+		.env_remove("KIO_DENY_HOST_WALL")
+		.args(["repair", "mp4"])
+		.arg(path)
+		.output();
 	kio::clock::timeout(TIMEOUT, output)
 		.await
 		.expect("repair never exited")

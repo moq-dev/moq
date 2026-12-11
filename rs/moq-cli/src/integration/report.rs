@@ -48,8 +48,7 @@ async fn relay() -> Relay {
 }
 
 fn moq(relay: &Relay, broadcast: &str, args: &[&str]) -> tokio::process::Command {
-	let mut command =
-		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
+	let mut command = super::moq();
 	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
 	command.env_remove("KIO_DENY_HOST_WALL");
