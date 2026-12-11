@@ -158,5 +158,10 @@ name = "session"
 harness = false
 required-features = ["test-support"]
 
+[[bench]]
+name = "relay_endpoints"
+harness = false
+required-features = ["test-support"]
+
 [lints]
 workspace = true

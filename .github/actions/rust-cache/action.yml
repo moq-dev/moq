@@ -31,6 +31,17 @@ runs:
       with:
         backend: ${{ runner.os == 'Linux' && 'remote' || 'local' }}
 
+    # mbx 2.0 packs rustc's incremental state into each workspace crate's
+    # result under CI, which nearly tripled the store in a replay of moq's queue
+    # and resumed no compilation (a queue `test rs` fetched 2.5 GiB of it and
+    # uploaded 8.0 GiB). It changes the results' keys, so every writer of the
+    # shared store sets it alike: setup-mbx does on hosted runners, and kixel-ai/
+    # dotfiles' mbx config does on agents' hosts.
+    - name: Store no incremental state (self-hosted)
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: echo "MBX_SHARED_INCREMENTAL=false" >> "$GITHUB_ENV"
+
     # Only moq-dev's jobs are admitted to the shared cache; a fork's dispatched
     # run (CONTRIBUTING.md's Platform check) builds cold, as the dev shell and the
     # check scripts allow when mbx is absent.
