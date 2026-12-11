@@ -20,6 +20,7 @@ rs/moq-hls/src/export/renditions.rs 1
 rs/moq-hls/src/server/mod.rs 2
 rs/moq-mux/src/source.rs 1
 rs/moq-relay/src/cluster.rs 1
+rs/moq-relay/src/connection.rs 2
 rs/moq-relay/src/listener/idle.rs 2
 rs/moq-relay/src/relay.rs 1
 rs/moq-relay/src/task.rs 1

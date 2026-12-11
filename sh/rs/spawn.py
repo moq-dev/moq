@@ -27,9 +27,9 @@ ALLOW = Path("sh/rs/spawn.allow")
 
 # `tokio::spawn(`, `tokio::task::spawn_blocking(`, one imported from `tokio::task`
 # (`task::spawn(`, `spawn_blocking(`, `spawn_local(`), or a crate's boxing wrapper around them
-# (`runtime::spawn(`, `runtime::spawn_on(`), not a method call.
+# (`runtime::spawn(`, `runtime::spawn_on(`, `task::spawn_on(`), not a method call.
 SPAWN = re.compile(
-    r"(?<![\w.])(?:tokio::(?:task::)?spawn(?:_blocking|_local)?|runtime::spawn(?:_on)?|task::spawn(?:_blocking|_local)?|spawn_blocking|spawn_local)\s*\("
+    r"(?<![\w.])(?:tokio::(?:task::)?spawn(?:_blocking|_local)?|runtime::spawn(?:_on)?|task::spawn(?:_blocking|_local|_on)?|spawn_blocking|spawn_local)\s*\("
 )
 # A module compiled only for tests: `#[cfg(test)]` or `#[cfg(all(test, ...))]`, not `any(test, ...)`.
 TEST_GATE = r"#\[cfg\((?:test|all\(\s*test\b[^\]]*\))\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+"
