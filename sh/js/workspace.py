@@ -383,8 +383,17 @@ def run(action, plan):
                 command("bun", "-e", f"await import({json.dumps(path)})")
 
     def build():
-        scripts("build", built)
-        parallel(reports, check_dist, site)
+        # `quest test` runs each package's miss as its own concurrent workspace.py, and each one
+        # rebuilds dist/ for itself and the dependencies check_dist loads, so hold one lock across
+        # every run's builds and the checks that read them.
+        (ROOT / ".tmp").mkdir(exist_ok=True)
+        with (ROOT / ".tmp/js-dist.lock").open("ab") as lock:
+            if os.name != "nt":
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            scripts("build", built)
+            parallel(reports, check_dist, site)
 
     # Static checks and package typechecks read no dist/, so they overlap the builds and the checks
     # of their output.
