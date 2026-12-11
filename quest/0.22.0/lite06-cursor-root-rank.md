@@ -4,11 +4,11 @@
 
 Use `Entries`'s per-prefix ranking index in `OriginState::sync_cursor` when a cursor presents a stacked prefix at its root (`presented.is_empty()`), eliminating the O(N) full re-rank per `ANNOUNCE_START`/`ANNOUNCE_END` for `lite-06` and rooted cursors (even when ancestor prefixes also carry claims), and extend `rs/moq-net/benches/claims.rs` to sweep stacked claims at a cursor's root.
 
-Non-goals: JS `Routed` and `BroadcastCache` incremental ranking (owned by `/quest/m3/claim-arrival-rank.md`) or `RouteTable::best_route` grant-change scans (`/quest/m3/announce-state-cost.md`).
+Non-goals: JS `Routed` and `BroadcastCache` incremental ranking (owned by `/quest/0.22.x/claim-arrival-rank.md`) or `RouteTable::best_route` grant-change scans (`/quest/0.22.x/announce-state-cost.md`).
 
 ## Plan
 
-Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11198](https://github.com/moq-dev/moq/issues/11198)): ✅ prioritize this standalone Rust DoS-hardening fix in `0.22.0` ahead of parked [claim-arrival-rank](/quest/m3/claim-arrival-rank.md) (rejected: `0.22.x`; leaving it to parked `m3`).
+Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11198](https://github.com/moq-dev/moq/issues/11198)): ✅ prioritize this standalone Rust DoS-hardening fix in `0.22.0` ahead of parked [claim-arrival-rank](/quest/0.22.x/claim-arrival-rank.md) (rejected: `0.22.x`; leaving it to parked `m3`).
 
 - In `rs/moq-net/src/model/origin.rs:7874-7904`, `OriginState::sync_cursor` only uses `Entries`'s per-prefix index for `presented.is_empty() == false` and (since PR `#11221`) for `own && cursor.root.is_empty()`. Both remaining rooted-cursor branches scan all covering claims in O(N) on every `ANNOUNCE_START`/`ANNOUNCE_END`:
   - Rooted `NodeFilter::Own` (`cursor.root != ""`) hits `origin.rs:7886-7893`, which filters out every `entries.dominated(entry)` claim before calling `cursor.best`.
@@ -28,5 +28,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A route arrival re-ranks only what it changes](/quest/m3/claim-arrival-rank.md) - covers the remaining JS `Routed` / `BroadcastCache` ranking work
-- [Bound a lite-07 peer's per-announcement cost at the announce cap](/quest/m3/announce-state-cost.md) - covers grant changes and `best_route`
+- [A route arrival re-ranks only what it changes](/quest/0.22.x/claim-arrival-rank.md) - covers the remaining JS `Routed` / `BroadcastCache` ranking work
+- [Bound a lite-07 peer's per-announcement cost at the announce cap](/quest/0.22.x/announce-state-cost.md) - covers grant changes and `best_route`

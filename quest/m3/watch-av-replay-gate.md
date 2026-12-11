@@ -4,13 +4,13 @@
 
 Give every PR touching `js/{watch,hang,net,signals,clock}` a fast, deterministic end-to-end UX regression gate in `just ci` that proves what a real viewer experiences: bounded time-to-first-frame (TTFF) with a stage breakdown, bounded video freezes and A/V skew under bufferbloat, stable ABR downgrade and recovery on a bandwidth staircase without oscillation, bounded stall on publisher switch or relay `GOAWAY`/kill failover, and truthful player UI state (never showing playing while frames are frozen).
 
-Non-goals: replacing real-browser / real-network Nightly measurements ([audio-bufferbloat-av](/quest/m3/audio-bufferbloat-av.md), [video-quality](/quest/m3/video-quality/README.md)), or inventing arbitrary pass/fail numbers not grounded in protocol/physical invariants or Nightly baselines.
+Non-goals: replacing real-browser / real-network Nightly measurements ([audio-bufferbloat-av](/quest/0.22.x/audio-bufferbloat-av.md), [video-quality](/quest/m3/video-quality/README.md)), or inventing arbitrary pass/fail numbers not grounded in protocol/physical invariants or Nightly baselines.
 
 ## Plan
 
 Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works):
 
-- ✅ Build a fast deterministic A/V + ABR + failover UX replay suite on `@moq/clock`'s `Manual` clock inside `just ci` (complementing the expanded live Nightly rows in [audio-bufferbloat-av](/quest/m3/audio-bufferbloat-av.md)) (rejected: relying only on Nightly browser runs where regressions land on `main` before detection; testing only audio replays while leaving video freeze, ABR oscillation, failover stall, and UI truthfulness ungated).
+- ✅ Build a fast deterministic A/V + ABR + failover UX replay suite on `@moq/clock`'s `Manual` clock inside `just ci` (complementing the expanded live Nightly rows in [audio-bufferbloat-av](/quest/0.22.x/audio-bufferbloat-av.md)) (rejected: relying only on Nightly browser runs where regressions land on `main` before detection; testing only audio replays while leaving video freeze, ABR oscillation, failover stall, and UI truthfulness ungated).
 
 Implementation steps:
 
@@ -28,6 +28,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Audio continuity, video freeze budgets, and ABR adaptation under bufferbloat](/quest/m3/audio-bufferbloat-av.md) - live real-browser / `moq-shaper` Nightly complement to these deterministic PR replays
+- [Audio continuity, video freeze budgets, and ABR adaptation under bufferbloat](/quest/0.22.x/audio-bufferbloat-av.md) - live real-browser / `moq-shaper` Nightly complement to these deterministic PR replays
 - [Video quality](/quest/m3/video-quality/README.md) - VMAF/SSIM perceptual quality harness on GPU runners
 - [Replace JS TLA+ flow models with a TypeScript BFS checker](/quest/m3/js-verify-bfs.md) - proves finite-state UI/player invariants exhaustively alongside these trace replays
