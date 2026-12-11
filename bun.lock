@@ -236,7 +236,7 @@
     },
     "js/json": {
       "name": "@moq/json",
-      "version": "0.22.0",
+      "version": "0.22.1",
       "dependencies": {
         "@moq/clock": "workspace:^",
         "@moq/net": "workspace:^",
@@ -274,7 +274,7 @@
     },
     "js/net": {
       "name": "@moq/net",
-      "version": "0.22.0",
+      "version": "0.22.1",
       "dependencies": {
         "@moq/clock": "workspace:^",
         "@moq/qmux": "workspace:^",
