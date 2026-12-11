@@ -24,5 +24,4 @@ Public API: new `moq-publish` crate (additive). Wire: none.
 
 - [Android capture rotation](/quest/0.24/android-capture-rotation.md) - display-rotation setter wired through `moq-publish`
 - [Android screen capture](/quest/0.24/android-screen-capture.md) - MediaProjection screen source wired through `moq-publish`
-- [iOS capture](/quest/m3/mobile-capture-ios.md) - AVFoundation and ReplayKit sources in `moq-video`
 - [Android capture](/quest/m3/mobile-capture-android.md) - Camera2 and MediaCodec surface input in `moq-video`

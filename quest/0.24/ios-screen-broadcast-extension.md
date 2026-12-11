@@ -34,4 +34,3 @@ Public API: additive Swift / `moq-ffi` broadcast-extension video/audio sample in
 ## Related
 
 - [Android screen capture via MediaProjection](/quest/0.24/android-screen-capture.md) - Android sibling for whole-device screen capture
-- [iOS mobile capture](/quest/m3/mobile-capture-ios.md) - camera and in-app ReplayKit capture foundation
