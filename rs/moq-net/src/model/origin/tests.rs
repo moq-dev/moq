@@ -10941,19 +10941,33 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 /// The route a cursor rooted at `root` presents there, scanned the way the table ranked it
 /// before the root's routes were indexed: every route covering `root`, then the epochs and
 /// closest ways of the visible ones, then the most specific claim and its [`route_order`].
-fn scanned_best_at_root(table: &RouteTable, root: &Path, own: bool, visible: impl Fn(&RouteEntry) -> bool) -> Option<u64> {
+fn scanned_best_at_root(
+	table: &RouteTable,
+	root: &Path,
+	own: bool,
+	visible: impl Fn(&RouteEntry) -> bool,
+) -> Option<u64> {
 	let visible = table.covering(root).filter(|entry| {
 		entry.live()
 			&& visible(entry)
 			&& entry.authorizes(root)
-			&& !(own && table.node(&entry.prefix).is_some_and(|entries| entries.dominated(entry)))
+			&& !(own
+				&& table
+					.node(&entry.prefix)
+					.is_some_and(|entries| entries.dominated(entry)))
 	});
 	let epochs = Epochs::of(visible.clone());
 	let eligible = visible.filter(|entry| !epochs.superseded(entry));
 	let closest = Closest::of(eligible.clone());
 	eligible
 		.filter(|entry| !closest.standby(entry))
-		.min_by_key(|entry| (Reverse(entry.specificity()), !entry.serves(root), route_order(root, entry)))
+		.min_by_key(|entry| {
+			(
+				Reverse(entry.specificity()),
+				!entry.serves(root),
+				route_order(root, entry),
+			)
+		})
 		.map(|entry| entry.id)
 }
 

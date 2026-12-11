@@ -7441,14 +7441,20 @@ impl RouteTable {
 		let mut wins = |entry: &'a RouteEntry| {
 			let showing = showings.entry(&entry.identity).or_insert_with(|| {
 				let above = covering.get(&entry.identity).into_iter().flatten().copied();
-				let filed = at.into_iter().flat_map(|entries| {
-					(entries.of(&entry.identity)).filter(move |route| visible(entries, route))
-				});
+				let filed = at
+					.into_iter()
+					.flat_map(|entries| (entries.of(&entry.identity)).filter(move |route| visible(entries, route)));
 				Showing::new(above.chain(filed), |_| true)
 			});
 			showing.wins(entry)
 		};
-		let key = |entry: &RouteEntry| (Reverse(entry.specificity()), !entry.serves(root), route_order(root, entry));
+		let key = |entry: &RouteEntry| {
+			(
+				Reverse(entry.specificity()),
+				!entry.serves(root),
+				route_order(root, entry),
+			)
+		};
 		let above = (covering.values().flatten().copied())
 			.filter(|entry| wins(entry))
 			.min_by_key(|entry| key(entry));

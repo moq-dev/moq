@@ -78,17 +78,20 @@ fn held() -> Vec<Held> {
 			claims.into_iter().chain(bytes)
 		})
 		.chain(
-			[("rooted", ClaimShape::Rooted), ("rooted_below", ClaimShape::RootedBelow)]
-				.into_iter()
-				.flat_map(|(name, shape)| {
-					CLAIMS.map(|claims| Held {
-						name,
-						shape,
-						claims,
-						bytes: BYTES[0],
-						sweep: Sweep::Claims,
-					})
-				}),
+			[
+				("rooted", ClaimShape::Rooted),
+				("rooted_below", ClaimShape::RootedBelow),
+			]
+			.into_iter()
+			.flat_map(|(name, shape)| {
+				CLAIMS.map(|claims| Held {
+					name,
+					shape,
+					claims,
+					bytes: BYTES[0],
+					sweep: Sweep::Claims,
+				})
+			}),
 		)
 		.collect()
 }
