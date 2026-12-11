@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkReports } from "./api.ts";
+import { bundleDeclarations } from "./bundled.ts";
 
 const directories: string[] = [];
 const previousMode = process.env.MOQ_API_REPORT;
@@ -264,10 +265,19 @@ export type State = { discontinuity?: boolean; kind: "group" } | { kind: "gap" }
 export type Tie = { a: "x"; kind: "c"; y: string } | { kind: "c"; x: number } | { kind: "b" };
 /** A name. */
 export type Name = "show" | "details";
+/** A function beside tagged variants. */
+export type Mixed = (() => void) | { kind: "b"; a?: number } | { kind: "a" };
 `,
 	});
 	await checkReports(directory);
-	expect(report(directory)).toBe(`export type Name = "details" | "show";
+	expect(report(directory)).toBe(`export type Mixed = (() => void) | {
+	kind: "a";
+} | {
+	a?: number;
+	kind: "b";
+};
+
+export type Name = "details" | "show";
 
 export type State = {
 	kind: "gap";
@@ -398,4 +408,26 @@ test("a declaration resolves types from declared dependencies only", async () =>
 	};
 	await checkReports(fixture(files, { dependencies: { dep: "^0.0.0" } }));
 	await expect(checkReports(fixture(files))).rejects.toThrow("Cannot find module 'dep'");
+});
+
+test("bundling a private package that emits no declarations fails", () => {
+	const root = mkdtempSync(join(tmpdir(), "moq-bundle-test-"));
+	directories.push(root);
+	const files: Record<string, string> = {
+		"pkg/dist/index.d.ts": 'export type { Thing } from "@moq/private";\n',
+		"private/package.json": JSON.stringify({
+			name: "@moq/private",
+			private: true,
+			exports: { ".": "./src/index.ts" },
+		}),
+		"private/tsconfig.build.json": JSON.stringify({ files: [] }),
+	};
+	for (const [path, body] of Object.entries(files)) {
+		mkdirSync(dirname(join(root, path)), { recursive: true });
+		writeFileSync(join(root, path), body);
+	}
+	// A baseline tolerates a tsc failure, so nothing but the check stands between it and a dangling import.
+	expect(() =>
+		bundleDeclarations(join(root, "pkg"), join(root, "pkg/dist"), { "@moq/private": "workspace:*" }, false),
+	).toThrow("emitted no declarations");
 });
