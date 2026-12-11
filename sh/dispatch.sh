@@ -135,6 +135,7 @@ module() {
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
 # another reads it. py and dart share target/ffi-testing (and lane=ffi_testing)
 # for their testing,openh264 builds, and carla runs its tools outside py's venv.
+# kt runs the generator py builds there too, so they compile it once.
 module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
     tools='uv' compiles=check lane=ffi_testing
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
@@ -565,7 +566,8 @@ step() {
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
         test:js) run just js test-changed "$js_list" ;;
-        test:py) run just py test ;;
+        # A check's own build already installed the test features.
+        test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;

@@ -8,8 +8,8 @@ fi
 # Local smoke check for the Go module.
 #
 # Fails on in-tree Go that `gofmt -l` flags, then stages the ffi + wrapper
-# modules from this checkout (sh/go/stage.sh) and runs `go vet`/`go build`/
-# `go test` against them. Intended for `just go check`.
+# modules from this checkout (sh/go/stage.sh) and runs `go vet` and
+# `go test -race` against them. Intended for `just go check`.
 #
 # The main repo stays binary-free: no `.a` or generated `.go` files land
 # in go/ during local development. Everything happens in dist/, which is
@@ -70,10 +70,11 @@ bash "$WORKSPACE_DIR/doc/lib/samples.sh" go \
 
 cd "$WRAPPER_PKG"
 export CGO_ENABLED=1 GOFLAGS=-mod=mod
+# vet type-checks every package, docs/ included, with its full analyzer set
+# (`go test` runs only a subset), and `go test -race` compiles and links them,
+# so a separate `go build` would only link CGo again without the race detector.
 echo "go check: go vet ./..."
 go vet ./...
-echo "go check: go build ./..."
-go build ./...
 echo "go check: go test -race ./..."
 go test -race ./...
 echo "go check: ok"
