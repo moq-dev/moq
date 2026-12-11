@@ -38,7 +38,11 @@ impl<T: ObjectStore> Store<T> {
 	pub(crate) async fn put_info(&self, track: &str, info: &Info, mode: PutMode) -> Result<(Bytes, bool)> {
 		let path = self.info_path(track)?;
 		let bytes = info.encode()?;
-		match self.inner.put_opts(&path, PutPayload::from(bytes.clone()), mode.into()).await {
+		match self
+			.inner
+			.put_opts(&path, PutPayload::from(bytes.clone()), mode.into())
+			.await
+		{
 			Ok(_) => Ok((bytes, true)),
 			Err(object_store::Error::AlreadyExists { .. }) => {
 				let stored = self.get_bytes(&path).await?;

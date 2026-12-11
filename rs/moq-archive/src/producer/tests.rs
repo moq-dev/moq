@@ -1234,8 +1234,8 @@ async fn a_finish_mid_group_stores_every_frame_and_seals_the_prefix() {
 		.await
 		.unwrap();
 	let _serve = tokio::spawn(consumer.run());
-	let subscription = track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))
-		.with_order(track::Order::Ascending)]);
+	let subscription = track::Subscription::default()
+		.with_ranges([track::Range::from(track::Start::Time(0)).with_order(track::Order::Ascending)]);
 	let mut reader = output
 		.consume()
 		.track("video")
@@ -1336,13 +1336,15 @@ async fn unsealed(store: &Store<Mock>, config: Config) {
 	store.inner().take();
 }
 
-/// A finish asked before the run lists anything still seals the stored tracks: one without an
-/// `end` gets one where its storage reached, and an `end` already stored stays, even past it.
+/// A finish asked before the run lists anything still seals the stored tracks, even once the
+/// broadcast is gone: one without an `end` gets one where its storage reached, and an `end`
+/// already stored stays, even past it.
 #[tokio::test(start_paused = true)]
 async fn a_finish_seals_tracks_the_listing_never_names() {
 	let store = store();
 	unsealed(&store, config()).await;
 	let broadcast = broadcast::Info::new().produce();
+	broadcast.close();
 	let (finisher, task) = spawn_finishable(&store, &broadcast, config());
 	finisher.finish();
 	finished(task).await;
@@ -1420,7 +1422,11 @@ async fn info_is_refreshed_while_objects_flow_and_before_the_end() {
 	assert!(objects(&store, "video", true).await.len() >= 12);
 
 	sleep(100 * SECOND).await;
-	assert_eq!(puts(&store.inner().take(), "video/.info"), 0, "an idle track writes nothing");
+	assert_eq!(
+		puts(&store.inner().take(), "video/.info"),
+		0,
+		"an idle track writes nothing"
+	);
 
 	let _video = video.finish().unwrap();
 	broadcast.close();
@@ -1502,7 +1508,11 @@ async fn expired_track_directories_are_skipped_on_resume() {
 	unsealed(&store, config()).await;
 	let path = |key: &str| object_store::path::Path::from(format!("rec/{key}"));
 	// `chat` keeps only its `end`; `video` keeps its objects without `.info`.
-	for key in ["chat/.info".to_string(), format!("chat/{}", key(0, 0)), "video/.info".to_string()] {
+	for key in [
+		"chat/.info".to_string(),
+		format!("chat/{}", key(0, 0)),
+		"video/.info".to_string(),
+	] {
 		store.inner().delete(&path(&key)).await.unwrap();
 	}
 	let audio = broadcast::Info::new().produce();

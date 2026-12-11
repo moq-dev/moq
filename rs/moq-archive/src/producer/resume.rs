@@ -75,21 +75,15 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resu
 	// version is refused as such, whatever its other keys look like. The producer writes it before
 	// anything else of its track, so only expiry or a manual delete leaves a directory without it.
 	let info_path = crate::path::push(dir, layout::TRACK_INFO)?;
-	if !entries.iter().any(|entry| entry.location == info_path) {
-		let media = entries
-			.iter()
-			.any(|entry| entry.location.filename() != Some(layout::TRACK_END));
-		return Ok(match media {
-			true => Resumed::Expired(info_path),
-			false => Resumed::Gone,
-		});
-	}
-	let info_bytes = store.inner().get(&info_path).await?.bytes().await?;
-	let info = Info::decode(&info_bytes)?;
-	let timed = info.timescale.is_some();
-
+	let info = match entries.iter().any(|entry| entry.location == info_path) {
+		true => {
+			let bytes = store.inner().get(&info_path).await?.bytes().await?;
+			Some((Info::decode(&bytes)?, bytes))
+		}
+		false => None,
+	};
+	let mut end_path = None;
 	let mut objects: Vec<(Start, Path)> = Vec::new();
-	let mut end = None;
 	for entry in entries {
 		// A flat listing only returns objects directly under the track; anything deeper is foreign.
 		if entry.location.prefix_match(dir).is_none_or(|parts| parts.count() != 1) {
@@ -101,10 +95,21 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resu
 			.ok_or_else(|| Error::Path(entry.location.to_string()))?;
 		match Name::parse(filename)? {
 			Name::Info => {}
-			Name::End => end = Some(End::decode(&store.inner().get(&entry.location).await?.bytes().await?)?),
+			Name::End => end_path = Some(entry.location),
 			Name::Object(start) => objects.push((start, entry.location)),
 		}
 	}
+	let Some((info, info_bytes)) = info else {
+		return Ok(match objects.is_empty() {
+			true => Resumed::Gone,
+			false => Resumed::Expired(info_path),
+		});
+	};
+	let timed = info.timescale.is_some();
+	let end = match end_path {
+		Some(path) => Some(End::decode(&store.inner().get(&path).await?.bytes().await?)?),
+		None => None,
+	};
 	objects.sort();
 
 	let mut retained = 0;

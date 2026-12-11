@@ -260,14 +260,22 @@ async fn info_refresh_overwrites_on_s3() {
 		record(&server.store, config).await;
 		assert_eq!(objects(&server.store).await, expected, "limited: {limited}");
 		let requests = server.requests.lock().unwrap();
-		let info = |request: &&Request| request.method == Method::PUT && request.uri.path().ends_with("/.info");
-		let rewrites = requests
-			.iter()
-			.filter(info)
-			.filter(|request| !request.conditional)
-			.count();
-		// Each track's first write is create-only unless exclusive, and the rewrites never are.
-		assert!(rewrites >= 4, "limited: {limited}, {rewrites} plain .info PUTs");
+		for track in ["video%252F1080p", "chat%252Ejson"] {
+			let puts: Vec<bool> = requests
+				.iter()
+				.filter(|request| {
+					request.method == Method::PUT && request.uri.path().ends_with(&format!("{track}/.info"))
+				})
+				.map(|request| request.conditional)
+				.collect();
+			// The first write is create-only unless exclusive; every rewrite is a plain overwrite.
+			assert_eq!(puts.first(), Some(&!limited), "limited: {limited}, {track}");
+			assert!(puts.len() >= 2, "limited: {limited}, {track} is rewritten");
+			assert!(
+				puts[1..].iter().all(|conditional| !conditional),
+				"limited: {limited}, {track}"
+			);
+		}
 	}
 }
 

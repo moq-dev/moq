@@ -88,21 +88,15 @@ instead of reporting it missing works too.
 With DVR pruning enabled, old superseded objects are deleted after the retention
 window and grace. Each track keeps its newest media object and any group-end
 record that follows it. Pruning runs while the recorder runs. Once it stops,
-objects stay until something else deletes them, such as a store lifecycle rule.
-A lifecycle rule expires each object by its own age, and a track's `.info` is
-written once, so a Rust host using one sets `producer::Config::info_refresh`:
-the recorder rewrites `.info` at that interval while the track stores objects,
-and once more before its end. While recording, or after a crash, `.info` can
-still become eligible to expire up to one interval before the track's newest
-object, and a lifecycle rule deletes in batches with no promised order. A
-server skips any track whose `.info` is gone and serves the rest, and a
-restarted recorder skips one too unless the broadcast still lists it.
-
-A Rust host stops a recording early, such as when a broadcast stays live but
-should no longer be recorded, with `Producer::finisher`: every frame read so far
-is stored and the prefix is marked complete, exactly as when the broadcast ends.
-Cancelling the recorder instead leaves it without markers, so it reads as still
-growing.
+objects stay until something else deletes them, such as a store lifecycle rule,
+which expires each object by its own age. A track's `.info` is written once, so
+a Rust host using such a rule sets `producer::Config::info_refresh` to have the
+recorder rewrite it while the track stores objects and before its end. `.info`
+can still become eligible to expire up to one interval, plus the upload time of
+the object that follows it, before the track's newest object, and a rule
+deletes in batches with no promised order. A server skips a track whose `.info`
+is gone and serves the rest. A restarted recorder skips one too, but fails if
+the broadcast still lists that track while its objects remain.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
 during a pause after the last frame has been stored. Use an older reader for a

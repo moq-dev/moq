@@ -70,8 +70,8 @@ struct Track<S> {
 	/// The first position not stored yet, unknown until something is. It moves past a group
 	/// that ended unstored, so it is where reading continues, not where storage ends.
 	next: Option<Position>,
-	/// Just past the last stored frame or group end, which resume reads back from the newest
-	/// object. Unknown until something is stored.
+	/// Just past the last queued frame or group end, as resume reads it back from the newest
+	/// object. Unknown until something is.
 	reached: Option<Position>,
 	/// The object being filled.
 	object: Option<Building>,
@@ -156,14 +156,11 @@ impl<S: ObjectStore> Track<S> {
 	}
 
 	/// Wait for the next run, pruning meanwhile: the queued track info, which the listing keeps
-	/// to the newest, or `None` once the listing ended or a finish was asked.
+	/// to the newest, or `None` once the listing ended or a finish closed the queue.
 	async fn idle(&mut self, queue: &kio::Queue<moq_net::track::Info>) -> Result<Option<moq_net::track::Info>> {
 		loop {
 			let mut timer = self.prune_at().map(|at| Box::pin(kio::clock::sleep_until(at)));
 			let popped = kio::wait(|waiter| {
-				if self.shared.poll_finish(waiter).is_ready() {
-					return Poll::Ready(Some(Err(kio::Closed)));
-				}
 				if let Poll::Ready(popped) = queue.poll_pop(waiter) {
 					return Poll::Ready(Some(popped));
 				}
@@ -397,7 +394,6 @@ impl<S: ObjectStore> Track<S> {
 				};
 				self.push(sequence, index, frame, now)?;
 				self.next = Some(Position::new(sequence, index + 1));
-				self.reached = self.next;
 			}
 			ended => {
 				if ended.is_ok()
@@ -418,7 +414,6 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Add the end to the last run in memory, or write it at the next index if that run flushed.
 	fn group_end(&mut self, sequence: u64, index: u64, end: u64) -> Result<()> {
-		self.reached = Some(Position::group(sequence + 1));
 		if let Some(building) = &mut self.object
 			&& let Some(entry) = building.object.entries.last_mut()
 			&& entry.sequence == sequence
@@ -540,6 +535,8 @@ impl<S: ObjectStore> Track<S> {
 		let bytes = object.encode(self.timescale.is_some())?;
 		let path = crate::path::push(&self.dir, &object.start()?.name()?)?;
 		self.puts.push((path.clone(), bytes));
+		// What resume reads back from the newest object, so a finish now or after a restart agree.
+		self.reached = Some(object.next()?);
 		Ok(path)
 	}
 

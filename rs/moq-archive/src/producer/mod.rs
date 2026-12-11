@@ -182,7 +182,8 @@ impl Finisher {
 	/// Stop recording: store every frame read so far, end each stored track at the position
 	/// just past its last stored frame or group end, keeping an `end` it already has, and write
 	/// the broadcast's `.end`, as when the broadcast ends. An empty prefix gets nothing. Returns
-	/// at once; `run` returns once the markers are written.
+	/// at once; `run` returns once the markers are written. A finish asked after the broadcast
+	/// ended and `run` began writing its markers is too late to seal tracks the run never listed.
 	pub fn finish(self) {
 		// Only fails once closed, which this handle prevents.
 		if let Ok(mut finish) = self.finish.write() {
@@ -264,7 +265,12 @@ impl<S: ObjectStore> Producer<S> {
 			return Ok(());
 		};
 
-		let mut listing = Some(shared.broadcast.tracks().map_err(source)?);
+		// A finish asked already seals what is stored, even once the broadcast is gone.
+		let mut listing = match shared.broadcast.tracks() {
+			Ok(listing) => Some(listing),
+			Err(_) if shared.finishing() => None,
+			Err(err) => return Err(source(err)),
+		};
 		let mut queues: HashMap<String, kio::Queue<moq_net::track::Info>> = HashMap::new();
 		let mut recorders: FuturesUnordered<BoxFuture<'static, Result<Recorded>>> = FuturesUnordered::new();
 		let mut held: Vec<(String, Held)> = Vec::new();
@@ -361,29 +367,21 @@ impl<S: ObjectStore> Producer<S> {
 				continue;
 			};
 			holds = true;
-			match (finished, track.end) {
+			match (finished, track.end.is_some()) {
 				// An end an earlier run stored stays as it is.
-				(_, Some(_)) => {}
+				(_, true) => {}
 				// The host declared the archive done, so a track that may have dropped mid-run ends
-				// where it stopped. An earlier run may have stored objects after its last `.info`
-				// rewrite.
-				(true, None) => {
-					if shared.config.info_refresh.is_some() && track.next.is_some() {
-						let path = push(&layout::track_dir(store.prefix(), &name)?, layout::TRACK_INFO)?;
-						store.inner().put(&path, PutPayload::from(track.info_bytes)).await?;
-					}
-					let reached = track.next.unwrap_or(Position::new(0, 0));
-					held.push((
-						name,
-						Held {
-							end: None,
-							reached,
-						},
-					));
+				// where it stopped, as a recorder that never ran leaves it.
+				(true, false) => {
+					let queue = kio::Queue::new();
+					queue.close();
+					let recorded =
+						track::record(shared.clone(), name, queue, Some(resume::Resumed::Held(track))).await?;
+					held.extend(recorded.held.map(|track| (recorded.name, track)));
 				}
 				// A stored track never listed again may still grow: without an `end`, it may have
 				// dropped or its recorder may have stopped mid-run.
-				(false, None) => complete = false,
+				(false, false) => complete = false,
 			}
 		}
 
