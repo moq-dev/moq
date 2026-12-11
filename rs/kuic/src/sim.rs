@@ -3,7 +3,8 @@
 //!
 //! The crate's own tests drive two endpoints across a [`Link`] each way, and drivers that
 //! run QUIC on kio's simulator with no sockets use it too. [`Rules`] checks what crosses it
-//! against QUIC's rules. It tracks the crate's internals, so it can change in any release.
+//! against QUIC's rules. [`Clock`] gives a driver that hands endpoints explicit instants the
+//! wall time to match. It tracks the crate's internals, so it can change in any release.
 
 use rand::{RngExt, rngs::StdRng};
 
@@ -12,6 +13,51 @@ use crate::{Duration, Instant};
 mod rules;
 
 pub use rules::{Rules, Violation};
+
+/// The ambient clock for a driver that hands endpoints explicit instants, so the wall time they
+/// stamp and check tokens with moves with those instants rather than with the host's.
+pub struct Clock {
+	deadlines: kio::clock::Deadlines,
+	/// The instant the wall time reads [`kio::clock::Manual::WALL_START`] at
+	epoch: Instant,
+}
+
+thread_local! {
+	/// The manual clock every [`Clock`] on the thread sets the wall time of as it enters, so a
+	/// driver making a clock per run, as a fuzz target does, installs one per thread rather than
+	/// one per run. Its runtime only carries the install, and is never dropped.
+	static WALL: (&'static tokio::runtime::Runtime, kio::clock::Installed) = {
+		let runtime: &'static _ = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
+		(runtime, kio::clock::Manual::new().install(runtime.handle()))
+	};
+}
+
+impl Clock {
+	/// A clock at `now`, whose wall time reads [`kio::clock::Manual::WALL_START`] there.
+	pub fn new(now: Instant) -> Self {
+		// Made inside the runtime, the queue reads the wall time of the clock installed on it.
+		let deadlines = WALL.with(|(runtime, _)| {
+			let _runtime = runtime.enter();
+			kio::clock::Deadlines::new(now)
+		});
+		Self { deadlines, epoch: now }
+	}
+
+	/// The latest instant entered.
+	pub fn now(&self) -> Instant {
+		self.deadlines.now()
+	}
+
+	/// Move to `now`, or stay if it is earlier, and make this the thread's ambient clock until the
+	/// guard drops.
+	pub fn enter(&self, now: Instant) -> kio::clock::Entered {
+		let now = now.max(self.deadlines.now());
+		self.deadlines.advance(now);
+		let wall = kio::clock::Manual::WALL_START.saturating_add(now.saturating_duration_since(self.epoch));
+		WALL.with(|(_, installed)| installed.step_wall(wall));
+		self.deadlines.enter()
+	}
+}
 
 /// A rate-limited FIFO queue, as at a bottleneck router
 #[derive(Debug, Clone)]
