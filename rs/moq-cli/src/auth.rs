@@ -1426,7 +1426,7 @@ link = "none"
 		assert!(!stale.exists());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn generate_writes_a_usable_keypair() {
 		let dir = tempfile::tempdir().unwrap();
 		let private = dir.path().join("private.jwk");
