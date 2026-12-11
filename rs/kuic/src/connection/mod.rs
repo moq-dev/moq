@@ -1832,6 +1832,10 @@ impl<R: Route> Conn<R> {
 	fn handle_other(&mut self, event: OtherEvent) {
 		match event {
 			OtherEvent::NewIdentifiers(path, ids, now, asked) => {
+				// A closed connection sends no more connection IDs, and needs no timer to retire them
+				if self.state.is_closed() {
+					return;
+				}
 				// This connection asks only for those of paths its route holds. The path ID may be
 				// spent or abandoned since it asked, when it needs none: the endpoint routes them
 				// until it hears the path is retired.

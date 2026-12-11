@@ -72,6 +72,33 @@ fn issue(endpoint: &mut Endpoint, ch: ConnectionHandle, path: PathId, n: u64) ->
 	identifiers(issued, path)
 }
 
+/// Connection IDs the endpoint issues a connection that closed meanwhile go unused and arm no
+/// timer to retire them, which would wake the closing connection for nothing
+#[test]
+fn identifiers_for_a_closed_connection_arm_nothing() {
+	let mut endpoint = Endpoint::new(
+		crate::endpoint::Config {
+			cid_generator: Some(Arc::new(|| {
+				Box::new(*RandomConnectionIdGenerator::new(8).set_lifetime(Duration::from_millis(10)))
+			})),
+			..crate::endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let (ch, mut conn) = dial(&mut endpoint);
+	conn.close(Instant::ZERO, 0u32.into(), String::new());
+	let closing = conn.poll_timeout();
+	let issued = event(
+		&mut endpoint,
+		ch,
+		EndpointEventInner::NeedIdentifiers(PathId::ZERO, Instant::ZERO, 1),
+	)
+	.expect("the endpoint issued nothing");
+	conn.handle_event(issued);
+	assert_eq!(conn.poll_timeout(), closing);
+}
+
 /// The identifiers in `event`, which must be for `path`
 fn identifiers(event: Option<ConnectionEvent>, path: PathId) -> Vec<crate::shared::IssuedCid> {
 	let Some(ConnectionEvent(ConnectionEventInner::Other(event))) = event else {
