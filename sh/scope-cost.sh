@@ -15,6 +15,8 @@ modules='biome markdown shell toml nix justfile tooling'
 root=$(git rev-parse --show-toplevel)
 tree=$root/.tmp/scope-cost
 times=$root/.tmp/scope-cost.times
+# A run killed before its trap leaves the worktree behind.
+git worktree remove --force "$tree" 2>/dev/null || true
 git worktree add --quiet --detach "$tree" "$rev"
 trap 'git worktree remove --force "$tree"' EXIT
 
@@ -34,8 +36,7 @@ for scenario in doc script toml rust; do
     git -C "$tree" commit --quiet --all --no-verify --message "scope-cost $scenario"
     for ((run = 0; run <= runs; run++)); do
         (cd "$tree" && CHECK_MODULES=$modules CHECK_TIMES=$times sh/dispatch.sh check HEAD~1 >/dev/null 2>&1) || {
-            echo "error: $scenario run $run failed; rerun in $tree to see why" >&2
-            trap - EXIT
+            echo "error: $scenario run $run failed; rerun its dispatch at $rev to see why" >&2
             exit 1
         }
         ((run > 0)) || continue

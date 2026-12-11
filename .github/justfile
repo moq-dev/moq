@@ -136,8 +136,10 @@ test changed="--all":
             [[ $word != *.test.* ]] || tests+=("${word#./}")
         done
     done
+    # A command substitution, unlike a process substitution, fails the recipe when the selector does.
+    selected=$(python3 sh/gh/tooling-tests.py {{ quote(changed) }} "${tests[@]}")
     declare -A picked=()
-    while IFS= read -r test; do picked[$test]=1; done < <(python3 sh/gh/tooling-tests.py {{ quote(changed) }} "${tests[@]}")
+    while IFS= read -r test; do [[ -z $test ]] || picked[$test]=1; done <<<"$selected"
     echo "gh test: running ${#picked[@]} of ${#tests[@]} test files" >&2
     ((${#picked[@]})) || exit 0
     uv run --no-project python sh/js/install.py frozen

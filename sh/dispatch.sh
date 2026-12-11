@@ -900,7 +900,7 @@ failed_status=0
 # A trapped signal that lands after `wait -n` returns, before the next builtin
 # runs, makes Bash end the exit trap's first wait at once, though that signal's
 # trap already ran; the next wait blocks until every lane has exited.
-trap 'cancel; until wait; do :; done; report; rm -rf "$logs" "$changed" "$js_changed"' EXIT
+trap 'cancel; until wait; do :; done; report; rm -rf "$logs" "$changed" "$js_changed" "$tooling_changed"' EXIT
 trap 'exit 130' INT
 trap '((limit == 1)) || stopped; exit 143' TERM
 
