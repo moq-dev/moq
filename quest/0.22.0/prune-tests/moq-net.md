@@ -1,32 +1,22 @@
-# [L] Prune and consolidate rs/moq-net unit and integration tests
+# [L] Prune rs/moq-net tests that other checks already prove
 
 ## Goal
 
-Consolidate and prune redundant `rs/moq-net` unit and integration tests (~217k test lines at baseline) by collapsing duplicated version and scenario permutations into parameterized/property tests and deleting historical per-bug regression unit tests whose invariants are already proved by `kla` state-machine checks, fuzzers (`rs/moq-net/src/fuzz`), or property tests (`resume_model.rs`), without regressing behavioral safety or weakening formal/fuzz/interop coverage.
+Cut test CPU and lines in `moq-net` and its `kixel-net` route code by deleting unit tests added during mutation testing or for individual bugs where existing model, property, or fuzz checks already guard the same behavior. Keep coverage of distinct cases by consolidating duplicated version and scenario permutations into table-driven or property suites, and shrink redundant cases in the heavy integration sweeps.
 
 Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; weakening `kla` proofs, fuzzers, or `resume_model.rs`.
 
 ## Plan
 
-Baseline (2026-11-28): `rs/moq-net` holds 216,638 test/bench/fuzz lines (59.1% of the 366k-line crate), concentrated in:
+[moq-dev/moq#11278](https://github.com/moq-dev/moq/pull/11278) landed the first slice (sparse live track record test, withdrawal mesh seeds, late tail rounds, parallel halves for the parity expiry check and mesh sweep). What it found:
 
-- `src/model/track.rs` (25,411 test lines)
-- `src/ietf/publisher.rs` (15,073) and `src/ietf/subscriber.rs` (12,193)
-- `src/model/resume.rs` (12,805, heavily inflated by mutant-killing tests)
-- `src/lite/publisher.rs` (10,635) and `src/lite/subscriber.rs` (9,017)
-- `src/model/origin.rs` (10,094)
-- `src/route/` (18,870)
-- `tests/integration/` (39,836)
+- An exact-body scan of all 4,669 `moq-net` tests (string literals normalized) found no copy-pasted scenario. Most version-suffixed tests already share helpers. Compare what the tests exercise, including permutations with different bodies.
+- Test CPU (`just rs test -p moq-net --features fuzz`, about 206 s summed after the first slice) is concentrated in the integration suite: `route_audit` (27 tests, about 35 s), `publisher_accounting` (21 s, all of it the `parity` `kla` check), `route_failover` (19 s, 11 s of it the five production-mesh publishers), `mesh_sweep`, `route_race`, `catalog_churn` (32 seeds per version), and `route_health`.
 
-Approach (following the [epic](/quest/0.22.0/prune-tests/README.md) guardrails decided 2026-11-28):
+For each candidate, identify the behavior its assertions guard. Name the retained check and verify that its inputs reach the relevant case and its assertions would catch the regression. Keep a unit test when it is the only check for an observable behavior. A shared code path alone is insufficient evidence of overlap.
 
-1. Start with `model/resume/test.rs`, the `route/` tests, `model/track/test.rs`, and the `lite/`/`ietf/` publisher and subscriber test files (where mutant-killing and copy-pasted per-version test cases accumulated most densely).
-2. Merge duplicated per-version or per-case tests into parameterized helpers/tables, and delete narrow per-bug unit tests whose invariant is already covered by `kla` state-machine proofs, `resume_model.rs`, fuzzers, or another broader test (accepting minor helper-line coverage drops when the invariant is proved elsewhere).
-3. Benchmark and report before/after compile time, `cargo nextest run -p moq-net` runtime, test LOC, and `moq-net` coverage in `## Validation`.
-4. **Shrink `a_sparse_live_track_keeps_a_bounded_record` (folded 2026-12-02 from [moq-dev/moq#10255](https://github.com/moq-dev/moq/issues/10255)):** `rs/moq-net/src/model/track/test.rs` currently drives `GROUPS = 2000` across 5 reader modes x 2 producer paths x 2 configs (40,000 groups, 18 to 26 s on every merge-queue run). Scale down `GROUPS`, pool capacity, and freshness window together while verifying via a control/mutation check that disabling retirement or debt folding still fails the bound assertions across all modes and paths.
+1. Start with `model/resume/test.rs` and `model/track/` against `resume_model.rs`, `gaps_model.rs`, `spans_model.rs`, and the track properties. Compare `rs/kixel-net/src/route/` tests against the route algebra checks, mesh properties, and failover checks. For the `lite/` and `ietf/` publisher and subscriber tests, inspect the lite accounting models and the session, ingest, and codec fuzz targets and their regression inputs. Check the protocol versions and outcomes each check actually asserts.
+2. Review `route_audit::failures::failures_at_one_instant` (8 seeds, about 10 s), `route_failover::live_mesh_link_failure_keeps_presence_p*` (5 publishers), and `catalog_churn` (32 seeds per version). Keep fixed cases for distinct failure sequences, mesh positions, or catalog transitions. Where cases repeat those behaviors, reduce the fixed set and move broader seeded exploration to Nightly's `test route-sweep` where it fits, following `mesh_withdraw::random_meshes_retract_once`.
+3. Report before/after test compile time, summed test time and wall under `quest gate`, test count, test lines, and production line coverage in `## Validation`, as the [epic](/quest/0.22.0/prune-tests/README.md) requires. Use `cargo llvm-cov nextest` with the same features as the timed test runs (`fuzz` enables `async` in `moq-net`). If route unit tests change, report these measurements for `kixel-net` too.
 
 Public API: none. Wire: none.
-
-## Closes
-
-- [#10255](https://github.com/moq-dev/moq/issues/10255)

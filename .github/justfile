@@ -109,6 +109,7 @@ test changed="--all":
     job python3 sh/gh/tooling-tests.test.py
     job bun test ./sh/gh/remeasure.test.ts
     job bun test ./sh/gh/setup.test.ts
+    job bun test ./sh/gh/cache.test.ts
     job bun sh/gh/queue.test.ts
     job python3 sh/gh/install-formula.test.py
     job sh/gh/release.test.sh
