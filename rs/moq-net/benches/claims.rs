@@ -7,6 +7,9 @@
 //! origin with one announce cursor, as a relay always has. A peer may stack its claims at
 //! one path with fresh identities (`shared`) or spread them (`distinct`); either way the
 //! cost of a message should not grow with the claims held, up to `Limits::announces`.
+//! `rooted` reads the stacked claims through a second cursor rooted at their path, as a
+//! lite-06 session's is, which presents them all at its root; `rooted_below` adds one claim
+//! above that path, which the rooted cursor ranks them against too.
 //!
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
@@ -74,6 +77,19 @@ fn held() -> Vec<Held> {
 			});
 			claims.into_iter().chain(bytes)
 		})
+		.chain(
+			[("rooted", ClaimShape::Rooted), ("rooted_below", ClaimShape::RootedBelow)]
+				.into_iter()
+				.flat_map(|(name, shape)| {
+					CLAIMS.map(|claims| Held {
+						name,
+						shape,
+						claims,
+						bytes: BYTES[0],
+						sweep: Sweep::Claims,
+					})
+				}),
+		)
 		.collect()
 }
 

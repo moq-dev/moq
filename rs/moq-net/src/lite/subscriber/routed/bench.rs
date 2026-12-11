@@ -14,6 +14,9 @@ use crate::{
 
 use super::{super::SubscriberConfig, Routed, Subscriber};
 
+/// The first segment of the path stacked claims share.
+const SHARED: &str = "claims";
+
 /// How the bench's claims are laid out.
 #[derive(Clone, Copy, Debug)]
 pub enum ClaimShape {
@@ -21,6 +24,12 @@ pub enum ClaimShape {
 	Shared,
 	/// Each claim at a path of its own.
 	Distinct,
+	/// As [`Self::Shared`], read by a second cursor rooted at the path they stack at, as a
+	/// lite-06 session's announce cursor is, which presents them all at its root.
+	Rooted,
+	/// As [`Self::Rooted`], with one more claim, never churned, at a prefix above that path:
+	/// the rooted cursor ranks the stacked claims against it too.
+	RootedBelow,
 }
 
 /// A relay session holding `claims` live claims from a peer that declared no Node ID, with
@@ -31,6 +40,9 @@ pub struct ClaimBench {
 	routed: Routed,
 	subscriber: Subscriber,
 	cursor: crate::origin::Routes,
+	/// The cursor rooted at the stacked path, for [`ClaimShape::Rooted`] and
+	/// [`ClaimShape::RootedBelow`].
+	rooted: Option<crate::origin::Routes>,
 	shape: ClaimShape,
 	/// The bytes of each claim's path.
 	bytes: usize,
@@ -54,6 +66,17 @@ impl ClaimBench {
 		// Never polled: the session's work on the table is synchronous.
 		let (origin, driver) = crate::origin::Producer::new(config);
 		let cursor = origin.consume().routes();
+		let rooted = match shape {
+			ClaimShape::Shared | ClaimShape::Distinct => None,
+			ClaimShape::Rooted | ClaimShape::RootedBelow => {
+				let root = Self::shared(bytes);
+				Some(
+					(origin.consume().scope(&root, &crate::Prefixes::all()))
+						.expect("the stacked path is in scope")
+						.routes(),
+				)
+			}
+		};
 		let subscriber = Subscriber::new(SubscriberConfig {
 			runtime: crate::clock::Deadlines::new(kio::clock::Instant::now()),
 			session: crate::driver::Transport::new(local),
@@ -75,6 +98,7 @@ impl ClaimBench {
 			routed,
 			subscriber,
 			cursor,
+			rooted,
 			shape,
 			bytes,
 			live: VecDeque::new(),
@@ -83,6 +107,12 @@ impl ClaimBench {
 			_driver: driver,
 		};
 		this.pump();
+		if let ClaimShape::RootedBelow = shape {
+			// A claim at the stacked path's first segment, which covers it.
+			let above = Path::new(SHARED).expect("a valid path");
+			this.announce(above);
+			this.live.pop_back();
+		}
 		for _ in 0..claims {
 			this.start();
 		}
@@ -101,7 +131,11 @@ impl ClaimBench {
 	}
 
 	fn start(&mut self) {
-		let path = self.path(self.next);
+		self.announce(self.path(self.next));
+	}
+
+	/// Start a claim at `path` as the next Announce ID, live until churned.
+	fn announce(&mut self, path: Path) {
 		let start = Wire::Start {
 			suffix: PathRef::literal(path),
 			identity: Identity::random(),
@@ -125,13 +159,21 @@ impl ClaimBench {
 	/// The path of claim `n`: about `bytes` bytes, in segments of at most 160, so the longest
 	/// path stays within the depth limit.
 	fn path(&self, n: u64) -> Path {
-		let head = match self.shape {
-			ClaimShape::Shared => "claims".to_string(),
-			ClaimShape::Distinct => format!("claim{n}"),
-		};
-		let mut path = head;
-		while path.len() + 1 < self.bytes {
-			let room = (self.bytes - path.len() - 1).min(160);
+		match self.shape {
+			ClaimShape::Distinct => Self::padded(format!("claim{n}"), self.bytes),
+			ClaimShape::Shared | ClaimShape::Rooted | ClaimShape::RootedBelow => Self::shared(self.bytes),
+		}
+	}
+
+	/// The path stacked claims share.
+	fn shared(bytes: usize) -> Path {
+		Self::padded(SHARED.to_string(), bytes)
+	}
+
+	/// `head`, padded to about `bytes` bytes in segments of at most 160.
+	fn padded(mut path: String, bytes: usize) -> Path {
+		while path.len() + 1 < bytes {
+			let room = (bytes - path.len() - 1).min(160);
 			path.push('/');
 			path.extend(std::iter::repeat_n('x', room));
 		}
@@ -154,5 +196,8 @@ impl ClaimBench {
 			self.routed.output(&self.subscriber, output);
 		}
 		while self.cursor.try_next().is_some() {}
+		if let Some(rooted) = &mut self.rooted {
+			while rooted.try_next().is_some() {}
+		}
 	}
 }
