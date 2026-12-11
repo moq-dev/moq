@@ -21,7 +21,7 @@ Baseline (2026-12-10 audit of merge-queue runs `48681438527`, `48690105579`, `48
 
 Implementation steps:
 
-1. **Disable shared incremental unconditionally**: move `echo "MBX_SHARED_INCREMENTAL=false" >> "$GITHUB_ENV"` out of the hosted-only step in `.github/actions/rust-cache/action.yml` so both hosted and self-hosted runners export it before any `mbx`/Cargo call.
+1. **Disable shared incremental on self-hosted runners**: export `MBX_SHARED_INCREMENTAL=false` in the self-hosted path of `.github/actions/rust-cache/action.yml` before any `mbx`/Cargo call (hosted runners get it from `setup-mbx`).
 2. **Preserve persistent caches across queue checkouts**: in `.github/workflows/queue-build.yml`, set `clean: false` on `actions/checkout` and add an explicit cleanup step (`git clean -ffdx` with `-e` exclusions for `node_modules/`, `js/*/dist/`, `.fallow/`, `.venv/`, `kt/.gradle/`, `c/moq/build/`, `cpp/moq/build/`, `demo/carla/bridge/target/`, and `target/`, while still removing stale untracked source/generated files and respecting `sh/js/install.py`'s fingerprint invalidation). Verify clean behavior when tracked files or lockfiles change.
 3. **Canonicalize workspace test feature keys**: ensure `sh/rs/select.sh`'s `test` build activates a stable, canonical feature set for any workspace crate in the compiled dependency graph (so building `-p moq-transcode -p moq-cli` compiles `moq-net`, `moq-mux`, `moq-relay`, `moq-tokio`, `moq-video`, and `moq-audio` with the exact same feature set as a full-workspace test build and hits `mbx` directly). Keep `just rs no-async` / `media-defaults` / `net-fuzz` isolated as before.
 4. **Eliminate duplicate passes**:
