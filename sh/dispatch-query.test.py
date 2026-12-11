@@ -169,6 +169,25 @@ class QueryTests(unittest.TestCase):
                 self.assertFalse(any(call.startswith("pinned quest test --only js-") for call in calls), calls)
                 (self.repo / path).unlink()
 
+    def test_host_toolchains_run_modules_without_quest(self):
+        # quest test needs the dev shell's quest and Nix; a host toolchain runs each module's own command.
+        self.change("js/net/src/index.ts")
+        self.change("go/example.go")
+        self.stub_ci()
+        self.env.pop("IN_MOQ_DEV_SHELL")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, ALLOW_HOST_TOOLCHAIN="1"),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertFalse(any(call.startswith("pinned quest test") for call in calls), calls)
+        self.assertTrue(any(call.startswith("js check-changed ") for call in calls), calls)
+        self.assertIn("go check", calls)
+
     def test_rust_cache_follows_modules_that_compile_rust(self):
         for path, rust in (
             ("rs/moq-net/src/lib.rs", True),

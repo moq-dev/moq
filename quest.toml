@@ -225,6 +225,7 @@ run = "sh/ls-files.sh justfile '*/justfile' | xargs -0 -r -n1 just --fmt --check
 [tests.tooling]
 tier = "pr"
 paths = [
+    "quest.toml",
     "sh/",
     "bench/",
     "test/smoke/",

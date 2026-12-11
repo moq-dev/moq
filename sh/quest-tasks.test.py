@@ -62,32 +62,45 @@ class QuestTasksTest(unittest.TestCase):
         ).stdout.splitlines()
         self.packages = json.loads((ROOT / "package.json").read_text())["workspaces"]
 
-    def uncovered(self, task, scope):
+    def covers(self, task, path):
+        """Whether the task's digest reads the path: a file its globs name, or one in a JS package it runs."""
         test = self.tests[task]
-        if "paths" not in test:
-            return []
-        globs = [pattern(g) for g in test["paths"] + test.get("inputs", []) + self.repo.get("invalidate_all", [])]
-        owned = self.packages if test.get("workspace") == "js" else []
-        excluded = {p for name in test.get("exclude_units", []) for p in self.packages if self.package_name(p) == name}
+        if "paths" not in test and "workspace" not in test:
+            return True
+        globs = test.get("paths", []) + test.get("inputs", []) + self.repo.get("invalidate_all", [])
+        if any(pattern(glob).fullmatch(path) for glob in globs):
+            return True
+        return test.get("workspace") == "js" and self.owner(path) not in (None, *test.get("exclude_units", []))
+
+    def owner(self, path):
+        """The name of the innermost JS package holding the path, if any."""
+        directories = [p for p in self.packages if path.startswith(p + "/")]
+        if not directories:
+            return None
+        return json.loads((ROOT / max(directories, key=len) / "package.json").read_text())["name"]
+
+    def left_out(self, task, path):
+        """Whether the path lies in a JS package the task excludes, which another task reads."""
+        return self.owner(path) in self.tests[task].get("exclude_units", [])
+
+    def uncovered(self, tasks, scope, skip=lambda task, path: False):
         return [
             path
             for path in self.files
             if any(re.search(s, path) for s in scope)
             # flake.nix and flake.lock reach every task through the dev shell's derivation.
             and path not in ("flake.nix", "flake.lock")
-            and not any(path.startswith(p + "/") and p not in excluded for p in owned)
-            and not any(g.fullmatch(path) for g in globs)
+            and not any(skip(task, path) or self.covers(task, path) for task in tasks)
         ]
-
-    def package_name(self, directory):
-        return json.loads((ROOT / directory / "package.json").read_text())["name"]
 
     def test_each_task_reads_what_selects_its_module(self):
         for module, scope in scopes().items():
             for task in MODULES[module]:
                 with self.subTest(module=module, task=task):
                     self.assertIn(task, self.tests)
-                    self.assertEqual(self.uncovered(task, scope), [])
+                    self.assertEqual(self.uncovered([task], scope, self.left_out), [])
+                with self.subTest(module=module):
+                    self.assertEqual(self.uncovered(MODULES[module], scope), [])
 
     def test_every_task_has_a_module(self):
         self.assertEqual(set(self.tests), {task for tasks in MODULES.values() for task in tasks})
@@ -95,7 +108,10 @@ class QuestTasksTest(unittest.TestCase):
     def test_a_missing_path_is_caught(self):
         # The check itself: dropping go/ from the go task leaves its files uncovered.
         self.tests["go"] = dict(self.tests["go"], paths=[p for p in self.tests["go"]["paths"] if p != "go/"])
-        self.assertTrue(any(path.startswith("go/") for path in self.uncovered("go", scopes()["go"])))
+        self.assertTrue(any(path.startswith("go/") for path in self.uncovered(["go"], scopes()["go"])))
+        # And for a JS task, dropping an input no package owns.
+        self.tests["js-check"] = dict(self.tests["js-check"], inputs=["package.json"])
+        self.assertIn("test/tsconfig.json", self.uncovered(["js-check"], scopes()["js"]))
 
     def test_patterns(self):
         self.assertTrue(pattern("rs/**/*.json").fullmatch("rs/a/b/c.json"))

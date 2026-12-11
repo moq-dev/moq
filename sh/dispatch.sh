@@ -10,9 +10,9 @@
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
 # A local run skips a `memo` module's phase that last passed in this worktree
-# on the same inputs, and runs the modules quest.toml declares as its tasks,
-# which skip one that passed on this host on the same inputs; CHECK_RERUN=1
-# runs them anyway. GitHub Actions never skips one.
+# on the same inputs, and in the dev shell runs the modules quest.toml declares
+# as its tasks, which skip one that passed on this host on the same inputs;
+# CHECK_RERUN=1 runs them anyway. GitHub Actions never skips one.
 set -euo pipefail
 
 # The environment as the caller passed it, for the memo below. Taken first: the
@@ -277,7 +277,7 @@ module gh '' \
 # picks for it; Nightly's full gate runs them all whatever changed. Locally,
 # a run of every test is quest.toml's tooling task, and a diff's own picks,
 # which depend on the diff rather than on files a task can name, are a memo.
-module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+module tooling '^(quest\.toml$|sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
@@ -482,11 +482,12 @@ files() {
 }
 
 # Whether a module's quest.toml task runs through `quest test`, which skips it
-# while its inputs match a pass this user recorded on this host. GitHub Actions
-# runs each module's own command instead, so the merge queue checks everything
-# it selects, as it does for a memo module.
+# while its inputs match a pass this user recorded on this host: in the dev
+# shell, which pins the quest and Nix it needs. GitHub Actions runs each
+# module's own command instead, so the merge queue checks everything it
+# selects, as it does for a memo module, and so does a host toolchain.
 cached() {
-    ! github
+    [[ -n "${IN_MOQ_DEV_SHELL:-}" ]] && ! github
 }
 
 # Run quest.toml's tasks over the same diff, or every unit under --all.

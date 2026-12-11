@@ -49,7 +49,7 @@ local Nix builder cannot create user namespaces, `just check` reports the flake
 module as skipped; `just ci` still requires the full flake check.
 [sh/dispatch.sh](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh)
 contains the module selection, with package selection delegated to the
-language runners. Outside GitHub Actions, the JS packages, the Go, C, and C++
+language runners. In the dev shell, outside GitHub Actions, the JS packages, the Go, C, and C++
 bindings, and the repository lints over every file run as the tasks
 [quest.toml](https://github.com/moq-dev/moq/blob/main/quest.toml) declares,
 through `quest test`, which skips a task or JS package whose inputs match a pass
