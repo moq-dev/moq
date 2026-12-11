@@ -163,7 +163,7 @@ impl Writer<'_> {
 						return Err(Error::Duplicate);
 					}
 					let arriving = holding.clone();
-					state.holds.entry(info.start).or_default().push(arriving.clone());
+					state.copies.holds.entry(info.start).or_default().push(arriving.clone());
 					let hold = Hold {
 						arriving,
 						track: self.0.downgrade(),
@@ -200,7 +200,7 @@ impl Writer<'_> {
 			adopted
 		};
 		state.cap(&group.handle())?;
-		state.commit_group(&group.handle());
+		state.commit_group(&group.handle(), state::Placement::Publish);
 		Ok(Some((Received::Group(group), adopted)))
 	}
 
@@ -360,7 +360,13 @@ pub(super) fn open_with(mut group: group::Producer, frame: frame::Frame) -> Resu
 }
 
 /// A producer for a track, used to create new groups.
+///
+/// Clones share the track. [`Self::finish`] ends it cleanly; the last clone dropping
+/// unfinished ends it too, which its readers see as [`Error::Dropped`] (or
+/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) once its broadcast closed), and
+/// a track served on request may be renewed under the same name.
 #[derive(Clone)]
+#[must_use = "dropping the last unfinished track producer ends its readers with `Dropped`; call `finish()` when done"]
 pub struct Producer {
 	pub(super) name: Arc<str>,
 	pub(super) info: Info,
@@ -456,12 +462,6 @@ impl Producer {
 		&self.info
 	}
 
-	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes:
-	/// refused before the group exists, so a refused frame leaves no group behind.
-	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
-		self.writer().first_frame(timestamp, size)
-	}
-
 	/// The group creation this producer shares with its [`Requests`].
 	pub(super) fn writer(&self) -> Writer<'_> {
 		Writer(&self.state, None)
@@ -522,31 +522,41 @@ impl Producer {
 	/// forward, as its media time does, or uses a new track name or identity. Reusing a start
 	/// only corrupts this broadcast for its readers.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
-		let group = self.append_key(frame.timestamp.value())?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64)?;
+		frame.timestamp = timestamp;
 		open_with(group, frame)
 	}
 
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
 	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
 	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let timestamp = self.first_frame(frame.timestamp, frame.size)?;
-		let group = self.append_key(timestamp.value())?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.size)?;
 		// It ends the group itself when it refuses the frame.
 		group.create_frame(frame::Info { timestamp, ..frame })
+	}
+
+	/// Validate the first frame and reserve its group with one track lock.
+	fn append_first(&self, timestamp: Timestamp, size: u64) -> Result<(group::Producer, Timestamp)> {
+		if size > group::MAX_CACHE_BYTES {
+			return Err(Error::Stream(StreamError::FrameTooLarge));
+		}
+		let state = self.modify()?;
+		let timestamp = self.info.rescale(timestamp)?;
+		let group = self.append_locked(state, timestamp.value())?;
+		Ok((group, timestamp))
 	}
 
 	/// [`Self::append_group`] with no frame yet, as a received GROUP header opens it: for tests
 	/// that write its frames themselves.
 	#[cfg(test)]
 	pub(crate) fn append_empty(&self, start: Timestamp) -> Result<group::Producer> {
-		let start = self.modify()?.info.as_ref().unwrap().rescale(start)?.value();
-		self.append_key(start)
+		let state = self.modify()?;
+		let start = self.info.rescale(start)?.value();
+		self.append_locked(state, start)
 	}
 
 	/// The next group at `start`, the group's key in the track's timescale, with no frame yet.
-	pub(super) fn append_key(&self, start: u64) -> Result<group::Producer> {
-		let mut state = self.modify()?;
+	fn append_locked(&self, mut state: kio::Mut<'_, TrackState>, start: u64) -> Result<group::Producer> {
 		// Reserved, so every group fits an exclusive range.
 		if start == u64::MAX {
 			return Err(coding::BoundsExceeded.into());
@@ -563,15 +573,13 @@ impl Producer {
 			return Err(Error::Skipped);
 		}
 		// Below the head an append settled: the producer said it will not go back.
-		if state.appended.is_some_and(|head| start < head) {
+		if state.production.appended.is_some_and(|head| start < head) {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 
-		let track = state.info.clone().unwrap();
-
-		let group = state.new_group(group::Info { start }, track, true);
+		let group = state.new_group(group::Info { start }, self.info.clone(), true);
 		state.cap(&group.handle())?;
-		state.commit_group(&group.handle());
+		state.commit_group(&group.handle(), state::Placement::Append);
 		state.appended(start);
 		let deferred = state.deferred();
 		drop(state);
@@ -580,12 +588,18 @@ impl Producer {
 		Ok(group)
 	}
 
+	#[cfg(all(test, feature = "async"))]
+	pub(super) fn append_key(&self, start: u64) -> Result<group::Producer> {
+		self.append_locked(self.modify()?, start)
+	}
+
 	/// [`Self::append_empty`] one past every group this track holds, or at 0 on an empty
 	/// track: for tests that count groups rather than time them.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn append_next(&self) -> Result<group::Producer> {
-		let start = self.modify()?.next_key();
-		self.append_key(start)
+		let state = self.modify()?;
+		let start = state.next_key();
+		self.append_locked(state, start)
 	}
 
 	/// Append a group holding only `frame`, whose timestamp is where the group starts.
@@ -667,7 +681,7 @@ impl Producer {
 	pub fn finish_at(&mut self, end: Position) -> Result<()> {
 		let mut state = self.modify()?;
 		// A received copy's readers wait out a grace for groups still in flight below its end.
-		let tail = match state.anchors.received() {
+		let tail = match state.upstream.anchors.received() {
 			true => TailState::Pending(state.cache.pool().now_wall()),
 			false => TailState::Local,
 		};
@@ -746,10 +760,10 @@ impl Producer {
 
 	pub(super) fn received_from(&self, moq_transport: bool) {
 		if let Ok(mut state) = self.modify() {
-			state.moq_transport_upstream = moq_transport;
-			if state.anchors == Anchors::Local {
-				state.anchors = Anchors::Refused;
-				state.placing += 1;
+			state.upstream.moq_transport = moq_transport;
+			if state.upstream.anchors == Anchors::Local {
+				state.upstream.anchors = Anchors::Refused;
+				state.upstream.placing += 1;
 			}
 		}
 	}
@@ -760,8 +774,8 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn anchored(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.anchors = Anchors::Wire;
-			state.placing += 1;
+			state.upstream.anchors = Anchors::Wire;
+			state.upstream.placing += 1;
 		}
 	}
 
@@ -770,8 +784,8 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn answers_joins(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.answers_joins = true;
-			state.placing += 1;
+			state.upstream.answers_joins = true;
+			state.upstream.placing += 1;
 		}
 	}
 
@@ -781,8 +795,8 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn proven(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.proven = true;
-			state.arrivals.prove();
+			state.upstream.proven = true;
+			state.production.arrivals.prove();
 		}
 	}
 
@@ -792,7 +806,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn await_edge(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.edge = EdgeSource::Answer { answered: false };
+			state.upstream.edge = EdgeSource::Answer { answered: false };
 		}
 	}
 
@@ -801,7 +815,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn edge_from_groups(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.edge = EdgeSource::FirstGroup { shown: false };
+			state.upstream.edge = EdgeSource::FirstGroup { shown: false };
 		}
 	}
 
@@ -810,9 +824,9 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn answer_edge(&self) {
 		if let Ok(mut state) = self.modify()
-			&& state.edge == (EdgeSource::Answer { answered: false })
+			&& state.upstream.edge == (EdgeSource::Answer { answered: false })
 		{
-			state.edge = EdgeSource::Answer { answered: true };
+			state.upstream.edge = EdgeSource::Answer { answered: true };
 		}
 	}
 
@@ -821,7 +835,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn fills_from_start(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.fills_from_start = true;
+			state.upstream.fills_from_start = true;
 		}
 	}
 
@@ -842,10 +856,10 @@ impl Producer {
 			held.past |= start.is_none_or(|start| start > time);
 		}
 		if let Ok(mut state) = self.modify()
-			&& state.time_starts != merged
+			&& state.upstream.time_starts != merged
 		{
-			state.time_starts = merged;
-			state.placing += 1;
+			state.upstream.time_starts = merged;
+			state.upstream.placing += 1;
 		}
 	}
 
@@ -860,7 +874,7 @@ impl Producer {
 		wakes.wake();
 		// Recorded first, so a reader woken here finds it.
 		if let Ok(mut state) = self.modify() {
-			state.placing += 1;
+			state.upstream.placing += 1;
 		}
 	}
 
@@ -884,10 +898,11 @@ impl Producer {
 			return tick;
 		};
 		state
+			.upstream
 			.join_answers
 			.insert((min, end), JoinAnswer { start, budget, tick });
 		// A reader's join waiting on the upstream's answer places now.
-		state.placing += 1;
+		state.upstream.placing += 1;
 		tick
 	}
 
@@ -895,12 +910,12 @@ impl Producer {
 	/// reader waits on them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn retain_joins(&self, keep: impl Fn(Option<Duration>, Option<u64>) -> bool) {
-		let stale = |state: &TrackState| state.join_answers.keys().any(|&(min, end)| !keep(min, end));
+		let stale = |state: &TrackState| state.upstream.join_answers.keys().any(|&(min, end)| !keep(min, end));
 		if !stale(&self.state.read()) {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.join_answers.retain(|&(min, end), _| keep(min, end));
+			state.upstream.join_answers.retain(|&(min, end), _| keep(min, end));
 		}
 	}
 
@@ -909,8 +924,8 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn starts_at_keys(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.starts_at_keys = true;
-			state.placing += 1;
+			state.upstream.starts_at_keys = true;
+			state.upstream.placing += 1;
 		}
 	}
 
@@ -1054,12 +1069,12 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn set_fed(&self, fed: Fed) {
 		// Unchanged wakes nobody: every write wakes the readers.
-		if self.state.read().fed == fed {
+		if self.state.read().upstream.fed == fed {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.fed = fed;
-			state.fed_revision += 1;
+			state.upstream.fed = fed;
+			state.upstream.fed_revision += 1;
 		}
 	}
 
@@ -1100,7 +1115,7 @@ impl Producer {
 	/// kept however far the cache has moved past it: every group below it is history there.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reported_group(&self) -> Option<u64> {
-		self.state.read().object_edge.map(|((group, _), _)| group)
+		self.state.read().upstream.object_edge.map(|((group, _), _)| group)
 	}
 
 	/// The live feed's route answered that it reaches `group`: a live join measures from it,
@@ -1111,13 +1126,13 @@ impl Producer {
 		if let Feed::Live {
 			first: Some(_),
 			edge: Some(edge),
-		} = self.state.read().feed
+		} = self.state.read().upstream.feed
 			&& edge >= group
 		{
 			return;
 		}
 		if let Ok(mut state) = self.modify()
-			&& let Feed::Live { first, edge } = &mut state.feed
+			&& let Feed::Live { first, edge } = &mut state.upstream.feed
 		{
 			*edge = (*edge).max(Some(group));
 			first.get_or_insert(group);
@@ -1128,11 +1143,17 @@ impl Producer {
 	/// reaches the wire: that upstream may judge a group too old under it from then on.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn judge_under(&self, budget: Duration) {
-		if self.state.read().judging.is_some_and(|judging| judging <= budget) {
+		if self
+			.state
+			.read()
+			.upstream
+			.judging
+			.is_some_and(|judging| judging <= budget)
+		{
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.judging = Some(state.judging.map_or(budget, |judging| judging.min(budget)));
+			state.upstream.judging = Some(state.upstream.judging.map_or(budget, |judging| judging.min(budget)));
 		}
 	}
 
@@ -1152,7 +1173,7 @@ impl Producer {
 			let edge = state.object_edge().max(Some((group, object)));
 			state.cache.advance_largest(Position::group(group));
 			let mark = state.cache.largest().unwrap_or(Position::group(group));
-			state.object_edge = edge.map(|edge| (edge, mark));
+			state.upstream.object_edge = edge.map(|edge| (edge, mark));
 		}
 	}
 
@@ -1167,7 +1188,7 @@ impl Producer {
 	/// Whether readers may take from the cache; see [`Self::set_idle`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn is_live(&self) -> bool {
-		self.state.read().feed.is_live()
+		self.state.read().upstream.feed.is_live()
 	}
 
 	/// While idle, the newest group cached when the track went idle: a route asked from
@@ -1175,7 +1196,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn idle_newest(&self) -> Option<u64> {
 		let state = self.state.read();
-		match state.feed {
+		match state.upstream.feed {
 			Feed::Idle { newest, .. } => newest,
 			_ => None,
 		}
@@ -1215,7 +1236,7 @@ impl Producer {
 	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn forget_lost(&self) {
 		let mut state = self.modify().unwrap();
-		while state.lost.forget_oldest() {}
+		while state.eviction.lost.forget_oldest() {}
 		state.bill_lost();
 	}
 
@@ -2695,7 +2716,7 @@ impl ArrivalRead<'_> {
 	/// Gaps that can expire held fetches, including the gap before the first arrival.
 	// Only the session's held-fetch deadline index needs all live gaps.
 	pub(crate) fn folds(&self) -> impl Iterator<Item = (ops::Range<u64>, crate::clock::Instant)> + '_ {
-		self.state.arrivals.folds(self.grace)
+		self.state.production.arrivals.folds(self.grace)
 	}
 
 	/// Judge one live group and register only for its own arrival or terminal bound: the
@@ -2725,7 +2746,7 @@ impl ArrivalRead<'_> {
 			}
 		};
 		let closed = self.state.is_closed();
-		let start = state.start.key().unwrap_or(0);
+		let start = state.upstream.start.key().unwrap_or(0);
 		let fin = state.final_key().unwrap_or(u64::MAX);
 		for hole in miss::holes(state, groups) {
 			if closed {
@@ -2734,13 +2755,19 @@ impl ArrivalRead<'_> {
 			}
 			give_up(hole.start..hole.end.min(start));
 			give_up(hole.start.max(fin)..hole.end);
-			for (dropped, _) in state.drops.overlapping(&hole) {
+			for (dropped, _) in state.drops.map.overlapping(&hole) {
 				give_up(dropped.start.max(hole.start)..dropped.end.min(hole.end));
 			}
 			// Every group of a gap folds at once: its grace runs from the run above it.
-			let folded = |gap: u64| state.arrivals.folds_at(gap, self.grace).is_some_and(|at| at <= now);
+			let folded = |gap: u64| {
+				state
+					.production
+					.arrivals
+					.folds_at(gap, self.grace)
+					.is_some_and(|at| at <= now)
+			};
 			let mut from = hole.start;
-			for arrived in state.arrivals.accounted(hole.clone()) {
+			for arrived in state.production.arrivals.accounted(hole.clone()) {
 				if from < arrived.start && folded(from) {
 					give_up(from..arrived.start);
 				}

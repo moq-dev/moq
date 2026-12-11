@@ -118,6 +118,8 @@ fn pair_with(
 	let mut config = client_config();
 	config.transport.congestion = Arc::new(recorder.clone());
 	config.transport.receive_timestamps = timestamps.and_then(NonZeroU32::new);
+	// Multipath refuses a client's receive timestamps until per-path ones land
+	one_path(&mut config.transport);
 	config.transport.ack_frequency = ack_threshold.map(|threshold| transport::ack_frequency::Config {
 		ack_eliciting_threshold: threshold.into(),
 		max_ack_delay: Some(Duration::from_millis(25)),

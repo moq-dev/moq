@@ -18,7 +18,9 @@ Decided 2026-11-12 (maintainer, `/quest-import` of
 [Per-stream and per-datagram deadlines](/quest/m4/quic-deadline.md) in m4
 (rejected: recovery only; nothing on QUIC until the order fix is measured).
 `quic-careful-resume` stays deleted until a redial's ramp is measured; the
-issue reasons it but has not isolated it.
+issue reasons it but has not isolated it. (Superseded 2026-12-08, maintainer,
+`/quest-plan`: re-opened in `/quest/0.24/quic-careful-resume.md` with a
+measure-first redial-ramp precondition.)
 
 Verified in `kuic`'s connection code:
 

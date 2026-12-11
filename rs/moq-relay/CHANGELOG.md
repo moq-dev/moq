@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An embedder that accepts sessions on a transport of its own builds the request with `Auth::request(Transport::Embedded, ..)` and sets `identity` to the peer that transport verified; `Auth::admit` hands both to the auth server or an in-process `Admission` unchanged. `Accepted::with_identity` reports one for a session handed to `Connection::accepted`, and `GET /sessions` lists and filters on it once the connection is built with `with_sessions(relay.sessions().clone())`; `Connection::accepted` does not register a session otherwise.
 - A connection lease revoked with `Reason::Reconnect` drains its session as a shutdown does, with a GOAWAY back to this relay, while the relay keeps running: the session keeps its grant until the client leaves or the deadline passes, `drain_timeout` from the revocation or the deadline of a shutdown already under way. An in-band credential revoked with it is withdrawn like any other unless it is the last one holding the session, which drains the same way; a shutdown starting mid-drain counts the session in its `Drained` summary. Otherwise `connection::supervise` aborts the session for every other reason.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.19...moq-relay-v0.22.0) - 2026-12-06
+
+### Added
+
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
 - QUIC and WebTransport sessions on the tokio and io_uring listeners enforce a grant's bitrate caps: a `publish` cap paces what the relay receives and a `subscribe` cap what it sends. Unions take the highest cap and an uncapped grant lifts it; a re-checked cap reaches the live session. WebSocket and HTTP refuse a capped grant at connect, in band, and at revalidation. Every QUIC session starts with only the SETUP's flow-control credit, opened once admitted.
 
@@ -19,7 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] Auth token roles hold path patterns directly, matching release; a capped role is enforced or refused, never dropped.
 - [**breaking**] A grant with a field the relay does not know refuses the session, and one it cannot read or accept closes it for good as `Unauthorized`, logged as the auth server's fault. Requests carry `relay`. `auth::Token` holds an `Access` per role and a `link` in place of `peer` and `upstream`.
 - [**breaking**] `Cluster::new` returns `(Cluster, Driver)` instead of spawning the origin driver and cache governor, and `Started::run` polls every peer dial, the `--cluster-api-url` reconciler, and LAN discovery on its own task ([#7626](https://github.com/moq-dev/moq/pull/7626)).
-
 - Auth requests distinguish `webtransport` from native `quic`. Upgrade auth servers before relays: older servers reject the new value. Rust and JavaScript auth parsers now map future transport names to `unknown`.
 - `listen.timeout` bounds auth admission as part of the handshake, replacing the fixed ten-second admission timeout, so an auth server answering `connect` late is admitted within the deadline and `"0"` waits through admission too. HTTP reads bound admission by the web listener's timeout. `Auth::admit` and `Cluster::admit` no longer time out on their own; the caller owns the deadline. In-band token verification keeps its ten-second bound.
 

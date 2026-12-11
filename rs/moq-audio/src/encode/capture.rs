@@ -1492,26 +1492,34 @@ mod tests {
 				for index in 0..5 {
 					push(&samples, &mut observer, epoch, ms(2_000 + index * 20), 0.25).await;
 				}
+				// The mute publishes the codec's lookahead as a tail bounded by its own end, then marks
+				// the break.
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 200_000));
 				let (ends, frame) = next_frame(&mut track).await;
 				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 2_000_000));
 
-				let (mut before, mut after, mut ends) = (Vec::new(), Vec::new(), 0);
-				while after.is_empty() {
+				// Everything captured before the mute is heard, its tail included, and nothing during it.
+				let (mut before, mut heard, mut ends) = (Vec::new(), 0, 0);
+				let resumed = loop {
 					match player.read().await.unwrap().expect("the track goes on") {
 						crate::decode::Read::Frame(frame) => {
 							let at = frame.timestamp.as_micros().unwrap();
-							match ends {
-								0 => before.push(at),
-								_ => after.push(at),
+							if at >= 2_000_000 {
+								break at;
 							}
+							before.push(at);
+							heard += crate::Format::F32.as_interleaved_f32(&frame.data, 2).unwrap().len() / 2;
 						}
 						crate::decode::Read::End { .. } => ends += 1,
 						crate::decode::Read::Gap { .. } => panic!("a mute read as loss"),
 					}
-				}
-				assert_eq!(ends, 1);
+				};
+				// The tail's own end, then the mute's.
+				assert_eq!(ends, 2);
 				assert!(before.iter().all(|at| *at < 200_000), "{before:?}");
-				assert_eq!(after[0], 2_000_000);
+				assert_eq!(heard, player.sample_rate() as usize / 10);
+				assert_eq!(resumed, 2_000_000);
 
 				encode_task.abort();
 				assert!(encode_task.await.unwrap_err().is_cancelled());
@@ -1522,8 +1530,8 @@ mod tests {
 	}
 
 	/// The mute on a real microphone: the track reads an end soon after the mute, carries none of
-	/// the muted audio, and resumes after the unmute. Real time, since the device captures on its
-	/// own clock.
+	/// the muted audio (only the audio it held before the mute, flushed), and resumes after the
+	/// unmute. Real time, since the device captures on its own clock.
 	#[tokio::test]
 	#[ignore = "needs an input device; run by just rs audio-devices"]
 	async fn mutes_a_real_microphone() {
@@ -1551,19 +1559,33 @@ mod tests {
 					.expect("audio before the mute");
 				publication.set_muted(true);
 				let muted = now();
-				let ended = async {
-					loop {
-						match track.read().await.unwrap() {
-							Some(Read::End { end, .. }) => return end,
+				// The mute flushes the codec's lookahead as a tail, then marks the break with an end; the
+				// exact markers are pinned by `a_player_decodes_a_mute_as_an_end`. Read until the track
+				// goes quiet: nothing captured from the mute on is published, and the end comes promptly.
+				let slack = 100_000;
+				let quiet = async {
+					let mut ended = false;
+					while let Ok(read) = kio::clock::timeout(Duration::from_millis(500), track.read()).await {
+						match read.unwrap() {
+							Some(Read::End { end, .. }) => {
+								assert!(end.as_micros().unwrap() <= muted + slack, "the end lagged the mute");
+								ended = true;
+							}
+							Some(Read::Frame { frame, .. }) => {
+								let at = frame.timestamp.as_micros().unwrap();
+								assert!(
+									at <= muted + slack,
+									"muted audio was published: {at} us, muted at {muted} us"
+								);
+							}
 							Some(_) => {}
 							None => panic!("the track ended"),
 						}
 					}
+					assert!(ended, "no end after the mute");
 				};
-				let end = kio::clock::timeout(within, ended).await.expect("an end after the mute");
-				assert!(end.as_micros().unwrap() <= muted + 100_000, "the end lagged the mute");
+				kio::clock::timeout(within, quiet).await.expect("the track to go quiet");
 
-				kio::clock::sleep(Duration::from_millis(500)).await;
 				// Read first, so a buffer captured from the unmute on stamps at or after it.
 				let unmuted = now();
 				publication.set_muted(false);

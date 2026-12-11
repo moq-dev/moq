@@ -172,7 +172,7 @@ impl Minted {
 		let mut minted = self.0.lock();
 		let (identity, holders) = minted
 			.entry(path.clone())
-			.or_insert_with(|| (crate::Identity::minted(), 0));
+			.or_insert_with(|| (crate::identity::minted(), 0));
 		*holders += 1;
 		identity.clone()
 	}
@@ -697,10 +697,27 @@ impl Subscriber {
 		// loop detection.
 		let self_origin = crate::Hop::from(config.origin.node());
 		let draining = crate::goaway::Draining::new(config.going_away, config.session.liveness());
+		// TEMPORARY MIGRATION (lite-06 -> lite-07), delete once no pre-lite-07 relay joins
+		// a mesh: a pre-lite-07 link is priced at its declared or default cost rather than
+		// by RTT, so a route detouring through a pre-lite-07 relay undercuts RTT-priced
+		// lite-07 paths and pulls traffic through it. Ranking each link marked peer or
+		// upstream one step lower (non-positive priorities shift down, positive ones count
+		// as 0) puts any pure lite-07 path at the default rank first, since priority decides
+		// before cost and a path keeps its lowest link's, while a broadcast reachable only
+		// through that relay still bridges and the configured order among such links stays
+		// (only positives, and -127 with -128, collapse).
+		// A client publishing directly (`Link::Local`) keeps its rank.
+		let origin = match !config.version.has_routes() && config.origin.link() != origin::Link::Local {
+			true => {
+				let priority = config.origin.priority().value().min(0).saturating_sub(1);
+				config.origin.with_priority(origin::Priority::new(priority))
+			}
+			false => config.origin,
+		};
 		Self(Arc::new(Shared {
 			session: config.session,
 			runtime: config.runtime,
-			origin: config.origin,
+			origin,
 			recv_bandwidth: config.recv_bandwidth,
 			self_origin,
 			peer_node: config.peer_node,
@@ -1055,7 +1072,14 @@ impl Subscriber {
 	/// right before its end, and a fresh track's answer, first datagram and end can all share a
 	/// receive pass. A peer keeping the queue full delays its tracks' ends, holding nothing more.
 	fn end_datagrams(&self) {
-		let ends = std::mem::take(&mut *self.datagram_ends.lock());
+		let ends = {
+			let mut ends = self.datagram_ends.lock();
+			// Nothing queued: keep `applied`, whose drop would publish a close nobody awaits.
+			if ends.tracks.is_empty() && ends.shared.is_empty() && ends.subscribes.is_empty() {
+				return;
+			}
+			std::mem::take(&mut *ends)
+		};
 		for (id, producer) in ends.tracks {
 			self.datagrams.lock().remove(&id);
 			producer.finish();

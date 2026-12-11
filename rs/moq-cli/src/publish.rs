@@ -75,14 +75,17 @@ pub struct CaptureArgs {
 
 	/// Capture a whole display, by the id `moq devices` reports. Bare
 	/// `--display` captures the main display, or on Wayland opens the system
-	/// portal picker (requires the `pipewire` feature). Wayland accepts only
-	/// the XWayland `x11:` ids it lists.
+	/// portal picker (requires the `pipewire` feature), which a source picked
+	/// earlier skips until its grant in `$XDG_STATE_HOME/moq/portal/` is
+	/// deleted. Wayland accepts only the XWayland `x11:` ids it lists.
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
 	/// Capture a single window, by the id `moq devices` reports on macOS,
 	/// Windows, or X11. Bare `--window` opens the Linux system portal picker
-	/// (requires the `pipewire` feature); no window id is needed.
+	/// (requires the `pipewire` feature); no window id is needed. A window
+	/// picked earlier skips it until its grant in `$XDG_STATE_HOME/moq/portal/`
+	/// is deleted.
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
@@ -139,16 +142,20 @@ pub struct CaptureArgs {
 	pub microphone: Option<Option<String>>,
 
 	/// Capture the system (desktop) audio instead of a microphone: everything the
-	/// machine is playing, minus this process. macOS and Windows; macOS needs the
-	/// Screen Recording permission. It is encoded as music.
+	/// machine is playing. macOS and Windows leave out this process, and macOS
+	/// needs the Screen Recording permission. Linux records the default output's
+	/// monitor and needs the `pipewire` feature. It is encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub system_audio: bool,
 
 	/// Capture one application's audio instead of a microphone, by the id
-	/// `moq devices` reports (an executable's path, or a packaged app's id),
-	/// including the processes it started. Exactly one instance must be running.
-	/// When it exits, capture reopens like any device, so an app restarted within
-	/// the retry window is picked back up. Windows only. It is encoded as music.
+	/// `moq devices` reports (an executable's path, or a packaged app's or
+	/// Flatpak's id), including the processes it started. Windows needs exactly
+	/// one copy running; Linux mixes every running copy and ends when the last
+	/// exits (all Wine programs share one id there). When it exits, capture
+	/// reopens like any device, so an app restarted within the retry window is
+	/// picked back up. Windows, and Linux with the `pipewire` feature. It is
+	/// encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub app_audio: Option<String>,
 
@@ -210,7 +217,7 @@ impl PublishDecoder {
 	/// accumulating buffer.
 	///
 	/// A TS import whose source changed returns the change before reading on; see
-	/// [`ts::Republish::decode`].
+	/// [`ts::Republish::decode_at`].
 	fn decode_chunk(&mut self, chunk: &[u8]) -> anyhow::Result<Option<ts::Republished>> {
 		match self {
 			Self::H264 { split, import } => {
@@ -219,8 +226,8 @@ impl PublishDecoder {
 			}
 			Self::Fmp4(d) => d.decode(chunk)?,
 			Self::Mp4(d) => d.decode(chunk)?,
-			Self::Ts(d) => return d.decode(chunk).map_err(suggest_program),
-			Self::TsPrograms(d) => d.decode(chunk)?,
+			Self::Ts(d) => return d.decode_at(chunk, None).map_err(suggest_program),
+			Self::TsPrograms(d) => d.decode_at(chunk, None)?,
 			Self::TsPassthrough(d) => d.decode(chunk)?,
 			Self::Flv(d) => d.decode(chunk)?,
 		}
@@ -334,6 +341,12 @@ impl PublishCatalog {
 	}
 }
 
+/// The system portal's stored grant, which only a Linux `pipewire` build has.
+#[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
+type Grant = crate::portal::Grant;
+#[cfg(all(feature = "capture", not(all(target_os = "linux", feature = "pipewire"))))]
+type Grant = std::convert::Infallible;
+
 #[cfg_attr(
 	feature = "capture",
 	expect(
@@ -356,6 +369,8 @@ enum Source {
 		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		video: Option<moq_video::encode::Capture>,
+		/// Stores the system portal's grant for the next run, when video comes from its picker.
+		grant: Option<Grant>,
 		audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
 		/// Withholds the catalog until [`Publish::run`] starts the encoders, so the `stats` and
 		/// `echo` sections set before then ride the first catalog rather than an empty one.
@@ -579,6 +594,18 @@ impl Publish {
 		} else {
 			Some(args.video_capture(bandwidth.clone())?)
 		};
+		// A portal source restores the grant an earlier run stored, and stores the next.
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		let (video, grant) = match (args.portal(), video) {
+			(Some(kind), Some(mut video)) => {
+				let grant = crate::portal::Grant::new(kind);
+				video.capture.source = moq_video::capture::Source::Portal(grant.selection());
+				(Some(video), Some(grant))
+			}
+			(_, video) => (video, None),
+		};
+		#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+		let grant = None;
 		let audio = (args.audio != Mode::Off).then(|| args.audio_capture(bandwidth));
 		anyhow::ensure!(video.is_some() || audio.is_some(), "nothing to capture");
 
@@ -588,6 +615,7 @@ impl Publish {
 				gate: catalog.reserve(),
 				catalog,
 				video,
+				grant,
 				audio,
 			},
 			broadcast: Some(broadcast),
@@ -699,9 +727,10 @@ impl Publish {
 				broadcast,
 				catalog,
 				video,
+				grant,
 				audio,
 				gate,
-			} => crate::boxed(|| capture(broadcast, catalog, video, audio, gate, self.report)).await,
+			} => crate::boxed(|| capture(broadcast, catalog, (video, grant), audio, gate, self.report)).await,
 		}
 	}
 }
@@ -712,7 +741,7 @@ impl Publish {
 async fn capture(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
-	video: Option<moq_video::encode::Capture>,
+	(video, grant): (Option<moq_video::encode::Capture>, Option<Grant>),
 	audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
 	gate: moq_mux::catalog::Reserved,
 	mut report: Option<crate::report::Stats>,
@@ -734,7 +763,15 @@ async fn capture(
 			match video {
 				Some(options) => {
 					let (_publication, driver) = moq_video::encode::publish_capture(broadcast, catalog, options)?;
-					crate::boxed(|| driver.run()).await.map_err(anyhow::Error::from)
+					let run = crate::boxed(|| driver.run());
+					let result = match grant {
+						#[cfg(all(target_os = "linux", feature = "pipewire"))]
+						Some(grant) => grant.keep(run).await,
+						#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+						Some(never) => match never {},
+						None => run.await,
+					};
+					result.map_err(anyhow::Error::from)
 				}
 				None => Ok(()),
 			}
@@ -1218,37 +1255,42 @@ impl CaptureArgs {
 	fn video_source(&self) -> anyhow::Result<moq_video::capture::Source> {
 		use moq_video::capture::Source;
 
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		if let Some(kind) = self.portal() {
+			return Ok(Source::Portal(moq_video::capture::portal::Selection::new(kind)));
+		}
+
 		Ok(if let Some(id) = &self.window {
 			match id {
 				Some(id) => Source::Window(id.clone()),
-				None => {
-					#[cfg(all(target_os = "linux", feature = "pipewire"))]
-					{
-						use moq_video::capture::portal::{Kind, Selection};
-						Source::Portal(Selection::new(Kind::Window))
-					}
-					#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-					anyhow::bail!(
-						"bare --window requires Linux with the pipewire feature; use --window <ID> from `moq devices`"
-					);
-				}
+				None => anyhow::bail!(
+					"bare --window requires Linux with the pipewire feature; use --window <ID> from `moq devices`"
+				),
 			}
 		} else if let Some(id) = &self.app {
 			Source::App(id.clone())
 		} else if let Some(id) = &self.display {
 			match id {
 				Some(id) => Source::Display(moq_video::capture::DisplaySelection::new(id.clone())),
-				// Wayland has no main display to name, so the system picker chooses the screen.
-				#[cfg(all(target_os = "linux", feature = "pipewire"))]
-				None if std::env::var_os("WAYLAND_DISPLAY").is_some() => {
-					use moq_video::capture::portal::{Kind, Selection};
-					Source::Portal(Selection::new(Kind::Screen))
-				}
 				None => Source::Display(moq_video::capture::DisplaySelection::default()),
 			}
 		} else {
 			Source::Camera(self.camera.clone().flatten())
 		})
+	}
+
+	/// The kind of source the system portal picks for these flags: bare
+	/// `--window`, or bare `--display` on Wayland, which has no main display to
+	/// name.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	fn portal(&self) -> Option<moq_video::capture::portal::Kind> {
+		use moq_video::capture::portal::Kind;
+
+		match (&self.window, &self.display) {
+			(Some(None), _) => Some(Kind::Window),
+			(None, Some(None)) if std::env::var_os("WAYLAND_DISPLAY").is_some() => Some(Kind::Screen),
+			_ => None,
+		}
 	}
 
 	fn video_config(&self) -> anyhow::Result<moq_video::capture::Config> {
@@ -1677,7 +1719,7 @@ pub(crate) mod tests {
 
 		// Add the real video/audio (moves `broadcast` into the importer).
 		let mut import = Import::new(broadcast.broadcast().clone(), reserved);
-		import.decode(&BytesMut::from(BBB)).unwrap();
+		import.decode_at(&BytesMut::from(BBB), None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		// `catalog`, the producers, and `import` stay alive: the exporter subscribes to
@@ -1791,7 +1833,7 @@ pub(crate) mod tests {
 		let config = moq_mux::catalog::Config::default().with_catalog(Catalog::<tscat::Ext>::default());
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve());
-		import.decode(&BytesMut::from(&output[..])).unwrap();
+		import.decode_at(&BytesMut::from(&output[..]), None).unwrap();
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
 
@@ -1996,26 +2038,26 @@ pub(crate) mod tests {
 				.with_publisher(origin.consume())
 				.connect(fixture.url.clone())
 				.await
-				.unwrap();
+				.unwrap_or_else(|err| panic!("{version}: connecting the publisher: {err}"));
 			let remote = moq_tokio::origin::spawn();
 			let _subscriber = client()
 				.with_subscriber(remote.clone())
 				.connect(fixture.url.clone())
 				.await
-				.unwrap();
+				.unwrap_or_else(|err| panic!("{version}: connecting the subscriber: {err}"));
 
 			// The catalog names the track once the lead opens its first group.
 			const WAIT: Duration = Duration::from_secs(10);
 			decoder.decode_chunk(lead).unwrap();
 			let consumer = kio::clock::timeout(WAIT, remote.consume().follow("pt.hang", None).unwrap().available())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the broadcast: {err}"))
 				.unwrap()
 				.unwrap();
 			let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&consumer).await.unwrap();
 			let catalog = kio::clock::timeout(WAIT, catalogs.next())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the catalog: {err}"))
 				.unwrap()
 				.expect("a catalog")
 				.value;
@@ -2031,7 +2073,7 @@ pub(crate) mod tests {
 				.unwrap();
 			let first = kio::clock::timeout(WAIT, recording.recv_group())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the first group: {err}"))
 				.unwrap();
 			decoder.decode_chunk(&second).unwrap();
 			let _decoder = decoder.finish().unwrap();

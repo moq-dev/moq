@@ -19,7 +19,3 @@ What already holds (fixed by swole's randomness and clock preload, 1 MiB launch 
 What remains: once [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) lands (it renames `.github/workflows/codspeed.yml` to `instructions.yml` and rewrites the same text), drop `--jobs 1` and its comment from the Instructions workflow, since counts no longer follow load, and the wall-clock and checkout-path caveats from `sh/rs/instructions.sh` and `bench/README.md` (including its advice to set a 32-character `CARGO_TARGET_DIR` to reproduce CI's counts), and point [batch-count](/quest/m3/landing-counts/batch-count.md)'s core-count step and [instructions-mbx-cache](/quest/m4/instructions-mbx-cache.md)'s description of this quest at the result. Re-check after that PR that a swole-harness bench, which counts once in-process, repeats the same way.
 
 Public API: none. Wire: none.
-
-## Waiting
-
-- moq-dev/moq: land [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) (moves every bench to swole's harness and renames the Instructions workflow); check that it is merged, since the remaining edits rewrite the same lines.

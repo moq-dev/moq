@@ -1721,8 +1721,7 @@ impl WireInner {
 		if last.closed {
 			return false;
 		};
-		// Refresh under `last`: a source's setters are plain stores, so two samplers refreshing
-		// unlocked could leave an older reading over a newer one and count the gap twice.
+		// Refresh under `last`, so the reading compared against it is this sampler's own.
 		self.counters.refresh();
 		let read = WIRE.map(|read| read(&self.counters));
 		if let Some(presence) = &current.presence {
@@ -2748,6 +2747,16 @@ impl Drop for Announce {
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
+	}
+}
+
+impl kixel_net::route::Stats for Session {
+	fn refuse_looped(&self, count: u64) {
+		self.refuse_routes(RouteRefusal::Looped, count);
+	}
+
+	fn route_changed(&self, rewritten: u64) {
+		Session::route_changed(self, rewritten);
 	}
 }
 

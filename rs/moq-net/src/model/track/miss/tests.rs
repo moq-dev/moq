@@ -323,7 +323,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 	track.drop_groups(2..3);
 	track.modify().unwrap().uncache(2);
 	let state = track.state.read();
-	assert!(state.drops.contains_key(&2));
+	assert!(state.drops.map.contains_key(&2));
 	assert!(!state.lookup.contains_key(&2));
 	misses.judge(
 		&state,
@@ -338,7 +338,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&waiter,
 	);
 	assert!(misses.refused.contains(&2));
-	let revision = state.arrivals.changes().revision();
+	let revision = state.production.arrivals.changes().revision();
 	drop(state);
 	track
 		.create_empty(crate::group::Info { start: 2 })
@@ -346,10 +346,10 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		.finish()
 		.unwrap();
 	let state = track.state.read();
-	assert!(state.drops.is_empty(), "recreation removed the last drop run");
-	assert!(state.arrivals.covers(2..3));
+	assert!(state.drops.map.is_empty(), "recreation removed the last drop run");
+	assert!(state.production.arrivals.covers(2..3));
 	assert!(
-		state.arrivals.changes().revision() > revision,
+		state.production.arrivals.changes().revision() > revision,
 		"the real incarnation invalidates its current run"
 	);
 	misses.judge(

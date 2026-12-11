@@ -8,56 +8,8 @@ use url::Url;
 use super::{Answer, Grant, Handle, Selector, State};
 use crate::{Error, Result};
 
-/// A credential to present when dialing, such as a JWT.
-///
-/// Its `Debug` shows only the length, so a dumped config never leaks it.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Token(String);
-
-impl Token {
-	/// The credential itself.
-	pub fn as_str(&self) -> &str {
-		&self.0
-	}
-}
-
-impl std::fmt::Debug for Token {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		write!(f, "Token(<{} bytes>)", self.0.len())
-	}
-}
-
-impl std::str::FromStr for Token {
-	type Err = EmptyToken;
-
-	fn from_str(token: &str) -> std::result::Result<Self, Self::Err> {
-		Self::try_from(token.to_string())
-	}
-}
-
-impl TryFrom<String> for Token {
-	type Error = EmptyToken;
-
-	fn try_from(token: String) -> std::result::Result<Self, Self::Error> {
-		match token.is_empty() {
-			true => Err(EmptyToken),
-			false => Ok(Self(token)),
-		}
-	}
-}
-
-impl From<Token> for String {
-	fn from(token: Token) -> Self {
-		token.0
-	}
-}
-
-/// An empty token, which presents no credential.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a token cannot be empty")]
-#[non_exhaustive]
-pub struct EmptyToken;
+#[doc(inline)]
+pub use kixel_net::auth::{EmptyToken, Token};
 
 /// The tokens a connection presents on every session it dials, and the peer's answer to them.
 ///
