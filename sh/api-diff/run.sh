@@ -262,7 +262,7 @@ js() {
         js_dirs[$name]=${manifest%/package.json}
         js_versions[$name]=-
     done
-    # Packages that now publish from another repository, which diffs them there.
+    # Packages moved to another repository, which owns their API from then on.
     # Temporary: delete each entry once the baseline no longer has the package.
     local -A moved=(["@moq/obs"]=moq-dev/obs)
     # Captured first, since a process substitution's failure would not stop the run.
@@ -273,7 +273,7 @@ js() {
         jq -e "$published" <<<"$entry" >/dev/null || continue
         name=$(jq -r .name <<<"$entry")
         if [[ -n "${moved[$name]:-}" ]]; then
-            echo "api-diff: $name publishes from ${moved[$name]}; skipped" >&2
+            echo "api-diff: $name moved to ${moved[$name]}; skipped" >&2
             continue
         fi
         js_versions[$name]=$(jq -r .version <<<"$entry")
