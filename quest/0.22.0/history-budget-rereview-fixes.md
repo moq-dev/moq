@@ -64,4 +64,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Ordered-read losses and stalls](/quest/m3/ordered-read-rereview-fixes.md) - the sibling quest for the same cursor's hand-out bugs
+- [Ordered-read losses and stalls](/quest/0.22.0/ordered-read-rereview-fixes.md) - the sibling quest for the same cursor's hand-out bugs

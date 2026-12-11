@@ -4,7 +4,7 @@
 
 Close the four small skip/abort parity bugs found in `#10112`'s retroactive review across `js/net` and `rs/moq-net`, with targeted unit tests for each.
 
-Non-goals: redesigning JS live-abort withholding (tracked separately in [js-withhold-aborted-live-group](/quest/m3/js-withhold-aborted-live-group.md)) or changing wire formats.
+Non-goals: redesigning JS live-abort withholding (tracked separately in [js-withhold-aborted-live-group](/quest/0.22.0/js-withhold-aborted-live-group.md)) or changing wire formats.
 
 ## Plan
 
@@ -22,7 +22,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Withhold aborted live groups in @moq/net recvGroup](/quest/m3/js-withhold-aborted-live-group.md) - sibling `#10112` review follow-up requiring resume recovery work
+- [Withhold aborted live groups in @moq/net recvGroup](/quest/0.22.0/js-withhold-aborted-live-group.md) - sibling `#10112` review follow-up requiring resume recovery work
 
 ## Closes
 

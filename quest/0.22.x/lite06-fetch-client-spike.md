@@ -8,7 +8,7 @@ Non-goals: shipping production client-side `lite-05/06` `FETCH` or changing publ
 
 ## Plan
 
-Decided 2026-12-04 (maintainer, `/quest-plan`): ✅ place client-side `moq-lite-05/06` `FETCH` in `m3` (post-`0.22.0`) as a prototype/evaluation spike while restoring server-side `FETCH` separately in [lite06-fetch-serve](/quest/m3/lite06-fetch-serve.md) (rejected: restoring client-side `FETCH` immediately alongside server-side `FETCH`; gating `0.22.0` in `m2`; deferring to `m4`; dropping without spiking).
+Decided 2026-12-04 (maintainer, `/quest-plan`): ✅ place client-side `moq-lite-05/06` `FETCH` in `m3` (post-`0.22.0`) as a prototype/evaluation spike while restoring server-side `FETCH` separately in [lite06-fetch-serve](/quest/0.22.0/lite06-fetch-serve.md) (rejected: restoring client-side `FETCH` immediately alongside server-side `FETCH`; gating `0.22.0` in `m2`; deferring to `m4`; dropping without spiking).
 
 ### Background
 
@@ -32,5 +32,5 @@ Public API: none (spike). Wire: none.
 
 ## Related
 
-- [Restore server-side moq-lite-05/06 FETCH serving](/quest/m3/lite06-fetch-serve.md) - restores the server side first
-- [A relay answers a range FETCH by its upstream source](/quest/m3/ietf-range-fetch.md) - multi-group range FETCH on lite-05/06 upstreams
+- [Restore server-side moq-lite-05/06 FETCH serving](/quest/0.22.0/lite06-fetch-serve.md) - restores the server side first
+- [A relay answers a range FETCH by its upstream source](/quest/0.22.x/ietf-range-fetch.md) - multi-group range FETCH on lite-05/06 upstreams
