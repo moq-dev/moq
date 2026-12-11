@@ -1,14 +1,14 @@
-publishing smoke-js-web-4449-27470.hang (fake camera, vite) to https://draft-14.cloudflare.mediaoverquic.com:443/moq
+publishing smoke-js-web-4344-17670.hang (fake camera, vite) to https://draft-14.cloudflare.mediaoverquic.com:443/moq
 [page] https://draft-14.cloudflare.mediaoverquic.com:443 connected via WebTransport
 [page] https://draft-14.cloudflare.mediaoverquic.com:443 negotiated ALPN: (none)
-[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] connection failed, not retrying: Wr: unexpected end of stream
-    at #l (http://localhost:33047/assets/index-DyXZtlGF.js:1:42039)
-    at async Ur.decode (http://localhost:33047/assets/index-DyXZtlGF.js:1:42675)
-    at async e0 (http://localhost:33047/assets/index-DyXZtlGF.js:1:346491)
-    at async e.decode (http://localhost:33047/assets/index-DyXZtlGF.js:1:347236)
-    at async x6 (http://localhost:33047/assets/index-DyXZtlGF.js:1:532182)
-    at async b6 (http://localhost:33047/assets/index-DyXZtlGF.js:1:531092)
-    at async v6 (http://localhost:33047/assets/index-DyXZtlGF.js:1:529943)
-    at async h6 (http://localhost:33047/assets/index-DyXZtlGF.js:1:527918)
-    at async http://localhost:33047/assets/index-DyXZtlGF.js:1:628327
+    at #l (http://localhost:38601/assets/index-DyXZtlGF.js:1:42039)
+    at async Ur.decode (http://localhost:38601/assets/index-DyXZtlGF.js:1:42675)
+    at async e0 (http://localhost:38601/assets/index-DyXZtlGF.js:1:346491)
+    at async e.decode (http://localhost:38601/assets/index-DyXZtlGF.js:1:347236)
+    at async x6 (http://localhost:38601/assets/index-DyXZtlGF.js:1:532182)
+    at async b6 (http://localhost:38601/assets/index-DyXZtlGF.js:1:531092)
+    at async v6 (http://localhost:38601/assets/index-DyXZtlGF.js:1:529943)
+    at async h6 (http://localhost:38601/assets/index-DyXZtlGF.js:1:527918)
+    at async http://localhost:38601/assets/index-DyXZtlGF.js:1:628327
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}

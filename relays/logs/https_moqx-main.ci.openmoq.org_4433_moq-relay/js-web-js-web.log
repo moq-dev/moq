@@ -3,22 +3,22 @@
 [page] negotiated protocol: moqt-18
 [page] https://moqx-main.ci.openmoq.org:4433 connected via WebTransport
 [page] https://moqx-main.ci.openmoq.org:4433 negotiated ALPN: moqt-18
-[page] peer SETUP options: vars=[0xa=100, 0x40b54=13501756145495632335] bytes=[0x7:24B]
+[page] peer SETUP options: vars=[0xa=100, 0x40b54=7636984401186178697] bytes=[0x7:24B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4449-20324.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4449-20324.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4449-20324.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4449-20324.hang track=catalog.json
-[page] joining fetch: id=4 group=519
-[page] received catalog hang smoke-js-web-4449-20324.hang {video: Object, audio: Object, sync: Object}
-[page] subscribe start: id=6 broadcast=smoke-js-web-4449-20324.hang track=audio
-[page] subscribe start: id=8 broadcast=smoke-js-web-4449-20324.hang track=video
-[page] join head: group=519 objects=0
-[page] subscribe written: id=6 broadcast=smoke-js-web-4449-20324.hang track=audio
-[page] subscribe written: id=8 broadcast=smoke-js-web-4449-20324.hang track=video
-[page] subscribe ok: id=6 broadcast=smoke-js-web-4449-20324.hang track=audio
-[page] subscribe ok: id=8 broadcast=smoke-js-web-4449-20324.hang track=video
-[page] joining fetch: id=10 group=563700
+[page] announced: broadcast=smoke-js-web-4344-24240.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4344-24240.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4344-24240.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4344-24240.hang track=catalog.json
+[page] joining fetch: id=4 group=426
+[page] received catalog hang smoke-js-web-4344-24240.hang {video: Object, audio: Object, sync: Object}
+[page] subscribe start: id=6 broadcast=smoke-js-web-4344-24240.hang track=audio
+[page] subscribe start: id=8 broadcast=smoke-js-web-4344-24240.hang track=video
+[page] join head: group=426 objects=1
+[page] subscribe written: id=6 broadcast=smoke-js-web-4344-24240.hang track=audio
+[page] subscribe written: id=8 broadcast=smoke-js-web-4344-24240.hang track=video
+[page] subscribe ok: id=6 broadcast=smoke-js-web-4344-24240.hang track=audio
+[page] subscribe ok: id=8 broadcast=smoke-js-web-4344-24240.hang track=video
+[page] joining fetch: id=10 group=456200
 [page] joining FETCH failed, joining at the next whole group: remote error: 1
-[page] dropping a group with no head: alias=8 group=563700 start=199600
-decoded 1 frames from smoke-js-web-4449-20324.hang (vite)
+[page] dropping a group with no head: alias=8 group=456200 start=149700
+decoded 1 frames from smoke-js-web-4344-24240.hang (vite)

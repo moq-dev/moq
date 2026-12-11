@@ -1,11 +1,20 @@
-publishing smoke-js-web-4449-20243.hang (fake camera, vite) to https://us-west-2.relay.quicr.org:33437/relay
-[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+publishing smoke-js-web-4344-30886.hang (fake camera, vite) to https://us-west-2.relay.quicr.org:33437/relay
 [page] negotiated protocol: moqt-18
 [page] https://us-west-2.relay.quicr.org:33437 connected via WebTransport
 [page] https://us-west-2.relay.quicr.org:33437 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[0xf1:22B]
-[page] publish ok: broadcast=smoke-js-web-4449-20243.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4449-20243.hang track=audio
-[page] publish ok: broadcast=smoke-js-web-4449-20243.hang track=video
-[page] publish done: broadcast=smoke-js-web-4449-20243.hang track=audio
-[page] publish done: broadcast=smoke-js-web-4449-20243.hang track=video
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+[page] publish ok: broadcast=smoke-js-web-4344-30886.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4344-30886.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4344-30886.hang track=audio
+[page] publish done: broadcast=smoke-js-web-4344-30886.hang track=video
+[page] error processing bidi stream NetworkError: The stream was aborted by the remote server
+[page] error processing bidi stream Stream: remote error: 0
+    at jt (http://localhost:36487/assets/index-DyXZtlGF.js:1:23775)
+    at http://localhost:36487/assets/index-DyXZtlGF.js:1:47556
+    at async e.write (http://localhost:36487/assets/index-DyXZtlGF.js:1:47517)
+    at async N_ (http://localhost:36487/assets/index-DyXZtlGF.js:1:334526)
+    at async #h (http://localhost:36487/assets/connection-uLIkDRAK.js:1:38422)
+    at async #m (http://localhost:36487/assets/connection-uLIkDRAK.js:1:36585)
+    at async e.serve (http://localhost:36487/assets/connection-uLIkDRAK.js:1:31653)
+    at async #m (http://localhost:36487/assets/connection-uLIkDRAK.js:1:109182)

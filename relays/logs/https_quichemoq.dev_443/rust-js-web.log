@@ -1,12 +1,12 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
 [page] https://quichemoq.dev:443 WebTransport not open after 500ms; dialing a second
-[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4002084us. Timeout:4s num_undecryptable_packets: 0 {}).
-[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000697us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001163us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001183us. Timeout:4s num_undecryptable_packets: 0 {}).
 [page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
-    at http://localhost:34669/assets/index-DyXZtlGF.js:1:530885
-    at async y6 (http://localhost:34669/assets/index-DyXZtlGF.js:1:530744)
-    at async v6 (http://localhost:34669/assets/index-DyXZtlGF.js:1:529333)
-    at async h6 (http://localhost:34669/assets/index-DyXZtlGF.js:1:527918)
-    at async http://localhost:34669/assets/index-DyXZtlGF.js:1:628327
-decoded 0 frames from smoke-rust-4449-31921.hang (vite)
+    at http://localhost:32911/assets/index-DyXZtlGF.js:1:530885
+    at async y6 (http://localhost:32911/assets/index-DyXZtlGF.js:1:530744)
+    at async v6 (http://localhost:32911/assets/index-DyXZtlGF.js:1:529333)
+    at async h6 (http://localhost:32911/assets/index-DyXZtlGF.js:1:527918)
+    at async http://localhost:32911/assets/index-DyXZtlGF.js:1:628327
+decoded 0 frames from smoke-rust-4344-4994.hang (vite)
