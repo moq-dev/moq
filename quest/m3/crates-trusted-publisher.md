@@ -9,10 +9,10 @@ Delete this quest once every crate has one.
 
 Corrected 2026-11-12 (/quest-audit): moq-bench leaves the list, since it
 sets `publish = false`; seven crates remain. Corrected 2026-11-16
-(/quest-plan of the pre-cut audit): moq-c leaves it too, since the
+(during the pre-cut audit): moq-c leaves it too, since the
 hand-written C API ships as `libmoq`, which has a trusted publisher, and
 `moq-c` stays unpublished for the generated API; six remain. Corrected
-2026-11-21 (/quest-plan of the pre-cut full-codebase audit): `moq-vaapi`
+2026-11-21 (during the pre-cut full-codebase audit): `moq-vaapi`
 (vendored in [moq-dev/moq#8235](https://github.com/moq-dev/moq/pull/8235),
 publishable and depended on by `moq-video`) joins the list; seven crates
 remain. Corrected 2026-11-25 ([moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578)):

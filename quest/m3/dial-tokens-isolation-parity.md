@@ -22,4 +22,4 @@ Public API: none (behavioral alignment). Wire: none.
 
 ## Waiting
 
-- Maintainer (action): run a dedicated `/quest-plan` session to settle the Rust/JS `Tokens::set` vs `Dials` rule (no-op vs breaking `Result` error) and whether Rust `Dial` gains an additive cancellation signal (verify: chosen API/behavior is recorded in Plan and this wait is deleted).
+- Maintainer (action): settle the Rust/JS `Tokens::set` vs `Dials` rule (no-op vs breaking `Result` error) and whether Rust `Dial` gains an additive cancellation signal (verify: chosen API/behavior is recorded in Plan and this wait is deleted).

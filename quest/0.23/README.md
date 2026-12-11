@@ -25,9 +25,9 @@ backport ports, velocity/signal-only flakes, and the recurring on-demand
 
 Retire this milestone with `quest rm` once empty after `0.23` publishes.
 
-## Parked
+## Waiting
 
-- until `version.json` sets `phase = "breaking"` - holds breaking API and wire quests while `phase = "additive"` enforces `just api-diff --deny`; remove this heading alongside `## Required` when opening `phase = "breaking"`
+- Maintainer (action): until `version.json` sets `phase = "breaking"` - holds breaking API and wire quests while `phase = "additive"` enforces `just api-diff --deny`; remove this heading alongside `## Required` when opening `phase = "breaking"`
 
 ## Required
 
