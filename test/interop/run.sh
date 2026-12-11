@@ -7,8 +7,9 @@ WORKSPACE=$(cd "$DIR/../.." && pwd)
 
 wire=1
 if [[ "${1:-}" == --changed ]]; then
-    if [[ $# -lt 2 || -z "$2" || "$2" == -* || $# -gt 3 || (${3:-} != --parallel && $# -eq 3) ]]; then
-        echo 'usage: just test interop --changed BASE [--parallel]' >&2
+    if [[ $# -lt 2 || -z "$2" || "$2" == -* || $# -gt 3 ||
+        (${3:-} != --parallel && ${3:-} != --serial && $# -eq 3) ]]; then
+        echo 'usage: just test interop --changed BASE [--parallel|--serial]' >&2
         exit 2
     fi
     changed=$("$WORKSPACE/sh/changed.sh" "$2")

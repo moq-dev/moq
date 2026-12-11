@@ -70,7 +70,7 @@ harness:
 # `just test interop --publishers rust,python --subscribers rust,c`.
 # Finite track tails run too; `--tail` selects just the CLI FETCH close and Rust/Node/Bun tail checks.
 # `--versions ietf` reruns them with every client pinned to each even moq-transport draft.
-# `--changed BASE` picks clients based on the branch diff. `--parallel` overlaps matrix and tail lanes.
+# `--changed BASE` picks clients based on the branch diff. Local `--all` overlaps matrix and tails.
 [positional-arguments]
 interop *args:
     bash interop/run.sh "$@"

@@ -77,7 +77,8 @@ MEDIA_ENGINES="chromium"
 MEDIA_PUBLISHER="chromium"
 TAIL_ONLY=0
 FINISH_ONLY=0
-PARALLEL=0
+SHARDING=auto
+FULL_MATRIX=0
 # The versions the matrix runs on, one pass each. `auto` leaves every client its defaults,
 # except the clients the harness reads a grant from, which offer $AUTH_VERSION alone. Any other
 # entry pins every client in its pass to that version, and `ietf` expands to IETF_VERSIONS.
@@ -134,7 +135,11 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --parallel)
-            PARALLEL=1
+            SHARDING=parallel
+            shift
+            ;;
+        --serial)
+            SHARDING=serial
             shift
             ;;
         --versions)
@@ -166,6 +171,7 @@ while [[ $# -gt 0 ]]; do
         # The full matrix. --timeout 30 gives headless Chromium cold-start
         # headroom; flags after it still override.
         --all)
+            FULL_MATRIX=1
             PUBLISHERS="rust,python,go,cpp,js"
             SUBSCRIBERS="rust,python,go,cpp,js,js-native-node,js-native-bun,c,gst"
             TIMEOUT=30
@@ -183,10 +189,14 @@ if [[ -n "$MEDIA_CASES" && "$MEDIA" -ne 1 ]]; then
     exit 2
 fi
 
-if [[ "$PARALLEL" -eq 1 && ("$NEGATIVE" -eq 1 || "$MEDIA" -eq 1 || "$TAIL_ONLY" -eq 1 ||
-    "$FINISH_ONLY" -eq 1 || "$IN_TREE" -eq 0 || -n "${INTEROP_VERSION:-}") ]]; then
-    echo "error: --parallel requires an in-tree matrix and its tail lanes" >&2
-    exit 2
+if [[ "$NEGATIVE" -eq 1 || "$MEDIA" -eq 1 || "$TAIL_ONLY" -eq 1 ||
+    "$FINISH_ONLY" -eq 1 || "$IN_TREE" -eq 0 || -n "${INTEROP_VERSION:-}" ]]; then
+    if [[ "$SHARDING" == parallel ]]; then
+        echo "error: --parallel requires an in-tree matrix and its tail lanes" >&2
+        exit 2
+    fi
+elif [[ "$SHARDING" == auto && "$FULL_MATRIX" -eq 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
+    SHARDING=parallel
 fi
 
 # Numeric guards so a fat-fingered --timeout / INTEROP_PORT fails clearly here
@@ -2905,7 +2915,7 @@ finish_with_tail() {
     local status="$1"
     if [[ -n "$tail_pid" ]]; then
         # Allow the shard's trap to reap its fixture groups and release ports.
-        kill -TERM "$tail_pid" 2>/dev/null || true
+        kill -TERM %tail_shard 2>/dev/null || true
         wait "$tail_pid" || true
     fi
     harness_finish "$status"
@@ -2930,7 +2940,7 @@ elif [[ "$NEGATIVE" -eq 1 ]]; then
     # no data), proving the harness can actually report failure.
     echo "=== negative control: subscribers expect NO data ==="
     run_round "none" "interop-missing-$$-$RANDOM.hang" "" nothing "$(relay_next_line)"
-elif [[ "$PARALLEL" -eq 1 ]]; then
+elif [[ "$SHARDING" == parallel ]]; then
     trap 'finish_with_tail "$?"' EXIT
     trap 'finish_with_tail 130; exit 130' INT
     trap 'finish_with_tail 143; exit 143' TERM
