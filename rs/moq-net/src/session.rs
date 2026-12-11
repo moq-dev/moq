@@ -278,7 +278,8 @@ pub struct Session {
 	/// The peer's liveness, on a transport that probes it.
 	liveness: Option<kio::Consumer<Liveness>>,
 	/// Direct single-session broadcast consumption without discovery.
-	direct: Direct,
+	/// Boxed, since its cache parameters would otherwise make every handle large.
+	direct: Arc<Direct>,
 }
 
 /// A direct unannounced broadcast requested on a [`Session`] without discovery.
@@ -828,7 +829,7 @@ impl Session {
 			work,
 			datagrams_unrouted,
 			liveness: session_liveness,
-			direct,
+			direct: Arc::new(direct),
 		};
 		let driver = crate::Driver::new(
 			runtime.clone(),

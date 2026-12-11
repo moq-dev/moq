@@ -250,14 +250,13 @@ impl Following {
 				return Poll::Pending;
 			}
 			// A request pinned to the router's pick never joins the front of the identity it
-			// replaced, which may not have retired yet.
-			if let Some(Routed {
-				resolving: true,
-				selected: Selected::Route(identity),
-				..
-			}) = &self.routed
-			{
-				pin = Some(identity.clone());
+			// replaced, which may not have retired yet. An announcement taking the path over
+			// meanwhile is resolved instead.
+			if let Some(routed) = &mut self.routed {
+				routed.resolving &= self.follow.serving().is_none();
+				if let (true, Selected::Route(identity)) = (routed.resolving, &routed.selected) {
+					pin = Some(identity.clone());
+				}
 			}
 
 			let resolving = self
@@ -266,7 +265,9 @@ impl Following {
 			let resolved = ready!(kio::Task::poll(resolving, waiter));
 			self.resolving = None;
 			if let Some(routed) = &mut self.routed {
-				routed.handed = std::mem::take(&mut routed.resolving) && resolved.is_ok();
+				let resolving = std::mem::take(&mut routed.resolving);
+				routed.used |= resolving;
+				routed.handed = resolving && resolved.is_ok();
 			}
 			// Handed out or refused, this announcement is settled: after a refusal, the next
 			// call waits for the serving route to change rather than asking it again. That
