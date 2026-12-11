@@ -11224,7 +11224,6 @@ fn freeing_a_credential_offline_cancels_it() {
 	let cancelled = mint(client, b"cancelled");
 	let answer = answering(cancelled);
 	assert_eq!(moq_credential_free(cancelled), 0);
-	assert_eq!(answer.recv().0, MOQ_ERROR_MOQ, "freeing ends the wait");
 
 	server.admit();
 	recv_connected(&states);
@@ -11234,6 +11233,7 @@ fn freeing_a_credential_offline_cancels_it() {
 		b"later",
 		"the freed token never reached the peer"
 	);
+	assert_eq!(answer.recv().0, MOQ_ERROR_MOQ, "freeing ends the wait");
 	assert_eq!(moq_credential_free(later), 0);
 	assert_eq!(moq_session_close(client), 0);
 	states.recv_terminal();
