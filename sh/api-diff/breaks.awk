@@ -13,7 +13,9 @@
 # namespace breaks, since `Parameters` and `ReturnType` read the last one. Every
 # other added line breaks, such as a required property of an interface or a field
 # of a C struct. For JS, a removed line whose replacement only appends optional
-# parameters to the same function, method, or constructor reads as unchanged.
+# parameters to the same function, method, or constructor reads as unchanged; like a
+# new class member, this accepts that `Parameters` widens and that a subclass override
+# with its own extra parameter may clash.
 /^(@@|\\)/ { next }
 { lines[++n] = $0 }
 END {
@@ -86,25 +88,20 @@ function function_name(line) {
     return line
 }
 
-# Replace each removed line whose paired added line only appends optional parameters with that
-# added line, unchanged. A run of removed lines pairs in order with an equally long run of added
-# lines right after it.
-function pair_extensions(   i, j, k, removed, added, gone, kept, m) {
-    i = 1
-    while (i <= n) {
+# Blank each removed line that an added line in the same changed run only extends with optional
+# parameters, and mark that added line unchanged. `enter` skips the blank line.
+function pair_extensions(   i, j, k, end, paired) {
+    for (i = 1; i <= n; i = end > i ? end : i + 1) {
         for (j = i; j <= n && substr(lines[j], 1, 1) == "-"; j++);
-        removed = j - i
-        for (added = 0; j + added <= n && substr(lines[j + added], 1, 1) == "+"; added++);
-        if (removed && removed == added)
-            for (k = 0; k < removed; k++)
-                if (extends(substr(lines[i + k], 2), substr(lines[j + k], 2))) {
-                    gone[i + k] = 1
-                    lines[j + k] = " " substr(lines[j + k], 2)
+        for (end = j; end <= n && substr(lines[end], 1, 1) == "+"; end++);
+        for (k = i; k < j; k++)
+            for (paired = j; paired < end; paired++)
+                if (substr(lines[paired], 1, 1) == "+" && extends(substr(lines[k], 2), substr(lines[paired], 2))) {
+                    lines[k] = ""
+                    lines[paired] = " " substr(lines[paired], 2)
+                    break
                 }
-        i = j + added > i ? j + added : i + 1
     }
-    for (i = 1; i <= n; i++) if (!(i in gone)) kept[++m] = lines[i]
-    for (n = 0; n < m; ) { n++; lines[n] = kept[n] }
 }
 
 # Whether the signature `new` is `old` with only optional parameters appended.

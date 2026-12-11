@@ -254,6 +254,13 @@ new='export class Producer {
 check additions js "optional parameters appended to a method"
 
 new='export class Producer {
+	constructor(options?: Origin.ProducerOptions);
+	adopt(broadcast: Broadcast): void;
+	publish(path: string): Broadcast;
+}'
+check additions js "an optional parameter added to a constructor beside a new method"
+
+new='export class Producer {
 	constructor(options: Origin.ProducerOptions);
 	publish(path: string): Broadcast;
 }'
