@@ -251,7 +251,7 @@ pages-deploy artifact:
 remeasure:
     bun sh/gh/remeasure.ts
 
-# Classify a Dependabot PR for auto-landing or writer handoff, or recover a failed workflow-handoff check.
+# Classify a Dependabot PR for auto-landing or writer handoff.
 [positional-arguments]
 dependabot *args:
     python3 sh/gh/dependabot.py "$@"

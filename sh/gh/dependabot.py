@@ -10,7 +10,6 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 
-CHECK_NAME = "Request landing"
 # GitHub's pulls/{number}/files endpoint caps responses at 3000 entries.
 MAX_FILES = 3000
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -197,50 +196,12 @@ def classify_command() -> None:
     print("Update can request landing")
 
 
-def recover_handoff_command() -> None:
-    repo = os.environ.get("REPO", "")
-    pr_number = os.environ.get("PR_NUMBER", "")
-    pr_head = os.environ.get("PR_HEAD", "")
-    pr_url = f"https://github.com/{repo}/pull/{pr_number}"
-
-    result = inspect_pr(repo, pr_number, pr_head)
-    if result.action is not Action.WRITER_HANDOFF:
-        raise ClassificationError(
-            f"PR #{pr_number} ({pr_head}) does not edit .github/workflows/; refusing to post a writer handoff check"
-        )
-    summary = handoff_message(pr_number, pr_head, pr_url, result.workflow_paths)
-    run_gh(
-        [
-            "api",
-            f"repos/{repo}/check-runs",
-            "-f",
-            f"name={CHECK_NAME}",
-            "-f",
-            f"head_sha={pr_head}",
-            "-f",
-            "status=completed",
-            "-f",
-            "conclusion=success",
-            "-f",
-            f"output[title]={CHECK_NAME}",
-            "-f",
-            f"output[summary]={summary}",
-            "--silent",
-        ]
-    )
-    print(f"::notice::{summary}")
-
-
 def main() -> int:
-    commands = {
-        "classify": classify_command,
-        "recover-handoff": recover_handoff_command,
-    }
-    if len(sys.argv) != 2 or sys.argv[1] not in commands:
-        print("usage: dependabot.py classify|recover-handoff", file=sys.stderr)
+    if len(sys.argv) != 2 or sys.argv[1] != "classify":
+        print("usage: dependabot.py classify", file=sys.stderr)
         return 2
     try:
-        commands[sys.argv[1]]()
+        classify_command()
     except ClassificationError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

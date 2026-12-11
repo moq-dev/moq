@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for sh/gh/dependabot.py PR classification and handoff recovery."""
+"""Tests for sh/gh/dependabot.py PR classification."""
 
 import json
 import os
@@ -65,12 +65,6 @@ if args == ["api", "--paginate", "--slurp", f"repos/{fixture['repo']}/pulls/{fix
     print(json.dumps(resp))
     sys.exit(0)
 
-if len(args) >= 2 and args[0] == "api" and args[1] == f"repos/{fixture['repo']}/check-runs":
-    if fixture.get("fail_check_run"):
-        print("simulated check-run failure", file=sys.stderr)
-        sys.exit(1)
-    sys.exit(0)
-
 print(f"unexpected gh args: {args}", file=sys.stderr)
 sys.exit(1)
 """
@@ -86,7 +80,6 @@ class DependabotTest(unittest.TestCase):
         pr_number="11182",
         pr_head=HEAD_SHA,
         repo=REPO,
-        fail_check_run=False,
     ):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -102,7 +95,6 @@ class DependabotTest(unittest.TestCase):
                         "pr": pr_number,
                         "pr_responses": pr_responses,
                         "files_response": files_response,
-                        "fail_check_run": fail_check_run,
                     }
                 ),
                 encoding="utf-8",
@@ -266,30 +258,6 @@ class DependabotTest(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 1)
                 self.assertEqual(out, "")
-
-    def test_recover_handoff_posts_request_landing_check_for_workflow_pr(self):
-        pr = pr_payload(changed_files=2)
-        pages = [[{"filename": ".github/workflows/oss-scanner.yml"}, {"filename": ".github/actions/just/action.yml"}]]
-        proc, _, calls = self.run_cli("recover-handoff", pr_responses=[pr, pr], files_response=pages)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        post = calls[-1]
-        self.assertEqual(post[:2], ["api", f"repos/{REPO}/check-runs"])
-        self.assertIn("name=Request landing", post)
-        self.assertIn(f"head_sha={HEAD_SHA}", post)
-        self.assertIn("status=completed", post)
-        self.assertIn("conclusion=success", post)
-        self.assertTrue(any(arg.startswith("output[summary]=Writer handoff required:") for arg in post))
-
-    def test_recover_handoff_refuses_non_workflow_or_smoke_lock_pr(self):
-        for entries in (
-            [{"filename": "Cargo.lock"}],
-            [{"filename": ".github/workflows/smoke.yml"}, {"filename": "test/smoke/flake.lock"}],
-        ):
-            with self.subTest(entries=entries):
-                pr = pr_payload(changed_files=len(entries))
-                proc, _, calls = self.run_cli("recover-handoff", pr_responses=[pr, pr], files_response=[entries])
-                self.assertEqual(proc.returncode, 1)
-                self.assertFalse(any("check-runs" in call for call in calls))
 
 
 if __name__ == "__main__":

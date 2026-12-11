@@ -257,15 +257,6 @@ for (const checkout of request.steps.filter((step: { uses?: string }) => step.us
 	assert.equal(checkout.with?.ref, "main", "Dependabot must only check out main");
 }
 
-const recover = dependabot.jobs["recover-handoff"];
-assert.equal(recover.if, "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'");
-assert.deepEqual(recover.permissions, { contents: "read", checks: "write", "pull-requests": "read" });
-assert.equal(recover.environment, undefined, "handoff recovery must not access bot secrets");
-assert.ok(!JSON.stringify(recover).includes("APP_PRIVATE_KEY"));
-for (const checkout of recover.steps.filter((step: { uses?: string }) => step.uses?.startsWith("actions/checkout@"))) {
-	assert.equal(checkout.with?.ref, "main", "handoff recovery must only check out main");
-}
-
 // Platform runs its native suites over every package, and Nightly runs it on main.
 assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");

@@ -21,18 +21,6 @@ permissions: {}
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] justified above.
     types: [opened, reopened, synchronize]
-  # Recovers an already-failed Request landing check on an existing open
-  # Dependabot PR whose head edits `.github/workflows/` and predates the
-  # handoff classifier on main, without mutating or rebasing the PR head:
-  # `gh workflow run dependabot.yml -f pr=<number> -f sha=<head>`.
-  workflow_dispatch:
-    inputs:
-      pr:
-        description: Open Dependabot pull request number.
-        required: true
-      sha:
-        description: Pinned pull request head commit SHA.
-        required: true
 
 jobs:
   request-landing:
@@ -44,7 +32,6 @@ jobs:
     # branches to this repository, so a pull request from a fork claiming to be
     # Dependabot is not one.
     if: >-
-      github.event_name == 'pull_request_target' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -106,26 +93,3 @@ jobs:
         run: |
           export GH_TOKEN="$BOT_TOKEN"
           quest merge "$PR_URL" --land "$PR_HEAD"
-
-  recover-handoff:
-    name: Recover writer handoff
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      checks: write
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          persist-credentials: false
-      - uses: ./.github/actions/just
-      - name: Record writer handoff check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ inputs.pr }}
-          PR_HEAD: ${{ inputs.sha }}
-        run: just gh dependabot recover-handoff
