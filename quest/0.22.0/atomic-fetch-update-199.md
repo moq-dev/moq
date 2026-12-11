@@ -2,7 +2,7 @@
 
 ## Goal
 
-Replace all 16 `Atomic*::fetch_update` call sites across `libmoq`, `moq-audio`, `moq-bench`, `moq-mux`, and `moq-net` with hand-rolled `compare_exchange_weak` loops matching `rs/kio/src/lib.rs`, so downstream workspaces consuming `moq/rs/*` as path dependencies on Rust 1.99 with `CARGO_BUILD_WARNINGS=deny` compile without deprecation warnings while preserving the workspace's `1.91` MSRV floor.
+Replace all 16 `Atomic*::fetch_update` call sites across `libmoq`, `moq-audio`, `moq-bench`, `moq-mux`, and `moq-net` with hand-rolled `compare_exchange_weak` loops matching `rs/kio/src/lib.rs`, and ban `Atomic*::fetch_update` in Clippy config so new calls cannot sneak in on the `1.98.1` build toolchain, unblocking downstream workspaces consuming `moq/rs/*` as path dependencies on Rust 1.99 with `CARGO_BUILD_WARNINGS=deny` while preserving the workspace's `1.91` MSRV floor.
 
 Non-goals: raising the workspace MSRV to `1.95`/`1.96` (tracked in [rust-1-96-msrv](/quest/0.22.x/rust-1-96-msrv.md)) or adopting `Atomic*::try_update` before that MSRV bump lands.
 
@@ -24,6 +24,7 @@ Call sites to replace (16 total across 5 crates):
 
 Steps:
 - Replace every `fetch_update(set_order, fetch_order, f)` call with an equivalent `load(fetch_order)` + `while` / `loop` + `compare_exchange_weak(current, next, set_order, fetch_order)` preserving exact success/failure `Ordering` and early-return semantics when `f` returns `None`.
+- Add `disallowed-methods` entries for `Atomic*::fetch_update` to `clippy.toml` (and `rs/kio/clippy.toml` / `rs/moq-webrtc/clippy.toml`, since per-crate `clippy.toml` overrides the root config) so the `1.98.1` CI toolchain rejects new `fetch_update` calls, and drop the stale `"Keep fetch_update while MSRV is 1.91"` clause in `quest/m3/audit-code.md`.
 - Confirm zero `fetch_update` call sites remain under `rs/` (excluding comments), and verify MSRV (`1.91`) compatibility alongside affected crate tests (`just check`).
 
 Public API: none. Wire: none.
@@ -34,4 +35,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Raise workspace MSRV to Rust 1.96 and adopt useful 1.92 to 1.96 features](/quest/0.22.x/rust-1-96-msrv.md) - once `1.96` is the floor, these CAS loops can optionally adopt `try_update` if worthwhile
+- [Raise workspace MSRV to Rust 1.96 and adopt useful 1.92 to 1.96 features](/quest/0.22.x/rust-1-96-msrv.md) - once `1.96` is the floor, these CAS loops can optionally adopt `try_update` (and remove the `clippy.toml` ban once 1.99 deprecates `fetch_update` natively)
