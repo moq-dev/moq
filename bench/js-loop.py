@@ -59,8 +59,9 @@ def sample(action, scenario, changed):
         result = subprocess.run(
             ["python3", "sh/js/workspace.py", action, str(changed)],
             cwd=ROOT,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            # Package scripts print to stdout, so keep it with stderr for a failure's report.
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
         )
         wall = time.monotonic() - started
@@ -68,7 +69,7 @@ def sample(action, scenario, changed):
     finally:
         TRACK.write_text(original)
     if result.returncode != 0:
-        sys.exit(f"{action} {scenario} failed:\n{result.stderr}")
+        sys.exit(f"{action} {scenario} failed:\n{result.stdout}")
     cpu = after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime
     return {"action": action, "scenario": scenario, "wall": round(wall, 2), "cpu": round(cpu, 2)}
 
@@ -85,7 +86,10 @@ def main():
     # Exit through each sample's `finally` on SIGTERM, as from `quest gate`, so track.ts is restored.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     # Every scenario, cold too, measures with the install already in place.
-    subprocess.run(["uv", "run", "--no-project", "python", "sh/js/install.py", "frozen"], cwd=ROOT, check=True)
+    # Its logs go to stderr, so stdout carries only the samples' JSON lines.
+    subprocess.run(
+        ["uv", "run", "--no-project", "python", "sh/js/install.py", "frozen"], cwd=ROOT, stdout=sys.stderr, check=True
+    )
     changed = ROOT / ".tmp/js-loop.list"
     changed.parent.mkdir(exist_ok=True)
     changed.write_text("js/net/src/track.ts\n")
