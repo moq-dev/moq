@@ -2608,12 +2608,30 @@ impl<B: Backend> Dense<B> {
 		}
 	}
 
-	/// Connect a viewer to the relay subscribed to every track, in [`Self::tracks`] order.
+	/// Connect a fresh session, subscribe to every track in one burst, in [`Self::tracks`]
+	/// order, and read each track's first delivered snapshot.
 	async fn viewer(&mut self) -> Viewer {
 		let mut viewer = self.cluster.join(0, false).await;
-		for path in &self.paths {
-			viewer.watch(path, &self.names, None).await;
-		}
+		let origin = viewer.origin.consume();
+		let broadcasts = futures::future::join_all(self.paths.iter().map(|path| {
+			let mut follow = origin.follow(path, None).unwrap();
+			async move { follow.available().await.unwrap().unwrap() }
+		}))
+		.await;
+		let subscribes = broadcasts.iter().flat_map(|broadcast| {
+			self.names
+				.iter()
+				.map(|name| broadcast.track(name.as_str()).unwrap().subscribe(None))
+		});
+		viewer.subscribers = futures::future::try_join_all(subscribes).await.unwrap();
+		futures::future::join_all(
+			viewer
+				.subscribers
+				.iter_mut()
+				.enumerate()
+				.map(|(index, subscriber)| read_snapshot(subscriber, index, &self.snapshots)),
+		)
+		.await;
 		viewer
 	}
 
@@ -2699,10 +2717,7 @@ impl<B: Backend> SparseRoom<B> {
 pub(crate) fn sparse<B: Backend>(case: Sparse) -> Running<SparseRoom<B>> {
 	Running::retired(runtime(), async move {
 		let mut dense = Dense::<B>::new(case.tracks, case.compress).await;
-		let mut viewer = dense.viewer().await;
-		for (index, subscriber) in viewer.subscribers.iter_mut().enumerate() {
-			read_snapshot(subscriber, index, &dense.snapshots).await;
-		}
+		let viewer = dense.viewer().await;
 		SparseRoom {
 			dense,
 			viewer,
@@ -2758,10 +2773,7 @@ pub(crate) struct Storming<B: Backend> {
 pub(crate) fn storming<B: Backend>(case: Storm) -> Running<Storming<B>> {
 	Running::retired(runtime(), async move {
 		let mut dense = Dense::<B>::new(case.tracks, false).await;
-		let mut resident = dense.viewer().await;
-		for (index, subscriber) in resident.subscribers.iter_mut().enumerate() {
-			read_snapshot(subscriber, index, &dense.snapshots).await;
-		}
+		let resident = dense.viewer().await;
 		Storming {
 			dense,
 			_resident: resident,
@@ -2770,37 +2782,10 @@ pub(crate) fn storming<B: Backend>(case: Storm) -> Running<Storming<B>> {
 	})
 }
 
-/// Connect a fresh session, subscribe to every track in one burst, and read each track's
-/// first delivered snapshot.
+/// A reconnect: a fresh session subscribing to every track at once, as [`Dense::viewer`].
 pub(crate) fn storm<B: Backend>(fixture: &mut Running<Storming<B>>) {
 	let (runtime, fixture) = fixture.parts();
-	let viewer = runtime.block_on(async {
-		let dense = &mut fixture.dense;
-		let mut viewer = dense.cluster.join(0, false).await;
-		let origin = viewer.origin.consume();
-		let broadcasts = futures::future::join_all(dense.paths.iter().map(|path| {
-			let mut follow = origin.follow(path, None).unwrap();
-			async move { follow.available().await.unwrap().unwrap() }
-		}))
-		.await;
-		let subscribes = broadcasts.iter().flat_map(|broadcast| {
-			dense
-				.names
-				.iter()
-				.map(|name| broadcast.track(name.as_str()).unwrap().subscribe(None))
-		});
-		viewer.subscribers = futures::future::try_join_all(subscribes).await.unwrap();
-		futures::future::join_all(
-			viewer
-				.subscribers
-				.iter_mut()
-				.enumerate()
-				.map(|(index, subscriber)| read_snapshot(subscriber, index, &dense.snapshots)),
-		)
-		.await;
-		viewer
-	});
-	fixture.joined = Some(viewer);
+	fixture.joined = Some(runtime.block_on(fixture.dense.viewer()));
 }
 
 /// Teardown is a leaving session's cost, not a storm's. A storm writes nothing, so no
