@@ -13,7 +13,7 @@ Decided 2026-12-07 (maintainer, `/quest-import` of [#11102](https://github.com/m
 
 Implementation guidance:
 - Build on the `moq-ffi` capture/publish surface (from `moq-ffi-capture`, currently staged in [moq-dev/moq#11125](https://github.com/moq-dev/moq/pull/11125) / [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868)) and iOS VideoToolbox capture foundation from [moq-dev/moq#10978](https://github.com/moq-dev/moq/pull/10978).
-- Add an additive Swift/FFI entry point (new UniFFI object or function, not a new method on an existing exported object if landing during `phase = "additive"`, per `sh/api-diff/breaks.awk`) accepting `CMSampleBuffer`/`CVPixelBuffer` frames from `RPBroadcastSampleHandler` without CPU readback, plus audio sample buffer handoff (app + mic audio) and clean broadcast finish/stop handling.
+- Add an additive Swift/FFI entry point (a new UniFFI object, function, or method on an existing object; not a new field or enum variant if landing during `phase = "additive"`, per `sh/api-diff/breaks.awk`) accepting `CMSampleBuffer`/`CVPixelBuffer` frames from `RPBroadcastSampleHandler` without CPU readback, plus audio sample buffer handoff (app + mic audio) and clean broadcast finish/stop handling.
 - Measure steady-state and peak RSS inside a real iOS Broadcast Upload Extension on a physical iPhone to confirm headroom under Apple's ~50 MB extension cap (tuning encoder/pool/socket buffers if needed).
 
 Public API: additive Swift / `moq-ffi` broadcast-extension video/audio sample input surface (verify `just api-diff --deny` if landing in `phase = "additive"`). Wire: none.

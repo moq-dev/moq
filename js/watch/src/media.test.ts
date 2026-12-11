@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
-import { Effect, Once, Signal } from "@moq/signals";
+import { Derived, Effect, Once, Signal } from "@moq/signals";
 import { hooks } from "../../net/src/internal.ts";
-import { nextMedia, subscribeMedia } from "./media.ts";
+import { mediaOrder, nextMedia, subscribeMedia } from "./media.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
 test("media joins live at its min delay, retunes only the join's max, and updates its priority", async () => {
@@ -56,6 +56,47 @@ test("media joins live at its min delay, retunes only the join's max, and update
 	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
 
 	effect.close();
+});
+
+test("media asks its group order on the request and carries a change of it in an update", async () => {
+	let initial: Moq.Track.Subscription | undefined;
+	const current = new Signal<Moq.Track.Subscription | undefined>(undefined);
+	const subscriber = {
+		close: () => undefined,
+		subscription: current,
+		update: (subscription: Moq.Track.Subscription) => current.set(subscription),
+	} as unknown as Moq.Track.Subscriber;
+	const broadcast = {
+		closed: new Once<Error | null>(),
+		track: () => ({
+			subscribe: (subscription: Moq.Track.Subscription) => {
+				initial = subscription;
+				current.set(subscription);
+				return subscriber;
+			},
+		}),
+	} as unknown as Moq.Broadcast.Consumer;
+	const delay = new Signal<Container.Delay>({ min: Duration.millis(100), max: Duration.millis(250) });
+	const buffered = new Signal(true);
+	const effect = new Effect();
+	try {
+		subscribeMedia(effect, {
+			broadcast,
+			track: "media",
+			priority: 1,
+			delay,
+			order: new Derived([buffered], mediaOrder),
+		});
+		const start = { live: { min: Duration.millis(100), max: Duration.millis(250) } };
+		expect(initial).toEqual({ ranges: [{ start, priority: 1, order: "ascending" }] });
+
+		// Going live keeps the join where it started and only turns the order newest first.
+		buffered.set(false);
+		await waitFor(current, (value) => value?.ranges?.[0]?.order === "descending");
+		expect(current.peek()).toEqual({ ranges: [{ start, priority: 1, order: "descending" }] });
+	} finally {
+		effect.close();
+	}
 });
 
 for (const end of [

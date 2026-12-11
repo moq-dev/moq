@@ -175,11 +175,7 @@ impl Workers {
 			Some(tls) => {
 				// A second configured source must not be silently ignored.
 				anyhow::ensure!(
-					listen_tls.cert.is_empty()
-						&& listen_tls.key.is_empty()
-						&& listen_tls.generate.is_empty()
-						&& listen_tls.root.is_empty()
-						&& listen_tls.identity.is_none(),
+					!listen_tls.configured(),
 					"a shared TLS policy cannot be combined with listen.tls settings"
 				);
 				tls
