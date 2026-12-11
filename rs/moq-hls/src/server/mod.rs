@@ -158,14 +158,42 @@ struct Followed {
 struct Identities {
 	/// The identity the master playlist and manifest list: the latest to take over, which keeps
 	/// serving its ended tail once nothing serves the path.
-	current: Broadcaster,
+	current: Current,
 	/// Who serves the path now.
 	serving: Serving,
-	/// Every identity a listed URL still names, the current one included. A replaced identity
-	/// stays until its broadcast closes, so a player already on it plays out what it listed.
+	/// Every started identity a listed URL still names, the current one included. A replaced
+	/// identity stays until its broadcast closes, so a player already on it plays out what it listed.
 	by_id: HashMap<Arc<str>, Broadcaster>,
 	/// When the path was last used: first followed, or since, a lease that served something dropped.
 	used: Instant,
+}
+
+/// The identity a followed path lists.
+enum Current {
+	Started(Box<Broadcaster>),
+	/// Took over with no request since: nothing is read from it, not even its catalog, until a
+	/// request resolves it, so an unwatched takeover costs a metered origin nothing.
+	Pending(moq_net::broadcast::Consumer),
+}
+
+impl Current {
+	fn is_closed(&self) -> bool {
+		match self {
+			Self::Started(broadcaster) => broadcaster.is_closed(),
+			Self::Pending(broadcast) => broadcast.is_closed(),
+		}
+	}
+
+	fn is_clone(&self, broadcaster: &Broadcaster) -> bool {
+		matches!(self, Self::Started(current) if current.is_clone(broadcaster))
+	}
+
+	/// End its playlists at what they listed; a pending identity listed nothing.
+	fn replaced(&self) {
+		if let Self::Started(broadcaster) = self {
+			broadcaster.replaced();
+		}
+	}
 }
 
 /// Who serves a followed path now, as its follower last saw.
@@ -252,7 +280,7 @@ impl Followed {
 		let by_id = HashMap::from([(current.token().clone(), current.clone())]);
 		Self {
 			identities: Mutex::new(Identities {
-				current,
+				current: Current::Started(Box::new(current)),
 				serving: Serving::Current,
 				by_id,
 				used: kio::clock::now(),
@@ -262,15 +290,29 @@ impl Followed {
 		}
 	}
 
-	fn current(&self) -> (Broadcaster, Serving) {
-		let identities = self.identities.lock().unwrap();
-		(identities.current.clone(), identities.serving)
+	/// The listed identity, started now if no request had asked for it, and who serves the path.
+	fn current(&self, inner: &Inner) -> (Broadcaster, Serving) {
+		let mut identities = self.identities.lock().unwrap();
+		(identities.started(inner), identities.serving)
 	}
 
-	/// The identity `id`, and whether it serves the path now; `Minted` for one no URL of this
-	/// path names while a minted identity serves it, as a fresh resolution answers.
-	fn identity(&self, id: &str) -> Result<Option<(Broadcaster, bool)>, Unserved> {
+	/// Whether the listed identity's broadcast closed, and who serves the path, starting nothing.
+	fn peek(&self) -> (bool, Serving) {
 		let identities = self.identities.lock().unwrap();
+		(identities.current.is_closed(), identities.serving)
+	}
+
+	/// The identity `id`, started now if it is the listed one no request had asked for, and
+	/// whether it serves the path now; `Minted` for one no URL of this path names while a minted
+	/// identity serves it, as a fresh resolution answers.
+	fn identity(&self, inner: &Inner, id: &str) -> Result<Option<(Broadcaster, bool)>, Unserved> {
+		let mut identities = self.identities.lock().unwrap();
+		// Checked first: an identity returning after a gap names a replaced entry until it starts.
+		if let Current::Pending(broadcast) = &identities.current
+			&& broadcast.info().identity.as_ref().is_some_and(|identity| *export::token(identity) == *id)
+		{
+			identities.started(inner);
+		}
 		let Some(identity) = identities.by_id.get(id) else {
 			return match identities.serving {
 				Serving::Minted => Err(Unserved::Minted),
@@ -278,7 +320,7 @@ impl Followed {
 			};
 		};
 		// The current identity is live only while it serves the path; a replaced one until it closes.
-		let serves = identities.serving == Serving::Current || !identity.is_clone(&identities.current);
+		let serves = identities.serving == Serving::Current || !identities.current.is_clone(identity);
 		Ok(Some((identity.clone(), serves && !identity.is_closed())))
 	}
 
@@ -326,8 +368,9 @@ impl Followed {
 		self.identities.lock().unwrap().serving = serving;
 	}
 
-	/// List `broadcaster` from now on. An identity returning after a gap keeps its identity, and
-	/// so its id, which then names the new broadcaster.
+	/// List `broadcast` from now on, starting it once a request resolves it. An identity
+	/// returning after a gap keeps its identity, and so its id, which then names the new
+	/// broadcaster.
 	///
 	/// One still open is being replaced: its playlists and recordings end at what it listed so
 	/// far, even while its publisher keeps sending. It is cut before the replacement is listed,
@@ -336,15 +379,12 @@ impl Followed {
 	/// If that identity takes the path back, it is served afresh under the same id: it reads the
 	/// same records, so its segment URLs name the same bytes, and playlists are never cached, so
 	/// only a player that reloads its ended playlist sees it go on.
-	fn start(&self, broadcaster: Broadcaster) {
+	fn take_over(&self, broadcast: moq_net::broadcast::Consumer) {
 		let mut identities = self.identities.lock().unwrap();
-		if !identities.current.is_clone(&broadcaster) && !identities.current.is_closed() {
+		if !identities.current.is_closed() {
 			identities.current.replaced();
 		}
-		identities
-			.by_id
-			.insert(broadcaster.token().clone(), broadcaster.clone());
-		identities.current = broadcaster;
+		identities.current = Current::Pending(broadcast);
 		identities.serving = Serving::Current;
 	}
 
@@ -367,7 +407,20 @@ impl Followed {
 	fn forget_closed(&self, waiter: &kio::Waiter) {
 		let mut identities = self.identities.lock().unwrap();
 		let Identities { current, by_id, .. } = &mut *identities;
-		by_id.retain(|_, broadcaster| broadcaster.is_clone(current) || broadcaster.poll_closed(waiter).is_pending());
+		by_id.retain(|_, broadcaster| current.is_clone(broadcaster) || broadcaster.poll_closed(waiter).is_pending());
+	}
+}
+
+impl Identities {
+	/// The listed identity, starting it if it is pending.
+	fn started(&mut self, inner: &Inner) -> Broadcaster {
+		let broadcaster = match &self.current {
+			Current::Started(broadcaster) => return (**broadcaster).clone(),
+			Current::Pending(broadcast) => inner.serve(broadcast.clone(), None),
+		};
+		self.by_id.insert(broadcaster.token().clone(), broadcaster.clone());
+		self.current = Current::Started(Box::new(broadcaster.clone()));
+		broadcaster
 	}
 }
 
@@ -416,7 +469,7 @@ impl Server {
 	/// Once another identity takes over, the one returned here ends: its playlists and its
 	/// [`renditions`](Broadcaster::renditions) and [`segments`](crate::export::Rendition::segments)
 	/// cursors finish cleanly after the segments it listed before the takeover, even if its
-	/// publisher keeps sending. Ask again for the replacement, which starts at once.
+	/// publisher keeps sending. Ask again for the replacement, which starts on that ask.
 	///
 	/// Spawns the path's follower and each identity's driver on the tokio runtime, since the
 	/// server is an axum edge. The follower ends once the path goes a linger without a request
@@ -431,7 +484,7 @@ impl Server {
 	/// The path stays followed while the returned handle or a clone of it lives.
 	pub(crate) async fn current(&self, name: &str, live: bool) -> Result<Visit, Unserved> {
 		let leased = self.followed(name).await?;
-		let (current, serving) = leased.followed.current();
+		let (current, serving) = leased.followed.current(&self.inner);
 		match serving {
 			Serving::Minted => return Err(Unserved::Minted),
 			Serving::Nothing if live => return Err(Unserved::NotLive),
@@ -448,7 +501,7 @@ impl Server {
 		let leased = self.followed(name).await?;
 		let identity = leased
 			.followed
-			.identity(id)?
+			.identity(&self.inner, id)?
 			.filter(|(_, serves)| !live || *serves)
 			.map(|(identity, _)| leased.visit(identity));
 		Ok(identity)
@@ -462,8 +515,8 @@ impl Server {
 		// Otherwise the follower tracks the path, tail included.
 		let lingering = match self.inner.broadcasts.lock().unwrap().get(name) {
 			Some(followed) => {
-				let (current, serving) = followed.current();
-				if serving != Serving::Current || !current.is_closed() {
+				let (closed, serving) = followed.peek();
+				if serving != Serving::Current || !closed {
 					return Ok(followed.lease());
 				}
 				Some(followed.lease())
@@ -529,7 +582,7 @@ impl Server {
 		{
 			let mut broadcasts = self.inner.broadcasts.lock().unwrap();
 			if let Some(existing) = broadcasts.get(name) {
-				if !existing.current().0.is_closed() {
+				if !existing.peek().0 {
 					return Ok(existing.lease());
 				}
 				// A player may still be on a replaced identity of another identity, which the
@@ -672,11 +725,11 @@ impl Follow {
 					if inner.config.named && !named(&broadcast) {
 						// A minted identity took over: end the named one's playlists, which serve
 						// their tail, and refuse the path until a named one returns.
-						followed.current().0.replaced();
+						followed.identities.lock().unwrap().current.replaced();
 						followed.serve(Serving::Minted);
 						continue;
 					}
-					followed.start(inner.serve(broadcast, None));
+					followed.take_over(broadcast);
 				}
 				Ok(None) => {
 					self.failed = false;
@@ -825,6 +878,18 @@ mod tests {
 		broadcaster
 	}
 
+	async fn closed_broadcast() -> moq_net::broadcast::Consumer {
+		let origin = produce_origin();
+		let producer = origin
+			.route("gone", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let broadcast = origin.consume().request("gone", None).await.expect("the broadcast resolves");
+		producer.broadcast().close();
+		settle().await;
+		broadcast
+	}
+
 	#[tokio::test]
 	async fn broadcaster_replaces_finished_cached_identity() {
 		let origin = produce_origin();
@@ -942,6 +1007,60 @@ mod tests {
 			server.inner.broadcasts.lock().unwrap().is_empty(),
 			"the idle tail stayed"
 		);
+	}
+
+	/// A takeover nobody requests reads nothing through the origin, not even its catalog, while
+	/// the replaced identity's playlists still end at the takeover; the first request after it
+	/// starts reading the replacement.
+	#[tokio::test(start_paused = true)]
+	async fn an_unrequested_takeover_reads_nothing() {
+		let origin = produce_origin();
+		let server = Server::new(origin.consume(), Default::default());
+		let _old = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let first = server.broadcaster("live").await.expect("broadcast announced");
+
+		let new = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+		let mut requests = new.broadcast().requests();
+		let asking = asked.clone();
+		tokio::spawn(async move {
+			let mut answered = Vec::new();
+			while let Ok(track) = requests.requested_track().await {
+				asking.lock().unwrap().push(track.name().to_string());
+				answered.push(track.accept(None));
+			}
+		});
+
+		// The follower saw the takeover: it cut the replaced identity's renditions.
+		let mut renditions = first.renditions();
+		kio::clock::timeout(Duration::from_secs(5), async {
+			while renditions.next().await.expect("cut cleanly").is_some() {}
+		})
+		.await
+		.expect("the replaced identity ends");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		settle().await;
+		assert!(
+			asked.lock().unwrap().is_empty(),
+			"an unrequested takeover asked for {:?}",
+			asked.lock().unwrap()
+		);
+
+		let current = server.broadcaster("live").await.expect("broadcast announced");
+		assert_eq!(current.token(), &crate::export::token(&new.identity()));
+		eventually(async || {
+			asked
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|name| name == hang::Catalog::DEFAULT_NAME)
+		})
+		.await;
 	}
 
 	/// A worker claiming `live` behind a lite-07 session into a proxying viewer origin, answering
@@ -1219,7 +1338,7 @@ mod tests {
 
 		// The follower has not yet seen the takeover identity close.
 		let followed = Followed::new(open.clone());
-		followed.start(closed_broadcaster().await);
+		followed.take_over(closed_broadcast().await);
 		server
 			.inner
 			.broadcasts
