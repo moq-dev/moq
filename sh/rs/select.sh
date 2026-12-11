@@ -6,7 +6,9 @@
 # Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
-# workspace, as is a change to anything every crate is built or tested by.
+# workspace, as is a change to anything every crate is built or tested by. A
+# root Cargo.toml or Cargo.lock change selects the crates it reaches when
+# CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
 
 usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all"
@@ -22,9 +24,29 @@ select_packages() {
         echo ALL
         return
     fi
-    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|Cargo\.(toml|lock)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|\.config/(nextest|hakari)\.toml)$' "$list"; then
+    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
         echo ALL
         return
+    fi
+
+    # The root manifest and lockfile seed the crates their change reaches
+    # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
+    # diffed from (sh/dispatch.sh sets it). Without one, every crate.
+    # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
+    # beside a crate, so a root manifest or lockfile change that selects none,
+    # such as a bump only the fuzz crates use, still selects every crate.
+    local lock_seeds='' lockfile=''
+    if grep -qxE 'Cargo\.(toml|lock)' "$list"; then
+        lockfile=1
+        if [[ -z "${CHANGED_BASE:-}" ]]; then
+            echo ALL
+            return
+        fi
+        lock_seeds=$(python3 sh/rs/lock-seeds.py "$CHANGED_BASE")
+        if [[ "$lock_seeds" == ALL ]]; then
+            echo ALL
+            return
+        fi
     fi
 
     # `--no-deps` keeps this to workspace members and off the network.
@@ -78,6 +100,7 @@ select_packages() {
     # selector's tests check that.
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
+        [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
         # The gate's Send-depth proof of moq-net's session driver is this script.
         sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
         # So is its proof that kuic's receive loop drops no decoded frame whole.
@@ -122,7 +145,10 @@ select_packages() {
 	' <<<"$edges")
     selected=$(printf '%s\n%s\n' "$selected" "$targets" | sed '/^$/d' | sort -u)
 
-    [[ -n "$selected" ]] || return 0
+    if [[ -z "$selected" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
 
     # Cargo's own package ids, not bare names: a workspace crate that is also
     # pulled from crates.io (kio) makes `--package kio` ambiguous, and cargo
@@ -134,7 +160,10 @@ select_packages() {
 		| select(.name as $name | $want | index($name) != null)
 		| "--package \(.id)"
 	' <<<"$metadata" | sort -u | tr '\n' ' ')
-    [[ -n "$pkg_flags" ]] || return 0
+    if [[ -z "$pkg_flags" ]]; then
+        [[ -z "$lockfile" ]] || echo ALL
+        return 0
+    fi
     printf '%s\n%s\n' "$pkg_flags" "$(printf '%s\n' "$seeds" | tr '\n' ' ')"
 }
 

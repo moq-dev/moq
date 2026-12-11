@@ -129,6 +129,34 @@ fn a_large_frame_inflates_into_segments() {
 	}
 }
 
+/// A slice declaring a large frame commits memory as it produces output, not up front:
+/// one that produces nothing leaves only a `CHUNK` of room, which doubles as it fills.
+#[test]
+fn output_grows_with_what_is_produced() {
+	let mut out = Output::new(32 << 20);
+	assert_eq!(out.spare().unwrap().len(), CHUNK);
+	out.advance(CHUNK).unwrap();
+	assert_eq!(out.spare().unwrap().len(), CHUNK);
+	assert_eq!(out.open.len(), 2 * CHUNK);
+
+	// A short frame's only segment is no longer than the frame.
+	let mut out = Output::new(5);
+	assert_eq!(out.spare().unwrap().len(), 5);
+}
+
+/// A segment holds no capacity past its length, even where growth clamps short of doubling.
+#[test]
+fn output_capacity_matches_its_length() {
+	let size = SEGMENT + 600 * 1024;
+	let mut out = Output::new(size);
+	while let Some(room) = out.spare().map(|room| room.len()) {
+		assert_eq!(out.open.capacity(), out.open.len());
+		out.advance(room).unwrap();
+	}
+	assert_eq!(out.open.capacity(), 600 * 1024);
+	assert_eq!(out.finish().unwrap().len(), size);
+}
+
 /// A bomb stops inflating at its declared size: past it, the decoder produces at most
 /// the one-byte probe, so no output is allocated beyond the declaration.
 #[test]

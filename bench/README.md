@@ -1154,6 +1154,13 @@ benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of
 its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full Nightly
 writes about 0.87 MiB, so the step fails rather than upload more.
 
+## JS edit loop
+
+`quest gate python3 bench/js-loop.py` times `sh/js/workspace.py check` and `test`
+(wall and child CPU) after a one-line `@moq/net` edit that keeps its declarations,
+one that changes them, and one from a clean build, restoring the file after each
+sample. `--actions`, `--scenarios` and `--samples` narrow a run.
+
 ## Local check capacity
 
 Prepare the same warm dependencies and artifacts in each isolated checkout, then
