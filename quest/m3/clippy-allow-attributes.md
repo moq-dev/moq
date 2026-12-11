@@ -4,7 +4,7 @@
 
 Enable `clippy::allow_attributes = "warn"` across the Rust workspace (root `Cargo.toml` `[workspace.lints.clippy]` plus `rs/moq-net/Cargo.toml`, whose crate-local `[lints.*]` tables do not inherit workspace lints, keeping `rs/kio/Cargo.toml`'s existing setting) and convert or delete every remaining `#[allow(...)]` attribute across `rs/` (outside `kio/macros` UI tests), so stale lint suppressions fail Clippy automatically via `unfulfilled_lint_expectations`.
 
-Non-goals: enabling new restriction lints (`unwrap_used`, `indexing_slicing`, `arithmetic_side_effects`, `panic` stay in [panic-lints-spike](/quest/m3/panic-lints-spike.md)), changing public APIs, or adding new `#[allow]` escape hatches.
+Non-goals: enabling new restriction lints (`unwrap_used`, `indexing_slicing`, `arithmetic_side_effects`, `panic` stay in [panic-lints-spike](/quest/0.22.x/panic-lints-spike.md)), changing public APIs, or adding new `#[allow]` escape hatches.
 
 ## Plan
 
