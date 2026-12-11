@@ -1141,8 +1141,11 @@ impl<R: Route> Conn<R> {
 						// first datagram or potentially pad it to `min_mtu`.
 						// A probe's duplicates split to fit any segment.
 						if space_id == SpaceId::Data && !bandwidth_probe {
-							// `pn` is already the next segment's: the first took its number when
-							// its packet was begun
+							// The number the next segment takes, which the iteration peeked too: read
+							// again rather than keep that one live across the iteration, where it
+							// costs the send loop a spill on every packet
+							let p = &self.paths[path];
+							let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
 							let frame_space_1rtt =
 								segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
 							let can_send = self.space_can_send::<DATA>(path, space_id, frame_space_1rtt);
@@ -1150,13 +1153,10 @@ impl<R: Route> Conn<R> {
 							// size rather than leave the segment to ACKs and a PING; ACKs alone, as a
 							// limit holding the data back leaves them, must fit their newest range,
 							// or they too wait for a batch of their own
-							let fits = match ack_eliciting {
-								true => can_send.other || route_due.other,
-								false => {
-									(can_send.acks || route_due.acks)
-										&& self.acks_fit_alone::<DATA>(now, path, frame_space_1rtt)
-								}
-							};
+							let fits = (!held && (can_send.other || route_due.other))
+								|| (!ack_eliciting
+									&& (can_send.acks || route_due.acks)
+									&& self.acks_fit_alone::<DATA>(now, path, frame_space_1rtt));
 							if !fits {
 								break;
 							}
