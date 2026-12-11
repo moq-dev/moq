@@ -204,11 +204,7 @@ objc2-replay-kit = { version = "0.3.2", optional = true, default-features = fals
     "RPScreenRecorder",
 ] }
 # The app's background notification, where ReplayKit's in-app capture pauses.
-objc2-ui-kit = { version = "0.3.2", optional = true, default-features = false, features = [
-    "std",
-    "UIApplication",
-    "UIResponder",
-] }
+objc2-ui-kit = { version = "0.3.2", optional = true, default-features = false, features = ["std", "UIApplication", "UIResponder"] }
 
 [target.'cfg(target_os="linux")'.dependencies]
 ash = { workspace = true, optional = true }
