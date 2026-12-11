@@ -18248,6 +18248,12 @@ rec {
             packageId = "base64 0.23.1";
           }
           {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [ "default-hasher" ];
+          }
+          {
             name = "jsonwebtoken";
             packageId = "jsonwebtoken";
           }

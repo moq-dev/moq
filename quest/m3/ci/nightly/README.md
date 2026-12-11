@@ -708,7 +708,7 @@ New children:
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
-- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
+- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): moq-auth's key lookup, +14.5% (fixed by [moq-dev/moq#11054](https://github.com/moq-dev/moq/pull/11054)).
 - `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
   `mux-cmaf-import` (accepted and quest deleted 2026-12-07 by maintainer as unconfirmed noise), +13.6% with one flat round.
 Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
