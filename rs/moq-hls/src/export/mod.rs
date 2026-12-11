@@ -209,7 +209,9 @@ impl Subscribing {
 	pub(crate) fn new(broadcast: &moq_net::broadcast::Consumer) -> Self {
 		Self::Both {
 			hang: catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Hang),
-			msf: Msf::Asking(catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Msf)),
+			// Nothing here serves text, so a text track this reader cannot carry is left out
+			// instead of failing the catalog, and the video and audio with it.
+			msf: Msf::Asking(catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Msf).skip_unsupported_text()),
 		}
 	}
 
@@ -2247,6 +2249,82 @@ mod tests {
 			.rendition(Kind::Video, "video0")
 			.expect("video discovered from the MSF catalog");
 		assert_eq!(rendition.interval(), Duration::from_secs(2));
+	}
+
+	// Captions on an event timeline, which this export does not carry, are left out: the video
+	// and audio beside them are served. The catalog is the one an encoder publishes.
+	#[tokio::test(start_paused = true)]
+	async fn an_event_timeline_subtitle_track_does_not_stop_the_export() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let catalog = broadcast
+			.broadcast()
+			.create_track("catalog", hang::Catalog::default_track_info())
+			.unwrap();
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"loc","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
+			{"name":"audio0","packaging":"loc","isLive":true,"role":"audio","codec":"opus",
+			"samplerate":48000,"channelConfig":"2","maxGroupDuration":2000},
+			{"name":"subtitles.op47","packaging":"eventtimeline","isLive":true,"role":"subtitle",
+			"eventType":"urn:msf:captions:webvtt","mimeType":"application/json","lang":"nl"}]}"#;
+		let _group = catalog
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
+			.await
+			.expect("the MSF catalog is read");
+		assert!(broadcaster.rendition(Kind::Video, "video0").is_some());
+		assert!(broadcaster.rendition(Kind::Audio, "audio0").is_some());
+	}
+
+	// HLS exports audio and video from catalogs that also carry independent text timelines.
+	#[tokio::test(start_paused = true)]
+	async fn an_msf_subtitle_timeline_preserves_the_audio_video_playlist() {
+		let origin = produce_origin();
+		let source = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+		settle().await;
+		let broadcast = source.broadcast();
+		let catalog = broadcast
+			.create_track("catalog", hang::Catalog::default_track_info())
+			.unwrap();
+		let video = broadcast.create_track("video0", timed()).unwrap();
+		let audio = broadcast.create_track("audio0", timed()).unwrap();
+		let json = r#"{"version":"draft-02","tracks":[
+			{"name":"video0","packaging":"legacy","isLive":true,"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
+			{"name":"audio0","packaging":"legacy","isLive":true,"role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","maxGroupDuration":2000},
+			{"name":"video0.timeline","packaging":"mediatimeline","isLive":true,"role":"mediatimeline","mimeType":"application/json","depends":["video0"]},
+			{"name":"audio0.timeline","packaging":"mediatimeline","isLive":true,"role":"mediatimeline","mimeType":"application/json","depends":["audio0"]},
+			{"name":"subtitles.op47","packaging":"eventtimeline","isLive":true,"role":"subtitle","eventType":"urn:msf:captions:webvtt","mimeType":"application/json","lang":"nl","depends":["video0"]}
+		]}"#;
+		let _catalog = catalog
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		for i in 0..4 {
+			keyframe_group(&video, i).finish().unwrap();
+			create_with(
+				&audio,
+				hang::container::Frame {
+					timestamp: moq_net::Timestamp::from_millis(i * 2000).unwrap(),
+					payload: bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+				},
+			)
+			.finish()
+			.unwrap();
+		}
+		let exporter = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		kio::clock::timeout(Duration::from_secs(5), exporter.ready())
+			.await
+			.expect("playable catalog");
+		let master = exporter.master_playlist(None);
+		assert!(master.contains("video/video0/media.m3u8"), "{master}");
+		assert!(master.contains("audio/audio0/media.m3u8"), "{master}");
+		assert!(!master.contains("subtitles.op47"));
+		assert!(!master.contains(".timeline"));
 	}
 
 	// A broadcast with both catalogs is read from hang, whatever its MSF catalog says.

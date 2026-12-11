@@ -65,6 +65,7 @@ impl<E: CatalogExt> Consumer<E> {
 /// A catalog subscription awaiting its track: [`Consumer::new`] for a caller that polls.
 pub struct Subscribing<E: CatalogExt> {
 	pending: Pending<E>,
+	skip_unsupported_text: bool,
 }
 
 enum Pending<E: CatalogExt> {
@@ -84,8 +85,16 @@ impl<E: CatalogExt> Subscribing<E> {
 			Ok(track) => Self::track(track, format),
 			Err(err) => Self {
 				pending: Pending::Failed(err.into()),
+				skip_unsupported_text: false,
 			},
 		}
+	}
+
+	/// Leave out a text track of an MSF catalog whose packaging cannot be carried, with a
+	/// warning, where the default fails the catalog. For a reader that does nothing with text.
+	pub fn skip_unsupported_text(mut self) -> Self {
+		self.skip_unsupported_text = true;
+		self
 	}
 
 	/// Subscribe to `track`, the catalog track `format` names.
@@ -94,7 +103,10 @@ impl<E: CatalogExt> Subscribing<E> {
 			CatalogFormat::Hang => Pending::Hang(Box::new(super::hang::Consumer::new(track))),
 			CatalogFormat::Msf => Pending::Msf(track.subscribe(None).into_inner()),
 		};
-		Self { pending }
+		Self {
+			pending,
+			skip_unsupported_text: false,
+		}
 	}
 
 	/// The catalog consumer, once the track subscription is confirmed.
@@ -106,7 +118,8 @@ impl<E: CatalogExt> Subscribing<E> {
 			Pending::Msf(subscribing) => {
 				let track = ready!(subscribing.poll_ok(waiter))?;
 				self.pending = Pending::Done;
-				let inner = State::Msf(super::msf::Consumer::new(track));
+				let inner =
+					State::Msf(super::msf::Consumer::new(track).skip_unsupported_text(self.skip_unsupported_text));
 				return Poll::Ready(Ok(Consumer { inner }));
 			}
 			Pending::Failed(err) => return Poll::Ready(Err(err.clone())),
