@@ -17,10 +17,14 @@
 # foreign trait's method breaks, since users implement it: UniFFI declares it pure
 # `virtual`, a bare `virtual` line plus one ending `= 0;`. Every other added line
 # breaks, such as a required property of an interface or a C struct field, function
-# pointers included.
+# pointers included. For JS, a removed line whose replacement only appends optional
+# parameters to the same function, method, or constructor reads as unchanged; like a
+# new class member, this accepts that `Parameters` widens and that a subclass override
+# with its own extra parameter may clash.
 /^(@@|\\)/ { next }
 { lines[++n] = $0 }
 END {
+    if (lang == "js") pair_extensions()
     # First the functions the baseline declares, each keyed by its enclosing declarations and name.
     for (i = 1; i <= n; i++) {
         if (!enter(i)) continue
@@ -91,4 +95,64 @@ function function_name(line) {
     line = substr(line, RSTART, RLENGTH)
     sub(/.*function[[:space:]]+/, "", line)
     return line
+}
+
+# Blank each removed line that an added line in the same changed run only extends with optional
+# parameters, and mark that added line unchanged. `enter` skips the blank line.
+function pair_extensions(   i, j, k, end, paired) {
+    for (i = 1; i <= n; i = end > i ? end : i + 1) {
+        for (j = i; j <= n && substr(lines[j], 1, 1) == "-"; j++);
+        for (end = j; end <= n && substr(lines[end], 1, 1) == "+"; end++);
+        for (k = i; k < j; k++)
+            for (paired = j; paired < end; paired++)
+                if (substr(lines[paired], 1, 1) == "+" && extends(substr(lines[k], 2), substr(lines[paired], 2))) {
+                    lines[k] = ""
+                    lines[paired] = " " substr(lines[paired], 2)
+                    break
+                }
+    }
+}
+
+# Whether the signature `new` is `old` with only optional parameters appended.
+function extends(old, new,   head, params, tail, extra) {
+    if (!signature(old)) return 0
+    head = sig_head; params = sig_params; tail = sig_tail
+    if (!signature(new) || sig_head != head || sig_tail != tail) return 0
+    if (head !~ /^[[:space:]]*(((export|declare|static|public|protected|private|abstract|async|function)[[:space:]]+)*[A-Za-z_$][A-Za-z0-9_$]*(<.*>)?\??)$/) return 0
+    if (params ~ /^[[:space:]]*$/) extra = sig_params
+    else if (index(sig_params, params ",") == 1) extra = substr(sig_params, length(params) + 2)
+    else return 0
+    return optional_params(extra)
+}
+
+# Split `line` into `sig_head`, the parameter list `sig_params` inside its first balanced
+# parentheses, and `sig_tail` after them. False when it has none.
+function signature(line,   i, c, d) {
+    if (!(i = index(line, "("))) return 0
+    sig_head = substr(line, 1, i - 1)
+    for (d = 0; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (c == "(") d++
+        else if (c == ")" && !--d) break
+    }
+    if (d) return 0
+    sig_params = substr(line, length(sig_head) + 2, i - length(sig_head) - 2)
+    sig_tail = substr(line, i + 1)
+    return 1
+}
+
+# Whether every top-level comma-separated parameter in `list` is optional (`name?: T`).
+function optional_params(list,   i, c, d, start) {
+    if (list ~ /^[[:space:]]*$/) return 0
+    list = list ","
+    for (i = start = 1; i <= length(list); i++) {
+        c = substr(list, i, 1)
+        if (c ~ /[[({<]/) d++
+        else if (c ~ /[])}]/ || (c == ">" && substr(list, i - 1, 1) != "=")) d--
+        else if (c == "," && !d) {
+            if (substr(list, start, i - start) !~ /^[[:space:]]*[A-Za-z_$][A-Za-z0-9_$]*\?:/) return 0
+            start = i + 1
+        }
+    }
+    return 1
 }

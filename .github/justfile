@@ -112,6 +112,7 @@ test changed="--all":
     job bun test ./sh/gh/setup.test.ts
     job bun test ./sh/gh/cache.test.ts
     job bun sh/gh/queue.test.ts
+    job python3 sh/gh/dependabot.test.py
     job python3 sh/gh/install-formula.test.py
     job sh/gh/release.test.sh
     job sh/api-diff/breaks.test.sh
@@ -249,3 +250,8 @@ pages-deploy artifact:
 # Re-measure stale planned-break pins and prepare their release update PR.
 remeasure:
     bun sh/gh/remeasure.ts
+
+# Classify a Dependabot PR for auto-landing or writer handoff.
+[positional-arguments]
+dependabot *args:
+    python3 sh/gh/dependabot.py "$@"
