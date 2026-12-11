@@ -107,6 +107,10 @@ select_packages() {
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
+        # The fuzz/ harness's shims sit in a directory named after the crate they fuzz,
+        # and its manifest builds them all; the crate's lint checks and resolves them.
+        sed -nE 's#^fuzz/fuzz_targets/([^/]+)/.*#\1#p' "$list"
+        if grep -qx 'fuzz/Cargo\.toml' "$list"; then ls fuzz/fuzz_targets; fi
         jq -r --rawfile list "$list" '
             def resolve: gsub("\\\\"; "/") | reduce split("/")[] as $s ([];
                 if $s == ".." then .[:-1] elif $s == "." then . else . + [$s] end) | join("/");

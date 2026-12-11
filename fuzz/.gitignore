@@ -1,4 +1,6 @@
 Cargo.lock
 artifacts
+corpus
 coverage
+seeds
 target

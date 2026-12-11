@@ -80,6 +80,9 @@ lint *args:
     for manifest in rs/kio/verify/Cargo.toml rs/moq-net/verify-verus/Cargo.toml; do
         run cargo metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null & pids+=($!)
     done
+    # The fuzz/ harness is outside the workspace, so resolve it here or a renamed crate or
+    # dropped feature breaks only Nightly. It seeds its gitignored lockfile as sh/rs/fuzz.sh does.
+    (cp Cargo.lock fuzz/Cargo.lock && run cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null) & pids+=($!)
     run python3 sh/rs/hakari.py & pids+=($!)
     run python3 sh/rs/crypto.py & pids+=($!)
     run just rs bans & pids+=($!)
@@ -93,6 +96,7 @@ lint *args:
 fix *args:
     bash sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets "$@"
     cargo fmt --all
+    rustfmt --edition 2024 fuzz/fuzz_targets/*/*.rs
     cargo shear --fix
     cargo hakari generate
     cargo sort --no-format . $(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')

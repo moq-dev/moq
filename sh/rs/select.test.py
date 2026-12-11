@@ -589,6 +589,12 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
 
+    def test_a_fuzz_shim_selects_the_crate_it_fuzzes(self):
+        # fuzz/ is outside the workspace, so its shims would otherwise select nothing.
+        self.assertIn("moq-net", self.selected_crates("fuzz/fuzz_targets/moq-net/lite.rs"))
+        self.assertTrue({"kuic-sock", "moq-auth"} <= self.selected_crates("fuzz/Cargo.toml"))
+        self.assertRegex("fuzz/fuzz_targets/moq-net/lite.rs", dispatch_scope())
+
     def test_a_nested_crate_owns_its_files(self):
         # kio-macros sits at rs/kio/macros, inside kio's directory.
         self.assertTrue({"kio-macros", "kio", "moq-net"} <= self.selected_crates("rs/kio/macros/src/lib.rs"))

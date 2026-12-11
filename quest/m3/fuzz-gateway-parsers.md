@@ -25,7 +25,8 @@ Agent's choices, for the implementer to revisit:
   body, a datagram to the mux), and report a finding upstream. str0m fuzzes
   its own network input (algesten/str0m `54bf16ee`), so start with the
   parts it does not, such as moq-webrtc's SDP text handling in `sdp.rs`.
-- The same shape as the relay parsers' targets (`rs/qmux/fuzz/`, `rs/moq-auth/fuzz/`).
+- The same shape as the relay parsers' targets: a shim in `fuzz/fuzz_targets/<crate>/`,
+  a `[[bin]]` in `fuzz/Cargo.toml`, and regressions in `rs/<crate>/fuzz/regressions/`.
   Where JS has the same decoder (JSON, the catalog, MSF), commit findings to
   the shared `fixtures/` corpus.
 - If the first runs find more than one PR can fix, land the targets with
