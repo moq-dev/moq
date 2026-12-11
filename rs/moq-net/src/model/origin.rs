@@ -2306,31 +2306,41 @@ struct OriginScope {
 struct Exact(Option<Arc<[Path]>>);
 
 impl Exact {
+	/// The limit to exactly `paths`, sorted for lookup. `None` when there are none.
+	fn of(mut paths: Vec<Path>) -> Option<Self> {
+		paths.sort_unstable();
+		paths.dedup();
+		(!paths.is_empty()).then(|| Self(Some(paths.into())))
+	}
+
 	/// Whether no exact path limits anything.
 	fn is_whole(&self) -> bool {
 		self.0.is_none()
 	}
 
+	/// Whether `text` is one of the exact paths.
+	fn holds(exact: &[Path], text: &str) -> bool {
+		exact.binary_search_by(|path| path.as_str().cmp(text)).is_ok()
+	}
+
 	/// Whether the absolute `path` itself is reachable: one of the exact paths.
 	fn admits(&self, path: &Path) -> bool {
-		self.0.as_deref().is_none_or(|exact| exact.contains(path))
+		self.0.as_deref().is_none_or(|exact| Self::holds(exact, path.as_str()))
 	}
 
 	/// Whether a route at the absolute `prefix` covers an exact path: one at or beneath it.
 	fn reaches(&self, prefix: &Path) -> bool {
-		self.0
-			.as_deref()
-			.is_none_or(|exact| exact.iter().any(|exact| exact.has_prefix(prefix)))
-	}
-
-	/// Whether an exact path lies at, above, or beneath the absolute `path`, so not all of its
-	/// subtree is reachable.
-	fn limits(&self, path: &Path) -> bool {
-		self.0.as_deref().is_some_and(|exact| {
-			exact
-				.iter()
-				.any(|exact| exact.has_prefix(path) || path.has_prefix(exact))
-		})
+		let Some(exact) = self.0.as_deref() else {
+			return true;
+		};
+		let prefix = prefix.as_str();
+		if prefix.is_empty() || Self::holds(exact, prefix) {
+			return true;
+		}
+		// Sorted, the paths beneath `prefix` are a run starting with `prefix/`.
+		let below = format!("{prefix}/");
+		let first = exact.partition_point(|path| path.as_str() < below.as_str());
+		exact.get(first).is_some_and(|path| path.as_str().starts_with(&below))
 	}
 
 	/// These limits within `allowed`, further limited to `paths` when given. `None` when no
@@ -2339,31 +2349,33 @@ impl Exact {
 		let Some(kept) = paths.or(self.0.as_deref()) else {
 			return Some(Self(None));
 		};
-		let mut exact: Vec<Path> = Vec::new();
-		for path in kept {
-			let within = allowed.matches(path.as_str()) && self.0.as_deref().is_none_or(|old| old.contains(path));
-			if within && !exact.contains(path) {
-				exact.push(path.clone());
-			}
-		}
-		(!exact.is_empty()).then(|| Self(Some(exact.into())))
+		Self::of(
+			(kept.iter())
+				.filter(|path| allowed.matches(path.as_str()) && self.admits(path))
+				.cloned()
+				.collect(),
+		)
+	}
+
+	/// The exact paths as prefixes: what `allowed` narrows to, so it names no prefix the
+	/// limit left nothing in.
+	fn prefixes(&self) -> Option<Prefixes> {
+		let exact = self.0.as_deref()?;
+		Some(
+			(exact.iter())
+				.filter_map(|path| crate::Prefix::all().rooted(path.as_str()).ok())
+				.collect(),
+		)
 	}
 
 	/// These limits for a cursor reading through `mount`, in the space of its target. `None`
-	/// when nothing the mount holds is reachable: an exact path above the mount point leaves
-	/// everything beneath it out.
+	/// when no exact path lies at or beneath the mount point.
 	fn through(&self, mount: &Mount) -> Option<Self> {
 		let Some(exact) = self.0.as_deref() else {
 			return Some(Self(None));
 		};
-		let mut resolved = Vec::new();
-		for path in exact {
-			if mount.at.has_prefix(path) && *path != mount.at {
-				return None;
-			}
-			resolved.extend(mount.resolve(path));
-		}
-		(!resolved.is_empty()).then(|| Self(Some(resolved.into())))
+		// A path above the mount point is not the mount's; one at or beneath it resolves there.
+		Self::of(exact.iter().filter_map(|path| mount.resolve(path)).collect())
 	}
 }
 
@@ -2480,15 +2492,7 @@ impl OriginScope {
 
 	/// This view narrowed to the absolute `prefixes`: the paths in both.
 	fn narrow(&self, prefixes: &Prefixes) -> Option<Self> {
-		let allowed = self.allowed.intersect(prefixes);
-		if allowed.is_empty() {
-			return None;
-		}
-		Some(Self {
-			exact: self.exact.narrow(&allowed, None)?,
-			allowed,
-			..self.clone()
-		})
+		self.limit(prefixes, None)
 	}
 
 	/// This view narrowed to exactly the absolute `paths`: those it reaches, and nothing
@@ -2498,13 +2502,23 @@ impl OriginScope {
 			.map(|path| crate::Prefix::all().rooted(path.as_str()))
 			.collect::<Result<Prefixes, _>>()
 			.map_err(|_| BoundsExceeded)?;
-		let Some(scope) = self.narrow(&prefixes) else {
-			return Ok(None);
-		};
-		Ok(scope
-			.exact
-			.narrow(&scope.allowed, Some(paths))
-			.map(|exact| Self { exact, ..scope }))
+		Ok(self.limit(&prefixes, Some(paths)))
+	}
+
+	/// This view narrowed to the absolute `prefixes`, and to exactly `paths` when given. With
+	/// exact paths, `allowed` keeps only the prefixes naming them, so it never holds one a
+	/// dropped exact path left behind.
+	fn limit(&self, prefixes: &Prefixes, paths: Option<&[Path]>) -> Option<Self> {
+		let mut allowed = self.allowed.intersect(prefixes);
+		let exact = self.exact.narrow(&allowed, paths)?;
+		if let Some(named) = exact.prefixes() {
+			allowed = allowed.intersect(&named);
+		}
+		(!allowed.is_empty()).then(|| Self {
+			allowed,
+			exact,
+			..self.clone()
+		})
 	}
 
 	/// The mount the absolute `path` is under, if any.
@@ -3416,14 +3430,14 @@ impl Producer {
 		nameable(&at)?;
 		let overlaps = |a: &Path, b: &Path| a.has_prefix(b) || b.has_prefix(a);
 		// What the mount reads must all be reachable: the target itself for an exact mount, and
-		// otherwise its whole subtree, so no excluded subtree or exact path at, above, or beneath
-		// it.
+		// otherwise its whole subtree, so no excluded subtree at, above, or beneath it, and no
+		// exact paths, which never reach a whole subtree.
 		let reached = match exact {
 			true => self.scope.permits(&target),
 			false => {
 				self.scope.allowed.matches(target.as_str())
 					&& !self.scope.excluded.iter().any(|excluded| overlaps(&target, excluded))
-					&& !self.scope.exact.limits(&target)
+					&& self.scope.exact.is_whole()
 			}
 		};
 		if !reached {
@@ -9210,7 +9224,7 @@ impl Consumer {
 		let overlaps = |other: &Path| other.has_prefix(prefix) || prefix.has_prefix(other);
 		self.scope.allowed.matches(prefix.as_str())
 			&& !self.scope.excluded.iter().any(overlaps)
-			&& !self.scope.exact.limits(prefix)
+			&& self.scope.exact.is_whole()
 			&& !self.scope.mounts.iter().any(|mount| overlaps(&mount.at))
 	}
 

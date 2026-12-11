@@ -70,30 +70,35 @@ class Scope {
 
 	narrow(root: Path.Valid, prefixes: Path.Prefixes): Scope {
 		const joined = Path.encode(Path.join(this.root, root));
-		const rooted = prefixes.rooted(joined);
-		const allowed = this.allowed?.intersect(rooted) ?? rooted;
-		if (allowed.size === 0) throw new Error("origin scopes do not overlap");
-		return new Scope(joined, allowed, this.exact && this.#exactWithin(allowed, this.exact));
+		return this.#limit(joined, prefixes.rooted(joined), this.exact);
 	}
 
 	/** {@link narrow}, limited to exactly the root-relative `paths`. Mirrors rs/moq-net's `scope_exact`. */
 	narrowExact(root: Path.Valid, paths: Iterable<Path.Valid>): Scope {
 		const joined = Path.encode(Path.join(this.root, root));
 		const absolute = [...paths].map((path) => Path.encode(Path.join(joined, path)));
-		const rooted = new Path.Prefixes(absolute.map((path) => Path.Prefix.parse(path)));
-		const allowed = this.allowed?.intersect(rooted) ?? rooted;
-		return new Scope(joined, allowed, this.#exactWithin(allowed, absolute));
+		return this.#limit(joined, new Path.Prefixes(absolute.map((path) => Path.Prefix.parse(path))), absolute);
 	}
 
-	/** The `paths` within `allowed` that this scope's exact paths, if any, include. */
-	#exactWithin(allowed: Path.Prefixes, paths: Iterable<Path.Valid>): Set<Path.Valid> {
-		const exact = new Set<Path.Valid>();
-		for (const path of paths) {
-			if (allowed.matches(path) && (this.exact?.has(path) ?? true)) exact.add(path);
+	/**
+	 * This scope rooted at `root`, narrowed to `rooted` and, when given, to exactly the `paths` it
+	 * already reaches. With exact paths, `allowed` keeps only the prefixes naming them, so it never
+	 * holds one a dropped exact path left behind. Mirrors rs/moq-net's `OriginScope::limit`.
+	 */
+	#limit(root: Path.Valid, rooted: Path.Prefixes, paths?: Iterable<Path.Valid>): Scope {
+		let allowed = this.allowed?.intersect(rooted) ?? rooted;
+		let exact: Set<Path.Valid> | undefined;
+		if (paths) {
+			exact = new Set();
+			for (const path of paths) if (allowed.matches(path) && this.admits(path)) exact.add(path);
+			allowed = allowed.intersect(new Path.Prefixes([...exact].map((path) => Path.Prefix.parse(path))));
 		}
-		if (exact.size === 0) throw new Error("origin scopes do not overlap");
-		return exact;
+		if (allowed.size === 0) throw new Error("origin scopes do not overlap");
+		return new Scope(root, allowed, exact);
 	}
+
+	/** Every path at or above one of the exact paths, built on first use. */
+	#covered?: Set<string>;
 
 	matches(path: Path.Valid): boolean {
 		return (this.allowed?.matches(path) ?? true) && this.admits(path);
@@ -107,8 +112,16 @@ class Scope {
 	/** Whether a route at the absolute `prefix` covers one of the exact paths: one at or beneath it. */
 	reaches(prefix: Path.Valid): boolean {
 		if (!this.exact) return true;
-		for (const exact of this.exact) if (Path.hasPrefix(prefix, exact)) return true;
-		return false;
+		if (!this.#covered) {
+			this.#covered = new Set([""]);
+			for (const exact of this.exact) {
+				for (let at = exact.indexOf("/"); at !== -1; at = exact.indexOf("/", at + 1)) {
+					this.#covered.add(exact.slice(0, at));
+				}
+				this.#covered.add(exact);
+			}
+		}
+		return this.#covered.has(prefix);
 	}
 
 	/**

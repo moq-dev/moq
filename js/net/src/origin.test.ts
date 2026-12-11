@@ -3982,3 +3982,30 @@ test("an exact scope only narrows", () => {
 	expect(reaches(rooted, "b")).toBe(false);
 	origin.close();
 });
+
+// Mirrors the Rust `scope_exact_never_keeps_a_prefix_it_dropped`: in either order, the handle keeps
+// no prefix its exact paths left nothing in, so it neither asks about one nor files a claim there.
+test("an exact scope never keeps a prefix it dropped", async () => {
+	const origin = new Producer();
+	const room = Path.from("room");
+	const lobby = Path.from("lobby");
+	const stale = origin
+		.scopeExact(Path.empty(), [room, lobby])
+		.scope(Path.empty(), Path.Prefixes.parse(["room/a", "lobby"]));
+	const variant = origin
+		.scope(Path.empty(), Path.Prefixes.parse(["room/a", "lobby"]))
+		.scopeExact(Path.empty(), [room, lobby]);
+	for (const handle of [stale, variant]) {
+		expect(
+			wireOf(handle.consume())
+				.allowed?.toArray()
+				.map((prefix) => prefix.text),
+		).toEqual(["lobby"]);
+		expect(() => handle.consume().request(Path.from("room/a/x"))).toThrow("outside the origin scope");
+	}
+	const claim = stale.claim(Path.empty());
+	await settle();
+	expect([...(wireOf(origin.consume()).advertised.peek()?.keys() ?? [])]).toEqual([lobby]);
+	claim.close();
+	origin.close();
+});

@@ -10964,6 +10964,7 @@ async fn scope_exact_reaches_its_paths_but_nothing_beneath() {
 	let _room = producer.route("t/room", RouteOptions::default()).unwrap();
 	let _private = producer.route("t/room/private", RouteOptions::default()).unwrap();
 	let _lobby = producer.route("t/lobby", RouteOptions::default()).unwrap();
+	let _neighbour = producer.route("t/room2", RouteOptions::default()).unwrap();
 	let exact = producer.consume().scope_exact("t", &exact_paths(&["room"])).unwrap();
 	assert_eq!(exact.allowed(), scopes(&["room"]));
 
@@ -10975,7 +10976,7 @@ async fn scope_exact_reaches_its_paths_but_nothing_beneath() {
 	covering.assert_next_wait();
 
 	exact.request("room", None).await.expect("resolves");
-	for path in ["room/private", "room/private/x", "lobby"] {
+	for path in ["room/private", "room/private/x", "lobby", "room2"] {
 		let refused = exact.request(path, None).now_or_never().expect("refused at once");
 		assert!(
 			matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))),
@@ -11302,4 +11303,161 @@ fn scope_exact_limits_what_a_session_reaches() {
 		.map(|mounted| mounted.interest)
 		.collect();
 	assert_eq!(interests, [Path::from_static("src")]);
+}
+
+/// The prefix of the next route `routes` starts.
+async fn next_start(routes: &mut Routes) -> String {
+	let event = routes.expect_next().await;
+	assert_eq!(event.kind, RouteKind::Start, "{event:?}");
+	event.announce.prefix.to_string()
+}
+
+/// A narrowing that drops an exact path also drops the prefix that held it, so the handle never
+/// keeps a prefix its exact paths left nothing in: no mount reads beneath it, no grant or wire
+/// interest names it, and it covers nothing there. The order of the narrowings does not matter.
+#[kio::test]
+async fn scope_exact_never_keeps_a_prefix_it_dropped() {
+	let producer = origin(1).produce();
+	let _beneath = producer.route("room/a/x", RouteOptions::default()).unwrap();
+	let stale = (producer.scope_exact("", &exact_paths(&["room", "lobby"])).unwrap())
+		.scope("", &scopes(&["room/a", "lobby"]))
+		.unwrap();
+	let variant = (producer.scope("", &scopes(&["room/a", "lobby"])).unwrap())
+		.scope_exact("", &exact_paths(&["room", "lobby"]))
+		.unwrap();
+	for handle in [&stale, &variant] {
+		assert_eq!(handle.allowed(), scopes(&["lobby"]));
+		assert!(matches!(
+			handle.mount("lobby", "room/a/x"),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
+		assert!(!handle.consume().covers(&Path::from_static("room/a")));
+		assert!(!handle.consume().reaches(&Path::from_static("room/a/x")));
+		handle.consume().covering().routes().assert_next_wait();
+	}
+}
+
+/// Exact paths above a mount point leave the mount to those inside it: through the mount, the
+/// handle lists and reaches only the exact paths inside it.
+#[kio::test]
+async fn scope_exact_above_and_inside_a_mount() {
+	let producer = origin(1).produce();
+	let _above = producer.route("a", RouteOptions::default()).unwrap();
+	let _inside = producer.route("t/c", RouteOptions::default()).unwrap();
+	let _beside = producer.route("t/d", RouteOptions::default()).unwrap();
+	let exact = (producer.mount("a/b", "t").unwrap().consume())
+		.scope_exact("", &exact_paths(&["a", "a/b/c"]))
+		.unwrap();
+	assert!(permits(&exact, "a/b/c"));
+	assert!(!permits(&exact, "a/b/d"));
+	assert!(exact.reaches(&Path::from_static("a/b/c")));
+	let interests: Vec<_> = (exact.mounted(&Path::empty()).into_iter())
+		.map(|mounted| mounted.interest)
+		.collect();
+	assert_eq!(interests, [Path::from_static("t")]);
+
+	let mut announced = exact.routes();
+	let mut listed = vec![next_start(&mut announced).await, next_start(&mut announced).await];
+	listed.sort();
+	assert_eq!(listed, ["a", "a/b/c"]);
+	announced.assert_next_wait();
+}
+
+/// A listing that is not covering shows a route only at an exact path, not at a path between
+/// two nested ones; a covering listing shows that route too, since it serves the deeper one.
+#[kio::test]
+async fn scope_exact_lists_only_its_paths_between_nested_ones() {
+	let producer = origin(1).produce();
+	let _routes: Vec<_> = ["room", "room/a", "room/a/b", "room/a/c"]
+		.into_iter()
+		.map(|path| producer.route(path, RouteOptions::default()).unwrap())
+		.collect();
+	let exact = (producer.consume())
+		.scope_exact("", &exact_paths(&["room", "room/a/b"]))
+		.unwrap();
+
+	let mut announced = exact.routes();
+	let mut listed = vec![next_start(&mut announced).await, next_start(&mut announced).await];
+	listed.sort();
+	assert_eq!(listed, ["room", "room/a/b"]);
+	announced.assert_next_wait();
+
+	let mut covering = exact.clone().covering().routes();
+	let mut listed = vec![
+		next_start(&mut covering).await,
+		next_start(&mut covering).await,
+		next_start(&mut covering).await,
+	];
+	listed.sort();
+	assert_eq!(listed, ["room", "room/a", "room/a/b"]);
+	covering.assert_next_wait();
+}
+
+/// A handle limited to exact paths never routes for the whole tree, even when its exact path is
+/// the root.
+#[test]
+fn scope_exact_never_routes_the_whole_tree() {
+	let config = Config {
+		proxy: true,
+		..Config::from(origin(1))
+	};
+	let (producer, _driver) = Producer::new(config);
+	let subscribe = producer.clone().with_link(Link::Peer);
+	assert!(producer.consume().node_id(&subscribe).is_some());
+	let exact = producer.consume().scope_exact("", &[Path::empty()]).unwrap();
+	assert_eq!(exact.node_id(&subscribe), None);
+}
+
+/// A route entry from a producer limited to exact paths authorizes only those, never its whole
+/// subtree.
+#[test]
+fn an_exact_entry_never_authorizes_its_subtree() {
+	let room = Path::from_static("room");
+	let mut entry = ranked_entry(&room, 1, [0; 8]);
+	assert!(entry.authorizes_subtree());
+	entry.exact = Exact::of(vec![room.clone()]).unwrap();
+	assert!(!entry.authorizes_subtree());
+	assert!(entry.authorizes(&room));
+	assert!(!entry.authorizes(&Path::from_static("room/x")));
+}
+
+/// The exact paths a route covers are found by name, not by text: a neighbour that sorts between
+/// a path and those beneath it does not hide them.
+#[test]
+fn exact_paths_are_found_among_their_neighbours() {
+	let exact = Exact::of(exact_paths(&["room-x/a", "room/a/b", "room2", "room"])).unwrap();
+	for (path, reaches) in [
+		("", true),
+		("room", true),
+		("room/a", true),
+		("room/a/b", true),
+		("room/a/b/c", false),
+		("room/b", false),
+		("room-x", true),
+		("room2", true),
+		("room2/x", false),
+		("roo", false),
+	] {
+		assert_eq!(exact.reaches(&Path::from_static(path)), reaches, "{path}");
+	}
+	assert!(exact.admits(&Path::from_static("room")));
+	assert!(exact.admits(&Path::from_static("room/a/b")));
+	assert!(!exact.admits(&Path::from_static("room/a")));
+}
+
+/// A large exact set narrows and answers by lookup.
+#[test]
+fn scope_exact_takes_a_large_set() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	let paths: Vec<Path> = (0..20_000)
+		.map(|i| Path::new(format!("room/{i}").as_str()).unwrap())
+		.collect();
+	let exact = producer.consume().scope_exact("", &paths).unwrap();
+	assert!(permits(&exact, "room/19999"));
+	assert!(!permits(&exact, "room/20000"));
+	assert!(!permits(&exact, "room"));
+	assert!(exact.reaches(&Path::from_static("room")));
+	let narrower = exact.scope_exact("", &paths[..10_000]).unwrap();
+	assert!(permits(&narrower, "room/9999"));
+	assert!(!permits(&narrower, "room/10000"));
 }
