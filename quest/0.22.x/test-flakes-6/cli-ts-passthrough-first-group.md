@@ -35,6 +35,11 @@ Guidance:
   joining `FETCH` on `moq-transport-18`). Fix the root cause and add a
   deterministic regression test.
 
+The timeout diagnostics now name the version and stage. The loopback failure
+has not reproduced in the simulator: seeds 1–40 passed for all three versions
+over raw QUIC and WebTransport. WebTransport seed 1 also passed on the
+original merge-group tree, `d7cbb281a844d91adb62e3f0f2c94fadab99447c`.
+
 Public API: none. Wire: none.
 
 ## Closes
