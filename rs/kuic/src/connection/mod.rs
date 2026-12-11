@@ -937,8 +937,6 @@ impl<R: Route> Conn<R> {
 			let tag_len = self.spaces[space_id].crypto.as_ref().unwrap().packet.local.tag_len();
 			// The least room this packet needs past the buffer's end, excluding its tag
 			let mut packet_space = min_packet_space(space_id);
-			// Whether this packet starts a datagram that took one of the space's loss probes
-			let mut probe = false;
 			if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
 				// We need to send 1 more datagram and extend the buffer for that.
 
@@ -1165,7 +1163,7 @@ impl<R: Route> Conn<R> {
 				}
 
 				// ACKs going alone are no probe, so they leave the probe to a later datagram
-				probe = !held && self.paths[path].spaces[space_id].loss_probes > 0;
+				let probe = !held && self.paths[path].spaces[space_id].loss_probes > 0;
 				datagram_cleared = ack_eliciting || padded || close || probe;
 
 				// Allocate space for another datagram
@@ -1411,7 +1409,7 @@ impl<R: Route> Conn<R> {
 			// Whether it elicits an acknowledgement follows what went in, not what was planned,
 			// which may not fit the room left or may have gone stale (RFC 9002 section 7)
 			if space_id == SpaceId::Data && builder.ack_eliciting && !sent.elicits {
-				self.planned_frames_missing(path, probe, &mut sent, buf, builder);
+				self.planned_frames_missing(&mut sent, buf, builder);
 			}
 			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
 			// Padding alone is no packet worth a number: every 1-RTT packet carries a frame
@@ -5145,8 +5143,6 @@ impl<R: Route> Conn<R> {
 	#[inline(never)]
 	fn planned_frames_missing(
 		&mut self,
-		path: R::Path,
-		probe: bool,
 		sent: &mut SentFrames,
 		buf: &mut Vec<u8>,
 		builder: &mut PacketBuilder<R::Path>,
@@ -5160,10 +5156,6 @@ impl<R: Route> Conn<R> {
 		} else {
 			trace!("ACKs alone, as nothing planned went in");
 			builder.ack_eliciting = false;
-			// A packet of ACKs alone is no probe, so the probe it took goes in the next one
-			if probe {
-				self.paths[path].spaces[SpaceId::Data].loss_probes += 1;
-			}
 		}
 	}
 
