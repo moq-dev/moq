@@ -19,4 +19,4 @@ Once all children merge, record a before/after table of merge-queue CPU-seconds 
 - [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - content-addressed caching for JS, FFI bindings, and repo lints
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - content-addressed Rust test-result caching over `mbx-cache`
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - extracts the large MPEG-TS engine out of `rs/moq-mux`
-- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - splits `moq-net` into data model + `moq-lite` + `moq-ietf` + `moq-wire` in `0.23`
+- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - splits `moq-net` into data model + `moq-wire-lite` + `moq-wire-ietf` + `moq-wire` in `0.23`
