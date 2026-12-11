@@ -69,7 +69,7 @@ Then:
        per [Releases](/RELEASE.md#releases): `0.23` after `0.22`).
      - Confirm `main`'s `quest/0/` holds no quest before queueing.
      - After `<v>` publishes, create the successor milestones without
-       `## Required` or `## Parked` yet so no `quest mv` or `quest rm` sees an
+       `## Required` or `## Waiting` yet so no `quest mv` or `quest rm` sees an
        empty prerequisite: `<v>.0` (fixes and release ports), `<v>.x` (additive
        features and hardening), and `<v+2>` (next holding bucket; `<v+1>`
        already exists as the current holding bucket and becomes the next
@@ -97,8 +97,9 @@ Then:
        `<v>.x` are populated.
      - Update `<v+1>/README.md` to the breaking-milestone role and add the
        successor milestone gates before running `quest rm`:
-       - `<v+1>`: `## Parked` (`phase = "breaking"`) plus `## Required` on
-         `<v>.0` and `<v>.x` (both removed when opening `phase = "breaking"`).
+       - `<v+1>`: a `Maintainer (action):` item under `## Waiting` for
+         opening `phase = "breaking"`, plus `## Required` on `<v>.0` and
+         `<v>.x`. Remove the item and prerequisites when opening that phase.
        - `<v+2>`: `## Required` on `<v+1>`.
      - Create the successor cycle cut `/quest/<v+2>/cycle-cut.md` (requiring
        `<v+1>` and `<v>.x/cut-gate/README.md`), repoint

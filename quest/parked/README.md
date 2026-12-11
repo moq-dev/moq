@@ -15,7 +15,7 @@ world keeps a condition quest or `## Waiting` item beside it; a speculative
 quest stays here until a consumer appears and is deleted if it goes stale.
 
 Once [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md) creates
-`/quest/0.24/cycle-cut.md`, its closing PR replaces `## Parked` below with
+`/quest/0.24/cycle-cut.md`, its closing PR replaces `## Waiting` below with
 `## Required` on `/quest/0.24/cycle-cut.md`. Every cycle cut PR creates the
 successor cycle cut (for example `/quest/0.25/cycle-cut.md`) and repoints
 this milestone's `## Required` to it in the same PR before retiring the
