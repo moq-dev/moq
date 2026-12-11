@@ -23,7 +23,7 @@ Scope:
    - `Demand` folding and subscriber tail cleanup under concurrent range updates, unsubscribes, and session aborts.
    - Cross-session isolation (a misbehaving peer or broken broadcast never panics, leaks unbounded state, or stalls unrelated broadcasts).
 3. Extend the lite-07 accounting model (`rs/moq-net/src/lite/publisher/accounting_model.rs`, landed in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447)) with a multi-frame group that finishes past the next start, so it reaches a reset that keeps the group header but cuts its `GROUP_END`, and asserts that `SUBSCRIBE_SKIP` names exactly the starts strictly inside the span (such as `1..3` for group `0` in the existing regression), not the group's own start, which the header already accounted for, and check that every byte of stream credit returns rather than only that no stream waits.
-4. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kla` tests match or exceed their coverage, update dependent references that still cite `SubscribeAccounting.tla` (such as [moq-dev/moq#11266](https://github.com/moq-dev/moq/issues/11266)) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
+4. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kla` tests match or exceed their coverage, update any remaining quest references that still cite `SubscribeAccounting.tla` to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
 
 Public API: none. Wire: none.
 
