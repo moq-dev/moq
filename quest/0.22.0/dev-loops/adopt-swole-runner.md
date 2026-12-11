@@ -29,5 +29,4 @@ Public API: none. Wire: none.
 
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - promoted `swole test` rollout split from this quest
 - [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - promoted `quest.toml` polyglot caching rollout split from this quest
-- [Single cdylib FFI dev build and consolidated Rust integration test binaries](/quest/0.22.0/dev-loops/ffi-and-test-linking.md) - reduces link count before `mold`/`lld` speeds up each link
 - [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/0.22.0/dev-loops/js-incremental.md) - immediate `moq`-side JS speedup that feeds into `kixel-ai/quest`'s shared cached checks

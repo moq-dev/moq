@@ -5141,25 +5141,14 @@ test("a lite-07 claim at the root updates and ends", async () => {
 	subscriber.close();
 });
 
-// The peer only lost its way to a claim it ends as lost, which its publisher never withdrew.
-test("a lite-07 claim the peer lost goes offline", async () => {
+// Losing a route or its stream leaves the publisher's claim offline.
+test.each(["lost route", "stream FIN"] as const)("a lite-07 claim goes offline after %s", async (cause) => {
 	const { subscriber, announced, send } = await routedStream();
 	const room = Path.from("room");
 	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	await send({ status: "endedId", id: 0n, lost: true });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
-	announced.close();
-	subscriber.close();
-});
-
-// The peer finishing its stream is leaving: what it claimed was never withdrawn.
-test("a lite-07 peer finishing its stream takes its claims offline", async () => {
-	const { subscriber, announced, send } = await routedStream();
-	const room = Path.from("room");
-	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	subscriber.announceFinished();
+	if (cause === "lost route") await send({ status: "endedId", id: 0n, lost: true });
+	else subscriber.announceFinished();
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
 	announced.close();
 	subscriber.close();

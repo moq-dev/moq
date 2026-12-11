@@ -44,8 +44,8 @@ order, digits before letters), so finished version directories retire with
   `moq-lite-08-wip`). Blocked on `0.22.0` and `0.22.x` and parked while
   `version.json` `phase = "additive"`; opens when the maintainer finishes or
   defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
-  sets `version.json` `phase = "breaking"`, and removes `## Parked` and
-  `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
+  sets `version.json` `phase = "breaking"`, and removes the phase item
+  under `## Waiting` and `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
   ports, the recurring on-demand `release/cut.md`, `cut-gate/`, and signal-only
   flakes until `0.23` publishes).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
