@@ -74,4 +74,4 @@ mirror's archive remain.
 
 ## Related
 
-- [Go per-platform lib modules](/quest/m3/go-ffi-platform-modules.md) - splits the staticlibs per platform, out of this quest
+- [Go per-platform lib modules](/quest/0.22.x/go-ffi-platform-modules.md) - splits the staticlibs per platform, out of this quest

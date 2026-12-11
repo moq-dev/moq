@@ -280,6 +280,9 @@ impl Nvenc {
 					vui.colourPrimaries = primaries;
 					vui.transferCharacteristics = transfer;
 					vui.colourMatrix = matrix;
+					// State that pictures leave in decode order. Without it a decoder sizes its
+					// reorder buffer from the level, and Chrome's holds pictures for most of a GOP.
+					vui.bitstreamRestrictionFlag = 1;
 				}
 				Codec::H265 => {
 					cfg.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
@@ -744,6 +747,28 @@ mod tests {
 		assert!(types.contains(&5), "forced keyframe is not an IDR: {types:?}");
 		assert!(types.contains(&7), "forced IDR is missing inline SPS: {types:?}");
 		assert!(types.contains(&8), "forced IDR is missing inline PPS: {types:?}");
+	}
+
+	/// Real-hardware: the H.264 SPS declares that no picture is reordered, so a
+	/// decoder outputs each one as it decodes it. Same skip rule as the other
+	/// hardware tests.
+	#[test]
+	fn nvenc_h264_sps_declares_no_reordering() {
+		if !driver_available() {
+			return;
+		}
+		let config = crate::encode::Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+			return;
+		};
+
+		encoder.cut().unwrap();
+		let encoded = encoder.encode_all(&gray_frame(&gray_rgba(320, 240), 0)).unwrap();
+		let keyframe: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
+		assert_eq!(super::super::test_util::declared_reorder(&keyframe), Some(0));
 	}
 
 	/// Every preset opens a session for both codecs on real hardware, and none

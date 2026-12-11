@@ -26,4 +26,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [FFI close wakes outside locks](/quest/m3/ffi-close-wakes-outside-locks.md) - related FFI shutdown/locking correctness work
+- [FFI close wakes outside locks](/quest/0.22.0/ffi-close-wakes-outside-locks.md) - related FFI shutdown/locking correctness work

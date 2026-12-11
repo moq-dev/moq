@@ -175,11 +175,7 @@ impl Workers {
 			Some(tls) => {
 				// A second configured source must not be silently ignored.
 				anyhow::ensure!(
-					listen_tls.cert.is_empty()
-						&& listen_tls.key.is_empty()
-						&& listen_tls.generate.is_empty()
-						&& listen_tls.root.is_empty()
-						&& listen_tls.identity.is_none(),
+					!listen_tls.configured(),
 					"a shared TLS policy cannot be combined with listen.tls settings"
 				);
 				tls
@@ -865,6 +861,16 @@ impl crate::incoming::Incoming for Request {
 
 	fn with_subscriber(mut self, subscribe: moq_net::origin::Producer) -> Self {
 		self.handshake = self.handshake.with_subscriber(subscribe);
+		self
+	}
+
+	fn without_publisher(mut self) -> Self {
+		self.handshake = self.handshake.without_publisher();
+		self
+	}
+
+	fn without_subscriber(mut self) -> Self {
+		self.handshake = self.handshake.without_subscriber();
 		self
 	}
 

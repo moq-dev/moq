@@ -6,7 +6,7 @@
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ keep DTS off the Hang wire and space `DeclaredClock`'s leading `depth` frames by frame period rather than 1 tick (rejected: adding an optional DTS/CTS offset on Hang video frames; keeping 1-tick leading spacing as noted in [fmp4-declared-clock](/quest/m3/fmp4-declared-clock.md)).
+Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ keep DTS off the Hang wire and space `DeclaredClock`'s leading `depth` frames by frame period rather than 1 tick (rejected: adding an optional DTS/CTS offset on Hang video frames; keeping 1-tick leading spacing as noted in [fmp4-declared-clock](/quest/0.22.0/fmp4-declared-clock.md)).
 
 Decided 2026-12-06 (maintainer, [comment](https://github.com/moq-dev/moq/pull/10288#issuecomment-7464781668)): ✅ FLV clamps the leading step against the video track's own last tag only, `floor = max(0, last_dts + 1)`, with no header-time shift reserve and no coordinated audio and video rebase, leaving cross-track ordering to the jitter buffer (rejected: a floor on the newest tag sent on any track plus the newest queued on the same track; the newest tag on any track, sent or queued, which rebases on most replacements since RTMP play's default 500 ms delay keeps audio queued ahead; dropping FLV frame-period spacing).
 
@@ -40,4 +40,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [fMP4 decode times come from the declared reorder depth](/quest/m3/fmp4-declared-clock.md) - adopts the same `DeclaredClock` rule for fMP4/HLS/MP4
+- [fMP4 decode times come from the declared reorder depth](/quest/0.22.0/fmp4-declared-clock.md) - adopts the same `DeclaredClock` rule for fMP4/HLS/MP4
