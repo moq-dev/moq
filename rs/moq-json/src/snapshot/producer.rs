@@ -174,6 +174,7 @@ impl<T: Serialize> Producer<T> {
 			value,
 			dirty: false,
 			at,
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -250,6 +251,9 @@ pub struct Guard<'a, T: Serialize> {
 	value: T,
 	dirty: bool,
 	at: moq_net::Timestamp,
+	/// Opened while the thread was already unwinding, such as in a cleanup `Drop`, so its edit is
+	/// whole and publishes.
+	unwinding: bool,
 }
 
 impl<T: Serialize> Guard<'_, T> {
@@ -298,8 +302,9 @@ impl<T: Serialize> DerefMut for Guard<'_, T> {
 impl<T: Serialize> Drop for Guard<'_, T> {
 	fn drop(&mut self) {
 		let _hold = kio::hold();
-		// The in-flight copy may be torn by a panic; keep the last value that reached the wire.
-		if !std::thread::panicking()
+		// A panic while the guard was held may tear the in-flight copy; keep the last value that
+		// reached the wire.
+		if (self.unwinding || !std::thread::panicking())
 			&& let Err(err) = self.publish()
 		{
 			tracing::error!(%err, "failed to publish JSON value on guard drop, stopping the producer");

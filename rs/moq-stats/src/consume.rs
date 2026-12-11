@@ -147,10 +147,10 @@ pub struct BucketConsumer {
 }
 
 impl BucketConsumer {
-	/// The next frame, or `None` once the broadcast ends. Fails with the listing's error, a run's
-	/// subscription error, or
+	/// The next frame, or `None` once the broadcast ends. Fails with a run's subscription error or
 	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
-	/// the cache; a later call carries on with the next run.
+	/// the cache, and a later call carries on with the next run. Fails once with the listing's
+	/// error, after which it reads the current run to its end and follows no later run.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
 		loop {
@@ -158,9 +158,14 @@ impl BucketConsumer {
 			if let Some(tracks) = &mut self.tracks
 				&& let Poll::Ready(event) = tracks.poll_next(waiter)
 			{
-				match event? {
-					Some(event) => self.listed(event)?,
-					None => self.tracks = None,
+				match event {
+					Ok(Some(event)) => self.listed(event)?,
+					Ok(None) => self.tracks = None,
+					// The listing repeats its error on every poll, so drop it after reporting it once.
+					Err(err) => {
+						self.tracks = None;
+						return Poll::Ready(Err(err.into()));
+					}
 				}
 				continue;
 			}
