@@ -5035,10 +5035,12 @@ test("lite-06: a datagram request failing behind the shared writer resets rather
 function legacyPublisher(version: Version) {
 	const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
 	const sent: Uint8Array[] = [];
+	const firstDatagram = Promise.withResolvers<void>();
 	Object.defineProperty(pair.server.datagrams, "writable", {
 		value: new WritableStream<Uint8Array>({
 			write(chunk) {
 				sent.push(chunk);
+				firstDatagram.resolve();
 			},
 		}),
 	});
@@ -5068,7 +5070,7 @@ function legacyPublisher(version: Version) {
 				new Subscribe({ id: 0n, broadcast: Path.from("test"), track: "events", priority }),
 				server,
 			);
-			for (let i = 0; i < 20 && sent.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+			await firstDatagram.promise;
 		},
 		close() {
 			for (const stream of streams) stream.close();
@@ -5088,6 +5090,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	const label = version === Version.DRAFT_06 ? "lite-06" : "lite-05";
 	for (const stream of [false, true]) {
 		test(`${label}, stream track ${stream}: a SUBSCRIBE sends the datagrams written since its TRACK_INFO`, async () => {
+			using _clock = manual();
 			const legacy = legacyPublisher(version);
 			try {
 				const datagrams = defined(legacy.broadcast.createDatagrams("events"));
@@ -5107,6 +5110,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	// With two TRACKs of one name open, a SUBSCRIBE reads from the older answer, so a datagram
 	// written between the two still reaches the SUBSCRIBE of the first.
 	test(`${label}: a SUBSCRIBE reads from the oldest hold`, async () => {
+		using _clock = manual();
 		const legacy = legacyPublisher(version);
 		try {
 			const datagrams = defined(legacy.broadcast.createDatagrams("events"));
@@ -5123,6 +5127,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	// A hold reads the datagram track that answered its TRACK. Once that track is replaced, a
 	// SUBSCRIBE reads the replacement, even while the older TRACK stays open.
 	test(`${label}: a SUBSCRIBE reads the current datagram track past an older hold`, async () => {
+		using _clock = manual();
 		const legacy = legacyPublisher(version);
 		try {
 			const first = defined(legacy.broadcast.createDatagrams("events"));
