@@ -117,6 +117,9 @@ where a new relay sits between a new one and an old one.
   event.
 - **shown**: once an event settles, a relay still shows a broadcast whose publisher stopped.
 - **hung**: a rolled relay still had not exited 20s after its 10s drain, so the run killed it.
+- **down**: once an event settles or its `settle` runs out, a link its dialer's build
+  dials holds no session, so the event never went quiet. A build that does not log
+  `negotiated version=` fails every event this way.
 - **died**: once an event settles, a relay, publisher, reader, or shaper the run meant to
   be running has exited.
 - **noisy**: once every publisher stopped and the mesh settled, a route or announce
@@ -164,7 +167,7 @@ accepted, so its starred links read DEAD.
 Each link's version is the one its accepting relay logged negotiating on the newest
 session there, not yet ended, that the dialer's running process opened (`down` when none,
 or while the dialer is down). A build that does not log `negotiated version=` reads `down`
-on every link it accepts. The report lists, for each
+on every link it accepts, which fails the run (see **down** above). The report lists, for each
 event that changed one, how many links are on each version and which moved.
 
 `report.json` holds the same per relay, each link's version after each event, the worst

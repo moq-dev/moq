@@ -982,6 +982,9 @@ class Run:
             "versions": versions,
             "readers": self.reader_report(start, end, targets),
         }
+        # Quiet waits on every dialed link, so one left down means the event never settled.
+        if down := [link for link, version in versions.items() if version == "down"]:
+            self.violation(report, "down", down)
         self.check(report, unfed, unrouted)
         self.events.append(report)
         return report
