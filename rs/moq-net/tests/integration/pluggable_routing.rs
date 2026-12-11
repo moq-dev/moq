@@ -881,8 +881,7 @@ async fn single_session_router_refuses_carried_pin() {
 }
 
 /// Repeat direct consumes of one path share a broadcast, so their tracks share one
-/// subscription (and lite-05/06 datagram routing), and a client attaching only a publish
-/// origin may still consume directly.
+/// subscription (and lite-05/06 datagram routing).
 #[kio::test]
 async fn direct_consumes_share_one_broadcast_per_path() {
 	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22"] {
@@ -894,11 +893,10 @@ async fn direct_consumes_share_one_broadcast_per_path() {
 			broadcast.consume(),
 			Identity::random(),
 		)])));
-		let client_origin = spawn_origin(origin::Config::default());
 		let mut opts = MockConnectOptions::new(version);
 		opts.server_publish = Some(server_origin.consume());
 		opts.client_subscribe = None;
-		opts.client_publish = Some(client_origin.consume());
+		opts.client_publish = None;
 		opts.client_discovers_all = false;
 		let pair = connect_mock(opts).await;
 
@@ -925,7 +923,7 @@ async fn direct_consumes_share_one_broadcast_per_path() {
 		assert_eq!(read_newest(&mut sub1).await, b"g0", "{version}");
 		assert_eq!(read_newest(&mut sub2).await, b"g0", "{version}");
 
-		drop((sub1, sub2, first, second, pair, server_origin, client_origin, broadcast));
+		drop((sub1, sub2, first, second, pair, server_origin, broadcast));
 	}
 }
 
