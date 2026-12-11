@@ -1160,8 +1160,20 @@ impl DropCursor {
 		if let Some(drift) = within.drift {
 			self.drift = Some((drift.budget.clone(), drift.coverage.clone()));
 		}
-		let scan = (span.clone(), within.revision, self.drift.clone());
 		let rescan = std::mem::take(&mut record.rescan);
+		let revision = state.drops.changes.revision();
+		if !rescan
+			&& self.seen == revision
+			&& record.pending.is_empty()
+			&& self
+				.scanned
+				.as_ref()
+				.is_some_and(|(old_span, old_revision, old_drift)| {
+					old_span == span && *old_revision == within.revision && old_drift == &self.drift
+				}) {
+			return None;
+		}
+		let scan = (span.clone(), within.revision, self.drift.clone());
 		let grown = match &self.scanned {
 			_ if rescan => None,
 			Some(scanned) if *scanned == scan => Some(Vec::new()),
@@ -1186,7 +1198,7 @@ impl DropCursor {
 				vec![span.clone()]
 			}
 		};
-		self.seen = state.drops.changes.revision();
+		self.seen = revision;
 		for changed in changed {
 			let changed = changed.start.max(span.start)..changed.end.min(span.end);
 			if changed.is_empty() {
