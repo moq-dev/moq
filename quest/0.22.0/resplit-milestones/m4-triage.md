@@ -36,5 +36,4 @@ each quest's breaking status and prerequisites before placing):
 ## Required
 
 - [m3 epics](/quest/0.22.0/resplit-milestones/m3-epics.md) - moves `m3` epic prerequisites before `m4` dependents
-- [m3 top-level h-p](/quest/0.22.0/resplit-milestones/m3-top-h-p.md) - moves `m3` `[h-p]` prerequisites before `m4` dependents
 - [m3 top-level q-z](/quest/0.22.0/resplit-milestones/m3-top-q-z.md) - moves `m3` `[q-z]` prerequisites before `m4` dependents

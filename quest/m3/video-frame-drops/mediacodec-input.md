@@ -58,5 +58,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [MediaCodec resume after flush](/quest/m3/mediacodec-resume-after-flush.md) - the same backend's input path
+- [MediaCodec resume after flush](/quest/0.22.0/mediacodec-resume-after-flush.md) - the same backend's input path
 - [#10105](https://github.com/moq-dev/moq/issues/10105) - the request, closed by the epic
