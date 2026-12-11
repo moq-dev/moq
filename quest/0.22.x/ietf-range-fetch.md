@@ -22,7 +22,7 @@ publisher, replays history in one request.
 
 Not here: a hole-marker extension of our own (deleted under the IETF scope
 freeze), and JS multi-group `FETCH` (JS single-group `FETCH` serving is restored
-in [ietf-js-fetch](/quest/m3/ietf-js-fetch.md)).
+in [ietf-js-fetch](/quest/0.22.0/ietf-js-fetch.md)).
 
 ## Plan
 
@@ -169,5 +169,5 @@ Public API: none. Wire: none (existing messages only).
 
 ## Related
 
-- [Restore single-group moq-transport FETCH serving in js/net](/quest/m3/ietf-js-fetch.md) - restores single-group FETCH serving in JavaScript
+- [Restore single-group moq-transport FETCH serving in js/net](/quest/0.22.0/ietf-js-fetch.md) - restores single-group FETCH serving in JavaScript
 - [Remove moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) - once `moq-cluster` drops in `0.23` wire phase, `moq-transport` becomes edge-only (single-hop `moq-transport` upstream range `FETCH` proxying stays, while relay-to-relay `moq-transport` clustering is removed)

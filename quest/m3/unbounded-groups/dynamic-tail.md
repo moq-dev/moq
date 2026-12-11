@@ -62,5 +62,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [Unbounded groups](/quest/m3/unbounded-groups/README.md) - parent epic owning live tails, fastest-reader pacing, and flights
-- [Idle expiry evicts instead of failing Old](/quest/m3/idle-expiry-evicted.md) - makes idle cache reclamation reflyable rather than terminal `Old`
+- [Idle expiry evicts instead of failing Old](/quest/0.22.x/idle-expiry-evicted.md) - makes idle cache reclamation reflyable rather than terminal `Old`
 - [Cache fair share across tenants](/quest/m4/cache-fairness.md) - cross-tenant eviction policy building on these tiers

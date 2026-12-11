@@ -25,17 +25,17 @@ Culprit PR: [moq-dev/moq#8445](https://github.com/moq-dev/moq/pull/8445) (`116a3
     - Honor `NextObject` (`{ start: edge.next }`) on draft-18 just like draft-20+ and Rust, now that JS serves draft-18 joining `FETCH`, so a draft-18 subscriber does not receive the current group's head twice. Third-party draft-18 subscribers that omit the joining `FETCH` miss the already-published head and can receive the remaining tail mid-group (accepted; matches Rust and draft-18; update `doc/concept/standard.md`).
   - **Draft-18 join registry + post-`PUBLISH_DONE` retention and head pin:**
     - Register each draft-18 `SUBSCRIBE` at dispatch so a reordered joining `FETCH` waits for it (bounded by timeout), and save the join boundary (`NextObject` + `largest` -> `end = { largest.group, largest.object + 1 }`; empty -> `INVALID_RANGE`; other filters -> `NOT_SUPPORTED`; paused -> `INVALID_RANGE`).
-    - When a draft-18 track finishes cleanly (`TRACK_ENDED`), keep the join entry open past `PUBLISH_DONE` until the subscriber closes the `SUBSCRIBE` stream, the session closes, or the grant stops covering the track (mirroring Rust's `Retain`), and pin the head group in cache until the joining `FETCH` is answered or the request closes (matching the planned Rust behavior in [ietf-join-pin-head](/quest/m3/ietf-join-pin-head.md)).
+    - When a draft-18 track finishes cleanly (`TRACK_ENDED`), keep the join entry open past `PUBLISH_DONE` until the subscriber closes the `SUBSCRIBE` stream, the session closes, or the grant stops covering the track (mirroring Rust's `Retain`), and pin the head group in cache until the joining `FETCH` is answered or the request closes (matching the planned Rust behavior in [ietf-join-pin-head](/quest/0.22.0/ietf-join-pin-head.md)).
 - **Docs & tests:**
   - Update `doc/concept/standard.md`, `doc/lib/js/net.md`, `test/interop/README.md`, `test/interop/interop.sh`, and `quest/m3/audit-interop.md` to reflect JS single-group `FETCH` serving and the removed draft-18 `NextObject` workaround.
   - Add unit tests in `js/net/src/ietf/fetch.test.ts` and `js/net/src/ietf/publisher.test.ts` covering pass-through relay `FETCH` replay against a finished latest single-frame `catalog.json` group (draft-18 `Standalone { G, 0 }..{ G, 0 }`, bounded `{ G, 0 }..{ G, 1 }`, `RelativeJoining(0)`, and draft-20/22/23 `Relative(1)` and `Absolute` forms), draft-18 joining (active, reordered, paused, empty, waiting for saved boundary, post-`PUBLISH_DONE` after finish + head pin released after answer/close), draft-18 standalone, draft-20/22/23 filtered, implicit-`Largest` live-group capping (including `endOfTrack: false` for a completed GOP on a live track, bounded `0..=2` preserving `{G, 2}`, empty live group not emitting a capped reply, explicit whole-group/past-edge live refusal on all drafts 18/20/22/23, and an older open group waiting to finish), requester `FIN` not cancelling, and grant narrowing.
   - Add a dedicated integration/interop test that subscribes on draft-18 **before** the JS publisher finishes the track and verifies a joining `FETCH` sent after `PUBLISH_DONE` succeeds, and run `just test interop --all`.
 
-Non-goals: multi-group `FETCH` (owned by [ietf-range-fetch](/quest/m3/ietf-range-fetch.md) in Rust), JS upstream relay proxying, and backporting to `release`.
+Non-goals: multi-group `FETCH` (owned by [ietf-range-fetch](/quest/0.22.x/ietf-range-fetch.md) in Rust), JS upstream relay proxying, and backporting to `release`.
 
 Public API: none. Wire: none (existing moq-transport messages only).
 
 ## Related
 
-- [A relay answers a range FETCH by its upstream source](/quest/m3/ietf-range-fetch.md) - multi-group relay FETCH in Rust
-- [A kept draft-18 join pins its head group](/quest/m3/ietf-join-pin-head.md) - planned Rust counterpart for pinning a kept draft-18 join's head group until answered or closed
+- [A relay answers a range FETCH by its upstream source](/quest/0.22.x/ietf-range-fetch.md) - multi-group relay FETCH in Rust
+- [A kept draft-18 join pins its head group](/quest/0.22.0/ietf-join-pin-head.md) - planned Rust counterpart for pinning a kept draft-18 join's head group until answered or closed

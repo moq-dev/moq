@@ -33,7 +33,7 @@ What remains before the lane joins Nightly's `media-firefox` job:
   `.github/workflows/nightly.yml`.
 
 Playwright WebKit stays out, since Playwright's WebKit is not Safari. The
-[macOS browser lane](/quest/m3/macos-browser-lane.md) adds Chrome and Safari on
+[macOS browser lane](/quest/0.22.0/macos-browser-lane.md) adds Chrome and Safari on
 macOS, and the m5 Safari work publishes from Safari there.
 
 ## Related

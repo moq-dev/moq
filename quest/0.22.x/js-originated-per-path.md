@@ -34,4 +34,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [JS announced coalescing](/quest/m3/js-announced-coalesce.md) - the same route stream's pending events
+- [JS announced coalescing](/quest/0.22.0/js-announced-coalesce.md) - the same route stream's pending events

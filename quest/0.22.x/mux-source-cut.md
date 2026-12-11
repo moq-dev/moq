@@ -42,4 +42,4 @@ Decided 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and r
 
 ## Related
 
-- [A recording stalled on an open group reports what it waits for](/quest/m3/hls-stalled-segment.md) - the other [moq-dev/moq#7399](https://github.com/moq-dev/moq/pull/7399) follow-up
+- [A recording stalled on an open group reports what it waits for](/quest/0.22.x/hls-stalled-segment.md) - the other [moq-dev/moq#7399](https://github.com/moq-dev/moq/pull/7399) follow-up
