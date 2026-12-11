@@ -781,10 +781,6 @@
           base = mkDevShell { };
           rs = mkDevShell {
             rust = true;
-            packages = rustDeps;
-          };
-          rs-gst = mkDevShell {
-            rust = true;
             packages = rustDeps ++ gstreamerDeps;
           };
           js = mkDevShell {

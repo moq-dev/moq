@@ -10,10 +10,10 @@ runner. Run commands inside the Nix dev shell (`nix develop`) so your tools
 match CI. `just check` and `just fix` refuse to run outside it; set
 `ALLOW_HOST_TOOLCHAIN=1` to use the host toolchain anyway.
 
-Use `nix develop .#rs` for focused Rust work, `.#rs-gst` for GStreamer and
-whole-workspace Rust builds, `.#js` for TypeScript and browser checks, and
-`.#ffi` for bindings. The `.#drafts` and `.#infra` shells cover Internet-Drafts
-and infrastructure work. Use the default shell for repository-wide checks.
+Use `nix develop .#rs` for `just rs` commands, `.#js` for TypeScript and
+browser-only checks, and `.#ffi` for bindings. The `.#drafts` and `.#infra`
+shells cover Internet-Drafts and infrastructure work. Use the default shell
+for `just check`, `just fix`, and the cross-language media harness.
 
 | Command | Purpose |
 | --- | --- |

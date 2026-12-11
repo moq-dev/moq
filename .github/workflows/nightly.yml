@@ -154,72 +154,85 @@ jobs:
         include:
           - name: Rust benchmark tests
             recipe: gh nightly rust-test
+            shell: .#rs
             artifact: bench-rust-test
             artifact-path: target/bench/nightly/rust-test
             benchmark: true
           - name: Rust application benchmark tests
             recipe: gh nightly rust-test-apps
+            shell: .#rs
             artifact: bench-rust-test-apps
             artifact-path: target/bench/nightly/rust-test-apps
             benchmark: true
           - name: Binding benchmark runners
             recipe: gh nightly bindings
+            shell: .#ffi
           - name: Rust bench targets
             recipe: gh nightly rust-bench
+            shell: .#rs
             artifact: bench-rust
             artifact-path: target/bench/nightly/rust-bench
             benchmark: true
             paired: true
           - name: moq-net session benchmarks
             recipe: gh nightly rust-session
+            shell: .#rs
             artifact: bench-rust-session
             artifact-path: target/bench/nightly/rust-session
             benchmark: true
             paired: true
           - name: moq-net track benchmarks
             recipe: gh nightly rust-track
+            shell: .#rs
             artifact: bench-rust-track
             artifact-path: target/bench/nightly/rust-track
             benchmark: true
             paired: true
           - name: Rust shared bench targets
             recipe: gh nightly rust-shared
+            shell: .#rs
             artifact: bench-rust-shared
             artifact-path: target/bench/nightly/rust-shared
             benchmark: true
             paired: true
           - name: Relay session benchmarks
             recipe: gh nightly rust-relay
+            shell: .#rs
             artifact: bench-rust-relay
             artifact-path: target/bench/nightly/rust-relay
             benchmark: true
             paired: true
           - name: Rust supplemental benchmarks
             recipe: gh nightly rust-extra
+            shell: .#rs
             artifact: bench-rust-extra
             artifact-path: target/bench/nightly/rust-extra
             benchmark: true
             paired: true
           - name: Rust standalone benchmarks
             recipe: gh nightly rust-standalone
+            shell: .#rs
             artifact: bench-rust-standalone
             artifact-path: target/bench/nightly/rust-standalone
             benchmark: true
             paired: true
           - name: io_uring benchmarks
             recipe: gh nightly rust-uring
+            shell: .#rs
             artifact: bench-rust-uring
             artifact-path: target/bench/nightly/rust-uring
             benchmark: true
             paired: true
           - name: JS benchmarks
             recipe: gh nightly js
+            shell: .#js
             artifact: bench-js
             artifact-path: target/bench/nightly/js
             benchmark: true
             uncached: true
           - name: BBB rendition alignment
             recipe: pub check-bbb
+            shell: .#rs
             uncached: true
           # Bounded: fails on crashes, missing output, or invalid samples, never on timing.
           - name: Browser benchmark smoke
@@ -228,24 +241,30 @@ jobs:
             artifact-path: target/bench/browser
           - name: Audit
             recipe: rs audit
+            shell: .#rs
             uncached: true
           - name: JS audit
             recipe: js audit
+            shell: .#js
             uncached: true
           # Builds moq-ffi to stage the modules it checks, so it keeps the Rust cache.
           - name: Go audit
             recipe: go audit
+            shell: .#ffi
           - name: Python audit
             recipe: py audit
+            shell: .#base
             uncached: true
           # Uncached: the instrumented build bypasses mbx, so the cache can't serve it.
           - name: Rust coverage
             recipe: rs coverage
+            shell: .#rs
             uncached: true
             artifact: rust-coverage
             artifact-path: target/coverage/workspace
           - name: JS coverage
             recipe: js coverage
+            shell: .#js
             uncached: true
             artifact: js-coverage
             artifact-path: target/coverage/js
@@ -263,12 +282,14 @@ jobs:
             recipe: obs test
           - name: libmoq C fixtures
             recipe: rs c-tests
+            shell: .#rs
           # Reports what each fault costs a mesh of real relays, swept over relays and
           # broadcasts per relay; fails only on an unfed reader, a broadcast shown after its
           # source ended, or a mesh that never goes quiet. About 10 minutes a cell. A failed
           # run keeps its directory under the hidden .tmp/, so its relay and reader logs ride along.
           - name: Mesh replay (4 relays)
             recipe: test mesh-replay --mesh test/mesh-replay/ring4.toml --broadcasts 4,32 --report target/bench/nightly/mesh-replay
+            shell: .#rs
             artifact: mesh-replay-ring4
             hidden-files: true
             artifact-path: |
@@ -277,6 +298,7 @@ jobs:
               .tmp/harness/mesh-replay-*/*/*.jsonl
           - name: Mesh replay (6 relays)
             recipe: test mesh-replay --mesh test/mesh-replay/ring6.toml --broadcasts 4,32 --report target/bench/nightly/mesh-replay
+            shell: .#rs
             artifact: mesh-replay-ring6
             hidden-files: true
             artifact-path: |
@@ -316,7 +338,7 @@ jobs:
 
       - name: Record benchmark outcome
         if: ${{ matrix.benchmark && !cancelled() }}
-        run: nix develop --command just gh benchmark-report status "${{ steps.workload.outcome }}" "${{ matrix.artifact-path }}"
+        run: nix develop .#base --command just gh benchmark-report status "${{ steps.workload.outcome }}" "${{ matrix.artifact-path }}"
 
       - name: Preserve results
         if: ${{ matrix.artifact && !cancelled() }}
@@ -331,7 +353,7 @@ jobs:
       # publishes the comparison that failed this job before the alert links to it.
       - name: Fail on paired regressions
         if: ${{ matrix.paired && steps.workload.outcome == 'success' }}
-        run: nix develop --command just gh benchmark-report gate "${{ matrix.artifact-path }}"
+        run: nix develop .#base --command just gh benchmark-report gate "${{ matrix.artifact-path }}"
 
   # gh-pages is the one Pages site, and each directory has one writer: this job owns
   # bench/ (the regression table and its history) and the root index listing every
@@ -470,22 +492,70 @@ jobs:
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady).
-        recipe: ["rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
+          - recipe: rs sweep
+            shell: .#rs
+          - recipe: rs doctest --workspace
+            shell: .#rs
+          - recipe: test drill-sensitivity
+            shell: .#rs
+          - recipe: rs uring
+            shell: .#rs
+          - recipe: test drain
+            shell: .#default
+          - recipe: test json-properties
+            shell: .#default
+          - recipe: test resume-model
+            shell: .#default
+          - recipe: test route-sweep
+            shell: .#rs
+          - recipe: test route-bench
+            shell: .#rs
+          - recipe: test route-race
+            shell: .#rs
+          - recipe: rs quic-sim
+            shell: .#rs
+          - recipe: rs rung-disable
+            shell: .#rs
+          - recipe: test drill impaired
+            shell: .#rs
+          - recipe: rs cli-export
+            shell: .#rs
+          - recipe: rs hls-conformance
+            shell: .#rs
+          - recipe: rs quic-stress
+            shell: .#rs
+          - recipe: rs audio-devices
+            shell: .#rs
+          - recipe: rs multicast
+            shell: .#rs
+          - recipe: rs render-sw
+            shell: .#rs
+          - recipe: test qmux
+            shell: .#default
+          - recipe: rs v4l2
+            shell: .#rs
+          - recipe: js worklet-matrix
+            shell: .#js
+          - recipe: test steady
+            shell: .#rs
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
           # control-message walks; too slow for the merge gate.
           - recipe: rs miri
+            shell: .#rs
             nightly: true
             components: miri, rust-src
           # kio's thread-spawning tests across many random Miri schedules, beside the
           # single-schedule lane above. Random, not exhaustive.
           - recipe: rs miri-seeds
+            shell: .#rs
             nightly: true
             components: miri, rust-src
           # kio's library suite under ThreadSanitizer, at near-native speed. On x86: the
           # test binary segfaults at startup on the ARM runner (11-28, 11-29), before any
           # test runs, which points at TSan's shadow layout against its address space.
           - recipe: rs tsan
+            shell: .#rs
             runner: ubuntu-24.04
             nightly: true
             components: rust-src
@@ -531,7 +601,7 @@ jobs:
       - name: Test
         id: test
         timeout-minutes: ${{ matrix.recipe == 'test steady' && 80 || 55 }}
-        run: nix develop --command just ${{ matrix.recipe }}
+        run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: ci
           CI_STRICT: 1
@@ -733,7 +803,7 @@ jobs:
         shell: bash -leo pipefail {0}
       - name: Native headless playback
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test native-play
+        run: nix develop .#rs --command just test native-play
         shell: bash -leo pipefail {0}
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
@@ -813,7 +883,7 @@ jobs:
       # clip is listed yet.
       - name: Read the private corpus
         if: ${{ github.ref == 'refs/heads/main' }}
-        run: nix develop --command just test video-quality --probe
+        run: nix develop .#rs --command just test video-quality --probe
         env:
           CORPUS_R2_ACCESS_KEY_ID: ${{ secrets.CORPUS_R2_ACCESS_KEY_ID }}
           CORPUS_R2_SECRET_ACCESS_KEY: ${{ secrets.CORPUS_R2_SECRET_ACCESS_KEY }}
@@ -821,7 +891,7 @@ jobs:
         id: workload
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
-          nix develop --command just test video-quality --enforce --host ubuntu-24.04-arm \
+          nix develop .#rs --command just test video-quality --enforce --host ubuntu-24.04-arm \
             --report target/bench/video-quality ${PRIVATE:+"$PRIVATE"}
         shell: bash -leo pipefail {0}
         env:
@@ -836,10 +906,10 @@ jobs:
       - name: Convert video quality for the benchmark table
         id: quality-table
         if: ${{ !cancelled() && hashFiles('target/bench/video-quality/rows.json') != '' }}
-        run: nix develop --command just gh benchmark-report video-quality target/bench/video-quality target/bench/video-quality/report.json
+        run: nix develop .#base --command just gh benchmark-report video-quality target/bench/video-quality target/bench/video-quality/report.json
       - name: Record benchmark outcome
         if: ${{ !cancelled() }}
-        run: nix develop --command just gh benchmark-report status "${{ steps.quality-table.outcome }}" target/bench/video-quality
+        run: nix develop .#base --command just gh benchmark-report status "${{ steps.quality-table.outcome }}" target/bench/video-quality
       - name: Preserve results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -994,7 +1064,7 @@ jobs:
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - name: Collect and compare sizes
         id: sizes
-        run: nix develop .#rs --command just gh size-nightly size-report "$GITHUB_RUN_ID"
+        run: nix develop --command just gh size-nightly size-report "$GITHUB_RUN_ID"
         env:
           GH_TOKEN: ${{ github.token }}
       # Only after the comparison ran, so a setup failure stays the job's only error.

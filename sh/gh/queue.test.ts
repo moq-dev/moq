@@ -279,7 +279,7 @@ const features = await workflow("features");
 const shards = /^\s*all=\(([^)]*)\)$/m.exec(readFileSync("rs/justfile", "utf8"))?.[1].split(" ");
 assert.ok(shards, "rs/justfile's features recipe must list its shards as all=(...)");
 assert.deepEqual(
-	features.jobs.features.strategy.matrix.include.map(({ recipe }: { recipe: string }) => recipe),
+	features.jobs.features.strategy.matrix.recipe,
 	shards.map((shard) => `rs features ${shard}`),
 );
 // Nightly runs the whole gate over every package on a GitHub-hosted runner.

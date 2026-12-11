@@ -87,7 +87,7 @@ jobs:
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       - name: Release
-        run: nix develop .#rs-gst --command just rs release
+        run: nix develop .#rs --command just rs release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
