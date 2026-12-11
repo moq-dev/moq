@@ -2,7 +2,7 @@
 
 ## Goal
 
-Cut `moq-net`'s test CPU and lines by deleting unit tests added during mutation testing or for individual bugs where existing model, property, or fuzz checks already guard the same behavior. Keep tests that guard otherwise uncovered behavior and shrink redundant cases in the heavy integration sweeps.
+Cut test CPU and lines in `moq-net` and its `kixel-net` route code by deleting unit tests added during mutation testing or for individual bugs where existing model, property, or fuzz checks already guard the same behavior. Keep coverage of distinct cases by consolidating duplicated version and scenario permutations into table-driven or property suites, and shrink redundant cases in the heavy integration sweeps.
 
 Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; weakening `kla` proofs, fuzzers, or `resume_model.rs`.
 
@@ -17,6 +17,6 @@ For each candidate, identify the behavior its assertions guard. Name the retaine
 
 1. Start with `model/resume/test.rs` and `model/track/` against `resume_model.rs`, `gaps_model.rs`, `spans_model.rs`, and the track properties. Compare `rs/kixel-net/src/route/` tests against the route algebra checks, mesh properties, and failover checks. For the `lite/` and `ietf/` publisher and subscriber tests, inspect the lite accounting models and the session, ingest, and codec fuzz targets and their regression inputs. Check the protocol versions and outcomes each check actually asserts.
 2. Review `route_audit::failures::failures_at_one_instant` (8 seeds, about 10 s), `route_failover::live_mesh_link_failure_keeps_presence_p*` (5 publishers), and `catalog_churn` (32 seeds per version). Keep fixed cases for distinct failure sequences, mesh positions, or catalog transitions. Where cases repeat those behaviors, reduce the fixed set and move broader seeded exploration to Nightly's `test route-sweep` where it fits, following `mesh_withdraw::random_meshes_retract_once`.
-3. Report before/after test compile time, summed test time and wall under `quest gate`, test count, test lines, and `moq-net` production line coverage (from `just rs coverage`, with the `async` and `fuzz` features the changed tests need) in `## Validation`, as the [epic](/quest/0.22.0/prune-tests/README.md) requires.
+3. Report before/after test compile time, summed test time and wall under `quest gate`, test count, test lines, and production line coverage in `## Validation`, as the [epic](/quest/0.22.0/prune-tests/README.md) requires. Use `cargo llvm-cov nextest` with the same features as the timed test runs (`fuzz` enables `async` in `moq-net`). If route unit tests change, report these measurements for `kixel-net` too.
 
 Public API: none. Wire: none.
