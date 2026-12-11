@@ -135,7 +135,6 @@ module() {
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
 # another reads it. py and dart share target/ffi-testing (and lane=ffi_testing)
 # for their testing,openh264 builds, and carla runs its tools outside py's venv.
-# kt runs the generator py builds there too, so they compile it once.
 module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
     tools='uv' compiles=check lane=ffi_testing
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.

@@ -329,7 +329,7 @@ case "$action" in
         # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
         # `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
-            just rs kuic-many "${flags[@]}" || fail=1
+            KUIC_TEST_MAX_PATHS=1 just rs test --no-tests=pass "${flags[@]}" -E 'package(=kuic) & kind(lib)' || fail=1
         fi
         exit "$fail"
         ;;
@@ -346,6 +346,9 @@ case "$action" in
         # selection's dependency closure holds most of the workspace anyway.
         # The device and runtime features only add code, so every test still runs.
         build=("${workspace[@]}")
+        # moq-gst links GStreamer via pkg-config, which a host outside the dev
+        # shell may lack; it adds no feature to any other crate.
+        wants moq-gst || build+=(--exclude moq-gst)
         # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
@@ -379,7 +382,9 @@ case "$action" in
         if wants moq-audio; then just rs test-plugins; fi
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
         # kuic's suite again on the many-path route, from the same build.
-        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then just rs kuic-many "${build[@]}"; fi
+        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            KUIC_TEST_MAX_PATHS=1 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
+        fi
         ;;
     platform | cross)
         # A local cross lint covers only the selected crates that name a

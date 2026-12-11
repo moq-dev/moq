@@ -83,9 +83,11 @@ def tested(call):
     return set(names) or {re.sub(r"^.*#([^@]+)@.*$|^.*/([^/#]+)#.*$", lambda m: m[1] or m[2], id) for id in ids}
 
 
-def test_calls(calls):
-    """The `rs test` calls among a selection's recipe calls."""
-    return [call for call in calls if call.startswith("rs test ")]
+def test_calls(calls, kuic_many=False):
+    """The `rs test` calls among a selection's recipe calls, besides kuic's many-path rerun unless asked."""
+    return [
+        call for call in calls if call.startswith("rs test ") and (kuic_many or not call.endswith("package(=kuic) & kind(lib)"))
+    ]
 
 
 class SelectTest(unittest.TestCase):
@@ -304,9 +306,15 @@ class SelectTest(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 (call,) = test_calls(self.selected(path, action="test"))
-                self.assertEqual(call.split(" --no-tests=pass -E ", 1)[0], full)
+                # Less moq-gst, which needs GStreamer and adds no feature to another crate.
+                build = call.split(" --no-tests=pass -E ", 1)[0]
+                self.assertEqual(build.replace(" --exclude moq-gst", ""), full)
                 self.assertTrue(crates <= tested(call), call)
                 self.assertNotIn("moq-net", tested(call))
+        (call,) = test_calls(self.selected("rs/moq-boy/src/main.rs", action="test"))
+        self.assertIn(" --exclude moq-gst ", call)
+        (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
+        self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
         # The plugin host's tests load an example library, built only when they run.
         calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
         self.assertEqual(calls[0], "rs test-plugins", calls)
@@ -314,14 +322,14 @@ class SelectTest(unittest.TestCase):
 
     def test_kuic_many_reruns_the_test_build(self):
         # The same packages and features, so Cargo compiles nothing again.
+        kuic = " -E package(=kuic) & kind(lib)"
         for path in ("rs/kuic/src/lib.rs", "sh/rs/nextest.sh"):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
-                (call,) = test_calls(calls)
-                build = call.removeprefix("rs test ").split(" --no-tests=pass -E ", 1)[0]
-                self.assertEqual(calls[-1], f"rs kuic-many {build}")
+                build, rerun = test_calls(self.selected(path, action="test"), kuic_many=True)
+                self.assertEqual(rerun, build.split(" --no-tests=pass -E ", 1)[0] + kuic)
         calls = self.selected("rs/kuic/src/lib.rs", action="check-test")
-        self.assertTrue(any(c.startswith("rs kuic-many --package ") for c in calls), calls)
+        build = next(call for call in calls if call.startswith("rs check-test "))
+        self.assertIn(build.replace("rs check-test ", "rs test --no-tests=pass ") + kuic, calls)
 
     def test_a_local_cross_lint_keeps_the_crates_that_name_a_platform(self):
         def cross(strict):
@@ -636,7 +644,7 @@ class SelectTest(unittest.TestCase):
                 self.assertIn(feature, call.split(" --features ", 1)[1].split())
                 self.assertIn("--bench ", call)
                 self.assertNotIn("--benches", call)
-                (test_call,) = [call for call in self.selected(bench, action="test") if call.startswith("rs test ")]
+                (test_call,) = test_calls(self.selected(bench, action="test"))
                 self.assertNotIn("--benches", test_call)
                 self.assertNotIn("--examples", test_call)
 
@@ -714,7 +722,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --features "), call)
+        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=seed)"), call)
 
     def test_malformed_metadata_stops_before_running_tests(self):
@@ -747,7 +755,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("rs: selecting dependent renamed", result.stdout)
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --exclude seed-fuzz --features "), call)
+        self.assertTrue(call.startswith("rs test --workspace --exclude seed-fuzz --exclude moq-gst --features "), call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
     def test_every_jq_failure_stops_selection_even_after_partial_output(self):
