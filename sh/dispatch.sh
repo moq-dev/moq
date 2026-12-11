@@ -93,8 +93,8 @@ fi
 #                   in this worktree when no file in the working tree, nor the
 #                   diff, its tools, or the environment, changed since (see
 #                   memo_key). It is for modules that cost minutes even on a
-#                   rerun: Rust's tests, and its builds once mbx evicts an idle
-#                   worktree's target directory.
+#                   rerun: Rust's tests, its builds once mbx evicts an idle
+#                   worktree's target directory, and the tooling tests.
 #   full='...'      A lint that reads one file at a time checks only the
 #                   changed files its pattern matches, unless a path matching
 #                   this pattern changed, such as its config, its runner, or the
@@ -274,9 +274,11 @@ module gh '' \
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
 # that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
 # runs in `gh check` instead. A diff runs the tests sh/gh/tooling-tests.py
-# picks for it; Nightly's full gate runs them all whatever changed.
+# picks for it; Nightly's full gate runs them all whatever changed. Locally,
+# a run of every test is quest.toml's tooling task, and a diff's own picks,
+# which depend on the diff rather than on files a task can name, are a memo.
 module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm'
+    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'

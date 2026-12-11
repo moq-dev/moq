@@ -647,6 +647,8 @@ class QueryTests(unittest.TestCase):
         nix = self.bin / "nix"
         nix.write_text(nix.read_text() + 'case "$*" in "build "*) echo MOQ_USERNS_UNAVAILABLE >&2; exit 1 ;; esac\n')
         self.env.pop("CI_STRICT")
+        # The second run would otherwise skip the tooling tests' memo.
+        self.env["CHECK_RERUN"] = "1"
         nonces = []
         for _ in range(2):
             (self.root / "calls").unlink(missing_ok=True)
