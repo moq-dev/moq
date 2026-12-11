@@ -1155,6 +1155,9 @@ impl<T> Drop for Running<T> {
 /// Frames per sample, enough to amortize the one group opening in the open-group control.
 const GROUP_OPEN_FRAMES: usize = 64;
 
+/// A 50 Hz timed stream leaves unused keys between successive group starts.
+const GROUP_OPEN_FRAME_MS: u64 = 20;
+
 #[derive(Clone, Copy)]
 pub(crate) struct GroupOpenCase {
 	viewers: usize,
@@ -1169,7 +1172,7 @@ impl GroupOpenCase {
 
 	fn stamp(self, group: u64, frame: u64) -> Timestamp {
 		if self.timed {
-			Timestamp::from_millis(group + frame).unwrap()
+			Timestamp::from_millis((group + frame) * GROUP_OPEN_FRAME_MS).unwrap()
 		} else {
 			Timestamp::unscaled(group)
 		}
@@ -1273,15 +1276,15 @@ pub(crate) fn group_open_round(fixture: &mut Running<GroupOpen>) {
 		let case = fixture.case;
 		let mut groups = Vec::with_capacity(case.viewers);
 		for _ in 0..(GROUP_OPEN_FRAMES / case.frames_per_group) {
-			let key = fixture.next;
-			let first = Frame::new(case.stamp(key, 0), fixture.payload.clone());
+			let start = case.stamp(fixture.next, 0);
+			let first = Frame::new(start, fixture.payload.clone());
 			let mut group = fixture.producer.append_group(first).unwrap();
 			for frame in 0..case.frames_per_group as u64 {
-				let stamp = case.stamp(key, frame);
+				let stamp = case.stamp(fixture.next, frame);
 				if frame == 0 {
 					for subscriber in &mut fixture.subscribers {
 						let group = subscriber.recv_group().await.unwrap().unwrap();
-						assert_eq!(group.start, key);
+						assert_eq!(group.start, start.value());
 						groups.push(group);
 					}
 				} else {
