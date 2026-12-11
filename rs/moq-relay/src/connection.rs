@@ -158,7 +158,6 @@ impl<R: Incoming> Serving<R> {
 	/// Boxed before the task is built, so it is freed once the session starts: the task holds
 	/// what it captures, and any future it awaits inline, for the connection's whole life,
 	/// and starting takes several times the memory serving does.
-	#[allow(clippy::type_complexity)]
 	fn begin(
 		self,
 	) -> (

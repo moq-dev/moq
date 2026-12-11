@@ -18,7 +18,7 @@ where
 
 #[inline(never)]
 fn spawn_task<T: Send + 'static>(task: Task<T>) -> tokio::task::JoinHandle<T> {
-	crate::task::spawn(task)
+	tokio::spawn(task)
 }
 
 /// [`tokio::runtime::Handle::spawn`], boxed.

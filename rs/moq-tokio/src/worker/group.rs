@@ -595,7 +595,7 @@ impl Spawner<'_> {
 		// siblings: dropping an unpolled future drops its captures without
 		// running any of the body that would have created the guard.
 		let cancel = CancelOnDrop(shared.clone());
-		crate::runtime::spawn_on(&self.handle, async move {
+		crate::runtime::spawn_on(self.handle, async move {
 			let _cancel = cancel;
 			let mut task = task_rx.await.expect("worker stopped before spawning task");
 			match (&mut *task).await {
@@ -641,7 +641,7 @@ impl Spawner<'_> {
 		});
 		let _ = self.spawn.send(spawn);
 
-		crate::runtime::spawn_on(&self.handle, async move {
+		crate::runtime::spawn_on(self.handle, async move {
 			let mut task = task_rx.await.expect("worker stopped before spawning task");
 			match (&mut *task).await {
 				Ok(output) => output,
