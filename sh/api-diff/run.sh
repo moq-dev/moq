@@ -180,9 +180,12 @@ rust() {
 
     # The baseline resolves its own lockfile, as a consumer of those releases
     # would. A release without a library, or with another name for it, shows here.
-    packages=$(cargo metadata --manifest-path "$manifest" --format-version 1 |
-        jq -r '.packages[] | select(.source != null) |
-            "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-")"')
+    local metadata unsplit
+    metadata=$(cargo metadata --manifest-path "$manifest" --format-version 1)
+    packages=$(jq -r '.packages[] | select(.source != null) |
+        "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-")"' <<<"$metadata")
+    # Whether the released moq-net still defines what moved to kixel-net (see below).
+    unsplit=$(jq '[.packages[] | select(.name == "moq-net" and .source != null) | all(.dependencies[]; .name != "kixel-net")] | any' <<<"$metadata")
     while read -r name version lib; do
         released["$name $version"]=$lib
     done <<<"$packages"
@@ -229,13 +232,14 @@ rust() {
                 result="break"
                 # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
                 # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
-                # moq-net 0.22.2, which re-exports them too, is published.
+                # a moq-net release with the move is published, which ends `unsplit`: 0.22.2
+                # shipped from `release` without it.
                 # Only item-level lints fire on a crate move; member-level ones (methods,
                 # variants, fields) still read as a break. Test empty output, not `grep -q`,
                 # which exits early and lets SIGPIPE under pipefail fake a match.
                 other=$(grep -E '^--- failure ' "$log" |
                     grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
-                if [[ $name == moq-net && ${versions[$i]} == 0.22.1 && -z $other ]]; then
+                if [[ $name == moq-net && $unsplit == true && -z $other ]]; then
                     result=re-exported
                 fi
                 row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
