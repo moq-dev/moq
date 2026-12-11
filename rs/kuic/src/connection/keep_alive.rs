@@ -1,8 +1,9 @@
 //! When to probe a quiet peer, and when it counts as stale
 //!
 //! QUIC and QMux share one rule: a probe goes out once the peer has been unheard for the probe
-//! interval, and the peer is stale once it has been unheard for twice that, so one probe whose
-//! answer is late or lost doesn't turn it stale before the next probe can be answered. Any packet
+//! interval (QUIC up to an eighth of it early, see [`Jitter`]), and the peer is stale once it has
+//! been unheard for twice that, so one probe whose answer is late or lost doesn't turn it stale
+//! before the next probe can be answered. Any packet
 //! or record the peer sends counts as hearing from it, so a busy connection never probes. Only
 //! the idle timeout closes a quiet peer.
 

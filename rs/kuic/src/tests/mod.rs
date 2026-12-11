@@ -2234,6 +2234,7 @@ fn idle_timeout() {
 	pair.client_conn_mut(client_ch).ping();
 	let start = pair.time;
 	let mut client_closed = None;
+	let mut client_sent = (start, 0);
 
 	while !pair.client_conn_mut(client_ch).is_closed() || !pair.server_conn_mut(server_ch).is_closed() {
 		// A step handles its time, then advances to the next wakeup.
@@ -2247,14 +2248,18 @@ fn idle_timeout() {
 		if client_closed.is_none() && pair.client_conn_mut(client_ch).is_closed() {
 			client_closed = Some(at - start);
 		}
+		let sent = pair.client_conn_mut(client_ch).stats().path.sent_packets;
+		if sent != client_sent.1 {
+			client_sent = (at, sent);
+		}
 	}
 
 	// Each side idles out at its deadline, the idle timeout floored at three probe timeouts: the
 	// client a deadline after the start, unheard since, and the server a deadline after the last
 	// probe it heard, which the client may send as late as it closes.
-	let client_closed = client_closed.unwrap();
-	assert!(client_closed < Duration::from_millis(2 * IDLE_TIMEOUT));
-	assert!(pair.time - start - client_closed < Duration::from_millis(2 * IDLE_TIMEOUT));
+	let deadline = Duration::from_millis(IDLE_TIMEOUT * 3 / 2);
+	assert!(client_closed.unwrap() < deadline);
+	assert!(pair.time - client_sent.0 < deadline);
 	assert_matches!(pair.client_conn_mut(client_ch).error(), Some(ConnectionError::TimedOut));
 	assert_matches!(pair.server_conn_mut(server_ch).error(), Some(ConnectionError::TimedOut));
 }
