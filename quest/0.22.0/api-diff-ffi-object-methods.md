@@ -9,10 +9,5 @@
 Found by [moq-dev/moq#11336](https://github.com/moq-dev/moq/pull/11336), which gates `main`'s merge queue on the diff.
 
 - In `sh/api-diff/breaks.awk`, for `lang == "ffi"`, treat an added member function declaration (a name followed by `(`, not a `(*` function-pointer field) inside an existing C++ `struct`/`class` as an addition, keeping C struct fields and anything inside a foreign-trait declaration a break.
+- Maintainer decision ([comment](https://github.com/moq-dev/moq/pull/11336#issuecomment-7630617225)): a method added to an existing UniFFI object is an addition, not a break, even though Kotlin and Swift emit an `…Interface` protocol per object (implementing it by hand is unsupported). Methods added to foreign traits, which users implement, stay breaks.
 - Cover both in `sh/api-diff/breaks.test.sh`, including the `kbr()` case and a C function-pointer field that must still break.
-
-## Waiting
-
-- Maintainer: Is a method added to an existing UniFFI object an addition during the additive phase? Kotlin and Swift also emit an `…Interface` protocol per object, which only code implementing it by hand (not supported) would break on.
-  - Addition (Recommended) - callers in every language keep compiling; only foreign traits, which users implement, stay breaks
-  - Break - keeps the current rule, so new FFI object methods wait for the breaking phase and fail Nightly and the queue until then
