@@ -545,7 +545,7 @@ frame-drop:
 # Run moq-cli's `moq export` process tests, which feed a real relay and wait out follows in real time.
 [positional-arguments]
 cli-export *args:
-    just rs test -p moq-cli --test integration --run-ignored only -E 'test(/^export::/)' "$@"
+    just rs test -p moq-cli --bin moq --run-ignored only -E 'test(/^integration::export::/)' "$@"
 
 # Probe every segment moq-hls serves with ffprobe against its HLS playlists and DASH manifest.
 [positional-arguments]
