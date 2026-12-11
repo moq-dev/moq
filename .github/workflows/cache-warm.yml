@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/nix
       - uses: ./.github/actions/just
-      - name: Cache the dev shell and @moq/libav
+      - name: Cache the dev shells and @moq/libav
         env:
           NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.NIX_B2_CI_ACCESS_KEY_ID }}

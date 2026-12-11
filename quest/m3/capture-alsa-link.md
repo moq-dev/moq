@@ -21,8 +21,10 @@ requirement and the binary refuses to start where it is absent.
 
 Decided 2026-12-01 (maintainer, /quest-import of
 [moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
-follow-up): ✅ Linux audio leaves upstream `cpal` for `kodecs-pipewire`,
-pure-Rust `pulseaudio`, and `kodecs-alsa`, each loaded at runtime
+follow-up; simplified 2026-12-11 in
+[moq-dev/moq#11312](https://github.com/moq-dev/moq/issues/11312) to drop
+the pure-Rust PulseAudio host): ✅ Linux audio leaves upstream `cpal` for
+`kodecs-pipewire` and `kodecs-alsa`, each loaded at runtime
 ([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)), rather than waiting
 on a cpal release that loads libasound at runtime (rejected: keeping the
 wait on [RustAudio/cpal#1421](https://github.com/RustAudio/cpal/issues/1421)).
