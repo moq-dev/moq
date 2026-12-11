@@ -35,7 +35,7 @@ in sync at the latency you ask for.
 | `delay` | How far playback trails the live edge: `"auto"` (the default, sized from how late frames arrive, at most 10 s; see [audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` to paint video as it decodes, with no audio. |
 | `lookahead` | How far ahead of the live edge media may run; see [buffered playback](#buffered-playback). |
 | `stretch` | How far audio may trail the clock before it skips onto it: a duration like `"200ms"` (the default), or `"0"` to turn the time stretch off; see [catching up](#catching-up). |
-| `captions` | The caption track to show. |
+| `captions` | The caption track to show: any `vtt`, `utf8`, `transcript`, or `cea608` text rendition, such as the CC1 track an importer extracts from the video's CEA-608 captions. A `cea608` track keeps its caption state across pauses between captions only over moq-lite-07 or moq-transport, which declare the groups a pause skipped; over moq-lite-06 every pause reads as a loss, so the screen clears and roll-up captions start over. |
 | `visible` | Only download video while the element is on screen (or near it). |
 | `backend` | How the canvas is drawn; see [WebGPU or Canvas2D](#webgpu-or-canvas2d). `auto` (default), `webgpu`, or `2d`. |
 | `follow` | Follow the broadcast's announcements (default on): wait for one before subscribing, so a player can mount before the stream exists, and move to each restart. Off requests the name once. |

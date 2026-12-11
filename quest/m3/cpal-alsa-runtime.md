@@ -61,9 +61,7 @@ features may change (above). Wire: none.
 
 ## Waiting
 
-- moq-dev/kodecs: `kodecs-alsa` and `kodecs-pipewire` are published on
-  crates.io. Check with `cargo info kodecs-alsa` and
-  `cargo info kodecs-pipewire`.
+- moq-dev/kodecs: `kodecs-pipewire` is published on crates.io (`kodecs-alsa` 0.2.1 is already published). Check with `cargo info kodecs-pipewire`.
 
 ## Related
 

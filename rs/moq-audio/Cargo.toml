@@ -16,6 +16,11 @@ categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
 [package.metadata.cargo-shear]
 ignored = ["windows-core"]
 
+[[bin]]
+name = "moq-audio-plugin-host"
+path = "src/bin/plugin_host.rs"
+required-features = ["plugin-host"]
+
 [features]
 # Off by default: the device features, because on Linux cpal links libasound at
 # build time, the one system build dependency in this crate. macOS and Windows
@@ -61,14 +66,25 @@ capture = [
 playback = ["dep:cpal", "dep:tokio"]
 # Reach devices through the Linux sound server rather than its ALSA plugin, for
 # the server's own device names and routing. These customize cpal only when
-# `capture` or `playback` activates it, so a host flag alone pulls no audio I/O.
-# Off Linux and the BSDs they do nothing, so a dependent can enable them on
-# every platform.
-pipewire = ["cpal?/pipewire"]
+# `capture` or `playback` activates it. Off Linux and the BSDs they do nothing,
+# so a dependent can enable them on every platform.
+#
+# `pipewire` with `capture` also captures system and per-application audio on
+# Linux, which cpal does not expose. It links libpipewire-0.3 there, like
+# cpal's own PipeWire host, even without `capture` or `playback`: Cargo cannot
+# make a dependency need two features.
+pipewire = ["cpal?/pipewire", "dep:pipewire", "dep:libc"]
 pulseaudio = ["cpal?/pulseaudio"]
+# The out-of-process plugin host: `filter::plugin::serve` and the
+# `moq-audio-plugin-host` binary that loads CLAP and VST3 plugins. Off by default
+# because the chain only spawns the host; it never loads plugin code itself.
+plugin-host = ["dep:clack-host", "dep:clack-extensions", "dep:libc", "dep:libloading", "dep:vst3"]
 
 [dependencies]
 bytes = { workspace = true }
+# CLAP plugin hosting, for the out-of-process plugin host only.
+clack-extensions = { version = "0.2.0", optional = true, features = ["audio-ports", "clack-host", "latency"] }
+clack-host = { version = "0.2.0", optional = true }
 # Pure-Rust cross-platform audio I/O. Optional: only the `capture` and
 # `playback` features need it. Encode stays on kodecs-opus, so a build
 # without either pulls no new dependency.
@@ -78,8 +94,17 @@ kio = { workspace = true, features = ["async", "runtime"] }
 # Safe-Rust port of libopus 1.6.1: no CMake toolchain and no C linker hackery,
 # which keeps cross-compiling simple.
 kodecs-opus = { workspace = true }
+# Moves the plugin host's stdout aside, so a plugin's printing cannot reach
+# the protocol. Plugin host only.
+libc = { workspace = true, optional = true }
+# Loads VST3 modules, for the out-of-process plugin host only.
+libloading = { workspace = true, optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
+# RNNoise noise suppression for the filter chain, a recurrent network trained
+# on recorded noise, behind sonora's statistical suppressor. Without the
+# default `bin`/`dasp` features, which only serve its command line tool.
+nnnoiseless = { version = "0.5.2", default-features = false }
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
 # callback, and carry PCM into the playback mixer and the bus.
@@ -91,7 +116,8 @@ ringbuf = "0.6.0"
 # RustFFT/realfft dependencies.
 rubato = { version = "5.1", default-features = false }
 # Pure-Rust port of WebRTC's audio processing module (AEC3, noise suppression,
-# AGC2). The reason the echo canceller can always compile: every other option is a
+# AGC2), which also runs first in the filter chain's noise suppression. The
+# reason the echo canceller can always compile: every other option is a
 # C++ build (webrtc-audio-processing wants CMake and abseil), which is the same
 # trade we refused for Opus. BSD-3-Clause like the upstream it was
 # ported from.
@@ -114,6 +140,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["rt", "macros", "sync", "time"] }
 # Stream-error logging in the device features, and the decoder's fallback warning.
 tracing = { workspace = true }
+# VST3 plugin hosting, for the out-of-process plugin host only. Pre-generated
+# bindings to the MIT-licensed VST3 SDK, so it needs no SDK at build time.
+vst3 = { version = "0.3.0", optional = true }
 
 # AudioToolbox's AudioConverter is the platform audio decoder on Apple hosts, and
 # CoreAudioTypes describes its formats. Both are system frameworks, so they cost
@@ -121,6 +150,14 @@ tracing = { workspace = true }
 [target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies]
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
 objc2-core-audio-types = "0.3.2"
+
+# Linux system and per-application audio, behind the `pipewire` feature: a
+# capture stream linked to the default sink's monitor or to an application's
+# playback streams. The same crate cpal's PipeWire host links. `libc` opens a
+# pidfd, so capture ends when the application exits rather than on a timer.
+[target.'cfg(target_os="linux")'.dependencies]
+libc = { workspace = true, optional = true }
+pipewire = { version = "0.10", optional = true }
 
 # macOS-only, and only pulled in by the `capture` feature (see above); a no-op on
 # other platforms. AVFoundation queries/requests the microphone TCC permission so
@@ -155,21 +192,28 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Media
 windows-core = { version = "0.62", optional = true }
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
-kio = { workspace = true, features = ["sim"] }
+# Build the CLAP and VST3 test plugins in `examples/test_plugins/`.
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-plugin", "latency"] }
+clack-plugin = "0.2.0"
+kio = { path = "../kio", features = ["sim"] }
 # An HLS-only viewer starting an on-demand capture. Path-only, so `cargo publish` strips it:
 # moq-hls publishes after moq-audio, and a versioned dev-dependency must already be on crates.io.
 moq-hls = { path = "../moq-hls", default-features = false, features = ["async"] }
 # Reads the jitter conformance corpus at doc/concept/audio-jitter/.
 serde = { workspace = true }
 serde_json = { workspace = true }
+swole = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tracing-test = { workspace = true }
+vst3 = "0.3.0"
 workspace-hack = { path = "../workspace-hack" }
 
-# The batching bench counts the instructions each case retires.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-perf-event2 = "0.7.4"
+# CLAP plugins that the plugin host tests load: one halves the signal, one hangs,
+# one crashes, one delays and prints, and one stalls while activating.
+[[example]]
+name = "test_plugins"
+path = "examples/test_plugins/main.rs"
+crate-type = ["cdylib"]
 
 [[bench]]
 name = "batches"

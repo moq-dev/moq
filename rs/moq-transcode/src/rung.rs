@@ -2498,7 +2498,7 @@ mod tests {
 		};
 
 		let active = crate::active::Producer::default();
-		active.declare(std::slice::from_ref(&rung));
+		active.publish(std::slice::from_ref(&rung), []);
 		let mut cursor = active.consume();
 		let rendition = cursor.try_next().expect("ladder").rendition;
 

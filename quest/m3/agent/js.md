@@ -29,7 +29,7 @@ Decided 2026-12-07 (maintainer, `/quest-plan` redesign after closing
   hardcoded `Measurement` telemetry from v1.
 - ✅ Rely on `moq-hang-05` rendition `start`/`end`/`timescale` windows in
   `@moq/watch`
-  ([Hang rendition start/end windows](/quest/0.23.0-wire/hang-rendition-window.md))
+  ([Hang rendition start/end windows](/quest/0.23/hang-rendition-window.md))
   for instant barge-in truncation rather than app-driven `reset()` calls or
   unfinished-track-end cutting.
 
@@ -78,4 +78,4 @@ the MoQ-native agent track format alongside `rs/moq-agent`.
 ## Required
 
 - [Implement the moq-agent Rust crate](/quest/m3/agent/rust.md) - shared fixtures and Rust peer for cross-language interop tests
-- [Hang rendition start/end windows for barge-in, splicing, and DVR](/quest/0.23.0-wire/hang-rendition-window.md) - Watch truncates queued audio at Hang rendition `end` on barge-in
+- [Hang rendition start/end windows for barge-in, splicing, and DVR](/quest/0.23/hang-rendition-window.md) - Watch truncates queued audio at Hang rendition `end` on barge-in

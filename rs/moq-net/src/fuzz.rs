@@ -21,6 +21,9 @@ pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite};
 
+/// Lite-07 claims and request edits for the claims bench.
+#[cfg(feature = "fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 
@@ -608,7 +611,7 @@ pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::C
 /// A fresh identity as a session mints one for a route an older wire delivered, for tests
 /// outside the crate that route one without an older session.
 pub fn minted_identity() -> crate::Identity {
-	crate::Identity::minted()
+	crate::identity::minted()
 }
 
 /// A peer's wire route: its hop ids, cost, and identity at an epoch, as a session

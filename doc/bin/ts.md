@@ -56,7 +56,7 @@ decoder for each codec. Everything else it keeps rides through whole:
 | AAC (ADTS), MP2, AC-3, E-AC-3 (ATSC or DVB), Opus | Audio renditions. E-AC-3 keeps its independent substream 0 and drops dependent substreams and other programs, so a 7.1 or wider E-AC-3 stream imports as 5.1. An AC-3 stream keeps only its AC-3 frames, so one a DVB AC-3 descriptor mislabels that carries an AC-3 core with E-AC-3 substreams imports as that core. A new channel layout or sample rate, including a changed AAC program config element, starts a new rendition. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
 | MPEG-2 video, LATM AAC, KLV and other metadata, subtitles, any other PES | Whole PES at their place on the program clock (PCR), PTS and DTS rebased. MPEG-2 video still paces the program, and a subscriber joins it at a sequence header |
 | SCTE-35, DSM-CC, private sections | Whole sections; SCTE-35 `pts_adjustment` rebased |
-| DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`; pending (`current_next_indicator` 0) sections are dropped |
+| DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`. Pending (`current_next_indicator` 0) sections, Stuffing Tables, and sections failing their CRC-32 are dropped. Every table together holds at most 16 MiB: past it, the largest table is refused for the rest of the import (its snapshot goes empty and leaves the catalog), while the other tables, such as the SDT, NIT, and EIT present/following, and the media carry on |
 | Program identity, program and ES descriptors | Recorded in the catalog and followed through each PMT revision |
 
 It refuses, with a warning and a `refused` count in the
@@ -184,6 +184,48 @@ delay, the runs that came due meanwhile are dropped rather than written in a
 burst once it drains, and the output carries on with the runs still to come;
 the drop shows as a continuity break. Only what goes out counts toward the
 viewer's traffic. It takes no `--mux-rate`.
+
+`--rtp udp://HOST:PORT` sends it as RTP (RFC 2250) instead, for an SMPTE ST
+2022-7 pair from a constant-rate source. Each datagram carries seven packets,
+and which ones, its sequence number and its 90 kHz timestamp follow from their
+place on the source's PCR at `--rtp-rate`, the multiplex's exact rate in b/s.
+Two exports reading the source through independent importers and relays so send
+the same datagrams, under the same `--ssrc`. By default that is an FNV-1a hash
+of the broadcast's path from the relay's root: the `--connect` URL's path as
+written, percent-encoding included, joined with `--broadcast`, so a leg may
+split the path between the two either way. Legs that reach one broadcast by
+different paths, as when relay grants mount it under different roots, must set
+the same `--ssrc` themselves.
+
+The export anchors on eight consecutive PCRs, then sends each datagram once the
+next PCR confirms that no packet before it was lost, about 125 ms after its last
+packet's time: ISO 13818-1's longest PCR interval of 100 ms, with margin for
+the release clock's drift and a late run. A datagram it cannot place as its
+partner does, at a join, around a loss, after a clock break or where the PCRs'
+phase crosses a packet boundary, it withholds, for the receiver to take from the
+other leg, as it does one already past its time when a PCR confirms it: the
+packets an anchoring waited on. A loss so costs a leg from the PCR before it
+until about 125 ms short of the eighth PCR after it, when it anchors again: at
+40 ms PCR intervals, about 195 ms. A datagram carrying a packet flagged with a
+transport error is withheld too, with a warning, so the receiver keeps the
+partner's intact copy, and that packet's PCR is not read, nor one in a
+malformed adaptation field.
+
+A clock break that steps the PCR back, as a looped playout, a splice or an
+encoder restart does, re-anchors like one stepping forward: the sequence numbers
+and timestamps jump back by the same amount on every leg, so the pair still
+merges, and the export logs a warning. It counts the PCR's 26.5 h wraps from the
+wall clock, so the legs need clocks within a minute of each other, and it fails
+rather than number a multiplex apart from its partner: PCRs moving off
+`--rtp-rate` in step with the packets counted, or sitting within their jitter
+or their 500 ns accuracy of a packet boundary; or a source whose PCR sits within
+a minute of half a wrap from the wall clock, about one in 800, which every
+attempt refuses until the two drift apart. A leg withholding packets for a whole
+second without anchoring again logs a warning: losses that persist, or a
+multiplex off `--rtp-rate` by whole packets each PCR interval. It sends from the
+operating system's default interface, and to a multicast group with its default
+TTL of 1.
+
 `--follow` and `--stitch` carry it across the broadcast's returns and
 replacements: a restarted import is a new publisher identity, so `--stitch`
 keeps the old identity playing until the replacement's live subscription
@@ -209,7 +251,10 @@ An importer joining a live feed waits for what it needs before publishing.
   before it starts, so a variable-rate source costs it one wait. A subscriber
   joins at a keyframe, and the export puts a PAT and PMT ahead of it. From
   there a late exporter writes the same packets as a running one, but for
-  continuity counters.
+  continuity counters, as long as both saw the same mux rate history: after
+  the rate changes mid-stream, the running exporter counts the new rate's
+  packets on from the old rate's last byte to keep every PCR exact, so an
+  exporter that joins later lays its slots with a different packet phase.
 - **Passthrough:** nothing is published until the PAT, the clock program's
   PMT, a PCR, and a group start. Bytes before that, and bytes off the 188-byte
   grid, are dropped: the output equals the input over the *admitted interval*,
@@ -230,8 +275,9 @@ arrived yet; a receiver acquires them from the packets that follow.
 ## Loss
 
 Loss here means MoQ content that never arrives: a group skipped or expired at a
-relay, a group cut short, or a frame later than `--delay`. QUIC retransmits
-what the network drops, so random packet loss alone loses no content.
+relay, a group cut short, or a frame that a stall made later than `--delay`.
+QUIC retransmits what the network drops, so random packet loss alone loses no
+content.
 
 - **Semantic:** with a delay, the PCR continues on its grid through a media
   hole while the source stays open. An empty slot carries its PCR and, if
@@ -247,6 +293,16 @@ what the network drops, so random packet loss alone loses no content.
   `release` section's `gaps` and each late run in `dropped`
   ([stats](/concept/stats#mpeg-ts-sections)). Exact surviving bytes do not mean
   the output decodes, or meets the T-STD, across the gap.
+
+A source that pauses for longer than `--delay` and resumes where it stopped, as
+a stalled encoder or a playout server does, loses nothing: the export holds its
+late frames for up to `--delay` to tell the pause from a network stall, then
+re-anchors its clock a delay behind the frames after it, so the output pauses
+where the source did. A stall whose backlog catches up instead keeps the clock
+and drops what it made late. A source that falls that far behind again before
+the re-anchored clock has settled, a track that does while the others keep
+sending, or one that keeps falling further behind, ends the export with an
+error, so a supervisor can restart it rather than lose every frame.
 
 Damage in the source is the importer's concern, not MoQ's. In semantic mode a
 lost packet, or one the receiver flagged with the transport error indicator, is

@@ -17,10 +17,12 @@ semver fences), which made `jsonwebtoken::Algorithm` conversion a crate-private
 the bench itself. Each side builds its own bench, so first check whether the
 bench change alone moves the cell. Then bisect the source change by
 instruction counts. `just rs instructions` covers only moq-auth's `jwt` target
-(`sh/rs/instructions.sh`), so count this one directly: run the `verify` bench
-with `VERIFY_CASE=verify/stage/lookup/256 VERIFY_ITERATIONS=<n>`, which skips
-Criterion and runs the case exactly `n` times, under `perf stat -e
-instructions` (see the `verify` section of [the bench README](/bench/README.md)).
+(`sh/rs/instructions.sh`), so count this one directly with `swole sim <commit>
+--benchmarks <file> -- --manifest-path "$PWD/rs/moq-auth/Cargo.toml" --bench verify`,
+the file naming the 256-key `lookup` stage case as `swole list` prints it (see
+Instruction counts in [the bench README](/bench/README.md)). `sim` also counts the
+Criterion benches before [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854), under their old names, so a
+bisect that crosses it compares that case by name on each side.
 Then fix or accept with numbers.
 
 Public API: none. Wire: none.

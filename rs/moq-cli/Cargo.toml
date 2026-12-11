@@ -53,7 +53,7 @@ azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-sto
 # extra install. Encoding prefers the hardware codecs; add `openh264` for the
 # vendored software fallback (no system ffmpeg/libav either way). Enable with
 # `cargo build -p moq-cli --features capture,openh264`, adding `pipewire` for
-# display capture on Linux.
+# display, system audio and application audio capture on Linux.
 capture = ["dep:moq-video", "dep:moq-audio", "moq-video/capture", "moq-audio/capture"]
 # Just-in-time transcoding (`moq ... transcode`). Off by default because it pulls
 # in moq-video and its codec dependencies. Enable with
@@ -92,7 +92,8 @@ vpx = ["moq-video?/vpx"]
 # and PipeWire cameras for `capture --camera pipewire:<node>`, opt-in like moq-video's own `pipewire` because it links libpipewire-0.3 at
 # build time. Only bites when `capture` pulls in moq-video and moq-audio.
 # Also reaches audio, so `devices`, microphone capture and playback go through
-# the sound server rather than its ALSA plugin on a machine running one.
+# the sound server rather than its ALSA plugin on a machine running one, and
+# `--system-audio` and `--app-audio` work on Linux.
 pipewire = ["moq-video?/pipewire", "moq-audio?/pipewire"]
 # The other Linux sound server. Off by default, unlike `pipewire`: PulseAudio is
 # what a machine runs when it is not running PipeWire, so enabling both by
@@ -164,6 +165,7 @@ moq-shaper = { path = "../moq-shaper" }
 mp4-atom = { workspace = true }
 # Writes the PAT and PMTs, CRCs included, of the two-program input `import ts --program all` splits.
 mpeg2ts = "0.6.0"
+swole = { workspace = true }
 tempfile = { workspace = true }
 # Runs the tests that need a variable set or unset in a child process given it.
 test-env = { path = "../test-env" }

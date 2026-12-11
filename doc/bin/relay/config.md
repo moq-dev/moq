@@ -110,7 +110,7 @@ Transport tuning, applied to accepted and dialed connections alike.
 
 ```toml
 [quic]
-congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
+congestion_control = "kbr"           # "kbr" (BBR v3 tuned for live media, the default), "bbr", "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
 # idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
 # ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
@@ -187,10 +187,12 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
+announce_bytes = "256KiB"            # Bytes of path its moq-lite-07 announcements name.
 live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
+announce_bytes = "16MiB"
 live_edges = "none"                  # No bound (the default).
 
 [limits.peer.quic]
@@ -231,6 +233,12 @@ for the combined traffic they carry, and use session peak counters to check
 announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
 Zero admits no entries of that kind, not unlimited entries.
+
+`announce_bytes` bounds the paths a session's moq-lite-07 announcements name in all.
+An announcement may copy most of its path from another the session holds, so a few
+bytes on the wire can name a path of up to 4 KiB; past the bound the session closes
+with `TOO_MANY_REQUESTS` too. It takes bytes or a percentage of memory; a zero or
+`"none"` is refused.
 
 `live_edges` bounds the newest group of every track a session publishes to the
 relay. The cache keeps that group whatever its `capacity` or `headroom`, so a
@@ -482,6 +490,12 @@ node's totals count everything since its run began, so billing reads those;
 a bucket's per-path traffic and per-label sessions and HTTP requests are for
 dashboards. Session counters report how close sessions come to the
 per-session limits, past which one is closed with `TOO_MANY_REQUESTS`.
+The ingress side of the totals and prefix tracks also reports each publisher's
+[timeliness](/concept/stats#traffic): how late its live media arrives against
+the track's own clock, its stalls, and timestamps that go backwards, measured by
+the relay with no help from the publisher. A publisher connected over
+`moq-lite-06` or older reports none, since the relay's copy of its tracks keeps
+no timescale. The Prometheus `/metrics` endpoint does not export them yet.
 With `roots`, a session also reads its own root's stats at `<prefix>/node/<node>`
 under that root with a grant on the root alone, and sees nothing of other roots;
 leave it off when a root's members should not see its traffic.

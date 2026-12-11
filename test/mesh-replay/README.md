@@ -91,7 +91,7 @@ The script ([`script.toml`](script.toml)) is the sequence of events:
 | `settle` | The longest an event waits for quiet and for every reader to read again. |
 | `stall` | How long a reader may read nothing and still count as fed, once it read since the fault ended. |
 | `[[events]]` | `roll` (`to = "new"` or `"old"`), `reopen-link` (`link = "a-b"`), `reopen-relay`, `kill`, `end-source` (each `relay = "c"`), with an optional `times`. An event naming no relay takes the one with the most links, and a `reopen-link` naming no link its first link every build dials. |
-| `[[known]]` | A violation a quest already owns: `check`, its `kind`, optionally the event `kind`, and the `quest`. It is reported and does not fail the run, except at the start, before any fault. |
+| `[[known]]` | A violation a quest already owns: `check`, its `kind`, optionally the event `kind`, optionally the reader relay's `build` (`old` or `new`, for `unfed` checks) when the strand began, and the `quest`. It is reported and does not fail the run, except at the start, before any fault. |
 
 A roll drains each relay in the mesh file's order with SIGTERM and starts the other
 build on its port once it exits. Reopening a link pauses its shaper for `down`, then
@@ -105,8 +105,8 @@ where a new relay sits between a new one and an old one.
 
 ## What fails a run
 
-- **unfed**: once an event settles, a reader whose relay shows its live broadcast read
-  nothing since the fault ended or for `stall`. `stuck` means its follow holds a
+- **unfed**: once an event settles, a reader whose relay shows its live broadcast, or whose
+  follow holds it online, read nothing since the fault ended or for `stall`. `stuck` means its follow holds a
   broadcast whose track ended and never handed out another; `starved` means it holds
   one whose groups stopped. A reader still unfed from an earlier event, having read
   nothing since, is reported as unfed since that event and matched against its known
@@ -135,11 +135,12 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
 - **Quiet**: seconds after the fault ended until the last route or announce message
   moved, once every link up before the fault holds a session again and nothing more
   moved for `quiet`, so a reconnect's cost lands in its own event; **Fed**: until every
-  reader with a route read a group sent after the fault ended.
+  reader with a route, or with a follow online, read a group sent after the fault ended.
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
-- **Link bytes**: every UDP payload byte the links' shapers forwarded either way during
-  the event, so QUIC's framing, acknowledgments, and retransmissions count too, read
+- **Link bytes**: every UDP payload byte the links' shapers received either way during
+  the event, including datagrams they then dropped, so QUIC's framing, acknowledgments,
+  and retransmissions count too, read
   from the counters each shaper prints every 250ms. The media readers pull through
   the event counts too, so compare one event across builds; a sweep with `--follow`
   small and `--broadcasts` large keeps that media small beside the routes a fault moves.

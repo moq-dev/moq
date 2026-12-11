@@ -455,6 +455,17 @@ impl Endpoint {
 			server_name,
 		} = dial;
 		config.transport.validate()?;
+		// RFC 10069 section 2: multipath needs non-empty connection IDs and per-path packet
+		// protection. A client's receive timestamps go in its ClientHello before it knows whether
+		// the server takes multipath, whose ACKs carry them in a frame this end does not send yet.
+		// The provider is asked last, and only with a path limit, so it derives no keys otherwise.
+		if config.transport.max_paths.is_some()
+			&& (config.transport.receive_timestamps.is_some()
+				|| self.local_cid_generator.cid_len() == 0
+				|| !config.crypto.multipath())
+		{
+			return Err(ConfigError::Multipath.into());
+		}
 		if config
 			.crypto
 			.provider()
@@ -830,6 +841,11 @@ impl Endpoint {
 			&mut self.rng,
 		);
 		params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
+		// RFC 10069 section 2.1 has a client refuse the parameter with its own zero-length
+		// connection ID, so it goes only to a client that can take it
+		if src_cid.is_empty() {
+			params.initial_max_path_id = None;
+		}
 		params.original_dst_cid = Some(incoming.token.orig_dst_cid);
 		params.retry_src_cid = incoming.token.retry_src_cid;
 		let mut pref_addr_cid = None;

@@ -81,7 +81,7 @@ RELAY_COST Setup Option {
 }
 ~~~
 
-The value is a single dimensionless integer pricing the sender's egress in deployment-chosen units; each direction declares its own.
+The value is a single dimensionless integer pricing the sender's egress in deployment-chosen units; each direction declares its own, and a receiver MAY apply it even if `HOP_ID` was not negotiated.
 A receiver adds it to the `ROUTE_COST` of every advertisement that peer forwards ({{accumulating}}).
 Absent means `1` (degrading to hop count); `0` is distinct and means a free link (e.g., same datacenter), and a receiver MUST accept `0`.
 A declared cost is advisory: a receiver MAY charge a locally configured value instead, and a trust boundary SHOULD clamp or replace it ({{security}}).
@@ -157,13 +157,13 @@ A relay MUST NOT lower `ROUTE_COST` because it already caches or carries the nam
 
 # Relay Behavior
 When forwarding an advertisement, a relay MUST append its own Hop ID to `HOP_PATH` (preserving any received `0` entries).
-A relay MUST discard any advertisement whose `HOP_PATH` already contains its own non-zero Hop ID (and MAY close the session with a `PROTOCOL_VIOLATION`, though discarding preserves mesh availability).
+A relay MUST discard any advertisement whose `HOP_PATH` already contains its own non-zero Hop ID (answering an initial `PUBLISH_NAMESPACE` with `REQUEST_ERROR`, or detaching the route on `REQUEST_UPDATE` / `NAMESPACE`; it MAY instead close the session with a `PROTOCOL_VIOLATION`, though discarding preserves mesh availability).
 
 ## Bridging {#bridging}
 When bridging an upstream that did not negotiate this extension, a relay creates a `HOP_PATH` of `[0, own_hop_id]` (never inserting an assigned local ID) and starts `ROUTE_COST` at `0` before adding the link cost.
 
 ## Accumulating Cost {#accumulating}
-Before acting on or forwarding an advertisement, a relay MUST add the sender's `RELAY_COST` ({{relay-cost}}) to `ROUTE_COST` using saturating arithmetic, and forward the accumulated sum unchanged.
+Before acting on or forwarding an advertisement, a relay MUST add the sender's `RELAY_COST` ({{relay-cost}}) to `ROUTE_COST` using saturating arithmetic (saturating at the narrowest bridged link's integer ceiling, e.g., `2^62 - 1` when bridging QUIC-varint links), and forward the accumulated sum unchanged.
 
 ## Updating an Advertisement {#updating}
 An endpoint sends an update whenever its best advertised path or cost changes:
@@ -202,8 +202,7 @@ Within the winning prefix tier, a receiver SHOULD rank paths in this order (loca
 2. `HOP_PATH` containing no `0` ahead of paths containing `0`.
 3. Lowest accumulated `ROUTE_COST`.
 4. Shortest `HOP_PATH`.
-5. Deterministic hash of the requested namespace and `HOP_PATH` (so relays with the same view agree).
-6. Most recently received.
+5. Longest-held path at that rank (or most recently received for exact-namespace advertisements).
 
 A relay MUST NOT advertise a namespace merely because it resolved a request beneath a covering prefix; the publisher SHOULD advertise the concrete namespace once producing so later requests find it directly.
 
@@ -218,7 +217,7 @@ A relay MAY still send `SUBSCRIBE_TRACKS` ({{moqt}}) to list a peer's tracks, an
 # Implementation Status {#implementations}
 This section records known implementations ({{?RFC7942}}) and is to be removed before publication.
 
-- [moq-dev/moq](https://github.com/moq-dev/moq): Rust `moq-net` implements this document over moq-transport drafts 18, 20, 22, and 23; TypeScript `@moq/net` declares a Hop ID and advertises its own broadcasts without forwarding.
+- [moq-dev/moq](https://github.com/moq-dev/moq): Rust `moq-net` implements this document over moq-transport drafts 18, 20, 22, and (opt-in) 23; TypeScript `@moq/net` declares `HOP_ID` and `RELAY_COST`, receives and ranks cluster advertisements with loop detection, and advertises its own broadcasts without forwarding.
 - [openmoq/moqx](https://github.com/openmoq/moqx): C++ relay on moxygen implementing `moq-cluster-01` over moq-transport draft 18.
 - [openmoq/moq5](https://github.com/openmoq/moq5): C library implementing `moq-cluster-01` on moq-transport draft 22.
 
@@ -270,7 +269,7 @@ Key-Value-Pair parity is load-bearing: `HOP_PATH` is odd (length-prefixed bytes)
 - An update still never changes the original publisher: the advertisement is withdrawn and made again, a receiver accepts the new PUBLISH_NAMESPACE even when it overtakes the old stream's cancellation, and a receiver MAY close the session over an update that changes the first entry.
 - Defined request resolution against the longest covering prefix; every refusal is terminal, including between several publishers of one namespace, and capacity is signaled only by withdrawing or re-pricing the advertisement.
 - A relay does not advertise a namespace because it resolved it; the publisher advertises the concrete namespace once producing.
-- Path selection ranks a session that sent GOAWAY last and breaks ties by a hash of the namespace and path before recency.
+- Path selection ranks a session that sent GOAWAY last and breaks ties by longest-held rank (most recent for exact-namespace advertisements).
 - PUBLISH carries no cluster parameters and is not forwarded to cluster peers; tracks cross the mesh by subscription. Added an implementation status section.
 - Aligned NAMESPACE framing and SUBSCRIBE_TRACKS pause guidance with moq-transport draft-23 (`Length (vi64)`, NAMESPACE's own parameter block, and `PAUSED`).
 

@@ -15,7 +15,7 @@ Out of scope: h2 or h3 WebSocket, permessage-deflate, and any wire change.
 
 Facts from the 2026-10-22 audit, so quests don't re-litigate them:
 
-- `just bench` runs `chat` and `fanout` over QUIC and qmux over `ws://`,
+- `just bench-relay` runs `chat` and `fanout` over QUIC and qmux over `ws://`,
   `wss://`, `tcp://`, and `tls://`, reporting relay CPU per delivered frame and
   per Gbps; `just bench-profile` takes the transport as its last argument. The
   qmux micro-bench (`rs/qmux/examples/bench.rs`) echoes one message at a time
@@ -94,7 +94,10 @@ Against the base, every case runs fewer: tcp 13-18%, tls 6-14%, ws 17-21%, and w
 1-13%, the smaller numbers at 16000 B where TLS dominates. Syscalls per message
 (strace, 16 sessions, 1024 B) stayed at about 2.55 on every transport.
 Instructions undercount tungstenite's zero-fill (`rep stos` is one instruction),
-so the [codec](/quest/m4/stream-transports/codec.md) gate must re-profile CPU time. Two
+so it is not the post-driver CPU attribution the codec gate asked for; the
+maintainer retired that gate without it on 2026-12-07, judging tungstenite's
+pre-driver 5% share too small to justify a hand-rolled codec, and deleted
+`codec.md`. Two
 paired relay runs (`chat` and `fanout` on `ws`, `wss`, `tcp`, `tls`) were
 inconclusive: the QUIC control, untouched by the driver, moved -8% to +25%, and
 most cases changed sign between runs. Only `tls` `fanout` rose in all six pairs
@@ -115,7 +118,9 @@ Decisions (2026-10-22), each with its reason:
 - **The codec waits for a verdict.** It replaces tungstenite only if the
   bench attributes a material share to tungstenite once the driver has
   landed. tungstenite runs over any tokio-IO stream, the ring's included, so
-  the codec is not on the ring's critical path.
+  the codec is not on the ring's critical path. Retired 2026-12-07
+  (maintainer, backlog audit): ✅ drop the codec without the post-driver
+  measurement (rejected: keeping `codec.md` behind the gate).
 - **The ring line moved into this line.** io_uring pays far more for TCP than for
   UDP, so it no longer waits on fleet demand. Its ablation picks mechanisms;
   it no longer gates the line. This is a deliberate exemption from the perf
@@ -133,11 +138,11 @@ Moved to lab 2026-11-12 (maintainer, /quest-audit): measured transport work with
 Decided 2026-10-31 (maintainer), in
 [moq-dev/moq#7086](https://github.com/moq-dev/moq/pull/7086):
 
-- **`just bench` keeps all five transports by default, `tls` included.** A base
+- **`just bench-relay` keeps all five transports by default, `tls` included.** A base
   without `listen.tcp.tls`, such as `origin/release` today, fails at its first
   `tls` case, so pass `"quic ws wss tcp"` until a release includes it
   (`bench/README.md`). Probing the base relay first would mean building it
-  before Criterion, and a QUIC-only default would hide the transports this line
+  before its rounds, and a QUIC-only default would hide the transports this line
   measures.
 - **The longer bench is accepted.** The relay phase grew from 2 cases to 11,
   about 15 minutes against a base at 3 rounds; the transport argument narrows a

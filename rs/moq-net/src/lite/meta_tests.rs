@@ -62,9 +62,10 @@ async fn hop(
 	subscribe: &crate::origin::Producer,
 	registry: &stats::Registry,
 ) -> (crate::Session, crate::Session) {
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let billed = registry
 		.tier(stats::Tier::default())

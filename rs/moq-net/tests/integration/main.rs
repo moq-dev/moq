@@ -51,6 +51,7 @@ mod idle_cancel_refetch;
 mod idle_session;
 mod ietf_keys;
 mod implementation;
+mod ingress_timeliness;
 mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
