@@ -45,6 +45,7 @@ async fn admit_next(admissions: &mut moq_relay::auth::Admissions) -> Option<Stri
 /// the relay's: the default, an override, or nothing once configured empty.
 #[tokio::test]
 async fn the_relay_and_client_exchange_implementations() {
+	let _clock = crate::manual();
 	for (configured, expected) in [
 		(None, Some(relay_default())),
 		(Some("edge/1"), Some("edge/1".to_string())),

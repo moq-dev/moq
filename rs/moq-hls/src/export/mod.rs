@@ -138,6 +138,9 @@ pub struct Broadcaster {
 	/// The current rendition set, reconciled from the catalog by the watcher task.
 	renditions: renditions::Producer,
 	include: Option<include::Producer>,
+	/// The clock it was started on, so a manifest rendered on any thread stamps its publish time
+	/// on the same timeline as the presentation's anchor.
+	clock: kio::clock::Clock,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,
 	/// Held while this handle or a clone of it lives, for whoever handed it out.
@@ -226,6 +229,7 @@ impl Broadcaster {
 			}),
 			renditions,
 			include,
+			clock: kio::clock::Clock::current(),
 			_lease: None,
 		};
 		(broadcaster, driver)
@@ -503,7 +507,7 @@ impl Broadcaster {
 			&mpd::Manifest {
 				identity: self.token.clone(),
 				availability_start,
-				publish: kio::clock::wall(),
+				publish: self.clock.wall(),
 				window: self.renditions.window(),
 				finished,
 				video,
@@ -2733,7 +2737,7 @@ mod tests {
 
 	// Without a catalog clock the DASH manifest still anchors, estimating pts 0 from the first
 	// segment's arrival, and playlists simply omit EXT-X-PROGRAM-DATE-TIME.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn manifest_falls_back_to_arrival_anchor_without_a_clock() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3526,7 +3530,7 @@ mod tests {
 	// bound to whatever serves that path when the rendition is created, not when its first
 	// segment is requested: its rows keep describing the identity they were read from, so a media
 	// publisher that reconnects (restarting its group numbering) must not answer for them.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replacement_sibling_is_not_served_under_the_replaced_catalog() {
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
@@ -3707,7 +3711,7 @@ mod tests {
 
 	// A replacement already present when the export starts is the sibling the request
 	// resolves to: it is served, not treated as a stale identity.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_sibling_present_at_export_start_is_served() {
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
 
