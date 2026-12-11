@@ -1213,12 +1213,20 @@ mod parity {
 	/// the expiry of a superseded group.
 	const EXPIRING: &[Step] = &[Step::Append(1), Step::Append(3), Step::Expire, Step::Finish];
 
-	/// Every history of up to five [`EXPIRING`] steps, read cold and warm from a publisher whose
-	/// superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an expiry, and a
-	/// read.
+	/// Every history of up to five [`EXPIRING`] steps, read through cold relays from a publisher
+	/// whose superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an
+	/// expiry, and a read.
 	#[test]
-	fn copies_read_as_the_source_after_expiry() {
-		let stats = explore(Source::Expiring, 5, EXPIRING, &[false, true]);
+	fn cold_copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, &[false]);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// [`cold_copies_read_as_the_source_after_expiry`] through warmed copies, a test of its own so
+	/// the two run in parallel.
+	#[test]
+	fn warm_copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, &[true]);
 		assert!(stats.distinct > 50, "{stats:?}");
 	}
 

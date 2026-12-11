@@ -795,24 +795,35 @@ fn setting(name: &str, fallback: u64) -> u64 {
 	std::env::var(name).map_or(fallback, |value| value.parse().expect(name))
 }
 
-/// Runs the cases `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` pick, each under every version.
-#[test]
-fn seeded_meshes_hold_the_route_rules() {
+/// Runs the cases `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` pick, each under every version, one
+/// test to a version so they run in parallel.
+mod seeded_meshes_hold_the_route_rules {
+	#[test]
+	fn lite07() {
+		super::sweep("moq-lite-07");
+	}
+
+	#[test]
+	fn lite06() {
+		super::sweep("moq-lite-06");
+	}
+}
+
+/// The cases `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` pick, under `version`.
+fn sweep(version: &'static str) {
 	let seed = setting("MOQ_ROUTE_SEED", 0x6d6f71);
 	let cases = setting("MOQ_ROUTE_CASES", 8);
 	let first = setting("MOQ_ROUTE_CASE", 0);
 	eprintln!("MOQ_ROUTE_SEED={seed} MOQ_ROUTE_CASES={cases}");
 	for index in first..first + cases {
-		for version in VERSIONS {
-			let (case_seed, shape) = case(seed, index, version);
-			// A mesh that never goes quiet hangs rather than fails; the last of these names it.
-			eprintln!("MOQ_ROUTE_CASE={index} {shape:?}");
-			let result = kio::clock::sim::run_seeded(case_seed, run_case(Rng(case_seed), shape));
-			if let Err(err) = result {
-				panic!(
-					"{shape:?} failed; replay it with MOQ_ROUTE_SEED={seed} MOQ_ROUTE_CASE={index} MOQ_ROUTE_CASES=1\n{err}"
-				);
-			}
+		let (case_seed, shape) = case(seed, index, version);
+		// A mesh that never goes quiet hangs rather than fails; the last of these names it.
+		eprintln!("MOQ_ROUTE_CASE={index} {shape:?}");
+		let result = kio::clock::sim::run_seeded(case_seed, run_case(Rng(case_seed), shape));
+		if let Err(err) = result {
+			panic!(
+				"{shape:?} failed; replay it with MOQ_ROUTE_SEED={seed} MOQ_ROUTE_CASE={index} MOQ_ROUTE_CASES=1\n{err}"
+			);
 		}
 	}
 }
