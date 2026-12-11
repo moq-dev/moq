@@ -2,7 +2,8 @@
 
 ## Goal
 
-`hls/include/master` in `rs/moq-hls/benches/include.rs` returns to its 12-05
+`hls_include::master` (Criterion-era `hls/include/master`) in
+`rs/moq-hls/benches/include.rs` returns to its 12-05
 speed, or the PR accepts the slowdown with a measured reason, so the next
 `Nightly (Rust supplemental benchmarks)` reports no regression here.
 
@@ -29,7 +30,8 @@ Criterion to swole, so bisect it with paired Criterion runs from a checkout
 inside the window, using that checkout's own recipe
 (`BENCH_BASE=8cdf41b658 just gh criterion -p moq-hls --bench include -- hls/include/master`).
 Measure the fix on `main` with swole against a swole-era base
-(`just bench <base> -- -p moq-hls --bench include`; see
+(`just bench <base> --benchmarks <file> -- -p moq-hls --bench include`, the
+file naming the `hls_include::master` cases as `swole list` prints them; see
 [Paired comparison](/bench/README.md#paired-comparison)), since swole times
 a Criterion-era base as none. Then fix or accept with numbers.
 

@@ -729,10 +729,11 @@ Triaged 2026-12-06 (agent, scheduled /quest-plan run unattended; recommendations
 [47675535883](https://github.com/moq-dev/moq/actions/runs/47675535883) (`2dd4f87fa0`). Instructions, Smoke, and
 Video passed on 12-06. Passed since 12-05: `Nightly (Rust benchmark tests)`, `Nightly (Rust shared bench targets)`,
 `Nightly (OBS)`, `Nightly (OBS TSan)`, `Fuzz (session_lite)`, and every quic-interop leg.
-Decided 2026-12-11 (maintainer, [moq-dev/moq#10815](https://github.com/moq-dev/moq/pull/10815#issuecomment-7523483633)):
-✅ land both new quests below as written in m3 (rejected: dropping the relay join quest; also filing the TS timeout).
-Both were placed in `0.22.0` rather than m3: since [moq-dev/moq#11268](https://github.com/moq-dev/moq/pull/11268)
-parked legacy m3, new quests go in the versioned milestones, and `0.22.0` holds regressions and velocity work.
+Decided 2026-12-08 (maintainer, [moq-dev/moq#10815](https://github.com/moq-dev/moq/pull/10815#issuecomment-7523483633)):
+✅ land both new quests below as written (rejected: dropping the relay join quest; also filing the TS timeout). The
+decision named m3; the agent placed them in `0.22.0` on 12-11 because
+[moq-dev/moq#11268](https://github.com/moq-dev/moq/pull/11268) has since parked legacy m3 and puts new quests in the
+versioned milestones, where `0.22.0` holds regressions and velocity work.
 
 Fixed in [moq-dev/moq#10808](https://github.com/moq-dev/moq/pull/10808):
 - `Nightly (Python audit)`: 30 advisories against `filelock` 4.2.4, pulled in by `pip-audit`'s
@@ -755,10 +756,11 @@ Owned elsewhere:
 - Interop's `relay_fill_javascript` lite-07 `evicted by the copy`: the relay-fill-js-evict quest in
   [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
 - Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).
-- `Tests (test drill-sensitivity)`: fills-never-asked and subscriber-leaks-broadcasts, fixed since by
-  [moq-dev/moq#11055](https://github.com/moq-dev/moq/pull/11055) and [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057).
 - `Nightly (Mesh replay (4 relays))` and `Tests (rs render-sw)`: the cache probe failed on B2's `503 SlowDown`
   before any test ran: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
+
+Fixed on `main` since: `Tests (test drill-sensitivity)`'s fills-never-asked and subscriber-leaks-broadcasts, by
+[moq-dev/moq#11055](https://github.com/moq-dev/moq/pull/11055) and [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057).
 
 Dropped as a one-night failure (re-check if it repeats): TS was cancelled at its 60-minute job limit while
 `just rs ts-recovery` ran. Its first build step (`ts-controls`) took 10.5 minutes, against 51 seconds on 12-05,

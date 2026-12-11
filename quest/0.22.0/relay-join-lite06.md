@@ -3,7 +3,7 @@
 ## Goal
 
 `relay_session_join_broadcasts/moq-lite-06/relays=8/publishers=1/broadcasts=1024/viewers=16/watch=1/frame=64`
-returns to its 12-05 speed, or the PR accepts the slowdown with a measured
+(swole's `session_join_broadcasts` case of that shape) returns to its 12-05 speed, or the PR accepts the slowdown with a measured
 reason, so the next `Nightly (Relay session benchmarks)` reports no regression
 here.
 
@@ -32,7 +32,8 @@ relay-to-relay hop.
 Criterion to swole, so bisect it with paired Criterion runs from a checkout
 inside the window, using that checkout's own recipe (`BENCH_BASE=<commit>`),
 and measure the fix on `main` with swole against a swole-era base
-(`just bench <base> -- ...`; see [Paired comparison](/bench/README.md#paired-comparison)),
+(`just bench <base> --benchmarks <file> -- -p moq-relay --bench session`, the
+file naming the lite-06 `session_join_broadcasts` case as `swole list` prints it; see [Paired comparison](/bench/README.md#paired-comparison)),
 since swole times a Criterion-era base as none. Then either fix the slowdown,
 or accept it if the culprit traded the time for a correctness fix. Record the
 culprit, the before and after numbers, and the reason in the PR.
