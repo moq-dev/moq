@@ -1748,12 +1748,14 @@ test("a price or hop change sends one REQUEST_UPDATE on the held namespace", asy
 			{ hops: [VIA], cost: 8n, expected: { hops: undefined, cost: 8n } },
 			// Omitting zero would leave the peer holding the old price.
 			{ hops: [VIA], cost: 0n, expected: { hops: undefined, cost: 0n } },
-			{ hops: [VIA, MID], cost: 0n, expected: { hops: [VIA, MID, self], cost: undefined } },
 			{ hops: [OTHER], cost: 0n, expected: { hops: [OTHER, self], cost: undefined } },
+			{ hops: [OTHER, MID], cost: 0n, expected: { hops: [OTHER, MID, self], cost: undefined } },
 		];
 		for (const { hops, cost, expected } of changes) {
 			wireOf(broadcast).update({ hops, cost });
-			expect(await readUpdate(stream)).toEqual(expected);
+			const update = watch(readUpdate(stream));
+			await clock.advance(Duration.ZERO);
+			expect(update).toEqual({ state: "resolved", value: expected });
 			await acceptPublishNamespace(stream);
 			await clock.advance(Duration.ZERO);
 			expect(streams).toHaveLength(0);

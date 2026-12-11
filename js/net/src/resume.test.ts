@@ -3031,43 +3031,43 @@ test("a group no route continues is given up once a newer one supersedes it", as
 
 // A stalled group is judged within the reader's window, whether the new route already
 // holds it or is still being asked for it.
-for (const ready of [true, false]) {
+for (const [name, ready] of [
+	["a recovered group expires only within the reader's window", true],
+	["a pending recovery expires within the reader's window", false],
+] as const) {
 	test.each([
 		["outside the window", 0n, undefined, 4n, false],
 		// The old route's group 4 puts the boundary past the window: the new route's
 		// subscription asks for nothing, but groups 1 to 3 still belong to the reader.
 		["below the boundary", 3n, 4n, 3n, true],
-	] as const)(
-		`a ${ready ? "recovered" : "pending"} group expires only within the reader's window (%s)`,
-		async (_name, end, held, newer, expires) => {
-			const { a, b, swap, active, close } = await setup();
-			const ta = timedCopy(a);
-			const tb = timedCopy(b);
-			const sub = active
-				.track("seq")
-				.subscribe(withMax({ delay: { max: Duration.millis(2_000) }, ranges: [{ end }] }));
-			ta.write(0n, 1, false);
-			const group = defined(sub.tryRecvGroup());
-			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-			if (held !== undefined) ta.write(held);
+	] as const)(`${name} (%s)`, async (_name, end, held, newer, expires) => {
+		const { a, b, swap, active, close } = await setup();
+		const ta = timedCopy(a);
+		const tb = timedCopy(b);
+		const sub = active
+			.track("seq")
+			.subscribe(withMax({ delay: { max: Duration.millis(2_000) }, ranges: [{ end }] }));
+		ta.write(0n, 1, false);
+		const group = defined(sub.tryRecvGroup());
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		if (held !== undefined) ta.write(held);
 
-			if (ready) tb.write(0n, 1, false);
-			await swap();
-			const next = group.readFrame();
-			next.catch(() => {});
+		if (ready) tb.write(0n, 1, false);
+		await swap();
+		const next = group.readFrame();
+		next.catch(() => {});
+		expect(await isPending(next)).toBe(true);
+		for (let key = 1n; key <= newer; key++) tb.write(key);
+		if (expires) {
+			await expectOld(next);
+		} else {
 			expect(await isPending(next)).toBe(true);
-			for (let key = 1n; key <= newer; key++) tb.write(key);
-			if (expires) {
-				await expectOld(next);
-			} else {
-				expect(await isPending(next)).toBe(true);
-			}
+		}
 
-			group.close();
-			sub.close();
-			close();
-		},
-	);
+		group.close();
+		sub.close();
+		close();
+	});
 }
 
 // An unbounded reader judges a group moved onto a replaced copy past that copy's cap: the copy's
