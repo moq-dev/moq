@@ -1952,8 +1952,9 @@ async fn a_late_decision_within_the_deadline_admits() {
 
 		tokio::time::pause();
 		tokio::time::advance(wait).await;
-		tokio::time::resume();
+		// Stamped while paused: a resumed clock reads the host's wall.
 		let (lease, consumer) = moq_auth::lease::Producer::new(grant(Duration::from_secs(3600)));
+		tokio::time::resume();
 		admission.grant(consumer);
 		let connection = kio::clock::timeout(TIMEOUT, connecting)
 			.await
