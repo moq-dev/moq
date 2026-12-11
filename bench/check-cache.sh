@@ -39,7 +39,8 @@ edit() {
         case "$file" in
             *.md) printf '\nScratch %s.\n' "$nonce" >>"$file" ;;
             *.sh) printf '# Scratch %s.\n' "$nonce" >>"$file" ;;
-            *) printf '// Scratch %s.\n' "$nonce" >>"$file" ;;
+            # gofmt wants a blank line before a trailing comment.
+            *) printf '\n// Scratch %s.\n' "$nonce" >>"$file" ;;
         esac
     done
 }
