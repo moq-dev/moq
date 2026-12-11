@@ -723,13 +723,12 @@ impl<R: Route> Conn<R> {
 
 		// Check whether we need to send an ACK_FREQUENCY frame
 		// A lost frame already queued its retransmission, which this must not clear
-		if let Some(config) = &self.config.ack_frequency {
+		if self.highest_space == SpaceId::Data && self.peer_supports_ack_frequency() {
 			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
-				self.paths[path].data.rtt.get(),
-				config,
+				&self.paths[path].data,
+				self.config.ack_frequency.as_ref(),
 				&self.peer_params,
-			) && self.highest_space == SpaceId::Data
-				&& self.peer_supports_ack_frequency();
+			);
 		}
 
 		// Reserving capacity can provide more capacity than we asked for. However, we are not
@@ -4367,34 +4366,34 @@ impl<R: Route> Conn<R> {
 		}
 
 		// ACK_FREQUENCY, ahead of the ACK, whose receive timestamps fill the space left
-		if ack_eliciting && mem::replace(&mut space.pending.ack_frequency, false) {
-			let sequence_number = self.ack_frequency.next_sequence_number();
-
-			// Safe to unwrap because this is always provided when ACK frequency is enabled
-			let config = self.config.ack_frequency.as_ref().unwrap();
-
-			// Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
-			let max_ack_delay = self
+		// A frame is pending only once a request is due, which never lapses, so a lost one always
+		// has a request to resend
+		if ack_eliciting
+			&& mem::replace(&mut space.pending.ack_frequency, false)
+			&& let Some(request) = self
 				.ack_frequency
-				.candidate_max_ack_delay(p.data.rtt.get(), config, &self.peer_params);
+				.request(&p.data, self.config.ack_frequency.as_ref(), &self.peer_params)
+		{
+			let sequence_number = self.ack_frequency.next_sequence_number();
+			trace!(?request, "ACK_FREQUENCY");
 
-			trace!(?max_ack_delay, "ACK_FREQUENCY");
-
+			// Each field is bounded well below 2^62: the thresholds by the configured VarInts,
+			// MAX_THRESHOLD, or MAX_REORDERING, and the delay below 2^14 ms
 			frame::AckFrequency {
 				sequence: sequence_number,
-				ack_eliciting_threshold: config.ack_eliciting_threshold,
-				request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
-				reordering_threshold: config.reordering_threshold,
+				ack_eliciting_threshold: VarInt(request.ack_eliciting_threshold),
+				request_max_ack_delay: VarInt(request.max_ack_delay.as_micros() as u64),
+				reordering_threshold: VarInt(request.reordering_threshold),
 			}
 			.encode(buf);
 
 			sent.retransmits.get_or_create().ack_frequency = true;
 
 			self.ack_frequency
-				.ack_frequency_sent(R::id(path), pn, sequence_number, max_ack_delay);
+				.ack_frequency_sent(R::id(path), pn, sequence_number, request);
 			p.data
 				.congestion
-				.on_ack_frequency_update(config.ack_eliciting_threshold.into_inner(), max_ack_delay);
+				.on_ack_frequency_update(request.ack_eliciting_threshold, request.max_ack_delay);
 			self.stats.frame_tx.ack_frequency += 1;
 		}
 

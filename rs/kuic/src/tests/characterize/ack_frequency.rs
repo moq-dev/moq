@@ -153,3 +153,203 @@ fn reordering_ack_declares_loss() {
 		1
 	);
 }
+
+/// What a [`Scripted`] controller reports, which the test changes as it goes
+#[derive(Debug, Clone, Copy)]
+struct Script {
+	in_startup: bool,
+	window: u64,
+}
+
+/// A controller whose Startup and window the test sets
+#[derive(Clone)]
+struct Scripted(Arc<Mutex<Script>>);
+
+impl Controller for Scripted {
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
+
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
+
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
+
+	fn on_ce(&mut self, _ce: congestion::Ce) {}
+
+	fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+	fn in_startup(&self) -> bool {
+		self.0.lock().unwrap().in_startup
+	}
+
+	fn window(&self) -> u64 {
+		self.0.lock().unwrap().window
+	}
+
+	fn pace(&mut self, _now: Instant, _bytes: u64) -> Option<Instant> {
+		None
+	}
+
+	fn clone_box(&self) -> Box<dyn Controller> {
+		Box::new(self.clone())
+	}
+}
+
+/// Builds [`Scripted`] controllers, each starting in Startup, and keeps their scripts in order
+#[derive(Default)]
+struct Scripts(Mutex<Vec<Arc<Mutex<Script>>>>);
+
+impl Scripts {
+	/// Sets what the `n`th controller built reports
+	fn set(&self, n: usize, in_startup: bool, window: u64) {
+		*self.0.lock().unwrap()[n].lock().unwrap() = Script { in_startup, window };
+	}
+
+	fn built(&self) -> usize {
+		self.0.lock().unwrap().len()
+	}
+}
+
+impl Factory for Scripts {
+	fn build(self: Arc<Self>, _init: congestion::Init) -> Box<dyn Controller> {
+		let script = Arc::new(Mutex::new(Script {
+			in_startup: true,
+			window: 1 << 20,
+		}));
+		self.0.lock().unwrap().push(script.clone());
+		Box::new(Scripted(script))
+	}
+}
+
+/// A window of `packets` quarter-windows of the connection's MTU, so the adaptive request asks
+/// for an Ack-Eliciting Threshold of `packets` before clamping
+fn quarters(conn: &mut Connection, packets: u64) -> u64 {
+	4 * packets * u64::from(conn.current_mtu())
+}
+
+/// The ACK_FREQUENCY frames the client receives while `drive` runs
+fn received_ack_frequency(pair: &mut Pair, drive: impl FnOnce(&mut Pair)) -> Vec<frame::AckFrequency> {
+	pair.client.capture_inbound_packets = true;
+	drive(pair);
+	pair.client.capture_inbound_packets = false;
+	let mut sent = Vec::new();
+	for payload in mem::take(&mut pair.client.captured_packets) {
+		for frame in frame::Iter::new(payload.into(), false).unwrap() {
+			if let Frame::AckFrequency(frame) = frame.unwrap() {
+				sent.push(frame);
+			}
+		}
+	}
+	sent
+}
+
+/// The adaptive request each sent frame carries: its Ack-Eliciting Threshold and Reordering
+/// Threshold, with the 25 ms Requested Max Ack Delay every frame here asks for
+fn thresholds(frames: &[frame::AckFrequency]) -> Vec<(u64, u64)> {
+	frames
+		.iter()
+		.map(|frame| {
+			assert_eq!(frame.request_max_ack_delay, VarInt(25_000));
+			(frame.ack_eliciting_threshold.0, frame.reordering_threshold.0)
+		})
+		.collect()
+}
+
+/// A client running [`Scripts`]
+fn scripted_client() -> (Pair, ConnectionHandle, ConnectionHandle, Arc<Scripts>) {
+	let scripts = Arc::new(Scripts::default());
+	let mut pair = pair_with(|_| {});
+	let config = client_with(|transport| transport.congestion = scripts.clone());
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	(pair, client_ch, server_ch, scripts)
+}
+
+/// Pings the server once and collects the ACK_FREQUENCY frames it receives
+fn ping(pair: &mut Pair, client_ch: ConnectionHandle) -> Vec<(u64, u64)> {
+	pair.client_conn_mut(client_ch).ping();
+	thresholds(&sent_ack_frequency(pair, Pair::drive))
+}
+
+/// No ACK_FREQUENCY leaves during the initial Startup, so bandwidth and RTT discovery keep
+/// RFC 9000's ACK every other packet. Once it ends, the request asks for an ACK about four times
+/// a congestion window, from 2 to 10 packets, and the Reordering Threshold of the packet
+/// threshold.
+#[test]
+fn adaptive_waits_for_startup() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, _, scripts) = scripted_client();
+	assert_eq!(ping(&mut pair, client_ch), []);
+	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_tx.ack_frequency, 0);
+
+	let window = quarters(pair.client_conn_mut(client_ch), 6);
+	scripts.set(0, false, window);
+	assert_eq!(ping(&mut pair, client_ch), [(6, 3)]);
+}
+
+/// A window too small for a threshold of 2 leaves the peer on RFC 9000's defaults rather than ask
+/// for 1, which quicly reads as every packet, until the window grows
+#[test]
+fn adaptive_small_window_asks_nothing() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, _, scripts) = scripted_client();
+	scripts.set(0, false, quarters(pair.client_conn_mut(client_ch), 1));
+	assert_eq!(ping(&mut pair, client_ch), []);
+	scripts.set(0, false, quarters(pair.client_conn_mut(client_ch), 2));
+	assert_eq!(ping(&mut pair, client_ch), [(2, 3)]);
+}
+
+/// A threshold moving by one packet sends nothing; by two, a new request. A window shrunk below
+/// 2 asks for 2, never 1, which quicly reads as every packet, and a large one caps at 10.
+#[test]
+fn adaptive_hysteresis_and_bounds() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, _, scripts) = scripted_client();
+	let set = |pair: &mut Pair, packets| {
+		let window = quarters(pair.client_conn_mut(client_ch), packets);
+		scripts.set(0, false, window);
+		ping(pair, client_ch)
+	};
+	assert_eq!(set(&mut pair, 5), [(5, 3)]);
+	assert_eq!(set(&mut pair, 6), []);
+	assert_eq!(set(&mut pair, 4), []);
+	assert_eq!(set(&mut pair, 7), [(7, 3)]);
+	assert_eq!(set(&mut pair, 1), [(2, 3)]);
+	assert_eq!(set(&mut pair, 100), [(10, 3)]);
+	assert_eq!(set(&mut pair, 9), []);
+	assert_eq!(set(&mut pair, 3), [(3, 3)]);
+}
+
+/// A move to another address builds a fresh controller in Startup, while the peer still holds
+/// the old path's raised threshold in the shared packet number space: the server asks for an ACK
+/// every other packet again. A rebinding keeps the controller, so its request stands.
+#[test]
+fn migration_restores_startup_feedback() {
+	let _guard = subscribe();
+	let scripts = Arc::new(Scripts::default());
+	let mut pair = pair_with(|transport| transport.congestion = scripts.clone());
+	let (client_ch, server_ch) = pair.connect_with(client_with(|_| {}));
+	pair.drive();
+	let window = quarters(pair.server_conn_mut(server_ch), 8);
+	scripts.set(0, false, window);
+	pair.server_conn_mut(server_ch).ping();
+	assert_eq!(thresholds(&received_ack_frequency(&mut pair, Pair::drive)), [(8, 3)]);
+
+	// The client's port changes: NAT rebinding keeps the path's state
+	let port = pair.next_port();
+	pair.client.addr = SocketAddr::new(pair.client.addr.ip(), port);
+	pair.client_conn_mut(client_ch).ping();
+	assert_eq!(thresholds(&received_ack_frequency(&mut pair, Pair::drive)), []);
+	assert_eq!(scripts.built(), 1);
+
+	// Its address changes: a new controller starts over
+	pair.client.addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
+	pair.client_conn_mut(client_ch).ping();
+	assert_eq!(thresholds(&received_ack_frequency(&mut pair, Pair::drive)), [(1, 3)]);
+	assert_eq!(scripts.built(), 2);
+	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
+
+	// Once that one leaves Startup, the request adapts to it
+	let window = quarters(pair.server_conn_mut(server_ch), 4);
+	scripts.set(1, false, window);
+	pair.server_conn_mut(server_ch).ping();
+	assert_eq!(thresholds(&received_ack_frequency(&mut pair, Pair::drive)), [(4, 3)]);
+}

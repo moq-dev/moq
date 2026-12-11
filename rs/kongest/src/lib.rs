@@ -117,6 +117,16 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// Whether the controller has yet to leave the Startup (or slow start) it began in, still
+    /// discovering the path's bandwidth and RTT
+    ///
+    /// Stays `false` once it first leaves, even if it later returns, so a transport can keep
+    /// dense ACK feedback for a fresh controller without undoing what it relaxed since. Defaults
+    /// to `false` for a controller with no such phase.
+    fn in_startup(&self) -> bool {
+        false
+    }
+
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 

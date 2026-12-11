@@ -40,6 +40,7 @@ use crate::{
 mod util;
 use util::*;
 
+mod ack_frequency;
 mod acked;
 mod characterize;
 mod endpoint_paths;
@@ -7459,6 +7460,11 @@ impl Controller for PacketRecorder {
 	}
 
 	fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+	/// Keeps the peer acknowledging every other packet, as the tests counting ACKs expect
+	fn in_startup(&self) -> bool {
+		true
+	}
 
 	fn window(&self) -> u64 {
 		self.window

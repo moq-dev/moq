@@ -407,6 +407,9 @@ pub(crate) struct Bbr3 {
     /// equivalent to BBR.full_bw_reached: A boolean that records whether BBR estimates that it has
     /// ever fully utilized its available bandwidth over the lifetime of the connection.
     full_bw_reached: bool,
+    /// Whether the connection ever entered Drain, ending the Startup it began in. A spurious-loss
+    /// undo or ProbeRTT that returns to Startup does not clear it.
+    left_startup: bool,
     /// Whether the pacing rate has been re-derived from a measured RTT, as Linux BBR's
     /// `has_seen_rtt`. BBRInitPacingRate uses C.srtt when there is one and 1ms otherwise; the
     /// initial rate here always takes 1ms, and Startup only raises it, so an application-limited
@@ -708,6 +711,7 @@ impl Bbr3 {
             extra_acked_delivered: 0,
             extra_acked_filter: MaxFilter::new(EXTRA_ACKED_FILTER_LEN as u64),
             full_bw_reached: false,
+            left_startup: false,
             has_seen_rtt: false,
             full_bw_now: false,
             full_bw: 0.0,
@@ -1098,6 +1102,7 @@ impl Bbr3 {
     fn enter_drain(&mut self) {
         self.reset_congestion_signals();
         self.state = BbrState::Drain;
+        self.left_startup = true;
         self.pacing_gain = self.drain_pacing_gain;
         self.cwnd_gain = self.default_cwnd_gain;
         self.drain_start_round = self.round_count;
@@ -2410,6 +2415,10 @@ impl Controller for Bbr3 {
     ) {
         self.ack_eliciting_threshold = ack_eliciting_threshold;
         self.max_ack_delay = requested_max_ack_delay;
+    }
+
+    fn in_startup(&self) -> bool {
+        !self.left_startup
     }
 
     fn window(&self) -> u64 {
