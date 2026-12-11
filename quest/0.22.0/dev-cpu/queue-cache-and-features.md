@@ -4,7 +4,7 @@
 
 Eliminate the highest-leverage cache misses and duplicate builds in the merge queue and local checks: stop `mbx` from packing/fetching GiBs of unused shared incremental state on self-hosted runners, stop `actions/checkout` from deleting persistent build caches on queue runs, canonicalize workspace test features in `sh/rs/select.sh` so `mbx` hits across different PR selections, and remove redundant Cargo/binding passes (`kuic-many`, `py`, `uniffi-bindgen`, `go`).
 
-Non-goals: changing `moq-ffi` staticlib packaging or `target/ffi-testing` unification (the maintainer kept both dev FFI builds); changing `setup-mbx` OIDC on hosted runners (owned by [ci-setup-mbx](/quest/0.22.0/ci-setup-mbx.md)).
+Non-goals: changing `moq-ffi` staticlib packaging or `target/ffi-testing` unification (the maintainer kept both dev FFI builds, [moq-dev/moq#11298](https://github.com/moq-dev/moq/pull/11298)); changing `setup-mbx` OIDC on hosted runners (owned by [ci-setup-mbx](/quest/0.22.0/ci-setup-mbx.md)).
 
 ## Plan
 
