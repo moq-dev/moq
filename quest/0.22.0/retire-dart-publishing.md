@@ -22,12 +22,11 @@ the `release tags` ruleset (it keeps the published tags immutable).
 - Delete the `pub.dev` row from the Environment table in `infra/README.md`
   once the Environment itself is gone.
 
-## Parked
-
-- until the next cut merges `main` into `release` - `release` still runs the Dart publishers until then
-
 ## Waiting
 
+- moq-dev/moq: `release` still runs the Dart publishers until the next cut
+  merges `main` into it. Check that `git ls-tree origin/release
+  .github/workflows/` lists no `release-dart*.yml`.
 - Maintainer (action): delete the `pub.dev` GitHub Environment on moq-dev/moq
   (Settings -> Environments), which only pub.dev's automated publishing used.
   Verify with `gh api repos/moq-dev/moq/environments --jq '.environments[].name'`

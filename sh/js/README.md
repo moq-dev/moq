@@ -1,7 +1,10 @@
 # JavaScript checks
 
-`just check` and `just ci` pass the dispatcher’s JS-impacting paths to
-`just js check-changed|test-changed`. The selector reads the root Bun workspace
+In GitHub Actions, `just check` and `just ci` pass the dispatcher’s JS-impacting paths to
+`just js check-changed|test-changed`. In the dev shell they run `quest.toml`'s `js-check`,
+`js-test`, and `js-doc` tasks instead: `quest test` selects packages the same way, skips each
+one whose inputs match a pass recorded on this host, and hands the rest to
+`workspace.py check|test --units NAME...`. The selector reads the root Bun workspace
 list and each package manifest, then selects changed packages and their
 transitive dependents across runtime, development, peer and optional dependencies.
 Only scripts declared by a selected package run; harnesses without scripts still
@@ -31,7 +34,8 @@ configuration, excluding unselected workspace packages. Harnesses outside every
 workspace remain checked because they have no dependency metadata; the all-package
 fallback keeps the whole harness check. Shared dependency validation and environment scanning
 continue to run. The `js/common` helpers' tests are the `@moq/common` package's own,
-so they run when it is selected, and the selector's own tooling tests run with every package.
+so they run when it is selected. The Playwright pin validator's fixture tests
+(`sh/js/playwright.test.py`) run in the tooling suite, `just gh test`.
 The CI setup query still uses the common module map, without requiring a JS toolchain before setup.
 
 Every selected package's checks, builds and tests run at once: a workspace dependency

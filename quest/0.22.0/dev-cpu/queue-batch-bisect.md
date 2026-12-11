@@ -34,5 +34,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Cut development and merge-queue CPU 10x](/quest/0.22.0/dev-cpu/README.md) - parent epic
-- [Fix self-hosted queue cache waste, workspace feature drift, and duplicate Cargo/binding runs](/quest/0.22.0/dev-cpu/queue-cache-and-features.md) - makes single-job `main` runs fast before batching multiplies throughput
 - [moq's release checks take about 20 minutes](/quest/m3/ci/release-checks-fast.md) - owns `release` Gate sharding and reusable release-check orchestration

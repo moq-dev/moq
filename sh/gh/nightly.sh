@@ -173,7 +173,7 @@ case "$1" in
             --bench streams --bench receive --bench endpoint --bench wire
         ;;
     rust-relay)
-        swole relay -p moq-relay --features test-support --bench session
+        swole relay -p moq-relay --features test-support --bench session --bench relay_endpoints
         ;;
     # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
     # outgrew one hour, so it splits in two of about equal build time: rust-extra's
