@@ -257,6 +257,7 @@ impl crate::failover::Aggregate for Error {
 crate::error::from_message! {
 	driver::endpoint::ConnectError => Connect,
 	driver::connection::Error => Connection,
+	hex::FromHexError => InvalidFingerprint,
 }
 
 type Result<T> = std::result::Result<T, Error>;

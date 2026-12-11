@@ -10,7 +10,7 @@ Imported 2026-12-08 from [moq-dev/moq#11155](https://github.com/moq-dev/moq/issu
 
 Verified state on `main`:
 - `rs/moq-auth/src/request.rs:296-336`: `moq_auth::Peer` is `#[non_exhaustive]` with `#[serde_with::skip_serializing_none]` and carries `name`, `fingerprint`, `chain`, `expires`, and `issuer` (no `serial`).
-- `js/auth/src/contract.ts:100-115` and `js/auth/api/index.api.md:718-724`: `PeerSchema` is a `ZodMiniObject<{...}, $strip>`; verified against `sh/api-diff/breaks.awk:75` that adding optional `serial` is classified as strictly additive (`just api-diff --deny` passes).
+- `js/auth/src/contract.ts:100-115` and `js/auth/api/index.api.md:718-724`: `PeerSchema` is a `ZodMiniObject<{...}, $strip>`; verified against `sh/api-diff/breaks.awk`'s zod-object rule that adding optional `serial` is classified as strictly additive (`just api-diff --deny` passes).
 - `rs/moq-crypto/src/tls/mod.rs`: `PeerIdentity` already parses the leaf cert with `x509_parser::parse_x509_certificate` for `name()`, `issuer()`, and `expiry()`.
 - `rs/moq-relay/src/auth.rs:1211-1224`: all relay mTLS paths (QUIC/WebTransport/`tls://` at `auth.rs:1157`, WebSocket at `websocket.rs:60`, HTTPS `/announced`/`/fetch` at `web.rs:966`, and `io_uring` at `uring.rs:808`) flow through `auth::peer(&identity)`.
 - Note: open PR [moq-dev/moq#10696](https://github.com/moq-dev/moq/pull/10696) also touches `rs/moq-auth/src/request.rs`, `js/auth/src/contract.ts`, `js/auth/api/index.api.md`, and `rs/moq-relay/src/auth.rs`; rebase/merge cleanly if it lands first.

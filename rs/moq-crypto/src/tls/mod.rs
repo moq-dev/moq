@@ -135,11 +135,13 @@ pub enum Error {
 	#[error("must provide both cert and key")]
 	CertKeyCountMismatch,
 
-	/// The server has no certificate to serve: no cert/key pair and no hostnames to generate one for.
+	/// The server has no certificate to serve: no cert/key pair, no hostnames to
+	/// generate one for, no in-memory identity, and no resolver.
 	#[error("must provide at least one cert/key pair or generate entry")]
 	NoCertSource,
 
-	/// An external resolver was combined with another certificate source, which it would hide.
+	/// [`Serve::resolver`] was given a policy with another certificate source.
+	#[deprecated(note = "set `Listen::resolver` instead, which layers over the other certificate sources")]
 	#[error("a certificate resolver cannot be combined with cert, key, generate, or identity")]
 	ConflictingResolver,
 
@@ -1279,6 +1281,17 @@ pub struct Listen {
 	#[serde(skip)]
 	pub identity: Option<Identity>,
 
+	/// Consult this resolver first on every handshake; when it returns `None`, the
+	/// certificates from `cert`/`key`, `generate` and `identity` answer by SNI as usual.
+	///
+	/// For an embedder that obtains some or all of its certificates itself, such as
+	/// from an ACME CA. A resolver alone is enough to serve. Client authentication
+	/// still follows [`root`](Self::root), and fingerprints cover only the loaded
+	/// certificates, never the resolver's. Not settable from the CLI or a config file.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+
 	/// Refuse a client that presents no certificate chaining to [`root`](Self::root),
 	/// instead of admitting it unauthenticated. Needs `root`.
 	///
@@ -1376,11 +1389,23 @@ impl Listen {
 		let reload = Reload::spawn(certs.clone(), self.clone())?;
 		Ok(Serve(Arc::new(Serving {
 			certs,
-			resolver: None,
+			resolver: self.resolver.clone(),
 			verifier,
 			roots,
 			_reload: reload,
 		})))
+	}
+
+	/// Returns whether any field is set, so a listener given a shared [`Serve`] can
+	/// refuse a second policy instead of silently ignoring it.
+	pub fn configured(&self) -> bool {
+		!self.cert.is_empty()
+			|| !self.key.is_empty()
+			|| !self.generate.is_empty()
+			|| !self.root.is_empty()
+			|| self.require
+			|| self.identity.is_some()
+			|| self.resolver.is_some()
 	}
 
 	/// The released spellings in use, each paired with what replaced it.
@@ -1424,15 +1449,6 @@ impl Listen {
 			}
 		}
 		found
-	}
-
-	/// Disable cached client authentication when client authorization can change,
-	/// as reloaded client roots do. Without the `watch` feature nothing reloads.
-	pub(crate) fn disable_resumption(&self, tls: &mut rustls::ServerConfig) {
-		if cfg!(feature = "watch") && !self.root.is_empty() {
-			tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-			tls.send_tls13_tickets = 0;
-		}
 	}
 
 	/// Refuse a section parsed from released spellings, naming what replaced each.
@@ -1512,32 +1528,19 @@ impl Listen {
 
 	/// Build a [`rustls::ServerConfig`] for a plain-TLS (non-QUIC) server, e.g. an
 	/// RTMPS or HTTPS listener fronting the QUIC endpoint, reusing the same
-	/// certificate handling the QUIC listeners use: on-disk `cert`/`key` pairs,
-	/// `generate` self-signed certs, and optional mTLS `root` client CAs.
+	/// certificate handling the QUIC listeners use: the [`resolver`](Self::resolver)
+	/// first, then on-disk `cert`/`key` pairs, `generate` self-signed certs, and the
+	/// in-memory `identity`, with optional mTLS `root` client CAs.
 	///
 	/// `alpn` sets the advertised ALPN protocols (e.g.
 	/// `vec![b"h2".to_vec(), b"http/1.1".to_vec()]`); pass an empty list for a
 	/// protocol like RTMPS that doesn't use ALPN.
+	///
+	/// Builds through [`load`](Self::load), so each call starts its own reload
+	/// watcher for the certificate and root files, and fails with [`Error::Watch`]
+	/// when that watcher cannot start.
 	pub fn server_config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
-		self.refuse_deprecated()?;
-		let provider = crypto::provider();
-
-		let certs = ServeCerts::new(provider.clone());
-		certs.load_certs(self)?;
-		let certs = Arc::new(certs);
-
-		// TCP can negotiate TLS 1.2 as well as 1.3, unlike QUIC which is 1.3-only.
-		let builder =
-			rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
-
-		let mut tls = match self.client_auth(provider)?.verifier {
-			Some(verifier) => builder.with_client_cert_verifier(verifier).with_cert_resolver(certs),
-			None => builder.with_no_client_auth().with_cert_resolver(certs),
-		};
-
-		tls.alpn_protocols = alpn;
-		self.disable_resumption(&mut tls);
-		Ok(Arc::new(tls))
+		self.load()?.config(alpn)
 	}
 }
 
@@ -1593,35 +1596,38 @@ impl ClientRoots {
 impl rustls::server::ResolvesServerCert for Serving {
 	fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
 		// Keeping this owner in the TLS config also keeps its reload watcher alive.
-		match &self.resolver {
-			Some(resolver) => resolver.resolve(hello),
-			None => self.certs.resolve(hello),
+		// Read the name first: the resolver consumes the hello.
+		let server_name = hello.server_name().map(str::to_owned);
+		if let Some(resolver) = &self.resolver
+			&& let Some(certified) = resolver.resolve(hello)
+		{
+			return Some(certified);
 		}
+		Some(self.certs.select(server_name.as_deref())?.rustls.clone())
 	}
 }
 
 impl Serve {
-	/// Serve this resolver's current certificate with the listen policy's client authentication.
+	/// Serves this resolver's current certificate with the listen policy's client
+	/// authentication.
 	///
-	/// Certificate sources in `policy` are refused. Client roots retain their
-	/// usual verification and reload behavior. External certificates have no reported fingerprints.
+	/// Certificate sources in `policy` are refused with
+	/// [`Error::ConflictingResolver`]. Client roots keep their usual verification and
+	/// reload behavior. External certificates have no reported fingerprints.
+	#[deprecated(
+		note = "set `Listen::resolver` and call `Listen::load`, which keeps other certificate sources as a fallback"
+	)]
 	pub fn resolver(resolver: Arc<dyn rustls::server::ResolvesServerCert>, policy: &Listen) -> Result<Self> {
-		policy.refuse_deprecated()?;
 		let in_memory = policy.identity.is_some();
 		if !policy.cert.is_empty() || !policy.key.is_empty() || !policy.generate.is_empty() || in_memory {
+			#[expect(deprecated, reason = "the deprecated constructor keeps its released error")]
 			return Err(Error::ConflictingResolver);
 		}
-		let provider = crypto::provider();
-		let certs = Arc::new(ServeCerts::new(provider.clone()));
-		let ClientAuth { verifier, roots } = policy.client_auth(provider)?;
-		let reload = Reload::spawn(certs.clone(), policy.clone())?;
-		Ok(Self(Arc::new(Serving {
-			certs,
+		Listen {
 			resolver: Some(resolver),
-			verifier,
-			roots,
-			_reload: reload,
-		})))
+			..policy.clone()
+		}
+		.load()
 	}
 
 	/// The current certificate fingerprints, from the resolver every listener uses.
@@ -1874,6 +1880,9 @@ impl Certificates {
 
 	/// The SHA-256 fingerprints of the certificates being served right now, hex
 	/// encoded, one per certificate and in configuration order.
+	///
+	/// Covers only the loaded certificates: those a [`Listen::resolver`] serves are
+	/// never listed.
 	///
 	/// Empty when the server has no TLS-bearing backend, or when its crypto provider has no TLS 1.3
 	/// SHA-256 suite. Re-read this per use rather than caching it: a cert rotation on disk changes
@@ -2144,10 +2153,11 @@ impl ServeCerts {
 		if config.cert.len() != config.key.len() {
 			return Err(Error::CertKeyCountMismatch);
 		}
-		// An in-memory identity is a certificate source like the other two, so a
-		// listener configured with only that one still has something to serve.
-		let in_memory = config.identity.is_some();
-		if config.cert.is_empty() && config.generate.is_empty() && !in_memory {
+		// An in-memory identity and a resolver are certificate sources like the other
+		// two, so a listener configured with only one of them still has something to
+		// serve. With only a resolver, the loaded set is empty.
+		let programmatic = config.identity.is_some() || config.resolver.is_some();
+		if config.cert.is_empty() && config.generate.is_empty() && !programmatic {
 			return Err(Error::NoCertSource);
 		}
 
@@ -2211,6 +2221,12 @@ impl ServeCerts {
 	/// Every backend resolves the SNI through the same snapshot.
 	pub(crate) fn select(&self, server_name: Option<&str>) -> Option<Arc<Certified>> {
 		let info = self.info.read().expect("info read lock poisoned");
+		if info.certs.is_empty() {
+			// A resolver-only listener lands here for every name its resolver
+			// declines, and the remote peer picks that name, so keep it quiet.
+			tracing::debug!(?server_name, "no certificate loaded");
+			return None;
+		}
 
 		if let Some(name) = server_name
 			&& let Ok(dns_name) = ServerName::try_from(name)

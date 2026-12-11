@@ -52,14 +52,3 @@ pub(crate) fn allows_http_bootstrap(connect: &Connect) -> bool {
 pub(crate) fn has_client_cert(connect: &Connect) -> bool {
 	connect.identity.is_some() || connect.cert.is_some()
 }
-
-/// Whether `listen` names any certificate source or client-auth policy, which a shared
-/// [`Serve`] would conflict with.
-pub(crate) fn configured(listen: &Listen) -> bool {
-	!listen.cert.is_empty()
-		|| !listen.key.is_empty()
-		|| !listen.generate.is_empty()
-		|| !listen.root.is_empty()
-		|| listen.require
-		|| listen.identity.is_some()
-}

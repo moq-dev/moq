@@ -1,7 +1,7 @@
 //! Test support, enabled by the `fuzz` feature: the `archive` fuzz target body, plus its seeds.
 //!
 //! A consumer decodes whatever the store holds: object tables, `end` markers, and the keys it
-//! lists. The body lives here rather than in `fuzz/fuzz_targets/` because the layout is
+//! lists. The body lives here rather than in the root `fuzz/` package's shims because the layout is
 //! private, and so the tests below replay it on stable.
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for
@@ -15,7 +15,7 @@ use crate::path::encode_track;
 /// One fuzz target body: it returns whether the input decoded.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-archive/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[("archive", archive)];
 
 /// What the leading byte, modulo their count, decodes the rest as.

@@ -101,7 +101,7 @@ impl Workers {
 		mut group: kuic_sock::shard::Bound,
 		pin: bool,
 	) -> Result<Self> {
-		if server.tls.is_some() && crate::tls::configured(&server.listen.tls) {
+		if server.tls.is_some() && server.listen.tls.configured() {
 			return Err(crate::tls::Error::ConflictingServe.into());
 		}
 		if server.tls.is_none() {

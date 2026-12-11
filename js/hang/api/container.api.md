@@ -118,10 +118,6 @@ export namespace Raw {
 }
 
 export type Read = {
-	duration: Net.Clock.Duration;
-	kind: "gap";
-	timestamp: Net.Clock.Duration;
-} | {
 	end: Net.Clock.Duration;
 	group: bigint;
 	kind: "end";
@@ -129,6 +125,10 @@ export type Read = {
 	frame: ReceivedFrame;
 	group: bigint;
 	kind: "frame";
+} | {
+	duration: Net.Clock.Duration;
+	kind: "gap";
+	timestamp: Net.Clock.Duration;
 };
 
 export interface ReceivedFrame extends Frame {

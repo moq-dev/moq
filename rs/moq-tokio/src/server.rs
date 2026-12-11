@@ -343,7 +343,7 @@ impl Server {
 		}
 
 		let tls = {
-			if tls.is_some() && crate::tls::configured(&config.tls) {
+			if tls.is_some() && config.tls.configured() {
 				return Err(crate::tls::Error::ConflictingServe.into());
 			}
 			let needed = build_quic || tcp_tls;
@@ -1395,6 +1395,20 @@ impl Request {
 	/// Subscribe to the given origin from the session.
 	pub fn with_subscriber(mut self, subscribe: moq_net::origin::Producer) -> Self {
 		*self.handshake = (*self.handshake).with_subscriber(subscribe);
+		self
+	}
+
+	/// Publish nothing to the session, clearing any origin the server config set; see
+	/// [`moq_net::server::Handshake::without_publisher`].
+	pub fn without_publisher(mut self) -> Self {
+		*self.handshake = (*self.handshake).without_publisher();
+		self
+	}
+
+	/// Subscribe to nothing from the session, clearing any origin the server config set; see
+	/// [`moq_net::server::Handshake::without_subscriber`].
+	pub fn without_subscriber(mut self) -> Self {
+		*self.handshake = (*self.handshake).without_subscriber();
 		self
 	}
 
