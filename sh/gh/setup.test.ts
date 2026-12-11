@@ -108,6 +108,6 @@ test("nightly fuzzing restores and saves minimized target-specific corpora", asy
 	// Default success guards preserve the last healthy corpus after a crash or failed minimization.
 	expect(steps[minimize].if).toBeUndefined();
 	expect(steps[save].if).toBeUndefined();
-	expect(steps[minimize].run).toBe("nix develop --command just rs fuzz --minimize ${{ matrix.target }}");
+	expect(steps[minimize].run).toBe("nix develop .#rs --command just rs fuzz --minimize ${{ matrix.target }}");
 	expect(steps.find((step: Step) => step.name === "Preserve failure inputs").if).toBe("${{ failure() }}");
 });

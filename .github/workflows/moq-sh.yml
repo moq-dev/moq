@@ -68,4 +68,4 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-        run: nix develop --command just infra moq-sh deploy
+        run: nix develop .#infra --command just infra moq-sh deploy

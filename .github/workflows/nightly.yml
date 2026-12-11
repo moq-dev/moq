@@ -639,7 +639,7 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
       - name: Prove
-        run: nix develop --command just rs kani
+        run: nix develop .#rs --command just rs kani
 
   # Media QA with a Firefox player against a Chromium fixture. The Chromium
   # player already runs in interop.yml, nightly. WebKit has
@@ -994,7 +994,7 @@ jobs:
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - name: Collect and compare sizes
         id: sizes
-        run: nix develop --command just gh size-nightly size-report "$GITHUB_RUN_ID"
+        run: nix develop .#rs --command just gh size-nightly size-report "$GITHUB_RUN_ID"
         env:
           GH_TOKEN: ${{ github.token }}
       # Only after the comparison ran, so a setup failure stays the job's only error.
@@ -1016,10 +1016,10 @@ jobs:
       - name: Convert sizes for the benchmark table
         id: size-table
         if: ${{ !cancelled() && hashFiles('size-report/sizes.json') != '' }}
-        run: nix develop --command just gh benchmark-report size size-report target/bench/size/report.json
+        run: nix develop .#base --command just gh benchmark-report size size-report target/bench/size/report.json
       - name: Record benchmark outcome
         if: ${{ !cancelled() }}
-        run: nix develop --command just gh benchmark-report status "${{ steps.size-table.outcome }}" target/bench/size
+        run: nix develop .#base --command just gh benchmark-report status "${{ steps.size-table.outcome }}" target/bench/size
       - name: Preserve benchmark report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1110,9 +1110,9 @@ jobs:
             fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
       - name: Fuzz
         # A low per-input timeout, so unbounded work an input causes is a finding.
-        run: nix develop --command just rs fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.seconds || 300 }} -timeout=10
+        run: nix develop .#rs --command just rs fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.seconds || 300 }} -timeout=10
       - name: Minimize corpus
-        run: nix develop --command just rs fuzz --minimize ${{ matrix.target }}
+        run: nix develop .#rs --command just rs fuzz --minimize ${{ matrix.target }}
       - name: Save corpus
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
