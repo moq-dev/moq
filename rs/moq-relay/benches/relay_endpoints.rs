@@ -408,7 +408,10 @@ impl Operating {
 		let mut options = cluster::Options::new(config);
 		options.sim = Some(moq_tokio::client::Sim::Network(network));
 		let (cluster, driver) = cluster::Cluster::new(options).unwrap();
-		let cluster = cluster.with_connect(Default::default(), Default::default());
+		// No dial deadline, so an unanswered dial never times out into a redial.
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.timeout = Some(moq_tokio::cli::Bound::NONE);
+		let cluster = cluster.with_connect(connect, Default::default());
 		let driver = tokio::spawn(async move { driver.run().await.unwrap() });
 		let started = runtime.block_on(cluster.clone().start()).unwrap();
 		let mesh = tokio::spawn(async move { started.run().await.unwrap() });
