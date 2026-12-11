@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [JS lite-07 added range starts](/quest/m3/js-lite07-added-range-starts.md) - also ports `SourceStart` to `js/net/src/lite/publisher.ts`
+- [JS lite-07 added range starts](/quest/0.22.0/js-lite07-added-range-starts.md) - also ports `SourceStart` to `js/net/src/lite/publisher.ts`
 
 ## Closes
 

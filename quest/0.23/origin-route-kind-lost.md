@@ -35,4 +35,4 @@ Public API: breaking change in Rust `moq-net` (`RouteKind::Lost`, moving peer-re
 
 ## Related
 
-- [Expose a route incarnation token matching a resolved broadcast to its route event](/quest/m3/origin-route-incarnation.md) - sibling `Routes` API work
+- [Expose a route incarnation token matching a resolved broadcast to its route event](/quest/0.22.x/origin-route-incarnation.md) - sibling `Routes` API work

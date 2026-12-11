@@ -33,4 +33,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Restore single-group moq-transport FETCH serving in js/net](/quest/m3/ietf-js-fetch.md) - matches post-`PUBLISH_DONE` retention and head pinning in JavaScript
+- [Restore single-group moq-transport FETCH serving in js/net](/quest/0.22.0/ietf-js-fetch.md) - matches post-`PUBLISH_DONE` retention and head pinning in JavaScript

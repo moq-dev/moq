@@ -12,4 +12,4 @@ Share one helper for a non-join range's start between `starts()` and `report_sta
 
 ## Related
 
-- [JS added range starts](/quest/m3/js-lite07-added-range-starts.md) - ports the Rust update rule to `js/net`, which should follow the shared rule once it lands
+- [JS added range starts](/quest/0.22.0/js-lite07-added-range-starts.md) - ports the Rust update rule to `js/net`, which should follow the shared rule once it lands

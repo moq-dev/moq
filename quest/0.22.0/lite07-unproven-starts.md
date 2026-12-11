@@ -62,4 +62,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Bound JS Tail.#dropped and stop leaked runGroup streams](/quest/m3/js-tail-dropped-bounds-and-cleanup.md) - the subscriber side of lite-07 drop handling
+- [Bound JS Tail.#dropped and stop leaked runGroup streams](/quest/0.22.0/js-tail-dropped-bounds-and-cleanup.md) - the subscriber side of lite-07 drop handling
