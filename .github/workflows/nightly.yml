@@ -1031,9 +1031,9 @@ jobs:
   # The merge queue's gate over every package, catching what a diff-scoped
   # queue run let into main. It reads the Rust cache without writing it, the
   # setup in which this build fits a hosted runner's disk; a cold read-write
-  # build ran out of space. On arm it skips what only x86_64 Linux has, the
-  # runner VM checks and swift-format, which the x86_64 queue still runs per
-  # diff.
+  # build ran out of space. On arm it skips what only x86_64 Linux has: the
+  # runner VM config evaluation and swift-format, which the x86_64 queue still
+  # runs per diff. The runner VM's boot and image tests run in runner-vm.yml.
   gate:
     name: Gate
     runs-on: ubuntu-24.04-arm
