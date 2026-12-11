@@ -4,9 +4,9 @@
 //!
 //! Each codec target takes raw fuzzer bytes, drives a decoder, and checks that whatever
 //! came out survives a re-encode; the session targets are described in `session`. The bodies live in the crate
-//! rather than in `fuzz/fuzz_targets/` because the `lite` and `ietf` modules are
+//! rather than in the root `fuzz/` package's shims because the `lite` and `ietf` modules are
 //! private modules, so an outside harness cannot reach a single decoder. Keeping them
-//! here also lets the tests below replay them on stable, which is what turns a crash
+//! here also lets the tests in `src/fuzz/tests.rs` replay them on stable, which is what turns a crash
 //! the fuzzer found into a regression `just check` runs.
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
@@ -21,6 +21,9 @@ pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite};
 
+/// Lite-07 claims and request edits for the claims bench.
+#[cfg(feature = "fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 
@@ -170,7 +173,7 @@ pub fn object_group(frames: usize, properties: bool) -> (broadcast::Producer, tr
 /// The moq-timestamp Object ID of a timed group's last frame, which a moq-transport join
 /// reports as its Largest Object.
 pub fn last_timed_id(group: &group::Consumer) -> Option<u64> {
-	group.last_timed_id()
+	group.last_object_edge().map(|object| object.id)
 }
 
 /// A private frame batch for the model's batch read and write benchmarks.
@@ -251,7 +254,22 @@ impl LiveEdges {
 	}
 }
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// A front with standbys on, for the standby bench.
+pub struct Standbys(crate::model::StandbyBench);
+
+impl Standbys {
+	/// `tracks` read tracks, each watching one of `alternates` alternate routes.
+	pub fn new(tracks: usize, alternates: usize) -> Self {
+		Self(crate::model::StandbyBench::new(tracks, alternates))
+	}
+
+	/// A reader arriving on one more track and leaving it.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+}
+
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-net/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("lite", lite_wire),
 	("announce", announce_stream),
@@ -275,8 +293,26 @@ const LITE_VERSIONS: &[lite::Version] = &[
 	lite::Version::Lite07,
 ];
 
-/// The moq-transport drafts a target decodes at, selected by the input's first byte.
-const IETF_VERSIONS: &[ietf::Version] = &[ietf::Version::Draft18, ietf::Version::Draft20, ietf::Version::Draft22];
+/// The drafts in the original modulo selector and the moq-lite ingest settings.
+const LEGACY_IETF_VERSIONS: &[ietf::Version] =
+	&[ietf::Version::Draft18, ietf::Version::Draft20, ietf::Version::Draft22];
+
+const DRAFT23_SELECTOR: u8 = 23;
+
+/// Give draft-23 its own selector so the modulo mapping in stored inputs stays valid.
+fn ietf_version(selector: u8) -> ietf::Version {
+	match selector {
+		DRAFT23_SELECTOR => ietf::Version::Draft23,
+		_ => LEGACY_IETF_VERSIONS[selector as usize % LEGACY_IETF_VERSIONS.len()],
+	}
+}
+
+/// One seed selector and version for each moq-transport draft.
+fn ietf_versions() -> impl Iterator<Item = (u8, ietf::Version)> {
+	(0..LEGACY_IETF_VERSIONS.len() as u8)
+		.chain([DRAFT23_SELECTOR])
+		.map(|selector| (selector, ietf_version(selector)))
+}
 
 /// How many types [`lite_wire`] dispatches over.
 const LITE_KINDS: u8 = 32;
@@ -284,12 +320,7 @@ const LITE_KINDS: u8 = 32;
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;
 
-/// Split the two selector bytes off the input: a version and a type.
-fn select(data: &[u8], versions: usize) -> Option<(usize, u8, &[u8])> {
-	let (&version, rest) = data.split_first()?;
-	let (&kind, rest) = rest.split_first()?;
-	Some((version as usize % versions, kind, rest))
-}
+const IETF_SETUP_KIND: u8 = 26;
 
 /// Decode a `T`, then check that our own encoding of it reads back as itself.
 ///
@@ -413,10 +444,10 @@ fn datagram(data: &[u8], version: lite::Version) -> bool {
 /// Byte 0 picks the negotiated version, byte 1 the object type, and the rest is the
 /// encoding, size prefix included for the types that carry one.
 pub fn lite_wire(data: &[u8]) -> bool {
-	let Some((version, kind, rest)) = select(data, LITE_VERSIONS.len()) else {
+	let [version, kind, rest @ ..] = data else {
 		return false;
 	};
-	let version = LITE_VERSIONS[version];
+	let version = LITE_VERSIONS[*version as usize % LITE_VERSIONS.len()];
 	let kind = kind % LITE_KINDS;
 	lite_path(rest, version);
 
@@ -580,7 +611,7 @@ pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::C
 /// A fresh identity as a session mints one for a route an older wire delivered, for tests
 /// outside the crate that route one without an older session.
 pub fn minted_identity() -> crate::Identity {
-	crate::Identity::minted()
+	crate::identity::minted()
 }
 
 /// A peer's wire route: its hop ids, cost, and identity at an epoch, as a session
@@ -671,6 +702,8 @@ fn route_port(role: crate::route::relay::Role) -> crate::route::relay::Port {
 		cost: 1,
 		priority: 0,
 		upstream: false,
+		local: false,
+		view_local: false,
 		role,
 	}
 }
@@ -727,7 +760,7 @@ impl RouteNode {
 		for i in 0..claims {
 			let path = Path::new(&format!("live/{i}")).unwrap();
 			let live = crate::route::relay::Change::Live(route_claim(0, 0));
-			node.own(false, (path, identity.clone()), live);
+			node.own(Default::default(), (path, identity.clone()), live);
 		}
 		let streams = (streams.iter().enumerate())
 			.map(|(i, prefix)| {
@@ -753,7 +786,7 @@ impl RouteNode {
 			false => crate::route::relay::Change::Ended,
 		};
 		let broadcast = (Path::new(path).unwrap(), self.identity.clone());
-		self.node.own(false, broadcast, change);
+		self.node.own(Default::default(), broadcast, change);
 	}
 
 	/// Take every output queued on the streams, returning how many there were.
@@ -1083,6 +1116,19 @@ impl ProbeTarget {
 	}
 }
 
+/// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
+/// counts the subscription as its own reader, for the bandwidth bench.
+pub fn watch(track: &crate::track::Producer, allocator: &crate::bandwidth::Allocator) -> crate::track::Subscriber {
+	let scope = crate::stats::Session::default()
+		.with_audience(allocator.audience())
+		.egress(crate::Path::default());
+	let pending = track.consume().with_stats(scope).subscribe(None).into_inner();
+	match pending.poll_ok(&kio::Waiter::noop()) {
+		std::task::Poll::Ready(Ok(subscriber)) => subscriber,
+		_ => panic!("a local track resolves at once"),
+	}
+}
+
 /// A payload-byte meter for the stats write-path benchmark.
 pub struct Meter(crate::stats::Meter);
 
@@ -1328,10 +1374,10 @@ pub fn announce_stream(data: &[u8]) -> bool {
 /// Byte 0 picks the negotiated draft, byte 1 the object type, and the rest is the
 /// encoding, size prefix included for the types that carry one.
 pub fn ietf_wire(data: &[u8]) -> bool {
-	let Some((version, kind, rest)) = select(data, IETF_VERSIONS.len()) else {
+	let [version, kind, rest @ ..] = data else {
 		return false;
 	};
-	let version = IETF_VERSIONS[version];
+	let version = ietf_version(*version);
 	let kind = kind % IETF_KINDS;
 	ietf_paths(rest, version);
 
@@ -1362,7 +1408,7 @@ pub fn ietf_wire(data: &[u8]) -> bool {
 		23 => roundtrip::<ietf::PublishNamespaceUpdate, _>(rest, &mut Vec::new(), version),
 		24 => roundtrip::<ietf::ObjectDatagram, _>(rest, &mut Vec::new(), version),
 		25 => roundtrip::<ietf::SubscribeTracks, _>(rest, &mut Vec::new(), version),
-		26 => setup::<crate::setup::Setup>(rest, &mut Vec::new(), version, |setup| &setup.parameters),
+		IETF_SETUP_KIND => setup::<crate::setup::Setup>(rest, &mut Vec::new(), version, |setup| &setup.parameters),
 		_ => unreachable!("kind is taken modulo IETF_KINDS"),
 	}
 }
@@ -1405,7 +1451,7 @@ pub fn varint(data: &[u8]) -> bool {
 	// Half the space to each family, so both codecs get exercised.
 	let version: crate::Version = match selector % 2 {
 		0 => LITE_VERSIONS[(selector as usize / 2) % LITE_VERSIONS.len()].into(),
-		_ => IETF_VERSIONS[(selector as usize / 2) % IETF_VERSIONS.len()].into(),
+		_ => ietf_version(selector / 2).into(),
 	};
 
 	let Ok(value) = Decoder::new(rest, version.into()).varint() else {
@@ -1908,14 +1954,14 @@ pub fn seeds() -> Vec<Seed> {
 		});
 	}
 
-	for version in 0..IETF_VERSIONS.len() as u8 {
+	for (selector, version) in ietf_versions() {
 		for kind in 0..IETF_KINDS {
 			for fill in FILLS {
 				for len in LENGTHS {
 					let body = std::iter::repeat_n(*fill, len as usize);
 
-					// IETF control messages carry a two-byte size prefix, not a varint.
-					let mut prefixed = vec![version, kind, 0x00, len];
+					let mut prefixed = vec![selector, kind];
+					ietf_seed_length(&mut prefixed, version, u64::from(len));
 					prefixed.extend(body.clone());
 					seeds.push(Seed {
 						target: "ietf",
@@ -1923,7 +1969,7 @@ pub fn seeds() -> Vec<Seed> {
 						data: prefixed,
 					});
 
-					let mut raw = vec![version, kind];
+					let mut raw = vec![selector, kind];
 					raw.extend(body);
 					seeds.push(Seed {
 						target: "ietf",
@@ -1936,19 +1982,16 @@ pub fn seeds() -> Vec<Seed> {
 	}
 
 	// SETUP has its own type prefix, which uniform bodies cannot synthesize.
-	for (index, version) in IETF_VERSIONS.iter().enumerate() {
-		let outer = crate::Version::ietf(*version);
-		let parameters = ietf::Parameters::default().encode_bytes(*version).unwrap();
-		let messages = vec![(26, crate::setup::Setup { parameters }.encode_bytes(outer).unwrap())];
-		for (kind, message) in messages {
-			let mut data = vec![index as u8, kind];
-			data.extend(message);
-			seeds.push(Seed {
-				target: "ietf",
-				kind,
-				data,
-			});
-		}
+	for (selector, version) in ietf_versions() {
+		let outer = crate::Version::ietf(version);
+		let parameters = ietf::Parameters::default().encode_bytes(version).unwrap();
+		let mut data = vec![selector, IETF_SETUP_KIND];
+		data.extend(crate::setup::Setup { parameters }.encode_bytes(outer).unwrap());
+		seeds.push(Seed {
+			target: "ietf",
+			kind: IETF_SETUP_KIND,
+			data,
+		});
 	}
 
 	// The `moql` SETUP pair, framed as lite-01/02, also has its own type prefix.
@@ -1980,7 +2023,7 @@ pub fn seeds() -> Vec<Seed> {
 	// count, and a uniform fill never lands a zero there. Build it from the encoder
 	// instead, which also means a field change breaks the build rather than the seed.
 	// Draft-22 dropped the joining forms, so each draft gets whichever layout it has.
-	for (index, version) in IETF_VERSIONS.iter().enumerate() {
+	for (selector, version) in ietf_versions() {
 		let fetch_types = [
 			ietf::FetchType::AbsoluteJoining {
 				subscriber_request_id: ietf::RequestId(0),
@@ -2003,12 +2046,12 @@ pub fn seeds() -> Vec<Seed> {
 				fill_timeout: false,
 				properties_wanted: true,
 			};
-			fetch.encode_bytes(*version).ok()
+			fetch.encode_bytes(version).ok()
 		}) else {
 			continue;
 		};
 
-		let mut data = vec![index as u8, 1];
+		let mut data = vec![selector, 1];
 		data.extend_from_slice(&encoded);
 		seeds.push(Seed {
 			target: "ietf",
@@ -2020,18 +2063,18 @@ pub fn seeds() -> Vec<Seed> {
 	// A SUBSCRIBE_OK carrying LARGEST_OBJECT, whose value is two bare varints. A uniform
 	// fill never lands a valid parameter count followed by a Location, so build it from
 	// the encoder.
-	for (index, version) in IETF_VERSIONS.iter().enumerate() {
+	for (selector, version) in ietf_versions() {
 		let subscribe_ok = ietf::SubscribeOk {
 			track_alias: 0,
 			largest: Some(ietf::Location { group: 427, object: 0 }),
 			properties: Default::default(),
 		};
 
-		let Ok(encoded) = subscribe_ok.encode_bytes(*version) else {
+		let Ok(encoded) = subscribe_ok.encode_bytes(version) else {
 			continue;
 		};
 
-		let mut data = vec![index as u8, 12];
+		let mut data = vec![selector, 12];
 		data.extend_from_slice(&encoded);
 		seeds.push(Seed {
 			target: "ietf",
@@ -2114,7 +2157,7 @@ pub fn seeds() -> Vec<Seed> {
 	// Length prefixes at and one past each cap, ahead of a body far too short for them, so
 	// the fuzzer starts beside every rejection path instead of searching for its bound: a
 	// moq-lite message's size (0xffff for most, a segment for ANNOUNCE_INIT) and a
-	// moq-transport control message's two-byte length.
+	// moq-transport control message's length field.
 	for (index, version) in LITE_VERSIONS.iter().enumerate() {
 		for kind in 0..LITE_KINDS {
 			let announce_init = <crate::lite::AnnounceInit as crate::lite::Message>::MAX_SIZE as u64;
@@ -2130,13 +2173,30 @@ pub fn seeds() -> Vec<Seed> {
 			}
 		}
 	}
-	for index in 0..IETF_VERSIONS.len() as u8 {
+	for (selector, version) in ietf_versions() {
 		for kind in 0..IETF_KINDS {
-			seeds.push(Seed {
-				target: "ietf",
-				kind,
-				data: vec![index, kind, 0xff, 0xff, 0, 0, 0, 0],
-			});
+			let mut prefix = vec![selector, kind];
+			let cap = if kind == IETF_SETUP_KIND {
+				Encoder::new(&mut prefix, version.into())
+					.varint(crate::setup::SETUP)
+					.unwrap();
+				crate::setup::MAX_SETUP_SIZE as u64
+			} else {
+				ietf::message::MAX_CONTROL_MESSAGE_SIZE as u64
+			};
+			// Only a varint can declare a length past the cap.
+			let lengths = [cap, cap + 1];
+			let lengths = &lengths[..if version.varint_length() { 2 } else { 1 }];
+			for &length in lengths {
+				let mut data = prefix.clone();
+				ietf_seed_length(&mut data, version, length);
+				data.extend_from_slice(&[0; 4]);
+				seeds.push(Seed {
+					target: "ietf",
+					kind,
+					data,
+				});
+			}
 		}
 	}
 
@@ -2146,6 +2206,15 @@ pub fn seeds() -> Vec<Seed> {
 	seeds.extend(session::seeds());
 
 	seeds
+}
+
+/// Write a length without a body, so a seed can deliberately declare too much.
+fn ietf_seed_length(data: &mut Vec<u8>, version: ietf::Version, length: u64) {
+	if version.varint_length() {
+		Encoder::new(data, version.into()).varint(length).unwrap();
+	} else {
+		data.extend_from_slice(&u16::try_from(length).unwrap().to_be_bytes());
+	}
 }
 
 /// Each of `caps`, and one past it.
@@ -2450,125 +2519,20 @@ impl RequestValidity {
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	use std::collections::BTreeSet;
-
-	/// The bump lands on the publisher side and survives a second drain while
-	/// an announce guard still holds the entry.
-	#[test]
-	fn bump_publisher_bytes_stays_while_announced() {
-		use futures::FutureExt;
-
-		let registry = crate::stats::Registry::new(crate::stats::Config::new());
-		let (origin, driver) = crate::origin::Producer::new(crate::origin::Config::default());
-		let _driver = driver;
-		let tier = crate::stats::Tier::new(crate::Path::from_static("t"));
-		let session = registry
-			.tier(tier.clone())
-			.session(crate::stats::SessionInfo::new(crate::Path::from_static("root")));
-		let _broadcast = origin.route("room/1", crate::origin::RouteOptions::default()).unwrap();
-		let mut cursor = origin.consume().with_stats(session).routes();
-		while cursor.next().now_or_never().flatten().is_some() {}
-
-		bump_publisher_bytes(&registry, crate::Path::from_static("room/1"), &tier, 5);
-		let mut report = crate::stats::Report::default();
-		registry.report(&mut report, crate::clock::Instant::now());
-		registry.report(&mut report, crate::clock::Instant::now());
-		let entry = report
-			.traffic
-			.iter()
-			.find(|entry| entry.path.as_str() == "room/1")
-			.expect("announced path");
-		assert_eq!(entry.publisher.bytes, 5);
-		assert_eq!(entry.tier, tier);
-	}
-
-	fn target(name: &str) -> Target {
-		TARGETS
-			.iter()
-			.find(|(target, _)| *target == name)
-			.unwrap_or_else(|| panic!("no such target: {name}"))
-			.1
-	}
-
-	/// Every seed runs, and every dispatch arm decodes at least one of them.
-	///
-	/// The second half is the point: a corpus that decodes nothing leaves the fuzzer
-	/// mutating noise against an early `return`, and an arm nothing reaches is a
-	/// dispatch that silently covers less than it lists.
-	#[test]
-	fn seeds_reach_every_arm() {
-		let mut expected = BTreeSet::new();
-		let mut decoded = BTreeSet::new();
-
-		for seed in seeds() {
-			expected.insert((seed.target, seed.kind));
-			if target(seed.target)(&seed.data) {
-				decoded.insert((seed.target, seed.kind));
-			}
-		}
-
-		let missing: Vec<_> = expected.difference(&decoded).collect();
-		assert!(missing.is_empty(), "no seed decodes for {missing:?}");
-	}
-
-	/// Each typed seed exists to reach one message, so each must decode whole.
-	#[test]
-	fn typed_lite_seeds_decode() {
-		for (kind, body) in TYPED_LITE_SEEDS {
-			let mut data = vec![(LITE_VERSIONS.len() - 1) as u8, *kind];
-			data.extend_from_slice(body);
-			assert!(lite_wire(&data), "kind {kind} body {body:?} does not decode");
-		}
-	}
-
-	/// The stream seeds are built from our own framing, one per version and protocol, so
-	/// each must decode whole: one that does not leaves its version's path unseeded. Those
-	/// at a cap must not, or they sit beside no rejection path.
-	#[test]
-	fn stream_seeds_decode() {
-		for seed in ingest::seeds().into_iter().chain(request::seeds()) {
-			assert!(
-				target(seed.target)(&seed.data),
-				"{} seed {:x?} does not decode",
-				seed.target,
-				seed.data
-			);
-		}
-		for seed in ingest::limit_seeds() {
-			assert!(!ingest(&seed.data), "ingest seed {:x?} decodes past its cap", seed.data);
-		}
-	}
-
-	/// Replay the crash inputs committed under `fuzz/regressions/`, so a bug the fuzzer
-	/// found stays fixed on the stable toolchain, in the suite CI already runs.
-	#[test]
-	fn regressions() {
-		let root =
-			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-				.join("fuzz/regressions");
-
-		for (name, target) in TARGETS {
-			let dir = root.join(name);
-			// Nothing has crashed yet for this target; `fuzz/README.md` says what to
-			// drop in here when something does.
-			// Skip only a missing directory, so an unreadable one fails instead of passing empty.
-			if !dir.try_exists().expect("could not check the regression directory") {
-				continue;
-			}
-			let entries = std::fs::read_dir(&dir).expect("could not read the regression directory");
-
-			for entry in entries {
-				let path = entry.expect("could not read the regression directory").path();
-				if path.extension().is_some_and(|ext| ext == "md") {
-					continue;
-				}
-				let data = std::fs::read(&path).expect("could not read a regression input");
-				target(&data);
-			}
-		}
+/// Kani proofs of the fuzz bodies over every input up to a bound (`just rs kani`): what
+/// the fuzzer samples, proved for every input. Each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
+	/// The `varint` target, for every selector and every byte string up to the longest
+	/// encoding: it never panics, and its round-trip assertions hold.
+	#[kani::proof]
+	#[kani::unwind(11)]
+	fn varint_target() {
+		let bytes: [u8; 1 + crate::coding::varint::MAX_LEN] = kani::any();
+		let len: usize = kani::any_where(|&len| len <= bytes.len());
+		super::varint(&bytes[..len]);
 	}
 }
+
+#[cfg(test)]
+mod tests;

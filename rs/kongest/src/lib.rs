@@ -1,11 +1,15 @@
 //! Congestion controllers that any transport can drive.
 //!
 //! A transport reports what it sends, what the peer acknowledges, and what it declares lost, and
-//! asks the controller how much may be in flight and when the next packet may leave. Each sent
-//! packet's [`Packet`] state is stored by the transport and handed back on ACK or loss, so a
-//! controller keeps no per-packet table of its own.
+//! asks the controller how much may be in flight and when the next packet may leave. Beside each
+//! controller it keeps that path's [`Delivery`] counters, which stamp each sent packet with a
+//! [`Packet`] the transport stores and hands back on ACK or loss, so neither keeps a per-packet
+//! table of its own. Every controller, built in or an application's own, reads the same public
+//! counters and stamps.
 
-use kio::clock::Instant;
+/// The clock [`Controller`]'s methods and events read, re-exported so an implementation needs no
+/// matching `kio` dependency of its own.
+pub use kio::clock::Instant;
 use std::time::Duration;
 
 use std::sync::Arc;
@@ -22,16 +26,17 @@ mod rate;
 pub mod scream;
 mod unlimited;
 
-pub use rate::Packet;
+pub use rate::{Delivery, Packet};
 pub use unlimited::Unlimited;
 
 /// Common interface for different congestion controllers
 pub trait Controller: Send + Sync {
-    /// A packet counted in flight was just sent.
+    /// A packet counted in flight was just sent, and [`Delivery::on_sent`] stamped it `packet`.
     ///
-    /// The transport stores the returned state with the packet and hands it back in [`Acked`] or
-    /// [`Lost`]. A packet sent before the controller was built, or rebuilt, is never handed back.
-    fn on_sent(&mut self, sent: Sent) -> Packet;
+    /// The transport stores the stamp with the packet and hands it back in [`Acked`] or [`Lost`].
+    /// A controller may write its own fields of it, such as GCC's probe cluster. A packet sent
+    /// before the controller was built, or rebuilt, is never handed back.
+    fn on_sent(&mut self, sent: Sent, packet: &mut Packet);
 
     /// The connection had data to send but was blocked by the congestion window
     ///
@@ -44,36 +49,41 @@ pub trait Controller: Send + Sync {
     /// Reports the spec's `CheckIfApplicationLimited` event with `in_flight` bytes outstanding,
     /// including after a partial send. Congestion, pacing, and the local send window are sender
     /// limits. Receiver credit counts as application-limited: for MoQ, peer flow control is a
-    /// configuration limit rather than a measure of path capacity.
+    /// configuration limit rather than a measure of path capacity. A controller that agrees marks
+    /// `delivery` with [`Delivery::mark_app_limited`].
     #[allow(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
-    fn on_app_limited(&mut self, in_flight: u64) {}
+    fn on_app_limited(&mut self, in_flight: u64, delivery: &mut Delivery) {}
 
     /// A transmit poll drained the source, then filled the rest with bandwidth-probe duplicates
     /// or was held back by [`Metrics::probe_inflight`] or the probe's own pace.
     ///
     /// Reports the poll [`Controller::on_app_limited`] would have reported without the probe,
     /// with `in_flight` bytes outstanding. A controller that probes decides which of its
-    /// decisions the duplicates may inform.
+    /// decisions the duplicates may inform, marking `delivery` for those they may not.
     #[allow(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
-    fn on_probe_filled(&mut self, in_flight: u64) {}
+    fn on_probe_filled(&mut self, in_flight: u64, delivery: &mut Delivery) {}
 
-    /// An ACK newly acknowledged packets.
+    /// An ACK newly acknowledged packets, which [`Delivery::on_ack`] already counted in
+    /// `delivery`.
     ///
     /// Comes after [`Controller::on_loss`] for the losses the same ACK revealed, as RFC 9002's
-    /// OnAckReceived orders them, so a loss response shapes this ACK's processing.
-    fn on_ack(&mut self, ack: Ack<'_>);
+    /// OnAckReceived orders them, so a loss response shapes this ACK's processing. A controller
+    /// whose own state starts an application-limited phase, as BBR3's ProbeRTT does, marks
+    /// `delivery` before the next packet is stamped.
+    fn on_ack(&mut self, ack: Ack<'_>, delivery: &mut Delivery);
 
-    /// Loss detection declared packets lost.
+    /// Loss detection declared packets lost, which [`Delivery::on_loss`] already counted in
+    /// `delivery`.
     ///
     /// Losses an ACK revealed come before its [`Controller::on_ack`], with the same `now`. Losses
     /// a timer declared come with no ACK after them, so the response must take effect here.
-    fn on_loss(&mut self, loss: Loss<'_>);
+    fn on_loss(&mut self, loss: Loss<'_>, delivery: &Delivery);
 
     /// An ACK reported newly CE-marked packets, after its [`Controller::on_ack`].
     fn on_ce(&mut self, ce: Ce);
@@ -121,13 +131,7 @@ pub trait Controller: Send + Sync {
     /// Retrieve implementation-specific metrics used to populate connection statistics and `qlog`
     /// traces when they are enabled
     fn metrics(&self) -> Metrics {
-        Metrics {
-            congestion_window: self.window(),
-            ssthresh: None,
-            pacing_rate: None,
-            bandwidth_estimate: None,
-            probe_inflight: None,
-        }
+        Metrics::new(self.window())
     }
 
     /// Whether the controller ever reports [`Metrics::probe_inflight`], so an
@@ -150,7 +154,7 @@ pub trait Controller: Send + Sync {
     }
 
     /// The session's probe target, the rate in bytes per second the application wants to send,
-    /// or zero for none
+    /// or `None` for none
     ///
     /// The transport reports it to each controller it builds and whenever it changes. A
     /// controller that sizes its own probes, as GoogCC does, may aim them at it.
@@ -159,7 +163,7 @@ pub trait Controller: Send + Sync {
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
-    fn on_probe_target(&mut self, bytes_per_second: u64) {}
+    fn on_probe_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {}
 
     /// Duplicate the controller's state
     fn clone_box(&self) -> Box<dyn Controller>;
@@ -167,6 +171,7 @@ pub trait Controller: Send + Sync {
 
 /// A packet the transport just sent.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Sent {
     /// When it was sent.
     pub now: Instant,
@@ -176,8 +181,20 @@ pub struct Sent {
     pub in_flight: u64,
 }
 
+impl Sent {
+    /// A packet of `bytes` sent at `now`, with `in_flight` bytes in flight including it.
+    pub fn new(now: Instant, bytes: u16, in_flight: u64) -> Self {
+        Self {
+            now,
+            bytes,
+            in_flight,
+        }
+    }
+}
+
 /// An ACK that newly acknowledged packets.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Ack<'a> {
     /// When the ACK arrived.
     pub now: Instant,
@@ -192,14 +209,29 @@ pub struct Ack<'a> {
     pub rtt: Duration,
 }
 
+impl<'a> Ack<'a> {
+    /// An ACK arriving at `now` for `packets`, leaving `in_flight` bytes in flight at a smoothed
+    /// `rtt`, from a sender that was not application-limited.
+    pub fn new(now: Instant, packets: &'a [Acked], in_flight: u64, rtt: Duration) -> Self {
+        Self {
+            now,
+            packets,
+            in_flight,
+            app_limited: false,
+            rtt,
+        }
+    }
+}
+
 /// One packet an ACK newly acknowledged.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Acked {
     /// When it was sent.
     pub sent: Instant,
     /// Its size in bytes.
     pub bytes: u16,
-    /// The state [`Controller::on_sent`] returned for it.
+    /// Its stamp from when it was sent.
     pub packet: Packet,
     /// When the peer received it, if the peer reports receive timestamps.
     ///
@@ -208,8 +240,21 @@ pub struct Acked {
     pub received: Option<Duration>,
 }
 
+impl Acked {
+    /// A packet of `bytes` sent at `sent` carrying `packet`, with no receive timestamp.
+    pub fn new(sent: Instant, bytes: u16, packet: Packet) -> Self {
+        Self {
+            sent,
+            bytes,
+            packet,
+            received: None,
+        }
+    }
+}
+
 /// Packets loss detection declared lost together.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Loss<'a> {
     /// When they were declared lost.
     pub now: Instant,
@@ -222,19 +267,45 @@ pub struct Loss<'a> {
     pub persistent: bool,
 }
 
+impl<'a> Loss<'a> {
+    /// `packets` declared lost at `now`, leaving `in_flight` bytes in flight, without persistent
+    /// congestion.
+    pub fn new(now: Instant, packets: &'a [Lost], in_flight: u64) -> Self {
+        Self {
+            now,
+            packets,
+            in_flight,
+            persistent: false,
+        }
+    }
+}
+
 /// One packet declared lost.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Lost {
     /// When it was sent.
     pub sent: Instant,
     /// Its size in bytes.
     pub bytes: u16,
-    /// The state [`Controller::on_sent`] returned for it.
+    /// Its stamp from when it was sent.
     pub packet: Packet,
+}
+
+impl Lost {
+    /// A packet of `bytes` sent at `sent` carrying `packet`.
+    pub fn new(sent: Instant, bytes: u16, packet: Packet) -> Self {
+        Self {
+            sent,
+            bytes,
+            packet,
+        }
+    }
 }
 
 /// An ACK whose ECN counts reported newly CE-marked packets.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Ce {
     /// When the ACK arrived.
     pub now: Instant,
@@ -242,8 +313,16 @@ pub struct Ce {
     pub sent: Instant,
 }
 
+impl Ce {
+    /// An ACK arriving at `now` whose newest acknowledged packet was sent at `sent`.
+    pub fn new(now: Instant, sent: Instant) -> Self {
+        Self { now, sent }
+    }
+}
+
 /// Common congestion controller metrics used for statistics and logging
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Metrics {
     /// Congestion window (bytes)
     pub congestion_window: u64,
@@ -261,8 +340,19 @@ pub struct Metrics {
     pub probe_inflight: Option<u64>,
 }
 
+impl Metrics {
+    /// A congestion window of `congestion_window` bytes, with nothing else reported.
+    pub fn new(congestion_window: u64) -> Self {
+        Self {
+            congestion_window,
+            ..Default::default()
+        }
+    }
+}
+
 /// The path a controller starts on.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Init {
     /// When the controller is built.
     pub now: Instant,
@@ -275,6 +365,18 @@ pub struct Init {
     pub seed: u64,
 }
 
+impl Init {
+    /// A path starting at `now` with `mtu` and an `rtt` estimate, seeded with zero.
+    pub fn new(now: Instant, mtu: u16, rtt: Duration) -> Self {
+        Self {
+            now,
+            mtu,
+            rtt,
+            seed: 0,
+        }
+    }
+}
+
 /// Constructs controllers on demand
 pub trait Factory {
     /// Construct a fresh `Controller`
@@ -282,6 +384,21 @@ pub trait Factory {
 }
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;
+
+/// Sends a packet through a controller that keeps no use for [`Delivery`], as the tests of
+/// controllers other than BBR3 do.
+#[cfg(test)]
+pub(crate) trait StampSent: Controller {
+    /// [`Controller::on_sent`] with an empty stamp, returned with whatever the controller wrote.
+    fn stamp_sent(&mut self, sent: Sent) -> Packet {
+        let mut packet = Packet::default();
+        self.on_sent(sent, &mut packet);
+        packet
+    }
+}
+
+#[cfg(test)]
+impl<T: Controller + ?Sized> StampSent for T {}
 
 #[cfg(test)]
 mod tests {
@@ -293,6 +410,7 @@ mod tests {
     fn factories() -> Vec<(&'static str, Arc<dyn Factory>)> {
         vec![
             ("bbr3", Arc::new(bbr3::Config::default())),
+            ("kbr", Arc::new(bbr3::Config::kbr())),
             ("cubic", Arc::new(cubic::Config::default())),
             #[cfg(feature = "lab")]
             ("gcc", Arc::new(gcc::Config::default())),

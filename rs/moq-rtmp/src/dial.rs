@@ -29,9 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use kodecs_rtmp::sessions::{
-	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
-};
+use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
@@ -41,6 +39,7 @@ use tokio::net::TcpStream;
 use crate::Result;
 use crate::flv;
 use crate::server::{Conn, Stream};
+use crate::session::ClientSession;
 use url::Url;
 
 /// Read buffer size for pulling RTMP chunk-stream bytes off the socket.
@@ -162,24 +161,26 @@ impl Target {
 		let secure = match url.scheme() {
 			"rtmp" => false,
 			"rtmps" => true,
-			other => return Err(anyhow::anyhow!("rtmp url must use rtmp:// or rtmps://, not {other}://").into()),
+			other => {
+				return Err(crate::Error::Session(format!(
+					"rtmp url must use rtmp:// or rtmps://, not {other}://"
+				)));
+			}
 		};
 		let host = url
 			.host()
-			.ok_or_else(|| anyhow::anyhow!("rtmp url is missing a host"))?
+			.ok_or_else(|| crate::Error::Session("rtmp url is missing a host".into()))?
 			.to_owned();
 		if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-			return Err(anyhow::anyhow!(
-				"rtmp url must be scheme://host[:port]/<app>, with no credentials, query, or fragment"
-			)
-			.into());
+			return Err(crate::Error::Session(
+				"rtmp url must be scheme://host[:port]/<app>, with no credentials, query, or fragment".into(),
+			));
 		}
 		let app = url.path().trim_matches('/');
 		if app.is_empty() || app.contains('/') {
-			return Err(anyhow::anyhow!(
-				"rtmp url path must be the app alone, without the stream key: scheme://host[:port]/<app>"
-			)
-			.into());
+			return Err(crate::Error::Session(
+				"rtmp url path must be the app alone, without the stream key: scheme://host[:port]/<app>".into(),
+			));
 		}
 		let port = url.port().unwrap_or(if secure { 443 } else { 1935 });
 		let tc_url = match url.port() {
@@ -203,7 +204,11 @@ impl Client<Conn> {
 	pub async fn connect(connect: Connect) -> Result<Self> {
 		let target = Target::parse(&connect.url)?;
 		let tls = match (target.secure, connect.tls) {
-			(true, None) => return Err(anyhow::anyhow!("rtmps:// needs a TLS client configuration").into()),
+			(true, None) => {
+				return Err(crate::Error::Session(
+					"rtmps:// needs a TLS client configuration".into(),
+				));
+			}
 			(true, Some(tls)) => Some(tokio_rustls::TlsConnector::from(tls)),
 			(false, _) => None,
 		};
@@ -219,14 +224,14 @@ impl Client<Conn> {
 				Some(connector) => {
 					let name = match &target.host {
 						url::Host::Domain(name) => rustls::pki_types::ServerName::try_from(name.clone())
-							.map_err(|e| anyhow::anyhow!("rtmps host is not a valid TLS name: {e}"))?,
+							.map_err(|e| crate::Error::Session(format!("rtmps host is not a valid TLS name: {e}")))?,
 						url::Host::Ipv4(ip) => rustls::pki_types::ServerName::from(std::net::IpAddr::from(*ip)),
 						url::Host::Ipv6(ip) => rustls::pki_types::ServerName::from(std::net::IpAddr::from(*ip)),
 					};
 					let tls = connector
 						.connect(name, stream)
 						.await
-						.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?;
+						.map_err(|e| crate::Error::Session(format!("rtmps tls handshake: {e}")))?;
 					Conn(crate::server::Transport::Tls(Box::new(tls.into())))
 				}
 				None => Conn(crate::server::Transport::Plain(stream)),
@@ -234,7 +239,7 @@ impl Client<Conn> {
 			Self::with_stream_config(conn, &target.app, target.tc_url).await
 		})
 		.await
-		.map_err(|_| anyhow::anyhow!("RTMP connection timed out"))?
+		.map_err(|_| crate::Error::Session("RTMP connection timed out".into()))?
 	}
 }
 
@@ -252,31 +257,31 @@ impl<S: Stream> Client<S> {
 			Self::with_stream_config(stream, &target.app, target.tc_url),
 		)
 		.await
-		.map_err(|_| anyhow::anyhow!("RTMP connect request timed out"))?
+		.map_err(|_| crate::Error::Session("RTMP connect request timed out".into()))?
 	}
 
 	async fn with_stream_config(mut stream: S, app: &str, tc_url: String) -> Result<Self> {
 		let remaining = kio::clock::timeout(crate::server::HANDSHAKE_TIMEOUT, client_handshake(&mut stream))
 			.await
-			.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
+			.map_err(|_| crate::Error::Session("RTMP handshake timed out".into()))?
+			.map_err(crate::Error::session)?;
 
 		let mut config = ClientSessionConfig::new();
 		config.tc_url = Some(tc_url);
-		let (mut session, initial) =
-			ClientSession::new(config).map_err(|e| anyhow::anyhow!("rtmp client init: {e:?}"))?;
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(config);
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		// Bytes the handshake read past its end are the first RTMP chunks; feed them
 		// so the session stays byte-aligned.
 		if !remaining.is_empty() {
 			let results = session
 				.handle_input(&remaining)
-				.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+				.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 			work.extend(results);
 		}
 		work.push_back(
 			session
 				.request_connection(app.to_string())
-				.map_err(|e| anyhow::anyhow!("rtmp request connect: {e:?}"))?,
+				.map_err(|e| crate::Error::Session(format!("rtmp request connect: {e:?}")))?,
 		);
 
 		// Pump until the server accepts the connect; queue anything else for the
@@ -286,25 +291,29 @@ impl<S: Stream> Client<S> {
 			while let Some(result) = work.pop_front() {
 				match result {
 					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await?,
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						break 'connect;
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
 						code,
 						description,
 					}) => {
-						return Err(anyhow::anyhow!("rtmp connect rejected: {code}: {description}").into());
+						return Err(crate::Error::Session(format!(
+							"rtmp connect rejected: {code}: {description}"
+						)));
 					}
 					ClientSessionResult::RaisedEvent(_) | ClientSessionResult::UnhandleableMessageReceived(_) => {}
 				}
 			}
+			// A buffering transport such as TLS can hold the request until flushed.
+			stream.flush().await?;
 			let n = stream.read(&mut buffer).await?;
 			if n == 0 {
-				return Err(anyhow::anyhow!("rtmp server closed during connect").into());
+				return Err(crate::Error::Session("rtmp server closed during connect".into()));
 			}
 			let results = session
 				.handle_input(&buffer[..n])
-				.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+				.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 			work.extend(results);
 		}
 
@@ -332,8 +341,8 @@ impl<S: Stream> Client<S> {
 		let path = source.broadcast().info().path.clone();
 		let request = self
 			.session
-			.request_publishing(stream_key.to_string(), PublishRequestType::Live)
-			.map_err(|e| anyhow::anyhow!("rtmp request publish: {e:?}"))?;
+			.request_publishing(stream_key.to_string(), PublishMode::Live)
+			.map_err(|e| crate::Error::Session(format!("rtmp request publish: {e:?}")))?;
 		self.work.push_back(request);
 		self.await_event(Direction::Publish).await?;
 
@@ -348,7 +357,7 @@ impl<S: Stream> Client<S> {
 		let catalog = source
 			.catalog::<()>(moq_mux::catalog::CatalogFormat::default())
 			.await
-			.map_err(|e| anyhow::anyhow!("init FLV export: {e}"))?;
+			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?;
 		let mut export = FlvExport::new(source, catalog)
 			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
 		let mut tags = flv::TagReader::new();
@@ -360,14 +369,14 @@ impl<S: Stream> Client<S> {
 				chunk = export.next() => match chunk? {
 					Some(bytes) => {
 						tags.push(&bytes);
-						while let Some(tag) = tags.next()? {
+						while let Some(tag) = tags.next().map_err(crate::Error::session)? {
 							let ts = RtmpTimestamp::new(tag.timestamp);
 							let result = match tag.tag_type {
 								flv::TAG_VIDEO => self.session.publish_video_data(tag.body, ts, false),
 								flv::TAG_AUDIO => self.session.publish_audio_data(tag.body, ts, false),
 								_ => continue,
 							}
-							.map_err(|e| anyhow::anyhow!("rtmp publish media: {e:?}"))?;
+							.map_err(|e| crate::Error::Session(format!("rtmp publish media: {e:?}")))?;
 							if let ClientSessionResult::OutboundResponse(packet) = result {
 								self.stream.write_all(&packet.bytes).await?;
 							}
@@ -378,7 +387,7 @@ impl<S: Stream> Client<S> {
 						let results = self
 							.session
 							.stop_publishing()
-							.map_err(|e| anyhow::anyhow!("rtmp stop publish: {e:?}"))?;
+							.map_err(|e| crate::Error::Session(format!("rtmp stop publish: {e:?}")))?;
 						self.drain(results).await?;
 						break;
 					}
@@ -392,7 +401,7 @@ impl<S: Stream> Client<S> {
 					let results = self
 						.session
 						.handle_input(&buffer[..n])
-						.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+						.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 					self.drain(results).await?;
 				}
 			}
@@ -402,6 +411,37 @@ impl<S: Stream> Client<S> {
 		Ok(())
 	}
 
+	/// Publish on `stream_key` at the remote for a [`Publish`](crate::Publish) to relay its
+	/// messages to, returning once the remote accepts.
+	///
+	/// Pass the call, still pending, to [`Publish::forward`](crate::Publish::forward). An error is the
+	/// remote refusing the publish, closing, or not answering within the request budget.
+	pub async fn forward(mut self, stream_key: &str) -> Result<Forward<S>> {
+		let request = self
+			.session
+			.request_publishing(stream_key.to_string(), PublishMode::Live)
+			.map_err(|e| crate::Error::Session(format!("rtmp request publish: {e:?}")))?;
+		self.work.push_back(request);
+		let deadline = kio::clock::Instant::now().saturating_add(crate::server::REQUEST_TIMEOUT);
+		self.await_event(Direction::Publish).await?;
+		// The stream key is the remote's ingest credential, so only the app is logged.
+		tracing::debug!(app = %self.app, "rtmp forward accepted by remote");
+
+		let mut forward = Forward {
+			stream: self.stream,
+			session: self.session,
+			work: self.work,
+			buffer: vec![0; READ_BUFFER].into_boxed_slice(),
+			failed: false,
+		};
+		// Answer what arrived alongside the acceptance, such as a ping, and fail on a
+		// status that already ended the publish, within the same request budget.
+		kio::clock::timeout_at(deadline, forward.flush())
+			.await
+			.map_err(|_| crate::Error::Session("RTMP forward request timed out".into()))??;
+		Ok(forward)
+	}
+
 	/// Pull a remote stream into an origin: request `play` on the [`Pull`]'s stream key,
 	/// receive its FLV tags, demux them, and publish the result as its broadcast, as its
 	/// ingest says, until the remote stops or the connection drops.
@@ -409,8 +449,8 @@ impl<S: Stream> Client<S> {
 	/// This future resolves when the remote stream ends, so callers usually run it
 	/// on its own task.
 	///
-	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`)
-	/// ends cleanly: the finished broadcast stays up for the ingest's
+	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`, at a
+	/// non-error level) ends cleanly: the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
 	/// future ends the linger early. A connection that drops first closes the broadcast at once.
 	pub async fn pull(mut self, pull: Pull<'_>) -> Result<()> {
@@ -423,7 +463,7 @@ impl<S: Stream> Client<S> {
 		let request = self
 			.session
 			.request_playback(stream_key.to_string())
-			.map_err(|e| anyhow::anyhow!("rtmp request play: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp request play: {e:?}")))?;
 		self.work.push_back(request);
 		self.metadata = crate::metadata::Dropped::new(path.as_str());
 		self.await_event(Direction::Play).await?;
@@ -455,12 +495,9 @@ impl<S: Stream> Client<S> {
 					tracing::debug!(%err, "error closing RTMP pull");
 				}
 			}
-			// The read loop failed (a protocol error): abort with the real cause so
-			// subscribers see it instead of a bare drop's Error::Dropped.
-			Err(err) => {
-				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(err.into());
-			}
+			// The read loop failed (a protocol error): returning drops the publisher's tracks
+			// unfinished.
+			Err(err) => return Err(crate::Error::session(err)),
 		}
 		Ok(())
 	}
@@ -468,8 +505,8 @@ impl<S: Stream> Client<S> {
 	/// Read FLV tags from the remote and feed them to `publisher` until the remote
 	/// completes the play (`true`) or the connection closes (`false`).
 	///
-	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller,
-	/// which aborts the publisher with the cause rather than dropping it silently.
+	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller, which
+	/// drops the publisher unfinished rather than finishing it.
 	async fn pull_media(&mut self, publisher: &mut Publisher) -> anyhow::Result<bool> {
 		let mut buffer = [0u8; READ_BUFFER];
 
@@ -511,23 +548,33 @@ impl<S: Stream> Client<S> {
 					kio::clock::timeout_at(publisher.media_deadline, self.stream.write_all(&packet.bytes))
 						.await
 						.map_err(|_| {
-							anyhow::anyhow!("remote blocked RTMP control output before the media deadline")
+							crate::Error::Session("remote blocked RTMP control output before the media deadline".into())
 						})??;
 				}
 				ClientSessionResult::RaisedEvent(event) => match event {
 					// A timestamp restart ends this publisher; isolated malformed tags are skipped.
 					ClientSessionEvent::VideoDataReceived { data, timestamp } => {
-						publisher.push(flv::TAG_VIDEO, timestamp.value, &data)?;
+						publisher
+							.push(flv::TAG_VIDEO, timestamp.value, &data)
+							.map_err(crate::Error::session)?;
 					}
 					ClientSessionEvent::AudioDataReceived { data, timestamp } => {
-						publisher.push(flv::TAG_AUDIO, timestamp.value, &data)?;
+						publisher
+							.push(flv::TAG_AUDIO, timestamp.value, &data)
+							.map_err(crate::Error::session)?;
 					}
 					// Codec config arrives in the sequence-header tags, so script
 					// data isn't forwarded.
 					ClientSessionEvent::StreamMetadataReceived { .. }
 					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					// An error level or failure code fails the play, even on a completion code.
+					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
+						if error || is_status_failure(&code) =>
+					{
+						return Err(crate::Error::Session(format!("rtmp play failed by remote: {code}")));
+					}
 					// The remote's clean end of the stream it plays out, after its final media.
-					ClientSessionEvent::UnhandleableOnStatusCode { code }
+					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
 						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
 					{
 						tracing::debug!(%code, "rtmp play completed by remote");
@@ -563,34 +610,41 @@ impl<S: Stream> Client<S> {
 							// *failure* code; surface it instead of hanging until the peer closes.
 							(Direction::Publish, ClientSessionEvent::PublishRequestRejected { code, description })
 							| (Direction::Play, ClientSessionEvent::PlaybackRequestRejected { code, description }) => {
-								return Err(anyhow::anyhow!(
+								return Err(crate::Error::Session(format!(
 									"rtmp {direction} rejected by remote: {code}: {description}"
-								)
-								.into());
+								)));
 							}
 							// Benign progress codes (e.g. NetStream.Play.Reset, which precedes
-							// .Start) come through here too, so only fail on error codes.
-							(_, ClientSessionEvent::UnhandleableOnStatusCode { code }) if is_status_failure(&code) => {
-								return Err(anyhow::anyhow!("rtmp {direction} rejected by remote: {code}").into());
+							// .Start) come through here too, so only fail on an error level or code.
+							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+								if error || is_status_failure(&code) =>
+							{
+								return Err(crate::Error::Session(format!(
+									"rtmp {direction} rejected by remote: {code}"
+								)));
 							}
 							_ => {}
 						},
 						ClientSessionResult::UnhandleableMessageReceived(_) => {}
 					}
 				}
+				// A buffering transport such as TLS can hold the request until flushed.
+				self.stream.flush().await?;
 				let n = self.stream.read(&mut buffer).await?;
 				if n == 0 {
-					return Err(anyhow::anyhow!("rtmp server closed before {direction} was accepted").into());
+					return Err(crate::Error::Session(format!(
+						"rtmp server closed before {direction} was accepted"
+					)));
 				}
 				let results = self
 					.session
 					.handle_input(&buffer[..n])
-					.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+					.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 				self.work.extend(results);
 			}
 		})
 		.await
-		.map_err(|_| anyhow::anyhow!("RTMP {direction} request timed out"))?
+		.map_err(|_| crate::Error::Session(format!("RTMP {direction} request timed out")))?
 	}
 
 	/// Write any outbound packets in `results` and discard the rest.
@@ -600,6 +654,171 @@ impl<S: Stream> Client<S> {
 				self.stream.write_all(&packet.bytes).await?;
 			}
 		}
+		Ok(())
+	}
+}
+
+/// A publish the remote accepted, waiting for [`Publish::forward`](crate::Publish::forward)
+/// to relay a client's messages to it. Dropping it closes the connection.
+///
+/// Build it with [`Client::forward`].
+pub struct Forward<S = Conn> {
+	stream: S,
+	session: ClientSession,
+	/// Remote input processed but not yet acted on: replies to write, statuses to check.
+	work: VecDeque<ClientSessionResult>,
+	buffer: Box<[u8]>,
+	/// The remote failed, or a write to it was cut short: set before each write and cleared
+	/// once it completes, so a write a timeout dropped midway reads as failed and every later
+	/// write is refused instead of appending to a partial RTMP message.
+	failed: bool,
+}
+
+/// The kind of RTMP message carried on a publish stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessageKind {
+	/// FLV audio tag body (RTMP message type 8).
+	Audio,
+	/// FLV video tag body (RTMP message type 9).
+	Video,
+	/// AMF0 script data payload (e.g. `onMetaData`, `onCaptionInfo`), sent as RTMP message type 18.
+	Data,
+}
+
+/// One RTMP message received from a [`Published`](crate::Published) stream or sent to a
+/// [`Forward`] or [`Importer`](crate::Importer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Message {
+	/// What kind of RTMP message this is.
+	pub kind: MessageKind,
+	/// Raw RTMP message payload bytes as sent on the wire.
+	pub data: Bytes,
+	/// RTMP message timestamp in milliseconds.
+	pub timestamp: u32,
+}
+
+impl Message {
+	/// Build an RTMP publish message from its kind, payload bytes, and millisecond timestamp.
+	pub fn new(kind: MessageKind, data: Bytes, timestamp: u32) -> Self {
+		Self { kind, data, timestamp }
+	}
+}
+
+impl<S: Stream> Forward<S> {
+	/// Relay one [`Message`], its payload and timestamp unchanged.
+	///
+	/// Call [`flush`](Self::flush) after sending a message or batch so buffering transports
+	/// such as TLS push the bytes onto the wire.
+	pub async fn send(&mut self, message: &Message) -> Result<()> {
+		self.check()?;
+		let timestamp = RtmpTimestamp::new(message.timestamp);
+		let data = message.data.clone();
+		let result = match message.kind {
+			MessageKind::Audio => self.session.publish_audio_data(data, timestamp, false),
+			MessageKind::Video => self.session.publish_video_data(data, timestamp, false),
+			MessageKind::Data => self.session.publish_data(data, timestamp),
+		}
+		.map_err(|e| crate::Error::Session(format!("rtmp forward {:?}: {e:?}", message.kind)))?;
+		if let ClientSessionResult::OutboundResponse(packet) = result {
+			self.failed = true;
+			self.stream.write_all(&packet.bytes).await?;
+			self.failed = false;
+		}
+		Ok(())
+	}
+
+	/// Read the remote's next input into the session, queueing what it produces for
+	/// [`flush`](Self::flush). Cancel-safe, so it can race other futures in a `select!`.
+	/// Returns an error if the remote closes the connection, or if the previous read's
+	/// input was not flushed yet, so a remote cannot queue replies without bound.
+	pub async fn read(&mut self) -> Result<()> {
+		let result = self.input().await;
+		self.failed |= result.is_err();
+		result
+	}
+
+	async fn input(&mut self) -> Result<()> {
+		if !self.work.is_empty() {
+			return Err(crate::Error::Session(
+				"the RTMP forward was read again before its input was flushed".into(),
+			));
+		}
+		let n = self.stream.read(&mut self.buffer).await?;
+		if n == 0 {
+			return Err(crate::Error::Session("remote closed the forwarded publish".into()));
+		}
+		let results = self
+			.session
+			.handle_input(&self.buffer[..n])
+			.map_err(|e| crate::Error::Session(format!("rtmp forward handle_input: {e:?}")))?;
+		self.work.extend(results);
+		Ok(())
+	}
+
+	/// Write the replies [`read`](Self::read) queued (acknowledgements, pings), failing on a
+	/// status that ends the publish, then flush everything written so far, since a TLS
+	/// stream can hold the tail of a record until flushed.
+	pub async fn flush(&mut self) -> Result<()> {
+		self.check()?;
+		self.failed = true;
+		while let Some(result) = self.work.pop_front() {
+			match result {
+				ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
+				ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+					if error || is_status_failure(&code) =>
+				{
+					return Err(crate::Error::Session(format!(
+						"remote ended the forwarded publish: {code}"
+					)));
+				}
+				ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected { code, description }) => {
+					return Err(crate::Error::Session(format!(
+						"remote ended the forwarded publish: {code}: {description}"
+					)));
+				}
+				ClientSessionResult::RaisedEvent(event) => {
+					tracing::trace!(?event, "ignoring RTMP event during forward")
+				}
+				ClientSessionResult::UnhandleableMessageReceived(_) => {}
+			}
+		}
+		self.stream.flush().await?;
+		self.failed = false;
+		Ok(())
+	}
+
+	/// Refuse to write once the remote failed or a write was cut short.
+	fn check(&self) -> Result<()> {
+		match self.failed {
+			true => Err(crate::Error::Session("the RTMP forward already failed".into())),
+			false => Ok(()),
+		}
+	}
+
+	/// Hand the remote what the transport already holds, such as a TLS record's tail, before
+	/// closing. Nothing more is written: a remote that failed is closed at once, and a queued
+	/// reply could follow one cut short.
+	pub async fn close(mut self) {
+		if !self.failed {
+			let _ = kio::clock::timeout(crate::server::HANDSHAKE_TIMEOUT, self.stream.flush()).await;
+		}
+	}
+
+	/// Unpublish at the remote (`deleteStream`) and shut down the transport cleanly.
+	pub async fn finish(mut self) -> Result<()> {
+		self.check()?;
+		let results = self
+			.session
+			.stop_publishing()
+			.map_err(|e| crate::Error::Session(format!("rtmp forward stop publish: {e:?}")))?;
+		for result in results {
+			if let ClientSessionResult::OutboundResponse(packet) = result {
+				self.stream.write_all(&packet.bytes).await?;
+			}
+		}
+		self.stream.shutdown().await?;
 		Ok(())
 	}
 }
@@ -637,13 +856,12 @@ fn is_status_failure(code: &str) -> bool {
 /// must be fed to the session or chunk parsing desyncs.
 async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
 	let mut handshake = Handshake::new(PeerType::Client);
-	let p0_p1 = handshake
-		.generate_outbound_p0_and_p1()
-		.map_err(|e| anyhow::anyhow!("rtmp handshake p0/p1: {e:?}"))?;
+	let p0_p1 = handshake.generate_outbound_p0_and_p1();
 	stream.write_all(&p0_p1).await?;
 
 	let mut buffer = [0u8; 4096];
 	loop {
+		stream.flush().await?;
 		let n = stream.read(&mut buffer).await?;
 		anyhow::ensure!(n != 0, "rtmp server closed during handshake");
 		match handshake
@@ -726,16 +944,6 @@ impl Publisher {
 		self.catalog.finish()?;
 		self.route.broadcast().close();
 		Ok(())
-	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the remote dropped, a protocol error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcast.
-	fn abort(self, err: moq_net::Error) {
-		self.catalog.abort(err.clone());
-		self.importer.abort(err);
-		self.route.broadcast().close();
 	}
 }
 
@@ -848,7 +1056,7 @@ mod tests {
 
 		for direction in [Direction::Publish, Direction::Play] {
 			let (stream, _peer) = tokio::io::duplex(1);
-			let (session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+			let session = ClientSession::new(ClientSessionConfig::new());
 			let mut client = Client {
 				stream,
 				session,
@@ -872,14 +1080,14 @@ mod tests {
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
 			drop(pull);
 			assert_eq!(start.elapsed(), crate::server::PUBLISH_IDLE_TIMEOUT);
-			publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			drop(publisher);
 		}
 	}
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
 		let (stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let mut session = ClientSession::new(ClientSessionConfig::new());
 		// A custom script message goes through the session's own parser, ahead of
 		// Play.Start, then onMetaData follows the acceptance.
 		let mut work = VecDeque::from(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
@@ -922,6 +1130,31 @@ mod tests {
 				Err(format!("warnings={warnings}, summary={summary}"))
 			}
 		});
+	}
+
+	/// A completion code ends a pull cleanly only at a non-error level.
+	#[tokio::test(start_paused = true)]
+	async fn pull_fails_on_error_level_completion() {
+		for (error, clean) in [(false, true), (true, false)] {
+			let (stream, _peer) = tokio::io::duplex(1024);
+			let session = ClientSession::new(ClientSessionConfig::new());
+			let mut client = Client {
+				stream,
+				session,
+				work: VecDeque::new(),
+				app: "live".into(),
+				metadata: crate::metadata::Dropped::new("status"),
+			};
+			let origin = moq_tokio::origin::spawn();
+			let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+			let stop = ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode {
+				code: "NetStream.Play.Stop".into(),
+				error,
+			});
+			let result = client.pull_results([stop], &mut publisher).await;
+			assert_eq!(result.ok(), clean.then_some(true));
+			drop(publisher);
+		}
 	}
 
 	use crate::server::{Export, Import, Request, Server};
@@ -1178,7 +1411,7 @@ mod tests {
 		until(OLD_DELTA).await;
 		assert!(!contains(&received, NEW_IDR), "the push left its identity");
 
-		old.abort(moq_net::Error::Transport("connection lost".into()));
+		drop(old);
 		drop(old_catalog);
 		drop(old_route);
 		assert!(pushed.await.unwrap().is_err(), "the push ended cleanly");

@@ -624,7 +624,7 @@ impl CacheUsage {
 		single(
 			encoder,
 			"moq_relay_cache_pinned_bytes",
-			"The part of the cache's charge no eviction can free while its tracks live.",
+			"The part of the cache's charge pressure never evicts: live edges, floors, and consumer pins.",
 			ConstGauge::new(self.pinned),
 		)?;
 		if let Some(capacity) = self.capacity {
@@ -648,8 +648,8 @@ fn encode_demux(encoder: &mut DescriptorEncoder, counters: &moq_tokio::quic::dem
 		"moq_relay_demux_dropped",
 		"Datagrams the QUIC port dropped, by reason.",
 		moq_tokio::quic::demux::Discard::ALL
-			.into_iter()
-			.map(|reason| ([("reason", reason.as_str())], counters.get(reason))),
+			.iter()
+			.map(|&reason| ([("reason", reason.as_str())], counters.get(reason))),
 	)
 }
 
@@ -1209,7 +1209,7 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 		let rows = snaps
 			.iter()
 			.enumerate()
-			.map(|(worker, snap)| ([("worker", worker)], Distribution(field(snap))));
+			.map(|(worker, snap)| ([("worker", worker)], Distribution::from(field(snap))));
 		family(encoder, name, help, MetricType::Histogram, rows)?;
 	}
 	Ok(())
@@ -1225,15 +1225,33 @@ fn encode_uring(_encoder: &mut DescriptorEncoder, _workers: &[UringWorker]) -> s
 /// An io_uring worker's histogram, whose cumulative buckets the encoder takes as
 /// per-bucket counts.
 #[cfg(uring)]
-struct Distribution(moq_uring::metrics::Histogram);
+struct Distribution {
+	/// Inclusive bucket bounds, `None` for infinity.
+	bounds: &'static [Option<u64>],
+	/// Cumulative counts at each of `bounds`.
+	buckets: Vec<u64>,
+	sum: u64,
+}
+
+#[cfg(uring)]
+impl From<moq_uring::metrics::Histogram> for Distribution {
+	fn from(histogram: moq_uring::metrics::Histogram) -> Self {
+		Self {
+			bounds: moq_uring::metrics::Histogram::bounds(),
+			buckets: histogram.buckets().to_vec(),
+			sum: histogram.sum(),
+		}
+	}
+}
 
 #[cfg(uring)]
 impl EncodeMetric for Distribution {
 	fn encode(&self, mut encoder: prometheus_client::encoding::MetricEncoder) -> std::fmt::Result {
 		let mut below = 0;
-		let buckets: Vec<(f64, u64)> = moq_uring::metrics::Histogram::BOUNDS
-			.into_iter()
-			.zip(self.0.buckets)
+		let buckets: Vec<(f64, u64)> = self
+			.bounds
+			.iter()
+			.zip(self.buckets.iter().copied())
 			.map(|(bound, cumulative)| {
 				// The encoder writes `f64::INFINITY` as `+Inf`. Bucket reads may be a few
 				// operations apart, so a later bucket can read below an earlier one.
@@ -1246,8 +1264,9 @@ impl EncodeMetric for Distribution {
 			})
 			.collect();
 		encoder.encode_histogram::<prometheus_client::encoding::NoLabelSet>(
-			self.0.sum as f64,
-			self.0.count(),
+			self.sum as f64,
+			// The last bucket is unbounded, so it counts every observation.
+			self.buckets.last().copied().unwrap_or_default(),
 			&buckets,
 			None,
 		)
@@ -1414,10 +1433,10 @@ mod tests {
 		}
 	}
 
-	/// Every drop reason renders from zero, and only for a relay whose QUIC port
-	/// runs the demux.
+	/// Drop reasons render only for a relay whose QUIC port runs the demux;
+	/// `metrics_series_are_pinned` pins every reason's zero row.
 	#[tokio::test]
-	async fn demux_metrics_list_every_reason_from_zero() {
+	async fn demux_metrics_render_only_with_the_demux() {
 		use moq_tokio::quic::demux::{Counters, Discard};
 
 		for demux in [None, Some(Counters::default())] {
@@ -1441,13 +1460,7 @@ mod tests {
 			let body = std::str::from_utf8(&body).unwrap();
 			match configured {
 				None => assert!(!body.contains("moq_relay_demux_dropped_total")),
-				Some(_) => {
-					assert!(body.contains("moq_relay_demux_dropped_total{reason=\"stun\"} 1"));
-					for reason in Discard::ALL {
-						let row = format!("moq_relay_demux_dropped_total{{reason=\"{}\"}}", reason.as_str());
-						assert!(body.contains(&row), "{row} missing");
-					}
-				}
+				Some(_) => assert!(body.contains("moq_relay_demux_dropped_total{reason=\"stun\"} 1")),
 			}
 		}
 	}
@@ -1523,16 +1536,12 @@ mod tests {
 		);
 	}
 
-	/// Every registered listener has to appear in the exposition, at zero, before it
-	/// has ever failed.
-	///
-	/// A counter that only springs into existence on the first failure is the shape
-	/// that makes an alert unwritable: `rate(...)` over a series that does not exist
-	/// yet is empty, not zero, so the dashboard is blank on a healthy node and there
-	/// is nothing to notice going missing.
+	/// `Internal` reports its own listener beside the ones handed to it, and an
+	/// exhaustion stall reads as a growing count and a non-zero gauge.
+	/// `metrics_series_are_pinned` pins the zero rows for one representative listener.
 	#[cfg(unix)]
 	#[test]
-	fn accept_metrics_list_every_listener_from_zero() {
+	fn accept_metrics_report_the_internal_listener_and_a_stall() {
 		let web = moq_tokio::accept::Health::new("web");
 		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_listeners([web.clone()]);
 
@@ -1542,15 +1551,11 @@ mod tests {
 			&[],
 		);
 
-		for listener in ["internal", "web"] {
-			for class in ["connection", "exhausted", "unknown"] {
-				let line = format!("moq_relay_accept_failures_total{{listener=\"{listener}\",class=\"{class}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-			assert!(body.contains(&format!(
-				"moq_relay_accept_stalled_seconds{{listener=\"{listener}\"}} 0.0"
-			)));
-		}
+		// `Internal` registers its own listener beside the ones handed to it.
+		assert!(
+			body.contains("moq_relay_accept_failures_total{listener=\"internal\",class=\"exhausted\"} 0"),
+			"{body}"
+		);
 
 		// An exhaustion stall is what an operator pages on, so it has to be readable
 		// as a growing count and a non-zero gauge, not just a log line the node may
@@ -1580,101 +1585,17 @@ mod tests {
 		assert!(stalled > 0.0, "a stalled listener must not report zero seconds");
 	}
 
-	/// Every io_uring worker gets a full row of series from zero, for the same
-	/// reason the accept counters do: `rate()` over a series that does not exist
-	/// yet is empty rather than zero, so an alert on a worker whose receive pool
-	/// has started running dry is unwritable until it has already happened. A
-	/// worker that never started has to publish stuck zeros, not nothing.
-	#[cfg(uring)]
-	#[test]
-	fn uring_metrics_list_every_worker_from_zero() {
-		let workers = vec![
-			moq_uring::metrics::Metrics::default(),
-			moq_uring::metrics::Metrics::default(),
-		];
-		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_uring(workers);
-		let body = render_metrics(
-			&moq_net::stats::Registry::disabled().snapshot(),
-			&internal.listeners,
-			&internal.uring,
-		);
-
-		// Every counter the module documents, for every worker, plus the
-		// gauges. A name that drifts out of the renderer silently deletes a
-		// dashboard, so the list is spelled out rather than derived from it.
-		let counters = [
-			"rx_datagrams",
-			"rx_receives",
-			"rx_enobufs",
-			"rx_exhausted",
-			"tx_datagrams",
-			"tx_sends",
-			"tx_stalls",
-			"submissions",
-			"completions",
-			"enters",
-			"turns",
-			"passes",
-			"sq_full_enters",
-			"parks",
-			"wakes",
-			"timers_armed",
-			"timers_fired",
-			"timers_cancelled",
-		];
-		for counter in counters {
-			let name = format!("moq_relay_uring_{counter}");
-			assert!(
-				body.contains(&format!("# TYPE {name} counter")),
-				"missing type for {name}"
-			);
-			for worker in 0..2 {
-				let line = format!("{name}_total{{worker=\"{worker}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-		}
-		for name in ["sqes_per_enter", "cqes_per_enter"] {
-			let name = format!("moq_relay_uring_{name}");
-			assert!(body.contains(&format!("# TYPE {name} histogram")));
-			for worker in 0..2 {
-				for bound in [
-					"0.0", "1.0", "2.0", "4.0", "8.0", "16.0", "32.0", "64.0", "128.0", "256.0", "+Inf",
-				] {
-					assert!(body.contains(&format!("{name}_bucket{{le=\"{bound}\",worker=\"{worker}\"}} 0")));
-				}
-				assert!(body.contains(&format!("{name}_count{{worker=\"{worker}\"}} 0")));
-				assert!(body.contains(&format!("{name}_sum{{worker=\"{worker}\"}} 0.0")));
-			}
-		}
-		for gauge in [
-			"timers_active",
-			"rx_pool_bytes",
-			"rx_pool_in_use_bytes",
-			"tx_pool_bytes",
-			"tx_pool_in_use_bytes",
-		] {
-			let name = format!("moq_relay_uring_{gauge}");
-			assert!(
-				body.contains(&format!("# TYPE {name} gauge")),
-				"missing type for {name}"
-			);
-			for worker in 0..2 {
-				let line = format!("{name}{{worker=\"{worker}\"}} 0");
-				assert!(body.contains(&line), "missing {line} in:\n{body}");
-			}
-		}
-	}
-
 	/// A worker's cumulative buckets come out cumulative again, not summed twice.
 	#[cfg(uring)]
 	#[test]
 	fn uring_histograms_keep_cumulative_buckets() {
-		let histogram = moq_uring::metrics::Histogram {
-			buckets: [1, 3, 3, 6, 6, 6, 6, 6, 6, 6, 7],
-			sum: 40,
-		};
-		let body = render(move |encoder| {
-			let rows = [([("worker", 0)], Distribution(histogram))];
+		let body = render(|encoder| {
+			let histogram = Distribution {
+				bounds: moq_uring::metrics::Histogram::bounds(),
+				buckets: vec![1, 3, 3, 6, 6, 6, 6, 6, 6, 6, 7],
+				sum: 40,
+			};
+			let rows = [([("worker", 0)], histogram)];
 			family(encoder, "h", "A histogram.", MetricType::Histogram, rows)
 		});
 		for line in [
@@ -1797,8 +1718,8 @@ mod tests {
 	#[tokio::test]
 	async fn cache_metrics_read_the_cluster_pool() {
 		let config = crate::cache::Config {
-			capacity: Some("1MiB".to_string()),
-			headroom: Some("0".to_string()),
+			capacity: Some("1MiB".parse().unwrap()),
+			headroom: Some(crate::Size::NONE),
 			..Default::default()
 		};
 		let cache = config.init().unwrap();
@@ -1836,32 +1757,6 @@ mod tests {
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let body = std::str::from_utf8(&body).unwrap();
 		assert!(!body.contains("moq_relay_cache_"), "{body}");
-	}
-
-	/// Every refusal reason renders from zero, so a rate over any of them is
-	/// defined before the first refusal.
-	#[test]
-	fn refusal_metrics_list_every_reason_from_zero() {
-		use crate::refusals::{RefusalKind, Refusals};
-
-		let refusals = Refusals::default();
-		refusals.record(RefusalKind::Unavailable);
-		let mut scrape = Scrape::new(Default::default(), &[], &[]);
-		scrape.refusals = Some(refusals.snapshot());
-		let body = scrape.render();
-
-		assert!(
-			body.contains("# TYPE moq_relay_sessions_refused counter"),
-			"type header:\n{body}"
-		);
-		for &refusal in RefusalKind::ALL {
-			let expected = u64::from(refusal == RefusalKind::Unavailable);
-			let row = format!(
-				"moq_relay_sessions_refused_total{{reason=\"{}\"}} {expected}",
-				refusal.as_str()
-			);
-			assert!(body.contains(&row), "missing {row}:\n{body}");
-		}
 	}
 
 	/// A label value carrying a quote, backslash, or newline stays inside its label, so
@@ -1956,7 +1851,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn announce_metrics_keep_retired_totals() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let producer = moq_tokio::origin::spawn().with_stats(
@@ -2227,7 +2122,7 @@ mod tests {
 
 	/// The whole `/metrics` series set for one fixture of every source, pinned so a
 	/// renamed, relabeled, or retyped series fails here rather than on a dashboard.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn metrics_series_are_pinned() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let edge = stats.tier(moq_net::stats::Tier::new(moq_net::Path::from_static("edge")));

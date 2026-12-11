@@ -48,19 +48,9 @@ async fn handshake_timeout() {
 	let client = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
 	let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
-	// Avoid NoRootAnchors error
-	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let mut roots = RootCertStore::empty();
-	roots.add(cert.cert.into()).unwrap();
+	let roots = EndpointFactory::new().roots();
 
-	let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+	let mut client_config = client::Config::with_root_certificates(roots).unwrap();
 	// Make the configured deadline longer than the three-probe minimum at the initial RTT.
 	const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 	client_config.transport.handshake_timeout = HANDSHAKE_TIMEOUT;
@@ -88,20 +78,10 @@ async fn handshake_timeout() {
 async fn close_endpoint() {
 	let _guard = subscribe();
 
-	// Avoid NoRootAnchors error
-	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let mut roots = RootCertStore::empty();
-	roots.add(cert.cert.into()).unwrap();
+	let roots = EndpointFactory::new().roots();
 
 	let endpoint = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-	endpoint.set_default_client_config(client::Config::with_root_certificates(Arc::new(roots)).unwrap());
+	endpoint.set_default_client_config(client::Config::with_root_certificates(roots).unwrap());
 
 	let conn = endpoint
 		.dial(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234), "localhost")
@@ -131,20 +111,10 @@ async fn close_endpoint() {
 async fn driver_panic_fails_connecting() {
 	let _guard = subscribe();
 
-	// Avoid NoRootAnchors error
-	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let mut roots = RootCertStore::empty();
-	roots.add(cert.cert.into()).unwrap();
+	let roots = EndpointFactory::new().roots();
 
 	let endpoint = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-	endpoint.set_default_client_config(client::Config::with_root_certificates(Arc::new(roots)).unwrap());
+	endpoint.set_default_client_config(client::Config::with_root_certificates(roots).unwrap());
 
 	// Nothing answers here, and the dead driver can't time the handshake out.
 	let connecting = endpoint
@@ -308,17 +278,21 @@ impl EndpointFactory {
 		server_config
 	}
 
+	fn roots(&self) -> Arc<RootCertStore> {
+		let mut roots = RootCertStore::empty();
+		roots.add(self.cert.cert.der().clone()).unwrap();
+		Arc::new(roots)
+	}
+
 	fn endpoint_with_config(&self, transport_config: transport::Config) -> Endpoint {
 		let server_config = self.server_config(transport_config.clone());
 
-		let mut roots = RootCertStore::empty();
-		roots.add(self.cert.cert.der().clone()).unwrap();
 		let endpoint = Endpoint::new(
 			self.endpoint_config.clone().with_server(server_config),
 			UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
 		)
 		.unwrap();
-		let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		let mut client_config = client::Config::with_root_certificates(self.roots()).unwrap();
 		client_config.transport = transport_config;
 		endpoint.set_default_client_config(client_config);
 
@@ -1911,52 +1885,35 @@ async fn stream_stop_survives_freed_reset() {
 	assert_eq!(stopped, Ok(Ok(Some(5u32.into()))));
 }
 
-/// A local reset resolves `closed`, though no stream event reports it
-#[tokio::test]
-async fn stream_reset_resolves_stopped() {
-	let _guard = subscribe();
-	let endpoint = endpoint();
-	let (conn, _server) = connect_self(&endpoint).await;
-	let mut send = conn.open_uni(Default::default()).await.unwrap();
-	send.write_all(&b"hello"[..]).await.unwrap();
-	let stopped = send.closed();
-	send.reset(7u32.into());
-	let stopped = timeout(Duration::from_secs(10), stopped).await;
-	assert_eq!(stopped, Ok(Ok(None)));
-}
-
-#[tokio::test]
-async fn stream_reset_at_resolves_stopped() {
-	let _guard = subscribe();
-	let endpoint = endpoint();
-	let (conn, _server) = connect_self(&endpoint).await;
-	let mut send = conn.open_uni(Default::default()).await.unwrap();
-	send.write_all(&b"he"[..]).await.unwrap();
-	let offset = send.offset();
-	send.write_all(&b"llo"[..]).await.unwrap();
-	let stopped = send.closed();
-	send.reset_at(offset, 7u32.into());
-	let stopped = timeout(Duration::from_secs(10), stopped).await;
-	assert_eq!(stopped, Ok(Ok(None)));
-}
-
-/// `closed` futures made before a reset resolve on it, whether or not they were polled yet
+/// A local reset resolves `closed` without a stream event, even for a pending waiter.
 #[tokio::test]
 async fn stream_stopped_pending_across_reset() {
 	let _guard = subscribe();
 	let endpoint = endpoint();
 	let (conn, _server) = connect_self(&endpoint).await;
-	let mut send = conn.open_uni(Default::default()).await.unwrap();
-	send.write_all(&b"hello"[..]).await.unwrap();
-	let unpolled = send.closed();
-	let polled = tokio::spawn(send.closed());
-	tokio::task::yield_now().await;
-	assert!(!polled.is_finished());
-	send.reset(7u32.into());
-	let polled = timeout(Duration::from_secs(10), polled).await;
-	assert_eq!(polled.expect("polled never resolved").unwrap(), Ok(None));
-	let unpolled = timeout(Duration::from_secs(10), unpolled).await;
-	assert_eq!(unpolled, Ok(Ok(None)));
+	for partial in [false, true] {
+		let mut send = conn.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"he"[..]).await.unwrap();
+		let offset = send.offset();
+		send.write_all(&b"llo"[..]).await.unwrap();
+		let unpolled = send.closed();
+		let polled = tokio::spawn(send.closed());
+		tokio::task::yield_now().await;
+		assert!(!polled.is_finished());
+		if partial {
+			send.reset_at(offset, 7u32.into());
+		} else {
+			send.reset(7u32.into());
+		}
+		let polled = timeout(Duration::from_secs(10), polled).await;
+		assert_eq!(
+			polled.expect("polled never resolved").unwrap(),
+			Ok(None),
+			"partial: {partial}"
+		);
+		let unpolled = timeout(Duration::from_secs(10), unpolled).await;
+		assert_eq!(unpolled, Ok(Ok(None)), "partial: {partial}");
+	}
 }
 
 /// A `closed` future outliving its stream resolves on the drop reset
@@ -3197,6 +3154,32 @@ async fn closed_waits_for_the_close_to_be_sent() {
 		wait_closed(&server).await,
 		crate::quic::driver::connection::Error::ApplicationClosed(_)
 	));
+}
+
+/// An endpoint's close is the first close of each of its connections, so a connection closed
+/// after it, before its driver ran to take the endpoint's, still sends the endpoint's reason.
+#[tokio::test]
+async fn an_endpoint_close_wins_over_a_later_connection_close() {
+	let _guard = subscribe();
+	let factory = EndpointFactory::new();
+	let client = factory.endpoint();
+	let server = factory.endpoint();
+	let (conn, peer) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
+		server.accept().await.unwrap().accept().unwrap().await
+	})
+	.unwrap();
+
+	// Neither driver runs between these: the test's runtime has one thread.
+	let closing = client.close(3u32.into(), "endpoint");
+	conn.close(7u32.into(), "connection");
+	closing.await;
+
+	match wait_closed(&peer).await {
+		crate::quic::driver::connection::Error::ApplicationClosed(close) => {
+			assert_eq!((close.error_code, close.reason.as_str()), (3u32.into(), "endpoint"));
+		}
+		other => panic!("the peer saw {other:?}, not the endpoint's close"),
+	}
 }
 
 /// Observing a reset frees nothing: the bytes before it stay readable, and the stream keeps its

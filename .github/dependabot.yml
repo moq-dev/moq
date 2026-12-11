@@ -21,6 +21,15 @@ updates:
       nix:
         patterns:
           - "*"
+    ignore:
+      # Follows quest's nixpkgs pin and moves only through quest bumps, which
+      # keeps the mbx build cache shared with quest. A standalone bump can also
+      # outrun pinned packages (OBS 33 against the 32.2.2 the obs checks pin).
+      - dependency-name: "nixpkgs"
+      # The swole runner here and the harness crate in Cargo.lock must stay on
+      # one commit (nightly.test.py checks), and each entry bumps only its own
+      # lock, so both move together by hand.
+      - dependency-name: "swole"
 
   # The smoke suite's own toolchain flake, kept apart so its PR can carry the
   # matching npm playwright pin (test/smoke/freshness.sh fails until it does)
@@ -61,9 +70,10 @@ updates:
       default-days: 7
 
   # Dependabot edits rs/workspace-hack/Cargo.toml's pins by hand and leaves
-  # nix/Cargo.nix stale, so its PRs (security fixes included) can fail
-  # `cargo hakari generate --diff` and `just rs cargo-nix --check` in the merge
-  # queue. The land fixer then regenerates both and re-enqueues them.
+  # rs/Cargo.nix stale, so its PRs (security fixes included) fail the merge
+  # queue, which says to run `cargo hakari generate`, then `just rs cargo-nix`.
+  # The land fixer runs both, pushes the regeneration, and re-enqueues the PR
+  # (rs/Cargo.nix sits outside nix/, which quest never lets a fixer edit).
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
@@ -96,11 +106,9 @@ updates:
       # the moq-boy demo. Lift this once a release allows idna_adapter 1.2.
       - dependency-name: "boytacean"
         versions: [">=0.14"]
-      # moq-webrtc hands kixel-ai/rind's rind-str0m crypto provider to str0m,
-      # so str0m can only move to a minor rind-str0m has released for. Lift
-      # this once rind-str0m 0.26 ships; see quest/m4/str0m-0.26.md.
-      - dependency-name: "str0m"
-        versions: [">=0.26"]
+      # Moves with the flake's swole runner by hand; see the nix entry.
+      - dependency-name: "swole"
+      - dependency-name: "swole-macros"
 
   - package-ecosystem: "bun"
     # Every infra/ directory is a standalone Worker with its own lockfile; the

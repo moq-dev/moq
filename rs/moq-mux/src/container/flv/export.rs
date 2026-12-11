@@ -466,6 +466,7 @@ impl<S: Stream> Export<S> {
 		}
 
 		if let Poll::Ready(ready) = self.jitter.poll_next(waiter) {
+			let ready = ready?;
 			let (kind, index) = ready.track;
 			return Poll::Ready(Ok(Some(self.encode_frame(kind == 0, index, ready.item)?)));
 		}
@@ -1256,12 +1257,12 @@ fn ex_multitrack_sequence_start(body: &mut BytesMut, tag_type: u8, fourcc: &[u8;
 /// Build a minimal `AV1CodecConfigurationRecord` (av1C) from the catalog AV1
 /// struct, with an empty `configOBUs` (the sequence header is carried in band).
 fn av1c_bytes(av1: &AV1) -> [u8; 4] {
-	let high_bitdepth = av1.bitdepth >= 10;
-	let twelve_bit = av1.bitdepth >= 12;
+	let high_bitdepth = av1.bit_depth >= 10;
+	let twelve_bit = av1.bit_depth >= 12;
 	[
 		0x81, // marker (1) + version (1)
 		((av1.profile & 0x07) << 5) | (av1.level & 0x1f),
-		((av1.tier == 'H') as u8) << 7
+		((av1.tier == hang::catalog::Tier::High) as u8) << 7
 			| (high_bitdepth as u8) << 6
 			| (twelve_bit as u8) << 5
 			| (av1.mono_chrome as u8) << 4

@@ -6,6 +6,7 @@
 		"check": "bun check --no-script"
 	},
 	"dependencies": {
+		"@moq/browser": "workspace:*",
 		"@moq/clock": "workspace:*",
 		"@moq/hang": "workspace:*",
 		"@moq/json": "workspace:*",

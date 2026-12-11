@@ -51,9 +51,12 @@ mod idle_cancel_refetch;
 mod idle_session;
 mod ietf_keys;
 mod implementation;
+mod ingress_timeliness;
 mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
+mod local_view;
+mod max_age_cache;
 mod mesh_sweep;
 mod mesh_withdraw;
 mod min_age_join;
@@ -148,7 +151,7 @@ impl WithMax for moq_net::track::Subscription {
 					None => Start::Oldest,
 				},
 				Start::Live { min, .. } => Start::Live { min, max },
-				Start::Time(time) => Start::Time(time),
+				start => start,
 			};
 		}
 		self

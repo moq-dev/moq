@@ -4,20 +4,14 @@
 	"version": "0.0.1",
 	"description": "Read a MoQ relay's published traffic stats: discover nodes and yield typed frames.",
 	"license": "(MIT OR Apache-2.0)",
-	"repository": {
-		"type": "git",
-		"url": "git+https://github.com/moq-dev/moq.git",
-		"directory": "js/stats"
-	},
+	"private": true,
 	"sideEffects": false,
 	"exports": {
 		".": "./src/index.ts"
 	},
 	"scripts": {
-		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
 		"check": "bun check --no-script",
-		"test": "bun test --only-failures",
-		"release": "bun ../common/release.ts"
+		"test": "bun test --only-failures"
 	},
 	"dependencies": {
 		"@moq/json": "workspace:^",

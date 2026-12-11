@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>", "Brian Medley <bpm@bmedley.org>"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.4.12"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -62,7 +62,7 @@ jni = { workspace = true }
 
 [dev-dependencies]
 # The runtime's manual clock, for a test that owns the runtime: nextest runs each in its own process.
-kio = { workspace = true, features = ["manual"] }
+kio = { path = "../kio", features = ["manual"] }
 moq-shaper = { path = "../moq-shaper" }
 # A peer without MoQ Solicit.
 moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }

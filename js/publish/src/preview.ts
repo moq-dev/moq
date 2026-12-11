@@ -5,7 +5,7 @@ import { Transcode } from "./preview-transcode.ts";
 import { keyframeInterval } from "./video/encoder.ts";
 import type * as Encoder from "./video/index.ts";
 
-export type { Backend } from "@moq/video";
+export type { Backend, Canvas } from "@moq/video";
 
 /**
  * What the canvas preview renders.
@@ -43,7 +43,13 @@ export type RendererProps = Inputs<RendererInput>;
 
 /** Signals the preview derives. */
 export type RendererOutput = {
-	/** Why drawing stopped, or undefined while healthy. See {@link Video.RendererOutput.error}. */
+	/**
+	 * Why drawing stopped, or undefined while healthy. Branch on its `name`:
+	 *
+	 * - `"NotSupportedError"`: `"webgpu"` was requested where WebGPU cannot render a `VideoFrame`.
+	 * - `"InvalidStateError"`: the canvas cannot be drawn to anymore, because the GPU went away with
+	 *   no replacement or the canvas already holds another kind of context. Pass a fresh canvas to recover.
+	 */
 	error: Getter<Error | undefined>;
 };
 

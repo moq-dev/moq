@@ -139,7 +139,7 @@ pub struct MoqQuicConfig {
 	/// Path MTU discovery: probes for the largest packet size the path allows.
 	#[uniffi(default = None)]
 	pub mtu_discovery: Option<bool>,
-	/// The congestion control algorithm, BBR v3 when null.
+	/// The congestion control algorithm, KBR when null.
 	#[uniffi(default = None)]
 	pub congestion_control: Option<Arc<MoqCongestionControl>>,
 	/// Directory, which must exist, to write qlog traces into.
@@ -161,8 +161,15 @@ pub struct MoqCongestionControl(moq_tokio::quic::CongestionControl);
 
 #[uniffi::export]
 impl MoqCongestionControl {
-	/// BBR v3, the default: keeps queues short and the send rate steady enough for an encoder
-	/// to track.
+	/// KBR, the default: BBR v3 that also steps down when a lossless capacity drop builds a
+	/// queue, read from the round trip time.
+	#[uniffi::constructor]
+	pub fn kbr() -> Arc<Self> {
+		Arc::new(Self(moq_tokio::quic::CongestionControl::Kbr))
+	}
+
+	/// BBR v3 without KBR's step-down: keeps queues short and the send rate steady enough for
+	/// an encoder to track.
 	#[uniffi::constructor]
 	pub fn bbr() -> Arc<Self> {
 		Arc::new(Self(moq_tokio::quic::CongestionControl::Bbr))
@@ -192,7 +199,7 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
-		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
+		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0.clone());
 		quic.qlog = config.qlog.map(Into::into);
 		quic.keylog = config
 			.keylog
@@ -405,7 +412,7 @@ impl Client {
 			connect.bind = Some(bind);
 		}
 		connect.version = parse_versions(&config.versions)?;
-		connect.tokens = parse_tokens(config.tokens)?;
+		let tokens = parse_tokens(config.tokens)?;
 		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
@@ -435,7 +442,8 @@ impl Client {
 			.map_err(|err| MoqError::Config {
 				reason: format!("{err}"),
 			})?
-			.with_reconnect(!config.once);
+			.with_reconnect(!config.once)
+			.with_credentials(tokens);
 
 		Ok(Self {
 			client,
@@ -841,6 +849,8 @@ pub enum MoqConnectionPhase {
 		/// The terminal error, or none after a local close.
 		failure: Option<MoqError>,
 	},
+	/// A phase this version of the bindings cannot name yet.
+	Unknown,
 }
 
 /// One coherent connection lifecycle observation.
@@ -862,18 +872,20 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 			revision: state.revision,
 			connects: state.connects,
 			phase: match state.phase {
-				Phase::Connecting { failure: err } => MoqConnectionPhase::Connecting { failure: failure(err) },
+				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
 				Phase::Connected { version, .. } => MoqConnectionPhase::Connected {
 					version: version.to_string(),
 				},
-				Phase::Disconnected { failure: err } => MoqConnectionPhase::Disconnected { failure: failure(err) },
+				Phase::Disconnected { failure: err, .. } => MoqConnectionPhase::Disconnected { failure: failure(err) },
 				Phase::Migrating {
 					version, failure: err, ..
 				} => MoqConnectionPhase::Migrating {
 					version: version.to_string(),
 					failure: failure(err),
 				},
-				Phase::Closed { failure: err } => MoqConnectionPhase::Closed { failure: failure(err) },
+				Phase::Closed { failure: err, .. } => MoqConnectionPhase::Closed { failure: failure(err) },
+				// A phase this binding doesn't know yet reads as nothing serving.
+				_ => MoqConnectionPhase::Disconnected { failure: None },
 			},
 		}
 	}
@@ -1166,7 +1178,7 @@ impl MoqSession {
 
 	/// Request a draining close now; wait for its result with [`closed`](Self::closed).
 	///
-	/// Finish or abort live tracks first. The request survives disposal of this
+	/// Finish or close live tracks first. The request survives disposal of this
 	/// handle or a `closed()` waiter; repeated requests share the same drain.
 	/// `cancel` stays immediate; after it, this drains nothing and `closed()` reports the
 	/// cancel. The name avoids Kotlin's generated `AutoCloseable.close()`, which releases

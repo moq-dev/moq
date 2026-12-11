@@ -805,5 +805,12 @@
 		{ "root": "a\\//b", "signable": false },
 		{ "root": "a\\\\\\//b", "signable": false },
 		{ "root": "\\//a", "signable": false }
-	]
+	],
+	"fields": {
+		"scope": ["get", "publish", "put", "root", "subscribe"],
+		"claims": ["exp", "get", "iat", "iss", "jti", "nbf", "publish", "put", "root", "sub", "subscribe"],
+		"grant": ["expires", "label", "link", "mounts", "peer", "publish", "revalidate", "root", "subscribe", "tier"],
+		"publish": ["exclude_hidden", "path", "rate"],
+		"access": ["path", "rate"]
+	}
 }

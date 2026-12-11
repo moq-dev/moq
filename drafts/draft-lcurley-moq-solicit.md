@@ -25,7 +25,6 @@ informative:
 
 This document defines an extension for MoQ Transport {{moqt}} that lets an endpoint declare that advertisements to it must be solicited with SUBSCRIBE_NAMESPACE.
 An endpoint that declares nothing continues to receive unsolicited PUBLISH_NAMESPACE, matching unextended peers.
-Because sending the option at all identifies a peer that implements this extension, the requirement is enforceable between two supporting endpoints rather than merely advisory.
 
 --- note_Note_to_Readers
 
@@ -67,8 +66,7 @@ A value of 1 means advertisements to the sender MUST be solicited; 0 means unsol
 A receiver MUST treat any non-zero value as 1.
 The two directions are independent.
 
-The option is OPTIONAL, and omitting it asks for the same treatment as 0, except that sending either value identifies the sender as implementing this extension ({{enforcement}}).
-An endpoint that implements this extension and does not require solicitation SHOULD therefore send 0 rather than omit the option.
+The option is OPTIONAL, and omitting it permits unsolicited advertisements as 0 does.
 
 
 # Requiring Solicitation {#announce}
@@ -76,24 +74,15 @@ An endpoint that implements this extension and does not require solicitation SHO
 A peer that implements this extension and receives a declaration of 1 MUST NOT send an unsolicited PUBLISH_NAMESPACE for the remainder of the session; it continues to answer SUBSCRIBE_NAMESPACE with NAMESPACE as usual.
 An endpoint MUST process the peer's SETUP before sending its first unsolicited PUBLISH_NAMESPACE.
 
-An endpoint that did not declare 1 can learn a namespace both unsolicited and in answer to its own SUBSCRIBE_NAMESPACE.
+An endpoint that declared 1 and receives an unsolicited PUBLISH_NAMESPACE anyway processes it as usual.
+
+An endpoint can learn a namespace both unsolicited and in answer to its own SUBSCRIBE_NAMESPACE.
 Both report the same namespace, so the receiver holds one advertisement until both are withdrawn.
-
-
-# Enforcement {#enforcement}
-
-On a version of {{moqt}} with the NAMESPACE message, an endpoint that declared 1 and receives an unsolicited PUBLISH_NAMESPACE:
-
-- MUST close the session with a PROTOCOL_VIOLATION if the sender declared SOLICIT (either 0 or 1);
-- MUST tolerate the message if the sender omitted SOLICIT.
-
-A receiver MUST NOT treat a PUBLISH_NAMESPACE as solicited merely because its namespace falls under a subscribed prefix.
-Versions of {{moqt}} without NAMESPACE are exempt from enforcement.
 
 
 # Security Considerations
 
-A forged SOLICIT option can suppress advertisements or cause a peer's unsolicited advertisements to trigger a PROTOCOL_VIOLATION, both of which require interfering with SETUP and are already mitigated by the transport security {{moqt}} requires.
+A forged SOLICIT option can suppress advertisements, which requires interfering with SETUP and is already mitigated by the transport security {{moqt}} requires.
 
 SOLICIT carries no authorization semantics: an absent or zero value does not grant permission to learn namespaces, and a peer MUST apply the same authorization checks as without this extension.
 The declaration reveals roughly whether an endpoint intends to solicit namespaces; an endpoint that considers this sensitive can omit it.
@@ -114,10 +103,11 @@ A high, distinctive even value is requested to avoid the low ranges reserved by 
 # Appendix A: Changelog
 {:numbered="false"}
 
-## Since draft-lcurley-moq-solicit-00 (in progress)
+## moq-solicit-01
 {:numbered="false"}
 
 - A namespace heard both unsolicited and in answer to SUBSCRIBE_NAMESPACE is one advertisement until both are withdrawn, replacing the advice not to advertise it both ways.
+- Removed Enforcement: a receiver that declared 1 processes an unsolicited PUBLISH_NAMESPACE as usual rather than closing the session.
 
 # Acknowledgments
 {:numbered="false"}

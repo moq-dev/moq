@@ -8,12 +8,12 @@ silently skipped.
 
 ## Plan
 
-`release-shared-ffi.yml` (and `release-go-ffi.yml` and `release-dart-ffi.yml`,
-which share the pattern) groups tag runs as `<workflow>-publish` with the
+`release-shared-ffi.yml` (and `release-go-ffi.yml`,
+which shares the pattern) groups tag runs as `<workflow>-publish` with the
 default single-entry queue, so a third tag pushed while one run is active
 cancels the second's pending run. A cancelled run raises no alert
 (`alert.yml` skips `cancelled`), and the cancelled tag's Go, Kotlin, Swift,
-Dart and C++ packages never publish. Tags have landed hours apart
+and C++ packages never publish. Tags have landed hours apart
 (`moq-ffi-v0.4.4` through `moq-ffi-v0.4.6` within about ten hours), so a slow
 run makes this reachable.
 

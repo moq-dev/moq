@@ -42,8 +42,8 @@ ordered metadata reader.
   ordered reader reports a declared skip as its own item, distinct from a
   dropped group or other gap: today `track::Ordered`'s `Item::Gap` ends both
   with `StreamError::NotFound`, so it does not qualify. That is the
-  declared-skip item [HLS archive VOD](/quest/m3/hls-archive-vod.md) also
-  plans for `track::Ordered`; whichever quest lands first adds it, and the
+  declared-skip item [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md)
+  also plans for `track::Ordered`; whichever quest lands first adds it, and the
   other uses it.
 - Account explicitly for every payload-derived fact `WatchMedia` currently
   decodes so nothing regresses:
@@ -78,5 +78,5 @@ ordered metadata reader.
     parameter sets, VP8, VP9, and AV1, and skip only avc1/hvc1 renditions
     whose size the description fixes.
 
-Public API: an additive ordered metadata reader in `moq-net` and `js/net`, and the declared-skip item unless HLS archive VOD added it first.
+Public API: an additive ordered metadata reader in `moq-net` and `js/net`, and the declared-skip item unless [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) added it first.
 Wire: none beyond metadata subscriptions.

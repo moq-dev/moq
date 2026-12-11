@@ -42,7 +42,7 @@ import.
 
 The restart stays out of the public API (maintainer, 2026-11-16, on
 [moq-dev/moq#8939](https://github.com/moq-dev/moq/pull/8939)): the public
-`ts::Import::decode` fails at a step with `ts::Error::Restarted`, and only
+`ts::Import::decode_at` fails at a step with `ts::Error::Restarted`, and only
 `ts::Republish` sees the restart as a value, through the `pub(super)`
 `Import::decode_or_restart`. Give `Programs` the same shape, not a second one:
 it reads the restart through a private method and follows it itself, never by

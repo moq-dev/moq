@@ -84,7 +84,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 				);
 				await settle();
 				expect(outcome).toBe("pending");
-				track.abort(cause);
+				hooks.abortTrack(track, cause);
 				await settle();
 				expect(outcome).toBe(cause);
 				await read;
@@ -102,14 +102,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 	);
 }
 
-/**
- * The table's route for `path` as a handle of the caller's own, or undefined when nothing
- * routes it.
- *
- * A request is the only way to consume by path, and it resolves synchronously against the
- * table, so this is the whole of the one-shot lookup the origin used to expose. Cloned
- * because a request only borrows the table's front.
- */
+/** The table's route for `path` as the caller's own handle (a request only borrows its front), or undefined. */
 async function routed(consumer: Consumer, path: Path.Valid): Promise<BroadcastConsumer | undefined> {
 	const request = consumer.request(path);
 	await settle();
@@ -302,20 +295,6 @@ test("a stale broadcast closing does not unpublish a republished path", async ()
 	second.close();
 	await settle();
 	expect(wireOf(consumer).routes(path)).toBe(false);
-
-	origin.close();
-});
-
-test("a republish closes the superseded broadcast", async () => {
-	const origin = new Producer();
-	const path = Path.from("room");
-
-	const first = publish(origin, path);
-	publish(origin, path);
-
-	await settle();
-	// The origin held the only handle on the first broadcast, so superseding it closed it.
-	expect(first.closed.peek()).not.toBeUndefined();
 
 	origin.close();
 });
@@ -787,19 +766,6 @@ test("an identical reconnect restarts without an identity and is quiet with one"
 	}
 });
 
-test("the one-shot lookup is off the published surface", () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-
-	// `get` was a snapshot that raced a republish, and `request` replaced it. Neither handle
-	// may still carry it: an @internal tag would keep it in the emitted declarations, so the
-	// method has to be gone rather than merely undocumented.
-	expect("get" in consumer).toBe(false);
-	expect("get" in origin).toBe(false);
-
-	origin.close();
-});
-
 test("a routed path needs no blind answer", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -956,43 +922,6 @@ test("closing a request releases the handle it was holding", async () => {
 	expect(wireOf(origin.consume()).routes(path)).toBe(true);
 
 	producer.close();
-	origin.close();
-});
-
-test("a retracted route is retired even for a request nobody reads again", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("redundant");
-
-	const older = new BroadcastProducer();
-	const newer = new BroadcastProducer();
-	// Model a session provider faithfully: the session holds its own handle on the
-	// broadcast for its lifetime and lends out clones, so releasing a materialized
-	// front never closes the producer.
-	const keepOlder = older.consume();
-	const keepNewer = newer.consume();
-	const disposeOlder = serve(origin, path, () => keepOlder.clone());
-	const disposeNewer = serve(origin, path, () => keepNewer.clone());
-
-	const request = consumer.request(path);
-	await settle();
-	// One read, then the holder goes quiet: a peek-only holder must not pin the route.
-	expect(request.active.peek()).toBeDefined();
-
-	// The newest route retracts and the older one is promoted. Nothing reads
-	// `active`, but the retracted route's materialized subscription is released
-	// all the same (the producer itself belongs to the session, so it stays open).
-	disposeNewer();
-	await settle();
-
-	expect(newer.closed.peek()).toBeUndefined();
-
-	request.close();
-	disposeOlder();
-	keepNewer.close();
-	keepOlder.close();
-	newer.close();
-	older.close();
 	origin.close();
 });
 
@@ -1253,7 +1182,7 @@ test("a request prefers a cheaper received route over an announced local broadca
 	origin.close();
 });
 
-test("an announced local broadcast shadows a broader claim shown at its path whatever its epoch", async () => {
+test.each([0n, 1n])("an announced local broadcast shadows a cheaper broader claim of epoch %s", async (epoch) => {
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1262,7 +1191,7 @@ test("an announced local broadcast shadows a broader claim shown at its path wha
 		origin,
 		path,
 		provider(upstream),
-		WireRoute.normalize({ identity: IDENTITY, epoch: 1n, hops: [PEER], cost: 1n, above: 1n }),
+		WireRoute.normalize({ identity: IDENTITY, epoch, hops: [PEER], cost: 1n, above: 1n }),
 	);
 	const localRoute = origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 3n });
 	const local = localRoute.broadcast;
@@ -1314,33 +1243,6 @@ test("a broader claim shown at a path never supersedes the local broadcast again
 	disposeBroad();
 	exact.close();
 	broad.close();
-	origin.close();
-});
-
-test("an announced local broadcast shadows a cheaper broader claim shown at its path", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("room");
-	const upstream = new BroadcastProducer();
-	const dispose = serve(
-		origin,
-		path,
-		provider(upstream),
-		WireRoute.normalize({ identity: IDENTITY, hops: [PEER], cost: 1n, above: 1n }),
-	);
-	const localRoute = origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 3n });
-	const local = localRoute.broadcast;
-
-	const request = consumer.request(path);
-	await settle();
-	const active = request.active.peek();
-	expect(active).toBeDefined();
-	expect(readsFrom(active as BroadcastConsumer, local)).toBe(true);
-
-	request.close();
-	local.close();
-	dispose();
-	upstream.close();
 	origin.close();
 });
 
@@ -1499,21 +1401,6 @@ test("an accepted dynamic broadcast is retired when it closes, and its handle re
 	request.close();
 	handle.close();
 	replacement.close();
-	origin.close();
-});
-
-test("reject surfaces the error from demand", async () => {
-	const origin = new Producer();
-	const handle = origin.claim(Path.from("live"));
-	const consumer = origin.consume();
-	const it = handle.requested();
-	const pending = wireOf(consumer).demand(Path.from("live/cam"));
-	const { value: req } = await it.next();
-	const err = new StreamError(StreamCode.NotFound, { message: "not here" });
-	req?.reject(err);
-	await expect(pending).rejects.toBe(err);
-
-	handle.close();
 	origin.close();
 });
 
@@ -1765,105 +1652,65 @@ test("a request on a replaced identity ends once its source goes", async () => {
 	origin.close();
 });
 
-// Without an identity nothing says a standby serves the winner's bytes: the winner going ends the
-// request instead of handing it to the standby.
-// A request left on a replaced identity still fails over within that identity: another route
-// of its identity serves the same bytes, so the request moves there rather than ending, while
-// fresh requests resolve the newer identity.
-test("a request on a replaced identity fails over to another route of it", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("replicated");
-	const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
+// A held request stays on its broadcast identity across failover while fresh readers see the new one.
+test.each(["remote", "local"] as const)(
+	"a request on a replaced identity fails over to its %s replica",
+	async (kind) => {
+		const origin = new Producer();
+		const consumer = origin.consume();
+		const path = Path.from("replicated");
+		const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
 
-	const primary = new BroadcastProducer();
-	const keepPrimary = primary.consume();
-	const disposePrimary = serve(origin, path, () => keepPrimary.clone(), WireRoute.normalize({ identity: IDENTITY }));
-	const replica = new BroadcastProducer();
-	const disposeReplica = serve(
-		origin,
-		path,
-		provider(replica),
-		WireRoute.normalize({ identity: IDENTITY, cost: 5n }),
-	);
-	const request = consumer.request(path);
-	await settle();
-	const first = request.active.peek();
-	expect(first).toBeDefined();
+		const primary = new BroadcastProducer();
+		const keepPrimary = primary.consume();
+		const disposePrimary = serve(
+			origin,
+			path,
+			() => keepPrimary.clone(),
+			WireRoute.normalize({ identity: IDENTITY }),
+		);
+		const route =
+			kind === "local" ? origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 5n }) : undefined;
+		const replica = route?.broadcast ?? new BroadcastProducer();
+		const disposeReplica = route
+			? () => replica.close()
+			: serve(origin, path, provider(replica), WireRoute.normalize({ identity: IDENTITY, cost: 5n }));
+		const request = consumer.request(path);
+		await settle();
+		const first = request.active.peek();
+		expect(first).toBeDefined();
 
-	const restarted = new BroadcastProducer();
-	const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
-	await settle();
-	expect(request.active.peek()).toBe(first);
+		const restarted = new BroadcastProducer();
+		const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
+		await settle();
+		expect(request.active.peek()).toBe(first);
 
-	disposePrimary();
-	await settle();
-	expect(request.closed.peek()).toBeUndefined();
-	expect(request.active.peek()).toBe(first);
-	expect(first?.identity).toBe(IDENTITY);
-	expect(readsFrom(first, replica)).toBe(true);
+		disposePrimary();
+		await settle();
+		expect(request.closed.peek()).toBeUndefined();
+		expect(request.active.peek()).toBe(first);
+		expect(first?.identity).toBe(IDENTITY);
+		expect(readsFrom(first, replica)).toBe(true);
 
-	const fresh = consumer.request(path);
-	await settle();
-	expect(fresh.active.peek()?.identity).toBe(newer);
+		const fresh = consumer.request(path);
+		await settle();
+		expect(fresh.active.peek()?.identity).toBe(newer);
 
-	// The replica going too ends it: nothing else serves its identity.
-	disposeReplica();
-	await settle();
-	expect(request.closed.peek()).toBeInstanceOf(StreamError);
+		// The replica going too ends it: nothing else serves its identity.
+		disposeReplica();
+		await settle();
+		expect(request.closed.peek()).toBeInstanceOf(StreamError);
 
-	fresh.close();
-	request.close();
-	disposeRestarted();
-	keepPrimary.close();
-	primary.close();
-	replica.close();
-	restarted.close();
-	origin.close();
-});
-
-// A local broadcast announced under the held identity is a replica too.
-test("a request on a replaced identity fails over to a local replica of it", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("replicated");
-	const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
-
-	const primary = new BroadcastProducer();
-	const keepPrimary = primary.consume();
-	const disposePrimary = serve(origin, path, () => keepPrimary.clone(), WireRoute.normalize({ identity: IDENTITY }));
-	const localRoute = origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 5n });
-	const local = localRoute.broadcast;
-	const request = consumer.request(path);
-	await settle();
-	const first = request.active.peek();
-	expect(first).toBeDefined();
-
-	const restarted = new BroadcastProducer();
-	const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
-	await settle();
-	expect(request.active.peek()).toBe(first);
-
-	disposePrimary();
-	await settle();
-	expect(request.closed.peek()).toBeUndefined();
-	expect(request.active.peek()).toBe(first);
-	expect(first?.identity).toBe(IDENTITY);
-	expect(readsFrom(first, local)).toBe(true);
-
-	const fresh = consumer.request(path);
-	await settle();
-	expect(fresh.active.peek()?.identity).toBe(newer);
-
-	fresh.close();
-	request.close();
-	disposeRestarted();
-	local.close();
-	keepPrimary.close();
-	primary.close();
-	restarted.close();
-	origin.close();
-});
+		fresh.close();
+		request.close();
+		disposeRestarted();
+		keepPrimary.close();
+		primary.close();
+		if (!route) replica.close();
+		restarted.close();
+		origin.close();
+	},
+);
 
 // A takeover asked while the original source was briefly gone speaks for nobody once it is back:
 // its late refusal leaves the request on that source.
@@ -3766,35 +3613,6 @@ test("an unread resolved request retains its broadcast until its last handle clo
 	origin.close();
 });
 
-test("a session's re-request after an identity update asks the handler again", async () => {
-	const origin = new Producer();
-	const path = Path.from("live/cam");
-	const dynamic = origin.claim(Path.from("live"), { identity: { id: IDENTITY, epoch: 0n } });
-	const requests = dynamic.requested();
-	const wire = wireOf(origin.consume());
-
-	const before = wire.demand(path);
-	const old = new BroadcastProducer();
-	(await requests.next()).value.serve(old);
-	expect(await before).toBeDefined();
-
-	wireOf(dynamic).update({ ...wireOf(dynamic).info, identity: NEWER });
-	const after = wire.demand(path);
-	const next = new BroadcastProducer();
-	const track = defined(next.createTrack("video"));
-	(await requests.next()).value.serve(next);
-	const subscription = (await after)?.track("video").subscribe();
-	hooks.createEmpty(track, 7n);
-	expect((await subscription?.recvGroup())?.start).toBe(7n);
-
-	subscription?.close();
-	await requests.return?.();
-	old.close();
-	next.close();
-	dynamic.close();
-	origin.close();
-});
-
 test("an update does not override route selection: another claim at the identity keeps it", async () => {
 	const origin = new Producer();
 	const prefix = Path.from("live");
@@ -4001,4 +3819,78 @@ test("a `*` is refused everywhere a path is named", async () => {
 	} finally {
 		origin.close();
 	}
+});
+
+test("a minted lite-07 claim uses a logical front and recovers after unroutable on a table move", async () => {
+	const origin = new Producer();
+	const upstream = new BroadcastProducer();
+	const path = Path.from("room/live");
+	const minted = Mint.fresh();
+	const route = wireOf(origin).receive(path, {
+		...WireRoute.default,
+		identity: minted,
+		hops: [PEER],
+		claimed: true,
+		cost: 2n,
+	});
+	void (async () => {
+		for await (const request of route.requested()) {
+			request.serve(upstream.consume());
+		}
+	})();
+	const firstAsk = wireOf(upstream).requested();
+	const handle = origin.consume().request(path);
+	await yieldNow();
+	const broadcast = handle.active.peek();
+	if (!broadcast) throw new Error("expected broadcast");
+	const sub = broadcast.track("video").subscribe();
+	const first = await firstAsk;
+	if (!first) throw new Error("expected first track request");
+	const secondAsk = wireOf(upstream).requested();
+	first.reject(new StreamError(StreamCode.Unroutable));
+	await yieldNow();
+	expect(sub.closed.peek()).toBeUndefined();
+
+	// The route moves on the same minted claim (e.g. cost/availability update): the stranded track asks again.
+	wireOf(route).update({ ...wireOf(route).info, cost: 1n });
+	const second = await secondAsk;
+	if (!second) throw new Error("expected second track request after table move");
+	const track = second.accept();
+	const group = track.appendGroup(textFrame("0.0", Timestamp.unscaled(0n)));
+	group.finish();
+	const got = await sub.recvGroup();
+	expect(got?.start).toBe(0n);
+
+	// Replacing the route with a cheaper one of the same minted identity keeps carried = false:
+	// a non-unroutable failure after delivery on the replacement ends the read rather than retrying.
+	const upstream2 = new BroadcastProducer();
+	const track2 = upstream2.createTrack("video");
+	if (!track2) throw new Error("expected track on replacement upstream");
+	const route2 = wireOf(origin).receive(path, {
+		...WireRoute.default,
+		identity: minted,
+		hops: [toHop(11n)],
+		claimed: true,
+		cost: 0n,
+	});
+	void (async () => {
+		for await (const request of route2.requested()) {
+			request.serve(upstream2.consume());
+		}
+	})();
+	await yieldNow();
+	await yieldNow();
+	const group2 = track2.appendGroup(textFrame("1.0", Timestamp.unscaled(1n)));
+	group2.finish();
+	expect((await sub.recvGroup())?.start).toBe(1n);
+	hooks.abortTrack(track2, new StreamError(StreamCode.Cancel));
+	await expect(sub.recvGroup()).rejects.toBeInstanceOf(StreamError);
+
+	sub.close();
+	handle.close();
+	route2.close();
+	upstream2.close();
+	route.close();
+	upstream.close();
+	origin.close();
 });

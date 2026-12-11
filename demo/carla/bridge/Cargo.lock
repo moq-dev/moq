@@ -19,9 +19,9 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "ash"
@@ -109,9 +109,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.3"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -394,9 +394,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "flate2"
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.21.11"
+version = "0.22.0"
 dependencies = [
  "bytes",
  "derive_more",
@@ -553,15 +553,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash",
-]
-
-[[package]]
-name = "hashlink"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
-dependencies = [
- "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -870,19 +861,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "kixel-net"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "bytes",
+ "kio",
+ "rand",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kodecs-h264"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb5d21350b4af052402f1d256dafe582fae3fdc39d4be8e25c74a170cb979011"
+checksum = "578d54892f0d0edb849c35a72fd16b55eede915f9342bbb643805046b807d7c5"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.2"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03c996d6abd2e2db9545befc34487af885ec91f379fc06a5d9247319b425f736"
+checksum = "d4bf844f19d6a6b2c7590afcdc9e0a603ab9721c5883dde0e4c2809fe827488e"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -890,9 +893,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.1.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f2b264a5daf7e17d86d977a427e0325e47cbc1bd0e733e7e6930bac51857a6f"
+checksum = "1835950e567f16308226664e785805ea74f3d53bc541bee3106d9a83ca2b2d74"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -982,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.5.8"
+version = "0.22.0"
 dependencies = [
  "bytes",
  "kio",
@@ -995,17 +998,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-loc"
-version = "0.2.19"
-dependencies = [
- "bytes",
- "moq-net",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "moq-msf"
-version = "0.5.1"
+version = "0.22.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1014,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.10.11"
+version = "0.22.0"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1027,7 +1021,6 @@ dependencies = [
  "kodecs-h265",
  "memchr",
  "moq-json",
- "moq-loc",
  "moq-msf",
  "moq-net",
  "mp4-atom",
@@ -1047,15 +1040,15 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.3.10"
+version = "0.22.0"
 dependencies = [
  "arrayvec",
  "bytes",
  "flate2",
  "futures",
  "hashbrown 0.17.2",
- "hashlink",
  "kio",
+ "kixel-net",
  "num_enum",
  "rand",
  "rangemap",
@@ -1068,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.1.10"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "ash",

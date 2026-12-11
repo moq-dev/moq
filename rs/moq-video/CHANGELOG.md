@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The VideoToolbox decoder returns pictures in presentation order. It used to return them in decode order, so a stream with B-frames played out of order on macOS and iOS. VideoToolbox hands each picture back as it decodes, so the backend now holds pictures as deep as the SPS lets the stream reorder (none for a stream that cannot), releases them by timestamp, and returns the rest at a flush. A catalog `reorder` bounds that depth, which keeps VideoToolbox's own H.264 (whose SPS declares no depth, inferring the whole buffer) from being held back. It refuses an unscaled timestamp, which has no time to order by.
+- On macOS and iOS, `decode::Sink` and `encode::Sink` run the codec on their own thread, as on other platforms, so several VideoToolbox decodes or encodes no longer starve the executor that drives them ([#10335](https://github.com/moq-dev/moq/issues/10335)). The executor's share of a 1080p60 picture fell from 72-555 µs to 17-37 µs on an M4. Dropping a `decode::Sink` there returns at once, and the codec tears down on its own thread. Dropping an `encode::Sink` still waits for its teardown, so an encoder-session budget stays exact. Apple sinks now refuse every call after a cancelled one, as other platforms already did.
+
+### Added
+
+- `encode::Config::frame_drops` decides whether rate control may drop a frame to hold the cap: `FrameDrops::Allowed` (the default) keeps each backend's behavior, and `FrameDrops::Never` codes every frame, letting the stream run over the cap while a scene needs more than the cap at the coarsest quantizer `Config::qp` allows. `Never` is a guarantee: openh264 turns its frame skipping off, VideoToolbox keeps its average bitrate and leaves off the data-rate limit it drops frames to hold (measured rather than documented, and it keeps any `Qp::max` ceiling, which an M5 Pro never dropped a frame under), V4L2 disables the driver's frame-skip mode, and VA-API and NVENC never drop. A backend that cannot confirm it refuses to open: Media Foundation and MediaCodec always, and V4L2 on a driver without a frame-skip control. `Backend::Auto` then falls past it (to openh264 on Android), `Backend::Hardware` fails when no hardware confirms, and a named backend fails with the reason. `encode::Applied::frame_drops` reports what the backend rules out, `Never` from VA-API and NVENC whatever was asked.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-video-v0.1.25...moq-video-v0.22.0) - 2026-12-06
+
+### Added
+
+- `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
+
+### Fixed
+
 - The openh264 decoder outputs a Main or High H.264 picture as soon as it decodes when the SPS rules reordering out (picture order count type 2, or a VUI `max_num_reorder_frames` of 0). openh264 used to hold each such picture until the next access unit arrived, a frame interval of decode latency (50 ms at 20 fps) for streams from hardware encoders such as VA-API.
 - The VA-API backend no longer holds every H.264 picture until the next access unit arrives: a stream without B-frames comes out as it decodes, which took a frame interval off decode latency (100 ms at 10 fps).
 - NVIDIA transcodes no longer serialize the whole GPU: NVDEC skips the multi-millisecond decoder-caps query when a flush's new parser keeps the decoder, decoded frames reuse pooled device memory instead of a `cuMemAlloc` and `cuMemFree` each, and each NVENC session scales CUDA frames into one input it registers once and reuses one output bitstream, where it used to allocate, register, and free all of them per frame.
@@ -43,6 +58,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] `capture::Config::cursor` is a `capture::Cursor` (`Drawn`, the default, or `Hidden`) instead of a bool, and `capture::Mode` is `#[non_exhaustive]`.
 - The Media Foundation encoder runs peak-constrained VBR with the bitrate as its peak where the hardware MFT lists that mode, and CBR at the bitrate otherwise, with a quantizer floor and a three-frame buffer where the MFT supports them, so a calm scene can spend less than the cap. `Applied::controls` reports which it got, and a rate change the MFT refuses is an error.
 - Reads H.264 with kodecs-h264 0.3, now MIT OR Apache-2.0, and drives VA-API with kodecs-vaapi 0.3. The VA-API H.264 decoder refuses the slices of a sequence outside progressive 8-bit 4:2:0, or beyond its level's limits, and resumes at a sequence it decodes, and a malformed NAL unit fails its access unit instead of ending it early. The VA-API encoder's rate controller picks quantizers from 24 to 51 unless `Config::qp` moves them. The VA-API H.264 encoder refuses a frame outside the driver's size limits by name, and picks a higher level for a frame too wide or tall for the one its area fits.
+
+## [0.1.25](https://github.com/moq-dev/moq/compare/moq-video-v0.1.24...moq-video-v0.1.25) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-nvenc, moq-v4l
+
+## [0.1.24](https://github.com/moq-dev/moq/compare/moq-video-v0.1.23...moq-video-v0.1.24) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.23](https://github.com/moq-dev/moq/compare/moq-video-v0.1.22...moq-video-v0.1.23) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.22](https://github.com/moq-dev/moq/compare/moq-video-v0.1.21...moq-video-v0.1.22) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.21](https://github.com/moq-dev/moq/compare/moq-video-v0.1.20...moq-video-v0.1.21) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.20](https://github.com/moq-dev/moq/compare/moq-video-v0.1.19...moq-video-v0.1.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.19](https://github.com/moq-dev/moq/compare/moq-video-v0.1.18...moq-video-v0.1.19) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.18](https://github.com/moq-dev/moq/compare/moq-video-v0.1.17...moq-video-v0.1.18) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.17](https://github.com/moq-dev/moq/compare/moq-video-v0.1.16...moq-video-v0.1.17) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.16](https://github.com/moq-dev/moq/compare/moq-video-v0.1.15...moq-video-v0.1.16) - 2026-10-22
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.15](https://github.com/moq-dev/moq/compare/moq-video-v0.1.14...moq-video-v0.1.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.14](https://github.com/moq-dev/moq/compare/moq-video-v0.1.13...moq-video-v0.1.14) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.13](https://github.com/moq-dev/moq/compare/moq-video-v0.1.12...moq-video-v0.1.13) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.12](https://github.com/moq-dev/moq/compare/moq-video-v0.1.11...moq-video-v0.1.12) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.11](https://github.com/moq-dev/moq/compare/moq-video-v0.1.10...moq-video-v0.1.11) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
 
 ## [0.1.10](https://github.com/moq-dev/moq/compare/moq-video-v0.1.9...moq-video-v0.1.10) - 2026-10-05
 

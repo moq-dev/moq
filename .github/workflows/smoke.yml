@@ -445,6 +445,10 @@ jobs:
       contents: read
     # Both projects are built from Git HEAD; the six runtime checks are quick.
     timeout-minutes: 45
+    env:
+      # The fresh temp checkouts never reuse rustc's incremental state, which
+      # mbx 2.0 would otherwise pack into every cached workspace crate.
+      MBX_SHARED_INCREMENTAL: "false"
 
     steps:
       - name: Checkout
@@ -462,7 +466,6 @@ jobs:
       # does). `--status` exits non-zero when there is no shim.
       - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         with:
-          version: 1.31.0
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-
@@ -489,6 +492,10 @@ jobs:
     # The published client image and moq-dev relay both follow Git HEAD. Building
     # the Rust relay is the long pole; the protocol cases are bounded and quick.
     timeout-minutes: 45
+    env:
+      # The fresh temp checkouts never reuse rustc's incremental state, which
+      # mbx 2.0 would otherwise pack into every cached workspace crate.
+      MBX_SHARED_INCREMENTAL: "false"
 
     steps:
       - name: Checkout
@@ -506,7 +513,6 @@ jobs:
       # does). `--status` exits non-zero when there is no shim.
       - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         with:
-          version: 1.31.0
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-

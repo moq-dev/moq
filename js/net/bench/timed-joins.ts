@@ -27,7 +27,7 @@ let checksum = 0n;
 type Setup = { producer: Producer; subscriber: Subscriber; close(): void };
 
 function direct(): Setup {
-	const producer = new Producer("video").accept(info);
+	const producer = new Producer("video", info);
 	const subscriber = producer.subscribe({ ranges: [{}] });
 	return { producer, subscriber, close: () => producer.close() };
 }

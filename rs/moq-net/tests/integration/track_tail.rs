@@ -319,7 +319,7 @@ async fn draft18_a_join_reaching_a_finished_track_keeps_its_head() {
 		let mut sub = remote
 			.track("video")
 			.unwrap()
-			.subscribe(moq_net::track::Subscription::default().with_ranges([support::keys(0..)]))
+			.subscribe(moq_net::track::Subscription::default())
 			.await
 			.expect("subscribe");
 		let mut frames = Vec::new();

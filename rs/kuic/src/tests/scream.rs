@@ -4,9 +4,9 @@
 //!
 //! The sim models each preset's rates, steps, delay, in-order jitter and timed queue, and the
 //! bursty preset's batches as scheduler grants, as kuic's `tests::realtime` replicas do.
-//! `rs/moq-tokio/tests/integration/scream.rs` runs the presets themselves over real sockets. The merge gate runs one preset and the probe's recovery
-//! on one seed; the `#[ignore]`d [`compare`] table runs nightly with `just rs quic-sim`, beside
-//! BBR3 on the same media for reference.
+//! The merge gate runs one preset and the probe's recovery on one seed; the `#[ignore]`d
+//! [`compare`] table runs nightly with `just rs quic-sim`, beside BBR3 on the same media for
+//! reference.
 
 use std::collections::HashMap;
 
@@ -172,6 +172,8 @@ fn run(scenario: &Scenario) -> Outcome {
 	let mut config = client_config();
 	config.transport.congestion = scenario.controller.clone();
 	config.transport.receive_timestamps = NonZeroU32::new(TIMESTAMPS);
+	// Multipath refuses a client's receive timestamps until per-path ones land
+	one_path(&mut config.transport);
 	let (client_ch, server_ch) = pair.connect_with(config);
 
 	let (_, first) = path.rates[0];

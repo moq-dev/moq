@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// `publish` and `subscribe`, spelled as [`Claims`] are.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Scope>", into = "crate::wire::Scope")]
+#[non_exhaustive]
 pub struct Scope {
 	/// The root for the publish/subscribe prefixes below.
 	pub root: String,
@@ -29,6 +30,15 @@ pub struct Scope {
 }
 
 impl Scope {
+	/// A scope granting `publish` and `subscribe` beneath `root`.
+	pub fn new(root: impl Into<String>, publish: impl Into<Prefixes>, subscribe: impl Into<Prefixes>) -> Self {
+		Self {
+			root: root.into(),
+			publish: publish.into(),
+			subscribe: subscribe.into(),
+		}
+	}
+
 	/// Returns an error when the scope permits nothing, making the key unusable, or names
 	/// a malformed root. [`Key::with_scope`](crate::Key::with_scope) also refuses a root
 	/// [`Key::sign`](crate::Key::sign) would.
@@ -71,6 +81,7 @@ impl Scope {
 /// everything beneath it. The reference server's policy holds its anonymous and mTLS
 /// rules as this pair too, authorized at `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Permissions {
 	/// Prefixes the holder may subscribe to, relative to the authorized path.
 	pub subscribe: Prefixes,
@@ -494,8 +505,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_claims_validation_success() {
+	#[kio::test]
+	async fn test_claims_validation_success() {
 		let claims = create_test_claims();
 		assert!(claims.validate().is_ok());
 	}
@@ -539,8 +550,8 @@ mod tests {
 		assert!(claims.validate().is_ok());
 	}
 
-	#[test]
-	fn test_claims_serde() {
+	#[kio::test]
+	async fn test_claims_serde() {
 		let claims = create_test_claims();
 		let json = serde_json::to_string(&claims).unwrap();
 		let deserialized: Claims = serde_json::from_str(&json).unwrap();

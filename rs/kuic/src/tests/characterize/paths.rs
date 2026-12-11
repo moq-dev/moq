@@ -21,6 +21,10 @@ impl crypto::ClientConfig for Limited {
 		let inner = self.0.clone().start_session(version, server_name, params)?;
 		Ok(Box::new(LimitedSession(inner)))
 	}
+
+	fn multipath(&self) -> bool {
+		self.0.multipath()
+	}
 }
 
 struct LimitedSession(Box<dyn crypto::Session>);
@@ -28,11 +32,17 @@ struct LimitedSession(Box<dyn crypto::Session>);
 struct LimitedKey(Box<dyn crypto::PacketKey>);
 
 impl crypto::PacketKey for LimitedKey {
-	fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-		self.0.encrypt(packet, buf, header_len)
+	fn encrypt(&self, path: crate::path::Id, packet: u64, buf: &mut [u8], header_len: usize) {
+		self.0.encrypt(path, packet, buf, header_len)
 	}
-	fn decrypt(&self, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), crypto::CryptoError> {
-		self.0.decrypt(packet, header, payload)
+	fn decrypt(
+		&self,
+		path: crate::path::Id,
+		packet: u64,
+		header: &[u8],
+		payload: &mut BytesMut,
+	) -> Result<(), crypto::CryptoError> {
+		self.0.decrypt(path, packet, header, payload)
 	}
 	fn tag_len(&self) -> usize {
 		self.0.tag_len()
@@ -72,8 +82,8 @@ impl crypto::Session for LimitedSession {
 	fn is_handshaking(&self) -> bool {
 		self.0.is_handshaking()
 	}
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-		self.0.read_handshake(buf)
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+		self.0.read_handshake(space, buf)
 	}
 	fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
 		self.0.transport_parameters()
@@ -454,7 +464,11 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu_discovery = false));
+	// Multipath refuses the client's zero-length CIDs
+	let (client_ch, server_ch) = pair.connect_with(client_with(|t| {
+		t.mtu_discovery = false;
+		one_path(t);
+	}));
 	pair.drive();
 	let client = pair.client.addr;
 

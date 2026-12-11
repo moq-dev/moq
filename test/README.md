@@ -19,11 +19,12 @@ questions to a harness. For builds and CI selection, see the
 | [ts](ts/README.md) | `just test ts` | the subscriber's `export ts` output is IRD-compliant |
 | [native-play](native-play/README.md) | `just test native-play` | the shipped headless player follows overlapping publishers and fallback through decoded PCM on a private Linux null audio device |
 | [audio-quality](audio-quality/README.md) | `just test audio-quality` | browser and native audio playout stay within budget over an impaired path |
+| [video-quality](video-quality/README.md) | `just test video-quality` | each encoder backend's and transcode rung's VMAF stays above its floor, and no GoP boundary pops past its ceiling |
 | [drain](drain/README.md) | `just test drain` | a JS viewer migrates off a draining relay without a dropped group |
 | [steady](steady/README.md) | `just test steady` | the TS passthrough chain's import, relay, and export stop growing their allocated heap after warm-up on one steady broadcast |
 | [stream-credit](stream-credit/README.md) | `just test stream-credit` | a browser tab reads 300 live tracks past its ~100-stream WebTransport cap, the highest priority first, and nothing hangs |
 | qmux | `just test qmux` | `@moq/qmux`, as client and as server, interoperates with the Rust qmux 0.6.3 release on every QMux draft |
-| vr | `just test vr` | a VR180 left-right MP4 with ambisonic Opus keeps its catalog projection, stereo, and layout through import and a relay, and `demo/vr` lays out each eye and turns the sound field with the head |
+| cc608 | `just test cc608` | a generated CEA-608 fixture imported as fMP4, unwrapped and CMAF passthrough, lists a `cea608` CC1 caption track in its hang catalog (with `channel`) and its MSF catalog (without), and `<moq-watch>` selecting it over moq-lite-07 draws each caption word for word while its pictures play, a roll-up row staying up through a pause with no gap reported, reading either catalog |
 | video | `just test video` | the `@moq/video` renderer paints through WebGPU and falls back to Canvas2D after losing the GPU |
 | [json-properties](json-properties.md) | `just test json-properties` | both Snapshot codecs reconstruct, and both Window codecs emit the exact events for, random JSON sequences with replayable seeds |
 

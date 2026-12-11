@@ -17,7 +17,7 @@ test("a closed effect never calls new subscribers", async () => {
 	const signal = new Signal(1);
 	let calls = 0;
 	effect.close();
-	effect.subscribe(signal, () => calls++);
+	effect.watch(signal, () => calls++);
 	signal.set(2);
 	await settle();
 	expect(calls).toBe(0);
@@ -559,6 +559,23 @@ describe("Effect", () => {
 
 		parent.close();
 		expect(log.sort()).toEqual(["a", "b"]);
+	});
+
+	test("event types the listener from the target's on<type> handler", async () => {
+		class Pinger extends EventTarget {
+			onping: ((event: Event & { count: number }) => void) | null = null;
+		}
+		const target = new Pinger();
+		const counts: number[] = [];
+		const effect = new Effect((e) => {
+			e.event(target, "ping", (event) => counts.push(event.count));
+			// A type without a handler falls back to the generic listener's Event.
+			e.event(target, "pong", (event) => event satisfies Event);
+		});
+		await settle();
+		target.dispatchEvent(Object.assign(new Event("ping"), { count: 7 }));
+		expect(counts).toEqual([7]);
+		effect.close();
 	});
 
 	test("event-only effects do not warn and remove listeners on close", async () => {
@@ -1129,7 +1146,7 @@ describe("Effect", () => {
 				await gate.promise;
 				aborted = e.abort.aborted;
 				e.event(target, "ping", () => events++);
-				await e.race();
+				await e.race([]);
 				cancelled = true;
 			});
 		});
@@ -1283,6 +1300,143 @@ describe("Effect", () => {
 			effect.close();
 			installed.close();
 		}
+	});
+
+	describe("self-rearming frame and timer loops", () => {
+		// A fake frame clock: rAF queues, `step` runs what is queued, cancel drops it.
+		function fakeFrames() {
+			const queue = new Map<number, (now: number) => void>();
+			const cancelled: number[] = [];
+			let id = 0;
+			const frames = globalThis as unknown as Record<string, unknown>;
+			const saved = { raf: frames.requestAnimationFrame, caf: frames.cancelAnimationFrame };
+			frames.requestAnimationFrame = (fn: (now: number) => void) => {
+				queue.set(++id, fn);
+				return id;
+			};
+			frames.cancelAnimationFrame = (handle: number) => {
+				cancelled.push(handle);
+				queue.delete(handle);
+			};
+			return {
+				queue,
+				cancelled,
+				step() {
+					const due = [...queue];
+					queue.clear();
+					for (const [, fn] of due) fn(0);
+				},
+				restore() {
+					// Bun has no frame API, so put back absence rather than an undefined property.
+					for (const [key, value] of [
+						["requestAnimationFrame", saved.raf],
+						["cancelAnimationFrame", saved.caf],
+					] as const) {
+						if (value === undefined) delete frames[key];
+						else frames[key] = value;
+					}
+				},
+			};
+		}
+
+		// The cleanup list is private, so measure what it retains: a leaked entry per frame is a
+		// closure of 100+ bytes, so the leak is several MB at this many frames against ~10 KB without.
+		const FRAMES = 50_000;
+		const LEAK_BUDGET = 1024 * 1024;
+		const heap = () => {
+			Bun.gc(true);
+			return process.memoryUsage().heapUsed;
+		};
+
+		test("animate retains no cleanup per fired frame", () => {
+			const frames = fakeFrames();
+			const effect = new Effect();
+			try {
+				let remaining = FRAMES;
+				const tick = () => {
+					if (--remaining > 0) effect.animate(tick);
+				};
+				effect.animate(tick);
+
+				// Warm up so lazy allocations don't count against the budget.
+				for (let i = 0; i < 1_000; i++) frames.step();
+				const before = heap();
+				while (remaining > 0) frames.step();
+				const grown = heap() - before;
+
+				expect(grown).toBeLessThan(LEAK_BUDGET);
+			} finally {
+				effect.close();
+				frames.restore();
+			}
+		});
+
+		test("timer retains no cleanup per fired timeout", async () => {
+			const clock = new Manual();
+			const installed = clock.install();
+			const effect = new Effect();
+			try {
+				let remaining = FRAMES;
+				const tick = () => {
+					if (--remaining > 0) effect.timer(tick, Duration.millis(1));
+				};
+				effect.timer(tick, Duration.millis(1));
+
+				for (let i = 0; i < 200; i++) await clock.advance(Duration.millis(1));
+				const before = heap();
+				while (remaining > 0) await clock.advance(Duration.millis(1));
+				const grown = heap() - before;
+
+				expect(grown).toBeLessThan(LEAK_BUDGET);
+			} finally {
+				effect.close();
+				installed.close();
+			}
+		});
+
+		test("closing cancels only the pending frame, never a fired one", () => {
+			const frames = fakeFrames();
+			const effect = new Effect();
+			try {
+				let ticks = 0;
+				const tick = () => {
+					ticks++;
+					effect.animate(tick);
+				};
+				effect.animate(tick);
+				frames.step();
+				frames.step();
+				expect(ticks).toBe(2);
+				expect(frames.cancelled).toEqual([]);
+
+				effect.close();
+				expect(frames.cancelled).toEqual([3]);
+				frames.step();
+				expect(ticks).toBe(2);
+			} finally {
+				effect.close();
+				frames.restore();
+			}
+		});
+
+		test("closing cancels a pending timer", async () => {
+			const clock = new Manual();
+			const installed = clock.install();
+			const effect = new Effect();
+			try {
+				let ticks = 0;
+				effect.timer(() => ticks++, Duration.millis(5));
+				await clock.advance(Duration.millis(5));
+				expect(ticks).toBe(1);
+
+				effect.timer(() => ticks++, Duration.millis(5));
+				effect.close();
+				await clock.advance(Duration.millis(10));
+				expect(ticks).toBe(1);
+			} finally {
+				installed.close();
+			}
+		});
 	});
 });
 
@@ -1475,6 +1629,14 @@ describe("effect.computed", () => {
 });
 
 describe("Once", () => {
+	test("rejects undefined, its pending sentinel, as a value type", () => {
+		// @ts-expect-error undefined would read as still pending
+		new Once<undefined>();
+		// @ts-expect-error neither can a union that includes it
+		new Once<number | undefined>();
+		new Once<null>().set(null);
+	});
+
 	test("awaits the settled value, immediately if already settled", async () => {
 		const { Once } = await import("./index.ts");
 		const once = new Once<string>();
@@ -1515,7 +1677,9 @@ describe("Once", () => {
 });
 
 // A GetPromise over a Once that counts the listeners currently attached to it.
-function counted<T>(once = new Once<T>()): GetPromise<T> & { listeners: number; once: Once<T> } {
+function counted<T extends NonNullable<unknown> | null>(
+	once = new Once<T>(),
+): GetPromise<T> & { listeners: number; once: Once<T> } {
 	const wrapper = {
 		once,
 		listeners: 0,
@@ -1641,7 +1805,7 @@ describe("race", () => {
 describe("effect.race", () => {
 	test("resolves with the value while the run is live", async () => {
 		const effect = new Effect();
-		expect(await effect.race(Promise.resolve(5))).toBe(5);
+		expect(await effect.race([Promise.resolve(5)])).toBe(5);
 		effect.close();
 	});
 
@@ -1649,7 +1813,7 @@ describe("effect.race", () => {
 		const trigger = new Signal(0);
 		let result: Promise<unknown> | undefined;
 		const effect = new Effect((effect) => {
-			if (effect.get(trigger) === 0) result = effect.race(new Promise(() => {}));
+			if (effect.get(trigger) === 0) result = effect.race([new Promise(() => {})]);
 		});
 		await settle();
 		trigger.set(1);
@@ -1657,12 +1821,23 @@ describe("effect.race", () => {
 		effect.close();
 	});
 
+	test("takes an array, like the free race and Promise.race", async () => {
+		const effect = new Effect();
+		const promise = Promise.resolve(1);
+		// @ts-expect-error a bare promise would otherwise resolve to itself, never awaited
+		void effect.race(promise).catch(() => {});
+		// @ts-expect-error variadic values are not accepted either
+		void effect.race(promise, promise).catch(() => {});
+		expect(await effect.race([promise])).toBe(1);
+		effect.close();
+	});
+
 	test("resolves undefined on close, and at once after it", async () => {
 		const effect = new Effect();
-		const result = effect.race(new Promise(() => {}));
+		const result = effect.race([new Promise(() => {})]);
 		effect.close();
 		expect(await result).toBeUndefined();
-		expect(await effect.race(Promise.resolve(1))).toBeUndefined();
+		expect(await effect.race([Promise.resolve(1)])).toBeUndefined();
 	});
 
 	test("many races leave neither teardown nor the value with a listener", async () => {
@@ -1672,13 +1847,13 @@ describe("effect.race", () => {
 			const closed = counted<Error | null>();
 			const effect = new Effect();
 			for (let i = 0; i < 1000; i++) {
-				expect(await effect.race(Promise.resolve(i), closed)).toBe(i);
+				expect(await effect.race([Promise.resolve(i), closed])).toBe(i);
 			}
 			expect(closed.listeners).toBe(0);
 			expect(added.mock.calls.length).toBe(removed.mock.calls.length);
 
 			// A teardown that wins releases the value's listener too.
-			const pending = effect.race(closed);
+			const pending = effect.race([closed]);
 			expect(closed.listeners).toBe(1);
 			effect.close();
 			expect(await pending).toBeUndefined();
@@ -1805,7 +1980,7 @@ describe("Signal.race", () => {
 	test("effect teardown releases every source", async () => {
 		const effect = new Effect();
 		const source = counted<number>();
-		const pending = effect.race(Signal.race(source));
+		const pending = effect.race([Signal.race(source)]);
 		expect(source.listeners).toBe(1);
 		effect.close();
 		expect(await pending).toBeUndefined();

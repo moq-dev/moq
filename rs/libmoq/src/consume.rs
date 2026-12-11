@@ -129,14 +129,14 @@ pub struct Rendition<C> {
 }
 
 impl<C: hang::catalog::Reference> Rendition<C> {
-	/// The broadcast serving the rendition, honoring its reference like
-	/// [`moq_consume_video`](crate::moq_consume_video) does. Awaited inside the decode task.
-	pub(crate) async fn resolve(
+	/// The binding serving the rendition, honoring its reference like
+	/// [`moq_consume_video`](crate::moq_consume_video) does.
+	pub(crate) fn resolve(
 		broadcast: moq_net::broadcast::Consumer,
 		origin: Option<crate::origin::Consumer>,
 		config: &C,
-	) -> Result<moq_net::broadcast::Consumer, Error> {
-		resolve(broadcast, origin, config.broadcast().cloned()).await
+	) -> Result<moq_mux::Binding, Error> {
+		resolve(broadcast, origin, config.broadcast().cloned())
 	}
 }
 
@@ -152,26 +152,25 @@ struct ConsumeBroadcast {
 	origin: Option<crate::origin::Consumer>,
 }
 
-/// The broadcast serving a rendition, honoring its catalog `broadcast` reference.
+/// The binding serving a rendition, honoring its catalog `broadcast` reference.
 ///
 /// An absent or empty reference names the catalog's own broadcast; anything else resolves
 /// against that broadcast's path through the origin, which deduplicates the subscription the
-/// catalog itself already holds. Awaited inside the track task, never under the state lock, so
-/// `origin` is cloned out rather than borrowed.
-pub(crate) async fn resolve(
+/// catalog itself already holds. A sibling on a cold on-demand path is followed onto the job its
+/// claim starts once a track opens through the binding. Made inside the track task, never under
+/// the state lock, so `origin` is cloned out rather than borrowed.
+pub(crate) fn resolve(
 	broadcast: moq_net::broadcast::Consumer,
 	origin: Option<crate::origin::Consumer>,
 	reference: Option<moq_net::path::Relative>,
-) -> Result<moq_net::broadcast::Consumer, Error> {
+) -> Result<moq_mux::Binding, Error> {
 	let Some(reference) = reference.filter(|reference| !reference.is_empty()) else {
-		return Ok(broadcast);
+		return Ok(moq_mux::Binding::new(broadcast));
 	};
 	let origin = origin.ok_or_else(|| Error::UnresolvableBroadcast(reference.as_str().to_string()))?;
-	let source = moq_mux::Source::new(origin.inner, broadcast);
-	origin
-		.driver
-		.watch(async { Ok(source.resolve(Some(&reference)).await?) })
-		.await
+	// The catalog's own broadcast is held, since it supplied the rendition's config; a sibling
+	// still follows a cold claim.
+	Ok(moq_mux::Source::pinned(origin.inner, broadcast).bind(Some(&reference))?)
 }
 
 /// A raw track task also accepts subscription updates and refreshes while it is running.
@@ -726,8 +725,8 @@ impl Consume {
 						);
 						// Resolving a sibling broadcast can wait too, so the close races both steps.
 						let setup = async {
-							let broadcast = resolve(broadcast, origin, reference).await?;
-							Self::subscribe(&broadcast, &name, subscription).await
+							let binding = resolve(broadcast, origin, reference)?;
+							Self::subscribe_bound(&binding, &name, subscription).await
 						};
 						let Some(track) = Self::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -811,6 +810,21 @@ impl Consume {
 		subscription: impl Into<Option<moq_net::track::Subscription>>,
 	) -> Result<moq_net::track::Subscriber, Error> {
 		Ok(broadcast.track(name)?.subscribe(subscription).await?)
+	}
+
+	/// [`subscribe`](Self::subscribe) through `binding`, which follows a cold on-demand claim
+	/// onto its job.
+	async fn subscribe_bound(
+		binding: &moq_mux::Binding,
+		name: &str,
+		subscription: impl Into<Option<moq_net::track::Subscription>>,
+	) -> Result<moq_net::track::Subscriber, Error> {
+		match binding.subscribe(name, subscription).await {
+			Ok((_, subscriber)) => Ok(subscriber),
+			// A lost track keeps its protocol code, as a direct subscription's did.
+			Err(moq_mux::Error::Moq(err)) => Err(Error::Moq(err)),
+			Err(err) => Err(err.into()),
+		}
 	}
 
 	/// Run a consumer's `setup`, or return `None` once `close` fires first.
@@ -1116,8 +1130,8 @@ impl Consume {
 	}
 
 	/// Subscribe to a track's metadata by name, delivering each frame's header alone, group by
-	/// group in arrival order, and a gap for each group that failed partway, each borrowed for
-	/// its callback.
+	/// group in start order, and a gap for groups it read past, skipped or failed partway, as
+	/// [`Self::raw_track`] does, each borrowed for its callback.
 	pub fn meta_track(
 		&mut self,
 		broadcast: Id,
@@ -1158,7 +1172,7 @@ impl Consume {
 						Self::update_raw(&control, Self::raw_update(&control, subscription))?;
 					}
 				}
-				Self::run_meta(on_read, track, close).await
+				Self::run_meta(on_read, track.ordered(), close).await
 			}))
 			.await;
 
@@ -1174,25 +1188,43 @@ impl Consume {
 
 	async fn run_meta(
 		callback: OnMeta,
-		mut track: moq_net::meta::Subscriber,
+		mut track: moq_net::meta::Ordered,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
+		// Deliver every header in start order, as `run_raw` delivers frames: a group read past,
+		// skipped or failed partway, arrives as a gap, and only the track's own end ends this.
+		//
 		// `close` is a oneshot that panics if polled after completion, so a `Stop` must unwind
 		// the whole task rather than fall through to the outer loop.
 		loop {
-			let mut group = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Group>, Error>> {
+			let item = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Item>, Error>> {
 				if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
 					return Poll::Ready(Ok(RawStep::Stop));
 				}
-				Poll::Ready(Ok(match ready!(track.poll_recv_group(waiter))? {
-					Some(group) => RawStep::Item(group),
+				Poll::Ready(Ok(match ready!(track.poll_next_item(waiter))? {
+					Some(item) => RawStep::Item(item),
 					None => RawStep::End,
 				}))
 			})
 			.await?
 			{
-				RawStep::Item(group) => group,
+				RawStep::Item(item) => item,
 				RawStep::End | RawStep::Stop => return Ok(()),
+			};
+
+			let mut group = match item {
+				moq_net::meta::Item::Group(group) => group,
+				moq_net::meta::Item::Gap { range, error, .. } => {
+					let gap = RawGap::new(range, error);
+					callback.read(&moq_meta_read {
+						kind: moq_raw_read_kind::MOQ_RAW_READ_GAP,
+						header: moq_header::default(),
+						gap: gap.to_c(),
+					});
+					continue;
+				}
+				// An item this version does not know is nothing to deliver.
+				_ => continue,
 			};
 
 			loop {

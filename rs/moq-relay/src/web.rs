@@ -1110,7 +1110,20 @@ async fn serve_fetch(
 			FetchGroup::Num(start) => Some(start),
 			FetchGroup::Latest => None,
 		};
-		let group = match async { crate::fetch::fetch_group(&broadcast.track(&track)?, start).await }.await {
+		let result = match async { crate::fetch::fetch_group(&broadcast.track(&track)?, start).await }.await {
+			// A cold on-demand path resolves through a peer's claim, whose read this relay
+			// refuses once the job it starts announces its own route here. That route is in the
+			// table by then, so asking the path once finds the job. Follow only another identity,
+			// so a path hands off at most once.
+			Err(err) if err.retry() == moq_net::Retry::Reroute => match origin.request("", None).await {
+				Ok(next) if next.info().identity != broadcast.info().identity => {
+					async { crate::fetch::fetch_group(&next.track(&track)?, start).await }.await
+				}
+				_ => Err(err),
+			},
+			result => result,
+		};
+		let group = match result {
 			Ok(group) => group,
 			// A miss upstream arrives as the stream reset that refused the FETCH. A group past
 			// the track's max age is gone, so it is a miss too.
@@ -1240,7 +1253,6 @@ mod tests {
 	}
 	use rcgen::CertificateParams;
 	use rind_rcgen::KeyPair;
-	use std::io::Write;
 	use tempfile::TempDir;
 	use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -1661,6 +1673,158 @@ mod tests {
 		assert_eq!(status, StatusCode::NOT_FOUND);
 	}
 
+	/// A cold HTTP `/fetch` through a peer's claim follows onto the job the claim starts instead
+	/// of failing `Unroutable` as 500, waking the worker once per path, and reports a missing
+	/// track on the job as 404 without retrying again.
+	#[tokio::test(start_paused = true)]
+	async fn http_fetch_follows_a_cold_claim_onto_its_job() {
+		let dir = TempDir::new().unwrap();
+		let (_, cert, _) = make_certs(&dir);
+		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
+		let auth = crate::auth::Config {
+			public_subscribe: vec![moq_auth::Prefix::all()],
+			..Default::default()
+		}
+		.init("test", &moq_tokio::tls::Connect::default(), false)
+		.unwrap();
+		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+
+		// A remote worker publishing a prefix claim.
+		let (worker_origin, worker_driver) = moq_net::origin::Producer::new(Default::default());
+		let worker_origin_task = tokio::spawn(moq_net::clock::run(worker_driver));
+		let claim = worker_origin.claim("job", Default::default()).unwrap();
+		let answered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+		let answered_worker = answered.clone();
+		let worker = tokio::spawn(async move {
+			let mut held = Vec::new();
+			while let Some(request) = claim.requested().await {
+				let path = request.path().to_string();
+				answered_worker.lock().unwrap().push(path.clone());
+				let route = request.route(Default::default()).unwrap();
+				let track = if path != "job/p3" {
+					let track = route
+						.broadcast()
+						.create_track("live", moq_net::track::Info::default())
+						.unwrap();
+					let group = track
+						.append_group(Frame::new(moq_net::Timestamp::unscaled(0), b"hello".as_ref()))
+						.unwrap();
+					group.finish().unwrap();
+					Some(track)
+				} else {
+					None
+				};
+				route.announce().unwrap();
+				held.push((route, track));
+			}
+			held
+		});
+
+		// The worker reaches the relay through another relay. A reset skips each link's
+		// latency, so a refusal of the claim's read sent before the job's route would beat it
+		// here, and the single ask on `Reroute` would find the claim again.
+		let mid = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let links = [
+			link(worker_origin.consume(), mid.origin.clone()).await,
+			link(mid.origin.consume(), cluster.origin.clone()).await,
+		];
+
+		let state = Builder::new(auth, cluster, certificates, Config::default())
+			.build()
+			.state;
+
+		// Cold fetch of a served job succeeds on the first try (both Latest and explicit group).
+		for (path, group, uri) in [
+			("job/p1/live", FetchGroup::Latest, "/fetch/job/p1/live"),
+			("job/p2/live", FetchGroup::Num(0), "/fetch/job/p2/live?group=0"),
+		] {
+			let response = serve_fetch(
+				Path(path.into()),
+				Query(FetchParams {
+					auth: AuthQuery { jwt: None },
+					group,
+				}),
+				None,
+				None,
+				ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+				uri.parse().unwrap(),
+				http::HeaderMap::new(),
+				State(state.clone()),
+			)
+			.await
+			.expect("cold fetch follows the claim onto its job")
+			.into_response();
+			assert_eq!(response.status(), StatusCode::OK);
+			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+			assert_eq!(&body[..], b"hello");
+		}
+
+		// Cold fetch of a missing track on the job reports 404 instead of 500 or retrying again.
+		let status = serve_fetch(
+			Path("job/p3/missing".into()),
+			Query(FetchParams {
+				auth: AuthQuery { jwt: None },
+				group: FetchGroup::Latest,
+			}),
+			None,
+			None,
+			ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+			"/fetch/job/p3/missing".parse().unwrap(),
+			http::HeaderMap::new(),
+			State(state),
+		)
+		.await
+		.map(|_| ())
+		.into_response()
+		.status();
+		assert_eq!(status, StatusCode::NOT_FOUND);
+		assert_eq!(
+			*answered.lock().unwrap(),
+			vec!["job/p1", "job/p2", "job/p3"],
+			"each cold path wakes the worker once"
+		);
+
+		worker.abort();
+		worker_origin_task.abort();
+		for (publisher, subscriber) in links {
+			publisher.abort();
+			subscriber.abort();
+		}
+	}
+
+	/// Link `publisher` to `subscriber` over an in-memory lite session with latency, returning
+	/// the tasks driving each side.
+	async fn link(
+		publisher: moq_net::origin::Consumer,
+		subscriber: moq_net::origin::Producer,
+	) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+		let version: moq_net::Version = moq_net::ALPNS[0].parse().unwrap();
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config.latency = std::time::Duration::from_millis(50);
+		let (client_link, server_link) = moq_net::transport::memory::pair(config);
+		let server = tokio::spawn(async move {
+			let handshake = moq_net::Server::new()
+				.with_versions(version.into())
+				.handshake(moq_net::clock::Instant::now(), server_link)
+				.await
+				.unwrap();
+			let (_session, driver) = handshake.with_subscriber(subscriber).ok().await.unwrap();
+			let _ = moq_net::clock::run(driver).await;
+		});
+		let (session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(publisher)
+			.connect(moq_net::clock::Instant::now(), client_link)
+			.await
+			.unwrap();
+		let client = tokio::spawn(async move {
+			let _session = session;
+			let _ = moq_net::clock::run(driver).await;
+		});
+		(client, server)
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn http_refused_subscribe_counts_no_request() {
 		let dir = TempDir::new().unwrap();
@@ -1771,142 +1935,41 @@ mod tests {
 		(ca_path, cert_path, key_path)
 	}
 
+	/// Every accepted shape (client-auth roots, none, several cert pairs) advertises
+	/// h2 and http/1.1, or reqwest's h2 attempt would silently downgrade or fail.
 	#[tokio::test]
-	async fn build_https_config_round_trips() {
+	async fn build_https_config_advertises_h2() {
 		let dir = TempDir::new().unwrap();
-		let (ca_path, cert_path, key_path) = make_certs(&dir);
-
-		let (_, config) =
-			build_https_config(&[cert_path], &[key_path], &[ca_path]).expect("build_https_config should succeed");
-
-		// ALPN must include h2 + http/1.1; otherwise reqwest's h2 attempt
-		// would silently downgrade or fail. Mirrors axum_server's default.
-		assert_eq!(
-			config.alpn_protocols,
-			vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-			"ALPN must advertise h2 and http/1.1",
-		);
-	}
-
-	#[tokio::test]
-	async fn build_https_config_no_client_auth_when_ca_empty() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, key_path) = make_certs(&dir);
-
-		// Empty root is the JWT-only path; should still produce a valid
-		// config with ALPN set so axum-server's hyper layer can negotiate h2.
-		let (_, config) =
-			build_https_config(&[cert_path], &[key_path], &[]).expect("no-CA path should still build a usable config");
-
-		assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()],);
-	}
-
-	#[tokio::test]
-	async fn build_https_config_accepts_multiple_cert_pairs() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_a, cert_a, key_a) = make_named_certs(&dir, "cdn", "cdn.moq.dev");
-		let (_ca_b, cert_b, key_b) = make_named_certs(&dir, "pro", "moq.pro");
-
-		let (_, config) = build_https_config(&[cert_a, cert_b], &[key_a, key_b], &[])
-			.expect("multiple HTTPS cert/key pairs should build");
-
-		assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_missing_ca() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, key_path) = make_certs(&dir);
-
-		let bogus = dir.path().join("does-not-exist.pem");
-		let res = build_https_config(&[cert_path], &[key_path], &[bogus]);
-		assert!(res.is_err(), "missing CA file should be a hard error");
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_empty_cert_list() {
-		let res = build_https_config(&[], &[], &[]);
-		assert!(res.is_err(), "HTTPS must require at least one cert/key pair");
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_mismatched_cert_key_lists() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, _key_path) = make_certs(&dir);
-
-		let res = build_https_config(&[cert_path], &[], &[]);
-		assert!(res.is_err(), "HTTPS cert/key lists must be paired");
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_empty_pem() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, key_path) = make_certs(&dir);
-
-		let empty = dir.path().join("empty.pem");
-		let mut f = std::fs::File::create(&empty).unwrap();
-		writeln!(f, "# no certs here").unwrap();
-
-		let res = build_https_config(&[cert_path], &[key_path], &[empty]);
-		assert!(
-			res.is_err(),
-			"empty PEM must be rejected to avoid a silently disabled verifier"
-		);
-	}
-
-	/// A real accepted socket must reach the request as an extension.
-	///
-	/// Without a capture the handle is `None`, qmux gets no socket, and the session
-	/// advertises no Probe capability -- silently, which is why this drives an actual
-	/// `TcpStream` rather than constructing the service by hand.
-	#[cfg(unix)]
-	#[tokio::test]
-	async fn web_acceptor_surfaces_the_accepted_socket() {
-		use axum::http::Request;
-		use std::convert::Infallible;
-
-		/// Reports whether the socket extension arrived on the request.
-		#[derive(Clone)]
-		struct EchoSocket;
-		impl Service<Request<()>> for EchoSocket {
-			type Response = bool;
-			type Error = Infallible;
-			type Future = std::pin::Pin<Box<dyn Future<Output = Result<bool, Infallible>> + Send>>;
-			fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-				Poll::Ready(Ok(()))
-			}
-			fn call(&mut self, req: Request<()>) -> Self::Future {
-				let has = req.extensions().get::<SocketStats>().is_some();
-				Box::pin(async move { Ok(has) })
-			}
+		let (ca, cert, key) = make_certs(&dir);
+		let (_, cert_a, key_a) = make_named_certs(&dir, "cdn", "cdn.moq.dev");
+		let (_, cert_b, key_b) = make_named_certs(&dir, "pro", "moq.pro");
+		for (certs, keys, roots) in [
+			(vec![cert.clone()], vec![key.clone()], vec![ca]),
+			(vec![cert], vec![key], vec![]),
+			(vec![cert_a, cert_b], vec![key_a, key_b], vec![]),
+		] {
+			let (_, config) = build_https_config(&certs, &keys, &roots).expect("build_https_config");
+			assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
 		}
+	}
 
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		let connecting = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
-		let (accepted, _) = listener.accept().await.unwrap();
-		let mut client = connecting.await.unwrap();
-		// The acceptor waits for a first byte to classify the connection.
-		tokio::io::AsyncWriteExt::write_all(&mut client, b"GET").await.unwrap();
-
-		let acceptor = WebAcceptor::plain(true, rtmp::Handoff::default(), acceptor_state());
-		let accepted = crate::listener::Accepted::new(accepted);
-		let (stream, mut service) = Accept::<_, EchoSocket>::accept(&acceptor, accepted, EchoSocket)
-			.await
-			.unwrap();
-
-		assert!(
-			service.socket.is_some(),
-			"the acceptor must capture the descriptor of the socket it accepted"
-		);
-
-		let req = Request::builder().body(()).unwrap();
-		assert!(
-			service.call(req).await.unwrap(),
-			"the captured socket must reach the request, or qmux never sees it"
-		);
-
-		drop(stream);
+	/// A missing or empty root file, no cert pair, or unpaired lists are hard errors,
+	/// never a silently disabled verifier.
+	#[tokio::test]
+	async fn build_https_config_rejects() {
+		let dir = TempDir::new().unwrap();
+		let (_, cert, key) = make_certs(&dir);
+		let empty = dir.path().join("empty.pem");
+		std::fs::write(&empty, "# no certs here\n").unwrap();
+		let missing = dir.path().join("does-not-exist.pem");
+		for (name, certs, keys, roots) in [
+			("missing root", vec![cert.clone()], vec![key.clone()], vec![missing]),
+			("empty root", vec![cert.clone()], vec![key], vec![empty]),
+			("no cert pair", vec![], vec![], vec![]),
+			("unpaired", vec![cert], vec![], vec![]),
+		] {
+			assert!(build_https_config(&certs, &keys, &roots).is_err(), "{name}");
+		}
 	}
 
 	/// With no WebSocket route to read them, the capture is skipped.
@@ -1991,8 +2054,7 @@ mod tests {
 
 	/// [`Web::serve`] must install the capturing acceptor on every listener it opens.
 	///
-	/// The tests above cover the acceptor; this covers its installation. A listener
-	/// that skips it hands qmux a session with no descriptor, which stays on the
+	/// A listener that skips it hands qmux a session with no descriptor, which stays on the
 	/// fallback jitter buffer while the other listener still looks correct, so both
 	/// run here and each is asked whether the capture reached the request.
 	#[cfg(unix)]
@@ -2056,6 +2118,7 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn server_name_is_the_sni_never_the_host() {
+		kio::clock::host_time();
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}

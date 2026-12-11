@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.10"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -45,27 +45,31 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-criterion = { package = "bench-harness", path = "../bench-harness" }
 # `join_all`, so the ladder bench feeds every rung at once like the rung tasks do.
 futures = { workspace = true }
-kio = { workspace = true, features = ["manual", "runtime", "sim"] }
+kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
 moq-tokio = { path = "../moq-tokio" }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they
 # turn it on without making it a default of the library.
 moq-video = { path = "../moq-video", features = ["openh264"] }
+# The video-quality example's reports.
+serde = { workspace = true }
+serde_json = { workspace = true }
+swole = { workspace = true }
 # test-util unlocks tokio::time::pause for the deterministic live-feed tests.
 tokio = { workspace = true, features = ["full", "test-util"] }
 url = { workspace = true }
 usage-rs = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
-# The ladder bench reads the driving thread's CPU clock.
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
-
 [[bench]]
 name = "ladder"
 harness = false
+
+# The codec half of test/video-quality; it encodes every source in OpenH264.
+[[example]]
+name = "video-quality"
+required-features = ["openh264"]
 
 [lints]
 workspace = true

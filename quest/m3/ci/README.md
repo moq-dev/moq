@@ -55,10 +55,10 @@ Decisions (maintainer, 2026-10-13):
 - Decided 2026-10-19: the merge queue is trusted like `main`, since a queued
   PR is about to land. Rust cache writers are the jobs on `main` and in its
   queue, and no separate warm rebuilds what landed. Since
-  [#6040](https://github.com/moq-dev/moq/pull/6040) the queue runs on the
-  self-hosted `moq-queue` runner with mbx's local store, so the cache writers are
+  [#6040](https://github.com/moq-dev/moq/pull/6040) the queue runs on a
+  self-hosted runner with mbx's local store, so the cache writers are
   the hosted scheduled jobs on `main`: Nightly and the workflows it calls,
-  CodSpeed, Interop and TS.
+  Instructions, Interop and TS.
 - Self-hosted CI is dropped: hosted runners plus the R2 caches replace the
   spare-desktop runner, its cache server, and the cache release it waited on.
   Reopened 2026-10-19, conditionally, to compare runners once the pipeline
@@ -73,7 +73,13 @@ Decisions (maintainer, 2026-10-13):
   CI host should run mostly sandboxed through kernel primitives (namespaces,
   cgroups and slices, seccomp), which the container already uses, so a VM is
   not needed for isolation. The `nix/runner` VM module is not the deployment
-  target.
+  target. Superseded 2026-12-06: the queue runs on the generic `public` pool.
+- Decided 2026-12-06 (maintainer), superseding the per-repository queue runner:
+  no per-repository runners. Every job runs on a generic runner class whose
+  org-level group admits allowlisted workflows, so the queue build runs on the
+  `public` pool, which admits this repository's `queue-build.yml` at
+  `refs/heads/main`
+  ([#10813](https://github.com/moq-dev/moq/issues/10813)).
 
 Decided 2026-10-26 (maintainer), from 414 queue merges over 2026-10-23 to
 10-26: the queue's latency is serial waiting (98%), not GitHub's overhead
@@ -177,7 +183,7 @@ crane's 3,681) and costs 11-27% more on the rest.
 
 Decided 2026-11-13 (maintainer), from the spike in
 [moq-dev/moq#8662](https://github.com/moq-dev/moq/pull/8662): ✅ Nix builds
-moq's Rust packages per crate, with crate2nix's generated `nix/Cargo.nix` on
+moq's Rust packages per crate, with crate2nix's generated `nix/Cargo.nix` (since moved to `rs/Cargo.nix`) on
 nixpkgs' `buildRustCrate`, replacing crane. A change rebuilds only the crates
 whose source, features, or dependencies moved, where crane rebuilt every
 workspace crate on any edit and every dependency on any lock change. Crates
@@ -188,10 +194,10 @@ as `cache.yml` is no merge gate, may stay there (runner rule, 2026-11-26); a
 move to self-hosted runners happens only if measured to pay off. The generated
 file, and the release profile restated in `nix/crates.nix`, are accepted for
 that caching. Measured 2026-11-14 by the
-[feature review](/quest/m3/release/feature-review.md): the Cache job's Runtime
+[feature review](https://github.com/moq-dev/moq/pull/8764): the Cache job's Runtime
 step took a median 13.1 min over 32 crane builds and 11.9 min over 21 crate2nix
 builds, a 9% hosted wall-time saving that carries the item; per-PR cost is small (`just rs cargo-nix --check`
-takes about 3 s, and `nix/Cargo.nix` changed in 2 of the next 57 commits).
+takes about 3 s, and the plan, then `nix/Cargo.nix`, changed in 2 of the next 57 commits).
 
 Decided 2026-10-25 (maintainer), from a profile of moq-net: monomorphized
 generics dominate its build (53% of the library's CPU), and its test target

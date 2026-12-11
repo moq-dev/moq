@@ -49,8 +49,9 @@ pub enum Error {
 	Codec(String),
 
 	/// A packet could not be decoded: truncated, corrupt, or using a codec
-	/// feature this build doesn't implement. The stream itself may be fine, so a
-	/// consumer can log this one and read the next packet.
+	/// feature this build doesn't implement. Only [`decode::Decoder::decode`](crate::decode::Decoder::decode)
+	/// returns it, and the decoder stays usable for the next packet;
+	/// [`decode::Consumer`](crate::decode::Consumer) drops such a packet itself.
 	#[error("audio decode: {0}")]
 	Decode(String),
 
@@ -62,6 +63,12 @@ pub enum Error {
 		/// The buffer length the call accepts, in the units the error's origin documents.
 		expected: usize,
 	},
+
+	/// A filter chain's plugin failed to load, crashed, or kept missing its
+	/// deadline. The chain bypasses that filter and keeps the audio flowing;
+	/// `filter::Status::Failed` carries this to the chain's observers.
+	#[error("audio plugin: {0}")]
+	Plugin(String),
 
 	/// The sample-rate converter could not be constructed.
 	#[error("resample construction: {0}")]
@@ -86,4 +93,15 @@ pub enum Error {
 	/// Timestamp overflow.
 	#[error(transparent)]
 	TimeOverflow(#[from] moq_net::TimeOverflow),
+}
+
+impl Error {
+	/// A subscription's failure, keeping a transport error as [`Error::Net`] as a direct
+	/// subscription reports it.
+	pub(crate) fn from_mux(err: moq_mux::Error) -> Self {
+		match err {
+			moq_mux::Error::Moq(err) => Self::Net(err),
+			err => Self::Mux(err),
+		}
+	}
 }

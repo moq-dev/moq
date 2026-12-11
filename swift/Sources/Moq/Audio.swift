@@ -12,7 +12,8 @@ public enum Audio {
     /// Interleaved PCM with its presentation timestamp.
     public typealias Frame = MoqFFI.MoqAudioFrame
     /// One item a `Consumer` reads, in delivery order: `.frame`, a `.gap` where media
-    /// was lost, or an `.end` where the publisher stopped its encoder.
+    /// was lost, an `.end` where the publisher stopped its encoder, or `.unknown` for a
+    /// kind this version cannot name yet, carrying no media: read past it.
     public typealias Read = MoqAudioRead
     /// One encoded payload from an `Encoder`.
     public typealias Packet = MoqAudioPacket
@@ -20,8 +21,11 @@ public enum Audio {
     public typealias EncoderFinish = MoqAudioEncoderFinished
     /// Selects the audio encoder codec. Build one with `Codec.opus()` or `Codec.aac()`.
     public typealias Codec = MoqFFI.MoqAudioCodec
-    /// The PCM sample layout written to a `Producer` or delivered by a `Consumer`.
+    /// The PCM sample layout written to a `Producer` or delivered by a `Consumer`. Build one
+    /// with a constructor such as `SampleFormat.f32()` or `SampleFormat.s16Planar()`.
     public typealias SampleFormat = MoqFFI.MoqAudioSampleFormat
+    /// A catalog audio rendition, its ID, and how to decode it.
+    public typealias TrackConfig = MoqFFI.MoqAudioTrackConfig
 
     /// Write side of a raw-audio track. PCM written here is encoded (e.g. to Opus)
     /// inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given at construction.
@@ -97,7 +101,7 @@ public enum Audio {
     }
 
     /// Read side of a raw-audio track. Iterating yields decoded PCM frames in the
-    /// layout declared by the `DecoderOutput` passed to `subscribe`, and the gaps
+    /// layout declared by the `TrackConfig.output` passed to `subscribe`, and the gaps
     /// and encoder ends between them.
     public final class Consumer: AsyncSequence, Sendable {
         /// The frame, gap, or end emitted by this sequence.
@@ -109,22 +113,11 @@ public enum Audio {
             self.ffi = ffi
         }
 
-        /// Subscribe to the catalog audio rendition `id` and decode it.
-        public static func subscribe(
-            broadcast: BroadcastConsumer,
-            id: String,
-            rendition: Media.Audio,
-            output: DecoderOutput
-        ) async throws -> Consumer {
-            try checkAudio(rendition)
-            try checkDelay(output.delay)
-            return Consumer(
-                try await MoqAudioConsumer.subscribe(
-                    broadcast: broadcast.ffi,
-                    id: id,
-                    catalogAudio: rendition,
-                    output: output
-                ))
+        /// Subscribe to a catalog audio rendition and decode it, following its broadcast and track.
+        public static func subscribe(broadcast: BroadcastConsumer, config: TrackConfig) async throws -> Consumer {
+            try checkAudio(config.rendition)
+            try checkDelay(config.output.delay)
+            return Consumer(try await MoqAudioConsumer.subscribe(broadcast: broadcast.ffi, config: config))
         }
 
         /// The next frame, gap, or end, or `nil` once the track ends or is closed.
@@ -151,13 +144,19 @@ public enum Audio {
     }
 
     /// Encodes PCM without publishing it.
+    ///
+    /// AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot
+    /// declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation
+    /// (Windows). Stamp packet `n` at `origin + n * 1024 - priming` samples, as `Producer` does,
+    /// or the audio decodes that much late. `Producer` picks an origin at least the priming past
+    /// zero and past the previous stream's end, so no packet stamps negative or overlaps it.
     public final class Encoder: Sendable {
         let ffi: MoqAudioEncoder
 
         /// Open a codec-only encoder.
-        public init(output: EncoderOutput) throws {
+        public init(output: EncoderOutput) async throws {
             try checkDuration(output.frameDuration, "frameDuration")
-            ffi = try MoqAudioEncoder(output: output)
+            ffi = try await MoqAudioEncoder.open(output: output)
         }
 
         /// Samples per channel each `encode` call takes.
@@ -169,18 +168,22 @@ public enum Audio {
         public func trackInit() throws -> Media.AudioInit { try ffi.trackInit() }
 
         /// Retune the live encoder in bits per second.
-        public func setBitrate(_ bitrate: UInt64) throws { try ffi.setBitrate(bitrate: bitrate) }
+        public func setBitrate(_ bitrate: UInt64) async throws { try await ffi.setBitrate(bitrate: bitrate) }
 
         /// Submit one codec-sized interleaved f32 frame, whose packet `receive` returns.
-        public func encode(_ pcm: [Float]) throws { try ffi.encode(pcm: pcm) }
+        public func encode(_ pcm: [Float]) async throws { try await ffi.encode(pcm: pcm) }
 
         /// Pop the oldest ready packet, or nil while the codec holds the rest; call until nil.
         public func receive() throws -> Packet? { try ffi.receive() }
 
         /// Mark the end of input, so `receive` returns every packet the codec still holds, without closing the encoder.
-        public func flush() throws { try ffi.flush() }
+        ///
+        /// Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC on AudioToolbox
+        /// drops the last 2112 samples (44 ms at 48 kHz) and primes again from the next frame. Media Foundation's
+        /// AAC, Opus, and PCM drop nothing. End a stream with `finish` instead.
+        public func flush() async throws { try await ffi.flush() }
 
         /// Pad an optional partial frame, drain the codec, and close the encoder.
-        public func finish(_ pcm: [Float] = []) throws -> EncoderFinish { try ffi.finish(pcm: pcm) }
+        public func finish(_ pcm: [Float] = []) async throws -> EncoderFinish { try await ffi.finish(pcm: pcm) }
     }
 }

@@ -26,6 +26,15 @@ var implementation = func() string {
 	return "moq-go/" + version
 }()
 
+// productTokens is the caller's product tokens, if any, then this module's.
+func productTokens(prefix string) *string {
+	tokens := implementation
+	if prefix != "" {
+		tokens = prefix + " " + implementation
+	}
+	return &tokens
+}
+
 // ClientConfig configures a client created with Dial, mirroring moq-ffi's
 // MoqClientConfig. The zero value dials with the native defaults: an empty
 // string, a zero MaxStreams, or a nil pointer keeps each one.
@@ -70,6 +79,9 @@ type ClientConfig struct {
 	Publish *OriginProducer
 	// Consume is the origin that receives broadcasts consumed from the remote.
 	Consume *OriginProducer
+	// Implementation is your own space-separated "name/version" product tokens,
+	// advertised in SETUP ahead of this module's, like "myapp/1.2".
+	Implementation string
 }
 
 // ClientTLS is the certificate trust and mTLS identity for a ClientConfig.
@@ -94,7 +106,7 @@ type ClientTLS struct {
 }
 
 // QUICConfig tunes the QUIC transport of a client (ClientConfig.QUIC) or server
-// (WithServerQUIC). Zero and nil fields leave the choice to the library or backend.
+// (ServerConfig.QUIC). Zero and nil fields leave the choice to the library or backend.
 type QUICConfig struct {
 	// MaxStreams caps the concurrent QUIC streams the peer may open toward this
 	// connection; zero keeps the default. MoQ opens a stream per group, and for
@@ -115,7 +127,7 @@ type QUICConfig struct {
 	GSO *bool
 	// MTUDiscovery toggles path MTU discovery.
 	MTUDiscovery *bool
-	// CongestionControl picks the congestion control algorithm; nil runs BBR v3.
+	// CongestionControl picks the congestion control algorithm; nil runs KBR.
 	CongestionControl *CongestionControl
 	// Qlog is a directory, which must exist, to write qlog traces into.
 	Qlog string
@@ -215,7 +227,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		Websocket:      ffi.MoqWebSocketConfig{Enabled: c.WebSocket.Enabled, Delay: c.WebSocket.Delay},
 		Once:           c.Once,
 		Backoff:        backoff,
-		Implementation: &implementation,
+		Implementation: productTokens(c.Implementation),
 	}
 	if c.Publish != nil {
 		cfg.Publish = &c.Publish.inner

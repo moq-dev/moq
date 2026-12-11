@@ -209,9 +209,7 @@ impl Format {
 		match self {
 			Self::Key => {
 				let key = json.parse::<Key>().map_err(|_| Denial::UnknownKey)?;
-				Ok(KeySet {
-					keys: vec![Arc::new(key)],
-				})
+				Ok(KeySet::new([key]).expect("one key never repeats a kid"))
 			}
 			Self::Set => json
 				.parse()
@@ -355,10 +353,15 @@ impl Denial {
 			_ => Reason::Refused,
 		};
 		let root = match self {
-			Self::Expired { root } | Self::RootMismatch { root, .. } => Some(root.clone()),
-			Self::NoAccess { root, .. } | Self::TokenLimit { root } | Self::RemoteLimit { root } => root.clone(),
+			Self::Expired { root } | Self::RootMismatch { root, .. } => Some(root.as_str()),
+			Self::NoAccess { root, .. } | Self::TokenLimit { root } | Self::RemoteLimit { root } => root.as_deref(),
 			_ => None,
 		};
+		// A token signed before roots were checked may spell its root with stray `/`s, which a
+		// refusal refuses to parse: send it as it matched, and drop one no path can spell.
+		let root = root
+			.map(crate::path::normalize)
+			.filter(|root| crate::path::validate(root).is_ok());
 		crate::Refusal { reason, root, tier }
 	}
 }
@@ -1005,7 +1008,7 @@ mod tests {
 		(Client::new(url.parse().unwrap(), None).unwrap(), ended)
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_token_is_its_own_grant() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1088,7 +1091,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_token_without_exp_gets_the_default_bound() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1104,7 +1107,7 @@ mod tests {
 		assert!(expires <= kio::clock::wall() + Duration::from_secs(3600));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_token_is_authorized_at_the_dialed_path() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1124,7 +1127,7 @@ mod tests {
 		assert!(matches!(err, Denial::NoAccess { .. }), "{err}");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_bad_token_never_falls_through_to_public() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1182,7 +1185,7 @@ mod tests {
 
 	/// A key file is parsed once and re-read only when it changes, so rotating it still
 	/// takes effect without a restart.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_key_file_is_cached_until_it_changes() {
 		let (dir, key) = key_dir();
 		let path = dir.path().join("kid1.jwk");
@@ -1214,7 +1217,7 @@ mod tests {
 		assert_eq!(policy.decide(&new).await.unwrap_err(), Denial::UnknownKey);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_single_key_file_checks_the_kid() {
 		let dir = tempfile::tempdir().unwrap();
 		let key = Key::generate(Algorithm::ES256, None).unwrap();
@@ -1240,14 +1243,12 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_key_set_selects_by_kid_and_refuses_a_mismatch() {
 		let dir = tempfile::tempdir().unwrap();
 		let key = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
 		let other = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid2").unwrap())).unwrap();
-		let set = KeySet {
-			keys: vec![Arc::new(key.clone()), Arc::new(other)],
-		};
+		let set = KeySet::new([key.clone(), other]).unwrap();
 		let path = dir.path().join("keys.jwks");
 		set.to_file(&path).unwrap();
 		let policy = Policy {
@@ -1275,7 +1276,7 @@ mod tests {
 		));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn gateway_transports_count_toward_session_limits() {
 		let server = Server::new(Policy {
 			public: rules(&[""], &[]),
@@ -1315,7 +1316,7 @@ mod tests {
 	}
 
 	/// A type-0 SETUP token is the deployment's JWT, verified exactly like `?jwt=`.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_type_zero_setup_token_is_a_jwt() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1369,7 +1370,7 @@ mod tests {
 	}
 
 	/// The same JWT in the SETUP token and the query is one credential, evaluated once.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_setup_token_equal_to_the_query_jwt_is_admitted() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1384,7 +1385,7 @@ mod tests {
 
 	/// An attachment is its `token` alone: the dialed query's `jwt` is the connection's, so
 	/// it neither conflicts with the token nor stands in for a missing one.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_attached_credential_is_read_from_its_token() {
 		let (dir, key) = key_dir();
 		let server = Server::new(Policy {
@@ -1429,7 +1430,7 @@ mod tests {
 
 	/// TEMPORARY, with the migration in `jwt`: a previous-release relay sends the attached
 	/// credential as the query's `jwt` with no token, on `attach` and on `revalidate`.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_previous_relays_attachment_is_read_from_its_query() {
 		let (dir, key) = key_dir();
 		let server = Server::new(Policy {
@@ -1467,7 +1468,7 @@ mod tests {
 	}
 
 	/// Two `jwt` parameters would leave the server guessing which one the client meant.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_duplicate_jwt_is_refused() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1503,7 +1504,7 @@ mod tests {
 		assert_eq!(query_jwt(&request).unwrap().as_deref(), Some(jwt.as_str()));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_certificate_is_a_fact_and_admits_only_what_is_granted() {
 		let none = Policy::default();
 		assert_eq!(
@@ -1664,6 +1665,17 @@ mod tests {
 	}
 
 	#[test]
+	fn a_refusal_names_a_legacy_root_as_it_matched() {
+		let body = Denial::Expired {
+			root: "/rooms/123/".into(),
+		}
+		.body(None);
+		let parsed: crate::Refusal = serde_json::from_str(&serde_json::to_string(&body).unwrap()).unwrap();
+		assert_eq!(parsed.reason, crate::refusal::Reason::Expired);
+		assert_eq!(parsed.root.as_deref(), Some("rooms/123"));
+	}
+
+	#[test]
 	fn fingerprints_are_64_hex_digits() {
 		let text = "AB".repeat(32);
 		let parsed: Fingerprint = text.parse().unwrap();
@@ -1680,7 +1692,7 @@ mod tests {
 	}
 
 	/// The link role marks only a certificate's grant, never an anonymous session or JWT.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn mtls_peer_marks_only_certificates() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1732,7 +1744,7 @@ mod tests {
 
 	/// A certificate would override a JWT meant to narrow it, and a JWT would narrow or
 	/// refuse a peer by accident, so presenting both is refused, even with a bad JWT.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_jwt_and_a_certificate_together_are_refused() {
 		let (dir, key) = key_dir();
 		let policy = Policy {
@@ -1906,7 +1918,7 @@ mod tests {
 	/// Regression: `--expires` past the system clock's range panicked every answer.
 	/// The server refuses it up front, and the policy alone refuses the session
 	/// rather than grant it no bound.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_bound_past_the_clock_is_refused() {
 		let endless = Policy {
 			public: rules(&[""], &[""]),
@@ -1939,7 +1951,7 @@ mod tests {
 
 	/// Regression: `--revalidate` near `Duration::MAX` overflowed the two-cadence
 	/// sweep and panicked every answer once a limit kept a session table.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_cadence_past_the_clock_keeps_every_slot() {
 		let server = Server::new(Policy {
 			public: rules(&[""], &[""]),
@@ -1973,7 +1985,7 @@ mod tests {
 		assert!(server.sessions.lock().unwrap().slots.is_empty());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn limits_count_sessions_per_token_and_fold_mapped_addresses() {
 		let (dir, key) = key_dir();
 		let server = Server::new(Policy {
@@ -2016,7 +2028,7 @@ mod tests {
 
 	/// An ECDSA signature `(r, s)` has a twin `(r, n - s)` that verifies the same
 	/// claims, so the cap must count the signing input, not the compact string.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_malleated_signature_shares_its_tokens_cap() {
 		use base64::Engine;
 		const N: [u8; 32] = [
@@ -2062,7 +2074,7 @@ mod tests {
 
 	/// An in-band credential arrives as a `connect` for a live session id. It takes
 	/// no new remote slot, but counts against its own JWT's cap like a session would.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn attached_tokens_count_against_their_own_cap() {
 		let (dir, key) = key_dir();
 		let server = Server::new(Policy {
@@ -2136,6 +2148,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn the_client_admits_and_reads_the_refusal() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		let (client, ended) = serve(Policy {
 			public: rules(&[""], &[]),
 			limits: Limits {
@@ -2160,6 +2174,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn serve_client_refusals_attribute_only_verified_roots() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		use crate::refusal::Reason;
 		let (dir, key) = key_dir();
 		let stranger = Key::generate(Algorithm::HS256, key.kid.clone()).unwrap();

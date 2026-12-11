@@ -17,6 +17,7 @@ on:
     workflows:
       - apt-repo
       - Cache
+      - Cache warm
       - Central check
       - Docker
       - GStreamer CI image

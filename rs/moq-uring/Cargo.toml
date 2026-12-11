@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.0.12"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -32,8 +32,8 @@ _probe = []
 fuzz = ["kuic-sock/fuzz"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bytes = "1"
-futures = "0.3"
+bytes = { workspace = true }
+futures = { workspace = true }
 http = "1"
 io-uring = { workspace = true }
 # The worker is a kio clock backend: its turn's instant is the ambient clock.
@@ -49,18 +49,18 @@ rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 # Runtime thread checks for the session moq-transport's `Send` drivers capture.
 send_wrapper = { workspace = true }
-slab = "0.4"
-thiserror = "2"
-tracing = "0.1"
-url = "2"
+slab = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
 web-transport-proto = { workspace = true }
 
 [dev-dependencies]
-anyhow = "1"
+anyhow = { workspace = true }
 bytes = { workspace = true }
-criterion = { package = "bench-harness", path = "../bench-harness" }
 moq-net = { path = "../moq-net" }
 pem = { workspace = true }
+swole = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 workspace-hack = { path = "../workspace-hack" }
@@ -85,7 +85,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 # truncated or interleaved write.
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tracing = "0.1"
+tracing = { workspace = true }
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.

@@ -33,7 +33,7 @@ public typealias Announce = MoqFFI.MoqAnnounce
 /// What an `AnnounceConsumer` yields, each carrying an `Announce`: `.present` once a route
 /// covers the path, and `.absent` once none does, whether its origin withdrew it or this side
 /// let go of it. Another publisher identity taking a path over keeps it present: hold a
-/// `Following` to see the broadcast change.
+/// `Following` to see the broadcast change. `.unknown` is an event this version cannot name yet.
 public typealias AnnounceEvent = MoqFFI.MoqAnnounceEvent
 /// Per-subscription delivery preferences: delay, and the ranges of the track to deliver, each
 /// with its own priority and group ordering.
@@ -83,14 +83,15 @@ public typealias QuicConfig = MoqFFI.MoqQuicConfig
 /// The idle timeout each transport uses while `QuicConfig.idleTimeout` is nil.
 public typealias IdleTimeouts = MoqFFI.MoqIdleTimeouts
 
-/// The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
-/// `.cubic()`, or `.unlimited()`; a new algorithm joins as a new constructor named after it.
+/// The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.kbr()`,
+/// `.bbr()`, `.cubic()`, or `.unlimited()`; a new algorithm joins as a new constructor named after it.
 public typealias CongestionControl = MoqFFI.MoqCongestionControl
 
 /// The WebSocket fallback raced against QUIC: whether it runs and QUIC's head start.
 public typealias WebSocketConfig = MoqFFI.MoqWebSocketConfig
 
-/// Where a connection is in its lifecycle, carrying that phase's failure or version.
+/// Where a connection is in its lifecycle, carrying that phase's failure or version, or
+/// `.unknown` for a phase this version cannot name yet.
 public typealias ConnectionPhase = MoqFFI.MoqConnectionPhase
 
 /// One coherent connection lifecycle snapshot.

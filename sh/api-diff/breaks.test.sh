@@ -1,0 +1,438 @@
+#!/usr/bin/env bash
+# Tests breaks.awk on the full-context diffs run.sh feeds it, one API report
+# change at a time.
+set -euo pipefail
+
+awk_file="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/breaks.awk"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+
+# check <break|additions> <lang> <name>: the baseline is $old, the current report $new.
+check() {
+    local want=$1 lang=$2 name=$3 full got
+    printf '%s\n' "$old" >"$tmp/old"
+    printf '%s\n' "$new" >"$tmp/new"
+    full=$(git diff --no-index --no-color -U"$(($(wc -l <"$tmp/old") + $(wc -l <"$tmp/new")))" "$tmp/old" "$tmp/new" | tail -n +5) || [[ $? == 1 ]]
+    if awk -v lang="$lang" -f "$awk_file" <<<"$full"; then got="break"; else got="additions"; fi
+    if [[ $got != "$want" ]]; then
+        echo "$lang $name: want $want, got $got" >&2
+        fail=1
+    fi
+}
+
+old='export class Connection {
+	constructor();
+	close(): void;
+}'
+new='export class Connection {
+	constructor();
+	close(): void;
+	watch(token: string): Signals.Getter<Connection.TokenStatus>;
+}'
+check additions js "a method added to a class"
+
+new='export class Connection {
+	constructor();
+	close(): void;
+	read(options?: {
+		signal?: AbortSignal;
+	}): Promise<string>;
+	readonly url: Signals.Getter<URL | undefined>;
+	get count(): number;
+}'
+check additions js "a multi-line method, a property, and an accessor added to a class"
+
+old='export namespace Connection {
+	export type Status = "connected" | "disconnected";
+}'
+new='export namespace Connection {
+	export type Status = "connected" | "disconnected";
+	export interface TokenStatus {
+		readonly grant: Auth.Grant | undefined;
+	}
+}'
+check additions js "a declaration added to a namespace"
+
+old='export interface Options {
+	path: string;
+}'
+new='export interface Options {
+	path: string;
+	wait?: boolean;
+}'
+check additions js "an optional property added to an interface"
+
+new='export interface Options {
+	path: string;
+	close(): void;
+}'
+check break js "a method added to an interface"
+
+new='export interface Options {
+	path: string;
+	wait: boolean;
+}'
+check break js "a required property added to an interface"
+
+new='export interface Options {
+	[name: string]: string;
+	path: string;
+}'
+check break js "an index signature added to an interface"
+
+old='export type SyncInput = {
+	delay: Signals.Getter<Delay>;
+};'
+new='export type SyncInput = {
+	delay: Signals.Getter<Delay>;
+	stretch?: Clock.Duration;
+};'
+check additions js "an optional property added to an object type"
+
+new='export type SyncInput = {
+	delay: Signals.Getter<Delay>;
+	stretch: Clock.Duration;
+};'
+check break js "a required property added to an object type"
+
+old='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+new='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+check additions js "an optional zod field added to a schema"
+
+new='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniString<string>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+check break js "a required zod field added to a schema"
+
+old='export interface Schemas {
+	label: ZodMiniOptional<ZodMiniString<string>>;
+}'
+new='export interface Schemas {
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
+}'
+check break js "a zod schema property added to an interface"
+
+old='export abstract class Support {
+	constructor();
+	protected abstract detect(): void;
+}'
+new='export abstract class Support {
+	constructor();
+	protected abstract detect(): void;
+	protected abstract render(report: string): void;
+}'
+check break js "an abstract member added to a class"
+
+old='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+}
+
+export function decode(bytes: Uint8Array): Frame;'
+new='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+	export function encode(frame: Frame, out: Uint8Array): number;
+}
+
+export function decode(bytes: Uint8Array): Frame;'
+check break js "an overload added to a namespace function"
+
+new='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+}
+
+export function decode(bytes: Uint8Array): Frame;
+
+export function decode(bytes: Uint8Array, offset: number): Frame;'
+check break js "an overload added to a top-level function"
+
+new='export namespace Frame {
+	export function encode(frame: Frame): Uint8Array;
+	export function size(frame: Frame): number;
+}
+
+export function decode(bytes: Uint8Array): Frame;'
+check additions js "a function added to a namespace"
+
+old='export namespace Echo {
+	export function toJSON(echo: Echo): string;
+}
+
+export namespace Report {
+	export function parse(text: string): Report;
+}'
+new='export namespace Echo {
+	export function toJSON(echo: Echo): string;
+}
+
+export namespace Report {
+	export function parse(text: string): Report;
+	export function toJSON(report: Report): string;
+}'
+check additions js "a function named like one in another namespace"
+
+new='export namespace Echo {
+	export function toJSON(echo: Echo): string;
+	export function toJSON(echo: Echo, indent: number): string;
+}
+
+export namespace Report {
+	export function parse(text: string): Report;
+}'
+check break js "an overload added beside a same-named function in another namespace"
+
+old='export interface Options {
+	path: string;
+}
+
+export type Kind = "track" | "datagrams";'
+new='export interface Options {
+	path: string;
+}
+
+export type Kind = "track" | "datagrams";
+
+export class Timeline {
+	constructor();
+	path: string;
+}'
+check additions js "a new declaration"
+
+new='export interface Options {
+	path: "a" | "b";
+}
+
+export type Kind = "track" | "datagrams";'
+check break js "a narrowed property type"
+
+new='export interface Options {
+	file: string;
+}
+
+export type Kind = "track" | "datagrams";'
+check break js "a renamed property"
+
+new='export interface Options {
+	path: string;
+}'
+check break js "a removed declaration"
+
+old='export class Connection {
+	constructor();
+	close(): void;
+}'
+new='export class Connection {
+	constructor();
+}'
+check break js "a method removed from a class"
+
+old='export class Producer {
+	constructor();
+	publish(path: string): Broadcast;
+}'
+new='export class Producer {
+	constructor(options?: Origin.ProducerOptions);
+	publish(path: string): Broadcast;
+}'
+check additions js "an optional parameter added to a constructor"
+
+new='export class Producer {
+	constructor();
+	publish(path: string, options?: { hidden?: boolean }, signal?: AbortSignal): Broadcast;
+}'
+check additions js "optional parameters appended to a method"
+
+new='export class Producer {
+	constructor(options?: Origin.ProducerOptions);
+	adopt(broadcast: Broadcast): void;
+	publish(path: string): Broadcast;
+}'
+check additions js "an optional parameter added to a constructor beside a new method"
+
+new='export class Producer {
+	constructor(options: Origin.ProducerOptions);
+	publish(path: string): Broadcast;
+}'
+check break js "a required parameter added to a constructor"
+
+new='export class Producer {
+	constructor();
+	publish(path: string, hidden: boolean): Broadcast;
+}'
+check break js "a required parameter appended to a method"
+
+new='export class Producer {
+	constructor();
+	publish(options?: Origin.PublishOptions, path: string): Broadcast;
+}'
+check break js "an optional parameter inserted before a required one"
+
+new='export class Producer {
+	constructor();
+	publish(path: string, options?: Origin.PublishOptions): Broadcast | undefined;
+}'
+check break js "an optional parameter appended with a changed return type"
+
+new='export class Producer {
+	constructor();
+	publish(path: "a" | "b"): Broadcast;
+}'
+check break js "a narrowed parameter type"
+
+old='export function decode(bytes: Uint8Array): Frame;'
+new='export function decode(bytes: Uint8Array, offset?: number): Frame;'
+check additions js "an optional parameter appended to a function"
+
+old='struct moq_origin_config {
+	bool hidden;
+};'
+new='struct moq_origin_config {
+	bool hidden;
+	bool standby;
+};'
+check break ffi "a field added to a C struct"
+
+new='struct moq_origin_config {
+	bool hidden;
+	void (*on_announce)(void *user_data);
+};'
+check break ffi "a function-pointer field added to a C struct"
+
+new='struct moq_origin_config {
+	bool hidden;
+	void(*on_announce)(void *user_data);
+};'
+check break ffi "an unspaced function-pointer field added to a C struct"
+
+old='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    static std::shared_ptr<CongestionControl> kbr();
+    std::shared_ptr<CongestionControl> with_window(uint32_t window) const;
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check additions ffi "methods added to a UniFFI object"
+
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic(uint32_t window);
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check break ffi "a changed UniFFI object method"
+
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    bool eq(const std::shared_ptr<CongestionControl> &other) const;
+    bool ne(const std::shared_ptr<CongestionControl> &other) const;
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check break ffi "a trait-derived method added to a UniFFI object"
+
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    uint64_t hash() const;
+    uint64_t generation = 0;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check break ffi "a field added to a UniFFI object"
+
+old='struct VideoFrame {
+    Timestamp timestamp;
+    std::vector<uint8_t> data;
+};'
+new='struct VideoFrame {
+    Timestamp timestamp;
+    std::vector<uint8_t> data;
+    Dimensions size = Dimensions();
+};'
+check break ffi "a field with an initializer call added to a UniFFI record"
+
+old='struct Logger {
+    virtual ~Logger() {}
+    virtual
+    void log(std::string message) = 0;
+};'
+new='struct Logger {
+    virtual ~Logger() {}
+    virtual
+    void log(std::string message) = 0;
+    virtual
+    void flush() = 0;
+};'
+check break ffi "a method added to a foreign trait"
+
+new='struct Logger {
+    virtual ~Logger() {}
+    virtual
+    void log(std::string message) = 0;
+    virtual void flush() = 0;
+};'
+check break ffi "a one-line virtual method added to a foreign trait"
+
+old='struct moq_origin_config {
+	bool hidden;
+};'
+new='struct moq_origin_config {
+	bool hidden;
+	uint8_t reserved[sizeof(uint64_t)];
+};'
+check break ffi "a C struct field whose size has a call"
+
+new='struct moq_origin_config {
+	bool hidden;
+	MOQ_DEPRECATED("use hidden") bool hide;
+};'
+check break ffi "a C struct field whose attribute has a call"
+
+exit "$fail"

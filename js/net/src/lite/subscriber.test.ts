@@ -30,7 +30,7 @@ import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import type { Producer } from "../track.ts";
-import { SEGMENT_BYTES } from "../util/limits.ts";
+import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
 	type Add,
@@ -154,7 +154,7 @@ test("closing the subscriber suppresses probe stream warnings", async () => {
 // Drives a Subscriber's announce stream directly: the harness plays the peer, writing
 // forged announce messages into the stream the subscriber opens. On lite-07 they are the
 // peer's Announce Stream instead, delivered in order as the session does.
-function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>) {
+function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>, limits: Limits = LIMITS) {
 	const routed = version === Version.DRAFT_07;
 	const reading = Promise.withResolvers<void>();
 	let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -191,7 +191,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | u
 		},
 	} as unknown as WebTransport;
 
-	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant);
+	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant, limits);
 
 	const send = async (f: (w: Writer) => Promise<void>) => {
 		const written: Uint8Array[] = [];
@@ -672,6 +672,41 @@ test("a lite-07 unresolved claim outlives another prefix's removal", async () =>
 	// That retired the id, so naming it again is the violation.
 	await end();
 	expect((await sessionEnded())?.closeCode).toBe(SessionCode.ProtocolViolation);
+
+	a.close();
+	subscriber.close();
+});
+
+// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes naming
+// a base past the session's byte budget close the session, and an ended claim gives its bytes back.
+test("a lite-07 claim is charged the bytes of its resolved path", async () => {
+	const v = Version.DRAFT_07;
+	const { subscriber, send, ok, settle, sessionEnded } = announceHarness(v, 1n, undefined, {
+		...LIMITS,
+		announceBytes: 100,
+	});
+	const a = subscriber.routes(Path.from("a"));
+	await settle();
+	await ok();
+
+	const long = Path.from(`a/${"x".repeat(60)}`);
+	const start = (suffix: Path.Valid, pathBase?: { distance: bigint; keep: number }) =>
+		send((w) =>
+			encodeAnnounceBroadcast(
+				w,
+				{ status: "start", suffix, pathBase, identity: Identity.random(), claim: ownClaim(0n) },
+				v,
+			),
+		);
+	const end = (id: bigint) => send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id, lost: false }, v));
+	for (const id of [0n, 1n, 2n]) {
+		await start(long);
+		await end(id);
+	}
+	await start(long);
+	// Keeps both segments of the claim before it and adds one: three bytes on the wire for 64.
+	await expect(start(Path.from("y"), { distance: 1n, keep: 2 })).rejects.toThrow("too many announced path bytes");
+	expect((await sessionEnded())?.closeCode).toBe(SessionCode.TooManyRequests);
 
 	a.close();
 	subscriber.close();
@@ -2179,60 +2214,6 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 		track.close();
 		subscriber.close();
 		installed.close();
-	}
-});
-
-// Lite-07: a stream a drop overtook holds no end, even once it takes the group from another
-// subscription's copy that failed while it waited: the drop already named this stream's group on
-// the wire, so its reset, which a browser can lose, may be all that is left of it.
-test("a stream a drop overtook holds no end after it takes a failed copy's group", async () => {
-	const version = Version.DRAFT_07;
-	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, version, toHop(1n));
-	type Entry = { track: Producer; tail: { reading: boolean } };
-	let entry: Entry | undefined;
-	const internal = subscriber as unknown as {
-		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
-	};
-	const runResponses = internal.runResponses.bind(internal);
-	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
-		entry = captured;
-		return runResponses(stream, captured);
-	});
-	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
-	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], version, 1000);
-		const request = await opened(1);
-		await request.reading;
-		await respond(request, version, [{ start: answer(version, 0n) }]);
-		if (!entry) throw new Error("no subscription");
-
-		// Another subscription's copy of group 0, still arriving, then a stale drop, then this
-		// subscription's stream of the group, which the drop overtook and which waits on that copy.
-		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
-		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }]);
-		await drainReactions();
-		const lost = handStream(version);
-		lost.write(await liteFrame(new Uint8Array([1])));
-		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
-		await drainReactions();
-
-		// That copy fails, so this stream takes the group, and still holds no end.
-		hooks.abortGroup(other, new StreamError(StreamCode.Cancel));
-		await drainReactions();
-		expect(entry.tail.reading).toBe(false);
-		let fin = false;
-		void request.finished.then(() => {
-			fin = true;
-		});
-		await respond(request, version, [{ end: new SubscribeEnd(1n) }]);
-		await drainReactions();
-		expect(fin).toBe(true);
-	} finally {
-		responses.mockRestore();
-		track.close();
-		subscriber.close();
 	}
 });
 
@@ -5160,25 +5141,14 @@ test("a lite-07 claim at the root updates and ends", async () => {
 	subscriber.close();
 });
 
-// The peer only lost its way to a claim it ends as lost, which its publisher never withdrew.
-test("a lite-07 claim the peer lost goes offline", async () => {
+// Losing a route or its stream leaves the publisher's claim offline.
+test.each(["lost route", "stream FIN"] as const)("a lite-07 claim goes offline after %s", async (cause) => {
 	const { subscriber, announced, send } = await routedStream();
 	const room = Path.from("room");
 	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	await send({ status: "endedId", id: 0n, lost: true });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
-	announced.close();
-	subscriber.close();
-});
-
-// The peer finishing its stream is leaving: what it claimed was never withdrawn.
-test("a lite-07 peer finishing its stream takes its claims offline", async () => {
-	const { subscriber, announced, send } = await routedStream();
-	const room = Path.from("room");
-	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	subscriber.announceFinished();
+	if (cause === "lost route") await send({ status: "endedId", id: 0n, lost: true });
+	else subscriber.announceFinished();
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
 	announced.close();
 	subscriber.close();

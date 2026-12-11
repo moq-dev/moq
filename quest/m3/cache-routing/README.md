@@ -37,9 +37,14 @@ a node that says it carries a broadcast). What stands and what goes:
   own: ranked readers, which a TLA+ model shows settle (maintainer,
   2026-11-17, [moq-dev/moq#8986](https://github.com/moq-dev/moq/pull/8986);
   rejected: settled pulls). Its wire targets the first wip version after the
-  lite-07 cut (decided 2026-11-20, superseding 2026-11-19). The port is
-  measured and not yet built, pending the maintainer (the coordinating
-  session, under the maintainer's delegation, 2026-11-19).
+  lite-07 cut (decided 2026-11-20, superseding 2026-11-19). Retargeted
+  2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net/README.md))
+  to `kixel-00-wip` (opt-in multicast-demand adverts ordered on Kixel's Route
+  Stream + rank/offer on the MoQ service's `SUBSCRIBE`/answer) since
+  `moq-lite-08-wip` strips relay routing. The port is
+  measured and not yet built; the maintainer approved building it for its
+  cost saving on 2026-12-08 (`/quest-run`), once the deployment prices
+  links by latency ([select](/quest/m3/cache-routing/select.md)).
 - The non-goal of "one copy across a multi-hop sparse overlay rather than
   among direct neighbors" is dropped: a mesh is the product this serves.
 
@@ -79,4 +84,4 @@ This README's own work, once its child lands:
 
 ## Related
 
-- [Cluster routing](/quest/m3/cluster-routing/README.md) - the node routes this ranks on
+- [Routing guide](/quest/m3/routing-guide.md) - standing route-layer decisions, including the node routes this ranks on

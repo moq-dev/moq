@@ -74,7 +74,8 @@ fn frame_size(scenario: &Scenario, index: u64) -> u64 {
 /// The congestion controller the media's connection runs
 #[derive(Clone, Copy)]
 enum Congestion {
-	Bbr3,
+	/// KBR: BBR3 with the RTT step-down
+	Kbr,
 	/// BBR3 with the delay bound, reading the receive timestamps it asks for
 	DelayBound,
 	/// GCC, reading the receive timestamps it asks for
@@ -129,7 +130,7 @@ impl Default for Scenario {
 			receive_window: None,
 			ack_threshold: None,
 			warmup: 0,
-			congestion: Congestion::Bbr3,
+			congestion: Congestion::Kbr,
 		}
 	}
 }
@@ -288,16 +289,21 @@ fn run(scenario: &Scenario) -> Outcome {
 		transport.ack_frequency = Some(ack);
 	}
 	match scenario.congestion {
-		Congestion::Bbr3 => {}
+		Congestion::Kbr => {
+			transport.congestion = Arc::new(bbr3::Config::kbr());
+		}
 		Congestion::DelayBound => {
 			let mut bbr = bbr3::Config::default();
 			bbr.delay_bound(true);
 			transport.congestion = Arc::new(bbr);
 			transport.receive_timestamps = NonZeroU32::new(32);
+			// Multipath refuses a client's receive timestamps until per-path ones land
+			one_path(&mut transport);
 		}
 		Congestion::Gcc => {
 			transport.congestion = Arc::new(gcc::Config::default());
 			transport.receive_timestamps = NonZeroU32::new(32);
+			one_path(&mut transport);
 		}
 	}
 	let mut config = client_config();
@@ -997,13 +1003,11 @@ impl Cluster {
 }
 
 impl Controller for Cluster {
-	fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-		Default::default()
-	}
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -1022,11 +1026,9 @@ impl Controller for Cluster {
 	}
 
 	fn metrics(&self) -> congestion::Metrics {
-		congestion::Metrics {
-			congestion_window: self.window(),
-			probe_inflight: Some(Self::INFLIGHT),
-			..Default::default()
-		}
+		let mut metrics = congestion::Metrics::new(self.window());
+		metrics.probe_inflight = Some(Self::INFLIGHT);
+		metrics
 	}
 
 	fn probes(&self) -> bool {

@@ -7,9 +7,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/moq-dev/moq/compare/hang-v0.21.25...hang-v0.22.0) - 2026-12-06
+
 ### Changed
 
-- [**breaking**] Declare a fixed nominal duration on each archive timeline and remove the shared duration bound.
+- [**breaking**] The catalog's `sync` section (`sync.clock`, `sync.interval`) replaces the root `archive` and `clock`, which are ignored. HLS and DASH export number segments on `sync.interval`, so a broadcast without it is not HLS-renderable. See `MIGRATE.md`.
+
+## [0.21.25](https://github.com/moq-dev/moq/compare/hang-v0.21.24...hang-v0.21.25) - 2026-11-23
+
+### Fixed
+
+- *(hang)* refuse malformed H.264 codec fields (backport #6847)
+
+## [0.21.24](https://github.com/moq-dev/moq/compare/hang-v0.21.23...hang-v0.21.24) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.23](https://github.com/moq-dev/moq/compare/hang-v0.21.22...hang-v0.21.23) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.22](https://github.com/moq-dev/moq/compare/hang-v0.21.21...hang-v0.21.22) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.21](https://github.com/moq-dev/moq/compare/hang-v0.21.20...hang-v0.21.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.20](https://github.com/moq-dev/moq/compare/hang-v0.21.19...hang-v0.21.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-json
+
+## [0.21.19](https://github.com/moq-dev/moq/compare/hang-v0.21.18...hang-v0.21.19) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.18](https://github.com/moq-dev/moq/compare/hang-v0.21.17...hang-v0.21.18) - 2026-10-28
+
+### Fixed
+
+- *(moq-mux)* send the H.265 picture aspect, not the pixel aspect (backport #5574)
+
+## [0.21.17](https://github.com/moq-dev/moq/compare/hang-v0.21.16...hang-v0.21.17) - 2026-10-22
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-json
+
+## [0.21.16](https://github.com/moq-dev/moq/compare/hang-v0.21.15...hang-v0.21.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.15](https://github.com/moq-dev/moq/compare/hang-v0.21.14...hang-v0.21.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.14](https://github.com/moq-dev/moq/compare/hang-v0.21.13...hang-v0.21.14) - 2026-10-14
+
+### Fixed
+
+- *(hang)* ignore incompatible archive metadata in catalogs (backport #5485) ([#5520](https://github.com/moq-dev/moq/pull/5520))
+
+## [0.21.13](https://github.com/moq-dev/moq/compare/hang-v0.21.12...hang-v0.21.13) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.21.12](https://github.com/moq-dev/moq/compare/hang-v0.21.11...hang-v0.21.12) - 2026-10-11
+
+### Fixed
+
+- *(hang)* accept AV1 profile 2 codec strings ([#5064](https://github.com/moq-dev/moq/pull/5064))
 
 ## [0.21.11](https://github.com/moq-dev/moq/compare/hang-v0.21.10...hang-v0.21.11) - 2026-10-05
 

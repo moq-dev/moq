@@ -38,13 +38,14 @@ from moq_ffi import (
 _MICROSECOND = timedelta(microseconds=1)
 
 
-def _implementation() -> str:
-    """This package's product token, which its sessions advertise ahead of moq-ffi's."""
+def _implementation(prefix: str | None) -> str:
+    """The caller's product tokens, if any, then this package's, which moq-ffi advertises ahead of its own."""
     try:
-        return f"moq-py/{metadata.version('moq-rs')}"
+        own = f"moq-py/{metadata.version('moq-rs')}"
     except metadata.PackageNotFoundError:
         # Imported from a source tree rather than an installed distribution.
-        return "moq-py/dev"
+        own = "moq-py/dev"
+    return own if prefix is None else f"{prefix} {own}"
 
 
 def _strs(value: Sequence[str], name: str) -> list[str]:
@@ -409,7 +410,7 @@ class QuicConfig:
     ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
     an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
     PING interval is refused. ``gso`` and ``mtu_discovery`` leave the
-    choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs BBR v3. ``qlog`` is a
+    choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs KBR. ``qlog`` is a
     directory, which must exist, for qlog traces.
     ``keylog=True`` writes TLS session secrets to the file ``SSLKEYLOGFILE`` names, for
     decrypting a capture; without ``SSLKEYLOGFILE`` the client or server refuses to build.

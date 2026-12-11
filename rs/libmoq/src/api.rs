@@ -800,8 +800,7 @@ pub struct moq_datagram {
 /// Publisher-side raw track properties.
 ///
 /// A null [moq_publish_track] `info` pointer uses the moq-net defaults, including a zero max
-/// age, but with a microsecond timescale, and so does a zero-initialized struct. Set
-/// `timescale_present` with a zero `timescale` for a scale-less track.
+/// age and no timescale, and so does a zero-initialized struct. Set `timescale` for a timed track.
 #[repr(C)]
 pub struct moq_track_info {
 	/// Priority, used to break ties between subscriptions of equal subscriber priority.
@@ -816,12 +815,10 @@ pub struct moq_track_info {
 	/// served.
 	pub max_age_unlimited: bool,
 
-	/// Per-frame timescale in ticks per second, or zero for a scale-less track, whose frames
-	/// carry an unscaled key (`has_scale` false) instead of a time. Ignored unless
-	/// `timescale_present` is set.
+	/// Per-frame timescale in ticks per second, such as 1000000 for microseconds, or zero, the
+	/// default, for a scale-less track, whose frames carry an unscaled key (`has_scale` false)
+	/// instead of a time.
 	pub timescale: u64,
-	/// Whether `timescale` is set. When false, a microsecond timescale applies.
-	pub timescale_present: bool,
 
 	/// A joining subscriber asks for a new group once the newest group's bytes after its
 	/// first frame exceed `refresh` times that frame. `0` asks once any frame follows the first.
@@ -859,17 +856,14 @@ impl TryFrom<&moq_track_info> for moq_net::track::Info {
 	type Error = Error;
 
 	fn try_from(info: &moq_track_info) -> Result<Self, Self::Error> {
-		// Raw tracks default to a microsecond timescale; an explicit one below overrides it.
+		let timescale = match info.timescale {
+			0 => None,
+			scale => Some(moq_net::Timescale::new(scale)?),
+		};
 		let mut out = moq_net::track::Info::default()
-			.with_timescale(moq_net::Timescale::MICRO)
+			.with_timescale(timescale)
 			.with_priority(info.priority)
 			.with_max_age((!info.max_age_unlimited).then(|| std::time::Duration::from_micros(info.max_age_us)));
-		if info.timescale_present {
-			out = out.with_timescale(match info.timescale {
-				0 => None,
-				scale => Some(moq_net::Timescale::new(scale)?),
-			});
-		}
 		let refresh = moq_net::track::Refresh::default()
 			.with_ratio(info.refresh_present.then_some(info.refresh))
 			.with_interval(
@@ -1048,7 +1042,7 @@ pub enum moq_order {
 fn parse_range_time(timestamp: &moq_timestamp) -> Result<u64, Error> {
 	match timestamp.has_scale {
 		false => Ok(timestamp.value),
-		true => Err(moq_net::Error::TimestampMismatch.into()),
+		true => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
 	}
 }
 
@@ -1066,19 +1060,17 @@ pub(crate) unsafe fn parse_subscription(
 		let ranges = ranges
 			.iter()
 			.map(|range| {
-				Ok(moq_net::track::Range {
-					start: match range.start_present {
-						true => moq_net::track::Start::Time(parse_range_time(&range.start)?),
-						false => moq_net::track::Start::Oldest,
-					},
-					end: range.end_present.then(|| parse_range_time(&range.end)).transpose()?,
-					priority: range.priority,
-					order: match range.order {
-						v if v == moq_order::MOQ_ORDER_DESCENDING as u32 => moq_net::track::Order::Descending,
-						v if v == moq_order::MOQ_ORDER_ASCENDING as u32 => moq_net::track::Order::Ascending,
-						_ => return Err(Error::InvalidCode),
-					},
+				Ok(moq_net::track::Range::from(match range.start_present {
+					true => moq_net::track::Start::Time(parse_range_time(&range.start)?),
+					false => moq_net::track::Start::Oldest,
 				})
+				.with_end(range.end_present.then(|| parse_range_time(&range.end)).transpose()?)
+				.with_priority(range.priority)
+				.with_order(match range.order {
+					v if v == moq_order::MOQ_ORDER_DESCENDING as u32 => moq_net::track::Order::Descending,
+					v if v == moq_order::MOQ_ORDER_ASCENDING as u32 => moq_net::track::Order::Ascending,
+					_ => return Err(Error::InvalidCode),
+				}))
 			})
 			.collect::<Result<Vec<_>, Error>>()?;
 		out = out.with_ranges(ranges);
@@ -1725,7 +1717,7 @@ pub struct moq_client_config {
 	/// Whether `quic_mtu_discovery` is present.
 	pub has_quic_mtu_discovery: bool,
 
-	/// Congestion control algorithm name (`bbr`, `cubic`, or `unlimited`), or NULL for the default, BBR v3.
+	/// Congestion control algorithm name (`kbr`, `bbr`, `cubic`, or `unlimited`), or NULL for the default, KBR.
 	pub quic_congestion_control: *const c_char,
 	/// The length in bytes of `quic_congestion_control`.
 	pub quic_congestion_control_len: usize,
@@ -2462,7 +2454,7 @@ pub unsafe extern "C" fn moq_origin_claim(
 /// The broadcast a route owns, to fill with the `moq_publish_*` functions.
 ///
 /// Returns the same positive broadcast handle on every call, or a negative code:
-/// `MOQ_ERROR_BROADCAST_NOT_FOUND` once [moq_publish_close] ended the broadcast.
+/// `MOQ_ERROR_NOT_FOUND` once [moq_publish_close] ended the broadcast.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_route_broadcast(route: u32) -> i32 {
 	ffi::enter(move || {
@@ -2735,7 +2727,7 @@ pub extern "C" fn moq_broadcast_request_reject(request: u32, error_code: u16) ->
 		let request = ffi::parse_id(request)?;
 		let (pending, driver) = State::lock().origin.broadcast_request_take(request)?;
 		driver.check()?;
-		pending.reject(moq_net::Error::App(error_code));
+		pending.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 		driver.check()?;
 		Ok(())
 	})
@@ -3284,7 +3276,7 @@ pub extern "C" fn moq_publish_media_cut(media: u32) -> i32 {
 /// Finish a media track, flushing any buffered frames. No more frames can be written.
 ///
 /// The broadcast keeps the finished track, catalog rendition included, until it closes, so a
-/// late subscriber can still drain it. A failed finish ends the track with its error instead.
+/// late subscriber can still drain it. A failed finish drops the track unfinished instead.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3437,7 +3429,7 @@ pub extern "C" fn moq_publish_container_cut(container: u32) -> i32 {
 /// Finish every track the container publishes and release the handle.
 ///
 /// The broadcast keeps the finished tracks, catalog renditions included, until it closes, so a
-/// late subscriber can still drain them. A failed finish ends the tracks with its error instead.
+/// late subscriber can still drain them. A failed finish drops the tracks unfinished instead.
 /// A text track whose last cue the input never ended fails on its own, returning a mux error
 /// while the other tracks stay finished.
 ///
@@ -3783,15 +3775,14 @@ pub unsafe extern "C" fn moq_publish_track(
 	})
 }
 
-/// Raw track info from an optional C struct, defaulting to a microsecond timescale.
+/// Raw track info from an optional C struct, NULL meaning the defaults.
 ///
 /// # Safety
 /// - `info` must be NULL or a valid pointer to a [moq_track_info] struct.
 pub(crate) unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
-	// Default raw tracks to a microsecond timescale even when no info is given.
 	match unsafe { info.as_ref() } {
 		Some(info) => moq_net::track::Info::try_from(info),
-		None => Ok(moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO)),
+		None => Ok(moq_net::track::Info::default()),
 	}
 }
 
@@ -3932,24 +3923,15 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 	})
 }
 
-/// Abort a raw track with an application error code.
-#[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_track_abort(track: u32, error_code: u16) -> i32 {
-	ffi::enter(move || {
-		let track = ffi::parse_id(track)?;
-		State::lock().publish.track_abort(track, error_code)
-	})
-}
-
-/// Release a raw track handle without finishing or aborting it.
+/// Release a raw track handle without finishing it.
 ///
 /// This is how an on-demand publisher ends a track once its [moq_publish_track_demand] watcher
 /// reports `MOQ_DEMAND_UNWANTED`: a track nobody wants ends cleanly, and a subscriber that joined
-/// since is served by the broadcast's next track request ([moq_publish_requests]), or fails
-/// without a live handler, or when this handle served such a request and no subscriber joined
-/// since. A live [moq_publish_track_requests] handler on the track keeps it open like another
-/// handle, so cancel it with [moq_publish_requests_cancel] too. Returns zero, or a negative
-/// code if the handle is unknown.
+/// since fails, unless this handle served a track request ([moq_track_request_accept]) and a
+/// [moq_publish_requests] handler is live: then the broadcast's next track request serves it, once
+/// per join so a handler failing every time cannot loop. A [moq_publish_track_requests] handler on
+/// the track keeps nothing open: it ends with code 0 once the track is freed. Returns zero, or a
+/// negative code if the handle is unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_free(track: u32) -> i32 {
 	ffi::enter(move || {
@@ -4160,11 +4142,11 @@ pub unsafe extern "C" fn moq_track_request_requests(
 
 /// Accept a track request as a raw track, resolving the waiting subscribers.
 ///
-/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL for the
-/// microsecond default. Returns a non-zero track handle usable with every
+/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL or zeroed is an
+/// untimed track, so set `timescale` for a timed one. Returns a non-zero track handle usable with every
 /// `moq_publish_track_*` function, or a negative code on failure. Once the request's
 /// broadcast closed, the track ends with `UNROUTABLE` and the call fails with
-/// `MOQ_ERROR_BROADCAST_NOT_FOUND`.
+/// `MOQ_ERROR_NOT_FOUND`.
 ///
 /// A track asked for again, because its handle was freed while read, must be accepted with the
 /// `info` it was published with, which its readers hold: another ends the track, and writes
@@ -4513,9 +4495,8 @@ pub unsafe extern "C" fn moq_publish_json_snapshot(
 		let broadcast = ffi::parse_id(broadcast)?;
 		let name = unsafe { ffi::parse_str(name, name_len)? };
 		let config = unsafe { config.as_ref() }.ok_or(Error::InvalidPointer)?;
-		let entry = moq_mux::json::Config::default();
-		let options = moq_mux::json::Options::default().with_deltas(config.deltas);
-		State::lock().publish.json_snapshot(broadcast, name, entry, options)
+		let entry = moq_mux::json::Config::default().with_deltas(config.deltas);
+		State::lock().publish.json_snapshot(broadcast, name, entry)
 	})
 }
 
@@ -5330,9 +5311,10 @@ pub extern "C" fn moq_consume_track_cancel(track: u32) -> i32 {
 /// subscription and drops the payload. To read the payload after all, subscribe to the track
 /// from the group reached.
 ///
-/// `on_read` is called with a [moq_meta_read] for each frame's header, group by group in arrival
-/// order, and for each group that failed after it was received, a gap after which the track
-/// reads on. Each read is borrowed only for the call: copy what you keep. It is then
+/// `on_read` is called with a [moq_meta_read] for each frame's header, group by group in start
+/// order as [moq_consume_track] delivers frames, and with a `MOQ_RAW_READ_GAP` for groups the read
+/// gave up on: a group that failed partway, one stalled past `delay.max` behind newer groups, or
+/// ones the publisher dropped. The track reads on after a gap. Each read is borrowed only for the call: copy what you keep. It is then
 /// called exactly once more with a NULL read and a terminal code: `0` (closed cleanly) or a
 /// negative error, which means only that the track itself ended. After the terminal callback,
 /// `on_read` is never called again and `user_data` is never touched again, so release

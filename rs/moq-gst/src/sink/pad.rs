@@ -56,13 +56,14 @@ impl Sink {
 	}
 }
 
-/// Every configured track name a run has published, and whether it ended.
+/// Every configured track name a publication has published, and whether it ended.
 ///
 /// A name always means the same content, and a reader that saw a track end (here or at a relay)
-/// never follows the name into a successor. So a run never publishes an ended name again: a pad that
-/// would (a new codec config, a pad requested again, a stream resumed after EOS) publishes under the
-/// first `<name>/<n>` the run has not used instead, as js/publish does. Generated names are never
-/// reused, so they are not recorded.
+/// never follows the name into a successor. So a publication never publishes an ended name again: a
+/// pad that would (a new codec config, a pad requested again, a pad's stream resumed after its EOS)
+/// publishes under the first `<name>/<n>` the publication has not used instead, as js/publish does.
+/// A publication restarted after EOS is a new broadcast, so it starts a fresh set. Generated names
+/// are never reused, so they are not recorded.
 #[derive(Clone, Default)]
 pub(super) struct Names(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>);
 
@@ -204,13 +205,13 @@ impl Text {
 			cue
 		);
 
-		self.producer.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(start_micros)?,
-			decode: None,
-			duration: None,
-			payload: Bytes::from(payload.into_bytes()),
-			keyframe: true,
-		})?;
+		self.producer.write(
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(start_micros)?,
+				Bytes::from(payload.into_bytes()),
+			)
+			.with_keyframe(true),
+		)?;
 		// One cue per group, so a late joiner tunes in on the current caption.
 		self.producer.cut(None)?;
 		Ok(())
@@ -383,7 +384,7 @@ impl Pad {
 			// avoids cloning every rendition. Drop it before finalize takes the catalog lock again.
 			let mut catalog = catalog.clone();
 			let resolved = {
-				let current = catalog.modify(catalog.next_timestamp())?;
+				let current = catalog.modify(None)?;
 				let name = media.track.name();
 				if media.audio {
 					current.audio.renditions.contains_key(&name)
@@ -405,6 +406,11 @@ impl Pad {
 			Producer::Idle { caps } | Producer::Reserved { caps, .. } => caps.clone(),
 			Producer::Publishing(_) | Producer::Failed => None,
 		}
+	}
+
+	/// Whether the pad holds a catalog slot but no producer yet, waiting for caps to build one.
+	pub(super) fn awaits_caps(&self) -> bool {
+		matches!(self.producer, Producer::Reserved { .. })
 	}
 
 	/// True once this pad has been invalidated by a bad caps/bitstream; the caller drops its buffers.

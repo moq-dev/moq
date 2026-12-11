@@ -345,7 +345,9 @@ impl Session {
 	/// Returns a consumer for the estimated send bitrate (from the congestion controller).
 	///
 	/// Returns `None` if the QUIC backend doesn't support bandwidth estimation.
-	/// Otherwise it holds an estimate from the start, the session's first sample.
+	/// Otherwise it holds an estimate from the start, the session's first sample. Holding one
+	/// keeps the session sampling; once none is held the estimate clears, so a consumer taken
+	/// later reads `None` until the next sample.
 	pub fn send_bandwidth(&self) -> Option<bandwidth::Consumer> {
 		self.send_bandwidth.as_ref().map(bandwidth::Weak::consume)
 	}
@@ -969,7 +971,10 @@ impl Supervisor {
 			self.goaway = None;
 			if let Some(timeout) = timeout {
 				tracing::warn!(?timeout, "peer did not leave before the GOAWAY deadline; closing");
-				self.close(Error::GoawayTimeout, &Error::GoawayTimeout.to_string());
+				self.close(
+					Error::Session(SessionError::GoawayTimeout),
+					&Error::Session(SessionError::GoawayTimeout).to_string(),
+				);
 			}
 		}
 
@@ -1078,18 +1083,11 @@ impl Supervisor {
 		true
 	}
 
-	/// Take one sample, publishing it to the bandwidth and estimate channels.
+	/// Take one sample, publishing it to the estimate channel.
 	fn sample(&mut self) -> Stats {
 		let now = self.runtime.now();
 		let sample = snapshot(&self.session, now);
 		self.sampled = Some(now);
-		if let Some(producer) = &self.send_bandwidth {
-			// An error means every consumer is gone for good; the stats cell
-			// still wants the sample.
-			if producer.set(sample.estimated_send_rate).is_err() {
-				self.send_bandwidth = None;
-			}
-		}
 		if let Some(estimate) = &self.estimate
 			&& let Ok(mut current) = estimate.write()
 		{
@@ -1103,8 +1101,19 @@ impl Supervisor {
 	}
 
 	/// Take one sample for the readers that asked, and arm the next deadline.
+	///
+	/// Only this publishes the send estimate, so while the sampler idles it stays cleared
+	/// (the setup seed included) through PROBE-driven samples, which nothing refreshes
+	/// once PROBE closes.
 	fn sample_demanded(&mut self) {
 		let sample = self.sample();
+		if let Some(producer) = &self.send_bandwidth {
+			// An error means every consumer is gone for good; the stats cell
+			// still wants the sample.
+			if producer.set(sample.estimated_send_rate).is_err() {
+				self.send_bandwidth = None;
+			}
+		}
 		let mut stats = self.stats.lock();
 		stats.sample = sample;
 		stats.demanded = false;
@@ -1142,6 +1151,14 @@ impl Supervisor {
 			// Not into the stats cell: writing it would wake this sampler's own
 			// registration there, and stats readers demand their own samples.
 			self.sample();
+			// Nothing demands the send estimate, so the setup seed is as stale as any
+			// idle sample: clear it so a later reader waits for its own sample.
+			if matches!(self.mode, SamplerMode::Idle)
+				&& let Some(producer) = &self.send_bandwidth
+				&& producer.set(None).is_err()
+			{
+				self.send_bandwidth = None;
+			}
 		}
 	}
 
@@ -1184,6 +1201,13 @@ impl Supervisor {
 						.as_ref()
 						.is_some_and(|producer| producer.demand().wanted());
 					if !wanted && !self.stats.read().demanded {
+						// Unsampled from here on, so a reader that returns waits for a fresh
+						// sample instead of acting on this one, however old it gets.
+						if let Some(producer) = &self.send_bandwidth
+							&& producer.set(None).is_err()
+						{
+							self.send_bandwidth = None;
+						}
 						self.mode = SamplerMode::Idle;
 						continue;
 					}
@@ -1302,12 +1326,13 @@ impl Drop for Working {
 /// Bounds on what one peer can make a session hold, where its transport does not already.
 ///
 /// Each request holds a stream of its own, so the transport's stream credit bounds those.
-/// A peer that announces past `announces` loses the session, closed with
+/// A peer that announces past `announces` or `announce_bytes` loses the session, closed with
 /// `TOO_MANY_REQUESTS`. The stats sessions rows report announcement and subscription peaks.
 ///
 /// ```
 /// let mut limits = moq_net::session::Limits::default();
 /// limits.announces = 1_000;
+/// limits.announce_bytes = 256 << 10;
 /// limits.live_edges = Some(256 << 20);
 /// let client = moq_net::Client::new().with_limits(limits);
 /// ```
@@ -1317,6 +1342,13 @@ pub struct Limits {
 	/// Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us.
 	pub announces: usize,
 
+	/// Bytes of path the claims a moq-lite-07 peer has announced to us may name in all.
+	///
+	/// A lite-07 claim may copy most of its path from another the peer holds, so a few bytes
+	/// on the wire can name a path thousands of bytes long; this bounds what those paths hold,
+	/// whatever the count.
+	pub announce_bytes: usize,
+
 	/// Bytes the newest group of every track we receive from the peer may hold in all.
 	///
 	/// The cache never evicts a live track's newest group, so a peer holding many quiet
@@ -1325,6 +1357,10 @@ pub struct Limits {
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
 	/// written keeps its newest frame. `None` leaves them unbounded.
+	///
+	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here
+	/// too, and a session past this first gives up its floors' protection, evicting nothing,
+	/// before it sheds any live edge.
 	pub live_edges: Option<u64>,
 }
 
@@ -1333,6 +1369,8 @@ impl Default for Limits {
 	fn default() -> Self {
 		Self {
 			announces: 100_000,
+			// An average path of about 160 bytes at the full count.
+			announce_bytes: 16 << 20,
 			live_edges: None,
 		}
 	}
@@ -1373,29 +1411,38 @@ impl Slots {
 	///
 	/// A peer whose own request runs past its limits loses the session.
 	pub(crate) fn acquire(&self) -> Result<Slot, Error> {
+		self.take(1)
+	}
+
+	/// Take `count` slots until the returned guard drops, or [`Error::TooManyRequests`] when
+	/// they would run past the cap.
+	pub(crate) fn take(&self, count: usize) -> Result<Slot, Error> {
 		use std::sync::atomic::Ordering;
 		let held = self
 			.live
 			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-				(live < self.max).then_some(live + 1)
+				live.checked_add(count).filter(|held| *held <= self.max)
 			})
 			.map_err(|_| Error::TooManyRequests)?
-			+ 1;
-		Ok(self.held(held))
+			+ count;
+		Ok(self.held(held, count))
 	}
 
 	/// Count one entry the transport already bounds until the returned guard drops, past the
 	/// cap too, so entries taken with [`Self::acquire`] see it.
 	pub(crate) fn hold(&self) -> Slot {
 		let held = self.live.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-		self.held(held)
+		self.held(held, 1)
 	}
 
-	fn held(&self, held: usize) -> Slot {
+	fn held(&self, held: usize, count: usize) -> Slot {
 		if let Some((stats, cap)) = &self.stats {
 			stats.hold(*cap, held as u64);
 		}
-		Slot(self.live.clone())
+		Slot {
+			live: self.live.clone(),
+			count,
+		}
 	}
 }
 
@@ -1406,12 +1453,15 @@ impl Default for Slots {
 	}
 }
 
-/// One taken [`Slots`] entry, released on drop.
-pub(crate) struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+/// Slots taken from [`Slots`], released on drop.
+pub(crate) struct Slot {
+	live: Arc<std::sync::atomic::AtomicUsize>,
+	count: usize,
+}
 
 impl Drop for Slot {
 	fn drop(&mut self) {
-		self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+		self.live.fetch_sub(self.count, std::sync::atomic::Ordering::AcqRel);
 	}
 }
 

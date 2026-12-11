@@ -1,4 +1,9 @@
-//! Regular MP4 files, recorded crash-safe.
+//! Regular MP4 files, read, imported, and recorded crash-safe.
+//!
+//! [`Reader`] indexes an MP4 file through a seekable reader, listing each track's catalog entry
+//! and where each sample lies and when it decodes and presents, for a caller that seeks, loops,
+//! or paces the file itself. [`Import`] publishes an MP4 fed in chunks into a broadcast, as
+//! [`fmp4::Import`] does a fragmented one.
 //!
 //! [`Export`] writes a file that is a valid fragmented MP4 while it grows, so a crash still
 //! leaves a playable file, and [`Export::finish`] turns it into a regular MP4 with its `moov`
@@ -22,6 +27,12 @@
 //! its description changes, a `free` box holds a `moov` declaring it, so the final `moov`
 //! can be rebuilt from the file alone.
 
+mod import;
+mod index;
+
+pub use import::{Finished, Import};
+pub use index::{Config, Reader, Sample, Skipped, Track};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::task::Poll;
@@ -33,13 +44,15 @@ use mp4_atom::{Decode, Encode};
 
 use crate::Result;
 use crate::catalog::Stream;
-use crate::container::fmp4::{self, Chunk, Error};
+use crate::container::fmp4::{self, Chunk};
+use crate::container::isobmff::Error;
 
 /// The reserved box: the size of a 64-bit `mdat` header.
 const RESERVED: u64 = 16;
 
 /// The reserved box as a recording writes it, an empty `free` box.
-const FREE: [u8; RESERVED as usize] = [0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const FREE: [u8; RESERVED as usize] =
+	[0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// What a `chpl` box's one-byte counts allow: chapters in the list, and bytes in a title.
 const CHPL_LIMIT: usize = 255;
@@ -131,7 +144,7 @@ impl Finish {
 		self.write_to(file)
 	}
 
-	fn write_to(&self, file: &mut impl Disk) -> std::io::Result<()> {
+	pub(crate) fn write_to(&self, file: &mut impl Disk) -> std::io::Result<()> {
 		if self.reopen {
 			file.write_at(self.mdat_offset, &FREE[..8])?;
 			file.sync()?;
@@ -152,7 +165,7 @@ impl Finish {
 }
 
 /// What [`Finish::write`] needs from a file.
-trait Disk {
+pub(crate) trait Disk {
 	fn set_len(&mut self, len: u64) -> std::io::Result<()>;
 	fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()>;
 	/// Return once everything written so far is on disk.
@@ -172,6 +185,28 @@ impl Disk for std::fs::File {
 
 	fn sync(&mut self) -> std::io::Result<()> {
 		self.sync_all()
+	}
+}
+
+/// A file in memory, which the tests and the `mp4_repair` fuzz target finish.
+#[cfg(any(test, feature = "fuzz"))]
+impl Disk for Vec<u8> {
+	fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+		self.resize(len as usize, 0);
+		Ok(())
+	}
+
+	fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+		let offset = offset as usize;
+		if self.len() < offset + data.len() {
+			self.resize(offset + data.len(), 0);
+		}
+		self[offset..offset + data.len()].copy_from_slice(data);
+		Ok(())
+	}
+
+	fn sync(&mut self) -> std::io::Result<()> {
+		Ok(())
 	}
 }
 
@@ -316,6 +351,8 @@ pub fn repair<F: Read + Seek>(file: &mut F, chapters: &[Chapter]) -> Result<Opti
 	let Some(ftyp) = Atom::read(file, 0, eof)?.filter(|atom| atom.kind == *b"ftyp") else {
 		return Err(Error::Unrepairable("it does not start with an ftyp box").into());
 	};
+	// The finish keeps it, so one a player can't read would leave a file that never plays.
+	ftyp.decode::<_, mp4_atom::Ftyp>(file)?;
 	// Read as bytes, not a box: a finish cut short can leave it half `free` and half `mdat`.
 	let reserved = ftyp.end;
 	let Some(slot) = read_at(file, reserved, RESERVED, eof)? else {
@@ -629,7 +666,7 @@ struct Index {
 	/// The latest description of each track, by track id.
 	descriptions: HashMap<u32, Description>,
 	/// What each track wrote, by track id.
-	tracks: BTreeMap<u32, Track>,
+	tracks: BTreeMap<u32, Written>,
 }
 
 /// How a track is declared.
@@ -677,10 +714,10 @@ impl Description {
 
 /// What one track wrote, in decode order.
 #[derive(Clone, Default)]
-struct Track {
+struct Written {
 	/// One chunk per `trun`, its samples contiguous in the file.
 	chunks: Vec<Run>,
-	samples: Vec<Sample>,
+	samples: Vec<WrittenSample>,
 }
 
 #[derive(Clone)]
@@ -694,7 +731,7 @@ struct Run {
 }
 
 #[derive(Clone)]
-struct Sample {
+struct WrittenSample {
 	size: u32,
 	duration: u32,
 	cts: i64,
@@ -775,7 +812,7 @@ impl Index {
 				count: trun.samples.len() as u32,
 			});
 			for entry in trun.samples.iter() {
-				let sample = Sample {
+				let sample = WrittenSample {
 					size: entry.size.unwrap_or(size),
 					duration: entry.duration.unwrap_or(duration),
 					cts: entry.cts.unwrap_or(0),
@@ -1120,7 +1157,7 @@ struct Timeline {
 }
 
 impl Timeline {
-	fn new(id: u32, trak: &mp4_atom::Trak, track: &Track) -> Result<Self> {
+	fn new(id: u32, trak: &mp4_atom::Trak, track: &Written) -> Result<Self> {
 		// Each fragment's decode time is its first sample's presentation time, so fragments
 		// shorter than a GOP of reordered video step back and forth. Decode on one clock that
 		// a sync sample moves ahead to its fragment's time, which keeps a real gap, and keep
@@ -1214,7 +1251,7 @@ fn edits(delay: u64, media_time: u64, presented: u64) -> Option<mp4_atom::Edts> 
 }
 
 /// The sample tables indexing `track` where its samples lie, each `trun` one chunk.
-fn sample_table(stsd: &mp4_atom::Stsd, track: &Track, timeline: &Timeline) -> mp4_atom::Stbl {
+fn sample_table(stsd: &mp4_atom::Stsd, track: &Written, timeline: &Timeline) -> mp4_atom::Stbl {
 	let mut stts: Vec<mp4_atom::SttsEntry> = Vec::new();
 	for &delta in &timeline.deltas {
 		match stts.last_mut() {
@@ -1250,8 +1287,9 @@ fn sample_table(stsd: &mp4_atom::Stsd, track: &Track, timeline: &Timeline) -> mp
 	}
 
 	let sizes: Vec<u32> = track.samples.iter().map(|sample| sample.size).collect();
+	// A shared size of zero means a table of sizes follows, so empty samples are listed one by one.
 	let stsz = match sizes.first() {
-		Some(&size) if sizes.iter().all(|&other| other == size) => mp4_atom::StszSamples::Identical {
+		Some(&size) if size != 0 && sizes.iter().all(|&other| other == size) => mp4_atom::StszSamples::Identical {
 			count: sizes.len() as u32,
 			size,
 		},
@@ -1338,12 +1376,7 @@ mod tests {
 					.encode()
 					.unwrap(),
 			);
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		})
 	}
 
@@ -1389,26 +1422,6 @@ mod tests {
 	/// Make the writes of `finish` to `file`.
 	fn apply(finish: super::Finish, file: &mut Vec<u8>) {
 		finish.write_to(file).unwrap();
-	}
-
-	impl super::Disk for Vec<u8> {
-		fn set_len(&mut self, len: u64) -> std::io::Result<()> {
-			self.resize(len as usize, 0);
-			Ok(())
-		}
-
-		fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
-			let offset = offset as usize;
-			if self.len() < offset + data.len() {
-				self.resize(offset + data.len(), 0);
-			}
-			self[offset..offset + data.len()].copy_from_slice(data);
-			Ok(())
-		}
-
-		fn sync(&mut self) -> std::io::Result<()> {
-			Ok(())
-		}
 	}
 
 	/// One call a finish made to its file.
@@ -1615,7 +1628,7 @@ mod tests {
 		for i in 0..12u64 {
 			audio.write(raw_frame(i * 20_000, OPUS, i % 5 == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let _finished = audio.finish().unwrap();
 
 		let mut export = export(&live).await;
@@ -1667,6 +1680,68 @@ mod tests {
 		);
 	}
 
+	/// A recording reads back through a [`Reader`](super::Reader) sample for sample, fragmented
+	/// while it grows and regular once finished, with the audio starting 100 ms after the video in
+	/// both.
+	#[tokio::test(start_paused = true)]
+	async fn a_recording_reads_back() {
+		let mut live = Live::avc3();
+		let mut audio = add_opus(&mut live, 312);
+		let video: Vec<_> = (0..9u64).map(|i| video_frame(i * 33_000, i % 3 == 0)).collect();
+		for frame in &video {
+			live.track.write(frame.clone()).unwrap();
+		}
+		for i in 0..12u64 {
+			audio.write(raw_frame(100_000 + i * 20_000, OPUS, i % 5 == 0)).unwrap();
+		}
+		live.track.finish_in_place().unwrap();
+		let _finished = audio.finish().unwrap();
+
+		let mut export = export(&live).await;
+		let mut file = Vec::new();
+		record(&mut export, &mut file).await;
+		let fragmented = file.clone();
+		finish(export, &mut file);
+
+		let written: Vec<Vec<u8>> = video.iter().map(length_prefixed).collect();
+		for data in [fragmented, file] {
+			let mut reader = super::Reader::new(std::io::Cursor::new(data)).unwrap();
+			let tracks = reader.tracks().to_vec();
+			assert_eq!(tracks.len(), 2);
+			let micros = |track: &super::Track, sample: &super::Sample| {
+				sample.timestamp(track.timescale).unwrap().as_micros().unwrap()
+			};
+			// Both tracks count from the earliest sample of either.
+			let origin = tracks
+				.iter()
+				.map(|track| micros(track, &track.samples[0]))
+				.min()
+				.unwrap();
+			let mut read = |track: &super::Track| -> Vec<(u128, bool, Vec<u8>)> {
+				track
+					.samples
+					.iter()
+					.map(|sample| {
+						let at = micros(track, sample) - origin;
+						(at, sample.keyframe, reader.read(sample).unwrap().to_vec())
+					})
+					.collect()
+			};
+			let (video_track, audio_track) = match tracks[0].config {
+				super::Config::Video(_) => (&tracks[0], &tracks[1]),
+				_ => (&tracks[1], &tracks[0]),
+			};
+			let expected: Vec<_> = (0..9u128)
+				.map(|i| (i * 33_000, i % 3 == 0, written[i as usize].clone()))
+				.collect();
+			assert_eq!(read(video_track), expected);
+			let expected: Vec<_> = (0..12u128)
+				.map(|i| (100_000 + i * 20_000, true, OPUS.to_vec()))
+				.collect();
+			assert_eq!(read(audio_track), expected);
+		}
+	}
+
 	/// A rendition that joins after the fragmented moov hides in free boxes until the final
 	/// moov indexes it.
 	#[tokio::test(start_paused = true)]
@@ -1684,7 +1759,7 @@ mod tests {
 		}
 		let _finished = audio.finish().unwrap();
 		live.track.write(video_frame(200_000, true)).unwrap();
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		record(&mut export, &mut file).await;
 
 		let unfinished = atoms(&file);
@@ -1718,12 +1793,7 @@ mod tests {
 			let audio = add_opus(&mut live, 0);
 			record(&mut export, &mut file).await;
 			let name = audio.name().to_string();
-			live.catalog
-				.modify(live.catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.remove(&name);
+			live.catalog.modify(None).unwrap().audio.renditions.remove(&name);
 			record(&mut export, &mut file).await;
 		}
 		assert_eq!(export.fmp4.declarations().count(), 1, "only the video is held");
@@ -1736,14 +1806,9 @@ mod tests {
 		let audio = audio.finish().unwrap();
 		record(&mut export, &mut file).await;
 		let name = audio.name().to_string();
-		live.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.remove(&name);
+		live.catalog.modify(None).unwrap().audio.renditions.remove(&name);
 		live.track.write(video_frame(200_000, true)).unwrap();
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		record(&mut export, &mut file).await;
 		assert_eq!(export.fmp4.declarations().count(), 2);
 
@@ -1767,7 +1832,7 @@ mod tests {
 		for (timestamp, keyframe) in [(100_000, true), (133_000, false), (1_133_000, true), (1_166_000, false)] {
 			live.track.write(video_frame(timestamp, keyframe)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 
 		let mut export = export(&live).await;
 		let mut file = Vec::new();
@@ -1812,7 +1877,7 @@ mod tests {
 		for (i, &timestamp) in presentations.iter().enumerate() {
 			live.track.write(video_frame(timestamp as u64, i % 4 == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 
 		let mut export = export(&live).await.with_fragment_duration(Duration::ZERO);
 		let mut file = Vec::new();
@@ -1921,14 +1986,8 @@ mod tests {
 
 		let mut live = Live::avc3();
 		let mut audio = add_opus(&mut live, 0);
-		if let Some(config) = live
-			.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.values_mut()
-			.next() && let hang::catalog::VideoCodec::H264(h264) = &mut config.codec
+		if let Some(config) = live.catalog.modify(None).unwrap().video.renditions.values_mut().next()
+			&& let hang::catalog::VideoCodec::H264(h264) = &mut config.codec
 		{
 			h264.profile = 110;
 		}
@@ -1976,7 +2035,7 @@ mod tests {
 		for i in 4..9u64 {
 			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		record_indexed(&mut export, &mut file, &mut indexes).await;
 		assert!(indexes.len() > 4, "several writes to cut between");
 
@@ -2015,7 +2074,7 @@ mod tests {
 			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 			audio.write(raw_frame(i * 20_000, OPUS, i == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let _finished = audio.finish().unwrap();
 		let mut export = export(&live).await;
 		let mut file = Vec::new();
@@ -2243,7 +2302,7 @@ mod tests {
 				.write(video_frame(1_000_000 + i * 33_000, i % 3 == 0))
 				.unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let mut export = export(&live).await;
 		let mut file = Vec::new();
 		record(&mut export, &mut file).await;

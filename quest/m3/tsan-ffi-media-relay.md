@@ -2,9 +2,9 @@
 
 ## Goal
 
-Extend the Nightly x86_64 ThreadSanitizer lane beyond `kio` (and `moq-net`, covered by [miri-seeds-tsan](/quest/m3/miri-seeds-tsan.md)) to cover the highest-risk multi-threaded, FFI, and real-time audio/video crates: `moq-ffi` (and generated C bindings once [ffi-exporter](/quest/m3/ffi-exporter.md) replaces retiring `rs/libmoq`), `moq-audio`, `moq-transcode`, and `moq-relay`. Catch real data races across FFI callback boundaries, lock-free audio rings, transcode pipelines, and relay fanout without adding instrumentation shims to production code.
+Extend the Nightly x86_64 ThreadSanitizer lane beyond `kio` and `moq-net` to cover the highest-risk multi-threaded, FFI, and real-time audio/video crates: `moq-ffi` (and generated C bindings once [ffi-exporter](/quest/m3/ffi-exporter.md) replaces retiring `rs/libmoq`), `moq-audio`, `moq-transcode`, and `moq-relay`. Catch real data races across FFI callback boundaries, lock-free audio rings, transcode pipelines, and relay fanout without adding instrumentation shims to production code.
 
-Non-goals: duplicating `moq-net`'s Miri-seeds and TSan setup ([miri-seeds-tsan](/quest/m3/miri-seeds-tsan.md)), instrumenting hand-written `rs/libmoq` (which retires after `0.22.0`), or gating PR `just ci` on `-Zbuild-std` TSan builds (Nightly owns TSan).
+Non-goals: duplicating `moq-net`'s Miri-seeds and TSan setup, instrumenting hand-written `rs/libmoq` (which retires after `0.22.0`), or gating PR `just ci` on `-Zbuild-std` TSan builds (Nightly owns TSan).
 
 ## Plan
 
@@ -26,6 +26,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [moq-net Miri seeds and ThreadSanitizer](/quest/m3/miri-seeds-tsan.md) - establishes the `sh/rs/tsan.sh` pattern for `moq-net`
 - [FFI close wakes outside locks](/quest/m3/ffi-close-wakes-outside-locks.md) - related FFI shutdown/locking correctness work
-- [Static agent guardrails and kio debug lock-order detector](/quest/m3/agent-guardrails.md) - catches lock-order deadlocks deterministically alongside TSan's data-race checks

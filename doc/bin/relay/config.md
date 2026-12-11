@@ -17,7 +17,7 @@ Precedence is CLI, then env, then file, then defaults.
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
-version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-transport-23.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-08-wip and moq-transport-23.
 timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
@@ -110,7 +110,7 @@ Transport tuning, applied to accepted and dialed connections alike.
 
 ```toml
 [quic]
-congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
+congestion_control = "kbr"           # "kbr" (BBR v3 tuned for live media, the default), "bbr", "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
 # idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
 # ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
@@ -125,6 +125,10 @@ qlog = "/var/log/moq/qlog"           # Existing directory.
 
 `congestion_control = "unlimited"` runs no congestion control and no pacing. It
 is meant for tests and controlled links, where nothing else shares the path.
+A Rust application embedding moq-tokio can instead run its own controller by
+implementing [`kongest::Factory`](https://docs.rs/kongest) and setting
+`moq_tokio::quic::CongestionControl::Custom`; it has no TOML, flag, or
+environment form.
 
 Set `keylog` only while debugging, since the file decrypts every captured session.
 Tokio and io\_uring open the configured path at initialization. New Unix files are
@@ -183,11 +187,13 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
-live_edges = 268435456               # Bytes of live edges its tracks hold (256 MiB).
+announce_bytes = "256KiB"            # Bytes of path its moq-lite-07 announcements name.
+live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
-live_edges = 0                       # No bound.
+announce_bytes = "16MiB"
+live_edges = "none"                  # No bound (the default).
 
 [limits.peer.quic]
 max_streams = 100000                 # Concurrent QUIC streams per direction.
@@ -228,6 +234,12 @@ announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
 Zero admits no entries of that kind, not unlimited entries.
 
+`announce_bytes` bounds the paths a session's moq-lite-07 announcements name in all.
+An announcement may copy most of its path from another the session holds, so a few
+bytes on the wire can name a path of up to 4 KiB; past the bound the session closes
+with `TOO_MANY_REQUESTS` too. It takes bytes or a percentage of memory; a zero or
+`"none"` is refused.
+
 `live_edges` bounds the newest group of every track a session publishes to the
 relay. The cache keeps that group whatever its `capacity` or `headroom`, so a
 publisher holding many quiet tracks would otherwise hold one group each past
@@ -239,7 +251,10 @@ fetches share the group's content: those go with their whole edge. A viewer
 reaching a shed frame
 meets it as it would any frame the cache dropped; the group's place on the
 timeline stays, so live joins land where they did. Another session's edges
-are never touched. Here zero means no bound.
+are never touched. `"none"` means no bound, and a zero is refused.
+The same bound also bills the 5 s floor of recent groups the cache keeps behind
+each track the session publishes. A session past it first gives up its floors'
+protection, evicting nothing, and only then sheds live edges.
 Peers default to none: a peer link carries every publisher behind it, and each
 is bounded where it connects.
 
@@ -318,6 +333,7 @@ connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost pric
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
+standby = false                                       # Watch a second route per track and move off one that stalls.
 
 [cluster.api]
 url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.
@@ -340,9 +356,9 @@ See [Clustering](/bin/relay/cluster).
 ## \[connect]
 
 Settings for outbound dials (cluster peers, auth API). Where and with what
-credential to dial come from `[cluster]`, so the relay refuses to start with
-`connect.url` (`--connect`): use `cluster.connect`; or `connect.tokens`
-(`--connect-token`): use `cluster.token` or a peer's `token`.
+credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
+`cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
+`tokens` key.
 
 ```toml
 [connect]
@@ -368,22 +384,36 @@ replacement is up and it carries no subscription or fetch.
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
 duration = "30s"                     # Set the cache idle window and cap every track's max age.
+pins = "1%"                          # Let in-process consumers pin this much past pressure (the default).
 ```
 
 With no settings, the relay targets 10% of system memory free (the cgroup limit
-when set), checked every five seconds, and shrinks the cache toward it as
-publishers write. It is a target, not a hard bound: a burst of writes between
-checks can overshoot it, and the newest group of every live track is kept
+when set). It checks again each time the cache grows by a quarter of the headroom
+(between 1 MiB and 64 MiB) and, on Linux with memory pressure stall information
+(PSI, unprivileged since kernel 6.5), whenever memory pressure stalls the relay's
+cgroup or the host. Where it can't watch its own cgroup's pressure (another OS, or a
+cgroup it may not write, such as under systemd's `ProtectControlGroups=yes`), it also
+checks every five seconds. A shrink evicts
+the stalest cached groups at once, even while publishers are idle. It is a
+target, not a hard bound: memory taken outside the cache between checks can
+overshoot it, and the newest group of every live track is kept
 whatever the target, which each session's `live_edges` limit bounds instead. `headroom` takes bytes or a percentage, and `capacity` also caps
-the cache at an absolute size. `headroom = "0"` removes the governor, so the
+the cache at an absolute size. `headroom = "none"` removes the governor, so the
 cache grows without bound unless `capacity` is set: only run that where every
 publisher is trusted.
+
+`cache.capacity`, `cache.headroom`, and `limits.{client,peer}.live_edges` take
+bytes (`"8GiB"`, `"512MB"`, or a plain number), a percentage of memory (`"10%"`),
+or `"none"` for no bound. Zero means zero bytes: `capacity = "0"` targets nothing
+past each track's newest group, and a `headroom` or `live_edges` that comes to
+zero bytes is refused at startup, so write `"none"` to turn either off.
 
 `capacity` is a byte target, repaid as active publishers write. `duration`
 (30s by default) sets the cache idle window. The cache rounds whole milliseconds
 up to 100 ms ticks with a 100 ms minimum. With sweeps on schedule, a group can
 stay cached for up to twice that window after its last read or write (60s by
 default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
+A track's retention is that window, or its max age when shorter.
 Idle expiry spares the latest group of a live track and groups reserved for
 waiting readers within the byte budget. Setting `duration` also caps how long
 a superseded group stays fresh. When it is unset, each track keeps its own max
@@ -401,10 +431,30 @@ within 16 MB of a flight's fastest reader share it, and a reader leaves its
 flight for the live copy once that copy holds its frame within 16 MB of the live
 reader, which stops the flight. Each hop serves a flight from its own flights in
 turn, up to the publisher, which replays only if it serves past groups. A
-moq-transport hop streams a FETCH's objects after answering it, so it replays a
-finished group, but it refuses a FETCH of a live group that reaches past what
-the group holds, so a live group's replay stops there. When nothing replays it, a reader of a track's newest group asks for a
-new group on tracks that opt into refresh, and any other reader sees `Evicted`.
+moq-transport hop replays finished groups and waits for older groups still
+arriving to finish. Every supported draft refuses an explicit whole-group FETCH
+or a range past the edge of the live group, so live group replay stops there.
+On drafts 20, 22, and 23, a Rust publisher can serve a prefix through Largest
+Object when the FETCH leaves its end implicit and the track originates here or
+arrives over moq-lite. A reader who cannot replay the newest group asks for a
+new group on tracks that opt into refresh. Other readers who lose their group
+see `Evicted`.
+
+Pressure never evicts a track below a floor: the newest groups behind its live
+edge spanning 5 s (never more than the track's retention). Only tracks this relay
+originates keep one, those a client or an in-process publisher sends it; a peer's
+or upstream's copy can be fetched again. Floors bill the publisher's
+`limits.client.live_edges`: a session past it first lets its floors be evicted,
+then sheds live edges. With `live_edges = "none"`, floors are kept only while
+they fit the target beside everything else pressure keeps. A consumer running in
+the relay process (a segmenter, a recorder) can also pin cached groups it still
+needs, within `pins` (1% of memory by default; a pin past it is refused, `"0"`
+refuses every pin over cached groups, and `"none"` is refused at startup). A pin
+lasts until the consumer drops it. Idle expiry (`duration`) still takes floors and
+pinned groups as usual (sparing a live track's latest group), so a stalled consumer
+holds nothing else past that window. A shrink below
+what pressure keeps evicts everything else and waits for pins to drop. The
+`moq_relay_cache_pinned_bytes` metric counts live edges, floors, and pins.
 
 While a group has readers, the relay receives at most 16 MB of it past the
 fastest one, then stops reading its stream until that reader catches up, so
@@ -440,6 +490,12 @@ node's totals count everything since its run began, so billing reads those;
 a bucket's per-path traffic and per-label sessions and HTTP requests are for
 dashboards. Session counters report how close sessions come to the
 per-session limits, past which one is closed with `TOO_MANY_REQUESTS`.
+The ingress side of the totals and prefix tracks also reports each publisher's
+[timeliness](/concept/stats#traffic): how late its live media arrives against
+the track's own clock, its stalls, and timestamps that go backwards, measured by
+the relay with no help from the publisher. A publisher connected over
+`moq-lite-06` or older reports none, since the relay's copy of its tracks keeps
+no timescale. The Prometheus `/metrics` endpoint does not export them yet.
 With `roots`, a session also reads its own root's stats at `<prefix>/node/<node>`
 under that root with a grant on the root alone, and sees nothing of other roots;
 leave it off when a root's members should not see its traffic.
@@ -471,6 +527,11 @@ requests. A non-WebSocket first request releases that hold; HTTPS h2 releases at
 ALPN because extended CONNECT is disabled. A later WebSocket upgrade on the same
 keep-alive connection joins the drain when its headers arrive. The internal
 listener is unaffected.
+
+`drain_timeout` is also the grace a session gets when its lease is revoked with
+`reconnect` (see [Authentication](/bin/relay/auth#in-process)): it is sent the
+same GOAWAY, back to this relay, and closed at the end of the window. At zero
+it is closed at once with `GoawayTimeout`, likely before the GOAWAY reaches it.
 
 The relay exits as soon as every admitted connection and dialed link has left, or immediately on
 a second signal. When the window ends, it stops waiting for connections still

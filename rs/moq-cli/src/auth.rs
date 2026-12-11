@@ -53,11 +53,11 @@ impl Args {
 
 				let mut key = moq_auth::Key::generate(algorithm, Some(id.clone()))?;
 				if !publish.is_empty() || !subscribe.is_empty() {
-					key = key.with_scope(moq_auth::Scope {
+					key = key.with_scope(moq_auth::Scope::new(
 						root,
-						publish: publish.into_iter().collect(),
-						subscribe: subscribe.into_iter().collect(),
-					})?;
+						publish.into_iter().collect::<moq_auth::Prefixes>(),
+						subscribe.into_iter().collect::<moq_auth::Prefixes>(),
+					))?;
 				}
 
 				// `-` is stdout, the default for the private key.
@@ -1343,12 +1343,11 @@ link = "none"
 		let server = moq_auth::serve::Server::new(serve.merged(&cli, &env).unwrap().policy().unwrap()).unwrap();
 
 		let mut session = moq_auth::Request::new("relay", moq_auth::Transport::Quic, "/");
-		session.tls = Some(moq_auth::Peer {
-			name: "alice".into(),
-			fingerprint: leaf.clone(),
-			chain: vec![leaf.clone()],
-			expires: None,
-			issuer: "CN=affiliates".into(),
+		session.tls = Some({
+			let mut peer = moq_auth::Peer::new("alice", leaf.clone());
+			peer.chain = vec![leaf.clone()];
+			peer.issuer = "CN=affiliates".into();
+			peer
 		});
 		let publish = |grant: Option<moq_auth::Grant>| grant.unwrap().publish.path;
 		assert_eq!(
@@ -1427,7 +1426,7 @@ link = "none"
 		assert!(!stale.exists());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn generate_writes_a_usable_keypair() {
 		let dir = tempfile::tempdir().unwrap();
 		let private = dir.path().join("private.jwk");
@@ -1664,6 +1663,8 @@ link = "none"
 
 	#[tokio::test]
 	async fn revalidate_posts_against_the_internal_listener() {
+		// A real HTTP listener, so this runs on the wall clock.
+		kio::clock::host_time();
 		let sessions = moq_relay::session::Registry::new();
 		let mut request = moq_auth::Request::new("relay-1", moq_auth::Transport::Quic, "/demo/room");
 		request.id = "abc".into();
