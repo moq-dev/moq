@@ -52,7 +52,7 @@ def test_missing_provider_keys_fail_loud():
 
 
 def test_blog_url_can_be_disabled():
-    cfg = Config.from_environ(_live_env(VOICE_BLOG_URL="none"))
+    cfg = Config.from_environ(_live_env(VOICE_BLOG_URL=""))
     assert cfg.blog_url is None
 
 

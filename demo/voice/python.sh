@@ -21,23 +21,25 @@ export PYTHONPATH=
 # 2. manylinux wheels (Pipecat's loudness/onnxruntime wheels and moq's cdylib)
 #    link libstdc++ and libz, which under Nix are in no default loader path.
 #    Ask the compiler on PATH where they are rather than hardcoding store hashes
-#    that move with every nixpkgs bump.
-libs=()
-for lib in libstdc++.so.6 libz.so.1; do
-    found="$(g++ -print-file-name="$lib")"
-    # g++ echoes the bare name back when it cannot place the library.
-    [[ "$found" == /* ]] && libs+=("$(dirname "$found")")
-done
-if [[ ${#libs[@]} -eq 0 ]]; then
-    echo "python.sh: g++ cannot locate libstdc++ or libz; run inside the devshell." >&2
-    exit 1
-fi
+#    that move with every nixpkgs bump. macOS wheels need none of this.
+if [[ "$(uname -s)" == Linux ]]; then
+    libs=()
+    for lib in libstdc++.so.6 libz.so.1; do
+        found="$(g++ -print-file-name="$lib")"
+        # g++ echoes the bare name back when it cannot place the library.
+        [[ "$found" == /* ]] && libs+=("$(dirname "$found")")
+    done
+    if [[ ${#libs[@]} -eq 0 ]]; then
+        echo "python.sh: g++ cannot locate libstdc++ or libz; run inside the devshell." >&2
+        exit 1
+    fi
 
-LD_LIBRARY_PATH="$(
-    IFS=:
-    echo "${libs[*]}"
-)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LD_LIBRARY_PATH
+    LD_LIBRARY_PATH="$(
+        IFS=:
+        echo "${libs[*]}"
+    )${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LD_LIBRARY_PATH
+fi
 
 # 3. uv's standalone CPython looks for an FHS OpenSSL CA bundle that NixOS
 #    does not keep at the compiled-in path, and minimal systemd user units

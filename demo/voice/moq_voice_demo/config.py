@@ -86,7 +86,7 @@ class Config:
 
         raw_blog = environ.get("VOICE_BLOG_URL", DEFAULT_BLOG_URL).strip()
         blog_url: str | None = None
-        if raw_blog and raw_blog.lower() != "none":
+        if raw_blog:
             _validate_http_url(raw_blog, "VOICE_BLOG_URL")
             blog_url = raw_blog
 

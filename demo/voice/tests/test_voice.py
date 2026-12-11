@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 
+from moq_voice_demo import voice
 from moq_voice_demo.voice import AgentWords, UserTrack, VoiceTimeline, _legacy_timestamp_us
 
 
@@ -37,6 +38,44 @@ def test_arrivals_preserve_order_and_floor_ticks():
         (2, 3_360, 40),
     ]
     assert [row["sequence"] for row in arrivals] == [0, 1]
+
+
+def test_arrivals_stop_at_the_window_bound_until_a_turn_ends(monkeypatch):
+    monkeypatch.setattr(voice, "_MAX_ARRIVALS", 2)
+    window = Mock()
+    timeline = VoiceTimeline(window, _broadcast_now, clock_ns=lambda: 0)
+    timeline.track("mic", 1_000)
+    for ts in (1_000, 2_000, 3_000):
+        timeline.arrival("mic", ts)
+    assert [row["media_ticks"] for row in _rows(window)] == [1, 2]
+
+    timeline.turn("mic", True, 3, 0)
+    timeline.turn("mic", False, 3, 0)
+    timeline.arrival("mic", 4_000)
+    assert _rows(window)[-1]["media_ticks"] == 4
+
+
+class _Group:
+    def __init__(self, frames: list[bytes], error: Exception | None = None) -> None:
+        self._frames, self._error = frames, error
+
+    def __aiter__(self):
+        return self._iter()
+
+    async def _iter(self):
+        for payload in self._frames:
+            yield Mock(payload=payload)
+        if self._error is not None:
+            raise self._error
+
+
+async def test_failed_group_is_a_gap_not_the_end_of_arrivals():
+    window = Mock()
+    timeline = VoiceTimeline(window, _broadcast_now, clock_ns=lambda: 0)
+    timeline.track("mic", 1_000_000)
+    await timeline._stamp_group("mic", _Group([bytes([10, 0])], RuntimeError("group expired")))
+    await timeline._stamp_group("mic", _Group([bytes([20, 0])]))
+    assert [row["media_ticks"] for row in _rows(window)] == [10, 20]
 
 
 def test_boundary_pops_records_before_latest_exchange():

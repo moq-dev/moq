@@ -72,7 +72,7 @@ Published on `voice/{id}.hang` as a `moq-json` window holding the latest exchang
 | `CARTESIA_API_KEY` | required (live) | Cartesia Sonic TTS key. |
 | `CARTESIA_VOICE_ID` | stock Pipecat voice | Cartesia voice UUID. |
 | `VOICE_LLM_MODEL` | `gpt-5.6-luna` | OpenAI model name. |
-| `VOICE_BLOG_URL` | `https://moq.dev/blog.json` | Optional JSON blog archive loaded into the system prompt at startup (`none` to disable). |
+| `VOICE_BLOG_URL` | `https://moq.dev/blog.json` | Optional JSON blog archive loaded into the system prompt at startup (empty to disable). |
 | `VOICE_REQUEST_PREFIX` | `viewer/voice` | Broadcast prefix watched for incoming caller sessions. |
 | `VOICE_RESPONSE_PREFIX` | `voice` | Broadcast prefix used for replies and `<prefix>/status`. |
 | `VOICE_MAX_SESSIONS` | `3` | Maximum concurrent calls. |

@@ -302,7 +302,6 @@ def _install_pipecat_and_runtime_stubs() -> None:
             "MOQTrack": SimpleNamespace,
             "MOQTrackType": SimpleNamespace(AUDIO="audio"),
             "MOQTransport": SimpleNamespace,
-            "_is_peer_gone": lambda _err: False,
         },
         "pipecat.workers": {},
         "pipecat.workers.runner": {"WorkerRunner": SimpleNamespace},

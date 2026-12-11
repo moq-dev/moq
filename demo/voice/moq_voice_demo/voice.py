@@ -45,7 +45,6 @@ from pipecat.transports.moq.transport import (
     MOQTrack,
     MOQTrackType,
     MOQTransport,
-    _is_peer_gone,
 )
 
 # Every group the publisher still holds; its own max age clamps this. The
@@ -59,6 +58,12 @@ _REFRESH = moq.TrackRefresh(ratio=1)
 
 # voice.json's ticks per second: every edit is stamped at a whole millisecond.
 _TIMESCALE = 1_000
+
+# Arrival records stay in the window until a turn ends, which an open mic or a
+# flooding caller may never do. Ten minutes of 20 ms frames, twice the default
+# call limit, covers any real exchange; later frames go unstamped so one caller
+# cannot grow the shared worker's memory.
+_MAX_ARRIVALS = 30_000
 
 
 def raw_subscription() -> Subscription:
@@ -127,6 +132,8 @@ class VoiceTimeline:
     def arrival(self, track: str, timestamp_us: int) -> None:
         """Stamp a raw frame immediately on delivery, before decoder or VAD."""
         self._validate_time(track, timestamp_us)
+        if len(self._arrivals) >= _MAX_ARRIVALS:
+            return
         media_ticks = timestamp_us * self._timescales[track] // 1_000_000
         index = self._push(
             "arrival",
@@ -266,10 +273,14 @@ class VoiceTimeline:
                     task.add_done_callback(lambda _, group=group: group.cancel())
 
     async def _stamp_group(self, track: str, group: GroupConsumer) -> None:
-        async for frame in group:
-            timestamp_us = _legacy_timestamp_us(frame.payload)
-            if timestamp_us is not None:
-                self.arrival(track, timestamp_us)
+        try:
+            async for frame in group:
+                timestamp_us = _legacy_timestamp_us(frame.payload)
+                if timestamp_us is not None:
+                    self.arrival(track, timestamp_us)
+        except Exception as e:
+            # A group that expires or arrives malformed is a gap; later groups still count.
+            logger.debug(f"voice arrivals skipped a group: {e}")
 
     def finish(self) -> None:
         self._window.finish()
@@ -660,14 +671,6 @@ class VoiceRecorder:
 
 
 def _log_failure(task: asyncio.Task[None]) -> None:
-    if task.cancelled():
-        return
-    error = task.exception()
-    if error is None:
-        return
-    group = error if isinstance(error, BaseExceptionGroup) else BaseExceptionGroup("", [error])
-    _, failure = group.split(_is_peer_gone)
-    if failure is None:
-        logger.debug("voice timeline arrivals ended with the peer")
-    else:
-        logger.opt(exception=error).error("voice timeline arrivals failed")
+    # Arrivals are telemetry and end with the caller, so any end is worth only a debug line.
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.debug(f"voice timeline arrivals ended: {error}")

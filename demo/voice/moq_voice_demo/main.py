@@ -108,6 +108,8 @@ class VoiceWorker:
 
     async def _wake_at_midnight(self) -> None:
         await asyncio.sleep(seconds_until_utc_midnight(self._wall()))
+        # Clear first so an early wake, still before the rollover, schedules another.
+        self._midnight_task = None
         self._emit_status()
 
     async def _serve_session(self, lease: Lease, request_path: str) -> None:
@@ -136,8 +138,10 @@ class VoiceWorker:
 
     def handle_event(self, event: Any) -> None:
         """Process one announcement event from `client.announced(request_prefix)`."""
-        # Every variant carries `announce`; uniffi's stubs type only the enum.
-        path: str = event.announce.prefix  # pyright: ignore[reportAttributeAccessIssue]
+        # Other variants (such as `Unknown`) carry no `announce`.
+        if not isinstance(event, (moq.AnnounceEventPresent, moq.AnnounceEventAbsent)):
+            return
+        path = event.announce.prefix
         session_id = parse_request_id(self._config.request_prefix, path)
         if session_id is None:
             return
@@ -149,8 +153,6 @@ class VoiceWorker:
                 task.cancel()
             return
 
-        if not isinstance(event, moq.AnnounceEventPresent):
-            return
         if session_id in self._sessions:
             return
 
@@ -255,7 +257,9 @@ async def _run_main(argv: list[str] | None = None) -> None:
     config = Config.from_environ(relay_url=args.url, fake=args.fake, log_level=args.log_level)
 
     logger.remove()
-    logger.add(sys.stderr, level=config.log_level)
+    # `diagnose` would print locals such as the relay URL's JWT in tracebacks, and
+    # Pipecat's DEBUG records carry prompts, transcripts, and replies.
+    logger.add(sys.stderr, level=config.log_level, diagnose=False, filter={"pipecat": "INFO"})
 
     blog_context: str | None = None
     if not config.fake and config.blog_url is not None:

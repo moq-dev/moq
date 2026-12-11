@@ -15,6 +15,10 @@ printf '%s|%s|%s\n' "$PYTHONPATH" "$LD_LIBRARY_PATH" "${SSL_CERT_FILE:-}"
 EOF
 chmod +x "$scratch/.venv/bin/python"
 
+# Run as Linux, where manylinux wheels need the loader path.
+printf '#!/usr/bin/env bash\necho Linux\n' >"$scratch/bin/uname"
+chmod +x "$scratch/bin/uname"
+
 # A compiler that places libstdc++ but not libz, as the devshell's does.
 cat >"$scratch/bin/g++" <<'EOF'
 #!/usr/bin/env bash
@@ -39,6 +43,15 @@ echo "${1#-print-file-name=}"
 EOF
 if PATH="$scratch/bin:$PATH" "$scratch/python.sh" >/dev/null 2>&1; then
     echo "python.test: ran without locating libstdc++ or libz" >&2
+    exit 1
+fi
+
+# macOS wheels need no loader path, so no compiler is consulted.
+printf '#!/usr/bin/env bash\necho Darwin\n' >"$scratch/bin/uname"
+actual="$(PATH="$scratch/bin:$PATH" PYTHONPATH=/devshell LD_LIBRARY_PATH=/existing SSL_CERT_FILE=/custom/ca.pem "$scratch/python.sh")"
+expected="|/existing|/custom/ca.pem"
+if [[ "$actual" != "$expected" ]]; then
+    echo "python.test: on Darwin expected $expected, got $actual" >&2
     exit 1
 fi
 
