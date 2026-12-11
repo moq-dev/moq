@@ -969,15 +969,19 @@ export class Decoder {
 		return true;
 	}
 
-	// A buffered subscription holds its head until it spans the floor, which playback waits for
-	// anyway, or has waited the live join's max.
+	// A buffered subscription holds its head until it spans the floor, what the ring holds of the
+	// delay, which startup waits for anyway, or has waited the live join's max.
 	#order(config: DecoderConfig): Order<FrameRead> {
 		if (!this.sync.out.buffered.peek()) return new Order(undefined);
 		return new Order({
-			bounds: () => ({
-				floor: this.sync.out.delay.peek().asMicros(),
-				maxDelay: this.#subscribeMaxDelay.peek().asMicros(),
-			}),
+			bounds: () => {
+				const delay = this.sync.out.delay.peek();
+				const ring = this.#ring.peek();
+				return {
+					floor: (ring ? ring.held(delay) : delay).asMicros(),
+					maxDelay: this.#subscribeMaxDelay.peek().asMicros(),
+				};
+			},
 			duration: ({ frame }) => readDuration(frame, config).asMicros(),
 		});
 	}

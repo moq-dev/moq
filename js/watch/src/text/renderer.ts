@@ -4,7 +4,7 @@ import * as Container from "@moq/hang/container";
 import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
-import { subscribeMedia } from "../media.ts";
+import { mediaOrder, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
 import { renderable, type Source } from "./source.ts";
 import { TranscriptOverlay } from "./transcript.ts";
@@ -334,9 +334,10 @@ export class Renderer {
 				broadcast: active,
 				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
-				// Joins as audio and video do, the shared max delay back, so a buffered player shows the
-				// cues of a reply written in one burst from its opening.
+				// Joins as audio and video do, the shared max delay back and oldest first while buffered, so
+				// a buffered player shows the cues of a reply written in one burst from its opening.
 				delay: new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max })),
+				order: new Derived([this.sync.out.buffered], mediaOrder),
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };

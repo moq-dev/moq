@@ -657,7 +657,7 @@ for (const cmaf of [false, true]) {
 			frameTimestamp = 60_000;
 			playback.push({ ...frame(), group: 4n });
 			await waitFor(playback.inserted, (value) => value.length >= 5);
-			expect(playback.inserted().slice(0, 5)).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
+			expect(playback.inserted()).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
 		} finally {
 			playback.close();
 		}
@@ -2317,7 +2317,7 @@ for (const cmaf of [false, true]) {
 					playback.push({ ...frame(), group: BigInt(1 + ms / 20) });
 					await playback.caughtUp();
 				}
-				expect(playback.inserted().slice(inserted, inserted + 5)).toEqual(
+				expect(playback.inserted().slice(inserted)).toEqual(
 					(buffered ? [0, 20, 40, 60, 80] : [140, 160]).map((ms) => start + ms * 1000),
 				);
 

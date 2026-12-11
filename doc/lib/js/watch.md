@@ -269,8 +269,8 @@ lookahead and `stretch`; a zero `stretch` still turns the stretch off:
 `delay`, since playback only skips ahead once media sits more than
 `delay + lookahead` past the playhead.
 
-A nonzero `lookahead` joins audio and video `delay + lookahead` behind the
-newest frame, rather than `delay`, and subscribes oldest group first. A reply
+A nonzero `lookahead` joins audio, video, and captions `delay + lookahead`
+behind the newest frame, rather than `delay`, and subscribes oldest group first. A reply
 written in one burst before the player subscribes has its future-dated end as
 the newest frame, so it still plays from its opening as long as it fits in the
 lookahead, and the opening arrives before its live edge rather than after it.
