@@ -1,7 +1,8 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are literal strings.
 // Runner timing and action execution stay in CI. These tests check the cache and corpus setup.
-import { readdir } from "node:fs/promises";
+
 import { expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
 
 type Step = {
 	name?: string;
@@ -11,6 +12,14 @@ type Step = {
 	if?: string;
 };
 
+type Job = {
+	uses?: string;
+	"runs-on"?: unknown;
+	environment?: unknown;
+	permissions?: Record<string, string>;
+	steps?: Step[];
+};
+
 test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without B2 credentials", async () => {
 	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
 	const setups = action.runs.steps.filter((step: Step) => step.uses?.startsWith("jdx/mr-boxington-action@"));
@@ -18,8 +27,7 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 	const selfHosted = setups[0];
 	expect(selfHosted.id).toBe("mbx-self-hosted");
 	expect(selfHosted.if).toBe("runner.environment == 'self-hosted'");
-	const evalExpr = (expr: string) =>
-		new Function("runner", `return (${expr.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`);
+	const evalExpr = (expr: string) => new Function("runner", `return (${expr.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`);
 	const selfHostedBackend = evalExpr(selfHosted.with.backend);
 	// GitHub's expression `startsWith`, so the guard evaluates as written.
 	const startsWith = (value: string, prefix: string) => value.startsWith(prefix);
@@ -88,9 +96,8 @@ test("every hosted job using the Rust cache can request an OIDC token and holds 
 		const text = await Bun.file(`.github/workflows/${name}`).text();
 		expect(text, `${name} must not read the retired MBX_B2_* secrets`).not.toContain("MBX_B2_");
 		const workflow = Bun.YAML.parse(text);
-		const uses = (job: { steps?: Step[] }) =>
-			(job.steps ?? []).some((step) => step.uses === "./.github/actions/rust-cache");
-		for (const [id, job] of Object.entries<any>(workflow.jobs ?? {})) {
+		const uses = (job: Job) => (job.steps ?? []).some((step) => step.uses === "./.github/actions/rust-cache");
+		for (const [id, job] of Object.entries<Job>(workflow.jobs ?? {})) {
 			if (!uses(job) || JSON.stringify(job["runs-on"] ?? "").includes("self-hosted")) continue;
 			hostedUsers.push(`${name}:${id}`);
 			expect(job.permissions?.["id-token"], `${name}:${id} must grant id-token: write`).toBe("write");
@@ -99,11 +106,11 @@ test("every hosted job using the Rust cache can request an OIDC token and holds 
 			);
 		}
 		// A reusable workflow's caller cannot raise its token above what the caller grants.
-		for (const [id, job] of Object.entries<any>(workflow.jobs ?? {})) {
+		for (const [id, job] of Object.entries<Job>(workflow.jobs ?? {})) {
 			const callee = /^\.\/\.github\/workflows\/(.+\.yml)$/.exec(job.uses ?? "")?.[1];
 			if (callee === undefined) continue;
 			const called = Bun.YAML.parse(await Bun.file(`.github/workflows/${callee}`).text());
-			const needs = Object.values<any>(called.jobs).some((inner) => inner.permissions?.["id-token"] === "write");
+			const needs = Object.values<Job>(called.jobs).some((inner) => inner.permissions?.["id-token"] === "write");
 			if (needs) expect(job.permissions?.["id-token"], `${name}:${id} calls ${callee}`).toBe("write");
 		}
 	}
