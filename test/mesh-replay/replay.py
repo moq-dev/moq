@@ -737,7 +737,9 @@ connect = [{", ".join(peers)}]
             self.totals.restart()
         self.negotiated.restart()
         self.started = time.time()
-        self.proc.start([build.binary, str(path)])
+        # The config's level alone, since an inherited one would hide the INFO lines link versions are read from.
+        env = {k: v for k, v in os.environ.items() if k not in ("RUST_LOG", "MOQ_LOG_LEVEL")}
+        self.proc.start([build.binary, str(path)], env)
         deadline = time.time() + 30
         while time.time() < deadline:
             if not self.proc.alive:
@@ -1011,7 +1013,8 @@ class Run:
             if "down" in self.versions().values():
                 linked_at = None
             elif linked_at is None:
-                linked_at = now
+                # Stamped after the checks above, so their time never counts toward quiet.
+                linked_at = time.time()
             # After reading the readers, which takes a while, so counters that moved meanwhile count.
             # Quiet counts from the links' return too, so what they announce on it is waited for.
             last = max(self.changed(), restored, linked_at or restored)
