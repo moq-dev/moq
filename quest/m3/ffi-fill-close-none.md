@@ -8,7 +8,7 @@ Make `MoqTrackRequests::requested_fill` return `Ok(None)` when ended by a normal
 
 - Raised in review of [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616).
 - Give `MoqTrackRequests` a closed signal (like `libmoq`'s `ended` consumer) so `requested_fill` returns `Ok(None)` on broadcast close instead of racing `Err(Cancelled)` vs `Ok(None)`.
-- Update tests and the Go, Python, Swift, Kotlin, Dart, and C++ wrapper docs that currently state `"Cancelled or None"`.
+- Update tests and the Go, Python, Swift, Kotlin, and C++ wrapper docs that currently state `"Cancelled or None"`.
 
 ## Closes
 

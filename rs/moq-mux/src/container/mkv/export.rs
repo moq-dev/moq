@@ -473,7 +473,10 @@ impl<S: Stream> Export<S> {
 			let (name, frame) = match self.held.take() {
 				Some(held) => held,
 				None => match self.jitter.poll_next(waiter) {
-					Poll::Ready(ready) => (ready.track, ready.item),
+					Poll::Ready(ready) => {
+						let ready = ready?;
+						(ready.track, ready.item)
+					}
 					Poll::Pending if std::mem::take(&mut released) => {
 						self.fill(waiter)?;
 						continue;

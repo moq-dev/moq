@@ -38,7 +38,3 @@ Public API: none. Wire: none.
 ## Hosts
 
 - linux - io_uring and `/proc` sampling
-
-## Related
-
-- [Relay allocations](/quest/m4/perf/relay-allocs.md) - steady-state allocation cost, where this measures growth

@@ -1089,7 +1089,7 @@ mod tests {
 	#[tokio::test]
 	async fn one_port_serves_quic_and_webrtc() {
 		let demux = crate::quic::demux::Demux::default();
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		let counters = demux.counters().clone();
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
@@ -1271,6 +1271,10 @@ mod tests {
 		let cubic = build(CongestionControl::Cubic);
 		assert!(cubic.metrics().ssthresh.is_some());
 		assert!(!cubic.probes());
+
+		let kbr = build(CongestionControl::Kbr);
+		assert!(kbr.probes());
+		assert!(kbr.metrics().pacing_rate.is_some());
 
 		let bbr = build(CongestionControl::Bbr);
 		assert!(bbr.probes());

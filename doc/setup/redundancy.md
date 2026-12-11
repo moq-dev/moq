@@ -125,8 +125,10 @@ only publisher cannot be repaired by adding routes to it.
 
 ## Hitless protection at the boundaries
 
-For ST 2022-7 protection downstream, form both RTP legs from one broadcast and
-supply matching RTP packetization in the downstream system. Independent
+For ST 2022-7 protection downstream, form both RTP legs from one broadcast.
+Two [`moq export ts --passthrough --rtp`](/bin/ts#passthrough-mode) exports of a
+constant-rate source send matching datagrams through independent importers and
+relays; otherwise supply matching RTP packetization in the downstream system. Independent
 publishers switching at one path are different broadcasts, so their output is
 not a pair of identical protection legs.
 

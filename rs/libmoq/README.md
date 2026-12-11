@@ -81,7 +81,7 @@ int32_t moq_session_request_free(uint32_t request);
 // Origin
 int32_t moq_origin_create(void);
 int32_t moq_origin_create_with(const moq_origin_config *config);
-// config (NULL for the default): proxy forwards broadcasts learned from other sessions to moq-lite-07 peers, as a relay does; standby moves a track read through a peer to the next-best route once its route falls behind.
+// config (NULL for the default): proxy forwards broadcasts learned from other sessions to moq-lite-07 peers, as a relay does.
 int32_t moq_origin_close(uint32_t origin);
 int32_t moq_origin_request(uint32_t origin, const char *path, uintptr_t path_len, uint32_t identity, moq_status_callback on_broadcast, void *user_data);
 int32_t moq_origin_request_cancel(uint32_t task);
@@ -257,7 +257,8 @@ A failure that belongs to one group is that group's: a raw reader gets a
 
 `moq_consume_meta` reads a track's metadata: each frame's group, index,
 declared size, and timestamp in a `moq_meta_read`'s `header`, without its
-payload, and a gap for a group that failed partway. Each read is borrowed for
+payload, group by group in start order, and a gap for groups it read past,
+skipped or failed partway, as a raw reader does. Each read is borrowed for
 its callback, so there is nothing to free. It is a subscription of its own
 beside any `moq_consume_track` of the same track.
 

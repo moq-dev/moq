@@ -12,7 +12,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 - ✅ Pillar 4 (`moq-relay` + `moq-auth`) runs in `m4` using code-level proofs (`kio::model`, Verus, and Kani where bounded parsing fits), with no new TLA+ models.
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) lands, liveness (auth-refresh propagation, cluster handoff, and drain termination) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) lands, liveness (auth-refresh propagation, cluster handoff, and drain termination) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Scope of implicit invariants to extract and check:
 1. **`rs/moq-auth` grant and path-scoping invariants** (`grant.rs`, `access.rs`, `claims.rs`, `path.rs`, `lease.rs`, `refusal.rs`, `set.rs`, `wire.rs`, `key.rs`):
@@ -28,10 +28,6 @@ Guidance:
 - Keep fast `kla` checks in `cargo nextest` (`just check`); place Verus proofs in a verify-only package wired into `rs/justfile`'s `verify` recipe (`nix develop .#verus --command just rs verify`) so Nightly checks them and plain builds compile no Verus crate.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - checks auth-refresh propagation, cluster handoff, and drain termination liveness
 
 ## Related
 

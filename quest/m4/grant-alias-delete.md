@@ -26,7 +26,7 @@ and `writtenScope` in `js/auth/src/wire.ts`, with their uses: `WrittenAccessSche
    `writtenPublish`'s respelling, and `writtenScope`, so `GrantSchema`, `ScopeSchema`, and `Key.public` output bare prefixes,
    and a typed `Grant` or key is again the JSON to write. Keep the read: 0.22 issuers and auth
    servers still write `foo/**`, and `Scope.allows` still reads it. Flip the pins
-   (`tests/released_token.rs`, `rate.json`, the grant cross-language vector, the corpus) and
+   (`tests/integration/released_token.rs`, `rate.json`, the grant cross-language vector, the corpus) and
    the wire-compat token lane, where a released (then 0.22) verifier reads both spellings.
    The same PR deletes interop.sh's compat `**` probe, since the released relay then reads
    `public = ""`, and rewrites this quest to step 2.
@@ -43,10 +43,10 @@ the alias: lifting them together makes `*` an ordinary path byte.
 
 ## Waiting
 
-- Maintainer: open the API or wire phase of the cycle after 0.22, before step 1 lands. A
+- Maintainer: open the breaking phase of the cycle after 0.22, before step 1 lands. A
   change landed in that cycle's additive phase would ship in a 0.22 patch, which a relay or
   verifier from before 0.22 reads narrower. Check: `version.json` reads `"minor": "0.22"`
-  and `"phase"` is `"api"` or `"wire"`.
+  and `"phase"` is `"breaking"`.
 - Maintainer: decide what step 2 does with a `/**` spelling nothing re-mints. A key scope
   0.22 wrote, or a token it signed with no `exp`, keeps `foo/**` until someone rewrites it,
   and deleting the read refuses it. Recommended: delete the read everywhere, with a

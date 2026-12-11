@@ -121,7 +121,7 @@ EOF
 cat >"$SMOKE/Sources/Smoke/main.swift" <<'EOF'
 import MoqFFI
 // Verify that the binary target's symbols are linkable, not just resolvable.
-let client = MoqClient()
+let client = try MoqClient(config: moqClientDefaults())
 client.cancel()
 print("moq-swift-ffi verify ok")
 EOF

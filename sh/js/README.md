@@ -19,7 +19,9 @@ inputs such as `js/justfile`, `test/tsconfig.json`, `drafts/`, Rust's shared JSO
 vectors, and the root manifest and lockfile. So does `js/common/`: it is the
 `@moq/common` workspace, but every package runs its build scripts by path.
 Biome is not part of this selection: the dispatcher's `biome` module runs
-`just biome` over the whole repository on every diff. Biome's full HTML support
+`just biome` over the whole repository on any script, `tsconfig`, manifest,
+lockfile, or `biome.jsonc` change, since its type-aware rules read across files,
+and over just the changed files for data (JSON, CSS, HTML, YAML). Biome's full HTML support
 counts Vue template reads as uses; its HTML formatter stays opt-in.
 Unrelated paths are filtered by the dispatcher first.
 `just js check`, `just js test` and `just js build` explicitly select all packages.
@@ -33,12 +35,12 @@ module map, without requiring a JS toolchain before setup.
 
 The root devShell supplies Chromium and exports its Playwright version. Checks
 require every npm `playwright` dependency outside `test/smoke` to pin that exact
-version. A root `flake.nix` or `flake.lock` change selects JS checks too: when
+version. A root `flake.nix` or `flake.lock` change selects JS checks too, unless it moves only inputs a narrower module names (`flake=` in `sh/dispatch.sh`, such as `quest`): when
 nixpkgs moves Playwright, update the reported manifests and regenerate `bun.lock`
 with `uv run --no-project python sh/js/install.py update` in the new shell. Smoke has its own flake and freshness check.
 
 Run `python3 sh/js/workspace.test.py` for graph and execution regressions. The same
-suite runs in `just gh test` on every check. To inspect work without executing it, pass
+suite runs in `just gh test` whenever a JS tooling input changes. To inspect work without executing it, pass
 a file containing relevant paths, one per line, to
 `python3 sh/js/workspace.py plan LISTFILE`, or pass `--all`.
 

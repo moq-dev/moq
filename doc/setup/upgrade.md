@@ -179,7 +179,10 @@ mostly be upgraded in any order, apart from these:
   `TOO_MANY_REQUESTS` (`0x7`): 100,000 by default in moq-net and on a relay's
   cluster links, but 1,000 on a relay's client sessions
   (`limits.client.announces`), so raise that before upgrading a relay whose
-  clients announce more. Fix publishers
+  clients announce more. The paths a moq-lite-07 peer's announcements name are
+  capped too, at 16 MiB in all by default and 256 KiB on a relay's client
+  sessions (`limits.client.announce_bytes`): raise it beside `announces`.
+  Fix publishers
   of such paths before upgrading relays.
 
 - **Refused tokens close with their own codes** (#6612). A relay closes a

@@ -1026,7 +1026,7 @@ test("a range answered empty places its time before every group, though a time i
 	expect(read(1500n)).toEqual([]);
 });
 
-// Mirrors the Rust `a_time_end_between_*` tests in `track.rs`.
+// Mirrors the Rust `a_time_end_between_*` tests in `rs/moq-net/src/model/track/test.rs`.
 const between = withMax({ ranges: [{ start: 1500n, end: 1999n }], delay: { max: Duration.millis(30_000) } });
 
 test("a time end between two groups ends an ordered read once the publisher created one past it", async () => {

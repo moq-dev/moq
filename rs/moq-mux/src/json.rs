@@ -289,8 +289,8 @@ impl<T: Serialize> Stream<T> {
 	///
 	/// A record that cannot be written ends the track (see [`moq_json::stream::Producer::append`])
 	/// and retires the catalog entry with it. A record refused with
-	/// [`moq_net::StreamError::FrameTooLarge`], [`moq_net::StreamError::GroupTooLarge`], or
-	/// [`moq_net::StreamError::TimestampMismatch`] leaves both intact, since nothing was written. A catalog
+	/// [`moq_net::StreamError::FrameTooLarge`] or [`moq_net::StreamError::TimestampMismatch`]
+	/// leaves both intact, since nothing was written. A catalog
 	/// error publishing the measured bitrate is returned after the record was written, so the track
 	/// stays open and a retry would duplicate it.
 	pub fn append(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
@@ -300,7 +300,6 @@ impl<T: Serialize> Stream<T> {
 			Err(
 				err @ moq_json::Error::Net(
 					moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)
-					| moq_net::Error::Stream(moq_net::StreamError::GroupTooLarge)
 					| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
 				),
 			) => {

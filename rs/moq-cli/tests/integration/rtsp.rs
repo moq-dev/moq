@@ -25,8 +25,9 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 fn import(url: &str, fingerprint: &str, rtsp: &str) -> Child {
 	let mut command =
 		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
-	// The guard on host timers is for tests, not the binaries they run.
+	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
+	command.env_remove("KIO_DENY_HOST_WALL");
 	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
 	for (name, _) in std::env::vars_os() {
 		if name.to_string_lossy().starts_with("MOQ_") {
@@ -52,6 +53,20 @@ fn import(url: &str, fingerprint: &str, rtsp: &str) -> Child {
 		.kill_on_drop(true)
 		.spawn()
 		.expect("spawn moq")
+}
+
+/// Send `session` one RTP time on each track, then sender reports saying that time is now, as
+/// a camera with a set clock does: the import publishes once every stream reports, rather than
+/// waiting out its report interval.
+async fn start(session: &mut fake::Session, rtptime: u32, audio: &[u8]) {
+	session.video(0, rtptime, &[fake::H264_IDR]).await;
+	session.aac(1, rtptime, audio).await;
+	let now = kio::clock::wall().saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
+	// Q32.32 seconds since 1900, which is 2,208,988,800 s before the Unix epoch.
+	let ntp = ((now.as_secs() + 2_208_988_800) << 32) | ((u64::from(now.subsec_nanos()) << 32) / 1_000_000_000);
+	for track in 0..2 {
+		session.report(track, rtptime, ntp).await;
+	}
 }
 
 /// Wait for `camera` to be announced, then read its first catalog and video group.
@@ -129,6 +144,7 @@ async fn finished(child: &mut Child, mut catalogs: hang::catalog::Consumer) {
 
 #[tokio::test]
 async fn every_rtsp_session_is_a_fresh_broadcast() {
+	kio::clock::host_time(); // a real relay and `moq` process, timed on the host's wall clock
 	moq_tokio::crypto::install_default();
 	let fixture = moq_relay::test_relay().await.expect("test relay");
 	let ready = fixture.relay.ready();
@@ -161,8 +177,7 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 
 	// The first session, whose RTP clock then resets mid-stream.
 	let mut session = running(&mut child, "the first PLAY", server.accept(90_000)).await;
-	session.video(0, 90_000, &[fake::H264_IDR]).await;
-	session.aac(1, 90_000, b"first").await;
+	start(&mut session, 90_000, b"first").await;
 	let catalogs = next_broadcast(&mut child, &consumer, &mut announced).await;
 	session.video(0, 90_000 + FRAME, &[fake::H264_SLICE]).await;
 	session.video(0, 0, &[fake::H264_IDR]).await;
@@ -170,16 +185,14 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 
 	// The jump ends the run, and the import redials: a new session from RTP time zero.
 	let mut session = running(&mut child, "the second PLAY", server.accept(0)).await;
-	session.video(0, 0, &[fake::H264_IDR]).await;
-	session.aac(1, 0, b"second").await;
+	start(&mut session, 0, b"second").await;
 	let catalogs = next_broadcast(&mut child, &consumer, &mut announced).await;
 
 	// The camera restarts: the session ends, and the import reconnects after its backoff.
 	session.close().await;
 	finished(&mut child, catalogs).await;
 	let mut session = running(&mut child, "the third PLAY", server.accept(0)).await;
-	session.video(0, 0, &[fake::H264_IDR]).await;
-	session.aac(1, 0, b"third").await;
+	start(&mut session, 0, b"third").await;
 	next_broadcast(&mut child, &consumer, &mut announced).await;
 
 	child.kill().await.expect("kill moq");

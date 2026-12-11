@@ -852,6 +852,13 @@ function modifiers(item: Reflection): string {
 // A union's members, printed and sorted. An object variant sorts first by its discriminator, the
 // required literal properties every object variant has (such as `kind: "gap"`), so a field added to
 // one variant leaves it in place; then by its text, as every other member does.
+//
+// Invariant: adding an optional field to a tagged object variant never moves it. Two shapes still
+// can, and `sh/api-diff` then reports a compatible change as a break, which fails closed under
+// `--deny` until someone renders it: object variants with no shared tag tie-break by text, so a new
+// field can move them; and a reference prints as its name, which `locate` takes from where the type
+// is exported, so re-exporting it elsewhere can move it. TypeScript orders unions program-wide, so
+// no per-union key makes both sides agree without rendering them through the same program.
 function sortUnion(types: SomeType[], indent: string): string[] {
 	const literals = (member: SomeType) =>
 		member.type === "reflection"

@@ -35,17 +35,15 @@ in sync at the latency you ask for.
 | `delay` | How far playback trails the live edge: `"auto"` (the default, sized from how late frames arrive, at most 10 s; see [audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` to paint video as it decodes, with no audio. |
 | `lookahead` | How far ahead of the live edge media may run; see [buffered playback](#buffered-playback). |
 | `stretch` | How far audio may trail the clock before it skips onto it: a duration like `"200ms"` (the default), or `"0"` to turn the time stretch off; see [catching up](#catching-up). |
-| `captions` | The caption track to show. |
+| `captions` | The caption track to show: any `vtt`, `utf8`, `transcript`, or `cea608` text rendition, such as the CC1 track an importer extracts from the video's CEA-608 captions. A `cea608` track keeps its caption state across pauses between captions only over moq-lite-07 or moq-transport, which declare the groups a pause skipped; over moq-lite-06 every pause reads as a loss, so the screen clears and roll-up captions start over. |
 | `visible` | Only download video while the element is on screen (or near it). |
 | `backend` | How the canvas is drawn; see [WebGPU or Canvas2D](#webgpu-or-canvas2d). `auto` (default), `webgpu`, or `2d`. |
 | `follow` | Follow the broadcast's announcements (default on): wait for one before subscribing, so a player can mount before the stream exists, and move to each restart. Off requests the name once. |
 | `catalog-format` | `hang`, `msf`, or `manual`; detected from the name by default. |
 | `echo` | The viewer's name for [feedback](/concept/stats#media-reports), one path segment not starting with `.`. Once the catalog solicits feedback, the player publishes `<echo path>/<name>.echo`. Absent publishes none. |
-| `out-of-sync` | Set by the player, not by you: inside a [`<moq-sync>`](#playing-in-step), whose `delay` replaces the member's own, it marks a member playing alone at its own delay. |
 
-Every attribute but `out-of-sync` is also a reactive property, and property or UI
-changes reflect back into the attributes. `out-of-sync` reflects
-`watch.sync.out.timeline` being `apart`, which scripts read instead. An invalid value is refused rather than defaulted: the
+Every attribute is also a reactive property, and property or UI changes reflect
+back into the attributes. An invalid value is refused rather than defaulted: the
 property setter throws, and invalid markup reports a browser `error` event and
 suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/watch) lists types and defaults.
@@ -129,105 +127,10 @@ also counts `skips`, each jump that dropped buffered audio rather than playing
 it faster, which the stats panel shows and the feedback track leaves out. The token must allow
 publishing under the echo path.
 
-## Playing in step
-
-Wrap several `<moq-watch>` in a `<moq-sync>` to show the same capture instant in
-every one of them, such as a camera wall or the angles of one event. Each
-broadcast is placed on one timeline through its catalog's
-[`sync.clock`](/concept/hang), so the cameras' clocks must agree (NTP is enough)
-and each publisher must advertise one. A `<moq-watch>` that a component renders
-in its own shadow DOM joins the `<moq-sync>` holding that component, and one
-slotted into a component joins the `<moq-sync>` its slot sits in. The group is
-found when the `<moq-watch>` connects, and again when a slot inside a
-`<moq-sync>` is assigned or a `<moq-sync>` is added or removed, as a component
-rendering after its children connect or swapping its template; a slot in a
-closed shadow root hides its assignment and is not followed.
-
-```html
-<moq-sync style="display: grid; grid-template-columns: 1fr 1fr">
-    <moq-watch url="https://relay.example.com/anon" name="site/gate.hang" muted><canvas></canvas></moq-watch>
-    <moq-watch url="https://relay.example.com/anon" name="site/yard.hang" muted><canvas></canvas></moq-watch>
-</moq-sync>
-```
-
-`<moq-sync>` lays out as its children alone (`display: contents`) by default,
-so it can wrap the cells of a grid, and any CSS the page sets on it wins, in any
-cascade layer (Tailwind's utilities included), as the grid above does. Its
-`delay` replaces each member's: `"auto"` (the default) holds each member's own
-measured playout target behind its fastest arrival, and a duration holds that
-much instead. The group then plays as late as its slowest member needs, so the
-faster ones wait for it. A faster member waits with its video still encoded,
-decoding each frame only within its own delay of its turn, so once playing it
-holds no more decoded pictures than it would alone. On joining, a decoder that
-needs more input before its first picture may decode up to 16 frames early, so
-one needing that many or fewer shows its first picture at once; one needing more
-waits for its turn as usual. Audio follows each member's clock as usual, so
-unmute the one you want to hear.
-
-A member that would have to wait longer than `cap` (10 s by default) to stay in
-step plays alone instead, at its own delay, and carries an `out-of-sync`
-attribute you can style, until it fits again. So does a broadcast whose
-catalog carries no `sync.clock`, from the moment the catalog arrives, and one
-whose clock is far off. A member that
-receives nothing yet, as before its catalog arrives, or is hidden by `visible`,
-neither holds the group back nor leaves it, unless its own target is already
-past the cap. Once frames arrive, it joins at the shared playhead if it has a
-`sync.clock` and fits within the cap, and plays alone otherwise. The first
-frames of a tile that joins, is shown again, or whose publisher restarts are
-often the backlog of the group it joined, older than the live edge: until its
-arrivals settle (about 2 s, longer for a source sending sparse bursts), such a
-tile follows the playhead without moving it,
-showing its catch-up frames as they land, so one tile's backlog doesn't stall a
-wall that is already playing. While a wall starts, before any tile has settled,
-every tile places the playhead from its first frames. While a restarting tile
-receives nothing, the others play at their own pace. Members whose video is
-arriving place the playhead; one playing only audio follows it when it can and
-plays alone otherwise, and members playing audio place it only when none has
-video arriving, settling first as video does. One whose publisher finished, or
-with a `sync.clock` showing only captions, follows it once another member has
-placed it. A member that dropped out comes back only once it fits with a tenth
-of its slack under the cap to spare, and, where coming back would move the
-others' delay, only once they keep that much too, so one hovering at the cap
-doesn't flicker in and out or drag the wall with it. The group compares the members' `sync.clock`s with each other only,
-never with the viewer's clock, so a viewer whose clock is off or steps changes
-nothing.
-
-`delay="instant"` is refused on `<moq-sync>`: like an invalid `delay` or `cap`
-there, it reports an `error` event and the last valid value stays in force. A
-`<moq-watch>` inside one with `delay="instant"` or a `lookahead` reports a
-browser `error` event, as invalid markup does, and plays alone until it drops
-them or leaves, since a shared timeline can honor neither. `cap` must be above
-zero and at most 10 s, the longest delay a lone player holds. A `<moq-sync>`
-whose `delay` exceeds its `cap` fits no one, so its members report an `error`
-too.
-
-The cap also bounds how far a wrong camera clock can move the wall. The group
-places one playhead, where the most members can play, and a member stays in step
-as long as that playhead falls within its own reach, read on its own
-`sync.clock`: no sooner than its fastest arrival plus its own target, and no
-later than its fastest arrival plus the cap. A member whose clock runs ahead
-holds its frames that much longer, so it shows images that much older while
-looking in sync: on real cameras, a clock 2 s ahead showed frames about 2.6 s
-old with the default cap. One whose clock runs behind holds the whole group back
-by as much while the playhead stays within the others' reach; otherwise the
-playhead follows the most members and the one left over plays alone. Between
-two members that can't play together, the one already in step keeps its place,
-so one coming back can't push it out. Otherwise which clock is wrong can't be
-told, so the one linked to the group first keeps its place: a `<moq-watch>`
-links when it connects inside a `<moq-sync>`, so in static markup that is
-document order, and you can put the camera you trust first.
-
-Without the element, pass one `Watch.Timeline` (`delay`, `cap`) as `timeline`
-to each [`Player`](#without-the-element). `player.sync.out.timeline` reports
-where the player stands: `joined` while the timeline's delay applies, `apart`
-while it plays alone (with an `error` when refused, as the event reports), and
-`none` when linked to no open timeline. A `<moq-sync>` hands its own as
-`el.timeline`, a fresh one once it connects again after `close()`.
-
 ## Binding from a framework
 
-`import "@moq/watch/element"` registers `<moq-watch>` and `<moq-sync>` when the
-module evaluates. Until then the tag is a plain `HTMLElement`, so a framework ref
+`import "@moq/watch/element"` registers `<moq-watch>` when the module
+evaluates. Until then the tag is a plain `HTMLElement`, so a framework ref
 (Svelte's `bind:this`, React's `ref`) to it reads `undefined` for
 `el.broadcast` and friends. Import the element statically in browser-only
 entrypoints. With SSR, import it in a client-side mount hook and wait:
@@ -396,7 +299,3 @@ on every upgrade: the worklet changes with the package. `@moq/room` plays throug
 A browser without `AudioDecoder` decodes through the libav polyfill, which
 loads its worker and WebAssembly from the same directory (they are among
 `assets/*`), so also allow `'wasm-unsafe-eval'` in `script-src`.
-
-`<moq-sync>` sets its default `display: contents` in its own shadow root
-through a constructed stylesheet, which needs no `'unsafe-inline'` in
-`style-src`.
