@@ -10,7 +10,7 @@ Non-goals: replacing Rust `cargo nextest` / `swole test` execution or retiring R
 
 Promoted out of [adopt-swole-runner](/quest/0.22.0/dev-loops/adopt-swole-runner.md) so polyglot task caching runs ahead of `m4` triage.
 
-Decided 2026-12-10 (maintainer, `/quest-plan` 10x dev CPU): ✅ lift [retire-infra-nix](/quest/m3/ci/retire-infra-nix.md)'s 2026-11-26 hold and start `moq`'s `quest.toml` migration now (alongside immediate `sh/dispatch.sh` diff-scoping in [diff-scoped-lints-and-doc](/quest/0.22.0/dev-cpu/diff-scoped-lints-and-doc.md)), splitting cross-host remote caching into [quest-task-cache-remote](/quest/0.22.0/quest-task-cache-remote.md) so local `quest test` caching ships immediately without waiting on upstream remote caching (rejected: keeping the hold for smaller pilot repos; skipping `sh/dispatch.sh` diff-scoping).
+Decided 2026-12-10 (maintainer, `/quest-plan` 10x dev CPU): ✅ lift [retire-infra-nix](/quest/m3/ci/retire-infra-nix.md)'s 2026-11-26 hold and start `moq`'s `quest.toml` migration now (alongside immediate `sh/dispatch.sh` diff-scoping, landed in [moq-dev/moq#11305](https://github.com/moq-dev/moq/pull/11305)), splitting cross-host remote caching into [quest-task-cache-remote](/quest/0.22.0/quest-task-cache-remote.md) so local `quest test` caching ships immediately without waiting on upstream remote caching (rejected: keeping the hold for smaller pilot repos; skipping `sh/dispatch.sh` diff-scoping).
 
 - Author a root `quest.toml` declaring `[tests.<name>]` tasks (and any `[setup.<name>]` prerequisites) for:
   - JS/TS/Bun (`workspace = "js"` covering `bun test`, `tsc`, and package checks),
