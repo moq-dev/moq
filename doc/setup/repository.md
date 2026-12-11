@@ -19,7 +19,7 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | --- | --- | --- |
 | Broadcast discovery, subscriptions, caching, groups, frames | [`rs/moq-net`](https://github.com/moq-dev/moq/tree/main/rs/moq-net), [`js/net`](https://github.com/moq-dev/moq/tree/main/js/net) | [moq-lite](/concept/moq-lite) |
 | Congestion controllers and controller tests | [`rs/kongest`](https://github.com/moq-dev/moq/tree/main/rs/kongest) | [Transport](/concept/transport) |
-| Connecting, listening, TLS, transport fallback | [`rs/moq-tokio`](https://github.com/moq-dev/moq/tree/main/rs/moq-tokio), [`js/net/src/connection`](https://github.com/moq-dev/moq/tree/main/js/net/src/connection) | [Transport](/concept/transport) |
+| Connecting, listening, TLS, transport fallback | [`rs/moq-tokio`](https://github.com/moq-dev/moq/tree/main/rs/moq-tokio), [`rs/moq-crypto`](https://github.com/moq-dev/moq/tree/main/rs/moq-crypto) (TLS configs), [`js/net/src/connection`](https://github.com/moq-dev/moq/tree/main/js/net/src/connection) | [Transport](/concept/transport) |
 | Relay routing, clustering, HTTP, configuration | [`rs/moq-relay`](https://github.com/moq-dev/moq/tree/main/rs/moq-relay) | [Relay](/bin/relay/) |
 | Authorization and path permissions | [`rs/moq-auth`](https://github.com/moq-dev/moq/tree/main/rs/moq-auth), [`js/auth`](https://github.com/moq-dev/moq/tree/main/js/auth) | [Authentication](/bin/relay/auth) |
 | Media catalogs and frame containers | [`rs/hang`](https://github.com/moq-dev/moq/tree/main/rs/hang), [`js/hang`](https://github.com/moq-dev/moq/tree/main/js/hang) | [hang](/concept/hang) |
