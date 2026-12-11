@@ -3076,3 +3076,189 @@ fn data_moves_to_a_path_once_it_can_send() {
 	server_sends(&mut pair, server_ch, &new_cid(2, 0));
 	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), PathId(2));
 }
+
+/// A path that carries no data writes no abandoned path's PATH_ACK, so a packet of ACKs alone there
+/// never counts on one fitting: a datagram its anti-amplification limit leaves too small for its
+/// own widest PATH_ACK waits, rather than go out with no frame
+#[test]
+fn abandoned_acks_count_only_on_the_data_path() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(3, Link::default());
+	let first = open_second(&mut pair, client_ch, server_ch);
+	pair.add_path(Local(2));
+	let open = to_server(&pair, Local(2));
+	let now = pair.time;
+	let second = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+	step_until(&mut pair, Duration::from_secs(2), |pair| {
+		both(pair)
+			.iter()
+			.all(|conn| conn.path_state(second) == Some(State::Live))
+	});
+	pair.drive();
+	let server_addr = pair.server.addr;
+	// The client moves path 1 to an address the server has yet to validate, which the server
+	// challenges
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	pair.time = pair.time.saturating_add(Duration::from_micros(200));
+	let now = pair.time;
+	let mut ping = vec![0x01];
+	ping.extend_from_slice(&[0; 40]);
+	let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, first, &ping);
+	pair.rules.received(now, moved, server_addr, &packet);
+	pair.server.receive_from(now, None, &packet, moved);
+	pair.server.drive(now, moved);
+	pair.server.outbound.clear();
+	assert_eq!(pair.server_conn_mut(server_ch).path_remote(first), Some(moved));
+	// The server abandons path 2, its PATH_ABANDON lost, and acknowledges a late packet there: a
+	// one-range PATH_ACK, due, that only the data path writes
+	pair.server_conn_mut(server_ch).abandon_path(now, second).unwrap();
+	pair.server.drive(now, moved);
+	pair.server.outbound.clear();
+	let server = pair.server_conn_mut(server_ch);
+	server.spread_acks(second, 1, true, now);
+	assert!(server.acks_due(second));
+	// Path 1's own PATH_ACK falls due, too wide for the 73-byte datagram its budget leaves
+	server.widest_acks(first);
+	server.set_path_anti_amplification_budget(first, 73);
+	let mut buf = Vec::new();
+	for _ in 0..4 {
+		let before = server.stats().frame_tx;
+		buf.clear();
+		if server.transmit(now, 1, &mut buf).is_none() {
+			break;
+		}
+		let after = server.stats().frame_tx;
+		let frames = after.acks + super::multipath::non_ack_frames(&after)
+			- before.acks
+			- super::multipath::non_ack_frames(&before);
+		assert!(frames > 0, "a datagram went out with no frame");
+	}
+	assert!(
+		!server.acks_due(second),
+		"the data path never wrote the abandoned path's PATH_ACK"
+	);
+}
+
+/// A path the client opens holding a connection ID of the server's from the start takes the data
+/// from a data path that cannot send
+#[test]
+fn data_moves_to_a_path_opened_with_the_peers_cid() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(3, Link::default());
+	pair.add_path(Local(2));
+	let now = pair.time;
+	// Path 1 opens with none of the server's connection IDs yet
+	pair.client_conn_mut(client_ch).forget_remote_cids(PathId(1));
+	let (second, third) = (to_server(&pair, SECOND), to_server(&pair, Local(2)));
+	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, second), Ok(PathId(1)));
+	// The server abandons path 0, which leaves the data on path 1, unable to send
+	server_sends(&mut pair, server_ch, &abandon(0, VarInt::from_u32(0)));
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), PathId(1));
+	// Path 2 opens holding a connection ID of the server's
+	let now = pair.time;
+	let client = pair.client_conn_mut(client_ch);
+	assert_eq!(client.open_path(now, third), Ok(PathId(2)));
+	assert_eq!(client.data_path_id(), PathId(2));
+}
+
+/// A path the server accepts holding a connection ID of the client's from the start takes the
+/// data from a data path that cannot send
+#[test]
+fn data_moves_to_a_path_accepted_with_the_peers_cid() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(3, Link::default());
+	pair.add_path(Local(2));
+	let first = open_second(&mut pair, client_ch, server_ch);
+	// The server loses the client's connection IDs for path 1, and the client abandons path 0,
+	// which leaves the server's data on path 1, unable to send
+	pair.server_conn_mut(server_ch).forget_remote_cids(first);
+	client_sends(&mut pair, client_ch, &abandon(0, VarInt::from_u32(0)));
+	assert_eq!(pair.server_conn_mut(server_ch).data_path_id(), first);
+	// Path 2 opens, the server holding the client's connection ID for it, and the server hears its
+	// first packet, before the client could answer anything the server sent
+	let now = pair.time;
+	let third = to_server(&pair, Local(2));
+	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, third), Ok(PathId(2)));
+	pair.drive_client();
+	pair.time = pair.time.saturating_add(Duration::from_millis(25));
+	let (now, client_addr) = (pair.time, pair.client.addr);
+	pair.server.receive_only(now, client_addr);
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.path_state(PathId(2)).is_some(), "path 2 not accepted");
+	assert!(!server.has_remote_cid(first));
+	assert_eq!(server.data_path_id(), PathId(2));
+}
+
+/// A GSO batch whose planned data no longer fits the segment its first datagram set ends there,
+/// leaving the data to a batch at full size, rather than send the abandoned paths' acknowledgements
+/// in a segment with a PING
+#[test]
+fn gso_ends_where_the_planned_data_no_longer_fits() {
+	let _guard = subscribe();
+	let (mut pair, mut config) = pair(Some(4), Some(4));
+	config.transport.mtu_discovery = false;
+	pair.latency = Duration::from_millis(20);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let mut ids = vec![open_second(&mut pair, client_ch, server_ch)];
+	for local in [Local(2), Local(3)] {
+		pair.add_path(local);
+		let open = to_server(&pair, local);
+		let now = pair.time;
+		let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+		step_until(&mut pair, Duration::from_secs(2), |pair| {
+			both(pair).iter().all(|conn| conn.path_state(id) == Some(State::Live))
+		});
+		ids.push(id);
+	}
+	// A transfer the congestion controller learns from, so a batch may hold several segments
+	let warm = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, warm)
+		.write(&mut &vec![0; 1 << 20][..])
+		.unwrap();
+	pair.drive();
+	let now = pair.time;
+	let client = pair.client_conn_mut(client_ch);
+	for &id in &ids {
+		client.abandon_path(now, id).unwrap();
+		client.spread_acks(id, 64, true, now);
+	}
+	// A short stream write ahead of a datagram that fits a full segment and no smaller one
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).set_priority(1).unwrap();
+	pair.client_send(client_ch, s).write(&mut &[0xab; 20][..]).unwrap();
+	pair.client_datagrams(client_ch)
+		.send(&[0xcd; 1000][..], Default::default())
+		.unwrap();
+	// The first datagram carries the stream data and a PATH_ACK, which leave the datagram no room,
+	// and sets a segment size the datagram cannot fit: the batch ends there
+	let client = pair.client_conn_mut(client_ch);
+	let before = client.stats().frame_tx;
+	let mut buf = Vec::new();
+	let (transmit, _) = client.transmit(now, 4, &mut buf).expect("the data");
+	let after = client.stats().frame_tx;
+	assert_eq!(after.stream, before.stream + 1);
+	assert_eq!(
+		after.ping, before.ping,
+		"a segment its planned datagram no longer fit carried a PING"
+	);
+	assert_eq!(transmit.segment_size, None, "the batch went on past its first datagram");
+	// Batch by batch, the datagram goes at full size behind the acknowledgements
+	for _ in 0..8 {
+		buf.clear();
+		if client.transmit(now, 4, &mut buf).is_none() || client.stats().frame_tx.datagram > before.datagram {
+			break;
+		}
+	}
+	assert_eq!(
+		client.stats().frame_tx.datagram,
+		before.datagram + 1,
+		"the datagram never went"
+	);
+}

@@ -1257,7 +1257,7 @@ fn ack_within_a_small_budget_on_the_many_path_route() {
 }
 
 /// The frames besides acknowledgements `frames` counts
-fn non_ack_frames(frames: &crate::connection::FrameStats) -> u64 {
+pub(super) fn non_ack_frames(frames: &crate::connection::FrameStats) -> u64 {
 	frames.ack_frequency
 		+ frames.crypto
 		+ frames.connection_close

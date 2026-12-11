@@ -951,6 +951,11 @@ impl Connection {
 		route!(&mut self.inner, c => c.widest_acks(id))
 	}
 
+	/// Leave path `id`'s anti-amplification limit `budget` more bytes to send
+	pub(crate) fn set_path_anti_amplification_budget(&mut self, id: crate::path::Id, budget: u64) {
+		route!(&mut self.inner, c => c.set_path_anti_amplification_budget(id, budget))
+	}
+
 	/// Drop path ID `id`'s connection IDs of the peer's, as if none had come yet
 	pub(crate) fn forget_remote_cids(&mut self, id: crate::path::Id) {
 		route!(&mut self.inner, c => c.forget_remote_cids(id))
