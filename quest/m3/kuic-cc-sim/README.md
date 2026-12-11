@@ -8,7 +8,7 @@ Non-goals: public API or wire format changes, gating the `0.22.0` cut, vendoring
 
 ## Plan
 
-External QUIC comparison dependencies (`moq-noq-proto`, `quinn-proto`) live in a standalone `[workspace]`-isolated crate under `bench/cc-sim/` (matching `bench/fanout/`), so they never enter the root `Cargo.lock`, `nix/Cargo.nix`, `workspace-hack`, or `cargo-deny`. `bench/cc-sim/` stays an on-demand local tool (`just bench-cc`), while regression protection in Nightly `just rs quic-sim` runs exclusively through zero-extra-dep tests in `rs/kuic/src/tests/probe.rs` using a private `_`-prefixed `kongest` feature so `just api-diff` stays untouched.
+External QUIC comparison dependencies (`moq-noq-proto`, `quinn-proto`) live in a standalone `[workspace]`-isolated crate under `bench/cc-sim/` (matching `bench/fanout/`), so they never enter the root `Cargo.lock`, `rs/Cargo.nix`, `workspace-hack`, or `cargo-deny`. `bench/cc-sim/` stays an on-demand local tool (`just bench-cc`), while regression protection in Nightly `just rs quic-sim` runs exclusively through zero-extra-dep tests in `rs/kuic/src/tests/probe.rs` using a private `_`-prefixed `kongest` feature so `just api-diff` stays untouched.
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [moq-dev/moq#10983](https://github.com/moq-dev/moq/issues/10983)): ✅ drop Cloudflare `quiche` from `bench/cc-sim/` (rejected: vendoring a patched `quiche` copy with ~80 `Instant::now()` edits plus BoringSSL/`cmake` for a local benchmark).
 

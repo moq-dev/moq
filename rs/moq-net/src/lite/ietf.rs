@@ -364,9 +364,10 @@ pub(crate) async fn test_hop(
 	use crate::model::ProduceTest;
 	let version = crate::Version::lite(Version::Lite07);
 	let downstream = crate::origin::Config::new(std::num::NonZeroU64::new(3).unwrap()).produce();
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let dial = crate::Client::new()
 		.with_versions(version.into())

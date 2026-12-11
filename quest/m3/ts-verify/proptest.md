@@ -20,8 +20,8 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - pure-TS property models move to `moq-dev/kodecs#220`
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - pure-TS property models move to `moq-dev/kodecs#220`
 
 ## Related
 
-- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/m4/prune-tests/moq-mux-ts.md) - model/property tests allow deleting narrow overlapping per-bug tests
+- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.22.x/prune-tests-moq-mux-ts.md) - model/property tests allow deleting narrow overlapping per-bug tests

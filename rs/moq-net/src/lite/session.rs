@@ -280,11 +280,9 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// What the peer's connection credential earns by default: publishing what our
 	// subscribe half accepts, and subscribing to what our publish half serves. A
 	// missing half grants nothing.
-	let peer_grant = crate::auth::Grant {
-		publish: subscribe.as_ref().map(|origin| origin.allowed()).unwrap_or_default(),
-		subscribe: publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default(),
-		expires: None,
-	};
+	let mut peer_grant = crate::auth::Grant::default();
+	peer_grant.publish = subscribe.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
+	peer_grant.subscribe = publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
 
 	// Always run both loops so inbound control (Subscribe/Announce/Probe/Goaway)
 	// and GROUP streams are accepted regardless of which halves the caller wired.
@@ -379,7 +377,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		// configured a price; otherwise the subscriber charges what the peer declared
 		// for its own egress.
 		cost: our_cost,
-		going_away: goaway.going_away.clone(),
+		going_away: goaway.going_away().clone(),
 		auth: auth.clone(),
 		announces,
 		announce_bytes,
@@ -570,7 +568,7 @@ struct Present {
 	handle: crate::auth::Link,
 	tokens: kio::Tasks<PresentToken>,
 	/// Set by a token whose peer broke the protocol, which ends the session.
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	/// Whether the first poll decided who answers the peer's tokens.
 	started: bool,
 	/// The connection's own credential, held for the life of the session.
@@ -616,7 +614,7 @@ struct PresentToken {
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	id: u64,
 	/// Its place in line for the peer's stream credit while a request stream opens.
 	open: crate::transport::open::Open,
@@ -745,22 +743,18 @@ impl PresentToken {
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
-							let now = kio::clock::wall();
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
-							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
+							let expires = match ok.expires.map(|expires| kio::clock::wall().checked_add(expires)) {
 								Some(None) => return Poll::Ready(Error::ProtocolViolation),
 								expires => expires.flatten(),
 							};
 							*answered = true;
-							self.handle.granted(
-								self.id,
-								crate::auth::Grant {
-									publish: ok.publish,
-									subscribe: ok.subscribe,
-									expires,
-								},
-							);
+							let mut grant = crate::auth::Grant::default();
+							grant.publish = ok.publish;
+							grant.subscribe = ok.subscribe;
+							grant.expires = expires;
+							self.handle.granted(self.id, grant);
 							// Each grant recomputes the session's permits, so a peer streaming
 							// them must not hold the session's other tasks.
 							ready!(budget.poll_yield(waiter));
@@ -921,7 +915,7 @@ impl SendGoaway {
 		};
 		stream = stream.with_stats(&self.stats);
 		let msg = super::Goaway {
-			uri: std::borrow::Cow::Borrowed(payload.uri.as_str()),
+			uri: std::borrow::Cow::Borrowed(payload.uri()),
 		};
 		if let Err(err) = stream
 			.writer

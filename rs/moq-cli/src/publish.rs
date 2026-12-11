@@ -217,7 +217,7 @@ impl PublishDecoder {
 	/// accumulating buffer.
 	///
 	/// A TS import whose source changed returns the change before reading on; see
-	/// [`ts::Republish::decode`].
+	/// [`ts::Republish::decode_at`].
 	fn decode_chunk(&mut self, chunk: &[u8]) -> anyhow::Result<Option<ts::Republished>> {
 		match self {
 			Self::H264 { split, import } => {
@@ -226,8 +226,8 @@ impl PublishDecoder {
 			}
 			Self::Fmp4(d) => d.decode(chunk)?,
 			Self::Mp4(d) => d.decode(chunk)?,
-			Self::Ts(d) => return d.decode(chunk).map_err(suggest_program),
-			Self::TsPrograms(d) => d.decode(chunk)?,
+			Self::Ts(d) => return d.decode_at(chunk, None).map_err(suggest_program),
+			Self::TsPrograms(d) => d.decode_at(chunk, None)?,
 			Self::TsPassthrough(d) => d.decode(chunk)?,
 			Self::Flv(d) => d.decode(chunk)?,
 		}
@@ -1719,7 +1719,7 @@ pub(crate) mod tests {
 
 		// Add the real video/audio (moves `broadcast` into the importer).
 		let mut import = Import::new(broadcast.broadcast().clone(), reserved);
-		import.decode(&BytesMut::from(BBB)).unwrap();
+		import.decode_at(&BytesMut::from(BBB), None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		// `catalog`, the producers, and `import` stay alive: the exporter subscribes to
@@ -1833,7 +1833,7 @@ pub(crate) mod tests {
 		let config = moq_mux::catalog::Config::default().with_catalog(Catalog::<tscat::Ext>::default());
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve());
-		import.decode(&BytesMut::from(&output[..])).unwrap();
+		import.decode_at(&BytesMut::from(&output[..]), None).unwrap();
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
 
@@ -2038,26 +2038,26 @@ pub(crate) mod tests {
 				.with_publisher(origin.consume())
 				.connect(fixture.url.clone())
 				.await
-				.unwrap();
+				.unwrap_or_else(|err| panic!("{version}: connecting the publisher: {err}"));
 			let remote = moq_tokio::origin::spawn();
 			let _subscriber = client()
 				.with_subscriber(remote.clone())
 				.connect(fixture.url.clone())
 				.await
-				.unwrap();
+				.unwrap_or_else(|err| panic!("{version}: connecting the subscriber: {err}"));
 
 			// The catalog names the track once the lead opens its first group.
 			const WAIT: Duration = Duration::from_secs(10);
 			decoder.decode_chunk(lead).unwrap();
 			let consumer = kio::clock::timeout(WAIT, remote.consume().follow("pt.hang", None).unwrap().available())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the broadcast: {err}"))
 				.unwrap()
 				.unwrap();
 			let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&consumer).await.unwrap();
 			let catalog = kio::clock::timeout(WAIT, catalogs.next())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the catalog: {err}"))
 				.unwrap()
 				.expect("a catalog")
 				.value;
@@ -2073,7 +2073,7 @@ pub(crate) mod tests {
 				.unwrap();
 			let first = kio::clock::timeout(WAIT, recording.recv_group())
 				.await
-				.unwrap()
+				.unwrap_or_else(|err| panic!("{version}: waiting for the first group: {err}"))
 				.unwrap();
 			decoder.decode_chunk(&second).unwrap();
 			let _decoder = decoder.finish().unwrap();

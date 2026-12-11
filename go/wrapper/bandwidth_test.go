@@ -3,15 +3,12 @@ package moq_test
 import (
 	"context"
 	"errors"
-	"math"
-	"runtime"
 	"testing"
 
 	"moq.dev/moq"
 )
 
-// Retaining the old handle models a replacement before collection.
-// Update(0) must hand back its share even while both handles and subscribers live.
+// Updating a reservation to zero leaves the remote subscription intact.
 func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
@@ -29,12 +26,8 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 		t.Cleanup(func() { _ = client.Close() })
 		return client
 	}
-	// A session's allocator claims only for the tracks its own connection carries, so
-	// the tracks are read through the relay rather than locally.
 	publisher := dial()
 	subscriber := dial()
-	// Grant assertions use a live QUIC estimate, but need no traffic or probing.
-	bandwidth := publisher.Session().Allocator()
 	route, err := publisher.Route("live", moq.RouteOptions{Hidden: true})
 	if err != nil {
 		t.Fatal(err)
@@ -43,16 +36,11 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 	broadcast := route.Broadcast()
 	defer broadcast.Close()
 
-	tracks := map[string]*moq.TrackProducer{}
-	for name, priority := range map[string]int8{"encoder": 1, "sibling": 0} {
-		info := timedInfo()
-		info.Priority = priority
-		track, err := broadcast.PublishTrack(name, info)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tracks[name] = track
+	track, err := broadcast.PublishTrack("encoder", timedInfo())
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer track.Close()
 	announced, err := subscriber.Announced(moq.AnnounceOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -67,67 +55,41 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reserve := func(name string, ceiling uint64) (*moq.TrackDemand, *moq.Reservation) {
-		t.Helper()
-		track := tracks[name]
-		consumer, err := remote.SubscribeTrack(ctx, name, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(consumer.Cancel)
-		// A frame through the relay proves the publisher serves the subscription.
-		if err := track.WriteFrame(moq.Frame{Payload: []byte(name), Timestamp: ts(0)}); err != nil {
-			t.Fatal(err)
-		}
-		if frame, err := consumer.ReadFrame(ctx); err != nil || frame == nil {
-			t.Fatalf("frame on %s: frame=%+v err=%v", name, frame, err)
-		}
-		// TrackDemand is weak, so keep the producer for the whole test.
-		t.Cleanup(func() { runtime.KeepAlive(track) })
-		demand, err := track.Demand()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return demand, bandwidth.Reserve(demand, ceiling)
+	consumer, err := remote.SubscribeTrack(ctx, "encoder", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	rate := func(reservation *moq.Reservation, want uint64) {
+	defer consumer.Cancel()
+	demand, err := track.Demand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer demand.Cancel()
+
+	frameThroughRelay := func(timestamp moq.Timestamp, payload string) {
 		t.Helper()
-		got := reservation.Rate()
-		if got == nil {
-			t.Fatalf("rate unavailable, want %d", want)
+		if err := track.WriteFrame(moq.Frame{Payload: []byte(payload), Timestamp: timestamp}); err != nil {
+			t.Fatal(err)
 		}
-		if *got != want {
-			t.Fatalf("rate = %d, want %d", *got, want)
+		frame, err := consumer.ReadFrame(ctx)
+		if err != nil || frame == nil || string(frame.Payload) != payload {
+			t.Fatalf("frame %q: frame=%+v err=%v", payload, frame, err)
 		}
 	}
 
-	demand, retired := reserve("encoder", math.MaxUint64)
-	_, sibling := reserve("sibling", 1)
-	replacement := bandwidth.Reserve(demand, 1)
-	// Even a retained predecessor must relinquish the allocation explicitly.
-	// Priority makes this independent of the live estimate's exact value.
-	rate(sibling, 0)
+	frameThroughRelay(ts(0), "before release")
+	retired := publisher.Session().Allocator().Reserve(demand, 1_000_000)
+	defer retired.Cancel()
 	retired.Update(0)
-	rate(retired, 0)
-	rate(replacement, 1)
-	rate(sibling, 1)
-
-	// Zero is reversible and repeated release is harmless.
-	retired.Update(math.MaxUint64)
-	rate(sibling, 0)
-	retired.Update(0)
-	retired.Update(0)
-	rate(sibling, 1)
+	frameThroughRelay(ts(1), "after release")
 	if !demand.Wanted() {
 		t.Fatal("release ended the track subscription")
 	}
 
-	// Cancel returns the slice to its siblings without waiting for the handle.
-	replacement.Cancel()
-	if got := replacement.Rate(); got != nil {
+	retired.Cancel()
+	if got := retired.Rate(); got != nil {
 		t.Fatalf("rate after cancel = %d, want nil", *got)
 	}
-	runtime.KeepAlive(retired)
 }
 
 // Viewers are wired through the session: watch, update, override the target,

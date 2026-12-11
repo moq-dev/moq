@@ -13,6 +13,12 @@
 # lands, so a break there is expected. Feature PRs record migration in their
 # Impact section; the breaking cut writes the MIGRATE.md version sections.
 # For JS and FFI, sh/api-diff/breaks.awk tells a break from additions.
+# JS reports sort each union's members, since TypeScript orders them by program
+# and the committed reports and the baseline come from different programs. Object
+# variants sort by their shared literal tag, so adding a field to one with a unique
+# tag leaves it in place. Object variants with no shared tag or a shared tag value,
+# and references (sorted by export location), can still move on a compatible change, which then reads as a break and fails --deny
+# until rendered; that fails closed. See sortUnion in js/common/api.ts.
 set -euo pipefail
 
 usage="usage: sh/api-diff/run.sh [--deny] [rust|js|ffi]..."
@@ -89,7 +95,7 @@ compare() {
 # one is documented again alone on both sides without it: in the shared builds, a
 # dependent that enables it would unify it in.
 rust() {
-    local name kinds lib id path index version features status log target private public dir
+    local name kinds lib id path index version features status log target private public dir result other
     local crates=() libs=() versions=() ids=() current=() baseline=()
     local -A released=() isolated=() isolated_released=()
     local manifest=$out/rust/baseline/Cargo.toml
@@ -198,7 +204,19 @@ rust() {
             # Keep each failed lint's title and the items it failed on, with
             # paths relative to the checkout or the crates.io source.
             100)
-                row "$name" "${versions[$i]}" break "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
+                result="break"
+                # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
+                # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
+                # moq-net 0.22.2, which re-exports them too, is published.
+                # Only item-level lints fire on a crate move; member-level ones (methods,
+                # variants, fields) still read as a break. Test empty output, not `grep -q`,
+                # which exits early and lets SIGPIPE under pipefail fake a match.
+                other=$(grep -E '^--- failure ' "$log" |
+                    grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
+                if [[ $name == moq-net && ${versions[$i]} == 0.22.1 && -z $other ]]; then
+                    result=re-exported
+                fi
+                row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
                     sed -E "/^Description:$/,/^ +impl: /d; s|$root/||g; s|[^ ]*/registry/src/[^/]+/||g")" text
                 ;;
             *)

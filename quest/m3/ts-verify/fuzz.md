@@ -13,7 +13,7 @@ Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ migrated 
 Today `fuzz::ts` (`rs/moq-mux/src/fuzz.rs`) runs with `Catalog<()>` (`supports_mpegts = false`), leaving the MoQ `ts::Ext` catalog, `passthrough.rs`, `programs.rs`, `republish.rs`, `export.rs`, and `release.rs` adapter paths unfuzzed.
 
 Implementation guidance:
-- Upgrade `fuzz::ts` to use `Catalog<ts::Ext>` (or add `ts_ext`, `ts_passthrough`, `ts_programs`, and `ts_export` targets in `rs/moq-mux/fuzz/`).
+- Upgrade `fuzz::ts` to use `Catalog<ts::Ext>` (or add `ts_ext`, `ts_passthrough`, `ts_programs`, and `ts_export` targets in `fuzz/fuzz_targets/moq-mux/` and `fuzz/Cargo.toml`).
 - Assert invariants on accepted outputs (bounded memory/allocations via `Counting`, valid 188-byte packet alignment and sync bytes on export/release, no panics on malformed `Catalog<ts::Ext>` / overlapping PIDs / pathological `muxRate` / oversized descriptors).
 - Seed the corpus with `kyrion_dirtystart.ts`, `kyrion_mpeg2av_ac3.ts`, SCTE-35, SI/EIT, MPTS, Opus, AC-3, and fragmented PES fixtures.
 - Register new targets in `.github/workflows/nightly.yml` and ensure `fuzz::tests::regressions` replays committed findings in `just check`.
@@ -22,7 +22,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - pure-TS parser/scheduler fuzzing moves to `moq-dev/kodecs#220`
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - pure-TS parser/scheduler fuzzing moves to `moq-dev/kodecs#220`
 
 ## Related
 

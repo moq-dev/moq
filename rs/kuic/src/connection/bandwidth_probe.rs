@@ -228,7 +228,7 @@ impl<R: Route> Conn<R> {
 		}
 		let metrics = self.paths[path].data.congestion.metrics();
 		let probing = metrics.probe_inflight.is_some();
-		let space = &self.spaces[SpaceId::Data];
+		let space = &self.paths[path].spaces[SpaceId::Data];
 		let rounds = Rounds {
 			acked: space.largest_acked_packet,
 			next: space.next_packet_number,
@@ -242,7 +242,7 @@ impl<R: Route> Conn<R> {
 		let Some(inflight) = metrics.probe_inflight else {
 			return Ready::Idle;
 		};
-		if !self.find_bandwidth_probe_source() {
+		if !self.find_bandwidth_probe_source(path) {
 			return Ready::Idle;
 		}
 		// The packet that reaches the bound may cross it. Holding each one under it would leave a
@@ -274,10 +274,10 @@ impl<R: Route> Conn<R> {
 		Ready::Send
 	}
 
-	/// Move the cursor to the next in-flight packet holding STREAM data to resend, returning
-	/// whether there is one
-	fn find_bandwidth_probe_source(&mut self) -> bool {
-		let space = &self.spaces[SpaceId::Data];
+	/// Move the cursor to the next in-flight packet on `path` holding STREAM data to resend,
+	/// returning whether there is one
+	fn find_bandwidth_probe_source(&mut self, path: R::Path) -> bool {
+		let space = &self.paths[path].spaces[SpaceId::Data];
 		let probe = &mut self.bandwidth_probe;
 		let found = sources(&space.sent_packets, probe.floor, probe.cursor).find(|(_, packet)| {
 			packet
@@ -306,7 +306,7 @@ impl<R: Route> Conn<R> {
 
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
-		self.spaces[SpaceId::Data]
+		self.paths[R::data_path(self)].spaces[SpaceId::Data]
 			.sent_packets
 			.range(..)
 			.filter(|(_, packet)| packet.bandwidth_probe)

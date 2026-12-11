@@ -1,5 +1,5 @@
 # The on-demand congestion-control comparison `just bench-cc` runs, outside the root workspace so
-# the external QUIC stacks it compares never reach the root `Cargo.lock`, `nix/Cargo.nix`,
+# the external QUIC stacks it compares never reach the root `Cargo.lock`, `rs/Cargo.nix`,
 # `workspace-hack`, or `cargo-deny`. See README.md.
 [package]
 name = "cc-sim"

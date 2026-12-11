@@ -16,6 +16,8 @@
 //! A microphone that can hear the speaker takes an
 //! `aec::Control` through `Config::aec`, which runs
 //! in that same callback so the buffers leaving here are already clean.
+//! [`Config::filters`] then runs its [`filter::Chain`](crate::filter::Chain) on
+//! each buffer before it fans out.
 
 use std::task::Poll;
 use std::time::Duration;
@@ -136,6 +138,14 @@ pub struct Config {
 	/// Requires the `playback` feature.
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	pub aec: Option<crate::aec::Control>,
+
+	/// The filters this source runs before its samples fan out, so every
+	/// consumer reads the filtered sound. Empty by default; change it at any
+	/// time through [`filter::Chain::set`](crate::filter::Chain::set).
+	///
+	/// One running source per chain: another [`Producer::open`] with the same
+	/// chain fails with [`Error::Busy`] until this one is dropped.
+	pub filters: crate::filter::Chain,
 }
 
 /// The captured channels [`Config::inputs`] delivers, in output order.
@@ -492,6 +502,7 @@ pub struct Producer {
 	/// The captured channels each consumer receives, or `None` for all of them.
 	/// A microphone selects in its callback instead, ahead of echo cancellation.
 	select: Option<Select>,
+	filters: crate::filter::Runner,
 }
 
 impl Producer {
@@ -503,17 +514,28 @@ impl Producer {
 			#[allow(unreachable_patterns, reason = "some targets capture only microphones")]
 			_ => config.inputs,
 		};
-		Self::from_stream(stream, config.source, inputs)
+		Self::from_stream(stream, config.source, inputs, &config.filters)
 	}
 
-	fn from_stream(stream: Stream, source: Source, inputs: Option<Inputs>) -> Result<Self, Error> {
+	fn from_stream(
+		stream: Stream,
+		source: Source,
+		inputs: Option<Inputs>,
+		filters: &crate::filter::Chain,
+	) -> Result<Self, Error> {
 		let layout = stream.layout();
 		let select = inputs.map(|inputs| Select::new(layout.channels, &inputs)).transpose()?;
 		let channels = select.as_ref().map_or(layout.channels, Select::channels);
 		let mut input = crate::encode::Input::new(layout.sample_rate, device_layout(channels)?);
 		input.format = crate::Format::F32;
+		let filters = filters.attach(&input)?;
 		let shared = fanout::Producer::new(input, source, stream.device().cloned());
-		Ok(Self { stream, shared, select })
+		Ok(Self {
+			stream,
+			shared,
+			select,
+			filters,
+		})
 	}
 
 	/// Start an independent reader at the next captured buffer.
@@ -533,6 +555,9 @@ impl Producer {
 			match self.stream.read().await {
 				Ok(Some(samples)) => {
 					gap |= samples.gap;
+					if samples.gap {
+						self.filters.gap();
+					}
 					let dropped = match &self.select {
 						Some(select) => select.samples(samples.dropped_samples),
 						None => samples.dropped_samples,
@@ -549,11 +574,18 @@ impl Producer {
 						}
 						None => samples.data.as_slice(),
 					};
+					let filtered = self.filters.process(data, samples.captured);
+					gap |= filtered.restarted;
+					if filtered.data.is_empty() {
+						// A filter's delay grew, or a gap's held audio was dropped, by the whole
+						// buffer; the gap waits for the next one.
+						continue;
+					}
 					// Return the callback pool allocation before publishing. A retained reader
 					// can own an Arc indefinitely without starving the realtime buffer pool.
 					let buffer = Buffer {
-						data: data.into(),
-						captured: samples.captured,
+						data: filtered.data.into(),
+						captured: filtered.captured,
 						gap: std::mem::take(&mut gap),
 					};
 					drop(samples);
@@ -1323,6 +1355,7 @@ pub(crate) fn test_source_with(sample_rate: u32, channels: u32) -> (Producer, ki
 		},
 		Source::default(),
 		None,
+		&crate::filter::Chain::default(),
 	)
 	.unwrap();
 	(producer, samples)
@@ -2011,6 +2044,7 @@ mod tests {
 			},
 			Source::default(),
 			Some(Inputs::stereo(2, 3)),
+			&crate::filter::Chain::default(),
 		)
 		.unwrap();
 		let mut reader = producer.consume();
@@ -2033,7 +2067,7 @@ mod tests {
 			layout,
 			samples: kio::Queue::new(),
 		};
-		Producer::from_stream(stream, Source::default(), inputs).unwrap()
+		Producer::from_stream(stream, Source::default(), inputs, &crate::filter::Chain::default()).unwrap()
 	}
 
 	/// A stereo bus refuses four discrete inputs, but takes one of them.
