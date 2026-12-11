@@ -77,6 +77,8 @@ pub(crate) struct Pipeline {
 	incomplete: bool,
 	/// Fires once the source catalog has finished, for every rung served off this ladder.
 	ending: (tokio::sync::watch::Sender<bool>, rung::Retire),
+	/// The encoder each rung name keeps open between demand sessions.
+	warm: HashMap<String, rung::Warm>,
 }
 
 /// A ladder that stops serving, the transcoder cancelled included, leaves no
@@ -123,6 +125,7 @@ impl Pipeline {
 			serving: HashMap::new(),
 			incomplete: false,
 			ending: rung::Retire::channel(),
+			warm: HashMap::new(),
 		};
 
 		// `resolve` takes the source it resolves against, since `follow` calls it
@@ -135,6 +138,37 @@ impl Pipeline {
 		// every handle and can bill a pipeline too short to show up as an edge.
 		ladder.active.publish(rungs.iter().map(|published| &published.rung), []);
 		ladder.rungs = rungs;
+		if let Some(pool) = ladder.config.decoder.pool.clone() {
+			let codec = match &ladder.rendition.codec {
+				hang::catalog::VideoCodec::H264(_) => Some(moq_video::decode::Codec::H264),
+				hang::catalog::VideoCodec::H265(_) => Some(moq_video::decode::Codec::H265),
+				_ => None,
+			};
+			let device = ladder.config.decoder.device.clone();
+			if let Some(codec) = codec {
+				tokio::task::spawn_blocking(move || {
+					if let Err(err) = pool.prewarm(codec, &device) {
+						tracing::warn!(%err, "could not open an idle decoder");
+					}
+				});
+			}
+		}
+		if ladder.config.warm() {
+			let color = match (ladder.rendition.coded_width, ladder.rendition.coded_height) {
+				(Some(width), Some(height)) => Some(moq_video::Color::infer(moq_video::Size::new(width, height))),
+				_ => None,
+			};
+			for published in &ladder.rungs {
+				let warm = ladder.warm.entry(published.rung.name.clone()).or_default().clone();
+				let color = color.unwrap_or_else(|| moq_video::Color::infer(published.rung.size));
+				tokio::spawn(rung::prewarm(
+					ladder.config.clone(),
+					published.rung.clone(),
+					color,
+					warm,
+				));
+			}
+		}
 		Ok(ladder)
 	}
 
@@ -246,6 +280,7 @@ impl Pipeline {
 			info: published.rung.clone(),
 			retire,
 			ending: self.ending.1.clone(),
+			warm: self.warm.entry(published.rung.name.clone()).or_default().clone(),
 		})
 	}
 
