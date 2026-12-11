@@ -454,7 +454,8 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("(cancelled)", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertIn("go check", calls)
-        self.assertIn("cpp check", calls)
+        # Queued behind the parked rs test in the rust lane.
+        self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
         self.assertIn("dart check", calls)
 
     def test_fail_fast_cancels_running_lanes_and_starts_no_more(self):
@@ -490,7 +491,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("ci: test rs failed", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertNotIn("go check", calls)
-        self.assertNotIn("obs compile", calls)
+        self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
 
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.

@@ -262,13 +262,21 @@ js() {
         js_dirs[$name]=${manifest%/package.json}
         js_versions[$name]=-
     done
+    # Packages that now publish from another repository, which diffs them there.
+    # Temporary: delete each entry once the baseline no longer has the package.
+    local -A moved=(["@moq/obs"]=moq-dev/obs)
     # Captured first, since a process substitution's failure would not stop the run.
     manifests=$(git ls-tree -r --name-only "$base" -- js | grep -E '^js/[^/]+/package\.json$' || true)
     while read -r manifest; do
         [[ -n "$manifest" ]] || continue
         entry=$(git show "$base:$manifest")
         jq -e "$published" <<<"$entry" >/dev/null || continue
-        js_versions[$(jq -r .name <<<"$entry")]=$(jq -r .version <<<"$entry")
+        name=$(jq -r .name <<<"$entry")
+        if [[ -n "${moved[$name]:-}" ]]; then
+            echo "api-diff: $name publishes from ${moved[$name]}; skipped" >&2
+            continue
+        fi
+        js_versions[$name]=$(jq -r .version <<<"$entry")
     done <<<"$manifests"
     # Sorted, since an associative array iterates in hash order and the report's rows should not shuffle.
     while read -r name; do

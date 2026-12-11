@@ -10,12 +10,13 @@ maintainer cuts it by hand once `main` reaches `release`; check with
 ## Plan
 
 The version is `cpp/moq/VERSION`. Delete this quest once the release exists.
-(The OBS plugin now lives and releases in `moq-dev/obs`.)
+[moq-dev/obs](https://github.com/moq-dev/obs) builds and releases its OBS
+plugin against these archives once they publish.
 
-The nightly C++ and OBS release checks pass: the
+The nightly C++ release check passes: the
 [2026-10-20 Nightly](https://github.com/moq-dev/moq/actions/runs/39421743227),
-which failed only in unrelated lanes, checked the installed consumers of all four packaged archives and built both
-OBS plugins against them. It packages this run's prebuilt moq-ffi input,
+which failed only in unrelated lanes, checked the installed consumers of all
+four packaged archives. It packages this run's prebuilt moq-ffi input,
 while a tag with `cpp/moq/FFI_VERSION` unset builds moq-ffi from source, a
 path no nightly checks. So if the pin is still unset, first dispatch
 `release-cpp.yml` on the ref to be tagged without `prebuilt-test`: it runs

@@ -51,8 +51,7 @@ env:
 jobs:
   windows:
     name: Windows
-    # OBS uses the Visual Studio 17 2022 CMake generator.
-    runs-on: windows-2022
+    runs-on: windows-latest
     permissions:
       contents: read
       id-token: write

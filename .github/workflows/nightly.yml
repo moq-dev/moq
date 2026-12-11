@@ -7,10 +7,7 @@ name: Nightly
 # stays silent on the days nobody pushes. `features` is diff-independent for a
 # different reason: it compiles the workspace at feature sets that share almost
 # no artifacts with the default one, which is several minutes of duplicate work
-# that a PR gate can't justify for how rarely it catches something. `obs` is
-# diff-independent because its push-to-release counterpart can't be: obs.yml has to
-# name the paths that can break an external link to a Rust staticlib, and no
-# list of paths covers every one of them (see the comment there).
+# that a PR gate can't justify for how rarely it catches something.
 #
 # The `release-*` jobs are diff-independent because the release workflows only
 # ever run on a tag: a change that compiles under plain cargo can still break a
@@ -326,7 +323,7 @@ jobs:
       - name: Run workload
         id: workload
         timeout-minutes: 55
-        run: nix develop --command just ${{ matrix.recipe }}
+        run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: default
           BENCH_BASE: ${{ matrix.paired && (inputs.bench-base || 'previous-nightly') || '' }}

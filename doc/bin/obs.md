@@ -164,21 +164,13 @@ moq --connect http://localhost:4443/anon --broadcast my-obs.hang transcode
 
 ## Install
 
-Prebuilt archives for macOS (Apple Silicon) and Windows (x64) are published in
-[`moq-dev/obs`](https://github.com/moq-dev/obs/releases) (alongside `@moq/obs`
-and the self-hosted `moq-ingest` RTMP(S) router).
+Prebuilt archives for macOS (Apple Silicon) and Windows (x64) are attached to
+the [`obs-moq-v0.6.28` release](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28).
 Extract into your OBS plugins directory. The archives are unsigned, so
-Gatekeeper and SmartScreen warn on first load. Linux builds from source inside
-[`moq-dev/obs`](https://github.com/moq-dev/obs):
-
-```bash
-nix develop .#obs
-just plugin build
-```
-
-macOS and Windows source builds use `just plugin setup && just plugin build` with
-Xcode or Visual Studio 2022; see
-[`moq-dev/obs`](https://github.com/moq-dev/obs/tree/main/plugin).
+Gatekeeper and SmartScreen warn on first load. The plugin is developed in
+[`moq-dev/obs`](https://github.com/moq-dev/obs), alongside `@moq/obs` and the
+self-hosted `moq-ingest` RTMP(S) router; see its
+[plugin README](https://github.com/moq-dev/obs/tree/main/plugin) to build from source.
 
 ## Advanced settings
 
