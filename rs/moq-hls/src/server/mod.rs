@@ -355,7 +355,7 @@ impl Followed {
 
 	/// Note that another identity took over, which the next request resolves afresh and starts.
 	///
-	/// The current identity is being replaced: its playlists and recordings end at what it listed
+	/// The current identity, if still open, is being replaced: its playlists and recordings end at what it listed
 	/// so far, even while its publisher keeps sending, so no reader that sees the replacement
 	/// finds the old playlists still growing. If that identity takes the path back, it is served
 	/// afresh under the same id: it reads the same records, so its segment URLs name the same
@@ -363,7 +363,10 @@ impl Followed {
 	/// sees it go on.
 	fn take_over(&self) {
 		let mut identities = self.identities.lock().unwrap();
-		identities.current.replaced();
+		// A closed one finishes its tail on its own, which a cut would truncate.
+		if !identities.current.is_closed() {
+			identities.current.replaced();
+		}
 		identities.serving = Serving::Pending;
 	}
 
