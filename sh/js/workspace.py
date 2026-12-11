@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run checks, builds and tests for changed Bun workspaces and their dependents."""
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,22 @@ SHARED = ("js/common",)
 # .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs).
 # Rebuilding them outside that lock would delete dist/ while parallel lanes run install.py.
 INSTALL_BUILT = frozenset({"@moq/libav"})
+# The doc site, whose build also renders the API reference of the packages its reference workspace declares.
+SITE = "moq-doc"
+SITE_REFERENCE = "moq-doc-api"
+# What else the site build reads: its pages and generators (under doc/, which holds SITE_REFERENCE),
+# the drafts it renders, the Python reference, and the configuration and lockfiles they share.
+SITE_INPUTS = (
+    "doc",
+    "drafts",
+    "py",
+    "js/tsconfig.json",
+    "package.json",
+    "bun.lock",
+    "pyproject.toml",
+    "uv.lock",
+    "patches",
+)
 # A string literal climbing out of its directory, like a test reading a shared corpus.
 RELATIVE = re.compile(r"""["'`]((?:\.\./)+[^"'`$?\s]*)""")
 # A `tsc` invocation that emits from a project, however the build script spells it.
@@ -112,6 +129,7 @@ def selection(root, paths):
     return {
         "packages": {name: packages[name] for name in sorted(selected)},
         "workspaces": [p["directory"] for p in packages.values()],
+        "directories": {name: p["directory"] for name, p in packages.items()},
         "manifests": {name: p["manifest"] for name, p in packages.items()},
         "inputs": sorted(set().union(*(p["inputs"] for p in packages.values()))),
         "all": fallback,
@@ -150,6 +168,38 @@ def unmapped(root, paths):
     ]
 
 
+def site_key(root, plan, built):
+    """A digest of what the doc site build reads, naming each documented package built this run by its
+    emitted declarations instead of its sources.
+
+    The declarations carry every type and TSDoc comment the reference renders, so a source edit that
+    keeps them moves only the reference's source-line links, which no check reads. An unbuilt
+    package keeps its sources, as nothing refreshed its declarations.
+    """
+    directories = plan["directories"]
+    documented = [
+        directories[name]
+        for name in plan["manifests"][SITE_REFERENCE].get("devDependencies", {})
+        if name in directories
+    ]
+    declared = {directories[name] for name in built if directories[name] in documented}
+    listed = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *SITE_INPUTS, *documented],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout.decode()
+    files = {path for path in listed.split("\0") if path and not any(path.startswith(d + "/src/") for d in declared)}
+    for directory in declared:
+        files |= {str(path.relative_to(root)) for path in (root / directory / "dist").rglob("*.d.ts")}
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        path = root / name
+        digest.update(name.encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"absent")
+    return digest.hexdigest()
+
+
 def run(action, plan):
     packages = plan["packages"]
     if not packages:
@@ -161,18 +211,16 @@ def run(action, plan):
     def command(*args, cwd=ROOT):
         subprocess.run(args, cwd=cwd, check=True)
 
-    def scripts(verb):
+    def scripts(verb, names=packages):
         filters = [
             f"--filter={name}"
-            for name, package in packages.items()
-            if verb in package["manifest"].get("scripts", {}) and not (verb == "build" and name in INSTALL_BUILT)
+            for name in names
+            if verb in packages[name]["manifest"].get("scripts", {}) and not (verb == "build" and name in INSTALL_BUILT)
         ]
         if filters:
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                concurrency = ["--parallel"] if verb in ("check", "test") else []
-            else:
-                concurrency = ["--sequential"]
-            command("bun", "run", *concurrency, *filters, "--elide-lines=0", verb)
+            # Every package's scripts run at once: a workspace dependency resolves to its sources, so
+            # no build reads a dist/ another one writes. The suite is admitted to the host as a whole.
+            command("bun", "run", "--parallel", *filters, "--elide-lines=0", verb)
 
     def reports():
         # Each published package's API reports against its fresh build; `just fix` sets
@@ -196,21 +244,9 @@ def run(action, plan):
 
     command("uv", "run", "--no-project", "python", str(ROOT / "sh/js/install.py"), "frozen")
     if action == "test":
-        # The root run skips `.env`, which Bun would load from here, so a developer's file
-        # can't change a result; the packages run from their own directories, which have none.
+        # The selector's own tooling is unowned, so a change to it selects every package.
         parallel(
-            lambda: command("python3", "sh/js/playwright.test.py"),
-            lambda: command(
-                "bun",
-                "--no-env-file",
-                "test",
-                "js/common/api.test.ts",
-                "js/common/constructors.test.ts",
-                "js/common/deps.test.ts",
-                "js/common/worklet.test.ts",
-                "js/common/propagation.test.ts",
-                "js/common/release.test.ts",
-            ),
+            *([lambda: command("python3", "sh/js/playwright.test.py")] if plan["all"] else []),
             lambda: scripts("test"),
         )
         return
@@ -260,21 +296,39 @@ def run(action, plan):
             finally:
                 Path(name).unlink()
 
-    # Read-only static checks and package typechecks share no mutable outputs.
-    # On CI, overlap package builds with them as well since workspace exports point to src/.
-    readonly = [
+    # Static checks, package typechecks and package builds share no mutable outputs.
+    built = [
+        name
+        for name, package in packages.items()
+        if name != SITE and "build" in package["manifest"].get("scripts", {}) and name not in INSTALL_BUILT
+    ]
+    parallel(
         lambda: command("python3", "sh/rs/stats-docs.py"),
         check_import_meta_env,
         lambda: command("python3", "sh/js/playwright.py"),
         lambda: command("bun", "js/common/deps.ts"),
         lambda: scripts("check"),
         check_harnesses,
-    ]
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        parallel(*readonly, lambda: scripts("build"))
-    else:
-        parallel(*readonly)
-        scripts("build")
+        lambda: scripts("build", built),
+    )
+
+    def site():
+        if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
+            return
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            scripts("build", [SITE])
+            return
+        # A local check skips the site build while its inputs match its last pass here; the merge
+        # gate always builds it.
+        key = site_key(ROOT, plan, built)
+        stamp = ROOT / "node_modules/.cache/moq-doc-site"
+        if stamp.exists() and stamp.read_text() == key:
+            print(f"js: {SITE} build inputs unchanged since its last local build; skipping it", flush=True)
+            return
+        stamp.unlink(missing_ok=True)
+        scripts("build", [SITE])
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(key)
 
     def check_dist():
         # Node rejects an extensionless relative import that Bun and bundlers accept, and plain `tsc`
@@ -283,14 +337,16 @@ def run(action, plan):
         if loaded:
             # The check loads each workspace dependency from its dist, so build the unselected ones.
             if missing := sorted(runtime_closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT):
-                command("bun", "run", *(f"--filter={name}" for name in missing), "--elide-lines=0", "build")
+                command(
+                    "bun", "run", "--parallel", *(f"--filter={name}" for name in missing), "--elide-lines=0", "build"
+                )
             command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
         for name in ("@moq/watch", "@moq/publish"):
             if name in packages:
                 path = "./" + packages[name]["directory"] + "/dist/index.js"
                 command("bun", "-e", f"await import({json.dumps(path)})")
 
-    parallel(reports, check_dist)
+    parallel(reports, check_dist, site)
 
 
 def main():

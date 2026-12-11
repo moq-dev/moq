@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkReports } from "./api.ts";
+import { cached, checkReports } from "./api.ts";
 
 const directories: string[] = [];
 const previousMode = process.env.MOQ_API_REPORT;
@@ -365,4 +365,41 @@ test("a declaration resolves types from declared dependencies only", async () =>
 	};
 	await checkReports(fixture(files, { dependencies: { dep: "^0.0.0" } }));
 	await expect(checkReports(fixture(files))).rejects.toThrow("Cannot find module 'dep'");
+});
+
+test("a cached report is reused until a file its render loaded changes", async () => {
+	const directory = fixture(
+		{
+			"dep/package.json": JSON.stringify({ name: "dep", exports: { ".": { types: "./index.d.ts" } } }),
+			"dep/index.d.ts": "export interface Value {\n\tvalue: string;\n}\n",
+			"dist/index.d.ts": `import type { Value } from "dep";\n/** Read a value. */\nexport declare function read(): Value;\n`,
+		},
+		{ dependencies: { dep: "workspace:*" } },
+	);
+	// A workspace dependency, linked from outside node_modules.
+	mkdirSync(join(directory, "node_modules"));
+	symlinkSync(join(directory, "dep"), join(directory, "node_modules/dep"), "dir");
+	const cache = join(directory, ".cache");
+	const rendered = await cached(directory, cache);
+	expect([...rendered.keys()]).toEqual(["index.api.md"]);
+
+	// Only a hit returns what the entry stores.
+	const [name] = readdirSync(cache);
+	const path = join(cache, name as string);
+	const stored = () => {
+		const entry = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify({ ...entry, reports: { "index.api.md": "stored" } }));
+	};
+	stored();
+	expect(await cached(directory, cache)).toEqual(new Map([["index.api.md", "stored"]]));
+
+	for (const [file, body] of [
+		["dep/index.d.ts", "export interface Value {\n\tvalue: number;\n}\n"],
+		["dep/package.json", JSON.stringify({ name: "dep", exports: { ".": { types: "./index.d.ts" }, "./x": {} } })],
+		["dist/index.d.ts", `import type { Value } from "dep";\n/** Read the value. */\nexport declare function read(): Value;\n`],
+	] as const) {
+		stored();
+		writeFileSync(join(directory, file), body);
+		expect(await cached(directory, cache)).toEqual(rendered);
+	}
 });

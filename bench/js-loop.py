@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Time the local JS edit loop: `just js check-changed` and `test-changed` after a `@moq/net` edit.
+
+Each sample edits js/net/src/track.ts, runs the action on that one-file change list, and restores
+the file. Scenarios:
+
+- internal: a trailing comment, so the emitted `.d.ts` files stay the same.
+- dts: a new export from the internal track.ts, so its `.d.ts` changes but no API report does.
+- cold: the internal edit after deleting every package's dist/ (but the install's) and TypeScript
+  build info.
+
+Wall time is the action's; CPU is the user and system time of every process it waited for.
+Run it admitted once, as `quest gate python3 bench/js-loop.py`, so the actions inside run at once.
+"""
+
+import argparse
+import json
+import resource
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TRACK = ROOT / "js/net/src/track.ts"
+
+
+def edit(scenario, original):
+    nonce = uuid.uuid4().hex[:8]
+    if scenario == "dts":
+        return original + f"\n/** Benchmark probe. */\nexport const benchProbe{nonce} = 0;\n"
+    return original + f"\n// bench {nonce}\n"
+
+
+def cold():
+    # @moq/libav's dist is the install's own output (sh/js/install.py), so it stays.
+    for package in (ROOT / "js").iterdir():
+        if package.name != "libav":
+            shutil.rmtree(package / "dist", ignore_errors=True)
+    for info in ROOT.glob("js/*/**/*.tsbuildinfo"):
+        if "node_modules" not in info.parts:
+            info.unlink()
+    shutil.rmtree(ROOT / "node_modules/.cache/moq-api", ignore_errors=True)
+
+
+def sample(action, scenario, changed):
+    original = TRACK.read_text()
+    try:
+        if scenario == "cold":
+            cold()
+        TRACK.write_text(edit(scenario, original))
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        started = time.monotonic()
+        result = subprocess.run(
+            ["python3", "sh/js/workspace.py", action, str(changed)],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        wall = time.monotonic() - started
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    finally:
+        TRACK.write_text(original)
+    if result.returncode != 0:
+        sys.exit(f"{action} {scenario} failed:\n{result.stderr}")
+    cpu = after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime
+    return {"action": action, "scenario": scenario, "wall": round(wall, 2), "cpu": round(cpu, 2)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--actions", nargs="+", default=["check", "test"], choices=["check", "test"])
+    parser.add_argument(
+        "--scenarios", nargs="+", default=["internal", "dts", "cold"], choices=["internal", "dts", "cold"]
+    )
+    parser.add_argument("--samples", type=int, default=3)
+    args = parser.parse_args()
+
+    changed = ROOT / ".tmp/js-loop.list"
+    changed.parent.mkdir(exist_ok=True)
+    changed.write_text("js/net/src/track.ts\n")
+    # Warm the install, builds, and caches so the first sample measures a warm loop.
+    for action in args.actions:
+        sample(action, "internal", changed)
+    for scenario in args.scenarios:
+        for action in args.actions:
+            for _ in range(args.samples if scenario != "cold" else 1):
+                print(json.dumps(sample(action, scenario, changed)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
