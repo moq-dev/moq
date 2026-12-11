@@ -2,7 +2,7 @@
 
 ## Goal
 
-Collapse the six remaining top-level language binding directories (`c/`, `cpp/moq/`, `go/`, `kt/`, `py/`, `swift/`) under `sdk/{c,cpp,go,kt,py,swift}/` with a uniform per-SDK layout, move `cpp/obs/` out of `cpp/` to top-level `obs/` (until [extract-obs-to-ingest](/quest/0.24/extract-obs-to-ingest.md) extracts it), move `.clang-format` out of `cpp/obs/` into a neutral location, and introduce `sdk/manifest.toml` as the single source of truth for SDK targets, version locations, FFI requirements, doc samples, and benchmarks.
+Collapse the six remaining top-level language binding directories (`c/`, `cpp/moq/`, `go/`, `kt/`, `py/`, `swift/`) under `sdk/{c,cpp,go,kt,py,swift}/` with a uniform per-SDK layout, move `cpp/obs/` out of `cpp/` to top-level `obs/` (until [extract-obs](/quest/0.24/extract-obs.md) extracts it), move `.clang-format` out of `cpp/obs/` into a neutral location, and introduce `sdk/manifest.toml` as the single source of truth for SDK targets, version locations, FFI requirements, doc samples, and benchmarks.
 
 Non-goals: moving root `pyproject.toml` / `uv.lock` out of root while `maturin` still builds `moq-ffi` from the workspace root (tracked in [py-manifest-into-sdk](/quest/0.24/py-manifest-into-sdk.md)); replacing UniFFI with `rust2-ffi` (tracked in [ffi-exporter](/quest/m3/ffi-exporter.md)); retiring `rs/libmoq` (tracked in [c-retire](/quest/m3/release/c-retire.md)).
 
@@ -38,6 +38,6 @@ Public API: none (all published package names, import paths, and mirror repo lay
 ## Related
 
 - [Move root pyproject.toml and uv.lock into sdk/py/](/quest/0.24/py-manifest-into-sdk.md) - completes Python's move once `ffi-exporter` drops maturin
-- [Extract cpp/obs/ into moq-dev/ingest](/quest/0.24/extract-obs-to-ingest.md) - removes temporary top-level `obs/` once `moq-dev/ingest` adopts it
+- [Extract OBS plugin into moq-dev/obs](/quest/0.24/extract-obs.md) - removes temporary top-level `obs/` once `moq-dev/obs` adopts it
 - [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - replaces UniFFI generators and Python/Swift/Kotlin FFI release workflows
 - [Retire the hand-written libmoq crate](/quest/m3/release/c-retire.md) - removes the legacy hand-written C crate beside `sdk/c/`

@@ -33,4 +33,4 @@ Public API: none. Wire: none.
 
 - [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - owns task selection and caching so `rs/xtask` stays focused on shared plumbing
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - owns Rust test caching
-- [Replace release-plz with rust2-release](/quest/m3/release-rust2.md) - replaces the Rust release engine (`sh/version.py` stays untouched until then)
+- [Replace release-plz with rust2-release](/quest/m3/release-rust2.md) - replaces the Rust release engine (`sh/version.py`'s `release-plz` flow stays untouched until then)
