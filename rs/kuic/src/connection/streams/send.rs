@@ -888,7 +888,9 @@ impl<'a> Stream<'a> {
 		let stream = StreamsState::send_mut(&mut self.state.send, self.id, max_data)?;
 		stream.priority = priority;
 		self.state.pending.set_stream_priority(&mut stream.slot, priority);
-		self.state.reranked(self.id);
+		if stream.blocked == Blocked::Waiting {
+			self.state.admission.rerank(self.id, stream.rank(&self.state.pending));
+		}
 		Ok(())
 	}
 
@@ -914,7 +916,11 @@ impl<'a> Stream<'a> {
 		self.state
 			.pending
 			.join(self.id, &mut stream.slot, group, stream.priority);
-		self.state.reranked(self.id);
+		if stream.blocked == Blocked::Waiting {
+			self.state.admission.rerank(self.id, stream.rank(&self.state.pending));
+		}
+		// The group levels changed, which can lower others' headroom
+		self.state.pass_credit();
 		Ok(())
 	}
 }

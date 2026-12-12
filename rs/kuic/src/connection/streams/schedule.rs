@@ -193,8 +193,9 @@ pub(super) struct Schedule<K, D> {
 	streams: usize,
 	/// Datagrams [`Self::defer_datagram`] took out of line until [`Self::restore`].
 	deferred: Vec<(Option<usize>, Key, Item<K, D>)>,
-	/// How many groups some stream names at each priority.
-	member_levels: BTreeMap<i64, usize>,
+	/// How many groups some stream names at each priority, counted only once admission first
+	/// asks, as a connection short of send credit does, so the rest never pay for it.
+	member_levels: Option<Box<BTreeMap<i64, usize>>>,
 	/// Streams that name a group.
 	grouped: u32,
 }
@@ -212,7 +213,7 @@ impl<K: Copy, D> Schedule<K, D> {
 			frames: BTreeMap::new(),
 			streams: 0,
 			deferred: Vec::new(),
-			member_levels: BTreeMap::new(),
+			member_levels: None,
 			grouped: 0,
 		}
 	}
@@ -280,19 +281,34 @@ impl<K: Copy, D> Schedule<K, D> {
 	}
 
 	/// How many distinct priorities above `priority` have a group some stream names, up to `cap`.
-	pub(super) fn levels_above(&self, priority: i64, cap: usize) -> usize {
+	pub(super) fn levels_above(&mut self, priority: i64, cap: usize) -> usize {
+		let groups = &self.groups;
+		let count = || {
+			let mut levels = BTreeMap::new();
+			for (_, group) in groups.iter().filter(|(_, g)| g.members > 0) {
+				*levels.entry(group.priority).or_default() += 1;
+			}
+			levels
+		};
+		let levels = self.member_levels.get_or_insert_with(|| Box::new(count()));
+		debug_assert_eq!(**levels, count(), "member levels drifted from the groups");
 		let above = (Bound::Excluded(priority), Bound::Unbounded);
-		self.member_levels.range(above).take(cap).count()
+		levels.range(above).take(cap).count()
 	}
 
 	/// Count a group gaining its first member at `priority`.
 	fn add_level(&mut self, priority: i64) {
-		*self.member_levels.entry(priority).or_default() += 1;
+		if let Some(levels) = &mut self.member_levels {
+			*levels.entry(priority).or_default() += 1;
+		}
 	}
 
 	/// Count a group at `priority` losing its last member.
 	fn remove_level(&mut self, priority: i64) {
-		let btree_map::Entry::Occupied(mut level) = self.member_levels.entry(priority) else {
+		let Some(levels) = &mut self.member_levels else {
+			return;
+		};
+		let btree_map::Entry::Occupied(mut level) = levels.entry(priority) else {
 			unreachable!("a group with members counts at its priority");
 		};
 		*level.get_mut() -= 1;

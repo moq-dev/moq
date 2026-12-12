@@ -1385,17 +1385,6 @@ impl StreamsState {
 		}
 	}
 
-	/// Move the waiting writer of `id` to its rank after its priority or group changed, and pass
-	/// on the credit the changed group levels may free up
-	pub(super) fn reranked(&mut self, id: StreamId) {
-		if let Some(Some(stream)) = self.send.get(&id)
-			&& stream.blocked == admission::Blocked::Waiting
-		{
-			self.admission.rerank(id, stream.rank(&self.pending));
-		}
-		self.pass_credit();
-	}
-
 	/// Move a send group to `priority`, its waiting writers with it
 	pub(super) fn set_group_priority(&mut self, group: usize, priority: i64) {
 		let old = self.pending.group_priority(group);
