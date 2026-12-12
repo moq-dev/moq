@@ -66,6 +66,36 @@ pub fn max_paths(conn: &crate::connection::Connection) -> Option<std::num::NonZe
 	conn.max_paths()
 }
 
+/// Opens a path on `conn` from local end `local` to `remote`, a backup when `backup`, returning
+/// whether it opened, for the benches to count a connection holding a second path.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn open_path(
+	conn: &mut crate::connection::Connection,
+	now: crate::Instant,
+	local: u32,
+	remote: std::net::SocketAddr,
+	backup: bool,
+) -> bool {
+	let mut open = crate::path::Open::new(crate::path::Local(local), remote);
+	if backup {
+		open.status = crate::path::Status::Backup;
+	}
+	conn.open_path(now, open).is_ok()
+}
+
+/// How many of `conn`'s paths are live, for the benches to wait out a path's validation.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn live_paths(conn: &crate::connection::Connection) -> usize {
+	conn.paths()
+		.into_iter()
+		.filter(|&id| conn.path_state(id) == Some(crate::path::State::Live))
+		.count()
+}
+
 /// Counts send streams whose frames may still be unacknowledged.
 pub fn send_streams(conn: &mut crate::connection::Connection) -> usize {
 	conn.streams().send_streams()

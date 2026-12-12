@@ -73,16 +73,22 @@ pub(crate) struct Open {
 	pub(crate) local: Local,
 	/// Where it goes: the address the handshake reached, unless the server named another
 	pub(crate) remote: SocketAddr,
+	/// How this end wants it used from the start, which the peer hears once the path may send
+	pub(crate) status: Status,
 }
 
 impl Open {
-	/// A path from `local` to `remote`
+	/// An available path from `local` to `remote`
 	#[cfg_attr(
 		not(any(test, feature = "fuzz")),
 		allow(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	pub(crate) fn new(local: Local, remote: SocketAddr) -> Self {
-		Self { local, remote }
+		Self {
+			local,
+			remote,
+			status: Status::Available,
+		}
 	}
 }
 
