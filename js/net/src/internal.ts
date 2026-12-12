@@ -7,12 +7,14 @@
  */
 import { Duration, type Instant } from "@moq/clock";
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import type { Charge, Pool } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import type { Flying } from "./fill.ts";
 import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
@@ -20,6 +22,7 @@ import * as Identity from "./identity.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
+	Consumer,
 	Demand,
 	Groups,
 	Info,
@@ -205,7 +208,7 @@ export function arrival(ref: object): number {
  * against each other wherever each is filed. Only an identity's highest epoch among them (and
  * `others`, of the same claim when `exact`) is eligible; one that `serves` `path` ranks ahead, then
  * {@link compareTier}, then {@link compareTie}. Mirrors `RouteTable::best_route` in rs/moq-net,
- * and with `serves`, `TableCursor::best`.
+ * and with `serves`, `RouteTable::best_at_root`.
  */
 export function bestOfTier<T>(
 	path: Path.Valid,
@@ -634,6 +637,22 @@ export interface Within {
 	changed: readonly Getter<unknown>[];
 }
 
+/** Revision cursor for incremental skip reading across plain and nested front copies. */
+export interface SkipsSeenState {
+	revision: number;
+	copies?: WeakMap<Subscriber, SkipsSeenState>;
+}
+
+/** Shared opt-in skip-run cursor passed from `Subscriber` into `ResumeSource.trySkipRun`. */
+export interface SkipRunCursor {
+	routeSeen: number;
+	frontView?: string;
+	copies: WeakMap<Subscriber, SkipsSeenState>;
+	queued: Run[];
+	queue(start: bigint, end: bigint, spanStart: bigint, spanEnd: bigint, placed: Run[]): void;
+	pop(): Run | undefined;
+}
+
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
@@ -715,6 +734,24 @@ export interface Arriving {
 	release(): void;
 }
 
+/**
+ * What a handed-out group's reader boards once the copy it reads shed the frame it reads next,
+ * given by the track that handed it out. The counterpart of the Rust `track::board`.
+ */
+export interface Flights {
+	/** The copies of the group a reader may ride: the track's cached copy, then each flight still read. */
+	copies(): Iterable<{ group: GroupProducer; flight: boolean }>;
+	/**
+	 * Ask the track's handlers for a flight of the group from frame `frame`, boarding it with `board`
+	 * once a handler accepts it. Undefined while no handler can serve one.
+	 */
+	fly(frame: number, board: (flight: GroupProducer) => void): Flying | undefined;
+	/** Whether a handler is open to serve a flight now. */
+	flies(): boolean;
+	/** The shed stands: ask the track's publisher for a new group, where the track opts into it. */
+	shed(): void;
+}
+
 /** A candidate copy of a group, committed only once the read can use it. */
 export interface Replacement {
 	readonly group: GroupConsumer;
@@ -772,6 +809,15 @@ export interface ResumeSource {
 	trySkip(
 		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
 	): (Recv & { kind: "drop" }) | undefined;
+	/**
+	 * Read newly declared skip runs from the logical track and its active copies for
+	 * `Ordered.nextSkip`, returning `"done"` once no more skips can arrive.
+	 */
+	trySkipRun(
+		cursor: SkipRunCursor,
+	): { kind: "skip"; start: bigint; end: bigint } | { kind: "idle" } | { kind: "done" };
+	/** The skips added since `seen` below `below`, updating `seen`. */
+	skipsSince(seen: SkipsSeenState, below: bigint): Run[];
 	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
@@ -1038,6 +1084,15 @@ interface Hooks {
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
+	/**
+	 * How many subscriptions each audience holds on the track, whether or not they want it now.
+	 * Mirrors the Rust `Demand::poll_state_in`; assigned by `track.ts`.
+	 */
+	demandSeated: (demand: Demand) => Getter<ReadonlyMap<Audience, number>>;
+	/** {@link Producer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	subscribeIn: (producer: Producer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
+	/** {@link Consumer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	consumeIn: (consumer: Consumer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
@@ -1231,6 +1286,18 @@ interface Hooks {
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
 	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
 	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
+	/**
+	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
+	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
+	 * or lies below where the copy's feed began. Mirrors the Rust `owed_from`; assigned by `track.ts`.
+	 */
+	cachedOwed: (producer: Producer, key: bigint, from: number) => number | undefined;
+	/**
+	 * The newest group a producer holds and how many of its frames it committed, as one comparable
+	 * string, or undefined while that group has none: whether the copy moved. Mirrors the Rust
+	 * `progress`; assigned by `track.ts`.
+	 */
+	cachedProgress: (producer: Producer) => string | undefined;
 	/**
 	 * The first frame of the finished group `key` cached by a producer whose moq-timestamp Object ID
 	 * at `timescale` is at least `id`, or its frame count when none is or the copy no longer holds
@@ -1456,8 +1523,8 @@ interface Hooks {
 	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
-	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
-	 * makes things faster; mirrors the Rust publisher's `position_group`. `frameOf` answering
+	 * up once none can supply them. Through a front, each route copy asks its own fill. Caching
+	 * never breaks stream correctness; mirrors the Rust publisher's `position_group`. `frameOf` answering
 	 * undefined takes the group as held. Returns the subscriber.
 	 */
 	wholeGroups: (subscriber: Subscriber, frameOf: (key: bigint) => number | undefined) => Subscriber;
@@ -1473,6 +1540,11 @@ interface Hooks {
 	 * `track::Consumer::skipped_in`.
 	 */
 	skippedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/**
+	 * The declared skip runs below `below` that changed since `seen`, advancing `seen`.
+	 * Mirrors the Rust `track::Consumer::skips_since`.
+	 */
+	skipsSince: (subscriber: Subscriber, seen: SkipsSeenState, below: bigint) => Run[];
 	/** How many runs of handed-out groups a subscriber remembers: one per gap, plus the floor. Tests only. */
 	deliveredRuns: (subscriber: Subscriber) => number;
 	/** How many runs a subscriber's record of what it reported holds. Tests only. */
@@ -1807,14 +1879,18 @@ interface Hooks {
 		from?: number,
 		header?: boolean,
 	) => Promise<ReadGroupFrame | undefined>;
-	/** Notify the owning track when a reader reaches its shed front. */
-	onShedRead: (group: GroupConsumer, notify: () => void) => void;
+	/**
+	 * What a handed-out group's reader boards past a shed front, and asks for when nothing serves it.
+	 * Assigned by `group.ts`.
+	 */
+	flyGroup: (group: GroupConsumer, flights: Flights) => void;
 	/**
 	 * Make an evicted mirror terminal while its track timeline still contains it, failing its
-	 * unread content with `lost`. Whether the mirror is released too: not when its group reads
+	 * unread content with `lost`. `copy` is the cached copy reclaimed, which a reader that rode a
+	 * flight back onto it reads too. Whether the mirror is released too: not when its group reads
 	 * on, or may yet, from another copy.
 	 */
-	evictGroup: (group: GroupConsumer, lost: Error) => boolean;
+	evictGroup: (group: GroupConsumer, lost: Error, copy: GroupProducer) => boolean;
 	/** Record a cache access on a group a reader takes, restarting its idle window. */
 	refreshGroup: (group: GroupConsumer) => void;
 	/** Call `fn` synchronously when an open broadcast closes, from any handle. */
@@ -1843,6 +1919,11 @@ interface Hooks {
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */
 	unlisted: (target: BroadcastConsumer) => boolean;
+	/**
+	 * End a broadcast consumed from a session for good, whichever handles still hold it: the
+	 * session's end, where {@link BroadcastConsumer.close} only releases one handle.
+	 */
+	endBroadcast: (target: BroadcastConsumer) => void;
 }
 
 /** Filled in by each owning module as it loads. */

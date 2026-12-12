@@ -55,6 +55,7 @@ export namespace Bandwidth {
 	export class Allocator implements Bandwidth.Handle {
 		constructor(estimate?: Signals.Getter<number | undefined>);
 		close(): void;
+		static lowest(allocators: Iterable<Bandwidth.Handle>): Bandwidth.Handle;
 		reserve(track: Track.Demand, max: number): Bandwidth.Reservation;
 		static unlimited(): Bandwidth.Allocator;
 	}
@@ -232,6 +233,7 @@ export namespace Connection {
 		readonly auth: Auth.Handle;
 		close(): Promise<void>;
 		readonly closed: Signals.GetPromise<Error | null>;
+		consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
 		readonly draining: Signals.GetPromise<Connection.Goaway>;
 		readonly liveness: Signals.Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;
@@ -286,6 +288,7 @@ export class Connection {
 	close(abort?: Error): void;
 	get closed(): Signals.GetPromise<Error | null>;
 	static readonly connect: (props: Connection.ConnectProps) => Promise<Connection.Session>;
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined;
 	enabled: Signals.Signal<boolean>;
 	readonly error: Signals.Getter<Error | undefined>;
 	readonly failure: Signals.Getter<Error | undefined>;
@@ -503,10 +506,26 @@ export namespace Meta {
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
 	}
+	export type Item = {
+		end: bigint;
+		error: Error;
+		group?: never;
+		kind: "gap";
+		landed?: Clock.Instant;
+		start: bigint;
+	} | {
+		group: Meta.Group;
+		kind: "group";
+	};
+	export class Ordered {
+		close(abort?: Error): void;
+		nextItem(): Promise<Meta.Item | undefined>;
+	}
 	export class Subscriber {
 		close(abort?: Error): void;
 		finished(): Promise<Track.Position>;
 		info(): Promise<Track.Info>;
+		ordered(): Meta.Ordered;
 		recvGroup(): Promise<Meta.Group | undefined>;
 		update(options: Track.Subscription): void;
 	}
@@ -542,7 +561,7 @@ export namespace Origin {
 		readonly path: Path.Valid;
 	}
 	export class Producer implements Origin.Table {
-		constructor();
+		constructor(options?: Origin.ProducerOptions);
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 		claim(prefix: Path.Valid, options?: Origin.RouteOptions): Origin.Claim;
 		close(abort?: Error): void;
@@ -554,6 +573,9 @@ export namespace Origin {
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
 		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
 		withPriority(priority: number): Origin.Producer;
+	}
+	export interface ProducerOptions {
+		standby?: boolean;
 	}
 	export interface Reader {
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
@@ -801,6 +823,7 @@ export namespace Track {
 		readonly name: string;
 		nextGroup(): Promise<Group.Consumer | undefined>;
 		nextItem(): Promise<Track.Item | undefined>;
+		nextSkip(): Promise<Track.Skip | undefined>;
 		readFrame(): Promise<undefined | {
 			frame: number;
 			group: bigint;
@@ -809,6 +832,7 @@ export namespace Track {
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		tryNextGroup(): Group.Consumer | undefined;
 		tryNextItem(): Track.Item | undefined;
+		tryNextSkip(): Track.Skip | undefined;
 		update(options: Track.Subscription): void;
 	}
 	export interface Position {
@@ -856,6 +880,10 @@ export namespace Track {
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;
 		skipGroups(start: bigint, end: bigint): void;
+	}
+	export interface Skip {
+		end: bigint;
+		start: bigint;
 	}
 	export type Start = bigint | {
 		live: Track.Live;

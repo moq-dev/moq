@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::auth::{MoqCredential, MoqGrantConsumer};
 use crate::bandwidth::MoqAllocator;
+use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
 use crate::ffi::Task;
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
@@ -139,7 +140,7 @@ pub struct MoqQuicConfig {
 	/// Path MTU discovery: probes for the largest packet size the path allows.
 	#[uniffi(default = None)]
 	pub mtu_discovery: Option<bool>,
-	/// The congestion control algorithm, BBR v3 when null.
+	/// The congestion control algorithm, KBR when null.
 	#[uniffi(default = None)]
 	pub congestion_control: Option<Arc<MoqCongestionControl>>,
 	/// Directory, which must exist, to write qlog traces into.
@@ -161,8 +162,15 @@ pub struct MoqCongestionControl(moq_tokio::quic::CongestionControl);
 
 #[uniffi::export]
 impl MoqCongestionControl {
-	/// BBR v3, the default: keeps queues short and the send rate steady enough for an encoder
-	/// to track.
+	/// KBR, the default: BBR v3 that also steps down when a lossless capacity drop builds a
+	/// queue, read from the round trip time.
+	#[uniffi::constructor]
+	pub fn kbr() -> Arc<Self> {
+		Arc::new(Self(moq_tokio::quic::CongestionControl::Kbr))
+	}
+
+	/// BBR v3 without KBR's step-down: keeps queues short and the send rate steady enough for
+	/// an encoder to track.
 	#[uniffi::constructor]
 	pub fn bbr() -> Arc<Self> {
 		Arc::new(Self(moq_tokio::quic::CongestionControl::Bbr))
@@ -1231,6 +1239,30 @@ impl MoqSession {
 	/// neither was set.
 	pub fn consume(&self) -> Arc<MoqOriginConsumer> {
 		self.consumer.clone()
+	}
+
+	/// Consume a named broadcast directly over this session without waiting for prior
+	/// announcements or discovery.
+	///
+	/// Track subscriptions, fetches, datagrams, and track listings opened on the returned
+	/// consumer go directly to the peer even when the peer sent no `PUBLISH_NAMESPACE` or
+	/// `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
+	///
+	/// The consumer resolves only renditions in this broadcast. Consume sibling broadcasts
+	/// separately. The consumer ends with the current session, so call again after reconnecting.
+	///
+	/// Fails with `Closed` while a reconnecting client session has no live connection, and
+	/// with the recorded close error (such as `Protocol`) once an accepted session has ended.
+	pub fn consume_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
+		let _guard = crate::ffi::enter();
+		let broadcast = match &self.inner {
+			Inner::Connection(connection) => connection.consume_broadcast(path)?,
+			Inner::Session(session) => session.consume_broadcast(path)?,
+		};
+		Ok(Arc::new(MoqBroadcastConsumer::standalone(
+			broadcast,
+			self.consumer.driver.clone(),
+		)))
 	}
 
 	/// The session's bandwidth allocator, used to divide the connection's send

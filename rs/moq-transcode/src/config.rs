@@ -75,6 +75,17 @@ pub struct Encoder {
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).
 	pub device: moq_video::Device,
+
+	/// The quantizers every rung's rate control may pick between; see
+	/// [`encode::Config::qp`](moq_video::encode::Config::qp). The default keeps each backend's
+	/// own floor and no ceiling.
+	///
+	/// A ceiling lets a rung spend past its ladder bitrate, which the catalog still advertises:
+	/// a player choosing a rendition, and the ladder leaving out a rung not below the source's
+	/// bitrate, compare only that advertised number.
+	///
+	/// [`Transcoder::new`](crate::Transcoder::new) refuses bounds no encoder opens with.
+	pub qp: moq_video::encode::Qp,
 }
 
 impl Config {
@@ -88,12 +99,13 @@ impl Config {
 		decoder
 	}
 
-	/// A rung encoder at `size` and `framerate`: the configured implementation and device,
-	/// scaling frames into the configured output on that same device.
+	/// A rung encoder at `size` and `framerate`: the configured implementation, device and
+	/// quantizers, scaling frames into the configured output on that same device.
 	pub(crate) fn encoder(&self, size: moq_video::Size, framerate: moq_video::FrameRate) -> moq_video::encode::Config {
 		let mut encoder = moq_video::encode::Config::new(size.width, size.height, framerate);
 		encoder.backend = self.encoder.backend.clone();
 		encoder.device = self.encoder.device.clone();
+		encoder.qp = self.encoder.qp;
 		// `Device::Auto` scales on the encoder's device, so the scaled frame imports without a copy.
 		let mut resize = moq_video::resize::Config::default();
 		resize.output = self.output;

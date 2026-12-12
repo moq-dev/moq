@@ -5,9 +5,6 @@
 //! Provides a Kotlin/Swift-compatible API for real-time pub/sub over QUIC.
 //! Uses async UniFFI objects instead of callbacks for a native async experience.
 
-// Counts moq's heap for the host leak tests; see `moq_ffi_test_allocated`.
-#[cfg(feature = "testing")]
-mod alloc;
 #[cfg(target_os = "android")]
 mod android;
 pub mod audio;

@@ -1,5 +1,6 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::{auth, cache, cluster, internal, stats, web};
 
@@ -107,12 +108,15 @@ pub struct Config {
 	#[serde(default)]
 	pub handoff: crate::handoff::Config,
 
-	/// How long accepted sessions may keep running after a shutdown signal, e.g.
-	/// "10s" or "500ms". The first signal sends every session a GOAWAY and waits
-	/// up to this long for clients to reconnect elsewhere before force-closing
-	/// them, exiting as soon as they have all left; a second signal exits
-	/// immediately. Zero closes them at once, with no GOAWAY
-	/// they would have no time to act on. Defaults to 10 seconds.
+	/// How long accepted sessions may keep running after a shutdown signal, or
+	/// after their lease asks them to reconnect, e.g. "10s" or "500ms". The first
+	/// signal sends every session a GOAWAY and waits up to this long for clients
+	/// to reconnect elsewhere before force-closing them, exiting as soon as they
+	/// have all left; a second signal exits immediately. A lease revoked with
+	/// `reconnect` drains its session the same way while the relay keeps running.
+	/// Zero closes sessions at once on shutdown, with no GOAWAY they would have no
+	/// time to act on; a reconnect closes its session at once with `GoawayTimeout`,
+	/// likely before its GOAWAY is written. Defaults to 10 seconds.
 	#[usage(
 		name = "drain-timeout",
 		long = "drain-timeout",
@@ -317,6 +321,9 @@ impl Config {
 		file: Option<moq_tokio::cli::FileSource<'_>>,
 	) -> anyhow::Result<()> {
 		let mut deprecated = self.deprecated();
+		// A file means a TOML round trip, which resets `#[serde(skip)]` fields, so the
+		// TLS settings an embedder sets programmatically are carried across it.
+		let programmatic = Programmatic::of(self);
 		let (merged, resolved) = moq_tokio::cli::Merge {
 			registry: crate::settings(),
 			cli,
@@ -328,6 +335,7 @@ impl Config {
 		deprecated.extend(merged.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
+		programmatic.restore(self);
 		self.origins = Some(resolved);
 		Ok(())
 	}
@@ -339,6 +347,50 @@ impl Config {
 			.as_ref()
 			.and_then(|resolved| resolved.origin_key(key))
 			.map(usage_rs::config::Origin::describe)
+	}
+}
+
+impl Config {
+	/// Returns whether LAN discovery advertises the first loaded certificate's
+	/// fingerprint for peers to pin.
+	///
+	/// Only a certificate generated or supplied in memory is pinned, and never next to
+	/// a resolver: it may serve the name peers dial with a certificate that isn't the
+	/// first loaded one, so peers verify by name instead.
+	pub(crate) fn pins_lan_fingerprint(&self) -> bool {
+		let tls = &self.listen.tls;
+		(!tls.generate.is_empty() || tls.identity.is_some()) && tls.resolver.is_none()
+	}
+}
+
+/// The TLS settings only an embedder can set, which no file or flag spells.
+struct Programmatic {
+	identity: Option<moq_tokio::tls::Identity>,
+	connect_identity: Option<moq_tokio::tls::Identity>,
+	require: bool,
+	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+}
+
+impl Programmatic {
+	fn of(config: &Config) -> Self {
+		let tls = &config.listen.tls;
+		Self {
+			identity: tls.identity.clone(),
+			connect_identity: config.connect.tls.identity.clone(),
+			require: tls.require,
+			resolver: tls.resolver.clone(),
+			https_resolver: config.web.https.resolver.clone(),
+		}
+	}
+
+	fn restore(self, config: &mut Config) {
+		let tls = &mut config.listen.tls;
+		tls.identity = self.identity;
+		tls.require = self.require;
+		tls.resolver = self.resolver;
+		config.web.https.resolver = self.https_resolver;
+		config.connect.tls.identity = self.connect_identity;
 	}
 }
 
@@ -498,10 +550,8 @@ impl Config {
 			self.runtime.io_uring() || tokio,
 			"--cluster-lan needs a QUIC listener (--listen) to advertise. See https://doc.moq.dev/bin/relay/cluster."
 		);
-		// A fingerprint is advertised only for a certificate generated or supplied in memory.
-		let generated = !self.listen.tls.generate.is_empty() || self.listen.tls.identity.is_some();
 		anyhow::ensure!(
-			generated || self.cluster.node.is_some(),
+			self.pins_lan_fingerprint() || self.cluster.node.is_some(),
 			"`--cluster-lan` needs `--cluster-node <self-url>` or a generated certificate to advertise. \
 			 See https://doc.moq.dev/bin/relay/cluster."
 		);
@@ -774,7 +824,7 @@ mod tests {
 		std::fs::write(&path, "[quic]\ncongestion_control = \"delay\"\n").unwrap();
 		let err = Config::parse(["moq-relay", path.to_str().unwrap()]).expect_err("a family name must not boot");
 		let err = format!("{err:#}");
-		for name in ["bbr", "cubic", "unlimited"] {
+		for name in ["kbr", "bbr", "cubic", "unlimited"] {
 			assert!(err.contains(name), "{err}");
 		}
 	}
@@ -1174,6 +1224,17 @@ max_streams = 64
 		config.resolve().expect("workers serve QUIC on the default address");
 		let config: Config = toml::from_str(node).expect("parse");
 		config.resolve().expect("a node URL and the default QUIC listener");
+
+		// A resolver may serve the dialed name with another certificate, so the
+		// generated one is not pinned and the node URL is needed again.
+		let generated = "[listen.tls]\ngenerate = [\"localhost\"]\n[cluster.lan]\nenabled = true\n";
+		let mut config: Config = toml::from_str(generated).expect("parse");
+		assert!(config.pins_lan_fingerprint());
+		config.clone().resolve().expect("a generated certificate to pin");
+		config.listen.tls.resolver = Some(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+		assert!(!config.pins_lan_fingerprint());
+		let err = config.resolve().expect_err("nothing to pin").to_string();
+		assert!(err.contains("--cluster-node"), "{err}");
 	}
 
 	/// The canonical top-level table, which is what the demo configs use.
@@ -1207,11 +1268,13 @@ max_streams = 64
 			let tracked = String::from_utf8(tracked.stdout).unwrap();
 			let mut checked = 0;
 			// test/mesh-replay/ holds mesh topologies and event scripts, not relay configs; the
-			// replay writes each relay's config at run time.
-			for name in tracked
-				.split('\0')
-				.filter(|name| !name.is_empty() && !name.contains("/test/mesh-replay/"))
-			{
+			// replay writes each relay's config at run time. test/audio-quality/profiles/ holds
+			// moq-shaper profiles.
+			for name in tracked.split('\0').filter(|name| {
+				!name.is_empty()
+					&& !name.contains("/test/mesh-replay/")
+					&& !name.contains("/test/audio-quality/profiles/")
+			}) {
 				let path = manifest.join(name);
 				if matches!(
 					path.file_name().and_then(|name| name.to_str()),
@@ -1422,6 +1485,50 @@ max_streams = 64
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(9));
 		assert_eq!(config.source("cluster.max_hops"), Some("--cluster-max-hops"));
+	}
+
+	/// Merging a file keeps the TLS settings an embedder set programmatically, which
+	/// the file's TOML round trip would otherwise reset.
+	#[test]
+	fn merging_a_file_keeps_programmatic_tls() {
+		if !test_env::Env::without(&["MOQ_CLUSTER_MAX_HOPS"]).isolate() {
+			return;
+		}
+		let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
+		let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
+		let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+			Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
+		let mut config = parsed.config;
+		config.listen.tls.identity = Some(identity.clone());
+		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
+		config.connect.tls.identity = Some(outbound.clone());
+		config.listen.tls.require = true;
+		config.listen.tls.resolver = Some(resolver.clone());
+		config.web.https.resolver = Some(resolver.clone());
+
+		let file = toml::from_str::<toml::Value>("[cluster]\nmax_hops = 7\n").unwrap();
+		let source = moq_tokio::cli::FileSource {
+			path: std::path::Path::new("relay.toml"),
+			value: &file,
+		};
+		config
+			.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
+			.unwrap();
+		assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
+		let tls = &config.listen.tls;
+		assert_eq!(
+			tls.identity.as_ref().map(|identity| identity.fingerprint()),
+			Some(identity.fingerprint())
+		);
+		assert!(tls.require);
+		assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
+		let https = config.web.https.resolver.as_ref();
+		assert!(https.is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
+		let connect = config.connect.tls.identity.as_ref();
+		assert_eq!(
+			connect.map(|identity| identity.fingerprint()),
+			Some(outbound.fingerprint())
+		);
 	}
 
 	/// One source a merged setting is read from, and what it must end up as.

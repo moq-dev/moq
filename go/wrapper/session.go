@@ -264,7 +264,8 @@ func (a *Allocator) Reserve(demand *TrackDemand, maxBps uint64) *Reservation {
 // Reservation is one track's standing claim on an Allocator.
 //
 // Rate is a snapshot: nil means no estimate, so hold the current rate, and 0 is
-// a real zero rate. While nothing subscribes it is the share the track would get.
+// a real zero rate. While nothing subscribes (on a session's allocator, nothing
+// through its own connection) it is the share the track would get.
 // Update(0) relinquishes the allocation while the track stays subscribed; the
 // handle remains usable and a later Update can claim bandwidth again.
 type Reservation struct {
@@ -409,6 +410,16 @@ func (s *Session) Publish() *OriginProducer {
 // Consume returns the origin used to receive broadcasts from the remote.
 func (s *Session) Consume() *OriginConsumer {
 	return &OriginConsumer{inner: s.inner.Consume()}
+}
+
+// ConsumeBroadcast consumes a named broadcast directly over this session without
+// waiting for prior announcements or discovery.
+func (s *Session) ConsumeBroadcast(path string) (*BroadcastConsumer, error) {
+	inner, err := s.inner.ConsumeBroadcast(path)
+	if err != nil {
+		return nil, err
+	}
+	return &BroadcastConsumer{inner: inner}, nil
 }
 
 // Shutdown requests a draining close now; wait for its result with Closed.

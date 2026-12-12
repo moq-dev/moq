@@ -145,6 +145,14 @@ impl BandwidthProbe {
 		self.target
 	}
 
+	/// Keep feedback dense through the probe round, including media sent between
+	/// duplicates. A busy sender may never try another duplicate to end the attempt.
+	pub(super) fn sampling(&self, acked: Option<u64>) -> bool {
+		self.attempt
+			.as_ref()
+			.is_some_and(|attempt| acked.is_none_or(|pn| pn < attempt.round))
+	}
+
 	/// Probe up to `bytes_per_second`, retrying a changed target at once
 	pub(super) fn set_target(&mut self, bytes_per_second: u64) {
 		if bytes_per_second != self.target {
@@ -188,6 +196,19 @@ impl BandwidthProbe {
 		probing && self.resume.is_none_or(|resume| now >= resume)
 	}
 
+	/// Start over on a path that now carries data, keeping the target
+	///
+	/// What the probe kept counts packet numbers and estimates of the path it left, which number
+	/// and estimate apart from the new one's (RFC 10069 numbers each path's packets on its own).
+	pub(super) fn move_path(&mut self) {
+		self.attempt = None;
+		self.misses = 0;
+		self.resume = None;
+		self.cursor = 0;
+		self.floor = 0;
+		self.pacing.tokens = self.pacing.capacity;
+	}
+
 	/// Count a packet of `size` bytes in flight against the target
 	pub(super) fn on_transmit(&mut self, size: u16) {
 		self.pacing.on_transmit(size);
@@ -216,19 +237,19 @@ impl BandwidthProbe {
 
 impl<R: Route> Conn<R> {
 	/// Whether a packet of up to `segment` bytes resending in-flight data may go now, after the
-	/// `untracked` bytes already built but not yet in flight
-	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, untracked: u64, segment: u64) -> Ready {
+	/// `untracked` bytes already built but not yet in flight, on `path`
+	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, path: R::Path, untracked: u64, segment: u64) -> Ready {
 		let target = self.bandwidth_probe.target;
 		if target == 0
 			|| !self.state.is_established()
 			|| self.spaces[SpaceId::Data].crypto.is_none()
-			|| self.path.challenge.is_some()
+			|| self.paths[path].data.challenge.is_some()
 		{
 			return Ready::Idle;
 		}
-		let metrics = self.path.congestion.metrics();
+		let metrics = self.paths[path].data.congestion.metrics();
 		let probing = metrics.probe_inflight.is_some();
-		let space = &self.spaces[SpaceId::Data];
+		let space = &self.paths[path].spaces[SpaceId::Data];
 		let rounds = Rounds {
 			acked: space.largest_acked_packet,
 			next: space.next_packet_number,
@@ -242,14 +263,15 @@ impl<R: Route> Conn<R> {
 		let Some(inflight) = metrics.probe_inflight else {
 			return Ready::Idle;
 		};
-		if !self.find_bandwidth_probe_source() {
+		if !self.find_bandwidth_probe_source(path) {
 			return Ready::Idle;
 		}
 		// The packet that reaches the bound may cross it. Holding each one under it would leave a
 		// flight of a few packets, as a small BDP has, most of a packet short of the bound, which
 		// is the whole of the gain past BBR.bw the probe has to measure. A probe packet is also
 		// often smaller than the segment, holding only the little a sparse sender has in flight.
-		if self.path.in_flight.bytes + untracked >= inflight {
+		let data = &self.paths[path].data;
+		if data.in_flight.bytes + untracked >= inflight {
 			// Before the first duplicate, media alone past the bound, as when another flow's queue
 			// inflates the round trip over BBR.min_rtt, is all the sender has: taking its samples
 			// as the path's would age BBR3's model down to the media
@@ -260,8 +282,8 @@ impl<R: Route> Conn<R> {
 		}
 		// A controller that paces its own probe cluster reads it at the rate it was sent, so the
 		// target would cap the reading; the cluster's size bounds the duplicates instead
-		let mtu = self.path.current_mtu();
-		if !paces_probe(&*self.path.congestion)
+		let mtu = data.current_mtu();
+		if !paces_probe(&*data.congestion)
 			&& let Some(at) = self.bandwidth_probe.pacing.delay(target, untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));
@@ -273,10 +295,10 @@ impl<R: Route> Conn<R> {
 		Ready::Send
 	}
 
-	/// Move the cursor to the next in-flight packet holding STREAM data to resend, returning
-	/// whether there is one
-	fn find_bandwidth_probe_source(&mut self) -> bool {
-		let space = &self.spaces[SpaceId::Data];
+	/// Move the cursor to the next in-flight packet on `path` holding STREAM data to resend,
+	/// returning whether there is one
+	fn find_bandwidth_probe_source(&mut self, path: R::Path) -> bool {
+		let space = &self.paths[path].spaces[SpaceId::Data];
 		let probe = &mut self.bandwidth_probe;
 		let found = sources(&space.sent_packets, probe.floor, probe.cursor).find(|(_, packet)| {
 			packet
@@ -300,12 +322,21 @@ impl<R: Route> Conn<R> {
 
 	#[cfg(test)]
 	pub(crate) fn app_limited(&self) -> bool {
-		self.app_limited
+		self.paths[R::data_path(self)].app_limited
+	}
+
+	/// The bytes the probe may send now, its credit earned up to `now` as it would be
+	#[cfg(test)]
+	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
+		let mtu = self.paths[R::data_path(self)].data.current_mtu();
+		let probe = &mut self.bandwidth_probe;
+		probe.pacing.delay(probe.target, 0, mtu, now);
+		probe.pacing.tokens
 	}
 
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
-		self.spaces[SpaceId::Data]
+		self.paths[R::data_path(self)].spaces[SpaceId::Data]
 			.sent_packets
 			.range(..)
 			.filter(|(_, packet)| packet.bandwidth_probe)

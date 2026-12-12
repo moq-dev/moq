@@ -21,6 +21,7 @@ pub use moq_mux::container::Delay;
 /// The decoded counterpart of [`moq_mux::container::Read`], and the same shape
 /// `moq_audio::decode::Read` has, so a player handles loss and ends alike for
 /// every media type.
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Read {
 	/// A decoded picture.
@@ -199,8 +200,8 @@ struct Reader {
 	pending: VecDeque<Item>,
 	/// The presentation time, in microseconds, and arrival of each access unit
 	/// fed to the decoder that no picture has come back for, in decode order.
-	/// Keyed by timestamp, because a decoder may return pictures in presentation
-	/// or decode order. Microseconds, because a backend may hand a picture back
+	/// Keyed by timestamp, because a decoder returns pictures in presentation
+	/// order, which B-frames make differ from decode order. Microseconds, because a backend may hand a picture back
 	/// at another scale than its access unit's.
 	arrivals: VecDeque<(u128, Instant)>,
 	/// Whether the ended track's decoder has already been drained.
@@ -254,7 +255,7 @@ impl Consumer {
 	}
 
 	/// The options this consumer was built with, with any [`set_max_delay`](Self::set_max_delay)
-	/// applied.
+	/// and [`set_priority`](Self::set_priority) applied.
 	pub fn options(&self) -> &Options {
 		&self.options
 	}
@@ -294,6 +295,7 @@ impl Consumer {
 	///
 	/// A read in flight is unaffected; an ended track ignores it.
 	pub fn set_priority(&mut self, priority: i8) {
+		self.options.priority = priority;
 		let Some(control) = &self.control else {
 			return;
 		};
@@ -903,6 +905,7 @@ mod tests {
 
 		consumer.set_priority(10);
 		assert_eq!(published.subscription().map(|sub| sub.ranges[0].priority), Some(10));
+		assert_eq!(consumer.options().priority, 10);
 
 		// Park a read on the empty track, so the reader is held by the read in flight.
 		{
@@ -1668,7 +1671,6 @@ mod tests {
 	/// A read dropped while a threaded flush is in flight loses nothing: the
 	/// next read finishes that same flush rather than issuing another into a
 	/// poisoned sink, and only then reports the end.
-	#[cfg(not(apple))]
 	#[tokio::test]
 	async fn a_cancelled_read_resumes_the_flush_in_flight() {
 		probe::prepare_blocking_flush();

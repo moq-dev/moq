@@ -84,4 +84,4 @@ follow-up wires the capture worklet to the encoder worker with a
 ## Related
 
 - [Watch worker](/quest/m4/watch-worker.md) - the implementation this rewrites
-- [Watch sync across broadcasts](/quest/0.23.0/watch-sync-broadcasts.md) - preserve the shared `Timeline` its players link to when they move off main
+- [Watch sync across broadcasts](/quest/0.23/watch-sync-broadcasts.md) - preserve the shared `Timeline` its players link to when they move off main

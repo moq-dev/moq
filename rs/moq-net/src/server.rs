@@ -193,9 +193,14 @@ impl Server {
 	/// The configured origin pair, each tagged with the stats context so the
 	/// model attributes reads (egress) and writes (ingress) for this session.
 	/// One shared context across both halves keeps presence and viewer counts
-	/// from double-attributing.
-	fn stat_tagged_origins(&self) -> (Option<origin::Consumer>, Option<origin::Producer>) {
-		let publish = self.publish.clone().map(|origin| origin.with_stats(self.stats.clone()));
+	/// from double-attributing. The publish side counts its subscriptions for
+	/// `allocator`'s connection, which its reservations tell apart from other readers.
+	fn stat_tagged_origins(
+		&self,
+		allocator: &crate::bandwidth::Allocator,
+	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
+		let egress = self.stats.clone().with_audience(allocator.audience());
+		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
 			.clone()
@@ -220,7 +225,8 @@ impl Server {
 		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.stat_tagged_origins();
+		let allocator = self.allocator();
+		let (publish, subscribe) = self.stat_tagged_origins(&allocator);
 
 		// We report what the transport actually measures; a server never
 		// advertises a request Path or Role. Versions without a Setup Stream have
@@ -275,10 +281,11 @@ impl Server {
 				credential: start.credential,
 				estimate: Some(start.estimate),
 				peer_target: Some(start.peer_target),
-				bandwidth: self.allocator(),
+				bandwidth: allocator,
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
+				direct: start.direct,
 			},
 		))
 	}
@@ -745,9 +752,7 @@ impl Peer {
 			path: setup.path.clone(),
 			role: setup.role,
 			// Lite-07 declares a Node ID where older versions declare a Hop ID.
-			origin: setup
-				.hop
-				.or(setup.node.and_then(|node| crate::route::node::hop(node.relay))),
+			origin: setup.hop.or(setup.node.and_then(|node| crate::route::hop(node.relay))),
 			token: setup.token.clone(),
 			implementation: setup.implementation.clone(),
 		}
@@ -814,7 +819,8 @@ impl PausedIetf {
 			peer_setup,
 		} = self;
 		server.stats.control(stats::Message::Session, peer_setup.size, true);
-		let (publish, subscribe) = server.stat_tagged_origins();
+		let allocator = server.allocator();
+		let (publish, subscribe) = server.stat_tagged_origins(&allocator);
 		let peer_implementation = setup::PeerImplementation::known(peer_setup.options.implementation);
 
 		// The client's SETUP was read at the pause; hand the stream back
@@ -843,6 +849,7 @@ impl PausedIetf {
 			peer_implementation: peer_implementation.clone(),
 		})?;
 		tracing::debug!(?version, "connected");
+		let direct = protocol.direct();
 		Ok(Session::new(
 			runtime,
 			session,
@@ -857,10 +864,11 @@ impl PausedIetf {
 				credential: None,
 				estimate: None,
 				peer_target: None,
-				bandwidth: server.allocator(),
+				bandwidth: allocator,
 				viewers: Default::default(),
 				peer_implementation,
 				datagrams_unrouted: None,
+				direct,
 			},
 		))
 	}
@@ -1005,6 +1013,18 @@ impl Handshake {
 	/// Subscribe to the connected client. Overrides any value from the [`Server`] builder.
 	pub fn with_subscriber(self, subscribe: origin::Producer) -> Self {
 		self.configure(|server| server.subscribe = Some(subscribe))
+	}
+
+	/// Publish nothing to the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not read.
+	pub fn without_publisher(self) -> Self {
+		self.configure(|server| server.publish = None)
+	}
+
+	/// Subscribe to nothing from the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not publish.
+	pub fn without_subscriber(self) -> Self {
+		self.configure(|server| server.subscribe = None)
 	}
 
 	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
@@ -1258,9 +1278,8 @@ fn open_window(server: &Server, paused: &PausedHandshake) -> Result<(), Error> {
 	let Some(window) = server.receive_window else {
 		return Ok(());
 	};
-	let limits = crate::transport::Limits {
-		receive_window: Some(window),
-	};
+	let mut limits = crate::transport::Limits::default();
+	limits.receive_window = Some(window);
 	match paused.transport().0.set_limits(limits) {
 		Ok(()) | Err(crate::transport::LimitsError::Unsupported) => Ok(()),
 		Err(err) => Err(Error::Transport(err.to_string())),

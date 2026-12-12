@@ -12,6 +12,7 @@ use crate::{
 	connection::Connection,
 	crypto::{HandshakeTokenKey, provider::TokenKey},
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
+	sim::Clock,
 	token::{Token, TokenPayload},
 };
 
@@ -33,9 +34,6 @@ fn token_key() -> TokenKey {
 fn server() -> Endpoint {
 	let mut server = Plaintext::server();
 	server.token_key = Some(Arc::new(token_key()));
-	// Tokens are stamped with the host's wall time, so the Retry token a seed run issued must
-	// outlive every later replay of it.
-	server.retry_token_lifetime = crate::Duration::from_secs(100 * 365 * 24 * 60 * 60);
 	let mut config = endpoint::Config {
 		server: Some(server),
 		rng_seed: Some([1; 32]),
@@ -58,6 +56,8 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 	let mut ep = Endpoint::new(config, true).unwrap();
 	let mut dial = Plaintext::client();
 	dial.initial_dst_cid_provider = Arc::new(|| ConnectionId::new(&[0x1d; CID_LEN]));
+	// Multipath refuses zero-length CIDs, whatever path limit the tests give every config
+	dial.transport.max_paths = None;
 	let (handle, mut conn) = ep
 		.connect(
 			Instant::ZERO,
@@ -69,7 +69,7 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 		)
 		.unwrap();
 	let mut buf = Vec::new();
-	let transmit = conn.transmit(Instant::ZERO, 1, &mut buf).expect("the client's Initial");
+	let (transmit, _) = conn.transmit(Instant::ZERO, 1, &mut buf).expect("the client's Initial");
 	buf.truncate(transmit.size);
 	(ep, handle, conn, buf)
 }
@@ -81,6 +81,9 @@ pub fn endpoint(data: &[u8]) -> bool {
 		return false;
 	};
 	let now = Instant::ZERO;
+	// A fixed wall time, so the tokens a run checks expire alike on every replay
+	let clock = Clock::new(now);
+	let _clock = clock.enter(now);
 	let mut buf = Vec::new();
 	match mode & 3 {
 		0 => {
@@ -160,6 +163,8 @@ pub(super) fn seeds(datagrams: &[Vec<u8>]) -> Vec<Seed> {
 	}
 
 	let now = Instant::ZERO;
+	let clock = Clock::new(now);
+	let _clock = clock.enter(now);
 	let mut buf = Vec::new();
 
 	// The server retries the client, which answers with an Initial carrying the Retry token.
@@ -180,7 +185,7 @@ pub(super) fn seeds(datagrams: &[Vec<u8>]) -> Vec<Seed> {
 	buf.clear();
 	// Pacing holds the second Initial until the client's next timer.
 	let paced = conn.poll_timeout().expect("the pacer's timer");
-	let transmit = conn.transmit(paced, 1, &mut buf).expect("the Initial after the Retry");
+	let (transmit, _) = conn.transmit(paced, 1, &mut buf).expect("the Initial after the Retry");
 	push(0, &buf[..transmit.size]);
 
 	// The server accepts, and its first flight answers the client.
@@ -191,7 +196,7 @@ pub(super) fn seeds(datagrams: &[Vec<u8>]) -> Vec<Seed> {
 	};
 	let (_, mut accepted) = ep.accept(incoming, now, &mut buf).expect("accepted");
 	buf.clear();
-	while let Some(transmit) = accepted.transmit(now, 1, &mut buf) {
+	while let Some((transmit, _)) = accepted.transmit(now, 1, &mut buf) {
 		push(1, &buf[..transmit.size]);
 		buf.clear();
 	}
@@ -230,6 +235,8 @@ mod tests {
 	#[test]
 	fn seeds_replay() {
 		let seeds = seeds(&super::super::connection::datagrams());
+		let clock = Clock::new(Instant::ZERO);
+		let _clock = clock.enter(Instant::ZERO);
 		let mut flight = 0;
 		let mut validated = false;
 		for seed in &seeds {

@@ -1,6 +1,6 @@
 # Keeps generated and recorded data out of default ripgrep and agent searches.
 # Each file stays readable and editable by path; `rg --no-ignore` searches it.
-nix/Cargo.nix
-nix/crate-hashes.json
+rs/Cargo.nix
+rs/crate-hashes.json
 doc/concept/audio-jitter/stretch/corpus.json
 test/audio-quality/traces/*.json

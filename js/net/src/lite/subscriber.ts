@@ -25,6 +25,7 @@ import {
 	sessionCause,
 	unauthorized,
 } from "../error.ts";
+import { acceptFlight, flightFrame } from "../fill.ts";
 import * as netGroup from "../group.ts";
 import { Cost, type Hop, MAX_HOPS, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -524,6 +525,7 @@ export class Subscriber {
 			() => this.#quicClosed.set(true),
 		);
 		this.#announces = new Slots(limits.announces, { quic, reason: "too many announcements" });
+		const bytes = new Slots(limits.announceBytes, { quic, reason: "too many announced path bytes" });
 		this.version = version;
 		this.hop = hop;
 		this.#probe = probe;
@@ -538,6 +540,7 @@ export class Subscriber {
 				version,
 				consumes: this.#consumes,
 				slots: this.#announces,
+				bytes,
 				drained: (route) => this.#drained(route),
 				cost: () => this.#cost(),
 				priority: link.priority,
@@ -1077,6 +1080,37 @@ export class Subscriber {
 				? this.#consumes.pinned(path, pin)
 				: this.#consumes.identity(path);
 		return this.#consumes.get(path, identity) ?? this.#createConsume(path, identity);
+	}
+
+	/** Consume a named broadcast directly over this session without coupling to announcement state. */
+	consumeDirect(path: Path.Valid): broadcast.Consumer {
+		const consumed = {
+			identity: undefined,
+			id: this.#consumeNext++,
+			valid: undefined,
+			answering: undefined,
+		};
+		const consumer = new ConsumeBroadcast(this, path, consumed);
+		// Registered before anyone can list the broadcast, so no reader syncs without the peer.
+		void this.#runListing(path, consumed, wireOf(consumer).lister());
+
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requested();
+				if (!request) break;
+				void this.#runSubscribe(path, consumed, request, consumer);
+			}
+		})();
+
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requestedDatagrams();
+				if (!request) return;
+				void this.#runDatagramRequest(path, consumed, consumer, request);
+			}
+		})();
+
+		return consumer;
 	}
 
 	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
@@ -2153,6 +2187,9 @@ export class Subscriber {
 		if (!hasTrackStream(this.version)) {
 			throw new Error("track info requires moq-lite-05 or newer");
 		}
+		await this.#auth?.ready(broadcast, "subscribe", { signal: hold });
+		hold?.throwIfAborted();
+		if (this.#denied(broadcast)) throw unauthorized(broadcast);
 		const deadline = new Deadline();
 		const { info, stream } = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
 		if (hold && !hold.aborted) hold.addEventListener("abort", () => stream.close(), { once: true });
@@ -2235,9 +2272,9 @@ export class Subscriber {
 		}
 	}
 
-	// Lite-07: one-shot bounded SUBSCRIBE([Position(key, 0), Position(key + 1, 0))) + immediate
+	// Lite-07: one-shot bounded SUBSCRIBE([Position(key, frame), Position(key + 1, 0))) + immediate
 	// subscriber FIN alongside TRACK (1 RTT), delivering the incoming uni Group Stream directly
-	// into `group`.
+	// into `group`, from the frame it starts at: 0 for a fetch, the riders' for a flight.
 	async #runFetchSubscribe(
 		broadcast: Path.Valid,
 		consumed: Consumed,
@@ -2283,7 +2320,7 @@ export class Subscriber {
 			const ranges: WireRange[] = [
 				withPolicy(
 					{
-						start: { absolute: key, frame: 0 },
+						start: { absolute: key, frame: hooks.groupOffset(group) },
 						end: { absolute: key + 1n, frame: 0 },
 					},
 					{ priority, order: "ascending" },
@@ -2484,13 +2521,41 @@ export class Subscriber {
 		entry.fills = fills;
 		const driving = this.#driveFills(entry, fills);
 		try {
-			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
-				fills.push(fill);
+			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+				if (flightFrame(fill) === undefined) fills.push(fill);
+				else this.#fly(broadcast, consumed, entry, fill);
+			}
 		} finally {
 			requests.close();
 			fills.close();
 			await driving;
 		}
+	}
+
+	// Serve a flight of one group of `copy` from the frame its riders start at: on lite-07 a one-shot
+	// bounded SUBSCRIBE from `Position { group, frame }` into the flight's own copy, as the Rust
+	// `SubFillRun` does. Before lite-07 no request asks part of a group, and a metadata copy's flight
+	// would ask payloads, so either refuses it, leaving its riders the shed.
+	#fly(broadcast: Path.Valid, consumed: Consumed, copy: SubscribeEntry, fill: track.FillGroups): void {
+		const key = fill.start;
+		if (!hasRanges(this.version) || copy.meta) {
+			fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotSupported, { message: "no flight" }));
+			fill.close();
+			return;
+		}
+		const priority = fill.priority;
+		let group: netGroup.Producer | undefined;
+		try {
+			group = acceptFlight(fill);
+		} catch (err) {
+			// Such as the track closing since the flight was asked: refuse this one alone, and serve on.
+			fill.refuseGroups(key, key + 1n, err instanceof Error ? err : new Error(String(err)));
+		} finally {
+			fill.close();
+		}
+		if (!group) return;
+		// Its riders see how it ends through the copy itself.
+		void this.#runFetchSubscribe(broadcast, consumed, copy.track.name, key, priority, group).catch(() => {});
 	}
 
 	// Settle `fills` as their inputs change, until the copy closes, asking what they owe through
@@ -3560,6 +3625,18 @@ export class Subscriber {
 
 		if (entry.fillGroup) {
 			const target = entry.fillGroup;
+			// The header names where the stream starts, which must be where the copy does.
+			const offset = hooks.groupOffset(target.producer);
+			if (group.frameStart !== offset && !target.taken) {
+				target.taken = true;
+				target.arrived();
+				hooks.abortGroup(
+					target.producer,
+					new ProtocolViolation(`group ${group.key} starts at frame ${group.frameStart}, not ${offset}`),
+				);
+				stream.stop(StreamCode.Cancel);
+				return;
+			}
 			if (group.key !== target.producer.start || target.taken || target.dropped) {
 				stream.stop(StreamCode.Cancel);
 				return;

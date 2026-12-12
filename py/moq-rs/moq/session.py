@@ -22,6 +22,7 @@ from ._records import _strs
 from .errors import is_shutdown
 from .origin import OriginConsumer, OriginProducer
 from .publish import TrackDemand
+from .subscribe import BroadcastConsumer
 from .types import ConnectionState, ConnectionStats, Grant, RateTarget
 
 
@@ -102,6 +103,11 @@ class Session:
         """The subscribe-side origin: a read handle for announcements pushed by
         the remote."""
         return OriginConsumer(self._inner.consume())
+
+    def consume_broadcast(self, path: str) -> BroadcastConsumer:
+        """Consume a named broadcast directly over this session without waiting for
+        prior announcements or discovery."""
+        return BroadcastConsumer(self._inner.consume_broadcast(path))
 
     def stats(self) -> ConnectionStats:
         """Snapshot the current connection statistics (RTT, bandwidth estimates,
@@ -312,8 +318,9 @@ class Reservation:
     """One track's standing claim on an :class:`Allocator`.
 
     :meth:`rate` is a snapshot: ``None`` means no estimate, so hold the
-    current rate, and ``0`` is a real zero rate. While nothing subscribes it
-    is the share the track would get.
+    current rate, and ``0`` is a real zero rate. While nothing subscribes (on
+    a session's allocator, nothing through its own connection) it is the
+    share the track would get.
     """
 
     def __init__(self, inner: MoqReservation) -> None:

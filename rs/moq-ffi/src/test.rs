@@ -5,6 +5,7 @@ use super::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::consumer::MoqFetchGroupOptions;
 use crate::consumer::MoqGroupConsumer;
+use crate::consumer::MoqMetaConsumer;
 use crate::consumer::MoqTrackConsumer;
 use crate::consumer::{MoqDelay, MoqOrder, MoqRange, MoqSubscription, moq_subscription_defaults};
 use crate::datagram::*;
@@ -1307,11 +1308,12 @@ async fn raw_audio_codec_default_frame() {
 	broadcast.close().unwrap();
 }
 
-/// AAC opens through Windows' Media Foundation encoder, whose frames are 1024
-/// samples, and is refused on hosts with no platform encoder.
+/// AAC opens through a platform encoder (AudioToolbox on macOS and iOS, Media
+/// Foundation on Windows), whose frames are 1024 samples, and is refused on hosts
+/// with no platform encoder.
 fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
-	if cfg!(target_os = "windows") {
-		aac.unwrap().finish().unwrap();
+	if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows")) {
+		aac.expect("the platform encodes AAC").finish().unwrap();
 		return;
 	}
 	let Err(MoqError::Audio { reason: message }) = aac else {
@@ -1447,11 +1449,11 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 		})
 		.with_end(end)
 	};
-	assert_eq!(consumer.control.subscription().ranges, [joined(1, None)]);
+	assert_eq!(consumer.control().unwrap().subscription().ranges, [joined(1, None)]);
 
 	consumer.update(subscription(2, None)).unwrap();
 	assert_eq!(
-		consumer.control.subscription().ranges,
+		consumer.control().unwrap().subscription().ranges,
 		[joined(1, None)],
 		"the range already asked keeps its join"
 	);
@@ -1468,10 +1470,73 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 	};
 	consumer.update(subscription(2, Some(vec![open, bounded]))).unwrap();
 	assert_eq!(
-		consumer.control.subscription().ranges,
+		consumer.control().unwrap().subscription().ranges,
 		[joined(1, None), joined(2, Some(5_000_000))],
 		"only the added range joins at the new minimum"
 	);
+}
+
+/// A subscription from the oldest group, urgent, which a default reader's demand never asks.
+fn history() -> moq_net::track::Subscription {
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL.with_priority(7)])
+}
+
+/// Cancelling a track consumer releases its ranges and priority from the track's demand at
+/// once, while another reader keeps the track open, and later updates and refreshes fail.
+#[tokio::test]
+async fn cancelled_track_consumer_releases_its_demand() {
+	let broadcast = moq_net::broadcast::Info::default().produce();
+	let track = broadcast
+		.create_track("status", Some(moq_net::track::Info::default()))
+		.unwrap();
+	let _other = track.subscribe(None);
+	let alone = track.subscription();
+
+	let consumer = MoqTrackConsumer::new(track.subscribe(history()), crate::ffi::Background::default());
+	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
+	consumer.cancel();
+	assert_eq!(
+		track.subscription(),
+		alone,
+		"released at cancel, not when the handle drops"
+	);
+	assert!(matches!(
+		consumer.update(moq_subscription_defaults()),
+		Err(MoqError::Cancelled)
+	));
+	assert!(matches!(consumer.refresh().await, Err(MoqError::Cancelled)));
+}
+
+/// Cancelling a metadata consumer releases its ranges and priority from the track's demand at
+/// once, while another reader keeps the track open, and later updates fail.
+#[tokio::test]
+async fn cancelled_meta_consumer_releases_its_demand() {
+	let broadcast = moq_net::broadcast::Info::default().produce();
+	let track = broadcast
+		.create_track("status", Some(moq_net::track::Info::default()))
+		.unwrap();
+	let _other = track.subscribe(None);
+	let alone = track.subscription();
+
+	let meta = kio::clock::timeout(
+		TIMEOUT,
+		broadcast.consume().meta("status").unwrap().subscribe(history()),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	let consumer = MoqMetaConsumer::new(meta, crate::ffi::Background::default());
+	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
+	consumer.cancel();
+	assert_eq!(
+		track.subscription(),
+		alone,
+		"released at cancel, not when the handle drops"
+	);
+	assert!(matches!(
+		consumer.update(moq_subscription_defaults()),
+		Err(MoqError::Cancelled)
+	));
 }
 
 /// Subscribe to `name` on `broadcast` as a raw track, for a typed consumer to take over.
@@ -12159,4 +12224,37 @@ async fn closed_follows_a_routed_broadcast_onto_its_replacement() {
 		.expect("nothing serves the path any more")
 		.unwrap();
 	drop(reader);
+}
+
+/// `MoqSession::consume_broadcast` subscribes directly over one session without waiting for announcements.
+#[tokio::test(start_paused = true)]
+async fn session_consume_broadcast_subscribes_directly() {
+	for version in ["moq-lite-07", "moq-transport-22"] {
+		let (publisher, viewer) = memory_pair(version).await;
+		let origin = publisher.publish();
+		let route = origin.route("direct/live".into(), MoqRouteOptions::default()).unwrap();
+		let track = route
+			.broadcast()
+			.publish_track("data".into(), Some(timed_info()))
+			.unwrap();
+		let group = track.append_group(frame(us(0), b"ffi-direct")).unwrap();
+		group.finish().unwrap();
+
+		let broadcast = viewer.consume_broadcast("direct/live".into()).unwrap();
+		let consumer = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+			.await
+			.expect("subscribe timed out")
+			.expect("subscribe succeeded");
+		let received = kio::clock::timeout(TIMEOUT, consumer.read_frame())
+			.await
+			.expect("read_frame timed out")
+			.expect("read_frame succeeded")
+			.expect("frame present");
+		assert_eq!(received.payload, b"ffi-direct", "{version}");
+
+		consumer.cancel();
+		track.finish().unwrap();
+		route.broadcast().close().unwrap();
+		route.cancel();
+	}
 }

@@ -45,3 +45,9 @@ Also found by the retroactive review of
   reviewer).
 
 This quest does not gate 0.22.0.
+
+Note: `schedule.rs` is moving to `kodecs-mpegts` ([kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md), [moq-dev/kodecs#218](https://github.com/moq-dev/kodecs/issues/218)). If this quest lands after `kodecs-mpegts`, land any `Schedule` handoff change in `moq-dev/kodecs` first; if it lands before, `kodecs-mpegts` adoption verifies and ports any post-snapshot `schedule.rs` fix before deleting the local copy.
+
+## Related
+
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - moves `schedule.rs` to `kodecs-mpegts`

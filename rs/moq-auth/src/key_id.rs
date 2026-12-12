@@ -32,12 +32,26 @@ impl KeyId {
 		&self.0
 	}
 
+	/// The key ID as a string slice.
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+
 	/// Generate a random key ID using cryptographically secure randomness.
 	pub fn random() -> Self {
 		let mut bytes = [0u8; 8];
 		rind::rand::fill(&mut bytes).expect("failed to generate random bytes");
 		let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
 		Self(hex)
+	}
+}
+
+impl std::str::FromStr for KeyId {
+	type Err = KeyIdError;
+
+	/// Validate and create a key ID, as [`decode`](KeyId::decode) does.
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		Self::decode(s)
 	}
 }
 
@@ -95,6 +109,17 @@ pub enum KeyIdError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn parses_like_decode() {
+		let id: KeyId = "abc-1_2".parse().unwrap();
+		assert_eq!(id.as_str(), "abc-1_2");
+		assert_eq!(id, KeyId::decode("abc-1_2").unwrap());
+		assert_eq!(
+			"a b".parse::<KeyId>().unwrap_err().to_string(),
+			KeyId::decode("a b").unwrap_err().to_string()
+		);
+	}
 
 	#[test]
 	fn valid_key_ids() {

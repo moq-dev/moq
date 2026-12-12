@@ -129,12 +129,12 @@ pub mod goaway;
 #[cfg(not(feature = "async"))]
 #[allow(dead_code, unused_imports, reason = "async-only")]
 mod goaway;
-mod identity;
+#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
+pub(crate) use kixel_net::identity;
 mod ietf;
 mod ledger;
 mod lite;
 mod model;
-mod node;
 pub mod path;
 #[cfg(feature = "async")]
 mod priority;
@@ -171,9 +171,9 @@ pub use coding::{BoundsExceeded, DecodeError, EncodeError, varint};
 #[cfg(feature = "async")]
 pub use driver::Driver;
 pub use error::*;
-pub use identity::{Identity, InvalidIdentity};
+#[doc(inline)]
+pub use kixel_net::{Identity, InvalidIdentity, NodeId};
 pub use model::*;
-pub use node::NodeId;
 pub use path::{InvalidPrefix, Path, Prefix, Prefixes};
 #[cfg(feature = "async")]
 pub use reconnect::Reconnect;

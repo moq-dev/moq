@@ -3,7 +3,7 @@
 //!
 //! Each `pub fn` here is one target: it takes raw fuzzer bytes and drives a parser or
 //! a state machine with them. The bodies live in the crate rather than in
-//! `fuzz/fuzz_targets/` because the frame decoder and the stream state are private,
+//! the root `fuzz/` package's shims because the frame decoder and the stream state are private,
 //! and because the tests below replay them on stable, which is what turns a crash the
 //! fuzzer found into a regression `just check` runs.
 //!
@@ -47,6 +47,25 @@ pub fn is_handshaking(conn: &crate::connection::Connection) -> bool {
 	conn.is_handshaking()
 }
 
+/// Sets the most paths each of `transport`'s connections keeps (RFC 10069 multipath), or `None` to
+/// refuse it, for the benches to count connections that negotiate it.
+///
+/// Behind the private `_multipath` feature: the path limit is otherwise crate-private until
+/// kuic's public path API replaces this.
+#[cfg(feature = "_multipath")]
+pub fn set_max_paths(transport: &mut crate::transport::Config, paths: Option<std::num::NonZeroU8>) {
+	transport.max_paths = paths;
+}
+
+/// The path limit `conn` negotiated multipath with, once it moved to the many-path route, or `None`
+/// on one path, for the benches to check what a row counts.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn max_paths(conn: &crate::connection::Connection) -> Option<std::num::NonZeroU8> {
+	conn.max_paths()
+}
+
 /// Counts send streams whose frames may still be unacknowledged.
 pub fn send_streams(conn: &mut crate::connection::Connection) -> usize {
 	conn.streams().send_streams()
@@ -71,7 +90,7 @@ pub fn pin_mtu(transport: &mut crate::transport::Config, mtu: u16) {
 /// is what [`seeds`] is checked against.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, by the name its `fuzz/fuzz_targets/` shim and corpus directory use.
+/// Every target, by the name its `fuzz/fuzz_targets/kuic/` shim and corpus directory use.
 pub const TARGETS: &[(&str, Target)] = &[
 	("packet", packet),
 	("params", params),
@@ -325,10 +344,13 @@ pub fn frame(data: &[u8]) -> bool {
 	decoded
 }
 
-/// RFC 10069's frame types, which decode only with multipath
-const MULTIPATH_FRAME_TYPES: [FrameType; 10] = [
+/// RFC 10069's frame types and draft-ietf-quic-receive-ts's PATH_ACK_RECEIVE_TIMESTAMPS, which
+/// decode only with multipath
+const MULTIPATH_FRAME_TYPES: [FrameType; 12] = [
 	FrameType::PATH_ACK,
 	FrameType::PATH_ACK_ECN,
+	FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
+	FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
 	FrameType::PATH_ABANDON,
 	FrameType::PATH_STATUS_BACKUP,
 	FrameType::PATH_STATUS_AVAILABLE,
@@ -414,8 +436,30 @@ pub fn seeds() -> Vec<Seed> {
 			let mut data = vec![0; len];
 			StdRng::seed_from_u64(seed as u64).fill_bytes(&mut data);
 			if target == "connection" {
-				let extended = [connection::EXTENSIONS, &data].concat();
+				// The extensions' run on the one-path route, whatever its noise drew for the mode
+				let mut extended = [connection::EXTENSIONS, &data].concat();
+				extended[connection::EXTENSIONS.len()] &= !connection::MULTIPATH_MODE;
 				seeds.push(Seed { target, data: extended });
+				// The extensions' run that negotiates multipath, whose injected datagrams carry ECN
+				let mut multipath = [connection::EXTENSIONS, &data].concat();
+				multipath[connection::EXTENSIONS.len()] |= connection::MULTIPATH_MODE;
+				seeds.push(Seed {
+					target,
+					data: multipath,
+				});
+				// The run that opens and abandons extra paths
+				seeds.push(Seed {
+					target,
+					data: [connection::PATHS, &data].concat(),
+				});
+				// The hostile run at whatever its noise drew for the mode, and honest
+				seeds.push(Seed {
+					target,
+					data: [connection::HOSTILE, &data].concat(),
+				});
+				let mut honest = [connection::HOSTILE, &data].concat();
+				honest[connection::HOSTILE.len()] |= connection::HONEST;
+				seeds.push(Seed { target, data: honest });
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -467,7 +511,7 @@ fn frame_types() -> impl Iterator<Item = u64> {
 	(0x00..=0x1f)
 		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
 		.chain(0x3e75..=0x3e7c)
-		.chain([0x03178307, 0x03178308])
+		.chain([0x03178307, 0x03178308, 0x03178309, 0x0317830a])
 }
 
 /// Repeating one byte gives every field a small valid value: 0x00 an empty ACK block,
@@ -561,6 +605,15 @@ mod tests {
 				}
 				let data = std::fs::read(&path).expect("could not read a regression input");
 				target(&data);
+				// The plain run negotiates multipath since the many-path route landed, and the
+				// inputs found before then crashed the one-path route, so each replays on both
+				if *name == "connection"
+					&& !data.starts_with(connection::EXTENSIONS)
+					&& !data.starts_with(connection::PATHS)
+					&& !data.starts_with(connection::HOSTILE)
+				{
+					connection::connection_on_one_path(&data);
+				}
 			}
 		}
 	}

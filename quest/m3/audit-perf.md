@@ -31,8 +31,10 @@ what the cut ships. Pair it with the last cut, keeping the evidence outside
 the checkout, and record `/proc/loadavg` around each run:
 
 ```bash
-BENCH_ARTIFACTS=<scratch> just bench origin/release
+just bench origin/release
+BENCH_ARTIFACTS=<scratch> just bench-relay origin/release
 bun bench/browser/micro.ts --bench frames --out <scratch>/frames.json base=<release> current=. aa=.
+nix develop --command just bench-kuic compare --hardware --base origin/release  # on the quiet measurement host when the diff falls within rs/kuic/AGENTS.md's measurement scope
 ```
 
 `<release>` is an export of `origin/release` with its own
@@ -63,8 +65,7 @@ such as `relay_auth_refresh`, is not attributable this way.
 - At least five nights of history by commit, read through the paired
   comparison rather than raw `gh-pages` series. Nightly pairs only the Rust
   bench targets: pick JS and Rust benchmark-test candidates from their history
-  and compare each against the release separately. Dart still needs a recheck
-  against the bindings history.
+  and compare each against the release separately.
 - `track_stamp_groups/append`'s per-group cost (a start-index insert and a
   second track lock per group), then the resume reader, which dominates a
   short Annex B export.
@@ -75,8 +76,38 @@ such as `relay_auth_refresh`, is not attributable this way.
   gone. Still open at `890ea4e531`: `Lines::make_room`, `Catalog::from_slice`,
   `moq-archive` `Object::encode`, `moq_mux::container::loc::encode`, `h264/h265/av1` keyframe
   copies, `js/hang/src/cmaf/decode.ts`, `js/qmux` `TransformStream` and
-  `Array.shift()`, and `js/signals` `useValue` mount re-render. The release
-  re-measurement, dropped from the 0.22 cut (maintainer, 2026-12-05), is tracked in [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768).
+  `Array.shift()`, and `js/signals` `useValue` mount re-render.
+- **0.22.0 dropped performance recheck** (folded from
+  [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768), decided
+  2026-12-06 maintainer `/quest-import`; last version of the dropped quest:
+  [perf-recheck.md](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/perf-recheck.md)):
+  - Measure the `0.22.0` cut (the cut merge's second parent) against the
+    release it replaced (the cut merge's first parent, not `origin/release`
+    after the cut, which is `0.22.0` itself). Use `just bench <pre-cut
+    release>` when the pinned `0.22.0` cut commit still uses Criterion so the
+    Rust benchmark comparison is not skipped; use `just bench-relay <pre-cut
+    release>` plus a two-hop bridge across
+    [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)'s parent
+    commit only if `#9854` landed before the pinned cut commit. Update
+    `.github/release-perf.md` (last updated 2026-11-17 at `8c9e13577c`),
+    recording each accepted cost with the feature and PR it pays for.
+  - Triage Nightly
+    [45242597151](https://github.com/moq-dev/moq/actions/runs/45242597151)'s
+    18 paired regressions (6 relay session benches +12% to +23%, 11 Rust shared
+    benches +12% to +28.5%: `annexb-export-frames`,
+    `container-export-idle/{flv,mkv,ts}`, `container-export/flv`, plus 1 Rust
+    supplemental).
+  - Triage Nightly
+    [45459585582](https://github.com/moq-dev/moq/actions/runs/45459585582)'s
+    5 more (`relay_session_delivery_fetch_frames` and `fetch_range` bisect to
+    [moq-dev/moq#9422](https://github.com/moq-dev/moq/pull/9422) +5 to 7%,
+    handed off from the deleted `kio-waiter-spike` quest;
+    `relay_session_dash_projects` is noise).
+  - Compare kuic's `receive` and `streams` instruction-count rows against
+    `708a56dd79` (before
+    [moq-dev/moq#10378](https://github.com/moq-dev/moq/pull/10378)) with
+    `sh/rs/instructions.sh compare 708a56dd79` (maintainer decision 2026-12-03
+    on [moq-dev/moq#10382](https://github.com/moq-dev/moq/pull/10382)).
 - Unbenchmarked paths, by impact: HLS request fan-out; LOC and CMAF in
   moq-mux's benches, which only use `Container::Legacy`; browser media
   copies; kuic loss recovery and real congestion controllers; HTTP
@@ -127,3 +158,7 @@ such as `relay_auth_refresh`, is not attributable this way.
 ## Required
 
 - [Release cut](/quest/m3/release/cut.md) - the release in flight ships before this run starts
+
+## Related
+
+- [Finish concrete 0.22.0 post-cut review leftovers](/quest/0.22.0/post-022-followups.md) - sibling follow-ups from `#10768`

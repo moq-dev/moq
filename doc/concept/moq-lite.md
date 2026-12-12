@@ -51,7 +51,7 @@ Once that first reply is read, the reader has **synced**: a broadcast not
 announced by then is absent rather than late, so a player can say "offline"
 instead of waiting. A relay replies from what it holds now and never waits on
 its own upstreams. moq-lite 05 and later, and moq-transport with the
-[active-count](/draft/moq-active-count) extension, mark exactly where the first
+[namespace-count](/draft/moq-namespace-count) extension, mark exactly where the first
 reply ends. Older versions sync on the peer's answer, or as soon as the
 request is sent, as a best effort. Reading an origin fed by sessions, a reader
 has synced once every current session's first reply is in, so a reconnect
@@ -89,9 +89,17 @@ A relay operator can lower the [hop-path cap](/bin/relay/cluster#topology) to
 limit the detours explored after a withdrawal. It drops longer paths while
 preserving route selection among those within the cap.
 
-A broadcast exists only while it is announced, in the same process and across
-a session: one that is created but never announced can be neither discovered
-nor requested. Retracting a route stops new requests from resolving through it
+In a routed origin, a broadcast is discovered and routed through its announcements:
+one that is created but never announced is not listed or routed by the origin's route
+table. On a single session, a reader can also call `Session::consume_broadcast`
+(`session.consumeBroadcast` in JavaScript) to issue `SUBSCRIBE`, `FETCH`, and `TRACKS`
+directly without prior discovery. Use a path that stays bound to one publisher identity
+throughout the read, since direct requests name only the path. On `moq-lite-07`, the
+peer needs publish rights for that path. A Rust session with a subscribe origin grants
+those rights within its scope. A session with only a publish origin grants none, so
+the peer refuses direct requests with `Unauthorized`.
+
+Retracting a route stops new requests from resolving through it
 and leaves subscriptions already in flight alone until each track ends or its
 last subscriber leaves. A graceful session close withdraws its announcements
 and waits up to one second for them to be delivered. An abort skips that.
@@ -465,6 +473,13 @@ finished whole and its own end stands in for a successor. A fetch
 obeys the same bound and names none of its own.
 moq-transport drops it: its `MAX_CACHE_DURATION` would also expire the newest group,
 so a hop past one keeps superseded groups only as long as its own cache allows.
+
+A moq-lite 07 relay trusts the declared max age: it serves a finished group it holds to a
+fetch or a bounded range without asking upstream while the max age keeps the group fresh,
+and refuses one as old itself once a successor or the group's own end proves it past. A
+group it holds with neither, and no live subscription that would bring a successor, expires
+by its arrival at the relay instead, at once under a max age of zero: the next read of it
+is a cache miss that asks upstream, and readers already holding it read on.
 
 Put together, a conference might use:
 

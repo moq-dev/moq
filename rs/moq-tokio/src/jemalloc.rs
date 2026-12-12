@@ -234,7 +234,7 @@ mod tests {
 			.build()
 			.unwrap()
 			.block_on(async {
-				let runner = tokio::spawn(super::run());
+				let runner = tokio::spawn(crate::runtime::boxed(super::run()));
 				super::signal_ready().notified().await;
 				unsafe { libc::raise(libc::SIGUSR1) };
 
@@ -262,7 +262,7 @@ mod tests {
 			.build()
 			.unwrap()
 			.block_on(async {
-				let runner = tokio::spawn(super::run());
+				let runner = tokio::spawn(crate::runtime::boxed(super::run()));
 				super::signal_ready().notified().await;
 				unsafe { libc::raise(libc::SIGUSR1) };
 				super::signal_handled().notified().await;

@@ -158,7 +158,8 @@ pub struct Config {
 	/// libopus's defaults.
 	pub kind: Option<Kind>,
 	/// Encoded frame duration. Opus accepts 2.5 / 5 / 10 / 20 / 40 / 60 ms.
-	/// PCM accepts any duration containing a whole number of samples. AAC frames
+	/// PCM accepts any duration of at least a microsecond, the unit packets are
+	/// stamped in, containing a whole number of samples. AAC frames
 	/// are 1024 samples, so it accepts the duration that rounds to that at
 	/// [`sample_rate`](Self::sample_rate), which [`from_input`](Self::from_input)
 	/// fills in.
@@ -278,7 +279,7 @@ pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config,
 			| Layout::SevenPointOne
 	) {
 		return Err(Error::Unsupported(format!(
-			"aac has no channelConfiguration for {layout:?}; use mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1"
+			"aac encoding declares no channelConfiguration for {layout:?}; use mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1"
 		)));
 	}
 
@@ -302,7 +303,13 @@ pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config,
 ///
 /// Every frame becomes exactly one packet, in order, though a codec that
 /// pipelines returns it from a later call, so the `n`th packet always starts
-/// `n` frames into the stream.
+/// `n` frames into the stream. AAC's stream starts with the encoder's priming,
+/// which the AudioSpecificConfig cannot declare: 2112 frames on AudioToolbox
+/// (macOS and iOS) and none on Media Foundation (Windows). A
+/// [`Producer`](super::Producer) stamps each packet that much earlier, and a
+/// caller publishing packets itself does the same, or the audio decodes late.
+/// The producer starts its timeline at least the priming past zero and past the
+/// previous timeline's end, so no packet stamps negative or overlaps it.
 pub struct Encoder {
 	backend: Box<dyn backend::Backend>,
 	config: Config,
@@ -310,7 +317,8 @@ pub struct Encoder {
 	/// The catalog description, synthesized from the config at construction so
 	/// the rendition can be registered before the first packet exists.
 	description: Option<Bytes>,
-	/// Whether input has reached the codec, since a fresh encoder owes no drain.
+	/// Whether input has reached the codec since it last started a stream, since a fresh
+	/// stream owes no drain.
 	started: bool,
 }
 
@@ -417,11 +425,9 @@ impl Encoder {
 	/// opening rate, so a caller driving a control loop should stop adapting
 	/// rather than stop encoding.
 	pub fn set_bitrate(&mut self, bitrate: moq_net::bandwidth::Rate) -> Result<(), Error> {
-		let previous = self.backend.bitrate();
 		self.backend.set_bitrate(bitrate.as_bps())?;
-		if bitrate.as_bps() != previous {
-			self.config.bitrate = Some(bitrate);
-		}
+		// The rate the codec resolved, which may round the request.
+		self.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(self.backend.bitrate()));
 		Ok(())
 	}
 
@@ -460,15 +466,24 @@ impl Encoder {
 	/// `pcm.len()` must equal `frame_size() * codec_channels()`. The
 	/// [`Producer`](super::Producer) handles format conversion and resampling
 	/// before calling this; for direct use, the caller does the same.
+	///
+	/// A codec error restarts the stream, as one from [`flush`](Self::flush)
+	/// does, dropping the packets the codec held for earlier frames, so the
+	/// next packet is the next frame's.
 	pub fn encode(&mut self, pcm: &[f32]) -> Result<(), Error> {
 		let expected = self.frame_size * self.codec_channels() as usize;
 		if pcm.len() != expected {
 			return Err(Error::Misaligned {
-				got: std::mem::size_of_val(pcm),
-				expected: expected * std::mem::size_of::<f32>(),
+				got: pcm.len(),
+				expected,
 			});
 		}
-		self.backend.encode(pcm)?;
+		if let Err(err) = self.backend.encode(pcm) {
+			// The codec lost its place in the stream: restart it, so no later packet pairs with
+			// a frame the failure swallowed.
+			self.reset();
+			return Err(err);
+		}
 		self.started = true;
 		Ok(())
 	}
@@ -483,11 +498,23 @@ impl Encoder {
 	/// Mark the end of input, so [`receive`](Self::receive) returns every packet
 	/// the codec still holds. Frames encoded afterwards start new input.
 	///
-	/// Pads nothing, so the codec's lookahead stays inside it: reach for this at a
-	/// boundary the packets have to respect, and for [`finish`](Self::finish) at
-	/// the end of the stream.
+	/// Pads nothing, so the input the codec's lookahead still holds never comes
+	/// out: AAC on AudioToolbox drops the last 2112 frames (44 ms at 48 kHz) and
+	/// primes again from the next frame, while Media Foundation's AAC, libopus,
+	/// and PCM drop nothing. Reach for this at a boundary the packets have to
+	/// respect, and for [`finish`](Self::finish) at the end of the stream.
 	pub fn flush(&mut self) -> Result<(), Error> {
-		self.backend.flush()
+		if let Err(err) = self.backend.flush() {
+			// As in `encode`: restart rather than leave the codec's count of owed packets stale.
+			self.reset();
+			return Err(err);
+		}
+		// An AAC backend ends its stream here, so a `finish` right after owes no drain. libopus
+		// runs on, its lookahead still to drain.
+		if self.config.codec == Codec::Aac {
+			self.started = false;
+		}
+		Ok(())
 	}
 
 	/// Finish encoding, zero-padding `pcm` as the final partial frame and
@@ -510,11 +537,11 @@ impl Encoder {
 		let frame_samples = self.frame_size * channels;
 		if pcm.len() > frame_samples || !pcm.len().is_multiple_of(channels) {
 			return Err(Error::Misaligned {
-				got: std::mem::size_of_val(pcm),
+				got: pcm.len(),
 				expected: if pcm.len() > frame_samples {
-					frame_samples * std::mem::size_of::<f32>()
+					frame_samples
 				} else {
-					pcm.len().next_multiple_of(channels) * std::mem::size_of::<f32>()
+					pcm.len().next_multiple_of(channels)
 				},
 			});
 		}
@@ -643,6 +670,79 @@ mod tests {
 		out
 	}
 
+	/// Holds each packet until the next frame, like AudioToolbox, and refuses a frame starting
+	/// below zero, losing the frame it held as a failed fill does.
+	#[derive(Default)]
+	struct Lagging {
+		held: Option<u8>,
+		ready: std::collections::VecDeque<u8>,
+	}
+
+	impl backend::Backend for Lagging {
+		fn encode(&mut self, pcm: &[f32]) -> Result<(), Error> {
+			if pcm[0] < 0.0 {
+				self.held = None;
+				return Err(Error::Codec("refused".into()));
+			}
+			self.ready.extend(self.held.replace(pcm[0] as u8));
+			Ok(())
+		}
+
+		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+			Ok(self.ready.pop_front().map(|n| Encoded::new(Bytes::from(vec![n]))))
+		}
+
+		fn flush(&mut self) -> Result<(), Error> {
+			self.ready.extend(self.held.take());
+			Ok(())
+		}
+
+		fn reset(&mut self) {
+			*self = Self::default();
+		}
+
+		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
+			Ok(())
+		}
+
+		fn bitrate(&self) -> u64 {
+			0
+		}
+
+		fn delay(&self) -> usize {
+			0
+		}
+
+		fn name(&self) -> &str {
+			"lagging"
+		}
+	}
+
+	/// A failed encode restarts the stream, so the packets after it are exactly the frames after
+	/// it, rather than one held for a frame before the failure.
+	#[test]
+	fn failed_encode_restarts_the_stream() {
+		let config = Config::from_input(Codec::Pcm, &Default::default());
+		let frame_size = config.frame_size().unwrap();
+		let mut enc = Encoder {
+			backend: Box::new(Lagging::default()),
+			config,
+			frame_size,
+			description: None,
+			started: false,
+		};
+		let frame = |n: f32| vec![n; frame_size * enc.codec_channels() as usize];
+		let (one, two, bad, four) = (frame(1.0), frame(2.0), frame(-1.0), frame(4.0));
+		assert_eq!(enc.encode_all(&one).unwrap().len(), 0);
+		assert_eq!(enc.encode_all(&two).unwrap()[0].payload[..], [1]);
+		// The codec held frame 2's packet when it failed.
+		enc.encode(&bad).unwrap_err();
+		assert_eq!(enc.encode_all(&four).unwrap().len(), 0);
+		let tail: Vec<u8> = enc.flush_all().unwrap().iter().map(|p| p.payload[0]).collect();
+		assert_eq!(tail, [4]);
+		assert!(enc.started, "the frame after the failure started a new stream");
+	}
+
 	/// The published `Encoder` was unwind safe before it boxed a backend; keep it so.
 	#[test]
 	fn encoder_is_unwind_safe() {
@@ -711,7 +811,14 @@ mod tests {
 	#[test]
 	fn opus_rejects_misaligned_input() {
 		let mut enc = Encoder::new(&Config::default()).unwrap();
-		assert!(matches!(enc.encode(&[0.0f32; 100]), Err(Error::Misaligned { .. })));
+		// In samples, as `Format::from_interleaved_f32` reports it: one stereo 20 ms frame.
+		assert!(matches!(
+			enc.encode(&[0.0f32; 100]),
+			Err(Error::Misaligned {
+				got: 100,
+				expected: 1920
+			})
+		));
 	}
 
 	#[test]
@@ -912,6 +1019,19 @@ mod tests {
 		assert_eq!(enc.bitrate(), bitrate);
 	}
 
+	/// A frame shorter than the microsecond packets are stamped in would end where it starts.
+	#[test]
+	fn pcm_rejects_a_frame_under_a_microsecond() {
+		let err = Encoder::new(&Config {
+			codec: Codec::Pcm,
+			frame_duration: Duration::from_nanos(500),
+			..Config::new(2_000_000, Layout::Mono)
+		})
+		.err()
+		.expect("a half-microsecond frame");
+		assert!(matches!(err, Error::Unsupported(_)), "{err}");
+	}
+
 	#[test]
 	fn pcm_rejects_fractional_sample_frame_duration() {
 		let err = Encoder::new(&Config {
@@ -974,7 +1094,7 @@ mod tests {
 	/// Without the stub, the public constructor sees the real tiers and refuses
 	/// where no platform encoder is compiled in.
 	#[test]
-	#[cfg(not(target_os = "windows"))]
+	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 	fn aac_is_refused_without_an_encoder() {
 		let err = Encoder::new(&aac(Layout::Stereo))
 			.err()
@@ -1123,6 +1243,31 @@ mod tests {
 
 		assert!(enc.encode_all(&frame).unwrap().is_empty());
 		assert_eq!(indices(&enc.encode_all(&frame).unwrap()), [3, 4]);
+	}
+
+	/// An AAC flush ends the codec's stream, so a `finish` right after it has nothing to drain
+	/// and pads no silent frames into the fresh stream.
+	#[test]
+	fn aac_finish_after_flush_pads_nothing() {
+		let mut enc = stub(&aac(Layout::Mono)).unwrap();
+		assert!(enc.encode_all(&[0.0; 1024]).unwrap().is_empty());
+		assert_eq!(indices(&enc.flush_all().unwrap()), [0]);
+
+		let finish = enc.finish(&[]).unwrap();
+		assert!(finish.packets().is_empty());
+		assert_eq!(finish.discard_padding(), 0);
+	}
+
+	/// libopus runs on across a flush, so a `finish` after it still drains the lookahead.
+	#[test]
+	fn opus_finish_after_flush_still_drains() {
+		let mut enc = Encoder::new(&Config::from_input(Codec::Opus, &Input::new(48_000, Layout::Mono))).unwrap();
+		let frame = vec![0.0; enc.frame_size()];
+		assert_eq!(enc.encode_all(&frame).unwrap().len(), 1);
+		assert!(enc.flush_all().unwrap().is_empty());
+
+		let finish = enc.finish(&[]).unwrap();
+		assert_eq!(finish.packets().len(), 1, "one frame carries the lookahead out");
 	}
 
 	/// A held packet belongs to the epoch that submitted it, so a reset drops it.
