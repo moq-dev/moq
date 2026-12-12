@@ -574,12 +574,10 @@ impl<'a> Stream<'a> {
 						self.state.waits.wake_transmit();
 					}
 				}
-			} else {
-				if stream.data_blocked_limit != Some(stream.max_data) {
-					stream.data_blocked_limit = Some(stream.max_data);
-					self.pending.stream_data_blocked.insert(self.id);
-					self.state.waits.wake_transmit();
-				}
+			} else if stream.data_blocked_limit != Some(stream.max_data) {
+				stream.data_blocked_limit = Some(stream.max_data);
+				self.pending.stream_data_blocked.insert(self.id);
+				self.state.waits.wake_transmit();
 			}
 			return Ok(None);
 		};
