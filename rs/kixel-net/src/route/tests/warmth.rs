@@ -1591,8 +1591,8 @@ impl Mesh {
 		Ok(())
 	}
 
-	/// Build the mesh under `arm`, join each reader in turn, and report what settled.
-	fn carry(&self, arm: Arm) -> Carried {
+	/// Build the mesh under `arm` and join readers in file order.
+	fn join(&self, arm: Arm) -> (WarmSim, Carried) {
 		let mut sim = WarmSim::new(arm, self.relays.len(), self.casts.len(), 7);
 		for &(a, b, price, tie) in &self.links {
 			sim.link(a, b, price, tie);
@@ -1610,7 +1610,7 @@ impl Mesh {
 		// `check` passes over a reader the route layer never routes, which here is a
 		// file that links it to nothing.
 		let unfed = (self.readers.iter()).find(|&&(cast, relay)| !sim.feeds(relay, cast));
-		let mut out = Carried {
+		let out = Carried {
 			right: match (settled, unfed) {
 				(false, _) => Err("never settled".into()),
 				(true, Some(&(cast, relay))) => Err(format!(
@@ -1622,6 +1622,12 @@ impl Mesh {
 			links: BTreeMap::new(),
 			sent: sim.sent - sent,
 		};
+		(sim, out)
+	}
+
+	/// One group per broadcast along the settled trees.
+	fn carry(&self, arm: Arm) -> Carried {
+		let (sim, mut out) = self.join(arm);
 		for cast in 0..self.casts.len() {
 			// A publisher's own link to its relay is no link of the mesh.
 			for (a, b) in sim.tree(cast).edges {
@@ -1631,6 +1637,51 @@ impl Mesh {
 			}
 		}
 		out
+	}
+
+	/// Route once for the broadcast, then independently for each track. Charge
+	/// both for the same payload: one group per requested track per traversed link.
+	/// Replaying each subset with the same broadcast keeps path hashes identical.
+	fn tracks(&self, arm: Arm, tracks: &[Vec<(usize, Node)>]) -> [Carried; 2] {
+		let (sim, mut together) = self.join(arm);
+		assert_eq!(together.right, Ok(()));
+		let mut separate = Carried {
+			right: Ok(()),
+			links: BTreeMap::new(),
+			sent: Sent::default(),
+		};
+		let mut parents = BTreeMap::new();
+		for cast in 0..self.casts.len() {
+			for (parent, child) in sim.tree(cast).edges {
+				parents.insert((cast, child), parent);
+			}
+		}
+		let mut covered = BTreeSet::new();
+		for readers in tracks {
+			// Only readers of this track draw it up the broadcast tree. Once
+			// two pulls meet, the rest of their path carries a single copy.
+			let mut seen = BTreeSet::new();
+			for &(cast, mut at) in readers {
+				covered.insert((cast, at));
+				while at != sim.home(cast) && seen.insert((cast, at)) {
+					let parent = parents[&(cast, at)];
+					*together.links.entry(pair(at, parent)).or_default() += 1;
+					at = parent;
+				}
+			}
+			let subset = Self {
+				readers: readers.clone(),
+				..self.clone()
+			};
+			let alone = subset.carry(arm);
+			assert_eq!(alone.right, Ok(()));
+			separate.sent = separate.sent + alone.sent;
+			for (link, count) in alone.links {
+				*separate.links.entry(link).or_default() += count;
+			}
+		}
+		assert_eq!(covered, self.readers.iter().copied().collect());
+		[together, separate]
 	}
 
 	/// The link-groups `carried` puts on the links labelled `label`, or on every link,
@@ -1658,6 +1709,14 @@ struct Carried {
 /// read: what a private graph's file looks like.
 const EXAMPLE: &str = include_str!("warmth.mesh");
 
+fn input() -> Mesh {
+	let text = match std::env::var_os("MOQ_WARMTH_MESH") {
+		Some(path) => std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path:?}: {err}")),
+		None => EXAMPLE.to_string(),
+	};
+	Mesh::parse(&text).unwrap_or_else(|err| panic!("{err}"))
+}
+
 /// Per arm, the link-groups a mesh read from the file `MOQ_WARMTH_MESH` names carries
 /// once each of its readers has joined in turn, on every link and on those of each
 /// label, then per link: ranked readers against path joins. A tree feeding the same
@@ -1670,11 +1729,7 @@ const EXAMPLE: &str = include_str!("warmth.mesh");
 #[test]
 #[ignore = "a benchmark; run nightly by just test route-bench"]
 fn benchmark_warmth_mesh() {
-	let text = match std::env::var("MOQ_WARMTH_MESH") {
-		Ok(path) => std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}")),
-		Err(_) => EXAMPLE.to_string(),
-	};
-	let mesh = Mesh::parse(&text).unwrap_or_else(|err| panic!("{err}"));
+	let mesh = input();
 	let arms = [PATH, ORDER_ROUTE];
 	let carried = arms.map(|arm| mesh.carry(arm));
 	let labels: BTreeSet<&str> = mesh.labels.values().map(String::as_str).collect();
@@ -1712,6 +1767,72 @@ fn benchmark_warmth_mesh() {
 	}
 	for (arm, carried) in arms.iter().zip(&carried) {
 		assert_eq!(carried.right, Ok(()), "{}", arm.name());
+	}
+}
+
+/// Audio at a attracts b over the cheap warm path. If b wants video, the
+/// origin-a link must also carry video, even though a already has audio.
+#[test]
+fn a_warm_broadcast_can_be_cold_for_another_track() {
+	let mesh = Mesh::parse(
+		"relay origin a b
+		link origin a 90 30 peer
+		link origin b 100 33 peer
+		link a b 60 20 peer
+		publish live origin
+		read live a b",
+	)
+	.unwrap();
+	let [a, b] = mesh.readers[..] else { unreachable!() };
+	let totals = |arm, tracks: &[Vec<_>]| mesh.tracks(arm, tracks).map(|out| mesh.total(&out, None));
+	let disjoint = [vec![a], vec![b]];
+	assert_eq!(totals(PATH, &disjoint), [(2, 190), (2, 190)]);
+	assert_eq!(totals(ORDER_ROUTE, &disjoint), [(3, 240), (2, 190)]);
+	assert_eq!(totals(ORDER_ROUTE, &[vec![a, b]]), [(2, 150), (2, 150)]);
+	assert_eq!(totals(ORDER_ROUTE, &[vec![a, b], vec![b]]), [(4, 300), (3, 250)]);
+}
+
+/// Readers alternate renditions in file order. A common track models e.g. audio.
+/// Messages count the prototype's pull and warmth signals after publication,
+/// not bytes, initial discovery, or a proposed wire encoding.
+#[test]
+#[ignore = "a benchmark; run nightly by just test route-bench"]
+fn benchmark_warmth_tracks() {
+	let mesh = input();
+	println!("arm,readers,renditions,common,selection,link_groups,cold_cost,messages");
+	for n in [1, mesh.readers.len().div_ceil(2), mesh.readers.len()]
+		.into_iter()
+		.collect::<BTreeSet<_>>()
+	{
+		if n == 0 || n > mesh.readers.len() {
+			continue;
+		}
+		let mesh = Mesh {
+			readers: mesh.readers[..n].to_vec(),
+			..mesh.clone()
+		};
+		for count in [1, 2, 4].into_iter().filter(|&count| count <= n) {
+			let mut tracks = vec![Vec::new(); count];
+			for (index, &reader) in mesh.readers.iter().enumerate() {
+				tracks[index % count].push(reader);
+			}
+			for common in [false, true] {
+				if common {
+					tracks.push(mesh.readers.clone());
+				}
+				for arm in [PATH, ORDER_ROUTE] {
+					let results = mesh.tracks(arm, &tracks);
+					for (selection, out) in ["broadcast", "track"].into_iter().zip(&results) {
+						let (copies, cost) = mesh.total(out, None);
+						println!(
+							"{},{n},{count},{common},{selection},{copies},{cost},{}",
+							arm.name(),
+							out.sent.total()
+						);
+					}
+				}
+			}
+		}
 	}
 }
 

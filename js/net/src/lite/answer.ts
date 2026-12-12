@@ -15,7 +15,7 @@ import { type GetPromise, type Getter, race } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { ProtocolViolation } from "../error.ts";
 import type * as Identity from "../identity.ts";
-import { coveringPrefixes, hiddenBelow, presented, within } from "../internal.ts";
+import { coveringPrefixes, hiddenBelow, overlapping, presented, within } from "../internal.ts";
 import * as Path from "../path.ts";
 import { type Advertised, type Advertisements, type OriginConsumer, sameIdentity } from "../wire.ts";
 import { type Add, type AnnounceBroadcast, type Claim, claimsEqual, ownClaim, requestFits } from "./announce.ts";
@@ -255,14 +255,23 @@ export class Answer {
 			}
 			return advertisements.get(sent.snap.ref)?.has(sent.snap.route.identity) ?? false;
 		};
-		const ids = [...this.#prefixes.keys()].sort((a, b) => (a < b ? -1 : 1));
-		for (const id of table ? ids : []) {
-			const prefix = this.#prefixes.get(id);
-			if (!prefix || !table) continue;
+		// A shared stream may carry thousands of disjoint prefixes. Partition
+		// the table once, preserving its order and copying covering claims to
+		// every affected prefix. A single watch can read the table directly.
+		const scoped = new Map<Path.Valid, Map<Path.Valid, readonly Advertised[]>>();
+		if (table?.size && this.#prefixes.size > 1) {
+			for (const prefix of this.#prefixes.values()) scoped.set(prefix.path, new Map());
+			const matching = overlapping(scoped);
+			for (const [path, claims] of table) {
+				for (const scope of matching(path)) scope.set(path, claims);
+			}
+		}
+		for (const prefix of this.#prefixes.values()) {
+			if (!table?.size) break;
 			const carries = (covered: Path.Valid) => prefix.hidden || !hiddenBelow(prefix.path, covered);
 			for (const read of reads(prefix.path, granted)) {
 				// A claim covering what is read from above keeps how many segments broader than it it is.
-				for (const [suffix, snap] of presented(read, table, carries, {
+				for (const [suffix, snap] of presented(read, scoped.get(prefix.path) ?? table, carries, {
 					root: origin?.root,
 					keepAbove: true,
 					shows,

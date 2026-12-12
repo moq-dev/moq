@@ -9010,7 +9010,7 @@ fn prefix_on(
 		.announce_streams
 		.try_push(route_stream::Reader::new(recv, version));
 	let mut routes = route_stream::RouteStream::new(subscriber.clone(), route_stream::Publish::idle());
-	routes.want(Path::empty(), snapshot);
+	routes.update(std::iter::once(crate::discovery::Change::Open(Path::empty(), snapshot)));
 	(Announcing::Routes(Box::new((routes, subscriber))), consumer)
 }
 

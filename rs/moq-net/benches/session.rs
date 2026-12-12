@@ -5,10 +5,18 @@ mod session;
 use session::{
 	Delivering, Fanout, Idle, IdleRoom, Model, RangeUpdates, Running, Span, delivering, fanning, idling, range_updates,
 	round, tick,
+	watches::{self, Watches},
 };
 use swole::bench;
 
 session::benches!(Model);
+
+/// Open a burst on an established session. Return the handles so teardown is untimed.
+#[bench(args = watches::cases(), setup = watches::connect)]
+fn session_watches(mut room: Running<Watches>) -> Running<Watches> {
+	watches::open(&mut room);
+	room
+}
 
 #[bench(
 	args = session::delivery_meta(),
