@@ -32,8 +32,9 @@ pub(super) async fn record<S: ObjectStore>(
 	while let Some(info) = track.idle(&queue).await? {
 		track.end = track.run(&info).await?;
 	}
-	// Whatever end the track gets next, `.info` is no older than its newest object.
-	track.refresh(Refresh::End).await?;
+	// Whatever end the track gets next, `.info` is no older than its newest object. Idle
+	// refreshes stop here, so an ended archive expires on schedule.
+	track.refresh_end().await?;
 	let held = track.info.is_some().then(|| Held {
 		end: track.end,
 		reached: track.reached.unwrap_or(Position::new(0, 0)),
@@ -41,13 +42,12 @@ pub(super) async fn record<S: ObjectStore>(
 	Ok(Recorded { name, held })
 }
 
-/// What a `.info` rewrite precedes.
-#[derive(Clone, Copy)]
-enum Refresh {
-	/// An object, which rewrites once the last write is older than the interval.
-	Object,
-	/// The track's end, which rewrites once an object was stored since the last write.
-	End,
+/// One of a track's newest stored objects.
+struct Newest {
+	path: Path,
+	/// Its stored bytes, kept to rewrite it under refresh. A resumed one is read at its first
+	/// rewrite, and none is kept without refresh.
+	bytes: Option<Bytes>,
 }
 
 /// A track's stored properties and when they were last written.
@@ -78,8 +78,12 @@ struct Track<S> {
 	reached: Option<Position>,
 	/// The object being filled.
 	object: Option<Building>,
-	/// The newest media object and its end-only continuation, kept together by DVR.
-	newest: Vec<Path>,
+	/// The newest media object and its end-only continuation, kept together by DVR and rewritten
+	/// together by refresh.
+	newest: Vec<Newest>,
+	/// When the oldest of `newest` was queued, which is no later than it was stored, unknown for
+	/// resumed ones.
+	newest_written: Option<Instant>,
 	/// Highest group sequence in `newest`, used to supersede skips once `newest` is superseded.
 	newest_last: Option<u64>,
 	/// Media objects a newer one superseded, oldest first, with their supersession time and last group.
@@ -160,6 +164,7 @@ impl<S: ObjectStore> Track<S> {
 			reached: None,
 			object: None,
 			newest: Vec::new(),
+			newest_written: None,
 			newest_last: None,
 			superseded: VecDeque::new(),
 			superseded_high: None,
@@ -197,7 +202,11 @@ impl<S: ObjectStore> Track<S> {
 		track.end = stored.end;
 		track.next = stored.next;
 		track.reached = stored.next;
-		track.newest = stored.newest;
+		track.newest = stored
+			.newest
+			.into_iter()
+			.map(|path| Newest { path, bytes: None })
+			.collect();
 		track.newest_last = stored.flushed_high;
 		track.flushed_high = stored.flushed_high;
 		track.next_skip = stored.next_skip;
@@ -233,7 +242,13 @@ impl<S: ObjectStore> Track<S> {
 	/// to the newest, or `None` once the listing ended or a finish closed the queue.
 	async fn idle(&mut self, queue: &kio::Queue<moq_net::track::Info>) -> Result<Option<moq_net::track::Info>> {
 		loop {
-			let mut timer = self.prune_at().map(|at| Box::pin(kio::clock::sleep_until(at)));
+			let mut timer = [self.prune_at(), self.refresh_at(kio::clock::now())]
+				.into_iter()
+				.flatten()
+				.min()
+				.map(|at| Box::pin(kio::clock::sleep_until(at)));
+			// The queue first: once it closes, the broadcast ended or a finish asked, and nothing
+			// is refreshed anymore.
 			let popped = kio::wait(|waiter| {
 				if let Poll::Ready(popped) = queue.poll_pop(waiter) {
 					return Poll::Ready(Some(popped));
@@ -244,7 +259,10 @@ impl<S: ObjectStore> Track<S> {
 			match popped {
 				Some(Ok(info)) => return Ok(Some(info)),
 				Some(Err(kio::Closed)) => return Ok(None),
-				None => self.prune().await?,
+				None => {
+					self.prune().await?;
+					self.refresh().await?;
+				}
 			}
 		}
 	}
@@ -296,26 +314,61 @@ impl<S: ObjectStore> Track<S> {
 		Ok(())
 	}
 
-	/// Rewrite `.info` before `next` when [`Config::info_refresh`](super::Config::info_refresh)
-	/// says it is due. The rewrite is the exact stored bytes, so it keeps every member they hold,
-	/// even ones a newer writer added; `.info` never changes for a track, so it replaces nothing.
-	async fn refresh(&mut self, next: Refresh) -> Result<()> {
-		let Some(interval) = self.shared.config.info_refresh else {
-			return Ok(());
+	/// When a refresh is due: an interval after the oldest write among `.info` and the newest
+	/// objects, or `now` when one's age is unknown.
+	fn refresh_at(&self, now: Instant) -> Option<Instant> {
+		let interval = self.shared.config.info_refresh?;
+		let properties = self.info.as_ref()?;
+		let oldest = match self.newest.is_empty() {
+			true => properties.written,
+			false => properties.written.zip(self.newest_written).map(|(a, b)| a.min(b)),
 		};
+		Some(oldest.map_or(now, |at| at.saturating_add(interval)))
+	}
+
+	/// Rewrite `.info` and the newest objects together once
+	/// [`Config::info_refresh`](super::Config::info_refresh) says they are due, so a track keeps
+	/// them, idle or not. Each rewrite is the exact stored bytes, so `.info` keeps every member
+	/// they hold, even ones a newer writer added; neither `.info` nor an object ever changes for
+	/// its key, so a rewrite replaces nothing.
+	async fn refresh(&mut self) -> Result<()> {
+		let now = kio::clock::now();
+		if !self.refresh_at(now).is_some_and(|at| at <= now) {
+			return Ok(());
+		}
+		// `.info` first: a crash between leaves the objects older, so they expire before the
+		// `.info` that vouches for them, never after it.
+		self.rewrite_info(now).await?;
+		let store = self.shared.store.inner();
+		for newest in &mut self.newest {
+			let bytes = match &newest.bytes {
+				Some(bytes) => bytes.clone(),
+				None => newest
+					.bytes
+					.insert(store.get(&newest.path).await?.bytes().await?)
+					.clone(),
+			};
+			store.put(&newest.path, PutPayload::from(bytes)).await?;
+		}
+		self.newest_written = Some(now);
+		Ok(())
+	}
+
+	/// Under refresh, rewrite `.info` before the track's end if an object was stored since its
+	/// last write, so it is no older than the newest object.
+	async fn refresh_end(&mut self) -> Result<()> {
+		let owed = self.info.as_ref().is_some_and(|properties| properties.owed);
+		if self.shared.config.info_refresh.is_none() || !owed {
+			return Ok(());
+		}
+		self.rewrite_info(kio::clock::now()).await
+	}
+
+	/// Rewrite `.info` with its exact stored bytes.
+	async fn rewrite_info(&mut self, now: Instant) -> Result<()> {
 		let Some(properties) = &mut self.info else {
 			return Ok(());
 		};
-		let now = kio::clock::now();
-		let due = match next {
-			Refresh::Object => properties
-				.written
-				.is_none_or(|written| now.saturating_duration_since(written) >= interval),
-			Refresh::End => properties.owed,
-		};
-		if !due {
-			return Ok(());
-		}
 		let path = crate::path::push(&self.dir, layout::TRACK_INFO)?;
 		let payload = PutPayload::from(properties.bytes.clone());
 		self.shared.store.inner().put(&path, payload).await?;
@@ -380,13 +433,20 @@ impl<S: ObjectStore> Track<S> {
 		loop {
 			self.flush_due(kio::clock::now())?;
 			self.write().await?;
+			// After the owed writes, so every newest object it rewrites is stored already.
+			self.refresh().await?;
 			self.prune().await?;
 
-			let mut timer = [self.flush_at(), self.skips_flush_at(), self.prune_at()]
-				.into_iter()
-				.flatten()
-				.min()
-				.map(|at| Box::pin(kio::clock::sleep_until(at)));
+			let mut timer = [
+				self.flush_at(),
+				self.skips_flush_at(),
+				self.prune_at(),
+				self.refresh_at(kio::clock::now()),
+			]
+			.into_iter()
+			.flatten()
+			.min()
+			.map(|at| Box::pin(kio::clock::sleep_until(at)));
 			let event = kio::wait(|waiter| {
 				// Ahead of every read: nothing read after the finish is stored.
 				if self.shared.poll_finish(waiter).is_ready() {
@@ -521,8 +581,8 @@ impl<S: ObjectStore> Track<S> {
 				}],
 				skips: self.writes_skips().then(Vec::new),
 			};
-			let path = self.queue(&object)?;
-			self.newest.push(path);
+			let queued = self.queue(&object)?;
+			self.keep_newest(queued);
 		}
 		Ok(())
 	}
@@ -686,17 +746,17 @@ impl<S: ObjectStore> Track<S> {
 		if self.writes_skips() {
 			building.object.skips = Some(building.skips.into_vec());
 		}
-		let path = self.queue(&building.object)?;
+		let queued = self.queue(&building.object)?;
 		self.flushed_high = Some(self.flushed_high.map_or(last, |h| h.max(last)));
 		if self.shared.config.dvr.is_some() {
 			let now = kio::clock::now();
 			if let Some(superseded_last) = self.newest_last.take() {
 				self.superseded_high = Some(self.superseded_high.map_or(superseded_last, |h| h.max(superseded_last)));
 				self.superseded
-					.extend(self.newest.drain(..).map(|path| SupersededMedia {
+					.extend(self.newest.drain(..).map(|newest| SupersededMedia {
 						at: now,
 						last: superseded_last,
-						path,
+						path: newest.path,
 					}));
 				for skip in &mut self.retained_skips {
 					if skip.superseded_at.is_none() && skip.high < superseded_last {
@@ -709,9 +769,18 @@ impl<S: ObjectStore> Track<S> {
 		} else {
 			self.newest.clear();
 		}
-		self.newest.push(path);
+		self.keep_newest(queued);
 		self.newest_last = Some(last);
 		Ok(())
+	}
+
+	/// Add a queued object to `newest`, keeping its bytes only for refresh.
+	fn keep_newest(&mut self, (path, bytes): (Path, Bytes)) {
+		if self.newest.is_empty() {
+			self.newest_written = Some(kio::clock::now());
+		}
+		let bytes = self.shared.config.info_refresh.is_some().then_some(bytes);
+		self.newest.push(Newest { path, bytes });
 	}
 
 	/// Flush all pending and late skips into one write-once skip-only record under `.skips/<track>/`.
@@ -752,19 +821,19 @@ impl<S: ObjectStore> Track<S> {
 		Ok(())
 	}
 
-	fn queue(&mut self, object: &Object) -> Result<Path> {
+	/// Owe a write of `object`, returning where and what is written.
+	fn queue(&mut self, object: &Object) -> Result<(Path, Bytes)> {
 		let bytes = object.encode(self.shared.config.version, self.timescale.is_some())?;
 		let path = crate::path::push(&self.dir, &object.start()?.name()?)?;
-		self.puts.push((path.clone(), bytes));
+		self.puts.push((path.clone(), bytes.clone()));
 		// What resume reads back from the newest object, so a finish now or after a restart agree.
 		self.reached = Some(object.next()?);
-		Ok(path)
+		Ok((path, bytes))
 	}
 
 	/// Perform the owed writes in order.
 	async fn write(&mut self) -> Result<()> {
 		for (path, bytes) in std::mem::take(&mut self.puts) {
-			self.refresh(Refresh::Object).await?;
 			if let Some(properties) = &mut self.info {
 				properties.owed = true;
 			}

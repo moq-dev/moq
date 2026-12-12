@@ -1,9 +1,12 @@
 //! A test object store: any inner store plus an operation log and injected failures.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -46,6 +49,8 @@ struct State {
 	/// GETs of a missing key are refused rather than reported Not Found, as under a key scoped to
 	/// a prefix.
 	deny_missing: bool,
+	/// When each key was last PUT through this mock, which [`Mock::expire`] ages.
+	uploaded: HashMap<Path, kio::clock::Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +177,31 @@ impl Mock {
 		}
 	}
 
+	/// Delete every key last PUT through this mock `age` or longer ago, as a lifecycle rule that
+	/// expires each object by its own upload age does.
+	pub async fn expire(&self, age: Duration) {
+		let now = kio::clock::now();
+		let expired: Vec<Path> = {
+			let mut state = self.state();
+			let expired: Vec<Path> = state
+				.uploaded
+				.iter()
+				.filter(|(_, at)| now.saturating_duration_since(**at) >= age)
+				.map(|(path, _)| path.clone())
+				.collect();
+			for path in &expired {
+				state.uploaded.remove(path);
+			}
+			expired
+		};
+		for path in expired {
+			match self.inner.delete(&path).await {
+				Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+				Err(err) => panic!("{err}"),
+			}
+		}
+	}
+
 	fn state(&self) -> std::sync::MutexGuard<'_, State> {
 		self.state.lock().unwrap()
 	}
@@ -242,7 +272,9 @@ impl ObjectStore for Mock {
 			return Err(unsupported("conditional put"));
 		}
 		self.wait_held(location).await;
-		self.inner.put_opts(location, payload, opts).await
+		let put = self.inner.put_opts(location, payload, opts).await?;
+		self.state().uploaded.insert(location.clone(), kio::clock::now());
+		Ok(put)
 	}
 
 	async fn put_multipart_opts(

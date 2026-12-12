@@ -77,23 +77,27 @@ pub struct Config {
 	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
 	/// default.
 	pub exclusive: bool,
-	/// Rewrite each track's `.info` at this interval while it stores objects, so a store
-	/// lifecycle rule that expires every object by its own age keeps `.info` as long as the
-	/// track's media, or `None` to write it once. Off by default.
+	/// Rewrite each track's `.info` and newest object(s) at this interval while the broadcast is
+	/// recorded, so a store lifecycle rule that expires every object by its own age keeps what a
+	/// reader needs of every track, idle ones such as a catalog included, while older objects
+	/// expire on schedule. `None` writes each once. Off by default; must not be zero.
 	///
-	/// A recorder about to store an object rewrites `.info` first once its last write is older
-	/// than the interval. A resumed `.info`'s age is unknown, so a resumed track rewrites it
-	/// before its first object. Before a track's clean end, and before a [`Finisher`] marks it,
-	/// `.info` is rewritten if an object was stored since its last write. An idle track writes
-	/// nothing. While recording, or after a crash, `.info` can become eligible to expire up to
-	/// one interval, plus that object's upload time, before the track's newest object, and a
-	/// track that goes idle just before its next rewrite keeps that gap until the run ends.
-	/// Lifecycle rules expire in batches with no promised order, so `.info` can still vanish
-	/// shortly before objects of its own batch. A [`Consumer`](crate::Consumer) skips a track
-	/// whose `.info` is gone.
+	/// The newest objects are the track's latest media object and any end-only object after it,
+	/// which a [`Dvr`] also keeps. While its track is recorded, they and `.info` are rewritten
+	/// together, `.info` first, once the oldest write among them is an interval old, idle or not.
+	/// A resumed track's ages are unknown, so it rewrites them as soon as it is listed, reading
+	/// each newest object back once. Before a track's clean end, and before
+	/// a [`Finisher`] marks it, `.info` is rewritten if an object was stored since its last write.
+	/// Rewrites stop once the broadcast ends or a [`Finisher`] asks, so an ended archive expires on
+	/// schedule, as does a stored track this run never lists. Keep the interval, plus upload time,
+	/// below the lifecycle window. Lifecycle rules expire in batches with no promised order, so
+	/// `.info` can still vanish shortly before objects of its own batch, and after a crash it can
+	/// be up to one interval older than the newest object. A [`Consumer`](crate::Consumer) skips a
+	/// track whose `.info` is gone.
 	///
-	/// The rewrite PUTs the exact stored bytes with a plain overwrite, even when objects are
-	/// created create-only: `.info` never changes for a track, so it replaces nothing.
+	/// Each rewrite PUTs the exact stored bytes with a plain overwrite, even when objects are
+	/// created create-only: neither `.info` nor an object ever changes for its key, so it replaces
+	/// nothing. The producer keeps each track's newest object bytes in memory for this.
 	pub info_refresh: Option<Duration>,
 	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
 	version: u64,
@@ -264,13 +268,17 @@ impl<S: ObjectStore> Producer<S> {
 	/// Record until the broadcast ends, or a [`Finisher`] asks, then write each track `end` and
 	/// the broadcast's `.end`.
 	///
-	/// Returns at once, recording nothing, when the prefix already holds `.end`. A refused TRACKS
+	/// Fails at once with [`Error::InfoRefresh`] when [`Config::info_refresh`] is zero. Returns at
+	/// once, recording nothing, when the prefix already holds `.end`. A refused TRACKS
 	/// listing (including not found) fails the recording unless a finish was requested first,
 	/// in which case the producer seals the stored tracks. Store failures and changes to stored
 	/// track properties also fail the recording. Dropping the future stops recording without
 	/// markers, so the archive reads as still growing.
 	pub async fn run(self) -> Result<()> {
 		let shared = self.shared;
+		if shared.config.info_refresh == Some(Duration::ZERO) {
+			return Err(Error::InfoRefresh);
+		}
 		let Some(mut stored) = resume::load(&shared.store, shared.config.dvr.is_some()).await? else {
 			return Ok(());
 		};

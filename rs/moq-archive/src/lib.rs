@@ -46,8 +46,9 @@
 //!
 //! Under a store lifecycle rule that expires every object by its own age, a track's `.info`,
 //! written once, would expire first while newer objects of its track remain.
-//! [`producer::Config::info_refresh`] rewrites it, byte for byte, while the track stores objects,
-//! so it lives about as long as the track's media. A [`Consumer`] skips any track directory whose
+//! [`producer::Config::info_refresh`] rewrites it and each track's newest object(s), byte for byte,
+//! while the broadcast is recorded, so every track stays readable, an idle one included, while
+//! older objects expire on schedule. A [`Consumer`] skips any track directory whose
 //! `.info` is gone, serving the rest, and a producer's resume skips one too unless that run lists
 //! the track while objects remain.
 //!

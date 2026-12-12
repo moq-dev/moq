@@ -1866,8 +1866,8 @@ async fn a_finish_on_an_empty_prefix_writes_nothing() {
 	assert!(keys(&store).await.is_empty());
 }
 
-/// `.info` is rewritten once per interval while objects flow, never while the track idles, and
-/// once more before its clean end. A resumed `.info`, of unknown age, is rewritten before the
+/// `.info` is rewritten once per interval while objects flow, and with the newest object while
+/// the track idles, which leaves its clean end nothing to rewrite. A resumed `.info`, of unknown age, is rewritten before the
 /// first object, byte for byte, keeping a member a newer writer added. A resumed track holding
 /// objects that ends before storing one still rewrites it.
 #[tokio::test(start_paused = true)]
@@ -1889,22 +1889,21 @@ async fn info_is_refreshed_while_objects_flow_and_before_the_end() {
 	assert_eq!(puts(&ops, "video/.info"), 3);
 	assert!(objects(&store, "video", true).await.len() >= 12);
 
+	// Idle, `.info` and the newest object are rewritten together each interval, and nothing else.
+	let newest = objects(&store, "video", true).await.into_keys().last().unwrap();
+	store.inner().take();
 	sleep(100 * SECOND).await;
-	assert_eq!(
-		puts(&store.inner().take(), "video/.info"),
-		0,
-		"an idle track writes nothing"
-	);
+	let ops = store.inner().take();
+	assert_eq!(puts(&ops, "video/.info"), 10);
+	assert_eq!(puts(&ops, &format!("video/{newest}")), 10);
+	assert_eq!(ops.len(), 20, "{ops:?}");
 
 	let _video = video.finish().unwrap();
 	broadcast.close();
 	finished(task).await;
 	let ops = store.inner().take();
-	assert_eq!(puts(&ops, "video/.info"), 1);
-	assert!(
-		position(&ops, crate::mock::Op::Put("rec/video/.info".into()))
-			< position(&ops, crate::mock::Op::Put("rec/video/end".into()))
-	);
+	assert_eq!(puts(&ops, "video/.info"), 0, "the idle rewrites left nothing owed");
+	assert_eq!(puts(&ops, "video/end"), 1);
 
 	// Reopened, with a member a newer writer added.
 	let info = br#"{"version":2,"priority":0,"timescale":1000,"added":true}"#;
@@ -2032,4 +2031,130 @@ async fn expired_track_directories_are_skipped_on_resume() {
 	broadcast.close();
 	finished(task).await;
 	assert_eq!(end(&store, "chat").await, None, "the stale end never returns");
+}
+
+/// Each second for `seconds`, publish a one-frame group on `video` from second `from` on, then
+/// expire what a lifecycle rule of `lifecycle` would.
+async fn live(store: &Store<Mock>, video: &track::Producer, from: u64, seconds: u64, lifecycle: Duration) {
+	for second in from..from + seconds {
+		group(video, &[(second * 1000, "v")]);
+		sleep(SECOND).await;
+		store.inner().expire(lifecycle).await;
+	}
+}
+
+/// The payload of the first frame a reader replays of `track` from time 0.
+async fn replay_first(store: &Store<Mock>, track: &str) -> String {
+	let output = broadcast::Info::new().produce();
+	let consumer = crate::Consumer::open(store.clone(), output.clone(), Default::default())
+		.await
+		.unwrap();
+	let serve = tokio::spawn(consumer.run());
+	let subscription = track::Subscription::default()
+		.with_ranges([track::Range::from(track::Start::Time(0)).with_order(track::Order::Ascending)]);
+	let mut reader = output
+		.consume()
+		.track(track)
+		.unwrap()
+		.subscribe(subscription)
+		.await
+		.unwrap()
+		.ordered();
+	let mut group = reader.next_group().await.unwrap().expect("a stored group");
+	let frame = group.read_frame().await.unwrap().expect("a stored frame");
+	serve.abort();
+	String::from_utf8(frame.payload.to_vec()).unwrap()
+}
+
+/// Under a lifecycle rule that expires each object by its own upload age, every recorded track
+/// keeps `.info` and its newest object while the broadcast is live: a catalog published once and
+/// subscribed since, and a track that ended while the broadcast continues. An active track keeps
+/// its recent window while its superseded objects expire. A resumed producer reads each newest
+/// object back once, then rewrites it from memory. Once a finish seals the archive, it expires.
+#[tokio::test(start_paused = true)]
+async fn idle_tracks_outlive_a_lifecycle_rule_while_the_broadcast_is_live() {
+	const LIFECYCLE: Duration = Duration::from_secs(30);
+	let store = store();
+	let config = config().with_flush(SECOND).with_info_refresh(10 * SECOND);
+	let catalog = crate::path::encode_track("catalog.json").unwrap();
+	let first = key(0, 0);
+
+	let broadcast = broadcast::Info::new().produce();
+	let catalog_track = broadcast.create_track("catalog.json", timed()).unwrap();
+	let ended = broadcast.create_track("ended", timed()).unwrap();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config.clone());
+	for track in [&catalog_track, &ended, &video] {
+		subscribed(track).await;
+	}
+	group(&catalog_track, &[(0, "c")]);
+	group(&ended, &[(0, "e")]);
+	let _ended = ended.finish().unwrap();
+	live(&store, &video, 0, 120, LIFECYCLE).await;
+	assert_eq!(store.inner().gets(), Vec::<String>::new(), "rewrites come from memory");
+
+	for track in [catalog.as_str(), "ended"] {
+		assert!(get(&store, &format!("{track}/.info")).await.is_some(), "{track}");
+		assert!(get(&store, &format!("{track}/{first}")).await.is_some(), "{track}");
+	}
+	assert_eq!(replay_first(&store, "catalog.json").await, "c");
+	assert_eq!(replay_first(&store, "ended").await, "e");
+	assert!(get(&store, "video/.info").await.is_some());
+	let held = contents(&objects(&store, "video", true).await);
+	let oldest = held.first().unwrap().first().unwrap().0;
+	assert!(
+		(85_000..95_000).contains(&oldest),
+		"superseded objects expire: {oldest}"
+	);
+	assert!(held.last().unwrap().iter().any(|(sequence, _)| *sequence >= 118_000));
+
+	// A restart, listing every track again with nothing new on the idle ones.
+	task.abort();
+	let _ = task.await;
+	let broadcast = broadcast::Info::new().produce();
+	let catalog_track = broadcast.create_track("catalog.json", timed()).unwrap();
+	let ended = broadcast.create_track("ended", timed()).unwrap();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	store.inner().take();
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config);
+	for track in [&catalog_track, &ended, &video] {
+		subscribed(track).await;
+	}
+	live(&store, &video, 120, 60, LIFECYCLE).await;
+	let ops = store.inner().take();
+	for track in [catalog.as_str(), "ended"] {
+		let path = format!("rec/{track}/{first}");
+		let gets = ops
+			.iter()
+			.filter(|op| **op == crate::mock::Op::Get(path.clone()))
+			.count();
+		assert_eq!(gets, 2, "{track}: read by resume, then once to rewrite");
+		assert!(puts(&ops, &format!("{track}/{first}")) >= 6, "{track}");
+		assert!(get(&store, &format!("{track}/.info")).await.is_some(), "{track}");
+		assert!(get(&store, &format!("{track}/{first}")).await.is_some(), "{track}");
+	}
+	assert_eq!(replay_first(&store, "catalog.json").await, "c");
+
+	// Sealed, nothing is rewritten anymore, so the archive expires on schedule.
+	finisher.finish();
+	finished(task).await;
+	assert!(complete(&store).await);
+	for _ in 0..LIFECYCLE.as_secs() {
+		sleep(SECOND).await;
+		store.inner().expire(LIFECYCLE).await;
+	}
+	assert_eq!(keys(&store).await, Vec::<String>::new());
+	drop((catalog_track, ended, video));
+}
+
+/// A zero refresh interval, which would rewrite without pause, fails the run before it writes.
+#[tokio::test(start_paused = true)]
+async fn a_zero_info_refresh_fails_the_run() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let _video = broadcast.create_track("video", timed()).unwrap();
+	let config = config().with_info_refresh(Duration::ZERO);
+	let err = spawn(&store, &broadcast, config).await.unwrap().unwrap_err();
+	assert!(matches!(err, Error::InfoRefresh), "{err}");
+	assert!(store.inner().take().is_empty());
 }
