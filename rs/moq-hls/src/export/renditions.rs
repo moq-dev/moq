@@ -817,8 +817,8 @@ impl Producer {
 			if let Some(rendition) = current.renditions.get(&key) {
 				// Survived the stale pass, so it decodes the same: keep its window, its cached
 				// init segment and its media sequence, and just take the new bitrate, framerate,
-				// and `enabled` flag.
-				rendition.refresh(video.bitrate, video.framerate, video.enabled);
+				// `enabled` flag and clock.
+				rendition.refresh(video.bitrate, video.framerate, video.enabled, clock);
 				continue;
 			}
 			let interval = interval.expect("filtered above");
@@ -837,7 +837,7 @@ impl Producer {
 			}
 			let key = (Kind::Audio, name.clone());
 			if let Some(rendition) = current.renditions.get(&key) {
-				rendition.refresh(audio.bitrate, None, audio.enabled);
+				rendition.refresh(audio.bitrate, None, audio.enabled, clock);
 				continue;
 			}
 			let interval = interval.expect("filtered above");

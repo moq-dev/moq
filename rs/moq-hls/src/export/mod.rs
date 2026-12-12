@@ -175,8 +175,15 @@ impl Drop for Guard {
 	allow(dead_code, reason = "only `server` probes the catalog")
 )]
 pub(crate) enum InitialCatalog {
-	Subscribing(catalog::Subscribing<()>),
+	Subscribing(Box<catalog::Subscribing<()>>),
 	Ready(Box<catalog::Consumer<()>>),
+}
+
+/// Subscribe to `broadcast`'s catalog in whichever format it has: hang, else MSF.
+pub(crate) fn subscribe_catalog(broadcast: &moq_net::broadcast::Consumer) -> catalog::Subscribing<()> {
+	// Nothing here serves text, so a text track this reader cannot carry is left out instead
+	// of failing the catalog, and the video and audio with it.
+	catalog::Subscribing::hang_or_msf(broadcast).skip_unsupported_text(true)
 }
 
 impl Broadcaster {
@@ -621,7 +628,7 @@ impl WatchCatalog {
 				consumer: *consumer,
 				latest: None,
 			},
-			Some(InitialCatalog::Subscribing(subscribing)) => Watch::Subscribing(subscribing),
+			Some(InitialCatalog::Subscribing(subscribing)) => Watch::Subscribing(*subscribing),
 			None => Self::subscribe(&broadcast),
 		};
 		Self {
@@ -634,9 +641,9 @@ impl WatchCatalog {
 		}
 	}
 
-	/// Subscribe to the broadcast's hang catalog track.
+	/// Subscribe to the broadcast's catalog, in whichever format it has.
 	fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Watch {
-		Watch::Subscribing(catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Hang))
+		Watch::Subscribing(subscribe_catalog(broadcast))
 	}
 
 	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
@@ -2150,6 +2157,337 @@ mod tests {
 			.expect("the driver finishes once its owners drop")
 			.unwrap();
 		drop(media);
+	}
+
+	// A broadcast with only an MSF catalog is followed, on the join interval its tracks' longest
+	// group gives.
+	#[tokio::test(start_paused = true)]
+	async fn a_broadcast_with_only_an_msf_catalog_is_followed() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let catalog = broadcast
+			.broadcast()
+			.create_track("catalog", hang::Catalog::default_track_info())
+			.unwrap();
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"loc","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+		let _group = catalog
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
+			.await
+			.expect("the MSF catalog is read");
+		let rendition = broadcaster
+			.rendition(Kind::Video, "video0")
+			.expect("video discovered from the MSF catalog");
+		assert_eq!(rendition.interval(), Duration::from_secs(2));
+	}
+
+	// Captions on an event timeline, which this export does not carry, are left out: the video
+	// and audio beside them are served. The catalog is the one an encoder publishes.
+	#[tokio::test(start_paused = true)]
+	async fn an_event_timeline_subtitle_track_does_not_stop_the_export() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let catalog = broadcast
+			.broadcast()
+			.create_track("catalog", hang::Catalog::default_track_info())
+			.unwrap();
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"loc","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
+			{"name":"audio0","packaging":"loc","isLive":true,"role":"audio","codec":"opus",
+			"samplerate":48000,"channelConfig":"2","maxGroupDuration":2000},
+			{"name":"subtitles.op47","packaging":"eventtimeline","isLive":true,"role":"subtitle",
+			"eventType":"urn:msf:captions:webvtt","mimeType":"application/json","lang":"nl"}]}"#;
+		let _group = catalog
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
+			.await
+			.expect("the MSF catalog is read");
+		assert!(broadcaster.rendition(Kind::Video, "video0").is_some());
+		assert!(broadcaster.rendition(Kind::Audio, "audio0").is_some());
+	}
+
+	// HLS exports audio and video from catalogs that also carry independent text timelines.
+	#[tokio::test(start_paused = true)]
+	async fn an_msf_subtitle_timeline_preserves_the_audio_video_playlist() {
+		let origin = produce_origin();
+		let source = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+		settle().await;
+		let broadcast = source.broadcast();
+		let catalog = broadcast
+			.create_track("catalog", hang::Catalog::default_track_info())
+			.unwrap();
+		let video = broadcast.create_track("video0", timed()).unwrap();
+		let audio = broadcast.create_track("audio0", timed()).unwrap();
+		let json = r#"{"version":"draft-02","tracks":[
+			{"name":"video0","packaging":"legacy","isLive":true,"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
+			{"name":"audio0","packaging":"legacy","isLive":true,"role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","maxGroupDuration":2000},
+			{"name":"video0.timeline","packaging":"mediatimeline","isLive":true,"role":"mediatimeline","mimeType":"application/json","depends":["video0"]},
+			{"name":"audio0.timeline","packaging":"mediatimeline","isLive":true,"role":"mediatimeline","mimeType":"application/json","depends":["audio0"]},
+			{"name":"subtitles.op47","packaging":"eventtimeline","isLive":true,"role":"subtitle","eventType":"urn:msf:captions:webvtt","mimeType":"application/json","lang":"nl","depends":["video0"]}
+		]}"#;
+		let _catalog = catalog
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		for i in 0..4 {
+			keyframe_group(&video, i).finish().unwrap();
+			create_with(
+				&audio,
+				hang::container::Frame {
+					timestamp: moq_net::Timestamp::from_millis(i * 2000).unwrap(),
+					payload: bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+				},
+			)
+			.finish()
+			.unwrap();
+		}
+		let exporter = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		kio::clock::timeout(Duration::from_secs(5), exporter.ready())
+			.await
+			.expect("playable catalog");
+		let master = exporter.master_playlist(None);
+		assert!(master.contains("video/video0/media.m3u8"), "{master}");
+		assert!(master.contains("audio/audio0/media.m3u8"), "{master}");
+		assert!(!master.contains("subtitles.op47"));
+		assert!(!master.contains(".timeline"));
+	}
+
+	// A broadcast with both catalogs is read from hang, whatever its MSF catalog says.
+	#[tokio::test(start_paused = true)]
+	async fn a_hang_catalog_wins_over_an_msf_catalog() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let msf = broadcast
+			.broadcast()
+			.create_track("catalog", hang::Catalog::default_track_info())
+			.unwrap();
+		let json = r#"{"version":"draft-01","tracks":[{"name":"msf0","packaging":"loc","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+		let _group = msf
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		let mut snapshot = joined();
+		snapshot.video.renditions.insert("video0".to_string(), video_config());
+		let mut json = moq_json::snapshot::Config::default();
+		json.deltas = false;
+		let mut hang = moq_json::snapshot::Producer::new(
+			broadcast
+				.broadcast()
+				.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+				.unwrap(),
+			json,
+		);
+		hang.update(&snapshot, moq_net::Timestamp::ZERO).unwrap();
+
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
+			.await
+			.expect("the hang catalog is read");
+		assert!(broadcaster.rendition(Kind::Video, "video0").is_some());
+		assert!(broadcaster.rendition(Kind::Video, "msf0").is_none());
+	}
+
+	/// A broadcast that answers its catalog requests by hand: the subscription, then the hang and
+	/// the MSF request.
+	async fn asked() -> (
+		catalog::Subscribing<()>,
+		moq_net::track::Request,
+		moq_net::track::Request,
+	) {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let mut subscribing = subscribe_catalog(&broadcast.consume());
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		let hang = requests.requested_track().await.unwrap();
+		let msf = requests.requested_track().await.unwrap();
+		assert_eq!((hang.name(), msf.name()), (hang::Catalog::DEFAULT_NAME, "catalog"));
+		(subscribing, hang, msf)
+	}
+
+	// An MSF catalog that answers first waits for hang's refusal, and is then the one read.
+	#[tokio::test(start_paused = true)]
+	async fn an_msf_catalog_waits_for_the_hang_refusal() {
+		let (mut subscribing, hang, msf) = asked().await;
+		let _msf = msf.accept(None);
+		settle().await;
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let answer = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
+		assert!(answer.expect("the refusal wakes the subscription").is_ok());
+	}
+
+	// An MSF catalog that answers after hang's refusal is read as well.
+	#[tokio::test(start_paused = true)]
+	async fn an_msf_catalog_is_read_after_the_hang_refusal() {
+		let (mut subscribing, hang, msf) = asked().await;
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		settle().await;
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		let _msf = msf.accept(None);
+		let answer = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
+		assert!(answer.expect("the answer wakes the subscription").is_ok());
+	}
+
+	// Once hang is refused, the subscription waits for MSF's answer, however long it takes.
+	#[tokio::test(start_paused = true)]
+	async fn an_unanswered_msf_catalog_is_waited_for_after_the_hang_refusal() {
+		let (mut subscribing, hang, msf) = asked().await;
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		settle().await;
+		kio::clock::sleep(Duration::from_secs(60)).await;
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		let _msf = msf.accept(None);
+		let answer = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
+		assert!(answer.expect("the answer wakes the subscription").is_ok());
+	}
+
+	// An MSF refusal after hang's ends the subscription at once, without the wait for an answer.
+	#[tokio::test(start_paused = true)]
+	async fn an_msf_refusal_after_the_hang_refusal_is_immediate() {
+		let (mut subscribing, hang, msf) = asked().await;
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		settle().await;
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		let started = kio::clock::now();
+		msf.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let answer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await;
+		assert!(answer.is_err());
+		assert_eq!(kio::clock::now(), started);
+	}
+
+	// A hang catalog refused for a moment, while MSF answers, is asked again: once it is there,
+	// it replaces the MSF one, so the exporter is not stuck on what MSF carries. A rendition both
+	// name keeps its window and takes hang's clock, so its playlist gets EXT-X-PROGRAM-DATE-TIME
+	// without a discontinuity.
+	#[tokio::test(start_paused = true)]
+	async fn a_hang_catalog_refused_once_replaces_the_msf_catalog_once_it_answers() {
+		let origin = produce_origin();
+		let route = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let mut requests = route.broadcast().requests();
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+
+		// Every request but the one named, kept open so nothing is refused by being dropped.
+		let mut others = Vec::new();
+		let mut next = async |name: &str| loop {
+			let request = kio::clock::timeout(Duration::from_secs(60), requests.requested_track())
+				.await
+				.unwrap_or_else(|_| panic!("{name} is asked"))
+				.unwrap();
+			match request.name() == name {
+				true => break request,
+				false => others.push(request),
+			}
+		};
+
+		next(hang::Catalog::DEFAULT_NAME)
+			.await
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let msf = next("catalog").await.accept(hang::Catalog::default_track_info());
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"legacy","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
+			{"name":"audio0","packaging":"legacy","isLive":true,"role":"audio","codec":"opus",
+			"samplerate":48000,"channelConfig":"2","maxGroupDuration":2000}]}"#;
+		let _group = msf
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		let _video0 = next("video0").await;
+		let from_msf = broadcaster.rendition(Kind::Video, "video0").expect("read from MSF");
+		assert_eq!(
+			from_msf.wall_clock(moq_net::Timestamp::ZERO),
+			None,
+			"MSF carries no clock"
+		);
+		let audio_from_msf = broadcaster
+			.rendition(Kind::Audio, "audio0")
+			.expect("audio read from MSF");
+		assert_eq!(audio_from_msf.wall_clock(moq_net::Timestamp::ZERO), None);
+
+		// The retry finds the hang catalog this time, with the same rendition and a clock.
+		let retried = next(hang::Catalog::DEFAULT_NAME).await;
+		let mut snapshot = joined();
+		let wall = moq_net::Timestamp::from_millis(175_184_640_000).unwrap();
+		snapshot.sync.clock = Some(hang::catalog::Clock::new(wall).unwrap());
+		snapshot.video.renditions.insert("video0".to_string(), video_config());
+		// As the MSF catalog described it, so the audio decodes the same.
+		let mut audio = opus();
+		audio.warmup = Some(moq_mux::codec::opus::WARMUP);
+		snapshot.audio.renditions.insert("audio0".to_string(), audio);
+		let mut json = moq_json::snapshot::Config::default();
+		json.deltas = false;
+		let mut catalog = moq_json::snapshot::Producer::new(retried.accept(hang::Catalog::default_track_info()), json);
+		catalog.update(&snapshot, moq_net::Timestamp::ZERO).unwrap();
+
+		let switched = kio::clock::timeout(Duration::from_secs(5), async {
+			loop {
+				if let Some(rendition) = broadcaster.rendition(Kind::Video, "video0")
+					&& rendition.wall_clock(moq_net::Timestamp::ZERO).is_some()
+				{
+					break rendition;
+				}
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("video0 takes hang's clock");
+		assert!(Arc::ptr_eq(&switched, &from_msf), "the same media keeps its rendition");
+		let audio = broadcaster
+			.rendition(Kind::Audio, "audio0")
+			.expect("audio after the switch");
+		assert!(
+			Arc::ptr_eq(&audio, &audio_from_msf),
+			"the same audio keeps its rendition"
+		);
+		assert!(
+			audio.wall_clock(moq_net::Timestamp::ZERO).is_some(),
+			"audio takes hang's clock"
+		);
+		assert!(msf.subscription().is_none(), "the MSF catalog is let go");
+	}
+
+	// With neither catalog the subscription fails with hang's refusal, as it did before MSF was asked.
+	#[tokio::test(start_paused = true)]
+	async fn a_broadcast_without_a_catalog_is_refused() {
+		let origin = produce_origin();
+		let _broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let broadcast = origin.consume().request("live", None).await.unwrap();
+
+		let mut hang = catalog::Subscribing::<()>::new(&broadcast, catalog::CatalogFormat::Hang);
+		let expected = kio::wait(|waiter| hang.poll_ok(waiter))
+			.await
+			.err()
+			.expect("no hang catalog");
+		let mut both = subscribe_catalog(&broadcast);
+		let refused = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| both.poll_ok(waiter)))
+			.await
+			.expect("both refusals arrive")
+			.err()
+			.expect("no catalog");
+		assert_eq!(refused.to_string(), expected.to_string());
 	}
 
 	// A generation rides every segment URL. The first one labels the run already listed;

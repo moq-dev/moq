@@ -672,3 +672,68 @@ async fn a_named_server_lists_no_minted_include() {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	master(&named, "include/", false).await;
 }
+
+// A broadcast first read from MSF, because its hang catalog came later, switches to hang once
+// it is there: the master lists hang's include, and the media playlist gets hang's clock.
+#[tokio::test(start_paused = true)]
+async fn a_late_hang_catalog_brings_its_includes_and_clock() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let root_url = crate::export::token(&root);
+	let route = origin
+		.route(
+			"room/live",
+			moq_net::origin::RouteOptions::hidden().with_identity(root.clone(), 0),
+		)
+		.unwrap();
+	let publication = route.broadcast();
+	let msf = publication
+		.create_track("catalog", hang::Catalog::default_track_info())
+		.unwrap();
+	let json = r#"{"version":"draft-01","tracks":[{"name":"same","packaging":"legacy","isLive":true,
+		"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+	let _group = msf
+		.append_group(Frame::new(Timestamp::ZERO, bytes::Bytes::from(json)))
+		.unwrap();
+	let video = publication
+		.create_track("same", hang::container::track_info(1))
+		.unwrap();
+	frames(&video, 0);
+	route.announce().unwrap();
+	let child = Identity::random();
+	let child_url = crate::export::token(&child);
+	let _include = publish(&origin, "room/ladder", &child, &catalog());
+	let server = Server::new(origin.consume(), Default::default());
+
+	// Read from MSF: the own video, no include, no clock.
+	let media = format!("/room/live/@{root_url}/video/same/media.m3u8?jwt=viewer");
+	let listed = master(&server, &format!("@{root_url}/video/same"), true).await;
+	assert!(!listed.contains("include/"), "{listed}");
+	let (_, playlist) = request(&server, &media).await;
+	assert!(!playlist.contains("PROGRAM-DATE-TIME"), "{playlist}");
+
+	// The hang catalog appears, with the include and a clock.
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	value.sync.clock = Some(hang::catalog::Clock::new(Timestamp::from_millis(175_184_640_000).unwrap()).unwrap());
+	let track = publication
+		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+		.unwrap();
+	let mut hang = moq_json::snapshot::Producer::new(track, Default::default());
+	hang.update(&value, Timestamp::ZERO).unwrap();
+	frames(&video, 3);
+
+	master(&server, &format!("include/rung%2Fa/video/same/@{child_url}"), true).await;
+	let deadline = kio::clock::now().saturating_add(Duration::from_secs(10));
+	loop {
+		let (status, playlist) = request(&server, &media).await;
+		if status == StatusCode::OK && playlist.contains("#EXT-X-PROGRAM-DATE-TIME:") {
+			break;
+		}
+		assert!(
+			kio::clock::now() < deadline,
+			"no PROGRAM-DATE-TIME: {status} {playlist}"
+		);
+		kio::clock::sleep(Duration::from_millis(10)).await;
+	}
+}
