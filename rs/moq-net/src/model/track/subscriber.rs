@@ -1145,11 +1145,15 @@ impl Subscriber {
 		}
 	}
 
-	/// Drive time-anchor lookups and register placement wakeups on a plain subscriber, so a caller
-	/// waiting only on skips (including through a front) still resolves `Start::Time(t)` anchors.
+	/// Drive time-anchor lookups and register placement wakeups through this subscriber (plain or
+	/// nested front), so a caller waiting only on skips still resolves `Start::Time(t)` anchors.
 	pub(in super::super) fn poll_place_anchors(&mut self, waiter: &kio::Waiter) {
-		let Inner::Plain(cursor) = &mut self.inner else {
-			return;
+		let cursor = match &mut self.inner {
+			Inner::Plain(cursor) => cursor,
+			Inner::Resume(resume, _) => {
+				resume.poll_place_anchors(waiter);
+				return;
+			}
 		};
 		loop {
 			let revision = cursor.filter.revision;

@@ -92,9 +92,9 @@ objects stay until something else deletes them, such as a store lifecycle rule.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
 during a pause after the last frame has been stored. Readers also decode version
-3 objects and recognize `.skips/<track>/<seq>` skip-only records, while
-producers continue writing version 2 by default until version 3 rolls out. Use
-an older reader for a version 1 recording. See the
+3 objects and ignore sibling `.skips/` directories until replay surfaces
+persisted skip verdicts, while producers continue writing version 2 by default
+until version 3 rolls out. Use an older reader for a version 1 recording. See the
 [moq-archive rustdoc](https://docs.rs/moq-archive) for the storage format
 supported by your installed version.
 

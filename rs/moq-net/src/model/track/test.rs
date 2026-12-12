@@ -27408,3 +27408,62 @@ fn ordered_next_skip_front_wakes_on_route_switch_without_media_reads() {
 	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(5..8)));
 	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(None));
 }
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fronts() {
+	let inner_routes = super::super::resume::Producer::new();
+	let inner = Request::new(Arc::new(broadcast::Info::default()), "video")
+		.routes(inner_routes.consume())
+		.accept(Info::timed());
+
+	let outer_routes = super::super::resume::Producer::new();
+	let outer = Request::new(Arc::new(broadcast::Info::default()), "video")
+		.routes(outer_routes.consume())
+		.accept(Info::timed());
+
+	let track = track_producer("video", Info::timed());
+	track.received();
+	track.anchored();
+	let mut group = track.create_empty(group::Info { start: 1000 }).unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
+		.unwrap();
+	track.skip_groups(1001..1500);
+	track.requests().drop_groups(1500..1501).unwrap();
+
+	inner_routes.serve(track.consume());
+	outer_routes.serve(inner.consume());
+
+	let from = Subscription::default()
+		.with_ranges([Range {
+			start: Start::Time(1500),
+			end: None,
+			order: Order::Ascending,
+			..Default::default()
+		}])
+		.with_max(None);
+	let mut ordered = outer
+		.consume()
+		.subscribe(from)
+		.now_or_never()
+		.unwrap()
+		.unwrap()
+		.ordered();
+	let (flag, waiter) = Flag::waiter();
+
+	// Polling only `poll_next_skip` through nested fronts must still recurse into the inner front's
+	// ready copy and register placement wakeups on the already-open group.
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
+		.unwrap();
+	assert!(
+		flag.take(),
+		"placing the time anchor through nested fronts wakes poll_next_skip"
+	);
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(1001..1500)));
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+}

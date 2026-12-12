@@ -837,26 +837,28 @@ impl Reader {
 				}
 				self.route.state.is_closed() || route.phase.terminal()
 			};
+			self.window();
 			if !self.window.is_settled() {
 				for copy in &mut self.copies {
 					if let Sub::Ready(sub) = &mut copy.sub {
 						sub.poll_place_anchors(waiter);
 					}
 				}
+				self.window();
 			}
-			self.window();
 			let fin = self.declared.and_then(|end| end.final_key()).unwrap_or(u64::MAX);
 			let (start, end) = self.groups;
 			let span = start..end.unwrap_or(u64::MAX).min(fin).max(start);
-			let held = self.window.held().clone();
-			let rescan = {
+			{
 				let track::SkipSource::Resume { seen, view } = &mut skips.source else {
 					unreachable!("resumed subscriber uses resume skip cursor")
 				};
-				let rescan = view.as_ref() != Some(&(span.clone(), held.clone()));
+				let rescan = !view
+					.as_ref()
+					.is_some_and(|(s, h)| *s == span && h == self.window.held());
 				if rescan {
 					skips.queued.clear();
-					*view = Some((span.clone(), held));
+					*view = Some((span.clone(), self.window.held().clone()));
 					for copy in &mut self.copies {
 						copy.skips_seen = track::SkipsSeen::default();
 					}
@@ -865,9 +867,7 @@ impl Reader {
 				for run in harvested.iter() {
 					track::queue_skips(&mut skips.queued, &skips.reported, run.clone(), &span, &self.window);
 				}
-				rescan
-			};
-			let _ = rescan;
+			}
 			let mut all_copies_closed = true;
 			for copy in &mut self.copies {
 				let runs = copy.track.skips_since(&mut copy.skips_seen, span.end, waiter);
@@ -891,6 +891,46 @@ impl Reader {
 				true => Poll::Ready(None),
 				false => Poll::Pending,
 			};
+		}
+	}
+
+	/// Drive time-anchor lookups and register placement wakeups through this front and its copies,
+	/// including nested fronts, so a skip-only reader above it wakes when an anchor settles.
+	pub(crate) fn poll_place_anchors(&mut self, waiter: &kio::Waiter) {
+		loop {
+			self.sync(waiter);
+			let _ = self.poll_serving(waiter);
+			self.window();
+			if self.window.is_settled() {
+				return;
+			}
+			for copy in &mut self.copies {
+				if let Sub::Ready(sub) = &mut copy.sub {
+					sub.poll_place_anchors(waiter);
+				}
+			}
+			self.window();
+			if self.window.is_settled() {
+				return;
+			}
+			let route_ended = {
+				let route = self.route.state.read();
+				let generation = match &route.phase {
+					Phase::Finished {
+						last: (generation, _), ..
+					} => *generation,
+					_ => route.generation,
+				};
+				if self.generation != Some(generation) {
+					drop(route);
+					continue;
+				}
+				self.route.state.is_closed() || route.phase.terminal()
+			};
+			if self.poll_moved(route_ended, waiter) {
+				continue;
+			}
+			return;
 		}
 	}
 

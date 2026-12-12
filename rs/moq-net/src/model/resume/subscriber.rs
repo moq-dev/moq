@@ -588,6 +588,12 @@ impl Subscriber {
 		self.reader().poll_next_skip(skips, logical_closed, waiter)
 	}
 
+	/// Drive time-anchor lookups and register placement wakeups through this front; see
+	/// [`Reader::poll_place_anchors`].
+	pub(in super::super) fn poll_place_anchors(&mut self, waiter: &kio::Waiter) {
+		self.reader().poll_place_anchors(waiter);
+	}
+
 	/// The first drop of `run` that settles the reader and no copy may still deliver; see
 	/// [`track::Subscriber::next_settled_drop`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
