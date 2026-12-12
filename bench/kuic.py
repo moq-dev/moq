@@ -118,7 +118,8 @@ def change(base, head):
 
 
 def pct(value):
-    return f"{value * 100:+.2f}%"
+    # A float only for printing: a Fraction formats with `.2f` from Python 3.12 alone
+    return f"{float(value) * 100:+.2f}%"
 
 
 # ---- Inputs -----------------------------------------------------------------------------------
