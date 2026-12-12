@@ -64,8 +64,8 @@ pub struct Decoder {
 	/// Name the encoders' device too, so a decoded frame reaches them without a copy.
 	pub device: moq_video::Device,
 	/// Idle hardware decoders shared by every transcoder whose config holds a clone: each
-	/// transcoder adds one when it starts, and its decoder goes back when nobody watches.
-	/// `None` (the default) creates a decoder whenever a rung gains demand.
+	/// transcoder adds one for the source track it decodes, and its decoder goes back when
+	/// nobody watches. `None` (the default) creates a decoder whenever a rung gains demand.
 	pub pool: Option<moq_video::decode::Pool>,
 }
 
@@ -85,10 +85,10 @@ pub struct Encoder {
 	/// own floor and no ceiling.
 	pub qp: moq_video::encode::Qp,
 
-	/// Keep each rung's encoder open while the rung has no demand, opened when the
-	/// transcoder starts, so a viewer never waits for one. Each costs an idle hardware
-	/// session. Ignored when [`Config::sessions`] sets a budget, which counts open
-	/// sessions. `false` (the default) opens an encoder whenever a rung gains demand.
+	/// Keep each rung's encoder open while the rung has no demand, opened when the rung is
+	/// published and closed when it retires, so a viewer never waits for one. Each costs an
+	/// idle hardware session. Ignored when [`Config::sessions`] sets a budget, which counts
+	/// open sessions. `false` (the default) opens an encoder whenever a rung gains demand.
 	pub warm: bool,
 }
 

@@ -2,7 +2,8 @@
 //!
 //! Creating a hardware decoder is driver work that the GPU serializes across every
 //! process using it, so streams starting together queue for their decoders one at a
-//! time. A [`Pool`] holds decoders created ahead of time ([`Pool::prewarm`]) and
+//! time. A [`Pool`] holds decoders created ahead of time
+//! ([`Config::prewarm`](super::Config::prewarm)) and
 //! decoders whose stream closed, and hands one to the next stream of the same codec
 //! that fits, reconfigured to its picture instead of created.
 //!
@@ -73,7 +74,7 @@ impl Pool {
 	/// pooling backend decodes it here. Returns whether one was added.
 	///
 	/// Blocks while the driver creates it, so run it off an async executor.
-	pub fn prewarm(&self, codec: Codec, device: &Device) -> Result<bool, Error> {
+	pub(crate) fn prewarm(&self, codec: Codec, device: &Device) -> Result<bool, Error> {
 		if self.idle() >= self.0.config.max_idle {
 			return Ok(false);
 		}
@@ -137,6 +138,23 @@ mod tests {
 		let pool = Pool::new(PoolConfig::new(4));
 		#[cfg(not(all(target_os = "linux", feature = "nvidia")))]
 		assert!(!pool.prewarm(Codec::H264, &Device::Auto).unwrap());
+		assert_eq!(pool.idle(), 0);
+	}
+
+	/// A decoder that would never take from the pool adds nothing to it, on a host with
+	/// the pooling hardware too.
+	#[test]
+	fn a_backend_that_cannot_pool_prewarms_nothing() {
+		let pool = Pool::new(PoolConfig::new(4));
+		let mut config = crate::decode::Config::new();
+		config.pool = Some(pool.clone());
+		for backend in [
+			crate::decode::Backend::Software,
+			crate::decode::Backend::Named("vaapi".into()),
+		] {
+			config.backend = backend;
+			assert!(!config.prewarm(Codec::H264).unwrap());
+		}
 		assert_eq!(pool.idle(), 0);
 	}
 

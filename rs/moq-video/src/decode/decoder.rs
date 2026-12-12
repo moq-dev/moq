@@ -105,6 +105,23 @@ impl Config {
 	pub fn new() -> Self {
 		Self::default()
 	}
+
+	/// Create one idle decoder for `codec` in [`pool`](Self::pool), for a stream this config
+	/// opens to take. Returns whether one was added: none is without a pool, while the pool
+	/// is full, or when [`backend`](Self::backend) cannot pick a decoder that pools.
+	///
+	/// Blocks while the driver creates it, so run it off an async executor.
+	pub fn prewarm(&self, codec: Codec) -> Result<bool, Error> {
+		let pools = match &self.backend {
+			Backend::Auto | Backend::Hardware => true,
+			Backend::Software => false,
+			Backend::Named(name) => name == "nvdec",
+		};
+		match &self.pool {
+			Some(pool) if pools => pool.prewarm(codec, &self.device),
+			_ => Ok(false),
+		}
+	}
 }
 
 /// How to turn a container payload into a backend access unit.

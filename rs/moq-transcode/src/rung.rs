@@ -112,8 +112,8 @@ pub(crate) struct Rung {
 	/// rung then ends rather than waiting on demand, and its fetches drain as on retirement,
 	/// while a serving one carries on until its source track ends.
 	pub ending: Retire,
-	/// The encoder this rung keeps open between demand sessions.
-	pub warm: Warm,
+	/// The encoder this rung keeps open between demand sessions, when the transcoder warms them.
+	pub warm: Option<Warm>,
 }
 
 impl Rung {
@@ -441,9 +441,11 @@ async fn live(
 		// and the encoder session until someone asks again.
 		let mut listener = rung.feed.listen();
 		let mut encoder = Encoder::new(session);
-		let parks = rung.transcode.warm();
-		if parks {
-			encoder.open = rung.warm.lock().unwrap_or_else(|err| err.into_inner()).take();
+		if let Some(warm) = &rung.warm {
+			encoder.open = warm.lock().unwrap_or_else(|err| err.into_inner()).take();
+			if let Some((sink, _)) = &encoder.open {
+				rung.rendition.opened(sink.applied());
+			}
 			tracing::debug!(rung = %rung.info.name, warm = encoder.open.is_some(), "demand session");
 		}
 
@@ -629,8 +631,12 @@ async fn live(
 			}
 		}
 		drop(listener);
-		if parks && let Some(open) = encoder.park().await {
-			*rung.warm.lock().unwrap_or_else(|err| err.into_inner()) = Some(open);
+		// A retiring rung serves no session after this one, so its encoder closes here.
+		if !retiring
+			&& let Some(warm) = &rung.warm
+			&& let Some(open) = encoder.park().await
+		{
+			*warm.lock().unwrap_or_else(|err| err.into_inner()) = Some(open);
 		}
 	}
 }
@@ -1546,7 +1552,7 @@ mod tests {
 		};
 		let active = crate::active::Producer::default();
 		let rung = Rung {
-			warm: Warm::default(),
+			warm: None,
 			rendition: active.rendition(&info),
 			info,
 			source: "video".into(),
@@ -2299,6 +2305,44 @@ mod tests {
 			track.recv_group().await,
 			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 		));
+	}
+
+	/// A session that takes the rung's warm encoder reports what that encoder applied, though
+	/// it opened none itself. A rung retired under it closes the encoder rather than keeping
+	/// it for a session that never comes.
+	#[tokio::test(start_paused = true)]
+	async fn a_warm_encoder_is_reported_and_closes_with_a_retired_rung() {
+		let (mut rung, source, retire) = idle_rung();
+		let warm = Warm::default();
+		let color = moq_video::Color::infer(rung.info.size);
+		prewarm(rung.transcode.clone(), rung.info.clone(), color, warm.clone()).await;
+		assert!(warm.lock().unwrap().is_some(), "the encoder opened");
+		rung.warm = Some(warm.clone());
+		let rendition = rung.rendition.clone();
+		assert_eq!(rendition.applied(), None);
+
+		// The subscriber below starts the live path, which waits on a source that sends nothing.
+		let video = source.create_track("video", None).unwrap();
+		let output = moq_net::broadcast::Info::default().produce();
+		let mut dynamic = output.requests();
+		let view = output.consume();
+		let subscribing = tokio::spawn(async move { view.track("rung").unwrap().subscribe(None).await.unwrap() });
+		let request = dynamic.requested_track().await.unwrap();
+		let running = tokio::spawn(serve(rung, request));
+		let _track = subscribing.await.unwrap();
+		// The session takes the encoder before its feed subscribes to the source.
+		let mut demand = video.demand();
+		while !demand.wanted_changed().await.unwrap() {}
+		assert!(warm.lock().unwrap().is_none(), "the session took the encoder");
+		assert!(rendition.applied().is_some(), "and reported it, with no frame encoded");
+
+		retire.send(true).unwrap();
+		kio::clock::timeout(std::time::Duration::from_secs(5), running)
+			.await
+			.expect("a retired rung ends")
+			.unwrap()
+			.unwrap();
+		assert!(warm.lock().unwrap().is_none(), "nothing parked for a retired rung");
 	}
 
 	/// A source ending while the rung idles ends the live path unfinished, leaving the track for
