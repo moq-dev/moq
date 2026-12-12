@@ -1289,7 +1289,7 @@ fn a_track_lookup_never_lists_unless_tracks_are_kept_apart() {
 		let scope = ctx.egress(path.clone()).track("data");
 		let _subscription = scope.subscribe();
 		scope.meter().bytes(3);
-		assert!(scope.track.is_none());
+		assert!(scope.carried().is_none());
 		assert!(ctx.tracks().is_empty());
 	}
 }
@@ -1347,7 +1347,7 @@ fn the_default_keeps_no_per_track_state() {
 		.session(SessionInfo::new(crate::Path::from_static("root")));
 	assert!(ctx.inner.as_ref().expect("tagged").tracks.is_none());
 	let scope = ctx.egress(crate::Path::from_static("demo/bbb")).track("data");
-	assert!(scope.track.is_none());
+	assert!(scope.carried().is_none());
 	assert!(scope.meter().track().is_none());
 	assert!(scope.read_datagrams().track.is_none());
 }

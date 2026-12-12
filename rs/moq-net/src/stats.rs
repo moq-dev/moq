@@ -2245,10 +2245,10 @@ impl Session {
 			tagged: Some(Box::new(Tagged {
 				resolved: Mutex::new(resolved),
 				arrivals: matches!(side, Side::Subscriber).then(Arrivals::default),
+				track: None,
 			})),
 			side,
 			path,
-			track: None,
 			billed: false,
 		}
 	}
@@ -2758,8 +2758,6 @@ pub(crate) struct Scope {
 	/// Absolute broadcast path, used to key the viewer refcount and as the
 	/// `announced_bytes` length.
 	path: Path,
-	/// The egress track this scope was narrowed to by [`Self::track`].
-	track: Option<Arc<Account>>,
 	/// Whether a [`Bill`] counts the payload instead, so the meters handed out count none.
 	billed: bool,
 }
@@ -2771,6 +2769,9 @@ struct Tagged {
 	/// On an ingress scope, when the broadcast last completed a live frame, shared by
 	/// every clone so all its tracks count one publisher's stalls.
 	arrivals: Option<Arrivals>,
+	/// The egress track [`Scope::track`] narrowed this scope to. Kept here rather than on the
+	/// scope, since only a tagged scope narrows, so every handle carrying a scope stays as small.
+	track: Option<Arc<Account>>,
 }
 
 /// A [`Scope`]'s counters and the session tier generation they belong to.
@@ -2789,11 +2790,11 @@ impl Clone for Scope {
 				Box::new(Tagged {
 					resolved: Mutex::new(tagged.resolved.lock().unwrap_or_else(PoisonError::into_inner).clone()),
 					arrivals: tagged.arrivals.clone(),
+					track: tagged.track.clone(),
 				})
 			}),
 			side: self.side,
 			path: self.path.clone(),
-			track: self.track.clone(),
 			billed: self.billed,
 		}
 	}
@@ -2862,26 +2863,31 @@ impl Scope {
 			tagged: Some(Box::new(Tagged {
 				resolved: Mutex::new(resolved),
 				arrivals: tagged.arrivals.clone(),
+				track,
 			})),
 			side: self.side,
 			path: self.path.clone(),
-			track,
 			billed: self.billed,
 		}
+	}
+
+	/// The egress track [`Self::track`] narrowed this scope to.
+	fn carried(&self) -> Option<&Arc<Account>> {
+		self.tagged.as_ref()?.track.as_ref()
 	}
 
 	/// A guard counting one datagram reader that adds demand among the open subscriptions of
 	/// the track this scope was narrowed to. Datagram readers count toward no [`Traffic`]
 	/// subscription or viewer, so nothing else changes.
 	pub(crate) fn read_datagrams(&self) -> Subscription {
-		if let Some(track) = self.track.as_ref().and_then(|account| account.track.as_ref()) {
+		if let Some(track) = self.carried().and_then(|account| account.track.as_ref()) {
 			track.subscriptions.fetch_add(1, Ordering::Relaxed);
 		}
 		Subscription {
 			counters: None,
 			side: self.side,
 			viewer: None,
-			track: self.track.clone(),
+			track: self.carried().cloned(),
 		}
 	}
 
@@ -2892,7 +2898,7 @@ impl Scope {
 		let account = counters
 			.as_ref()
 			.and(self.session.inner.as_ref())
-			.map(|inner| self.track.clone().unwrap_or_else(|| inner.account.clone()));
+			.map(|inner| self.carried().unwrap_or(&inner.account).clone());
 		Meter {
 			counters,
 			account,
@@ -2933,14 +2939,14 @@ impl Scope {
 				viewer = Some((self.session.clone(), self.path.clone()));
 			}
 		}
-		if let Some(track) = self.track.as_ref().and_then(|account| account.track.as_ref()) {
+		if let Some(track) = self.carried().and_then(|account| account.track.as_ref()) {
 			track.subscriptions.fetch_add(1, Ordering::Relaxed);
 		}
 		Subscription {
 			counters,
 			side: self.side,
 			viewer,
-			track: self.track.clone(),
+			track: self.carried().cloned(),
 		}
 	}
 
