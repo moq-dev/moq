@@ -86,11 +86,6 @@ impl Controller for Recorder {
 
 	fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
-	/// Startup keeps the default dense ACKs for the cases that ask for no ACK frequency
-	fn in_startup(&self) -> bool {
-		true
-	}
-
 	fn window(&self) -> u64 {
 		u64::from(u32::MAX)
 	}
@@ -125,8 +120,8 @@ fn pair_with(
 	config.transport.receive_timestamps = timestamps.and_then(NonZeroU32::new);
 	// Multipath refuses a client's receive timestamps until per-path ones land
 	one_path(&mut config.transport);
-	config.transport.ack_frequency = ack_threshold.map(|threshold| transport::ack_frequency::Config {
-		ack_eliciting_threshold: threshold.into(),
+	config.transport.ack_frequency = Some(transport::ack_frequency::Config {
+		ack_eliciting_threshold: ack_threshold.unwrap_or(1).into(),
 		max_ack_delay: Some(Duration::from_millis(25)),
 		..transport::ack_frequency::Config::default()
 	});

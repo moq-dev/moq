@@ -130,7 +130,7 @@ pub struct Config {
 	pub mtu_discovery: bool,
 
 	/// Fixed acknowledgement frequency parameters to request of the peer, or `None` (the default)
-	/// to adapt them to each path's congestion window once its controller leaves Startup
+	/// to adapt them to each path's congestion window
 	///
 	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. The
 	/// local side always supports the extension.

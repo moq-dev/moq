@@ -79,9 +79,6 @@ pub(super) struct PathData {
 	/// configured packet threshold, raised to the farthest reordering a late ACK showed here, up
 	/// to `MAX_REORDERING` (RFC 9002 section 6.1.1)
 	pub(super) reordering: u32,
-	/// Whether this path's controller has left the Startup it was built in, as last checked. A
-	/// later return there, such as BBR3's after ProbeRTT, does not clear it.
-	pub(super) left_startup: bool,
 	/// Number of the first packet sent on this path
 	///
 	/// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -139,7 +136,6 @@ impl PathData {
 			first_packet_after_rtt_sample: None,
 			in_flight: InFlight::new(),
 			reordering: config.packet_threshold,
-			left_startup: false,
 			first_packet: None,
 			recovery_metrics: RecoveryMetrics::default(),
 			generation,
@@ -161,7 +157,6 @@ impl PathData {
 			first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
 			in_flight: InFlight::new(),
 			reordering: prev.reordering,
-			left_startup: prev.left_startup,
 			first_packet: None,
 			recovery_metrics: prev.recovery_metrics.clone(),
 			generation,
@@ -177,7 +172,6 @@ impl PathData {
 		self.reordering = config.packet_threshold;
 		self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
 		self.congestion = build_congestion(now, self.mtud.current_mtu(), seed, config);
-		self.left_startup = false;
 		self.delivery = congestion::Delivery::default();
 	}
 

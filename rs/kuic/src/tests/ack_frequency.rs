@@ -4,9 +4,8 @@
 //! Each workload runs on each seed twice, once as a sender does by default and once with the
 //! sender treating the peer as not supporting the extension from the handshake on, which then gets
 //! no ACK_FREQUENCY and stays on RFC 9000's ACK every other packet, as every peer did before the
-//! sender adapted. The gate runs
-//! the short cases on one seed; `just rs quic-sim` runs the `#[ignore]`d sweeps, which report the
-//! means every PR measurement cites.
+//! sender adapted. The gate runs the short cases on one seed. `just rs quic-sim` runs the
+//! ignored sweep and reports the means across seeds.
 
 use std::collections::HashMap;
 
@@ -84,7 +83,7 @@ struct Workload {
 enum Congestion {
 	/// The default, BBR3
 	Bbr,
-	/// No Startup and no window, so the request adapts from the first packet
+	/// No congestion window limit
 	Unlimited,
 }
 
@@ -141,6 +140,8 @@ fn run(workload: Workload) -> Measured {
 	let server_before = pair.server_conn_mut(server_ch).stats();
 	let start = pair.time;
 	let end = start.saturating_add(workload.duration);
+	// Let the last frame reach its deadline before counting outstanding frames as late.
+	let drain = end.saturating_add(DEADLINE);
 	let mut measured = Measured::default();
 
 	// Each stream's write time and, once written, how many bytes it carries
@@ -214,15 +215,18 @@ fn run(workload: Workload) -> Measured {
 			let (at, len) = written[&id];
 			assert_eq!(*bytes, len);
 			let delay = now - at;
-			measured.late += (delay > DEADLINE) as u64;
-			measured.delays.push(delay);
+			if let Source::Media { .. } = workload.source {
+				tracing::debug!(?id, ?delay, len, written = ?(at - start), "frame delivered");
+				measured.late += (delay > DEADLINE) as u64;
+				measured.delays.push(delay);
+			}
 			done += 1;
 			false
 		});
 
 		let finished = match workload.source {
 			Source::Bulk { .. } => done == total,
-			Source::Media { .. } => now >= end,
+			Source::Media { .. } => now >= drain,
 		};
 		if finished {
 			break;
@@ -230,7 +234,10 @@ fn run(workload: Workload) -> Measured {
 		let wakeups = [
 			pair.client.next_wakeup(),
 			pair.server.next_wakeup(),
-			matches!(workload.source, Source::Media { .. }).then(|| frame_at(next_frame)),
+			matches!(workload.source, Source::Media { .. }).then(|| {
+				let next = frame_at(next_frame);
+				if next < end { next } else { drain }
+			}),
 		];
 		let next = wakeups.into_iter().flatten().min().expect("the run stalled");
 		pair.time = pair.time.max(next);
@@ -247,6 +254,9 @@ fn run(workload: Workload) -> Measured {
 	measured.received = client.udp_rx.datagrams - client_before.udp_rx.datagrams;
 	measured.sent = client.udp_tx.datagrams - client_before.udp_tx.datagrams;
 	measured.ack_frequency = client.frame_tx.ack_frequency;
+	if !workload.adaptive {
+		assert_eq!(measured.ack_frequency, 0, "baseline sent ACK_FREQUENCY");
+	}
 	measured.lost = client.path.lost_packets - client_before.path.lost_packets;
 	measured.dropped = pair.to_server.bottleneck.take().map_or(0, |b| b.stats.dropped);
 	measured
@@ -254,7 +264,10 @@ fn run(workload: Workload) -> Measured {
 
 /// Connects a client that treats the server as lacking the extension from the moment it learns
 /// the server's transport parameters, before it could send an ACK_FREQUENCY
-fn connect_without_ack_frequency(pair: &mut Pair, config: client::Config) -> (ConnectionHandle, ConnectionHandle) {
+pub(super) fn connect_without_ack_frequency(
+	pair: &mut Pair,
+	config: client::Config,
+) -> (ConnectionHandle, ConnectionHandle) {
 	let client_ch = pair.begin_connect(config);
 	loop {
 		let now = pair.time;
@@ -358,11 +371,21 @@ fn video(bdps: u32) -> Workload {
 	}
 }
 
-/// Video egress whose keyframes fill the path's queue leaves Startup and draws at most half the
-/// ACKs it did, with no more late frames and its p99 within the 25 ms an ACK may now wait
+/// A viewer with ample capacity stays application-limited even during keyframes.
+fn fast_video() -> Workload {
+	Workload {
+		rate: 6_250_000,
+		buffer: Some(1_000_000),
+		..video(4)
+	}
+}
+
+/// At both rates require half as many ACKs, no extra deadline misses and p99 within
+/// one maximum ACK delay (25 ms).
 #[test]
 fn video_halves_acks() {
-	for trial in compare("video", video(4), 1..=1) {
+	for (label, workload) in [("video", video(4)), ("video 50 Mbit/s", fast_video())] {
+		let trial = &compare(label, workload, 1..=1)[0];
 		let (a, b) = (&trial.adaptive, &trial.baseline);
 		assert!(
 			a.received * 2 <= b.received,
@@ -381,21 +404,24 @@ fn video_halves_acks() {
 }
 
 /// 50 packets a second of audio over a 40 ms RTT, a packet every 20 ms, never draws more ACKs
-/// than RFC 9000's every other packet: a quarter-RTT delay of 10 ms would acknowledge each. BBR3
-/// holds so sparse a flow in Startup, which asks nothing, so a controller without one makes the
-/// request.
+/// than RFC 9000's every other packet: a quarter-RTT delay of 10 ms would acknowledge each.
 #[test]
 fn sparse_audio_never_doubles_acks() {
-	let workload = Workload {
-		source: Source::AUDIO,
-		buffer: None,
-		congestion: Congestion::Unlimited,
-		..video(1)
-	};
-	for trial in compare("audio", workload, 1..=1) {
-		let (a, b) = (&trial.adaptive, &trial.baseline);
-		assert!(a.ack_frequency > 0, "no ACK_FREQUENCY was sent");
-		assert!(a.acks <= b.acks, "{} ACKs, {} before", a.acks, b.acks);
+	for congestion in [Congestion::Bbr, Congestion::Unlimited] {
+		let workload = Workload {
+			source: Source::AUDIO,
+			buffer: None,
+			congestion,
+			..video(1)
+		};
+		for trial in compare("audio", workload, 1..=1) {
+			let (a, b) = (&trial.adaptive, &trial.baseline);
+			assert!(a.ack_frequency > 0, "no ACK_FREQUENCY was sent");
+			assert!(a.acks <= b.acks, "{} ACKs, {} before", a.acks, b.acks);
+			assert_eq!(a.delays, b.delays);
+			assert_eq!(a.late, 0);
+			assert_eq!(b.late, 0);
+		}
 	}
 }
 
@@ -430,14 +456,7 @@ fn bulk_keeps_its_rate() {
 #[ignore = "nightly: just rs quic-sim"]
 fn sweep() {
 	const SEEDS: ops::RangeInclusive<u64> = 1..=5;
-	// A path far faster than the media, as most of a relay's viewers have, where it stays
-	// application-limited
-	let fast = Workload {
-		rate: 6_250_000,
-		buffer: Some(1_000_000),
-		..video(1)
-	};
-	compare("video 50 Mbit/s", fast, SEEDS);
+	compare("video 50 Mbit/s", fast_video(), SEEDS);
 	// Keyframes larger than the queue, so each loses packets
 	let bursty = Workload {
 		source: Source::Media {
@@ -474,7 +493,7 @@ fn sweep() {
 		congestion: Congestion::Unlimited,
 		..audio
 	};
-	compare("audio without Startup", audio, SEEDS);
+	compare("audio unlimited", audio, SEEDS);
 }
 
 /// One run of a 4-BDP workload, for Callgrind to count each side of the comparison:

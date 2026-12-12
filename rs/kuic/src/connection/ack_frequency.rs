@@ -108,15 +108,10 @@ impl AckFrequencyState {
 	/// What to ask of the peer now, given the path the frame leaves on, or `None` to leave it on
 	/// RFC 9000's defaults
 	///
-	/// An explicit `config` asks for its own thresholds. Otherwise the request adapts once the
-	/// path's controller leaves its initial Startup, so bandwidth and RTT discovery keep RFC 9000's
-	/// ACK every other packet: about four ACKs per congestion window (draft-ietf-quic-ack-frequency-14
-	/// section 8), from 2 to [`MAX_THRESHOLD`] packets. It never asks for 1 then, which quicly,
-	/// following draft-00, reads as every packet, doubling its ACK rate: a window too small for 2
-	/// leaves the peer as it is, and one that shrinks after raising it asks for 2. Only a fresh
-	/// controller in Startup, after a migration, asks for 1 again, so the new path's discovery
-	/// gets dense feedback. The Reordering Threshold follows the path's packet threshold, so the
-	/// ACK a gap elicits arrives when loss detection can act on it.
+	/// Unless a test pins the request, target roughly four ACKs per congestion window
+	/// (draft-ietf-quic-ack-frequency-14 section 8). A small window keeps the peer's default
+	/// until the first request, then targets 2. A threshold of 1 would make quicly ACK every
+	/// packet. Match the path's packet threshold so a gap elicits feedback at loss detection.
 	pub(super) fn request(
 		&self,
 		path: &PathData,
@@ -136,14 +131,9 @@ impl AckFrequencyState {
 				},
 			});
 		}
-		let requested = self.requested.map(|requested| requested.ack_eliciting_threshold);
-		let ack_eliciting_threshold = if !path.left_startup && path.congestion.in_startup() {
-			requested.map(|_| 1)?
-		} else {
-			match path.congestion.window() / (4 * u64::from(path.mtud.current_mtu())) {
-				packets @ 2.. => packets.min(MAX_THRESHOLD),
-				_ => requested?.clamp(1, 2),
-			}
+		let ack_eliciting_threshold = match path.congestion.window() / (4 * u64::from(path.mtud.current_mtu())) {
+			packets @ 2.. => packets.min(MAX_THRESHOLD),
+			_ => self.requested.map(|_| 2)?,
 		};
 		Some(Request {
 			ack_eliciting_threshold,
@@ -155,7 +145,7 @@ impl AckFrequencyState {
 	/// Whether to send the peer a new [`Self::request`]
 	///
 	/// An adaptive request changes with hysteresis, so the peer is not sent a frame every round
-	/// trip: the threshold must move by 2 (or to or from 1), or the delay by more than
+	/// trip: the threshold must move by 2, or the delay by more than
 	/// [`MAX_DELAY_ERROR`]. Any change of the Reordering Threshold is sent.
 	pub(super) fn should_send_ack_frequency(
 		&self,
@@ -172,7 +162,7 @@ impl AckFrequencyState {
 		let (from, to) = (current.ack_eliciting_threshold, desired.ack_eliciting_threshold);
 		let error = (desired.max_ack_delay.as_secs_f32() / current.max_ack_delay.as_secs_f32()) - 1.0;
 		desired.reordering_threshold != current.reordering_threshold
-			|| (from != to && (from.min(to) < 2 || from.abs_diff(to) >= 2))
+			|| from.abs_diff(to) >= 2
 			|| error.abs() > MAX_DELAY_ERROR
 	}
 

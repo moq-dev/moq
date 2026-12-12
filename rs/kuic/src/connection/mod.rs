@@ -2082,7 +2082,7 @@ impl<R: Route> Conn<R> {
 		ack: frame::Ack,
 	) -> Result<(), TransportError> {
 		self.process_ack(now, path, space, ack)?;
-		// An ACK moves what the request derives from: the path's RTT, window, Startup, and
+		// An ACK moves what the request derives from: the path's RTT, window, and
 		// reordering threshold
 		self.check_ack_frequency(path);
 		Ok(())
@@ -2375,9 +2375,6 @@ impl<R: Route> Conn<R> {
 	/// than on every transmit.
 	fn check_ack_frequency(&mut self, path: R::Path) {
 		if self.highest_space == SpaceId::Data && self.peer_supports_ack_frequency() {
-			// Each change to the controller's state ends in a check, so this sees any exit
-			let data = &mut self.paths[path].data;
-			data.left_startup |= !data.congestion.in_startup();
 			// A lost frame already queued its retransmission, which this must not clear
 			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
 				&self.paths[path].data,
@@ -4261,7 +4258,7 @@ impl<R: Route> Conn<R> {
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
 		let prev = mem::replace(&mut p.data, data);
-		// The new 4-tuple's controller may have reset to Startup
+		// The new path may have a different window or reordering threshold
 		self.check_ack_frequency(path);
 		prev
 	}

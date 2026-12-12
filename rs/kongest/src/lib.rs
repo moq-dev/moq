@@ -117,17 +117,6 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
-    /// Whether the controller is in Startup (or slow start), still discovering the path's
-    /// bandwidth and RTT
-    ///
-    /// A controller may return there later, as BBR3 does after a spurious-loss undo or ProbeRTT.
-    /// Defaults to `false` for a controller with no such phase. `kuic` asks its peer for sparser
-    /// ACKs once this first reads `false`, so a controller that needs an ACK every other packet
-    /// throughout reports `true`.
-    fn in_startup(&self) -> bool {
-        false
-    }
-
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 

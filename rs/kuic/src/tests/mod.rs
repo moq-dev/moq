@@ -7461,11 +7461,6 @@ impl Controller for PacketRecorder {
 
 	fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
-	/// Keeps the peer acknowledging every other packet, as the tests counting ACKs expect
-	fn in_startup(&self) -> bool {
-		true
-	}
-
 	fn window(&self) -> u64 {
 		self.window
 	}
@@ -7604,6 +7599,8 @@ fn congestion_callbacks_resolve_each_packet_once() {
 fn recorded_pair(factory: PacketRecorderFactory) -> (Pair, ConnectionHandle, PacketLog) {
 	let factory = Arc::new(factory);
 	let transport = transport::Config {
+		// These tests count ACKs at the default every-other-packet cadence.
+		ack_frequency: Some(Default::default()),
 		congestion: factory.clone(),
 		..transport::Config::default()
 	};

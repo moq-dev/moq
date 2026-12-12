@@ -168,21 +168,21 @@ The many-path route's cost is counted by the `*_negotiated` bench rows, which `j
 ### ACK frequency
 
 The extension follows [draft-ietf-quic-ack-frequency-14](https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-14.html), with the codepoints draft-07 assigned: the `min_ack_delay` transport parameter (`0xff04de1b`, always advertised as 1 ms), `ACK_FREQUENCY` (`0xaf`), and `IMMEDIATE_ACK` (`0x1f`).
-kuic advertises support for peer `ACK_FREQUENCY` requests and honors them, and asks a peer that advertises `min_ack_delay` to acknowledge less often once a path's congestion controller first leaves Startup (`kongest::Controller::in_startup`), and keeps adapting if it later returns there; before then it sends no request, so bandwidth and RTT discovery keep RFC 9000's ACK every other packet. The request follows section 8's guidance and QUICHE's and mvfst's practice:
+kuic honors incoming requests. As a sender it adapts from the first ACK with 1-RTT keys available, including during Startup. This reaches application-limited senders such as a relay streaming to a viewer on a fast link, where BBR3 may stay in Startup indefinitely. A peer that omits `min_ack_delay` gets no request.
 
-- **Ack-Eliciting Threshold**: about four ACKs per congestion window, `cwnd / (4 * MTU)` packets, from 2 to 10. A window too small for 2 sends no request, and one that shrinks after a raise asks for 2, so a quicly peer (below) never doubles its ACK rate. Only a migration to a new address, whose fresh controller starts over in Startup while the peer still holds the old path's threshold in the shared packet number space, asks for 1 again, until that controller leaves Startup.
-- **Requested Max Ack Delay**: a quarter RTT, never below 25 ms, so a 50 packet/s audio flow over a 40 ms RTT still draws one ACK per two packets instead of one per packet, nor above the peer's own `max_ack_delay`, so a peer advertising less keeps its bound, then raised to the peer's `min_ack_delay` (quicly's is 25 ms).
-- **Reordering Threshold**: the path's packet threshold, 3 until a late ACK shows the path reorders further, so the ACK a gap elicits arrives when loss detection can act on it. Any change sends a new request, including a migration back to a path with a lower threshold.
-- **Hysteresis**: a new request goes out when the threshold moves by 2 or more packets (or to or from 1), the delay by more than 25%, or the Reordering Threshold at all, so a cruising flow does not send one every round trip. BBR3's offload budget hears each request (`Controller::on_ack_frequency_update`).
+- **Ack-Eliciting Threshold** follows the congestion window. Divide the window in bytes by four times the path MTU, round down and cap at 10. Below 2, leave the peer on its default until the first request, then target 2. A new address with a fresh ten-packet window therefore targets 2, even if the previous path asked for 10. Port rebinding preserves the window.
+- **Requested Max Ack Delay** starts at a quarter RTT with a 25 ms floor, then respects the peer's advertised maximum and minimum. At a 40 ms RTT with the usual 25 ms maximum, a sparse audio stream sending one packet every 20 ms still gets one ACK per pair.
+- **Reordering Threshold** follows the path's loss detection packet threshold. It starts at 3 and grows when a late ACK reveals deeper reordering. A path change can lower it again.
+- **Updates** go out when the target packet threshold moves by at least two packets, the delay changes by more than 25%, or the reordering threshold changes at all. BBR3 uses each request to update its offload budget.
 
 Internal tests can pin a fixed request instead (`transport::Config::ack_frequency`); its Requested Max Ack Delay is capped at the greater of the RTT and 25 ms, then raised to the peer's `min_ack_delay`, and a nonzero Reordering Threshold rises with the path's packet threshold.
 
 The Ack-Eliciting Threshold counts the packets a receiver may hold without acknowledging them. Section 4: "A receiving endpoint SHOULD send at least one ACK frame after receiving more than this many ack-eliciting packets. \[...] By default, an endpoint sends an ACK frame for every other ack-eliciting packet, as specified in Section 13.2.2 of \[QUIC-TRANSPORT], which corresponds to a value of 1."
-Drafts 01 to 14 agree. The sender's default threshold is 1, and the receiver acknowledges a threshold T after T + 1 packets.
+Drafts 01 to 14 agree. Before a request, the receiver uses threshold 1. For threshold T it acknowledges after T + 1 packets unless another trigger fires first.
 [Draft-00](https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-00.html) section 4 counted the packets that trigger the ACK instead: "A value of 1 will result in an acknowledgement being sent for every ack-eliciting packet received. A value of 0 is invalid."
 Draft-00 also had its own `min_ack_delay` codepoint (`0xff02de1a`), so a draft-00 peer never negotiates the extension with us, but quicly keeps that meaning, as its packet tolerance, under draft-07's codepoints:
 
-- A threshold of 1 reads to quicly as "ACK every packet", doubling its ACK rate over its own default of 2, so the adaptive sender asks for 1 only after a migration, until the new path's controller leaves Startup, and fixed test requests that send it double quicly's ACKs.
+- A threshold of 1 reads to quicly as "ACK every packet", doubling its ACK rate over its own default of 2, so every adaptive request uses at least 2, including after migration.
 - We acknowledge a tolerance T from quicly after T + 1 packets, one more than it asks for.
 
 The receiver departs from section 6.2 twice, left for a later change:
