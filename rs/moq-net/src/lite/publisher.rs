@@ -2158,8 +2158,7 @@ enum TrackInfoServe {
 	/// The stream track's query, its Lite-05/06 fallback, and once answered, the name's
 	/// datagram track held for the SUBSCRIBE alongside.
 	Track(track::Resolving, Option<Box<Legacy>>, Option<DatagramHold>),
-	/// Lite-05/06: a name no stream track has, answered for its datagram track. Counted as a
-	/// lookup, so the SUBSCRIBE alongside is the name's only subscription.
+	/// Lite-05/06: a name no stream track has, answered for its datagram track.
 	Datagrams(datagram::Consumer),
 	/// Answered from the datagram track, which stays asked for while held for the SUBSCRIBE
 	/// alongside.
@@ -2205,7 +2204,7 @@ impl Request for TrackInfoServe {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
 		match broadcast.track(track) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
-			Err(err) => Ok(Self::Datagrams(Legacy::datagrams(legacy, err)?.held_for_lookup())),
+			Err(err) => Ok(Self::Datagrams(Legacy::datagrams(legacy, err)?)),
 		}
 	}
 
@@ -2222,13 +2221,11 @@ impl Request for TrackInfoServe {
 		let ietf = ready!(shared.peer_setup.poll_ietf(waiter));
 		if let Self::Track(querying, legacy, _) = self {
 			match querying.poll_ok(waiter) {
-				Poll::Ready(Err(err)) => {
-					*self = Self::Datagrams(Legacy::datagrams(legacy.take(), err)?.held_for_lookup())
-				}
+				Poll::Ready(Err(err)) => *self = Self::Datagrams(Legacy::datagrams(legacy.take(), err)?),
 				Poll::Ready(Ok(_)) => {}
 				Poll::Pending => {
 					if let Poll::Ready(consumer) = Legacy::poll_datagrams(legacy, waiter) {
-						*self = Self::Datagrams(consumer.held_for_lookup());
+						*self = Self::Datagrams(consumer);
 					}
 				}
 			}
@@ -2708,7 +2705,8 @@ struct Legacy {
 	broadcast: crate::broadcast::Consumer,
 	name: String,
 	/// The name's datagram track, asked for beside the stream track: `None` until asked, as
-	/// a relayed broadcast's stays, and `Some(None)` once a handler refused it.
+	/// a relayed broadcast's stays, and `Some(None)` once a handler refused it. Held as a
+	/// lookup, so it counts no subscription until a SUBSCRIBE sets its priority.
 	datagrams: Option<Option<datagram::Consumer>>,
 	/// A SUBSCRIBE's: the holds its datagram track is read from (see [`HeldDatagrams`]).
 	held: Option<HeldDatagrams>,
@@ -2773,7 +2771,7 @@ impl Legacy {
 			let Ok(consumer) = this.broadcast.datagrams(&this.name) else {
 				return Poll::Pending;
 			};
-			this.datagrams = Some(Some(consumer));
+			this.datagrams = Some(Some(consumer.held_for_lookup()));
 		}
 		let asked = this.datagrams.as_mut().expect("asked above");
 		let Some(consumer) = asked else {
@@ -2803,7 +2801,11 @@ impl Legacy {
 		}
 		let asked = match legacy.datagrams.take() {
 			Some(asked) => asked,
-			None => legacy.broadcast.datagrams(&legacy.name).ok(),
+			None => legacy
+				.broadcast
+				.datagrams(&legacy.name)
+				.ok()
+				.map(datagram::Consumer::held_for_lookup),
 		};
 		Ok(legacy.adopt(asked.ok_or(err)?))
 	}

@@ -1185,6 +1185,10 @@ pub struct TrackTraffic {
 	/// Open subscriptions to the track: stream subscriptions, and datagram readers that add
 	/// demand. Metadata-only subscriptions and fetches count none. Zero while the session
 	/// holds the track only to fetch from it or to finish a delivery.
+	///
+	/// A moq-transport or lite-05/06 subscription carries a name's datagrams beside its stream
+	/// track, adding demand for a local datagram track but not for a relayed one, so the same
+	/// subscription counts two at the publishing origin and one at a relay.
 	pub subscriptions: u64,
 	/// Cumulative payload bytes, of groups and datagrams alike.
 	pub bytes: u64,

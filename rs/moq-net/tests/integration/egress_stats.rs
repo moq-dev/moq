@@ -429,48 +429,46 @@ async fn each_session_reports_the_tracks_it_carries() {
 /// alone, which the session lets go of once delivered, and lite-06 can't fetch by key.
 #[kio::test]
 async fn a_fetch_lists_its_track_without_a_subscription() {
-	{
-		let version = "moq-lite-07";
-		let publisher = produce_origin(1);
-		let downstream = produce_origin(2);
-		let registry = stats::Registry::new(Default::default());
-		let session = registry
-			.tier(stats::Tier::default())
-			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
-		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
-		options.client_subscribe = Some(downstream.clone());
-		options.server_publish = Some(publisher.consume().with_hidden(true));
-		options.server_stats = session.clone();
-		let _pair = connect_mock(options).await;
+	let version = "moq-lite-07";
+	let publisher = produce_origin(1);
+	let downstream = produce_origin(2);
+	let registry = stats::Registry::new(Default::default());
+	let session = registry
+		.tier(stats::Tier::default())
+		.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+	let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+	options.client_subscribe = Some(downstream.clone());
+	options.server_publish = Some(publisher.consume().with_hidden(true));
+	options.server_stats = session.clone();
+	let _pair = connect_mock(options).await;
 
-		let broadcast = publisher
-			.route("room", moq_net::origin::RouteOptions::hidden())
-			.unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track("data", Info::default().with_timescale(Timescale::MILLI))
-			.unwrap();
-		broadcast.announce().unwrap();
-		let _open = track
-			.append_group(Frame::new(Timestamp::ZERO, vec![b'x'; FRAME]))
-			.unwrap();
+	let broadcast = publisher
+		.route("room", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let track = broadcast
+		.broadcast()
+		.create_track("data", Info::default().with_timescale(Timescale::MILLI))
+		.unwrap();
+	broadcast.announce().unwrap();
+	let _open = track
+		.append_group(Frame::new(Timestamp::ZERO, vec![b'x'; FRAME]))
+		.unwrap();
 
-		let remote = kio::clock::timeout(TIMEOUT, downstream.consume().follow("room", None).unwrap().available())
-			.await
-			.expect("resolve timeout")
-			.expect("broadcast resolves")
-			.unwrap();
-		let fetching = remote.track("data").unwrap().fetch_group(0, None);
-		let mut group = kio::clock::timeout(TIMEOUT, fetching)
-			.await
-			.expect("fetch timeout")
-			.unwrap_or_else(|err| panic!("{version}: group 0: {err}"));
-		assert!(group.read_frame().await.unwrap().is_some(), "{version}");
+	let remote = kio::clock::timeout(TIMEOUT, downstream.consume().follow("room", None).unwrap().available())
+		.await
+		.expect("resolve timeout")
+		.expect("broadcast resolves")
+		.unwrap();
+	let fetching = remote.track("data").unwrap().fetch_group(0, None);
+	let mut group = kio::clock::timeout(TIMEOUT, fetching)
+		.await
+		.expect("fetch timeout")
+		.unwrap_or_else(|err| panic!("{version}: group 0: {err}"));
+	assert!(group.read_frame().await.unwrap().is_some(), "{version}");
 
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		let expected = (0, FRAME as u64, 1, 1, 0);
-		assert_eq!(egress(&session, "data"), Some(expected), "{version}");
-	}
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let expected = (0, FRAME as u64, 1, 1, 0);
+	assert_eq!(egress(&session, "data"), Some(expected), "{version}");
 }
 
 /// A peer's datagram track lists under its name with the datagrams sent on it, its reader
