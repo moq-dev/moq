@@ -3,13 +3,13 @@
 [page] https://draft-14.cloudflare.mediaoverquic.com:443 connected via WebTransport
 [page] https://draft-14.cloudflare.mediaoverquic.com:443 negotiated ALPN: (none)
 [page] connection failed, not retrying: Wr: unexpected end of stream
-    at #l (http://localhost:43033/assets/index-DyXZtlGF.js:1:42039)
-    at async Ur.decode (http://localhost:43033/assets/index-DyXZtlGF.js:1:42675)
-    at async e0 (http://localhost:43033/assets/index-DyXZtlGF.js:1:346491)
-    at async e.decode (http://localhost:43033/assets/index-DyXZtlGF.js:1:347236)
-    at async x6 (http://localhost:43033/assets/index-DyXZtlGF.js:1:532182)
-    at async b6 (http://localhost:43033/assets/index-DyXZtlGF.js:1:531092)
-    at async v6 (http://localhost:43033/assets/index-DyXZtlGF.js:1:529943)
-    at async h6 (http://localhost:43033/assets/index-DyXZtlGF.js:1:527918)
-    at async http://localhost:43033/assets/index-DyXZtlGF.js:1:628327
-decoded 0 frames from smoke-js-web-4344-17670.hang (vite)
+    at #l (http://localhost:45175/assets/index-DZqcu1Fe.js:1:42039)
+    at async Ur.decode (http://localhost:45175/assets/index-DZqcu1Fe.js:1:42675)
+    at async t0 (http://localhost:45175/assets/index-DZqcu1Fe.js:1:346607)
+    at async e.decode (http://localhost:45175/assets/index-DZqcu1Fe.js:1:347352)
+    at async S6 (http://localhost:45175/assets/index-DZqcu1Fe.js:1:532555)
+    at async x6 (http://localhost:45175/assets/index-DZqcu1Fe.js:1:531465)
+    at async y6 (http://localhost:45175/assets/index-DZqcu1Fe.js:1:530316)
+    at async g6 (http://localhost:45175/assets/index-DZqcu1Fe.js:1:528291)
+    at async http://localhost:45175/assets/index-DZqcu1Fe.js:1:629577
+decoded 0 frames from smoke-js-web-4342-3773.hang (vite)

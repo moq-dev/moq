@@ -5,8 +5,9 @@
 [page] https://moq-ng.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[0x4=4096, 0x8=16] bytes=[0x7:29B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4344-9672.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4344-9672.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4344-9672.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4344-9672.hang track=catalog.json
-decoded 0 frames from smoke-js-web-4344-9672.hang (vite)
+[page] announced: broadcast=smoke-js-web-4342-759.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4342-759.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4342-759.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4342-759.hang track=catalog.json
+[page] dropping a group with no head: alias=0 group=487 start=1
+decoded 0 frames from smoke-js-web-4342-759.hang (vite)
