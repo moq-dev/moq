@@ -5478,7 +5478,7 @@ mod tests {
 			buffer.poll_min_timestamp(&waiter, &FailingDecode, false),
 			Poll::Ready(Some(ts(0)))
 		);
-		moq_net::fuzz::evict(group);
+		group.evict();
 
 		let _ = buffer.look_all(&waiter, &FailingDecode);
 		assert!(
@@ -5989,8 +5989,8 @@ mod tests {
 		let first = consumer.read_frame().await.unwrap().unwrap();
 		assert_eq!(first.timestamp, ts(0));
 
-		// Expiry aborts the finished group while the reader is still inside it.
-		moq_net::fuzz::evict(group0);
+		// Eviction aborts the finished group while the reader is still inside it.
+		group0.evict();
 
 		let rest = read_all(&mut consumer).await.unwrap();
 		assert_eq!(rest.len(), 2, "expected the held frame then group 1, got {rest:?}");

@@ -33,7 +33,8 @@ fuzz = ["async", "kio/sim", "kixel-net/fuzz"]
 _relay = []
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
-# peer without MoQ Solicit. Meant for dev-dependencies. Off by default and left out of docs.rs.
+# peer without MoQ Solicit, and `group::Finished::evict`, which evicts a group as the cache
+# pool does. Meant for dev-dependencies. Off by default and left out of docs.rs.
 test-support = ["kixel-net/test-support"]
 
 [dependencies]
@@ -155,11 +156,12 @@ name = "ranges"
 harness = false
 required-features = ["fuzz"]
 
-# Receives frames through the private session reader via the `fuzz` module.
+# Receives frames through the private session reader via the `fuzz` module, and evicts them
+# through `test-support`.
 [[bench]]
 name = "backing"
 harness = false
-required-features = ["fuzz"]
+required-features = ["fuzz", "test-support"]
 
 [[bench]]
 name = "group"
