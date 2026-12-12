@@ -22,7 +22,7 @@ earlier version. Until moq.dev's go-import tag says `mod https://go.moq.dev`,
 the release job reads that tag (`sh/go/ffi-origin.sh`) and keeps publishing
 to the git mirror, so releases keep working while the maintainer bootstraps.
 
-Once the mirror is archived, delete the transition:
+Remove the remaining mirror support from the release tooling:
 
 - `sh/go/publish-ffi-mirror.sh`, `sh/go/ffi-origin.sh`, and their
   `publish-ffi-mirror` and `ffi-origin` recipes in `go/justfile`.
@@ -62,15 +62,13 @@ reproduces the hash sum.golang.org pinned for it.
 
 Cleared 2026-11-29 (/quest-run): moq-dev/moq#9844 is on `release`, and
 `https://go.moq.dev/moq.dev/moq-ffi/@v/list` lists v0.4.28, the mirror's
-newest tag. Only the next `moq-ffi` release through go.moq.dev and the
-mirror's archive remain.
+newest tag.
 
-## Waiting
-
-- Maintainer (action): once a `moq-ffi` release publishes through go.moq.dev
-  (its `Publish to go.moq.dev` step succeeds), archive the
-  moq-dev/moq-go-ffi mirror with `gh repo archive moq-dev/moq-go-ffi --yes`. Done when
-  `gh api repos/moq-dev/moq-go-ffi --jq .archived` prints `true`.
+Decided 2026-12-11 (maintainer, /quest-run): archive the
+[Go FFI mirror](https://github.com/moq-dev/moq-go-ffi) after
+[v0.22.3 published to go.moq.dev](https://github.com/moq-dev/moq/actions/runs/48706713441/job/149760862970).
+The proxy lists v0.22.3 and `gh api repos/moq-dev/moq-go-ffi --jq .archived`
+returned `true`.
 
 ## Related
 
