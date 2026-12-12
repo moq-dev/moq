@@ -585,7 +585,8 @@ pub struct Import<'a> {
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
-	/// A caller whose encryption does not match is refused during the handshake.
+	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
+	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
 	pub passphrase: Option<Passphrase>,
 }
 
@@ -626,7 +627,8 @@ pub struct Export<'a> {
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
-	/// A caller whose encryption does not match is refused during the handshake.
+	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
+	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
 	pub passphrase: Option<Passphrase>,
 }
 
