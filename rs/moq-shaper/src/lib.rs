@@ -1603,31 +1603,66 @@ mod tests {
 		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the restored path lost datagrams");
 	}
 
-	#[tokio::test(start_paused = true)]
+	/// On the host clock: no profile timer needs stepping, and a paused clock would race the
+	/// echoes on real sockets, so each delivery is awaited rather than given up on.
+	#[tokio::test]
 	async fn a_held_direction_delivers_in_order_on_release() {
+		kio::clock::host_time(); // real sockets
+		const TIMEOUT: Duration = Duration::from_secs(10);
+		// Long past an unheld datagram's loopback hop, so a leak shows within it.
+		const QUIET: Duration = Duration::from_millis(50);
+
+		/// The next `count` numbered datagrams.
+		async fn receive(client: &UdpSocket, count: u32) -> Vec<u32> {
+			let mut got = Vec::new();
+			let mut buf = [0u8; 4];
+			for _ in 0..count {
+				kio::clock::timeout(TIMEOUT, client.recv(&mut buf))
+					.await
+					.expect("an echo timed out")
+					.unwrap();
+				got.push(u32::from_be_bytes(buf));
+			}
+			got
+		}
+
+		/// Anything that arrives within [`QUIET`].
+		async fn leaked(client: &UdpSocket) -> Option<u32> {
+			let mut buf = [0u8; 4];
+			let leaked = kio::clock::timeout(QUIET, client.recv(&mut buf)).await.ok()?;
+			leaked.unwrap();
+			Some(u32::from_be_bytes(buf))
+		}
+
 		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
 		let hold = shaper.hold(ingress::Direction::Down);
-		let got = round_trip(&client, 10).await;
-		assert!(got.is_empty(), "a held direction delivered {got:?}");
-		let stats = shaper.stats();
-		assert_eq!(
-			(stats.up.packets, stats.down.packets),
-			(10, 10),
-			"a hold still treats what arrives: {stats}"
-		);
+		for i in 0..10u32 {
+			client.send(&i.to_be_bytes()).await.unwrap();
+		}
+		let treated = kio::clock::timeout(TIMEOUT, async {
+			while !matches!(shaper.stats(), Stats { up, down, .. } if (up.packets, down.packets) == (10, 10)) {
+				kio::clock::sleep(Duration::from_millis(1)).await;
+			}
+		})
+		.await;
+		assert!(treated.is_ok(), "a hold still treats what arrives: {}", shaper.stats());
+		assert_eq!(leaked(&client).await, None, "a held direction delivered");
 
 		// A second hold keeps the direction held past the first's release.
 		let again = shaper.hold(ingress::Direction::Down);
 		drop(hold);
-		assert!(round_trip(&client, 0).await.is_empty(), "released under a second hold");
+		assert_eq!(leaked(&client).await, None, "released under a second hold");
 		drop(again);
-		let got = round_trip(&client, 0).await;
 		assert_eq!(
-			got,
+			receive(&client, 10).await,
 			(0..10).collect::<Vec<_>>(),
 			"the release lost or reordered datagrams"
 		);
-		assert_eq!(round_trip(&client, 5).await, (0..5).collect::<Vec<_>>());
+		for i in 0..5u32 {
+			client.send(&i.to_be_bytes()).await.unwrap();
+		}
+		assert_eq!(receive(&client, 5).await, (0..5).collect::<Vec<_>>());
+		assert_eq!(leaked(&client).await, None, "the release duplicated datagrams");
 	}
 
 	#[tokio::test(start_paused = true)]

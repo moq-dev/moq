@@ -1226,6 +1226,27 @@ fn a_track_lists_while_its_session_holds_and_uses_it() {
 	assert_eq!(ctx.track(&path, "data").unwrap().egress.bytes, 0);
 }
 
+/// A track stays listed after its last subscription closes while the session still holds it,
+/// as to fetch from it or to finish a delivery, even before anything was sent.
+#[test]
+fn a_once_subscribed_track_lists_while_held_with_nothing_sent() {
+	let stats = tracked_stats();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let scope = ctx.egress(path.clone()).track("data");
+	drop(scope.subscribe());
+	assert_eq!(
+		ctx.track(&path, "data").map(|entry| entry.egress),
+		Some(TrackTraffic::default()),
+		"subscribed once, and still held"
+	);
+	assert_eq!(ctx.tracks().len(), 1);
+	drop(scope);
+	assert!(ctx.tracks().is_empty());
+}
+
 #[test]
 fn stream_and_datagram_readers_of_a_name_share_one_entry() {
 	let stats = tracked_stats();

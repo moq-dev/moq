@@ -71,6 +71,7 @@ async fn next_frame(group: &mut moq_net::group::Consumer) -> Frame {
 }
 
 async fn counts_acknowledged_payload(version: &str) {
+	kio::clock::host_time(); // real QUIC sockets
 	let _ = rind_rustls::default_provider().install_default();
 	let version: moq_net::Version = version.parse().expect("version");
 

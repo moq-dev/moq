@@ -1977,6 +1977,9 @@ struct Carried {
 	tracks: Weak<Tracks>,
 	key: TrackKey,
 	subscriptions: AtomicU64,
+	/// Whether any subscription ever opened, which lists the track even after the last one
+	/// closes with nothing sent.
+	subscribed: AtomicBool,
 	bytes: AtomicU64,
 	frames: AtomicU64,
 	groups: AtomicU64,
@@ -1984,8 +1987,8 @@ struct Carried {
 }
 
 impl Carried {
-	/// Its entry, or `None` while nothing was subscribed or sent on it, such as for a track
-	/// a peer only asked about.
+	/// Its entry, or `None` while nothing was ever subscribed or sent on it, such as for a
+	/// track a peer only asked about.
 	fn entry(&self) -> Option<TrackEntry> {
 		let egress = TrackTraffic {
 			subscriptions: self.subscriptions.load(Ordering::Relaxed),
@@ -1994,7 +1997,8 @@ impl Carried {
 			groups: self.groups.load(Ordering::Relaxed),
 			datagrams: self.datagrams.load(Ordering::Relaxed),
 		};
-		(egress != TrackTraffic::default()).then(|| TrackEntry {
+		let used = self.subscribed.load(Ordering::Relaxed) || egress != TrackTraffic::default();
+		used.then(|| TrackEntry {
 			path: self.key.path.clone(),
 			name: self.key.name.clone(),
 			egress,
@@ -2319,6 +2323,7 @@ impl SessionInner {
 				tracks: Arc::downgrade(tracks),
 				key: key.clone(),
 				subscriptions: AtomicU64::new(0),
+				subscribed: AtomicBool::new(false),
 				bytes: AtomicU64::new(0),
 				frames: AtomicU64::new(0),
 				groups: AtomicU64::new(0),
@@ -3020,6 +3025,7 @@ impl Reading {
 		let account = account.filter(|account| account.track.is_some()).cloned();
 		if let Some(track) = account.as_ref().and_then(|account| account.track.as_ref()) {
 			track.subscriptions.fetch_add(1, Ordering::Relaxed);
+			track.subscribed.store(true, Ordering::Relaxed);
 		}
 		Self(account)
 	}
