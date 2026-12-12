@@ -1,4 +1,4 @@
-/** Run with bun js/net/bench/watches.ts. Median of five fresh sessions after warmup. */
+/** Run with just js bench watches. Median of five fresh sessions after warmup. */
 import { chromium } from "playwright";
 import { ALPN_07 } from "../src/lite/version.ts";
 import type { Case, Measure } from "./watches-browser.ts";
@@ -21,7 +21,7 @@ try {
 	await page.addScriptTag({ content: await build.outputs[0].text() });
 	const run = (config: Case) =>
 		page.evaluate((config) => (globalThis as unknown as { measure: Measure }).measure(config), config);
-	console.log("protocol,shape,prefixes,readers_per_prefix,stream_bytes,simulated_40ms_rtt_ms,settle_ms");
+	console.log("protocol,shape,prefixes,readers_per_prefix,size_bytes,simulated_40ms_rtt_ms,settle_ms");
 	for (const prefixes of [1, 64, 1024]) {
 		for (const shape of ["empty", "live", "parent"] as const) {
 			for (const readers of shape === "empty" ? [1, 8, 32] : [1]) {

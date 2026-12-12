@@ -1,8 +1,8 @@
 //! One origin's router, shared by the sessions on that origin.
 //!
-//! A lite-07 session has one neighbour key for both directions. In lite-08
-//! each independent watch has a key. Keys on the same session share a tag
-//! so a claim never travels back over the session that supplied it.
+//! A lite-07 session has one neighbour key for both directions. A caller
+//! using independent streams can register each under its own key. Keys on
+//! the same session share a tag so a claim never travels back to its source.
 //! Dropping a [`Stream`] removes its key and any send-only mounts
 //! ([`Stream::mount`]) answering part of that watch.
 //!
