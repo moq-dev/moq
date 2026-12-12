@@ -119,7 +119,9 @@ compare() {
 # A feature whose name starts with `_` is private, as cargo-semver-checks' own
 # feature heuristic has it, so a crate whose current or released version defines
 # one is documented again alone on both sides without it: in the shared builds, a
-# dependent that enables it would unify it in.
+# dependent that enables it would unify it in. A released feature `X` that the current
+# crate has made private as `_X` is left off the baseline too, so the hooks it gated
+# don't read as removed.
 rust() {
     local name kinds lib id path index version features status log target private public dir result other
     local crates=() libs=() versions=() ids=() current=() baseline=()
@@ -135,7 +137,7 @@ rust() {
     local packages
     packages=$(cargo metadata --locked --no-deps --format-version 1 |
         jq -r '.packages[] | select(.publish != []) |
-            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \(any(.features | keys[]; startswith("_"))) [\([.features | keys[] | select(startswith("_") | not)] | join(","))] \(.id)"')
+            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) [\([.features | keys[] | select(startswith("_") | not)] | join(","))] \(.id)"')
     while read -r name kinds lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
         [[ ",$kinds," == *,lib,* || ",$kinds," == *,rlib,* ]] || continue
@@ -163,15 +165,11 @@ rust() {
         # The highest release that is neither yanked nor a pre-release, and its features.
         version=$(jq -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
-        features=$(jq -cs --arg v "$version" '.[] | select(.vers == $v) | (.features // {}) + (.features2 // {}) | keys' "$index")
-        # Temporary: moq-mux 0.22.0's `fuzz` reads files its tarball lacks, so that baseline can't
-        # build with it (moq-dev/moq#10897). Delete once moq-mux 0.22.1 is published.
-        if [[ $name == moq-mux && $version == 0.22.0 ]]; then
-            features=$(jq -c 'map(select(. != "fuzz"))' <<<"$features")
-        fi
+        features=$(jq -cs --arg v "$version" --argjson private "$private" '.[] | select(.vers == $v)
+            | (.features // {}) + (.features2 // {}) | keys | map(select(("_" + .) as $p | $private | index([$p]) | not))' "$index")
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
         # Either side's, so deleting a crate's last private feature still diffs it alone.
-        if [[ $private == true || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
+        if [[ $private != "[]" || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
             # The brackets keep an empty list one field wide.
             public=${public#[}
             isolated[${#crates[@]}]=${public%]}
