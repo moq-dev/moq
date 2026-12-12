@@ -469,7 +469,7 @@ impl<'a> Stream<'a> {
 	/// Use `&kio::Waiter::noop()` to poll without waiting. A blocked poll can still queue
 	/// DATA_BLOCKED or STREAM_DATA_BLOCKED for the peer.
 	pub fn poll_write(&mut self, waiter: &kio::Waiter, data: &mut impl Buf) -> Poll<Result<usize, Error>> {
-		if let Some(written) = self.write_now(data, !waiter.is_noop())? {
+		if let Some(written) = self.write_now(data, waiter)? {
 			return Poll::Ready(Ok(written));
 		}
 		if self.state.waits.lost().is_some() {
@@ -498,8 +498,8 @@ impl<'a> Stream<'a> {
 	}
 
 	/// The bytes of `data` queued, or `None` when nothing fits, waiting in line for credit when
-	/// the poll registers a waiter (`wakeable`).
-	fn write_now(&mut self, data: &mut impl Buf, wakeable: bool) -> Result<Option<usize>, Error> {
+	/// something can wake the writer: `waiter`, or an earlier poll's.
+	fn write_now(&mut self, data: &mut impl Buf, waiter: &kio::Waiter) -> Result<Option<usize>, Error> {
 		if self.closed {
 			// A stop still wins over the connection's end, as it does for `finish`
 			if let Ok(Some(code)) = self.stopped() {
@@ -514,7 +514,7 @@ impl<'a> Stream<'a> {
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
 			return Err(self.gone());
 		};
-		let Admitted { own, limit } = match self.state.admission.is_idle() && !stream.slot.is_grouped() {
+		let Admitted { own, limit } = match !stream.slot.is_grouped() && self.state.admission.is_idle() {
 			// Nobody waits, and an ungrouped stream keeps no headroom: the usual case
 			true => Admitted { own: 0, limit: room },
 			false => {
@@ -552,7 +552,7 @@ impl<'a> Stream<'a> {
 				let rank = stream.rank(&self.state.pending);
 				let demand = data.remaining() as u64;
 				// An earlier poll's waiter still waits for this one's answer.
-				let wakeable = wakeable || self.state.waits.is_waiting(self.id, Wait::Write);
+				let wakeable = !waiter.is_noop() || self.state.waits.is_waiting(self.id, Wait::Write);
 				self.state
 					.admission
 					.wait(self.id, &mut stream.blocked, rank, demand, wakeable);
