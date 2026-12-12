@@ -15522,7 +15522,7 @@ rec {
       };
       "kio-macros" = rec {
         crateName = "kio-macros";
-        version = "0.1.0";
+        version = "0.7.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;

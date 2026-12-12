@@ -2,7 +2,13 @@
 	"minor": "0.22",
 	"phase": "additive",
 	"exemptions": {
-		"rust": ["kio", "kio-macros", "kixel-net", "kongest", "kuic", "kuic-sock", "qmux"],
+		"rust": ["kixel-net", "qmux"],
 		"npm": ["@moq/qmux"]
+	},
+	"groups": {
+		"rust": {
+			"kio": ["kio", "kio-macros"],
+			"kuic": ["kongest", "kuic", "kuic-sock"]
+		}
 	}
 }
