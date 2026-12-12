@@ -2885,6 +2885,7 @@ impl Scope {
 	}
 
 	/// A payload [`Meter`] for a group/frame derived from this scope.
+	#[inline]
 	pub(crate) fn meter(&self) -> Meter {
 		let counters = self.counters();
 		// An excluded path counts nowhere, including its session's label.
