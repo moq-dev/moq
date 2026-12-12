@@ -653,6 +653,9 @@ pub(crate) struct PathFrames {
 	pub(super) paths_blocked: bool,
 	/// Each path to send PATH_CIDS_BLOCKED for
 	pub(super) cids_blocked: Vec<PathId>,
+	/// Each path to send this end's PATH_STATUS_AVAILABLE or PATH_STATUS_BACKUP for, with the
+	/// frame's sequence number: due, the path's latest, or carried, the one a packet sent
+	pub(super) status: Vec<(PathId, u64)>,
 }
 
 impl PathFrames {
@@ -675,13 +678,26 @@ impl PathFrames {
 		self.cids_blocked.retain(|&p| p != path);
 	}
 
+	/// Queue `path`'s PATH_STATUS with sequence number `sequence`, in place of any older one
+	pub(super) fn status(&mut self, path: PathId, sequence: u64) {
+		match self.status.iter_mut().find(|(p, _)| *p == path) {
+			Some(queued) => queued.1 = queued.1.max(sequence),
+			None => self.status.push((path, sequence)),
+		}
+	}
+
 	pub(super) fn is_empty(&self) -> bool {
-		self.abandon.is_empty() && !self.max_path_id && !self.paths_blocked && self.cids_blocked.is_empty()
+		self.abandon.is_empty()
+			&& !self.max_path_id
+			&& !self.paths_blocked
+			&& self.cids_blocked.is_empty()
+			&& self.status.is_empty()
 	}
 
 	/// Drop what is queued only for `path`, which is gone, but its PATH_ABANDON
 	pub(super) fn forget_path(&mut self, path: PathId) {
 		self.cids_blocked.retain(|&p| p != path);
+		self.status.retain(|&(p, _)| p != path);
 	}
 }
 

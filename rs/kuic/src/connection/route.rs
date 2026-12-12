@@ -53,9 +53,6 @@ pub(crate) trait Route: Sized + 'static {
 	/// The path carrying data
 	fn data_path(conn: &Conn<Self>) -> Self::Path;
 
-	/// Choose the path to carry data now, moving it there if that changed
-	fn choose_data_path(conn: &mut Conn<Self>) -> Self::Path;
-
 	/// Whether a path besides the data path may owe frames of its own (`ManyState::others_owe`):
 	/// never on the one-path route
 	fn others_may_owe(conn: &Conn<Self>) -> bool;
@@ -151,11 +148,6 @@ impl Route for One {
 	}
 
 	#[inline(always)]
-	fn choose_data_path(_: &mut Conn<Self>) -> OnlyPath {
-		OnlyPath
-	}
-
-	#[inline(always)]
 	fn others_may_owe(_: &Conn<Self>) -> bool {
 		false
 	}
@@ -237,15 +229,9 @@ impl Route for Many {
 		Some(conn)
 	}
 
+	/// The best ranked, which [`Conn::rank_paths`] keeps as what it reads changes
 	#[inline(always)]
 	fn data_path(conn: &Conn<Self>) -> PathId {
-		conn.route.data_path
-	}
-
-	/// The current one, which moves only when it closes ([`Conn::move_data_path`]) until failover
-	/// ranks the paths (`quest/m3/quic-multipath/failover-and-api.md`)
-	#[inline(always)]
-	fn choose_data_path(conn: &mut Conn<Self>) -> PathId {
 		conn.route.data_path
 	}
 

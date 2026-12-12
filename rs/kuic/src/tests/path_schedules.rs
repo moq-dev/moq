@@ -1,13 +1,12 @@
-//! Random schedules of opening, abandoning, and moving data between paths from either end, key
-//! updates, connection ID rotation, link cuts longer than the idle timeout, bandwidth probing,
-//! bursts of path challenges, acknowledgement ranges a peer shapes, and addresses that rebind,
-//! between ends that support ACK_FREQUENCY or not, over reordering, bufferbloated links, checking
-//! what must hold on any: every stream arrives once and in order, the connection never deadlocks
-//! and stays open while a path is heard, and neither end holds more paths, path IDs, or connection
-//! IDs than its limit allows; debug builds also check every 1-RTT packet carries a frame
-//!
-//! Path statuses join once failover ranks the paths
-//! (`quest/m3/quic-multipath/failover-and-api.md`).
+//! Random schedules of opening and abandoning paths and setting their status from either end, key
+//! updates, connection ID rotation, link cuts longer than the idle timeout that data fails over
+//! from, total outages shorter and longer than it, bandwidth probing, bursts of path challenges,
+//! acknowledgement ranges a peer shapes, and addresses that rebind, between ends that support
+//! ACK_FREQUENCY or not, over reordering, bufferbloated links, checking what must hold on any:
+//! every stream arrives once and in order, the connection never deadlocks and stays open while a
+//! path is heard, an outage longer than the idle timeout ends it only by that timeout, and neither
+//! end holds more paths, path IDs, or connection IDs than its limit allows; debug builds also check
+//! every 1-RTT packet carries a frame
 
 use std::{
 	collections::HashMap,
@@ -21,7 +20,7 @@ use proptest::test_runner::{Config, RngSeed, TestCaseError, TestCaseResult, Test
 use super::*;
 use crate::{
 	RandomConnectionIdGenerator, entropy,
-	path::{self, Id as PathId, Local, Reason, State},
+	path::{self, Id as PathId, Local, Reason, State, Status},
 };
 
 /// The paths either end keeps at once
@@ -37,13 +36,16 @@ enum Op {
 	Open { link: usize },
 	/// The server, when set, or the client abandons its path with this ID, if it may
 	Abandon { server: bool, path: u32 },
-	/// The server, when set, or the client carries its data on its path with this ID, if open
-	Data { server: bool, path: u32 },
+	/// The server, when set, or the client calls its path with this ID a backup, or available, if
+	/// open, which both ends rank their paths by
+	Status { server: bool, path: u32, backup: bool },
 	/// The server, when set, or the client updates its keys, `early` without waiting out the
 	/// previous update's old keys, as a peer may
 	KeyUpdate { server: bool, early: bool },
 	/// Link `link`, the pair's own at 0, loses every datagram both ways for `millis`
 	Cut { link: usize, millis: u64 },
+	/// Every link loses every datagram both ways for `share` of the idle timeout
+	Outage { share: f64 },
 	/// The server, when set, or the client probes for bandwidth up to `target` bytes a second
 	Probe { server: bool, target: u64 },
 	/// The server, when set, or the client sends `count` PATH_CHALLENGEs in one packet on its path
@@ -80,12 +82,19 @@ fn op() -> impl Strategy<Value = Op> {
 	prop_oneof![
 		3 => (0..LINKS).prop_map(|link| Op::Open { link }),
 		2 => (any::<bool>(), 0..5u32).prop_map(|(server, path)| Op::Abandon { server, path }),
-		3 => (any::<bool>(), 0..4u32).prop_map(|(server, path)| Op::Data { server, path }),
+		3 => (any::<bool>(), 0..4u32, any::<bool>()).prop_map(|(server, path, backup)| Op::Status {
+			server,
+			path,
+			backup
+		}),
 		1 => (any::<bool>(), any::<bool>()).prop_map(|(server, early)| Op::KeyUpdate {
 			server,
 			early
 		}),
 		1 => (0..=LINKS, 100u64..8_000).prop_map(|(link, millis)| Op::Cut { link, millis }),
+		// Short enough that a keep-alive probe lands before either end idles out, or long enough
+		// that both may, even with an idle timeout raised to three probe timeouts
+		1 => prop_oneof![0.05..0.25, 3.0..4.0].prop_map(|share| Op::Outage { share }),
 		1 => (any::<bool>(), prop_oneof![Just(0u64), 100_000u64..2_000_000])
 			.prop_map(|(server, target)| Op::Probe { server, target }),
 		1 => (any::<bool>(), 0..4u32, 1u8..5).prop_map(|(server, path, count)| Op::Challenges {
@@ -146,10 +155,16 @@ fn link(latency: u64, reorder: f64) -> (Link, Duration) {
 static OPENED: AtomicUsize = AtomicUsize::new(0);
 static ABANDONED: AtomicUsize = AtomicUsize::new(0);
 static SERVER_ABANDONED: AtomicUsize = AtomicUsize::new(0);
+static STATUSES: AtomicUsize = AtomicUsize::new(0);
+static SERVER_STATUSES: AtomicUsize = AtomicUsize::new(0);
 static MOVED: AtomicUsize = AtomicUsize::new(0);
 static SERVER_MOVED: AtomicUsize = AtomicUsize::new(0);
 static UPDATED: AtomicUsize = AtomicUsize::new(0);
 static CUT: AtomicUsize = AtomicUsize::new(0);
+static FAILED_OVER: AtomicUsize = AtomicUsize::new(0);
+static SHORT_OUTAGE: AtomicUsize = AtomicUsize::new(0);
+static LONG_OUTAGE: AtomicUsize = AtomicUsize::new(0);
+static ENDED_BY_OUTAGE: AtomicUsize = AtomicUsize::new(0);
 static IDLED: AtomicUsize = AtomicUsize::new(0);
 static ROTATED: AtomicUsize = AtomicUsize::new(0);
 static PROBED: AtomicUsize = AtomicUsize::new(0);
@@ -173,6 +188,8 @@ struct World {
 	links: HashMap<PathId, usize>,
 	/// Each end's key phase, the client's first, and since when they were so
 	phases: ((bool, bool), Instant),
+	/// Whether an outage longer than the idle timeout began, after which either end may idle out
+	outage_past_idle: bool,
 }
 
 impl World {
@@ -278,6 +295,7 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 		heals: Vec::new(),
 		links: HashMap::from([(PathId::ZERO, 0)]),
 		phases: ((false, false), pair.time),
+		outage_past_idle: false,
 	};
 
 	let start = pair.time;
@@ -295,6 +313,9 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 
 	let mut ops = schedule.ops.iter().peekable();
 	let (mut opened, mut idled) = (false, false);
+	// Whether each end, the client first, carried data off path 0, and the path each last did on
+	let mut moved = [false; 2];
+	let mut data_paths = [PathId::ZERO; 2];
 	// Every cut heals by the end of the ops plus the longest cut, and delivery then has time to
 	// finish behind the bufferbloat
 	let deadline = start.saturating_add(Duration::from_secs(60));
@@ -383,11 +404,32 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 
 		// What a peer can make either end hold stays within the path limit, and the connection
 		// stays open, as some path stays heard
-		for conn in [
+		for (end, conn) in [
 			&pair.client.connections[&client_ch],
 			&pair.server.connections[&server_ch],
-		] {
+		]
+		.into_iter()
+		.enumerate()
+		{
+			// An outage past the idle timeout may end the connection, but only by that timeout at
+			// either end, or the stateless reset the end that timed out answers the other with
+			if world.outage_past_idle && conn.is_closed() {
+				prop_assert!(
+					matches!(conn.error(), Some(ConnectionError::TimedOut | ConnectionError::Reset)),
+					"closed after an outage: {:?}",
+					conn.error()
+				);
+				ENDED_BY_OUTAGE.fetch_add(1, Ordering::Relaxed);
+				return Ok(());
+			}
 			prop_assert!(!conn.is_closed(), "closed: {:?}", conn.error());
+			let data = conn.data_path_id();
+			moved[end] |= data != PathId::ZERO;
+			// Data moving off a path whose link is cut is failover
+			if data != data_paths[end] && world.links.get(&data_paths[end]).is_some_and(|&link| world.cut[link]) {
+				FAILED_OVER.fetch_add(1, Ordering::Relaxed);
+			}
+			data_paths[end] = data;
 			let paths = conn.paths();
 			prop_assert!(paths.len() <= usize::from(PATHS), "{} paths held", paths.len());
 			opened |= paths
@@ -414,6 +456,8 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 	if opened {
 		OPENED.fetch_add(1, Ordering::Relaxed);
 	}
+	MOVED.fetch_add(usize::from(moved[0]), Ordering::Relaxed);
+	SERVER_MOVED.fetch_add(usize::from(moved[1]), Ordering::Relaxed);
 	if idled {
 		IDLED.fetch_add(1, Ordering::Relaxed);
 	}
@@ -457,16 +501,18 @@ fn apply(pair: &mut Pair, world: &mut World, op: &Op) {
 				SERVER_ABANDONED.fetch_add(usize::from(server), Ordering::Relaxed);
 			}
 		}
-		Op::Data { server, path } => {
+		Op::Status { server, path, backup } => {
 			let conn = match server {
 				true => pair.server_conn_mut(server_ch),
 				false => pair.client_conn_mut(client_ch),
 			};
-			if matches!(conn.path_state(PathId(path)), Some(State::Live | State::Validating)) {
-				conn.set_data_path(PathId(path));
-				let moved = usize::from(path != 0);
-				MOVED.fetch_add(moved, Ordering::Relaxed);
-				SERVER_MOVED.fetch_add(moved * usize::from(server), Ordering::Relaxed);
+			let status = match backup {
+				true => Status::Backup,
+				false => Status::Available,
+			};
+			if conn.set_path_status(PathId(path), status).is_ok() {
+				STATUSES.fetch_add(1, Ordering::Relaxed);
+				SERVER_STATUSES.fetch_add(usize::from(server), Ordering::Relaxed);
 			}
 		}
 		Op::KeyUpdate { server, early } => {
@@ -514,6 +560,24 @@ fn apply(pair: &mut Pair, world: &mut World, op: &Op) {
 				.heals
 				.push((now.saturating_add(Duration::from_millis(millis)), link));
 			CUT.fetch_add(1, Ordering::Relaxed);
+		}
+		Op::Outage { share } => {
+			// From a settled connection, so a short outage ends within the idle timeout of when
+			// either end last heard the other
+			if world.cut.iter().any(|&cut| cut) || !world.heard_without(pair, |_, _| false) {
+				return;
+			}
+			let heal = now.saturating_add(world.idle.mul_f64(share));
+			for link in 0..=LINKS {
+				world.set_cut(pair, link, true);
+				world.heals.push((heal, link));
+			}
+			let long = share > 1.0;
+			world.outage_past_idle |= long;
+			match long {
+				true => LONG_OUTAGE.fetch_add(1, Ordering::Relaxed),
+				false => SHORT_OUTAGE.fetch_add(1, Ordering::Relaxed),
+			};
 		}
 		Op::Probe { server, target } => {
 			let conn = match server {
@@ -634,10 +698,16 @@ fn random_schedules() {
 		(&OPENED, "validated a second path"),
 		(&ABANDONED, "abandoned a path"),
 		(&SERVER_ABANDONED, "abandoned a path from the server"),
+		(&STATUSES, "set a path's status"),
+		(&SERVER_STATUSES, "set a path's status from the server"),
 		(&MOVED, "moved data off path 0"),
 		(&SERVER_MOVED, "moved the server's data off path 0"),
 		(&UPDATED, "updated keys"),
 		(&CUT, "cut a link"),
+		(&FAILED_OVER, "moved data off a cut link"),
+		(&SHORT_OUTAGE, "cut every link for less than the idle timeout"),
+		(&LONG_OUTAGE, "cut every link for more than the idle timeout"),
+		(&ENDED_BY_OUTAGE, "ended by an outage past the idle timeout"),
 		(&IDLED, "idled a path out"),
 		(&ROTATED, "rotated connection IDs"),
 		(&PROBED, "probed for bandwidth"),

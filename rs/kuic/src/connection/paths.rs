@@ -390,6 +390,14 @@ impl<R: Route> Path<R> {
 		self.route.is_open()
 	}
 
+	/// Whether it answers: no probe timeout of its fired since the peer last acknowledged a packet
+	/// on it, which a path with nothing in flight never has, so data it carries fails over one
+	/// probe timeout after it goes silent
+	#[inline]
+	pub(super) fn is_answering(&self) -> bool {
+		self.pto_count == 0
+	}
+
 	/// Whether it has any of its own frames to send while it carries no data: its
 	/// acknowledgements, probes, challenges, and responses, which is all `Conn::transmit_on` sends
 	/// on such a path, so an idle one is passed over, as a backup is between its keep-alive probes

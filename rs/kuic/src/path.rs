@@ -126,7 +126,7 @@ pub(crate) struct Event {
 	pub(crate) state: State,
 }
 
-/// Why opening or abandoning a path did nothing
+/// Why opening, abandoning, or setting the status of a path did nothing
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
 	/// One end did not set a path limit, or the handshake has not completed

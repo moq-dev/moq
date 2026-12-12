@@ -21,10 +21,12 @@ use arbitrary::{Arbitrary, Unstructured};
 use bytes::{Buf, Bytes, BytesMut};
 
 mod extensions;
+mod failover;
 mod hostile;
 mod paths;
 
 pub(super) use extensions::PREFIX as EXTENSIONS;
+pub(super) use failover::PREFIX as FAILOVER;
 pub(super) use hostile::{HONEST, PREFIX as HOSTILE};
 pub(super) use paths::PREFIX as PATHS;
 
@@ -422,6 +424,8 @@ struct Wire {
 	/// Whether injected datagrams arrive with an ECN codepoint too, which only a run that
 	/// negotiates multipath with the extensions gives them, so no checked-in regression changes
 	mark_injected: bool,
+	/// The client addresses whose links are down, which lose every datagram either way
+	cut: Vec<SocketAddr>,
 }
 
 impl Wire {
@@ -433,6 +437,9 @@ impl Wire {
 			}
 			if let Some(capture) = &mut self.capture {
 				capture.push(datagram.to_vec());
+			}
+			if self.cut.contains(&from) || self.cut.contains(&transmit.remote) {
+				continue;
 			}
 			// The client takes what goes to its own address or to one its extra paths leave from
 			if to.addr == transmit.remote || (to.side.is_client() && paths::is_path_addr(transmit.remote)) {
@@ -466,6 +473,7 @@ impl Pair {
 				rules: Rules::new(),
 				ecn: variant.extensions,
 				mark_injected: variant.extensions && variant.multipath,
+				cut: Vec::new(),
 			},
 			max_paths: variant.max_paths,
 		};
@@ -1112,6 +1120,9 @@ pub(super) fn connection_on_one_path(data: &[u8]) -> bool {
 fn run(data: &[u8], plain_multipath: bool) -> bool {
 	if let Some(data) = data.strip_prefix(HOSTILE) {
 		return hostile::run(data);
+	}
+	if let Some(data) = data.strip_prefix(FAILOVER) {
+		return failover::run(data);
 	}
 	let extended = data.strip_prefix(EXTENSIONS);
 	let paths = data.strip_prefix(PATHS);

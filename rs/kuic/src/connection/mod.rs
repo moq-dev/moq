@@ -59,6 +59,8 @@ mod keep_alive;
 
 mod mtud;
 mod multipath;
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) use multipath::PathFrameStats;
 pub mod mux;
 
 mod packet_builder;
@@ -610,7 +612,7 @@ impl<R: Route> Conn<R> {
 		if let Some(conn) = R::many(self) {
 			conn.drop_stale_frames();
 		}
-		let data = R::choose_data_path(self);
+		let data = R::data_path(self);
 		// The data path can send: it is open, as the last open path is never abandoned and data
 		// moves off one that is, and is path 0 until the handshake is confirmed. The others go
 		// first while one may owe frames of its own.
@@ -2486,8 +2488,11 @@ impl<R: Route> Conn<R> {
 		}
 		self.acked = acked;
 
-		if self.peer_completed_address_validation() {
-			self.paths[path].pto_count = 0;
+		if self.peer_completed_address_validation()
+			&& mem::take(&mut self.paths[path].pto_count) > 0
+			&& let Some(conn) = R::many(self)
+		{
+			conn.on_path_up(now, R::id(path));
 		}
 
 		// Explicit congestion notification
@@ -2633,7 +2638,11 @@ impl<R: Route> Conn<R> {
 			&& p.spaces[space].time_of_last_ack_eliciting_packet.is_some()
 			&& !p.heard_since_sent;
 		p.pto_count = p.pto_count.saturating_add(1);
+		let first = space == SpaceId::Data && p.pto_count == 1;
 		self.set_loss_detection_timer(now, path);
+		if first && let Some(conn) = R::many(self) {
+			conn.on_first_pto(R::id(path));
+		}
 	}
 
 	/// Act on a peer's packet showing handshake CRYPTO went missing, now rather than at a PTO
@@ -3333,12 +3342,6 @@ impl<R: Route> Conn<R> {
 			}
 		}
 		self.spaces[space_id].discard();
-		// Paths besides path 0 may send once the handshake is confirmed
-		if space_id == SpaceId::Handshake
-			&& let Some(conn) = R::many(self)
-		{
-			conn.route.others_owe = true;
-		}
 		// Only path 0 ran the handshake
 		let path = R::ZERO;
 		let p = &mut self.paths[path];
@@ -3355,7 +3358,14 @@ impl<R: Route> Conn<R> {
 		// must not delay the next one (RFC 9002 A.11). A client never resets it on
 		// an Initial ACK, so this is where its handshake backoff ends.
 		p.pto_count = 0;
-		self.set_loss_detection_timer(now, path)
+		self.set_loss_detection_timer(now, path);
+		// Paths besides path 0 may send once the handshake is confirmed, and carry data
+		if space_id == SpaceId::Handshake
+			&& let Some(conn) = R::many(self)
+		{
+			conn.route.others_owe = true;
+			conn.rank_paths();
+		}
 	}
 
 	/// Handle the packets coalesced after a datagram's first, returning what follows the one that
@@ -3717,9 +3727,20 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Transmit CONNECTION_CLOSE if necessary
+		if !self.state.is_closed() {
+			return;
+		}
 		let on_path = self.paths.get(path).is_some_and(|p| remote == p.data.remote);
 		if let State::Closed(closed) = &mut self.state {
 			closed.send_close = on_path;
+		}
+		// The close goes on the data path alone, which may be silent: the path this packet came
+		// on is heard, so the close goes there
+		if on_path
+			&& self.state.owes_close()
+			&& let Some(conn) = R::many(self)
+		{
+			conn.close_on(R::id(path));
 		}
 	}
 
@@ -4307,23 +4328,32 @@ impl<R: Route> Conn<R> {
 				}
 				Frame::PathAbandon(frame) => {
 					let conn = Self::multipath_conn(R::many(self))?;
+					conn.route.frame_rx.path_abandon += 1;
 					let abandoned = conn.frame_path(frame.path)?;
 					conn.received_path_abandon(now, abandoned, frame.error_code)?;
 				}
 				Frame::PathStatus(frame) => {
 					let conn = Self::multipath_conn(R::many(self))?;
+					conn.route.frame_rx.path_status += 1;
 					let path = conn.frame_path(frame.path)?;
 					conn.received_path_status(path, frame.sequence, frame.status);
 				}
-				Frame::MaxPathId(max) => Self::multipath_conn(R::many(self))?.received_max_path_id(now, max)?,
+				Frame::MaxPathId(max) => {
+					let conn = Self::multipath_conn(R::many(self))?;
+					conn.route.frame_rx.max_path_id += 1;
+					conn.received_max_path_id(now, max)?;
+				}
 				Frame::PathsBlocked(max) => {
 					// Informational: this end raises its limit as it frees paths,
 					// whatever the peer asks (RFC 10069 section 4.7)
-					Self::multipath_conn(R::many(self))?.frame_path(max)?;
+					let conn = Self::multipath_conn(R::many(self))?;
+					conn.route.frame_rx.paths_blocked += 1;
+					conn.frame_path(max)?;
 					debug!(%max, "peer is blocked opening paths");
 				}
 				Frame::PathCidsBlocked { path: blocked, next } => {
 					let conn = Self::multipath_conn(R::many(self))?;
+					conn.route.frame_rx.path_cids_blocked += 1;
 					let blocked = conn.frame_path(blocked)?;
 					conn.received_path_cids_blocked(blocked, next)?;
 				}
@@ -4403,8 +4433,7 @@ impl<R: Route> Conn<R> {
 				p.prev = None;
 				if let Some(conn) = R::many(self) {
 					conn.report(R::id(path));
-					// A path that idled out while none other was live gives way to this one
-					conn.abandon_expired(now);
+					conn.on_path_up(now, R::id(path));
 				}
 			}
 		} else if let Some((_, prev)) = p.prev.as_deref_mut()
@@ -4582,8 +4611,10 @@ impl<R: Route> Conn<R> {
 		// with it (moq-dev/moq#11210). Set for the new one, which has not yet been credited the
 		// datagram that moved here, it stops until a send there arms it again.
 		self.set_loss_detection_timer(now, path);
+		// Validating anew, it ranks below a live path, which carries data meanwhile
 		if was_live && let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
+			conn.rank_paths();
 		}
 	}
 
@@ -4628,11 +4659,10 @@ impl<R: Route> Conn<R> {
 
 		self.datagrams().drop_oversized();
 		self.set_loss_detection_timer(now, path);
-		// The path's state reads from its 4-tuple, which went back to the one it left: live
-		// again, which a path that idled out meanwhile waited for to give way
+		// The path's state reads from its 4-tuple, which went back to the one it left: live again
 		if let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
-			conn.abandon_expired(now);
+			conn.on_path_up(now, R::id(path));
 		}
 	}
 

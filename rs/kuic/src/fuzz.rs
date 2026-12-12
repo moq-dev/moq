@@ -490,6 +490,11 @@ pub fn seeds() -> Vec<Seed> {
 				let mut honest = [connection::HOSTILE, &data].concat();
 				honest[connection::HOSTILE.len()] |= connection::HONEST;
 				seeds.push(Seed { target, data: honest });
+				// The run whose links go down while data fails over
+				seeds.push(Seed {
+					target,
+					data: [connection::FAILOVER, &data].concat(),
+				});
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -641,6 +646,7 @@ mod tests {
 					&& !data.starts_with(connection::EXTENSIONS)
 					&& !data.starts_with(connection::PATHS)
 					&& !data.starts_with(connection::HOSTILE)
+					&& !data.starts_with(connection::FAILOVER)
 				{
 					connection::connection_on_one_path(&data);
 				}
