@@ -203,6 +203,55 @@ async fn timed_objects_cut_at_group_boundaries_by_duration() {
 	assert!(complete(&store).await);
 }
 
+/// A configured start skips every earlier group of its track, also after a restart that found
+/// only its `.info`, and leaves other tracks recording every group.
+#[tokio::test(start_paused = true)]
+async fn a_started_track_skips_the_groups_before_its_start() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let audio = broadcast.create_track("audio", timed()).unwrap();
+	for sequence in 0..2 {
+		let pts = sequence * 1000;
+		group(&video, &[(pts, "v")]);
+		group(&audio, &[(pts, "a")]);
+	}
+	let config = config().with_start("video", 2000);
+	let task = spawn(&store, &broadcast, config.clone());
+	subscribed(&video).await;
+	settle().await;
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+	assert!(
+		get(&store, "video/.info").await.is_some(),
+		"the restart resumes the track"
+	);
+
+	let task = spawn(&store, &broadcast, config);
+	for sequence in 2..4 {
+		let pts = sequence * 1000;
+		group(&video, &[(pts, "v")]);
+		group(&audio, &[(pts, "a")]);
+	}
+	settle().await;
+	let (_video, _audio) = (video.finish().unwrap(), audio.finish().unwrap());
+	broadcast.close();
+	finished(task).await;
+
+	let frames = |objects: BTreeMap<String, Object>| -> Vec<String> {
+		contents(&objects)
+			.into_iter()
+			.flatten()
+			.flat_map(|(_, frames)| frames)
+			.collect()
+	};
+	assert_eq!(frames(objects(&store, "video", true).await), ["2000/v", "3000/v"]);
+	assert_eq!(
+		frames(objects(&store, "audio", true).await),
+		["0/a", "1000/a", "2000/a", "3000/a"]
+	);
+}
+
 /// A group created below one already stored is a gap, and never stalls the groups after it: the
 /// recorder reads in key order, and the publisher's handler names what it lacks between the
 /// groups it holds dropped.
