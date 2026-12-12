@@ -14,6 +14,7 @@ cd "$(git rev-parse --show-toplevel)"
 driver_dir=$(mktemp -d)
 trap 'rm -rf "$driver_dir"' EXIT
 shell_libs=(nixpkgs#vulkan-loader^out)
+loaded=()
 
 if [[ -d /run/opengl-driver/lib ]]; then
     host_lib=/run/opengl-driver/lib
@@ -31,17 +32,31 @@ else
 
     # These libraries carry no RUNPATH, so the shell's dynamic loader finds
     # their dependencies only on LD_LIBRARY_PATH: the driver's own libraries
-    # from the host, and the Vulkan driver's X11 libraries from nixpkgs, built
-    # against the shell's libc.
-    for library in "$host_lib"/libnvidia-*.so.*; do
+    # from the host, and the Vulkan driver's X11 libraries and glvnd's libEGL
+    # from nixpkgs, built against the shell's libc.
+    for library in "$host_lib"/lib{nvidia-*,EGL_nvidia}.so.*; do
         [[ -r "$library" ]] && ln -s "$library" "$driver_dir/"
     done
-    shell_libs+=(nixpkgs#libx11^out nixpkgs#libxext^out)
+    shell_libs+=(nixpkgs#libx11^out nixpkgs#libxext^out nixpkgs#libglvnd^out)
+
+    # The Vulkan driver starts through EGL, and nixpkgs' glvnd looks for
+    # vendors only where NixOS keeps them, so name the host's NVIDIA vendor.
+    egl_vendor=
+    for candidate in {/usr/share,/etc}/glvnd/egl_vendor.d/10_nvidia.json; do
+        [[ -r "$candidate" ]] && egl_vendor=$candidate && break
+    done
+    [[ -n "$egl_vendor" ]] || fail 'missing the NVIDIA EGL vendor manifest glvnd/egl_vendor.d/10_nvidia.json'
+    egl_lib=$(jq -er '.ICD.library_path' "$egl_vendor")
+    [[ "$egl_lib" == /* ]] || egl_lib=$host_lib/$egl_lib
+    [[ -r "$egl_lib" ]] || fail "missing NVIDIA EGL driver $egl_lib"
+    loaded+=("$egl_lib")
+    export __EGL_VENDOR_LIBRARY_FILENAMES=$egl_vendor
 fi
 
 for library in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ptxjitcompiler.so.1; do
     [[ -r "$host_lib/$library" ]] || fail "missing $host_lib/$library"
     ln -sf "$host_lib/$library" "$driver_dir/$library"
+    loaded+=("$driver_dir/$library")
 done
 
 [[ -r "$icd" ]] || fail "missing NVIDIA Vulkan ICD at $icd"
@@ -65,8 +80,9 @@ export LD_LIBRARY_PATH="$library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VK_DRIVER_FILES="$icd"
 
 # The Vulkan loader skips a driver it cannot load, so name what is missing
-# rather than failing every test with "no NVIDIA device".
-missing=$(ldd "$driver_dir"/* "$icd_path" | awk '/=> not found/ {print $1}' | sort -u | tr '\n' ' ')
+# rather than failing every test with "no NVIDIA device". Only what the tests
+# load: the driver's EGL and Wayland libraries need more.
+missing=$(ldd "${loaded[@]}" "$icd_path" | awk '/=> not found/ {print $1}' | sort -u | tr '\n' ' ')
 [[ -z "$missing" ]] || fail "the shell cannot load the driver's dependencies: $missing"
 
 just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render --lib \

@@ -33,7 +33,9 @@ skipping inside the Nix shell.
   `libcuda.so.1`) into a private directory, put that on `LD_LIBRARY_PATH`,
   point the Vulkan loader at the host NVIDIA ICD manifest, and run that
   selection. Off NixOS the driver libraries carry no RUNPATH, so the Vulkan
-  driver's X11 dependencies come from nixpkgs, built against the shell's libc.
+  driver's X11 dependencies and glvnd's libEGL (which it starts through) come
+  from nixpkgs, built against the shell's libc, pointed at the host's NVIDIA
+  EGL vendor manifest.
   Fail when anything is missing, including a driver dependency the shell
   cannot load, instead of skipping.
 - `just rs gpu` (added by #4975) detects the host's GPU vendors and runs
