@@ -619,11 +619,8 @@ impl Reader {
 
 	/// One logical track has one end, whichever route first reports it.
 	pub(super) fn learn_end(&mut self, waiter: Option<&kio::Waiter>) {
-		if waiter.is_none()
-			&& self
-				.declared
-				.is_some_and(|declared| declared.frame != 0 || self.copies.len() <= 1)
-		{
+		// A mid-group end is final; a group-boundary end may still be refined to one.
+		if waiter.is_none() && self.declared.is_some_and(|declared| declared.frame != 0) {
 			return;
 		}
 		for copy in &mut self.copies {
