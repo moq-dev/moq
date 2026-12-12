@@ -259,17 +259,24 @@ impl Client {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		let tcp = match ws_stream.get_ref() {
-			MaybeTlsStream::Plain(tcp) => Some(tcp),
-			MaybeTlsStream::Rustls(tls) => Some(tls.get_ref().0),
-			_ => None,
+		let (tcp, handshake) = match ws_stream.get_ref() {
+			MaybeTlsStream::Plain(tcp) => (Some(tcp), None),
+			MaybeTlsStream::Rustls(tls) => (
+				Some(tls.get_ref().0),
+				Some(crate::tls::Handshake::new(tls.get_ref().1.peer_certificates(), None)),
+			),
+			_ => (None, None),
 		};
 		let socket_stats = tcp.map(crate::tcp::adopt).transpose()?.flatten();
 		let mut transport = WsTransport::new(ws_stream, Address::Uri);
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		transport.start(Side::Client, config, Dialed).await
+		let (session, driver) = transport.start(Side::Client, config, Dialed).await?;
+		Ok(match handshake {
+			Some(handshake) => (session.with_tls(handshake), driver),
+			None => (session, driver),
+		})
 	}
 }
 

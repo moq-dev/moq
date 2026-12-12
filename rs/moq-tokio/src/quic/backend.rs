@@ -437,9 +437,11 @@ impl Client {
 		tls: &rustls::ClientConfig,
 		addr: crate::connect::Addr,
 		versions: &moq_net::Versions,
-	) -> Result<web::Session> {
+	) -> Result<crate::client::Reached<web::Session>> {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
+		// Whether the configured trust verifies the server, rather than a pin fetched over plaintext.
+		let mut trusted = true;
 
 		let target = url.host().ok_or(Error::InvalidDnsName)?;
 		// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
@@ -503,6 +505,7 @@ impl Client {
 
 				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));
+				trusted = false;
 			} else {
 				tracing::warn!(
 					"ignoring insecure http:// fingerprint bootstrap; using the configured TLS verification"
@@ -537,6 +540,7 @@ impl Client {
 		})
 		.await?;
 		tracing::Span::current().record("id", connection.stable_id());
+		let chain = connection.peer_identity().filter(|_| trusted);
 
 		let session = match url.scheme() {
 			"https" => {
@@ -552,7 +556,7 @@ impl Client {
 			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 		};
 
-		Ok(session)
+		Ok(crate::client::Reached { session, chain })
 	}
 }
 
@@ -1359,7 +1363,8 @@ mod tests {
 			let session = client
 				.connect(&tls, url.into(), &moq_net::Versions::default())
 				.await
-				.expect("connect failed");
+				.expect("connect failed")
+				.session;
 			Live {
 				client: Controller::of(session.connection()),
 				server: accepted.await.expect("server task panicked"),
