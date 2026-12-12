@@ -13,7 +13,7 @@
 //! is ended first, so the peer drops its copy as the router assumed. A claim that started
 //! and went while queued is never sent. Markers (`Edited`, `Synced`) are never moved:
 //! what was queued before one goes before it. Within that, a closed session (`Dead`) goes
-//! first, while the routes it names stand at the peer. Send each origin's complete delta
+//! before changes to routes it names, while they stand at the peer. Send each origin's complete delta
 //! at its latest floor, ordering replacements at a path before withdrawals. Only a cycle
 //! of moves can force a gap after coalescing, since no origin in the cycle can go first
 //! without withdrawing a claim. For endpoint or scoped announcements, withdrawals make
@@ -103,7 +103,13 @@ enum Phase {
 	Collecting,
 	Announcing,
 	/// Claims and route withdrawals in reverse send order, fixed until sent.
-	Ordered(Vec<NodeName>),
+	Ordered(Vec<Step>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+	Origin(NodeName),
+	Dead(Hop, NodeName),
 }
 
 enum Marker {
@@ -210,6 +216,7 @@ impl Epoch {
 	fn is_empty(&self) -> bool {
 		self.origins.is_empty()
 			&& self.dead.is_empty()
+			&& !matches!(&self.phase, Phase::Ordered(order) if !order.is_empty())
 			&& self.drain.is_empty()
 			&& self.arrive.is_empty()
 			&& self.depart.is_empty()
@@ -221,22 +228,24 @@ impl Epoch {
 	fn next(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
 		// A lone origin can still cancel its pending claims after the offer.
 		// Once origins compete, none may keep jumping ahead of the others.
-		if matches!(self.phase, Phase::Collecting) && !self.origins.is_empty() {
+		if matches!(self.phase, Phase::Collecting) && (!self.origins.is_empty() || !self.dead.is_empty()) {
 			self.origins.retain(|id, origin| {
 				wire.contains_key(id) || matches!(origin.route, Route::Offer(_) | Route::Reset(_))
 			});
-			if self.origins.len() > 1 {
+			if self.origins.len() > 1 || !self.dead.is_empty() {
 				self.phase = Phase::Ordered(self.order_origins(wire));
 			}
 		}
 		let live = |wire: &BTreeMap<NodeName, Wired>, named: &dyn Fn(&Hop) -> bool| {
 			(wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named))
 		};
-		// A closed session, while the routes naming it stand at the peer: those the router
-		// sent since come after it, and a route the peer no longer holds names nothing.
-		while let Some((hop, far)) = self.dead.pop_front() {
-			if live(wire, &|named| *named == hop) {
-				return Some(Msg::Dead { hop, far });
+		// Only a route still standing at the peer can witness a closed hop.
+		if let Phase::Ordered(order) = &mut self.phase {
+			while let Some(&Step::Dead(hop, far)) = order.last() {
+				order.pop();
+				if live(wire, &|named| *named == hop) {
+					return Some(Msg::Dead { hop, far });
+				}
 			}
 		}
 		// A draining node, before a route naming it goes.
@@ -308,48 +317,92 @@ impl Epoch {
 
 	/// Visit each replacement before the origin withdrawing its path. A floor must
 	/// describe a complete revision even if a peer saw it via a different route.
-	fn order_origins(&self, wire: &BTreeMap<NodeName, Wired>) -> Vec<NodeName> {
-		let mut order = Vec::with_capacity(self.origins.len());
-		let mut arrivals = BTreeMap::<&Path, Vec<NodeName>>::new();
+	fn order_origins(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Vec<Step> {
+		// A single Dead cuts every route through its hop at once. Schedule
+		// these routes together, after replacements for any of their paths
+		// but with the notice before any offer can remove its witness.
+		let mut cuts = BTreeMap::new();
+		let mut withdrawals = BTreeMap::<Step, Vec<&Path>>::new();
 		let mut roots = Vec::new();
+		if !self.dead.is_empty() {
+			let notices: BTreeMap<_, _> = self
+				.dead
+				.drain(..)
+				.enumerate()
+				.map(|(index, (hop, far))| (hop, (index, Step::Dead(hop, far))))
+				.collect();
+			for (&id, wired) in wire {
+				if wired.ended {
+					continue;
+				}
+				if let Some(&(_, step)) = wired.path.iter().filter_map(|hop| notices.get(hop)).min() {
+					cuts.insert(id, step);
+					withdrawals
+						.entry(step)
+						.or_default()
+						.extend(wired.claims.iter().map(|(path, _)| path));
+				}
+			}
+		}
+
+		let mut arrivals = BTreeMap::<&Path, Vec<Step>>::new();
 		for (&id, origin) in &self.origins {
-			// Free unrelated routes before opening new ones. Dependencies below
-			// still put replacements ahead of their predecessors.
-			roots.push((!matches!(origin.route, Route::End), origin.seq, id));
+			let step = cuts.get(&id).copied().unwrap_or(Step::Origin(id));
+			let mut released = 0;
+			let mut added = 0;
+			if let Some(wired) = wire.get(&id)
+				&& matches!(origin.route, Route::End | Route::Reset(_))
+			{
+				released += wired.claims.len() + 1;
+				if !cuts.contains_key(&id) {
+					withdrawals
+						.entry(step)
+						.or_default()
+						.extend(wired.claims.iter().map(|(path, _)| path));
+				}
+			}
+			if origin.fresh && matches!(origin.route, Route::Offer(_) | Route::Reset(_)) {
+				added += 1;
+			}
 			for ((path, _), pending) in &origin.claims {
 				if matches!(pending.change, Change::Live(_)) {
-					arrivals.entry(path).or_default().push(id);
+					added += usize::from(!pending.held);
+					arrivals.entry(path).or_default().push(step);
+				} else {
+					released += 1;
+					withdrawals.entry(step).or_default().push(path);
 				}
+			}
+			// A later cost update must not push a slot-releasing revision
+			// behind an unrelated start. Handoffs still take precedence.
+			roots.push((added.cmp(&released), origin.seq, id, step));
+		}
+		roots.sort_unstable();
+		let mut members = BTreeMap::<Step, Vec<NodeName>>::new();
+		for &(_, _, id, step) in &roots {
+			if matches!(step, Step::Dead(..)) {
+				members.entry(step).or_default().push(id);
 			}
 		}
 
 		// Iterative depth-first traversal: peer-controlled chains can be deep. Consume
 		// each arrival once, even if many origins withdraw the same path. A visited
 		// origin has either finished or is an ancestor, in which case the move cycles.
-		let visit = |id| {
-			let paths = self.origins[&id]
-				.claims
-				.iter()
-				.filter_map(|((path, _), pending)| (!matches!(pending.change, Change::Live(_))).then_some(path));
-			let withdrawn = wire
-				.get(&id)
-				.filter(|_| matches!(self.origins[&id].route, Route::Reset(_) | Route::End));
-			let implicit = withdrawn
-				.into_iter()
-				.flat_map(|wired| wired.claims.iter().map(|(path, _)| path));
-			(id, paths.chain(implicit).peekable())
-		};
-		roots.sort_unstable();
+		let mut order = Vec::new();
+		let mut visit = |step| (step, withdrawals.remove(&step).unwrap_or_default());
 		let mut visited = BTreeSet::new();
 		let mut stack = Vec::new();
-		for (_, _, root) in roots {
+		for root in roots.into_iter().map(|(_, _, _, step)| step).chain(cuts.into_values()) {
 			if !visited.insert(root) {
 				continue;
 			}
 			stack.push(visit(root));
 			while let Some((id, paths)) = stack.last_mut() {
-				let Some(path) = paths.peek() else {
+				let Some(path) = paths.last() else {
 					order.push(*id);
+					if let Some(group) = members.remove(id) {
+						order.extend(group.into_iter().map(Step::Origin));
+					}
 					stack.pop();
 					continue;
 				};
@@ -358,7 +411,7 @@ impl Epoch {
 						stack.push(visit(next));
 					}
 				} else {
-					paths.next();
+					paths.pop();
 				}
 			}
 		}
@@ -369,7 +422,12 @@ impl Epoch {
 	/// Keep a reset's withdrawal, new offer and snapshot together in dependency order.
 	fn next_origin(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Msg {
 		let id = match &self.phase {
-			Phase::Ordered(order) => *order.last().expect("scheduled origin"),
+			Phase::Ordered(order) => {
+				let Some(Step::Origin(id)) = order.last() else {
+					unreachable!("scheduled origin")
+				};
+				*id
+			}
 			_ => *self.origins.first_key_value().expect("one origin").0,
 		};
 		let origin = self.origins.get_mut(&id).expect("pending origin");

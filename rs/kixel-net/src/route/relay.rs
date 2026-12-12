@@ -2201,9 +2201,17 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			return Ok(());
 		}
 		let mut visited = 0;
-		// Two or more revisions skipped, here or by a relay that passed them on as one, can
-		// hide an end and the same claim announced again, which differ in nothing.
-		let lagged = floor.saturating_sub(known.floor) >= 2;
+		// A gap can hide a release and reannouncement only for a claim this
+		// message actually names. A new route's snapshot names every live
+		// claim, but a coalesced delta leaves untouched copies suppressed.
+		if floor.saturating_sub(known.floor) >= 2 && !self.withdrawn.is_empty() {
+			for (broadcast, change) in &changes {
+				if matches!(change, Change::Live(_)) {
+					self.unhold(broadcast, |_, ended| _ = ended.origins.remove(&origin));
+				}
+			}
+		}
+		let known = &self.known[&origin];
 		let changes = match was == known.floor {
 			// The copy matched this node's at the same revision, so the message's changes
 			// bring it to the new one.
@@ -2238,10 +2246,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		known.floor = known.floor.max(floor);
 		let restated = self.publish(origin, changes);
 		self.restate_batch(restated);
-		// `origin` holds no copy it held before.
-		if lagged {
-			self.unhold_origin(origin);
-		}
 		Ok(())
 	}
 
@@ -2474,19 +2478,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		});
 		if held.is_empty() {
 			self.withdrawn.remove(broadcast);
-		}
-	}
-
-	/// `origin` holds no copy of any ended claim.
-	fn unhold_origin(&mut self, origin: NodeName) {
-		let held: Vec<Broadcast<I>> = (self.withdrawn.iter())
-			.filter(|(_, held)| held.values().any(|ended| ended.origins.contains(&origin)))
-			.map(|(broadcast, _)| broadcast.clone())
-			.collect();
-		self.count(held.len());
-		for broadcast in held {
-			self.unhold(&broadcast, |_, ended| _ = ended.origins.remove(&origin));
-			self.dirty.insert(broadcast);
 		}
 	}
 

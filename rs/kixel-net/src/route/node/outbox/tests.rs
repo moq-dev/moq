@@ -684,6 +684,63 @@ fn unrelated_route_end_frees_its_slot_before_an_offer() {
 }
 
 #[test]
+fn a_dead_hop_waits_for_an_independent_replacement() {
+	let path = [hop(9, 0), hop(1, 1)];
+	let mut outbox = holding(&path, &["a"]);
+	let start = queued(
+		Msg::Route {
+			origin: FAR,
+			offer: Some(offer(&[hop(7, 0), hop(1, 2)])),
+		},
+		&[false],
+	);
+	let replacement = update(FAR, vec![(cast("a"), live(2, false))], &[false], 1);
+	let dead = queued(
+		Msg::Dead {
+			hop: path[1],
+			far: ORIGIN,
+		},
+		&[],
+	);
+	outbox.flushed([start.clone(), replacement.clone(), dead.clone()]);
+	route(&mut outbox, None, true);
+	assert_eq!(
+		sent(&mut outbox),
+		[
+			start.msg,
+			replacement.msg,
+			dead.msg,
+			Msg::Route {
+				origin: ORIGIN,
+				offer: None
+			}
+		]
+	);
+}
+
+#[test]
+fn a_late_restatement_does_not_delay_freeing_another_origins_slot() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["z", "keep"]);
+	outbox.flushed([queued(
+		Msg::Route {
+			origin: FAR,
+			offer: Some(offer(&[hop(7, 0), hop(1, 2)])),
+		},
+		&[false],
+	)]);
+	sent(&mut outbox);
+	claims(&mut outbox, vec![(cast("z"), Change::Ended)], &[true], 2);
+	let start = update(FAR, vec![(cast("a"), live(1, false))], &[false], 1);
+	outbox.flushed([start.clone()]);
+	claims(&mut outbox, vec![(cast("keep"), live(2, false))], &[true], 3);
+	let msgs = sent(&mut outbox);
+	assert!(
+		matches!(&msgs[0], Msg::Claims {origin: ORIGIN, changes, floor: 3} if changes[0] == (cast("z"), Change::Ended))
+	);
+	assert_eq!(msgs[1], start.msg);
+}
+
+#[test]
 fn routing_floor_frees_slots_before_starts() {
 	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["z"]);
 	claims(&mut outbox, vec![(cast("z"), Change::Ended)], &[true], 2);

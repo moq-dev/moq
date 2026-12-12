@@ -478,9 +478,22 @@ fn a_holder_restating_its_copy_still_holds_it() {
 	router.recv(4, claims(4, copy(vec![9, 4], 0, 5), 3)).unwrap();
 	assert!(!shown(&router), "an older epoch is a copy too");
 
+	// A slow link collapsed two updates to a different broadcast.
+	router
+		.recv(
+			4,
+			Msg::Claims {
+				origin: node(4),
+				changes: vec![((p("other"), 7), copy(vec![9, 4], 1, 0))],
+				floor: 5,
+			},
+		)
+		.unwrap();
+	assert!(!shown(&router), "an unrelated revision gap cannot revive the copy");
+
 	// A newer epoch lets the copy go, so the ended epoch claimed again after it shows.
-	router.recv(4, claims(4, copy(vec![9, 4], 2, 5), 4)).unwrap();
-	router.recv(4, claims(4, copy(vec![9, 4], 1, 5), 5)).unwrap();
+	router.recv(4, claims(4, copy(vec![9, 4], 2, 5), 6)).unwrap();
+	router.recv(4, claims(4, copy(vec![9, 4], 1, 5), 7)).unwrap();
 	assert!(shown(&router), "node 4 let go of its copy");
 }
 
