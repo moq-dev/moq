@@ -99,7 +99,13 @@ impl Driver {
 				Poll::Ready(Ok(())) => Err(Error::Closed),
 				Poll::Ready(Err(err)) => Err(err),
 				Poll::Pending => {
-					let gc = self.pool.as_ref().and_then(|pool| pool.poll(now, waiter));
+					// Only this driver receives groups into the private pool. Even an empty
+					// group charges its header, so an idle session needs no sweep timer.
+					let gc = self
+						.pool
+						.as_ref()
+						.filter(|pool| pool.used() != 0)
+						.and_then(|pool| pool.poll(now, waiter));
 					Ok(self.clock.park(waiter).into_iter().chain(gc).min())
 				}
 			}
