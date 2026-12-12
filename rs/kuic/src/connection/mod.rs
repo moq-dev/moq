@@ -800,17 +800,6 @@ impl<R: Route> Conn<R> {
 				.get(SpaceId::Handshake)
 				.is_some_and(|numbers| self.spaces[SpaceId::Handshake].unacked_crypto(numbers).next().is_some());
 
-		// Check whether we need to send an ACK_FREQUENCY frame
-		// A lost frame already queued its retransmission, which this must not clear
-		if DATA && let Some(config) = &self.config.ack_frequency {
-			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
-				self.paths[path].data.rtt.get(),
-				config,
-				&self.peer_params,
-			) && self.highest_space == SpaceId::Data
-				&& self.peer_supports_ack_frequency();
-		}
-
 		// Reserving capacity can provide more capacity than we asked for. However, we are not
 		// allowed to write more than `segment_size`. Therefore the maximum capacity is tracked
 		// separately.
@@ -854,8 +843,9 @@ impl<R: Route> Conn<R> {
 			false => SendableFrames::empty(),
 		};
 
-		// Iterate over all spaces and find data to send
-		let mut space_idx = 0;
+		// A delayed ACK can wake the sender with just the data space left. Skip
+		// packet sizing and send checks for the spaces this path no longer holds.
+		let mut space_idx = if has_handshake { 0 } else { SpaceId::Data as usize };
 		let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
 		// This loop will potentially spend multiple iterations in the same `SpaceId`,
 		// so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
@@ -1983,6 +1973,8 @@ impl<R: Route> Conn<R> {
 			match timer {
 				PathTimer::LossDetection => {
 					self.on_loss_detection_timeout(now, path);
+					// A loss shrinks the window the request derives from
+					self.check_ack_frequency(path);
 
 					let p = &mut self.paths[path];
 					self.qlog
@@ -2204,6 +2196,7 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn path_changed(&mut self, now: Instant) {
 		let path = R::data_path(self);
 		self.paths[path].data.reset(now, self.rng.random(), &self.config);
+		self.ack_frequency.sync_controller(&mut self.paths[path].data);
 		bandwidth_probe::report_target(&mut *self.paths[path].data.congestion, self.bandwidth_probe.target());
 		// The rebuilt controller never sees state the old one gave packets still in flight.
 		let spaces = &mut self.paths[path].spaces;
@@ -2384,6 +2377,9 @@ impl<R: Route> Conn<R> {
 				self.detect_lost_packets(now, path, space, true);
 				self.set_loss_detection_timer(now, path);
 			}
+			if open {
+				self.check_ack_frequency(path);
+			}
 			return Ok(());
 		}
 
@@ -2495,6 +2491,9 @@ impl<R: Route> Conn<R> {
 		}
 
 		self.set_loss_detection_timer(now, path);
+		if open {
+			self.check_ack_frequency(path);
+		}
 		if !abandons_heard.is_empty()
 			&& let Some(conn) = R::many(self)
 		{
@@ -2620,6 +2619,24 @@ impl<R: Route> Conn<R> {
 			&& !p.heard_since_sent;
 		p.pto_count = p.pto_count.saturating_add(1);
 		self.set_loss_detection_timer(now, path);
+	}
+
+	/// Queue an ACK_FREQUENCY frame if `path`'s state has moved the request the peer should hold
+	///
+	/// Called where that state changes, an ACK, a loss detection timeout, or a new 4-tuple, rather
+	/// than on every transmit.
+	fn check_ack_frequency(&mut self, path: R::Path) {
+		// The shared request goes on the data path. A standby path's smaller window
+		// must not keep triggering copies of the data path's unchanged request.
+		if path == R::data_path(self) && self.highest_space == SpaceId::Data && self.peer_supports_ack_frequency() {
+			let pending = &mut self.spaces[SpaceId::Data].pending.ack_frequency;
+			*pending = self.ack_frequency.should_send_ack_frequency(
+				*pending,
+				&self.paths[path].data,
+				self.config.ack_frequency.as_ref(),
+				&self.peer_params,
+			);
+		}
 	}
 
 	/// Act on a peer's packet showing handshake CRYPTO went missing, now rather than at a PTO
@@ -3051,15 +3068,15 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	/// Send the PING-only probe [`Self::probe`] queued, ahead of anything the congestion window
+	/// Send the PING probe [`Self::probe`] queued, ahead of anything the congestion window
 	/// or pacer holds back
 	///
 	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
 	/// can fall past the idle timeout, so the probe skips both, as a PTO's probe skips the window;
 	/// the send rate cap, a local policy rather than the path's, still holds it. It carries
-	/// only a PING, never stream data, so what it adds is a few dozen bytes per probe interval
-	/// until the idle timeout closes the connection. They stay tracked, so an outage's probes are declared lost
-	/// with the rest and count toward persistent congestion, but only the latest
+	/// a PING and, when negotiated, IMMEDIATE_ACK. Without stream data it adds only a few dozen
+	/// bytes per probe interval until the idle timeout closes the connection. Probes stay tracked
+	/// so an outage's losses count toward persistent congestion, but only the latest
 	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
 	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
 	fn send_keep_alive_probe(&mut self, now: Instant, path: R::Path, buf: &mut Vec<u8>) -> Option<Transmit> {
@@ -3103,6 +3120,11 @@ impl<R: Route> Conn<R> {
 		trace!("sending keep-alive probe");
 		buf.write(frame::FrameType::PING);
 		self.stats.frame_tx.ping += 1;
+		// The peer's ACK delay can outlast the interval until we would mark it stale.
+		if self.peer_supports_ack_frequency() {
+			buf.write(frame::FrameType::IMMEDIATE_ACK);
+			self.stats.frame_tx.immediate_ack += 1;
+		}
 		self.paths[path].keep_alive_probes_sent.push_back(builder.exact_number);
 		builder.finish_and_track(
 			now,
@@ -4622,6 +4644,7 @@ impl<R: Route> Conn<R> {
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
 		let old = mem::replace(&mut p.data, data);
+		self.ack_frequency.sync_controller(&mut p.data);
 		// What an address left unvalidated, or still challenged after a short challenge, sent
 		// counted toward its own anti-amplification limit, so the answers still queued to it have
 		// no credit left to go off the path with
@@ -4631,6 +4654,7 @@ impl<R: Route> Conn<R> {
 		// The endpoint matches a stateless reset by the address it comes from, which this one
 		// changed, whether or not a new connection ID with its own token follows
 		self.register_reset_token(path);
+		self.check_ack_frequency(path);
 		old
 	}
 
@@ -4727,6 +4751,14 @@ impl<R: Route> Conn<R> {
 	) -> SentFrames {
 		let (max_size, pn, path) = (builder.max_size, builder.exact_number, builder.path);
 		let mut sent = SentFrames::default();
+		// A probe can fill its inflight allowance before reaching the peer's ACK threshold.
+		// Waiting for the ACK timer would then measure the timer instead of the link.
+		let probe_feedback = DATA
+			&& space_id == SpaceId::Data
+			&& self
+				.bandwidth_probe
+				.sampling(self.paths[path].spaces[space_id].largest_acked_packet)
+			&& self.peer_supports_ack_frequency();
 		// The ACK_FREQUENCY this packet carries, which every path's controller hears once the path
 		// is no longer borrowed
 		let mut ack_frequency_update = None;
@@ -4767,7 +4799,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// IMMEDIATE_ACK
-		if ack_eliciting && mem::replace(&mut numbers.immediate_ack_pending, false) {
+		if ack_eliciting && (mem::replace(&mut numbers.immediate_ack_pending, false) || probe_feedback) {
 			trace!("IMMEDIATE_ACK");
 			buf.write(frame::FrameType::IMMEDIATE_ACK);
 			sent.non_retransmits = true;
@@ -4775,32 +4807,29 @@ impl<R: Route> Conn<R> {
 		}
 
 		// ACK_FREQUENCY, ahead of the ACK, whose receive timestamps fill the space left
-		if DATA && ack_eliciting && mem::replace(&mut space.pending.ack_frequency, false) {
-			let sequence_number = self.ack_frequency.next_sequence_number();
+		if DATA
+			&& ack_eliciting
+			&& mem::replace(&mut space.pending.ack_frequency, false)
+			&& let Some(request) =
+				self.ack_frequency
+					.request(&p.data, self.config.ack_frequency.as_ref(), &self.peer_params)
+		{
+			let sequence_number = self.ack_frequency.ack_frequency_sent(R::id(path), pn, request);
+			trace!(?request, "ACK_FREQUENCY");
 
-			// Safe to unwrap because this is always provided when ACK frequency is enabled
-			let config = self.config.ack_frequency.as_ref().unwrap();
-
-			// Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
-			let max_ack_delay = self
-				.ack_frequency
-				.candidate_max_ack_delay(p.data.rtt.get(), config, &self.peer_params);
-
-			trace!(?max_ack_delay, "ACK_FREQUENCY");
-
+			// Each field is bounded well below 2^62: the thresholds by the configured VarInts,
+			// MAX_THRESHOLD, or MAX_REORDERING, and the delay below 2^14 ms
 			frame::AckFrequency {
 				sequence: sequence_number,
-				ack_eliciting_threshold: config.ack_eliciting_threshold,
-				request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
-				reordering_threshold: config.reordering_threshold,
+				ack_eliciting_threshold: VarInt(request.ack_eliciting_threshold),
+				request_max_ack_delay: VarInt(request.max_ack_delay.as_micros() as u64),
+				reordering_threshold: VarInt(request.reordering_threshold),
 			}
 			.encode(buf);
 
 			sent.retransmits.get_or_create().ack_frequency = true;
 
-			self.ack_frequency
-				.ack_frequency_sent(R::id(path), pn, sequence_number, max_ack_delay);
-			ack_frequency_update = Some((config.ack_eliciting_threshold.into_inner(), max_ack_delay));
+			ack_frequency_update = Some(request);
 			self.stats.frame_tx.ack_frequency += 1;
 		}
 
@@ -4843,7 +4872,6 @@ impl<R: Route> Conn<R> {
 
 		// A frame that rides along, such as the challenge an unvalidated path repeats, waits too
 		if !ack_eliciting {
-			self.ack_frequency_heard(ack_frequency_update);
 			return sent;
 		}
 
@@ -4884,7 +4912,6 @@ impl<R: Route> Conn<R> {
 			let any_frames_sent = buf.len() - acks_len > pre_payload_len;
 			sent.elicits = any_frames_sent;
 			self.bundle_ack(now, path, space_id, any_frames_sent, &mut sent, buf, max_size);
-			self.ack_frequency_heard(ack_frequency_update);
 			return sent;
 		}
 		let space = &mut self.spaces[space_id];
@@ -5083,17 +5110,10 @@ impl<R: Route> Conn<R> {
 			conn.populate_abandoned_acks(now, buf, max_size, false);
 		}
 
-		self.ack_frequency_heard(ack_frequency_update);
-		sent
-	}
-
-	/// The peer's acknowledgements of every path follow an ACK_FREQUENCY, so every path's
-	/// controller hears the one a packet carried, as `(threshold, max_ack_delay)`
-	fn ack_frequency_heard(&mut self, update: Option<(u64, Duration)>) {
-		if let Some((threshold, max_ack_delay)) = update {
-			self.paths
-				.for_each_mut(|p| p.data.congestion.on_ack_frequency_update(threshold, max_ack_delay));
+		if let Some(request) = ack_frequency_update {
+			self.paths.for_each_mut(|p| request.apply(&mut p.data));
 		}
+		sent
 	}
 
 	/// The path a packet on `path` in `space` acknowledges with a PATH_ACK, or `None` for an ACK
@@ -5489,6 +5509,11 @@ impl<R: Route> Conn<R> {
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn disable_peer_ack_frequency(&mut self) {
 		self.peer_params.min_ack_delay = None;
+	}
+
+	#[cfg(test)]
+	pub(crate) fn set_reordering(&mut self, packets: u32) {
+		self.paths[R::ZERO].data.reordering = packets;
 	}
 
 	#[cfg(test)]
@@ -6400,7 +6425,7 @@ const MIN_SHORT_PACKET_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 32;
 const MAX_TRACKED_PROBES: usize = 32;
 
 /// The most a keep-alive probe takes, which the send rate cap must allow before it goes: a short
-/// header, a PING with the padding header protection may need, and a 16-byte AEAD tag
+/// header, a PING, optional IMMEDIATE_ACK, header protection padding, and a 16-byte AEAD tag
 const KEEP_ALIVE_PROBE_SIZE: u64 = (1 + MAX_CID_SIZE + 4 + 6 + 16) as u64;
 
 /// The least room a packet in `space` needs, excluding its tag

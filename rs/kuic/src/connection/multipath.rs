@@ -449,9 +449,10 @@ impl Conn<Many> {
 	pub(crate) fn set_data_path(&mut self, id: PathId) {
 		assert!(self.paths.get(id).is_some_and(|p| p.is_open()), "{id} is not open");
 		if id != self.route.data_path {
+			self.route.data_path = id;
 			self.bandwidth_probe.move_path();
+			self.check_ack_frequency(id);
 		}
-		self.route.data_path = id;
 		self.streams.waits.wake_transmit();
 	}
 }
@@ -489,6 +490,7 @@ impl Conn<Many> {
 		if chosen != current {
 			debug!(from = %current, to = %chosen, "moving data to another path");
 			self.route.data_path = chosen;
+			self.check_ack_frequency(chosen);
 			// The new path may carry smaller datagrams than were queued for the old one, and
 			// numbers its packets apart from the old one, which the probe counted
 			self.datagrams().drop_oversized();
@@ -665,6 +667,7 @@ impl Conn<Many> {
 		// The peer's ACK_FREQUENCY governs every path, which all follow it alike
 		let acks = &self.paths[self.paths.lowest()].spaces[SpaceId::Data].pending_acks;
 		path.spaces[SpaceId::Data].pending_acks.follow(acks);
+		self.ack_frequency.sync_controller(&mut path.data);
 		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
 		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);
