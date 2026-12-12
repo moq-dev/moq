@@ -164,26 +164,56 @@ class SelectTest(unittest.TestCase):
                     calls = self.selected(path, action=action)
                     self.assertTrue(any(call.split()[:3] == ["rs", action, "--workspace"] for call in calls), calls)
 
-    def test_nvidia_scope_follows_the_test_crates_and_their_dependencies(self):
+    def nvidia_scope(self, path, lock_seeds=None):
+        """`sh/rs/select.sh nvidia` on a one-path diff, with the lockfile diff stubbed as in `selected`."""
         with tempfile.TemporaryDirectory() as directory:
-            changed = Path(directory) / "changed"
-            for path, affected in (
-                ("Cargo.lock", "true"),
-                ("flake.lock", "true"),
-                ("sh/rs/nvidia.sh", "true"),
-                (".github/actions/rust-cache/action.yml", "true"),
-                ("rs/moq-video/src/frame.rs", "true"),
-                ("rs/moq-transcode/src/lib.rs", "true"),
-                ("rs/moq-mux/src/lib.rs", "true"),
-                ("rs/moq-cli/src/main.rs", "false"),
-                ("doc/setup/dev.md", "false"),
-            ):
-                with self.subTest(path=path):
-                    changed.write_text(path + "\n")
-                    output = subprocess.check_output(
-                        ["bash", "sh/rs/select.sh", "nvidia", str(changed)], cwd=ROOT, text=True
-                    )
-                    self.assertEqual(output.strip(), affected)
+            scratch = Path(directory)
+            changed = scratch / "changed"
+            changed.write_text(path + "\n")
+            env = dict(os.environ)
+            env.pop("CHANGED_BASE", None)
+            if lock_seeds is not None:
+                python = scratch / "python3"
+                python.write_text(
+                    f'#!/bin/sh\n[ "$1" != sh/rs/lock-seeds.py ] || {{ printf "%s" "$LOCK_SEEDS"; exit; }}\n'
+                    f'exec {sys.executable} "$@"\n'
+                )
+                python.chmod(0o755)
+                env.update(
+                    PATH=f"{scratch}:{env['PATH']}",
+                    CHANGED_BASE="HEAD",
+                    LOCK_SEEDS="".join(f"{seed}\n" for seed in lock_seeds),
+                )
+            output = subprocess.check_output(
+                ["bash", "sh/rs/select.sh", "nvidia", str(changed)], cwd=ROOT, env=env, text=True
+            )
+            return output.strip()
+
+    def test_nvidia_scope_follows_the_test_crates_and_their_dependencies(self):
+        for path, affected in (
+            ("flake.lock", "true"),
+            ("sh/rs/nvidia.sh", "true"),
+            (".github/actions/rust-cache/action.yml", "true"),
+            ("rs/moq-video/src/frame.rs", "true"),
+            ("rs/moq-transcode/src/lib.rs", "true"),
+            ("rs/moq-mux/src/lib.rs", "true"),
+            ("rs/moq-cli/src/main.rs", "false"),
+            ("doc/setup/dev.md", "false"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.nvidia_scope(path), affected)
+
+    def test_nvidia_scope_follows_what_a_lockfile_change_reaches(self):
+        for seeds, affected in (
+            (["moq-mux"], "true"),
+            (["moq-cli"], "false"),
+            (["moq-relay"], "false"),
+            # A lockfile change it cannot place, or no merge base, runs the suite.
+            (["ALL"], "true"),
+            (None, "true"),
+        ):
+            with self.subTest(seeds=seeds):
+                self.assertEqual(self.nvidia_scope("Cargo.lock", lock_seeds=seeds), affected)
 
     def test_hakari_configuration_selects_workspace(self):
         # It shapes the workspace-hack every crate depends on, and the lint checks it.

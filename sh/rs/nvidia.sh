@@ -10,6 +10,11 @@ fail() {
 [[ -c /dev/nvidiactl && -c /dev/nvidia-uvm ]] || fail 'missing NVIDIA control or UVM device'
 cd "$(git rev-parse --show-toplevel)"
 
+# Keep the Nix shell's libc while exposing the host's NVIDIA driver.
+driver_dir=$(mktemp -d)
+trap 'rm -rf "$driver_dir"' EXIT
+shell_libs=(nixpkgs#vulkan-loader^out)
+
 if [[ -d /run/opengl-driver/lib ]]; then
     host_lib=/run/opengl-driver/lib
     icd=/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json
@@ -23,35 +28,46 @@ else
     for candidate in {/usr/share,/etc}/vulkan/icd.d/nvidia_icd{,.x86_64}.json; do
         [[ -r "$candidate" ]] && icd=$candidate && break
     done
+
+    # These libraries carry no RUNPATH, so the shell's dynamic loader finds
+    # their dependencies only on LD_LIBRARY_PATH: the driver's own libraries
+    # from the host, and the Vulkan driver's X11 libraries from nixpkgs, built
+    # against the shell's libc.
+    for library in "$host_lib"/libnvidia-*.so.*; do
+        [[ -r "$library" ]] && ln -s "$library" "$driver_dir/"
+    done
+    shell_libs+=(nixpkgs#libx11^out nixpkgs#libxext^out)
 fi
 
-# Keep the Nix shell's libc while exposing the host's NVIDIA driver.
-driver_dir=$(mktemp -d)
-trap 'rm -rf "$driver_dir"' EXIT
 for library in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ptxjitcompiler.so.1; do
     [[ -r "$host_lib/$library" ]] || fail "missing $host_lib/$library"
-    ln -s "$host_lib/$library" "$driver_dir/$library"
+    ln -sf "$host_lib/$library" "$driver_dir/$library"
 done
 
 [[ -r "$icd" ]] || fail "missing NVIDIA Vulkan ICD at $icd"
 icd_lib=$(jq -er '.ICD.library_path' "$icd")
 case "$icd_lib" in
-    /*) [[ -r "$icd_lib" ]] || fail "missing Vulkan driver $icd_lib" ;;
-    */*) [[ -r "${icd%/*}/$icd_lib" ]] || fail "missing Vulkan driver $icd_lib relative to $icd" ;;
+    /*) icd_path=$icd_lib ;;
+    */*) icd_path=${icd%/*}/$icd_lib ;;
     *)
-        [[ -r "$host_lib/$icd_lib" ]] || fail "missing $host_lib/$icd_lib"
-        ln -s "$host_lib/$icd_lib" "$driver_dir/$icd_lib"
-        # A bare soname in the manifest uses the host driver directory, which
-        # also has the ICD's versioned dependencies and shader compiler.
-        for library in "$host_lib"/libnvidia-*.so.*; do
-            [[ -r "$library" && ! -e "$driver_dir/${library##*/}" ]] || continue
-            ln -s "$library" "$driver_dir/"
-        done
+        # A bare soname uses the host driver directory.
+        icd_path=$host_lib/$icd_lib
+        [[ -e "$driver_dir/$icd_lib" ]] || ln -s "$icd_path" "$driver_dir/$icd_lib"
         ;;
 esac
+[[ -r "$icd_path" ]] || fail "missing Vulkan driver $icd_path"
 
-loader=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#vulkan-loader)
-export LD_LIBRARY_PATH="$driver_dir:$loader/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+library_path=$driver_dir
+for out in $(nix build --inputs-from . --no-link --print-out-paths "${shell_libs[@]}"); do
+    library_path+=:$out/lib
+done
+export LD_LIBRARY_PATH="$library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VK_DRIVER_FILES="$icd"
+
+# The Vulkan loader skips a driver it cannot load, so name what is missing
+# rather than failing every test with "no NVIDIA device".
+missing=$(ldd "$driver_dir"/* "$icd_path" | awk '/=> not found/ {print $1}' | sort -u | tr '\n' ' ')
+[[ -z "$missing" ]] || fail "the shell cannot load the driver's dependencies: $missing"
+
 just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render --lib \
     --run-ignored only -E 'test(/::nvidia::/)'

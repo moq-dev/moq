@@ -467,9 +467,12 @@ nvidia:
 nvidia-affected base:
     #!/usr/bin/env bash
     set -euo pipefail
+    # The merge base lets a lockfile change select only the crates it reaches.
+    CHANGED_BASE=$(sh/changed.sh --merge-base "$1")
+    export CHANGED_BASE
     changed=$(mktemp)
     trap 'rm -f "$changed"' EXIT
-    git diff --name-only --no-renames "$1" HEAD > "$changed"
+    sh/changed.sh "$CHANGED_BASE" > "$changed"
     sh/rs/select.sh nvidia "$changed"
 
 # The media tasks run against a recorder rather than a device (see
