@@ -240,7 +240,9 @@ impl Server {
 		while let Some(request) = self.listener.accept().await {
 			let peer = request.remote();
 			let Some((resource, mode)) = parse_stream_id(request.stream_id()) else {
-				tracing::warn!(%peer, stream_id = ?request.stream_id(), "rejecting SRT: no usable stream id");
+				// The stream id is where encoders put their token (`#!::m=publish,jwt=...`), so log
+				// only its length: the embedder redacts what it logs from the `Request`.
+				tracing::warn!(%peer, stream_id_len = ?request.stream_id().map(str::len), "rejecting SRT: no usable stream id");
 				reject_log(request, Reject::BadRequest, peer);
 				continue;
 			};
@@ -736,6 +738,33 @@ mod tests {
 	#[test]
 	fn the_sender_buffer_holds_libsrts_window() {
 		assert!(options(DEFAULT_LATENCY).sender.buffer_size.0 >= 8192 * SRT_PAYLOAD as u64);
+	}
+
+	/// A stream id is where encoders put their token, so rejecting one that names no resource
+	/// must not log it.
+	#[tokio::test]
+	#[tracing_test::traced_test]
+	async fn rejecting_a_stream_id_logs_no_credentials() {
+		const SECRET: &str = "s3cr3t-tok3n";
+		kio::clock::host_time(); // real SRT sockets
+		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
+			.await
+			.unwrap();
+		let addr = server.local_addr();
+		let accept = tokio::spawn(async move { server.accept().await.is_some() });
+
+		let stream_id = format!("#!::m=publish,jwt={SECRET}").parse().unwrap();
+		let result = kio::clock::timeout(
+			Duration::from_secs(10),
+			crate::srt::call(addr, stream_id, options(DEFAULT_LATENCY)),
+		)
+		.await
+		.expect("the caller never heard back");
+		assert!(result.is_err(), "a stream id without a resource was accepted");
+		accept.abort();
+
+		assert!(logs_contain("rejecting SRT: no usable stream id"));
+		assert!(!logs_contain(SECRET), "a credential reached the logs");
 	}
 
 	/// Regression: a 32-packet sender buffer, srt-tokio's and kodecs-srt 0.1's default, evicts unsent packets
