@@ -94,14 +94,13 @@ pub mod frame;
 mod frame_rate;
 mod output;
 mod size;
-// Only the threaded sinks use this, and both are compiled out on macOS and iOS, where
-// the codecs run inline (no COM apartment to confine). Ungated it is dead code
-// there, which `-D warnings` rejects.
-#[cfg(not(apple))]
 mod worker;
 
 #[cfg(target_os = "windows")]
 mod mf;
+
+#[cfg(apple)]
+mod vt;
 
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 mod v4l2;

@@ -127,8 +127,9 @@ pub extern "C" fn moq_allocator_reserve(allocator: u32, track: u32, max_bps: u64
 /// This reservation's slice right now, in bits per second.
 ///
 /// `present` is false when there is no estimate: hold the current rate. `present`
-/// true and `bps` 0 is a real zero rate. While nothing subscribes to the track,
-/// `bps` is the slice it would get back, without claiming it from the others.
+/// true and `bps` 0 is a real zero rate. While nothing subscribes to the track (on
+/// a session's allocator, nothing through its own connection), `bps` is the slice
+/// it would get back, without claiming it from the others.
 /// `present` is false too once the producer that owns this claim releases it.
 ///
 /// # Safety
@@ -374,8 +375,8 @@ pub unsafe extern "C" fn moq_bandwidth_consumer_peek(consumer: u32, bps: *mut u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_bandwidth_consumer_changed(
 	consumer: u32,
-	user_data: *mut std::ffi::c_void,
 	on_status: ffi::moq_status_callback,
+	user_data: *mut std::ffi::c_void,
 ) -> i32 {
 	ffi::enter(move || {
 		let consumer = ffi::parse_id(consumer)?;
@@ -639,7 +640,7 @@ mod consumer_tests {
 		let user_data = || Box::into_raw(Box::new(sender.clone())) as *mut std::ffi::c_void;
 		assert!(producer.demand().wanted());
 		assert_eq!(
-			unsafe { moq_bandwidth_consumer_changed(id.into(), user_data(), Some(changed)) },
+			unsafe { moq_bandwidth_consumer_changed(id.into(), Some(changed), user_data()) },
 			0
 		);
 		producer.set(Some(moq_net::bandwidth::Rate::from_bps(321))).unwrap();
@@ -652,7 +653,7 @@ mod consumer_tests {
 		assert!(present);
 		assert_eq!(bps, 321);
 		assert_eq!(
-			unsafe { moq_bandwidth_consumer_changed(id.into(), user_data(), Some(changed)) },
+			unsafe { moq_bandwidth_consumer_changed(id.into(), Some(changed), user_data()) },
 			0
 		);
 		assert_eq!(moq_bandwidth_consumer_close(id.into()), 0);
@@ -674,7 +675,7 @@ mod consumer_tests {
 		let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 		let user_data = Box::into_raw(Box::new(sender)) as *mut std::ffi::c_void;
 		assert_eq!(
-			unsafe { moq_bandwidth_consumer_changed(id.into(), user_data, Some(changed)) },
+			unsafe { moq_bandwidth_consumer_changed(id.into(), Some(changed), user_data) },
 			0
 		);
 		// Poison the slot the wait clears once it completes.

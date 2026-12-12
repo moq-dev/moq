@@ -27,8 +27,8 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 -			crate::model::broadcast::RequestValidity::for_source(&entry.dynamic, request.path())
 +			crate::model::broadcast::RequestValidity::for_source(&*entry.dynamic, request.path())
  		};
- 		let source = subscriber.origin.create_source(path.clone(), validity);
- 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
+ 		// The source is whole before the requester sees it: relayed, and with every
+ 		// handler in place, so what it asks for before the serve machine first runs
 @@ -10586,7 +10586,8 @@ struct AnnouncedRoute<K = Path> {
  	/// without recomputing the chain.
  	route: crate::origin::RouteInfo,
@@ -51,7 +51,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 diff --git a/rs/moq-net/src/lite/subscriber/routed.rs b/rs/moq-net/src/lite/subscriber/routed.rs
 --- a/rs/moq-net/src/lite/subscriber/routed.rs
 +++ b/rs/moq-net/src/lite/subscriber/routed.rs
-@@ -147,8 +147,8 @@ impl node::Orphan for Left {
+@@ -147,10 +147,10 @@ impl node::Orphan for Left {
  fn release(claim: crate::origin::Claim, gone: node::Gone) {
  	match gone {
  		// Dropped, it goes offline, while another copy serves.
@@ -61,9 +61,11 @@ diff --git a/rs/moq-net/src/lite/subscriber/routed.rs b/rs/moq-net/src/lite/subs
 +		node::Gone::Moved | node::Gone::Lost => std::mem::forget(claim),
  		node::Gone::Ended => claim.retire(true),
  		node::Gone::Withdrawn => claim.withdrawn(),
+ 		_ => claim.retire(false),
  	}
+ }
 @@ -439,7 +439,7 @@ impl Routed {
- 			let unavailable = served.route.route.clone().with_available(false);
+ 			let unavailable = served.route.route.clone().with_available(false).with_lane(lane);
  			served.route.update(unavailable);
  			served.route.dynamic.disown();
 -			let left = Left(served.route.dynamic.clone());
@@ -71,12 +73,14 @@ diff --git a/rs/moq-net/src/lite/subscriber/routed.rs b/rs/moq-net/src/lite/subs
  			self.stream.orphan(origin, &(path, identity), Box::new(left));
  		}
  	}
-@@ -839,7 +839,7 @@ impl Routed {
+@@ -944,9 +944,9 @@ impl Routed {
  				gone,
+ 				..
  			} => {
  				if let Some(served) = self.served.remove(&(origin, path, identity)) {
 -					release(served.route.dynamic, gone);
 +					release(std::mem::ManuallyDrop::into_inner(served.route.dynamic), gone);
  				}
  			}
+ 			_ => {}
  		}

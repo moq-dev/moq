@@ -10,6 +10,7 @@ import dev.moq.audio.Producer as AudioProducer
 import dev.moq.audio.ProducerOptions as AudioProducerOptions
 import dev.moq.audio.ReadFrame as AudioReadFrame
 import dev.moq.audio.SampleFormat as AudioSampleFormat
+import dev.moq.audio.TrackConfig as AudioTrackConfig
 import dev.moq.json.SnapshotConfig
 import dev.moq.json.SnapshotConsumer
 import dev.moq.json.SnapshotProducer
@@ -38,7 +39,8 @@ import dev.moq.video.PixelFormat as VideoPixelFormat
 import dev.moq.video.Producer as VideoProducer
 import dev.moq.video.ProducerOptions as VideoProducerOptions
 import dev.moq.video.ReadFrame as VideoReadFrame
-import dev.moq.video.softwareEncoder
+import dev.moq.video.TrackConfig as VideoTrackConfig
+import dev.moq.video.softwareBackend
 import java.net.DatagramSocket
 import java.net.InetAddress
 import kotlin.test.Test
@@ -55,7 +57,9 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -113,6 +117,24 @@ class SmokeTest {
             assertNull(producer.priorityChanged(12))
             producer.finish()
             requests.cancel()
+        }
+    }
+
+    @Test
+    fun `ending a datagram producer releases it under a suspended priority wait`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            broadcast.createDatagrams("events", null).use { producer ->
+                val reader = broadcast.consume().datagrams("events")
+                // Undispatched, so the wait is parked natively, holding the handle, before the end.
+                val wait =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching { producer.priorityChanged(producer.priority()) }
+                    }
+                producer.end()
+                assertIs<MoqException.Cancelled>(wait.await().exceptionOrNull())
+                assertFailsWith<MoqException.Dropped> { reader.recv() }
+                assertFailsWith<MoqException.Closed> { producer.priority() }
+            }
         }
     }
 
@@ -241,12 +263,19 @@ class SmokeTest {
     fun `client defaults and versions come from the library`() {
         val defaults = uniffi.moq.moqClientDefaults()
         assertNotNull(defaults.quic.maxStreams)
-        assertNotNull(defaults.quic.idleTimeout)
+        // Unset, so each transport keeps its own idle timeout, which the library reports apart.
+        assertNull(defaults.quic.idleTimeout)
+        val idle = idleTimeoutDefaults()
+        assertTrue(idle.qmux > idle.quic)
         assertNotNull(defaults.timeout)
         assertNull(defaults.quic.congestionControl)
         assertTrue(versions().isNotEmpty())
-        val congestion: CongestionControl = CongestionControl.bbr()
+        val congestion: CongestionControl = CongestionControl.kbr()
         assertEquals(congestion, QuicConfig(congestionControl = congestion).congestionControl)
+        assertEquals(
+            CongestionControl.bbr(),
+            QuicConfig(congestionControl = CongestionControl.bbr()).congestionControl,
+        )
         // Dialing with the reported defaults is the same as dialing with none.
         Client(defaults).close()
     }
@@ -461,6 +490,20 @@ class SmokeTest {
         }
     }
 
+    /**
+     * Subscribe to [name], returning the request it makes and the subscribe its answer completes.
+     */
+    private suspend fun CoroutineScope.requested(
+        broadcast: BroadcastProducer,
+        requests: BroadcastRequests,
+        name: String,
+    ): Pair<TrackRequest, Deferred<TrackConsumer>> {
+        val subscribe = async { broadcast.consume().subscribeTrack(name, null) }
+        val request = assertNotNull(requests.requestedTrack())
+        assertEquals(name, request.name())
+        return request to subscribe
+    }
+
     @Test
     fun `releasing a producer ends an on-demand track`() = runTest {
         BroadcastProducer().use { broadcast ->
@@ -471,10 +514,15 @@ class SmokeTest {
                 idle.close()
                 assertFailsWith<MoqException.Closed> { idleDemand.wantedChanged() }
 
-                val track = broadcast.publishTrack("status", null)
-                val demand = track.demand()
-                while (demand.wantedChanged()) {}
-                val late = broadcast.consume().subscribeTrack("status", null)
+                // Published upfront, a track is never asked for again: its reader fails.
+                val upfront = broadcast.publishTrack("upfront", null)
+                val reader = broadcast.consume().subscribeTrack("upfront", null)
+                upfront.close()
+                assertFailsWith<MoqException.Dropped> { reader.readFrame() }
+
+                val (served, subscribe) = requested(broadcast, requests, "status")
+                val track = served.accept(null)
+                val late = subscribe.await()
                 track.close()
 
                 val request = assertNotNull(requests.requestedTrack())
@@ -738,6 +786,14 @@ class SmokeTest {
         assertNull(AudioEncoderOutput(codec = AudioCodec.opus()).frameDuration)
     }
 
+    /** A sample format is a value: equal by layout and named the way WebCodecs names it. */
+    @Test
+    fun `audio sample formats compare by layout and carry their name`() {
+        assertEquals(AudioSampleFormat.f32Planar(), AudioSampleFormat.f32Planar())
+        assertNotEquals(AudioSampleFormat.f32(), AudioSampleFormat.f32Planar())
+        assertEquals("f32-planar", AudioSampleFormat.f32Planar().name())
+    }
+
     @Test
     fun `typed json snapshot round-trips a serializable value`() = runTest {
         BroadcastProducer().use { broadcast ->
@@ -772,7 +828,8 @@ class SmokeTest {
     }
 
     /**
-     * A native encoder serves a track asked for again after its producer was released while read.
+     * A native encoder serves a track asked for again after the producer serving its request was
+     * released while read.
      */
     @Test
     fun `native encoders serve a renewal`() = runTest {
@@ -783,14 +840,15 @@ class SmokeTest {
                     AudioProducerOptions(
                         input =
                             AudioEncoderInput(
-                                format = AudioSampleFormat.F32,
+                                format = AudioSampleFormat.f32(),
                                 sampleRate = 48_000u,
                                 channels = 1u,
                             ),
                         output = AudioEncoderOutput(codec = AudioCodec.opus()),
                     )
-                val audio = AudioProducer(catalog, mic.copy(track = "mic"))
-                var late = broadcast.consume().subscribeTrack("mic", null)
+                val (micRequest, micSubscribe) = requested(broadcast, requests, "mic")
+                val audio = AudioProducer.requested(catalog, micRequest, mic)
+                var late = micSubscribe.await()
                 audio.close()
                 var request = assertNotNull(requests.requestedTrack())
                 assertEquals("mic", request.name())
@@ -818,11 +876,12 @@ class SmokeTest {
                         output =
                             VideoEncoderOutput(
                                 codec = VideoCodec.h264(),
-                                backend = softwareEncoder,
+                                backend = softwareBackend,
                             ),
                     )
-                val video = VideoProducer.open(catalog, camera.copy(track = "camera"))
-                late = broadcast.consume().subscribeTrack("camera", null)
+                val (cameraRequest, cameraSubscribe) = requested(broadcast, requests, "camera")
+                val video = VideoProducer.requested(catalog, cameraRequest, camera)
+                late = cameraSubscribe.await()
                 video.close()
                 request = assertNotNull(requests.requestedTrack())
                 assertEquals("camera", request.name())
@@ -841,15 +900,13 @@ class SmokeTest {
     }
 
     @Test
-    fun `json release serves a reader that joined late`() = runTest {
+    fun `json release serves a reader of a requested track`() = runTest {
         BroadcastProducer().use { broadcast ->
             broadcast.requests().use { requests ->
                 val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
-                val producer = StreamProducer(broadcast, broadcast.publishTrack("events", info))
-                val demand = producer.demand()
-                while (demand.wantedChanged()) {}
-
-                val late = StreamConsumer(broadcast.consume().subscribeTrack("events", null))
+                val (served, subscribe) = requested(broadcast, requests, "events")
+                val producer = StreamProducer(broadcast, served.accept(info))
+                val late = StreamConsumer(subscribe.await())
                 producer.close()
 
                 val request = assertNotNull(requests.requestedTrack())
@@ -1033,7 +1090,7 @@ class SmokeTest {
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
-                    versions = listOf("moq-lite-07-wip"),
+                    versions = listOf("moq-lite-07"),
                     tls = ServerTls(generate = listOf("localhost")),
                 )
             )
@@ -1046,7 +1103,7 @@ class SmokeTest {
                 Moq.connect(
                         "https://${server.localAddr}",
                         ClientConfig(
-                            versions = listOf("moq-lite-07-wip"),
+                            versions = listOf("moq-lite-07"),
                             tls = ClientTls(insecure = true),
                             once = true,
                         ),
@@ -1200,17 +1257,21 @@ class SmokeTest {
                 assertNotNull(following.available()).close()
 
                 val camera = Identity.parse("camera")
-                origin.route("identity", RouteOptions(identity = camera, epoch = 1uL)).use { second
-                    ->
-                    assertNotNull(following.available()).close()
+                origin
+                    .route(
+                        "identity",
+                        RouteOptions(identity = StableIdentity(id = camera, epoch = 1uL)),
+                    )
+                    .use { second ->
+                        assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent,
-                    // and the absence retracts the identity it listed.
-                    first.withdraw()
-                    second.withdraw()
-                    val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(first.identity(), absent.announce.route.identity)
-                }
+                        // The takeover was not listed, so the next event is the path going absent,
+                        // and the absence retracts the identity it listed.
+                        first.withdraw()
+                        second.withdraw()
+                        val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
+                        assertEquals(first.identity(), absent.announce.route.identity)
+                    }
 
                 assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }
             }
@@ -1261,7 +1322,7 @@ class SmokeTest {
                 val request = assertNotNull(dynamic.requested())
                 assertEquals("live/cam", request.path())
                 request.route(RouteOptions(hidden = true)).use { job ->
-                    assertEquals(dynamic.identity(), job.identity())
+                    assertNotEquals(dynamic.identity(), job.identity())
                     job.broadcast().use { fill ->
                         // Only announcing answers the requester.
                         job.announce()
@@ -1310,7 +1371,7 @@ class SmokeTest {
     @Test
     fun `encode audio honors the opus frame duration set`() {
         val input =
-            AudioEncoderInput(format = AudioSampleFormat.F32, sampleRate = 48_000u, channels = 1u)
+            AudioEncoderInput(format = AudioSampleFormat.f32(), sampleRate = 48_000u, channels = 1u)
 
         BroadcastProducer().use { broadcast ->
             val catalog = CatalogProducer(broadcast)
@@ -1354,7 +1415,7 @@ class SmokeTest {
      */
     @Test
     fun `session auth reads the grant`() = runTest {
-        val version = listOf("moq-lite-07-wip")
+        val version = listOf("moq-lite-07")
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
@@ -1395,7 +1456,7 @@ class SmokeTest {
     /** A credential is answered by the peer, names a route and a claim, and cancels. */
     @Test
     fun `session credential lifecycle`() = runTest {
-        val version = listOf("moq-lite-07-wip")
+        val version = listOf("moq-lite-07")
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
@@ -1529,7 +1590,7 @@ class SmokeTest {
                             AudioProducerOptions(
                                 input =
                                     AudioEncoderInput(
-                                        format = AudioSampleFormat.F32,
+                                        format = AudioSampleFormat.f32(),
                                         sampleRate = 48_000u,
                                         channels = 1u,
                                     ),
@@ -1548,19 +1609,30 @@ class SmokeTest {
                     // the native wall clock, so a read that starts late under load never returns.
                     val fixedOutput =
                         AudioDecoderOutput(
-                            format = AudioSampleFormat.F32,
+                            format = AudioSampleFormat.f32(),
                             delay = Delay(min = java.time.Duration.ofMillis(80), max = null),
                             estimate = false,
                         )
-                    val fixed = AudioConsumer.subscribe(consumer, "mic", rendition, fixedOutput)
+                    val fixed =
+                        AudioConsumer.subscribe(
+                            consumer,
+                            AudioTrackConfig(
+                                id = "mic",
+                                rendition = rendition,
+                                output = fixedOutput,
+                            ),
+                        )
                     val estimated =
                         AudioConsumer.subscribe(
                             consumer,
-                            "mic",
-                            rendition,
-                            AudioDecoderOutput(
-                                format = AudioSampleFormat.F32,
-                                delay = Delay(min = java.time.Duration.ZERO, max = null),
+                            AudioTrackConfig(
+                                id = "mic",
+                                rendition = rendition,
+                                output =
+                                    AudioDecoderOutput(
+                                        format = AudioSampleFormat.f32(),
+                                        delay = Delay(min = java.time.Duration.ZERO, max = null),
+                                    ),
                             ),
                         )
                     assertEquals(java.time.Duration.ofMillis(80), fixed.delay())
@@ -1612,7 +1684,7 @@ class SmokeTest {
                                 output =
                                     VideoEncoderOutput(
                                         codec = VideoCodec.h264(),
-                                        backend = softwareEncoder,
+                                        backend = softwareBackend,
                                     ),
                                 track = "camera",
                                 bandwidth = null,
@@ -1635,7 +1707,18 @@ class SmokeTest {
                     val rendition = catalog.video["camera"]!!
 
                     val decoder =
-                        VideoConsumer.subscribe(consumer, "camera", rendition, VideoDecoderOutput())
+                        VideoConsumer.subscribe(
+                            consumer,
+                            VideoTrackConfig(
+                                id = "camera",
+                                rendition = rendition,
+                                output =
+                                    VideoDecoderOutput(
+                                        delay = Delay(min = null, max = null),
+                                        backend = softwareBackend,
+                                    ),
+                            ),
+                        )
 
                     // Keep the encoder fed so the decoder sees frames after it joined.
                     for (i in 10 until 40) {
@@ -1677,7 +1760,7 @@ class SmokeTest {
     @Test
     fun `encode audio with opus object`() {
         val input =
-            AudioEncoderInput(format = AudioSampleFormat.F32, sampleRate = 48_000u, channels = 1u)
+            AudioEncoderInput(format = AudioSampleFormat.f32(), sampleRate = 48_000u, channels = 1u)
         val silence = AudioFrame(timestamp = Timestamp(0uL, 48_000uL), data = ByteArray(960 * 4))
 
         // The producer retains the codec, so releasing the codec and the

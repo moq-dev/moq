@@ -1,11 +1,9 @@
+import { now } from "@moq/clock";
 import { Report, Echo as Schema } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "./broadcast.ts";
 import type { Received } from "./feedback.ts";
-
-/** A viewer report as written: per-rendition counters and the connection's round-trip time. */
-type Snapshot = { transport?: { rtt: number }; renditions: Record<string, Received> };
 
 /** Signals the reporter reads. */
 export type EchoInput = {
@@ -17,6 +15,8 @@ export type EchoInput = {
 	name: Getter<string | undefined>;
 	/** The connection's PROBE estimates, whose round-trip time the report carries while someone reads it. */
 	probe: Getter<Moq.Connection.Probe | undefined>;
+	/** Transport counters observed while the report has a subscriber. */
+	sample: Getter<Moq.Connection.Sample | undefined>;
 };
 
 /** What a decoder received of each rendition in a catalog, keyed by rendition ID. */
@@ -59,7 +59,7 @@ export function checkName(name: string): string {
  * Once the catalog carries an `echo` section, this resolves its path against the broadcast, as a
  * rendition's `broadcast` reference resolves, and publishes `<name>.echo` there with one
  * `feedback.json` snapshot track: what each rendition was received and played, keyed by its ID in
- * that catalog, and the connection's PROBE round-trip time. Each catalog update reconciles it: a
+ * that catalog, and the connection's transport counters and PROBE round-trip time. Each catalog update reconciles it: a
  * removed section, or a changed path, retracts the broadcast it replaces.
  *
  * Each reporter publishes its own broadcast, so a report is only ever its own decoders' counts. A
@@ -74,6 +74,7 @@ export class Echo {
 	readonly broadcast: Broadcast;
 
 	readonly #sources: Feedback[];
+	readonly #started = now();
 	#signals = new Effect();
 
 	constructor(props: EchoProps) {
@@ -82,6 +83,7 @@ export class Echo {
 			enabled: getter(props.enabled ?? true),
 			name: getter(props.name),
 			probe: getter(props.probe),
+			sample: getter(props.sample),
 		};
 		this.broadcast = props.broadcast;
 		this.#sources = props.sources;
@@ -155,19 +157,24 @@ export class Echo {
 			// Observing the probe asks the peer for PROBE updates, so only do it while someone reads them.
 			const demand = writer.track.demand();
 			effect.run((inner) => {
-				if (inner.get(demand.wanted)) inner.get(this.in.probe);
+				if (inner.get(demand.wanted)) {
+					inner.cleanup(this.in.probe.subscribe(() => {}));
+					inner.cleanup(this.in.sample.subscribe(() => {}));
+				}
 			});
 		});
 	}
 
 	// What the decoders received of the renditions in the catalog of the broadcast at `base`.
-	#report(base: Moq.Path.Valid): Snapshot {
+	#report(base: Moq.Path.Valid): Schema.SnapshotInput {
 		// Not Object.assign, which sets the prototype for an ID like `__proto__` instead of copying it.
 		const renditions: Record<string, Received> = Object.fromEntries(
 			this.#sources.flatMap((source) => Object.entries(source.feedback(base))),
 		);
-		const rtt = this.in.probe.peek()?.rtt;
-		return rtt === undefined ? { renditions } : { transport: { rtt: Math.floor(rtt.asMillis()) }, renditions };
+		return {
+			transport: Report.transport("receive", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			renditions,
+		};
 	}
 
 	/** Stop publishing and release everything this holds. */

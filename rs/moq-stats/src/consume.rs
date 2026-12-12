@@ -5,7 +5,7 @@ use std::task::{Poll, ready};
 use moq_net::{Path, broadcast};
 use serde::de::DeserializeOwned;
 
-use crate::{PrefixFrame, PresenceFrame, Result, TotalsFrame, prefix_track, presence_track, totals_track};
+use crate::{PrefixFrame, PresenceFrame, Result, TOTALS_TRACK, TotalsFrame, prefix_track, presence_track};
 
 /// Reads one published stats broadcast (a `<prefix>/node/<node>` announce),
 /// yielding typed frames per track.
@@ -28,7 +28,7 @@ impl Consumer {
 	/// handshake, failing with its error.
 	pub fn totals(&self) -> Result<TotalsConsumer> {
 		Ok(TotalsConsumer {
-			inner: self.subscribe(totals_track())?,
+			inner: self.subscribe(TOTALS_TRACK)?,
 		})
 	}
 
@@ -47,24 +47,33 @@ impl Consumer {
 		})
 	}
 
-	/// Subscribe to bucket `bucket`'s track; see [`Self::totals`]. The first read
-	/// fails with [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is
-	/// listed.
-	#[cfg(test)]
-	pub(crate) async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
+	/// Follow bucket `bucket` through the broadcast's track listing, across its counter runs; see
+	/// [`Self::totals`].
+	///
+	/// Nothing is read until the first [`BucketConsumer::poll_next`], which waits for the bucket
+	/// to be listed rather than failing while it has no traffic.
+	pub fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
 		Ok(BucketConsumer {
-			inner: self.subscribe(&crate::listed_bucket_track(&self.broadcast, &bucket.into()).await)?,
+			broadcast: self.broadcast.clone(),
+			bucket: bucket.into(),
+			tracks: Some(self.broadcast.tracks()?),
+			run: None,
+			next: None,
 		})
 	}
 
 	fn subscribe<T: DeserializeOwned>(&self, name: &str) -> Result<Reader<T>> {
-		// The reader subscribes itself, so a refused subscription fails its first read.
-		let track = self.broadcast.track(name)?;
-		Ok(Reader(Box::new(moq_json::snapshot::Consumer::new(
-			track,
-			Default::default(),
-		))))
+		reader(&self.broadcast, name)
 	}
+}
+
+fn reader<T: DeserializeOwned>(broadcast: &broadcast::Consumer, name: &str) -> Result<Reader<T>> {
+	// The reader subscribes itself, so a refused subscription fails its first read.
+	let track = broadcast.track(name)?;
+	Ok(Reader(Box::new(moq_json::snapshot::Consumer::new(
+		track,
+		Default::default(),
+	))))
 }
 
 /// A snapshot reader yielding only the latest value.
@@ -112,7 +121,7 @@ pub struct PrefixConsumer {
 impl PrefixConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away).
 	/// Fails with
-	/// [`FrameTooLarge`](moq_net::Error::FrameTooLarge) once the frame outgrows
+	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<PrefixFrame>>> {
@@ -120,21 +129,94 @@ impl PrefixConsumer {
 	}
 }
 
-/// A typed reader over one bucket's track; see [`TotalsConsumer`].
-#[cfg(test)]
-pub(crate) struct BucketConsumer {
-	inner: Reader<crate::BucketFrame>,
+/// A typed reader following one bucket across its counter runs; see [`TotalsConsumer`].
+///
+/// Each run is its own track, which the broadcast lists while the bucket has traffic. This reads
+/// the listed run to its end, then the next one listed, so a frame's [`epoch`](crate::BucketFrame::epoch)
+/// changes where a new run starts counting from zero.
+pub struct BucketConsumer {
+	broadcast: broadcast::Consumer,
+	bucket: Path,
+	/// `None` once the broadcast ended.
+	tracks: Option<broadcast::Tracks>,
+	/// The run being read.
+	run: Option<Reader<crate::BucketFrame>>,
+	/// A newer run listed while `run` still reads, read once it ends so its last counters aren't
+	/// skipped.
+	next: Option<std::sync::Arc<str>>,
 }
 
-#[cfg(test)]
 impl BucketConsumer {
-	/// The next frame, or `None` once the track ends (the producer went away
-	/// or the bucket lingered out of the listing). Fails with
-	/// [`FrameTooLarge`](moq_net::Error::FrameTooLarge) once the frame outgrows
-	/// the cache.
+	/// The next frame, or `None` once the broadcast ends. Fails with a run's subscription error or
+	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
+	/// the cache, and a later call carries on with the next run. Fails once with the listing's
+	/// error, which stops finding new runs: later calls read the current run, and one already
+	/// queued, to their ends.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub(crate) fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
-		self.inner.poll_latest(waiter)
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
+		loop {
+			// Every listing change already queued first, so the next run is known when this one ends.
+			if let Some(tracks) = &mut self.tracks
+				&& let Poll::Ready(event) = tracks.poll_next(waiter)
+			{
+				match event {
+					Ok(Some(event)) => self.listed(event)?,
+					Ok(None) => self.tracks = None,
+					// The listing repeats its error on every poll, so drop it after reporting it once.
+					Err(err) => {
+						self.tracks = None;
+						return Poll::Ready(Err(err.into()));
+					}
+				}
+				continue;
+			}
+
+			let Some(run) = &mut self.run else {
+				return match self.tracks {
+					Some(_) => Poll::Pending,
+					None => Poll::Ready(Ok(None)),
+				};
+			};
+			let read = ready!(run.poll_latest(waiter));
+			if !matches!(read, Ok(Some(_))) {
+				// This run ended: carry on with the next one listed, if any.
+				self.run = match self.next.take() {
+					Some(name) => Some(reader(&self.broadcast, &name)?),
+					None => None,
+				};
+			}
+			match read {
+				Ok(None) => continue,
+				read => return Poll::Ready(read),
+			}
+		}
+	}
+
+	fn listed(&mut self, event: broadcast::TracksEvent) -> Result<()> {
+		use broadcast::{Kind, Listed, TracksEvent};
+		match event {
+			TracksEvent::Added {
+				name,
+				info: Listed::Track(_),
+				..
+			} if crate::parse_bucket_track(&name).is_some_and(|(bucket, _)| bucket == self.bucket) => match self.run {
+				Some(_) => self.next = Some(name),
+				None => self.run = Some(reader(&self.broadcast, &name)?),
+			},
+			TracksEvent::Removed {
+				kind: Kind::Track,
+				name,
+				..
+			}
+			| TracksEvent::Finished {
+				kind: Kind::Track,
+				name,
+				..
+			} if self.next.as_ref() == Some(&name) => self.next = None,
+			// The run being read ends on its own track.
+			_ => {}
+		}
+		Ok(())
 	}
 }
 
@@ -192,9 +274,7 @@ mod tests {
 	fn test_producer() -> (Producer, origin::Producer) {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			produce::Config::new()
-				.with_origin(origin.clone())
-				.with_node(Path::from_static("sjc")),
+			produce::Config::new(origin.clone()).with_node(Path::from_static("sjc")),
 		));
 		(producer, origin)
 	}
@@ -297,9 +377,15 @@ mod tests {
 		// At depth 0 the one bucket is the empty one.
 		let mut bucket = consumer
 			.bucket(moq_net::Path::from_static(""))
-			.await
 			.expect("subscribe bucket");
 		let frame = bucket.next().await.expect("read").expect("frame");
+		let mut missing = consumer
+			.bucket(moq_net::Path::from_static("missing"))
+			.expect("follow a bucket");
+		assert!(
+			futures::FutureExt::now_or_never(missing.next()).is_none(),
+			"an unlisted bucket waits to be listed"
+		);
 		let tier = &frame.tiers[""];
 		assert_eq!(tier.publisher.bytes, 50);
 		assert_eq!(tier.paths["foo/bar"].publisher.bytes, 50);

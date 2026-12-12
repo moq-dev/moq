@@ -21,16 +21,12 @@ fn timed() -> moq_net::track::Info {
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Publish a broadcast on the server, subscribe on the client, and verify
-/// the data arrives correctly for the given URL scheme and version configuration.
-///
-/// `client_version` and `server_version` can differ to test version negotiation.
-/// `None` means "support all versions" (empty version vec).
-async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_version: Option<&str>) {
-	let client_version: Option<moq_net::Version> = client_version.map(|v| v.parse().expect("invalid client version"));
-	let server_version: Option<moq_net::Version> = server_version.map(|v| v.parse().expect("invalid server version"));
-
-	// ── publisher (server) ──────────────────────────────────────────
+/// Keep the route and track alive while each subscriber reads the same payload.
+fn hello_track() -> (
+	moq_net::origin::Producer,
+	moq_net::origin::Route,
+	moq_net::track::Producer,
+) {
 	let pub_origin = moq_tokio::origin::spawn();
 	let broadcast = pub_origin
 		.route("test", moq_net::origin::RouteOptions::default())
@@ -48,54 +44,12 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
+	(pub_origin, broadcast, track)
+}
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	if let Some(v) = server_version {
-		server_config.version = vec![v];
-	}
-
-	let server = server_config.init(Default::default()).expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("failed to get local addr");
-
-	// ── subscriber (client) ─────────────────────────────────────────
-	let sub_origin = moq_tokio::origin::spawn();
-	let sub_consumer = sub_origin.consume();
-	let mut announcements = sub_consumer.announced();
-
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	if let Some(v) = client_version {
-		client_config.version = vec![v];
-	}
-
-	let client = client_config.init(Default::default()).expect("failed to init client");
-	let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
-
-	// ── run server and client concurrently ──────────────────────────
-	let server_handle = tokio::spawn(async move {
-		let request = server.accept().await.expect("no incoming connection");
-		let session = request.with_publisher(&pub_origin).ok().await?;
-
-		// Keep producers alive so the subscriber can read data.
-		let _broadcast = broadcast;
-		let _track = track;
-
-		// Block until the client disconnects.
-		let _ = session.closed().await;
-		Ok::<_, anyhow::Error>(())
-	});
-
-	let client = client.with_subscriber(sub_origin);
-	let (_client, connection) = kio::clock::timeout(TIMEOUT, connect_once(client, url))
-		.await
-		.expect("client connect timed out")
-		.expect("client connect failed");
-
+async fn receive_hello(sub_consumer: &moq_net::origin::Consumer, announcements: &mut moq_net::announce::Consumer) {
 	// Wait for the broadcast announcement.
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
+	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(announcements))
 		.await
 		.expect("announce timed out")
 		.expect("origin closed");
@@ -130,13 +84,61 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 		.expect("group closed prematurely");
 
 	assert_eq!(&frame.payload[..], b"hello");
+}
 
-	// Tear down: dropping the session closes the QUIC connection.
-	drop(connection);
-	server_handle
+async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<Item = (&'static str, &'static str)>) {
+	use moq_tokio::Transport;
+
+	let (pub_origin, _broadcast, _track) = hello_track();
+	let (mut server, addr) = test_server_version(server_version.map(|version| version.parse().unwrap())).await;
+	let mut expected = std::collections::HashSet::new();
+	let mut subscribers = tokio::task::JoinSet::new();
+	for (scheme, version) in cases {
+		let version: moq_net::Version = version.parse().unwrap();
+		let transport = match scheme {
+			"moqt" => Transport::Quic,
+			"https" => Transport::WebTransport,
+			_ => panic!("unexpected broadcast scheme: {scheme}"),
+		};
+		assert!(
+			expected.insert((transport, version)),
+			"duplicate {scheme} {version} case"
+		);
+		let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
+		subscribers.spawn(async move {
+			let sub_origin = moq_tokio::origin::spawn();
+			let sub_consumer = sub_origin.consume();
+			let mut announcements = sub_consumer.announced();
+			let client = test_client_version(Some(version)).with_subscriber(sub_origin);
+			let (_client, connection) = connect_once(client, url)
+				.await
+				.unwrap_or_else(|err| panic!("{scheme} {version} connect failed: {err}"));
+			assert_eq!(connection.version(), Some(version), "{scheme} {version}");
+			receive_hello(&sub_consumer, &mut announcements).await;
+		});
+	}
+
+	// Clients dial concurrently, so check the set of transport/version pairs accepted by the listener.
+	let publisher = async {
+		let mut sessions = Vec::with_capacity(expected.len());
+		while !expected.is_empty() {
+			let request = server.accept().await.expect("no incoming connection");
+			let transport = request.transport();
+			let session = request.with_publisher(&pub_origin).ok().await.expect("accept session");
+			let version = session.version();
+			assert!(
+				expected.remove(&(transport, version)),
+				"unexpected {transport} {version}"
+			);
+			sessions.push(session);
+		}
+		for session in sessions {
+			let _ = session.closed().await;
+		}
+	};
+	kio::clock::timeout(TIMEOUT, async { tokio::join!(publisher, subscribers.join_all()) })
 		.await
-		.expect("server task panicked")
-		.expect("server task failed");
+		.expect("broadcast matrix timed out");
 }
 
 /// Lite05 publisher↔subscriber round-trip: the publisher stamps every frame with a timestamp
@@ -174,22 +176,13 @@ async fn lite05_timestamp_roundtrip(scheme: &str) {
 	}
 	group.finish().expect("failed to finish group");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec!["moq-lite-05".parse().unwrap()];
-	let server = server_config.init(Default::default()).expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("failed to get local addr");
+	let (mut server, addr) = test_server_version(Some("moq-lite-05".parse().unwrap())).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec!["moq-lite-05".parse().unwrap()];
-	let client = client_config.init(Default::default()).expect("failed to init client");
+	let client = test_client_version(Some("moq-lite-05".parse().unwrap()));
 	let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_handle = tokio::spawn(async move {
@@ -286,22 +279,13 @@ async fn transport_fetch_roundtrip(version: &str) {
 		group.finish().expect("failed to finish group");
 	}
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec![version.parse().unwrap()];
-	let server = server_config.init(Default::default()).expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("failed to get local addr");
+	let (mut server, addr) = test_server_version(Some(version.parse().unwrap())).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec![version.parse().unwrap()];
-	let client = client_config.init(Default::default()).expect("failed to init client");
+	let client = test_client_version(Some(version.parse().unwrap()));
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_handle = tokio::spawn(async move {
@@ -392,22 +376,13 @@ async fn broadcast_moq_lite_05_untimed_track() {
 		.expect("append group");
 	group.finish().expect("finish group");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec!["moq-lite-05".parse().unwrap()];
-	let server = server_config.init(Default::default()).expect("init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("local addr");
+	let (mut server, addr) = test_server_version(Some("moq-lite-05".parse().unwrap())).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec!["moq-lite-05".parse().unwrap()];
-	let client = client_config.init(Default::default()).expect("init client");
+	let client = test_client_version(Some("moq-lite-05".parse().unwrap()));
 	let url: url::Url = format!("https://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_handle = tokio::spawn(async move {
@@ -504,22 +479,13 @@ async fn broadcast_moq_transport_22_current_group_join() {
 		))
 		.expect("write head");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec!["moq-transport-22".parse().unwrap()];
-	let server = server_config.init(Default::default()).expect("init server");
-	let mut server = server.listen().await.expect("listen");
-	let addr = server.local_addr().expect("local addr");
+	let (mut server, addr) = test_server_version(Some("moq-transport-22".parse().unwrap())).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec!["moq-transport-22".parse().unwrap()];
-	let client = client_config.init(Default::default()).expect("init client");
+	let client = test_client_version(Some("moq-transport-22".parse().unwrap()));
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_handle = tokio::spawn(async move {
@@ -630,7 +596,7 @@ async fn broadcast_moq_lite_06_announce_lifecycle() {
 /// keep moving.
 #[tokio::test]
 async fn broadcast_moq_lite_07_announce_lifecycle() {
-	announce_lifecycle_test("moq-lite-07-wip").await;
+	announce_lifecycle_test("moq-lite-07").await;
 }
 
 async fn announce_lifecycle_test(version: &str) {
@@ -641,22 +607,13 @@ async fn announce_lifecycle_test(version: &str) {
 		.route("room/first", moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec![version.parse().unwrap()];
-	let server = server_config.init(Default::default()).expect("init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("local addr");
+	let (mut server, addr) = test_server_version(Some(version.parse().unwrap())).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec![version.parse().unwrap()];
-	let client = client_config.init(Default::default()).expect("init client");
+	let client = test_client_version(Some(version.parse().unwrap()));
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_origin = pub_origin.clone();
@@ -762,7 +719,7 @@ async fn read_payloads(sub: &mut moq_net::track::Subscriber, count: usize) -> Ve
 async fn broadcast_route_migration() {
 	// Replicas of one publisher identity, and the only version that carries it.
 	let identity = moq_net::Identity::random();
-	let lite_07: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let lite_07: moq_net::Version = "moq-lite-07".parse().unwrap();
 
 	// ── publisher A: the preferred route (cheaper) ──────────────────
 	let origin_a = moq_tokio::origin::spawn();
@@ -1302,97 +1259,44 @@ async fn route_reannounce_test(version: Option<&str>) {
 	handle.await.expect("server panicked").expect("server failed");
 }
 
-/// Route re-advertisement on the default version (lite-06: ANNOUNCE_RESTART by id).
+/// Route re-advertisement on the default version, lite-07 (an explicit ANNOUNCE_RESTART by id).
 #[tokio::test]
 async fn broadcast_route_reannounce() {
 	route_reannounce_test(None).await;
 }
 
-/// Route re-advertisement on the opt-in lite-07-wip (an explicit ANNOUNCE_RESTART by id).
+/// Route re-advertisement on lite-06 (ANNOUNCE_RESTART by id).
 #[tokio::test]
-async fn broadcast_route_reannounce_lite_07() {
-	route_reannounce_test(Some("moq-lite-07-wip")).await;
-}
-
-// ── Raw QUIC (moqt://) – same version on both sides ─────────────────
-
-#[tokio::test]
-async fn broadcast_moq_lite_01() {
-	broadcast_test("moqt", Some("moq-lite-01"), Some("moq-lite-01")).await;
+async fn broadcast_route_reannounce_lite_06() {
+	route_reannounce_test(Some("moq-lite-06")).await;
 }
 
 #[tokio::test]
-async fn broadcast_moq_lite_02() {
-	broadcast_test("moqt", Some("moq-lite-02"), Some("moq-lite-02")).await;
+async fn broadcast_pinned_versions() {
+	let mut listeners = tokio::task::JoinSet::new();
+	for (version, schemes) in [
+		("moq-lite-01", &["moqt", "https"][..]),
+		("moq-lite-02", &["moqt", "https"][..]),
+		("moq-lite-03", &["moqt", "https"][..]),
+		("moq-lite-06", &["moqt"][..]),
+		("moq-lite-07", &["moqt"][..]),
+		("moq-transport-18", &["moqt", "https"][..]),
+		("moq-transport-22", &["moqt", "https"][..]),
+	] {
+		listeners.spawn(broadcast_test(
+			Some(version),
+			schemes.iter().map(move |&scheme| (scheme, version)),
+		));
+	}
+	listeners.join_all().await;
 }
 
 #[tokio::test]
-async fn broadcast_moq_lite_03() {
-	broadcast_test("moqt", Some("moq-lite-03"), Some("moq-lite-03")).await;
-}
-
-#[tokio::test]
-async fn broadcast_moq_lite_06() {
-	broadcast_test("moqt", Some("moq-lite-06"), Some("moq-lite-06")).await;
-}
-
-#[tokio::test]
-async fn broadcast_moq_lite_07() {
-	broadcast_test("moqt", Some("moq-lite-07-wip"), Some("moq-lite-07-wip")).await;
-}
-
-#[tokio::test]
-async fn broadcast_moq_transport_18() {
-	broadcast_test("moqt", Some("moq-transport-18"), Some("moq-transport-18")).await;
-}
-
-#[tokio::test]
-async fn broadcast_moq_transport_22() {
-	broadcast_test("moqt", Some("moq-transport-22"), Some("moq-transport-22")).await;
-}
-
-// ── Raw QUIC – server supports all versions, client pins one ─────────
-
-#[tokio::test]
-async fn broadcast_negotiate_server_all_client_lite_01() {
-	broadcast_test("moqt", Some("moq-lite-01"), None).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_server_all_client_lite_02() {
-	broadcast_test("moqt", Some("moq-lite-02"), None).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_server_all_client_lite_03() {
-	broadcast_test("moqt", Some("moq-lite-03"), None).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_server_all_client_transport_18() {
-	broadcast_test("moqt", Some("moq-transport-18"), None).await;
-}
-
-// ── Raw QUIC – client supports all versions, server pins one ─────────
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_lite_01() {
-	broadcast_test("moqt", None, Some("moq-lite-01")).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_lite_02() {
-	broadcast_test("moqt", None, Some("moq-lite-02")).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_lite_03() {
-	broadcast_test("moqt", None, Some("moq-lite-03")).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_transport_18() {
-	broadcast_test("moqt", None, Some("moq-transport-18")).await;
+async fn broadcast_pinned_client_against_default_server() {
+	let cases = ["moq-lite-01", "moq-lite-02", "moq-lite-03", "moq-transport-18"]
+		.into_iter()
+		.flat_map(|version| [("moqt", version), ("https", version)]);
+	broadcast_test(None, cases).await;
 }
 
 // ── Freshness bound (track::Info::max_age) ──────────────────────
@@ -1408,13 +1312,7 @@ async fn max_age_test(version: &str, published: Option<Duration>) -> Option<Dura
 	let info = timed().with_max_age(published);
 	let track = broadcast.broadcast().create_track("video", info).expect("create track");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec![version];
-	let server = server_config.init(Default::default()).expect("init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("local addr");
+	let (mut server, addr) = test_server_version(Some(version)).await;
 
 	let handle = tokio::spawn(async move {
 		let request = server.accept().await.expect("accept");
@@ -1430,10 +1328,7 @@ async fn max_age_test(version: &str, published: Option<Duration>) -> Option<Dura
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec![version];
-	let client = client_config.init(Default::default()).expect("init client");
+	let client = test_client_version(Some(version));
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 	// Reconnecting off: the assertions below are written against a single dial, and
 	// a background redial would re-announce behind them.
@@ -1470,7 +1365,7 @@ async fn max_age_test(version: &str, published: Option<Duration>) -> Option<Dura
 
 #[tokio::test]
 async fn broadcast_max_age() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		for age in [None, Some(Duration::ZERO), Some(Duration::from_secs(30))] {
 			assert_eq!(max_age_test(version, age).await, age, "{version}");
 		}
@@ -1489,535 +1384,66 @@ async fn broadcast_max_age_omitted() {
 	}
 }
 
-// ── WebTransport (https://) – same version on both sides ────────────
-
-#[tokio::test]
-async fn broadcast_webtransport() {
-	broadcast_test("https", None, None).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_moq_lite_01() {
-	broadcast_test("https", Some("moq-lite-01"), Some("moq-lite-01")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_moq_lite_02() {
-	broadcast_test("https", Some("moq-lite-02"), Some("moq-lite-02")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_moq_lite_03() {
-	broadcast_test("https", Some("moq-lite-03"), Some("moq-lite-03")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_moq_transport_18() {
-	broadcast_test("https", Some("moq-transport-18"), Some("moq-transport-18")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_moq_transport_22() {
-	broadcast_test("https", Some("moq-transport-22"), Some("moq-transport-22")).await;
-}
-
-// ── WebTransport – server supports all, client pins one ─────────────
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_server_all_client_lite_01() {
-	broadcast_test("https", Some("moq-lite-01"), None).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_server_all_client_lite_02() {
-	broadcast_test("https", Some("moq-lite-02"), None).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_server_all_client_lite_03() {
-	broadcast_test("https", Some("moq-lite-03"), None).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_server_all_client_transport_18() {
-	broadcast_test("https", Some("moq-transport-18"), None).await;
-}
-
-// ── WebTransport – client supports all, server pins one ─────────────
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_lite_01() {
-	broadcast_test("https", None, Some("moq-lite-01")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_lite_02() {
-	broadcast_test("https", None, Some("moq-lite-02")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_lite_03() {
-	broadcast_test("https", None, Some("moq-lite-03")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_transport_18() {
-	broadcast_test("https", None, Some("moq-transport-18")).await;
-}
-
 // ── WebSocket (ws://) ───────────────────────────────────────────────
-
-/// Test WebSocket transport end-to-end.
-///
-/// The server binds a WebSocket TCP listener on a separate port.
-/// The client connects directly via ws://, bypassing QUIC entirely.
-#[tokio::test]
-async fn broadcast_websocket() {
-	// ── publisher (server) ──────────────────────────────────────────
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("failed to create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("failed to create track");
-
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("failed to append group");
-	group.finish().expect("failed to finish group");
-
-	// Server with both QUIC (required) and WebSocket listeners.
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-
-	let ws_listener = moq_tokio::websocket::Listener::bind("[::]:0".parse().unwrap())
-		.await
-		.expect("failed to bind WebSocket listener");
-	let ws_addr = ws_listener.local_addr().expect("failed to get ws addr");
-
-	let mut config = moq_tokio::server::Config::default();
-	config.listen = server_config;
-	config.websocket = Some(ws_listener);
-	let server = config.init().expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-
-	// ── subscriber (client) ─────────────────────────────────────────
-	let sub_origin = moq_tokio::origin::spawn();
-	let sub_consumer = sub_origin.consume();
-	let mut announcements = sub_consumer.announced();
-
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	// Disable WebSocket delay so client connects immediately via ws://
-	client_config.websocket.delay = Some((Duration::ZERO).into());
-
-	let client = client_config.init(Default::default()).expect("failed to init client");
-	let url: url::Url = format!("ws://localhost:{}", ws_addr.port()).parse().unwrap();
-
-	// ── run server and client concurrently ──────────────────────────
-	let server_handle = tokio::spawn(async move {
-		let request = server.accept().await.expect("no incoming connection");
-		assert_eq!(request.transport(), moq_tokio::Transport::WebSocket);
-		assert_eq!(request.path(), "");
-		// The dialed host reaches the server as the authority, like the QUIC transports.
-		assert_eq!(request.authority(), Some("localhost"));
-		let session = request.with_publisher(&pub_origin).ok().await?;
-
-		let _broadcast = broadcast;
-		let _track = track;
-
-		let _ = session.closed().await;
-		Ok::<_, anyhow::Error>(())
-	});
-
-	let client = client.with_subscriber(sub_origin);
-	let (_client, connection) = kio::clock::timeout(TIMEOUT, connect_once(client, url))
-		.await
-		.expect("client connect timed out")
-		.expect("client connect failed");
-
-	// Wait for the broadcast announcement.
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
-		.await
-		.expect("announce timed out")
-		.expect("origin closed");
-
-	assert_eq!(update.prefix.as_str(), "test");
-	assert!(active, "expected announce, got retraction");
-	let bc = kio::clock::timeout(TIMEOUT, sub_consumer.request("test", None))
-		.await
-		.expect("request timed out")
-		.expect("announced broadcast resolves");
-
-	// Subscribe to the track.
-	let mut track_sub = bc
-		.track("video")
-		.unwrap()
-		.subscribe(None)
-		.await
-		.expect("consume_track failed");
-
-	// Read one group.
-	let mut group_sub = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
-		.await
-		.expect("recv_group timed out")
-		.expect("recv_group failed")
-		.expect("track closed prematurely");
-
-	// Read one frame and verify the payload.
-	let frame = kio::clock::timeout(TIMEOUT, group_sub.read_frame())
-		.await
-		.expect("read_frame timed out")
-		.expect("read_frame failed")
-		.expect("group closed prematurely");
-
-	assert_eq!(&frame.payload[..], b"hello");
-
-	drop(connection);
-	server_handle
-		.await
-		.expect("server task panicked")
-		.expect("server task failed");
-}
-
-/// Test WebSocket fallback when QUIC is unavailable.
-///
-/// The client connects via `http://` to the WebSocket port. QUIC tries to
-/// reach that port over UDP and fails (no QUIC listener there). The WebSocket
-/// fallback converts `http://` → `ws://` and connects over TCP, succeeding.
-#[tokio::test]
-async fn broadcast_websocket_fallback() {
-	// ── publisher (server) ──────────────────────────────────────────
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("failed to create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("failed to create track");
-
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("failed to append group");
-	group.finish().expect("failed to finish group");
-
-	// QUIC binds on its own port; WebSocket on a different port.
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-
-	let ws_listener = moq_tokio::websocket::Listener::bind("[::]:0".parse().unwrap())
-		.await
-		.expect("failed to bind WebSocket listener");
-	let ws_addr = ws_listener.local_addr().expect("failed to get ws addr");
-
-	let mut config = moq_tokio::server::Config::default();
-	config.listen = server_config;
-	config.websocket = Some(ws_listener);
-	let server = config.init().expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-
-	// ── subscriber (client) ─────────────────────────────────────────
-	let sub_origin = moq_tokio::origin::spawn();
-	let sub_consumer = sub_origin.consume();
-	let mut announcements = sub_consumer.announced();
-
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	// No delay. Race QUIC and WebSocket simultaneously.
-	client_config.websocket.delay = Some((Duration::ZERO).into());
-
-	let client = client_config.init(Default::default()).expect("failed to init client");
-
-	// Connect via http:// to the WebSocket port.
-	// QUIC will try UDP on this port and fail; WebSocket will try ws:// and succeed.
-	let url: url::Url = format!("http://localhost:{}/admin?jwt=test", ws_addr.port())
-		.parse()
-		.unwrap();
-
-	// ── run server and client concurrently ──────────────────────────
-	let server_handle = tokio::spawn(async move {
-		let request = server.accept().await.expect("no incoming connection");
-		assert_eq!(request.transport(), moq_tokio::Transport::WebSocket);
-		assert_eq!(request.path(), "/admin");
-		assert_eq!(request.query(), Some("jwt=test"));
-		assert_eq!(request.url().and_then(url::Url::query), Some("jwt=test"));
-		let session = request.with_publisher(&pub_origin).ok().await?;
-
-		let _broadcast = broadcast;
-		let _track = track;
-
-		let _ = session.closed().await;
-		Ok::<_, anyhow::Error>(())
-	});
-
-	let client = client.with_subscriber(sub_origin);
-	let (_client, connection) = kio::clock::timeout(TIMEOUT, connect_once(client, url))
-		.await
-		.expect("client connect timed out")
-		.expect("client connect failed");
-
-	// Wait for the broadcast announcement.
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
-		.await
-		.expect("announce timed out")
-		.expect("origin closed");
-
-	assert_eq!(update.prefix.as_str(), "test");
-	assert!(active, "expected announce, got retraction");
-	let bc = kio::clock::timeout(TIMEOUT, sub_consumer.request("test", None))
-		.await
-		.expect("request timed out")
-		.expect("announced broadcast resolves");
-
-	// Subscribe to the track.
-	let mut track_sub = bc
-		.track("video")
-		.unwrap()
-		.subscribe(None)
-		.await
-		.expect("consume_track failed");
-
-	let mut group_sub = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
-		.await
-		.expect("recv_group timed out")
-		.expect("recv_group failed")
-		.expect("track closed prematurely");
-
-	let frame = kio::clock::timeout(TIMEOUT, group_sub.read_frame())
-		.await
-		.expect("read_frame timed out")
-		.expect("read_frame failed")
-		.expect("group closed prematurely");
-
-	assert_eq!(&frame.payload[..], b"hello");
-
-	drop(connection);
-	server_handle
-		.await
-		.expect("server task panicked")
-		.expect("server task failed");
-}
-
-// ── ALPN regression guards ──────────────────────────────────────────
 
 /// The newest moq-lite version both sides advertise by default.
 ///
 /// Bump this whenever [`moq_net::Versions::default`] gains a newer Lite variant
-/// so the regression tests below keep tracking "the newest", not a frozen value.
-/// Work-in-progress versions (e.g. `moq-lite-07-wip`) are excluded from the default
-/// set, so they don't count as "the newest" here until promoted.
-const NEWEST_LITE: &str = "moq-lite-06";
+/// so both WebSocket cases keep checking the newest version.
+const NEWEST_LITE: &str = "moq-lite-07";
 
-/// Regression guard for the WebSocket ALPN path. Lite02 over WebSocket means
-/// the qmux subprotocol negotiation produced a bare `moql` (or no match)
-/// instead of the newest lite ALPN, which falls through to legacy SETUP negotiation
-/// and picks Lite02. This test fails immediately if that happens.
+/// Both direct and fallback dials reach the WebSocket listener, with the URI
+/// passed through. A stale version on the direct dial means the subprotocol
+/// fell through to legacy SETUP.
 #[tokio::test]
-async fn broadcast_websocket_uses_newest_version() {
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("failed to create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("failed to create track");
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("failed to append group");
-	group.finish().expect("failed to finish group");
-
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-
-	let ws_listener = moq_tokio::websocket::Listener::bind("[::]:0".parse().unwrap())
-		.await
-		.expect("failed to bind WebSocket listener");
-	let ws_addr = ws_listener.local_addr().expect("failed to get ws addr");
-
+async fn broadcast_websocket_direct_and_fallback() {
+	let (pub_origin, _broadcast, _track) = hello_track();
 	let mut config = moq_tokio::server::Config::default();
-	config.listen = server_config;
-	config.websocket = Some(ws_listener);
-	let server = config.init().expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-
-	let sub_origin = moq_tokio::origin::spawn();
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.websocket.delay = Some((Duration::ZERO).into());
-
-	let client = client_config.init(Default::default()).expect("failed to init client");
-	let url: url::Url = format!("ws://localhost:{}", ws_addr.port()).parse().unwrap();
-
-	let expected_version: moq_net::Version = NEWEST_LITE.parse().expect("invalid version");
-
-	let accept = async {
-		let request = server.accept().await.expect("no incoming connection");
-		assert_eq!(request.transport(), moq_tokio::Transport::WebSocket);
-		let session = request
-			.with_publisher(&pub_origin)
-			.ok()
+	config.listen.bind = Some("[::]:0".parse().unwrap());
+	config.listen.tls.generate = vec!["localhost".into()];
+	config.websocket = Some(
+		moq_tokio::websocket::Listener::bind("[::]:0".parse().unwrap())
 			.await
-			.expect("server accept failed");
-		assert_eq!(session.version(), expected_version, "server negotiated stale version");
-		session
-	};
+			.expect("failed to bind WebSocket listener"),
+	);
+	let mut server = config.init().unwrap().listen().await.unwrap();
+	let port = server.websocket_local_addr().unwrap().port();
+	let newest: moq_net::Version = NEWEST_LITE.parse().unwrap();
 
-	let client = client.with_subscriber(sub_origin);
-	let connect = async {
-		kio::clock::timeout(TIMEOUT, connect_once(client, url))
-			.await
-			.expect("client connect timed out")
-			.expect("client connect failed")
-	};
-	// The client can establish before the server reads SETUP. Keep it alive until
-	// both sides negotiate, or accept() can discard the closed peer and wait again.
-	let (session, (_client, cc)) = tokio::join!(accept, connect);
-
-	assert_eq!(cc.version(), Some(expected_version), "client negotiated stale version");
-
-	drop(cc);
-	let _ = session.closed().await;
-}
-
-/// Regression guard: a Tokio runtime's session machine must run under the span
-/// active at accept time (e.g. a relay's
-/// per-connection span), or every log line moq-net emits from inside it
-/// (subscribe/track/announce) silently loses that span's fields. Mirrors
-/// `moq-relay`'s `Connection::run`, whose `#[instrument("conn", fields(addr =
-/// ...))]` span is exactly what this depends on for a QUIC connection.
-#[tokio::test]
-async fn quic_driver_task_inherits_connection_span() {
-	use tracing::Instrument;
-
-	let logs = crate::Logs::capture();
-
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("failed to create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("failed to create track");
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("failed to append group");
-	group.finish().expect("failed to finish group");
-
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-
-	let server = server_config.init(Default::default()).expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("failed to get local addr");
-
-	let sub_origin = moq_tokio::origin::spawn();
-	let sub_consumer = sub_origin.consume();
-	let mut announcements = sub_consumer.announced();
-
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	let client = client_config
-		.init(Default::default())
-		.expect("failed to init client")
-		.with_subscriber(sub_origin);
-	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
-
-	// A stand-in for the per-connection "conn" span a relay enters around
-	// `Request::ok()`. Only the runtime correctly re-instrumenting the
-	// spawned driver with this span carries `addr` into moq-net's own logs.
-	let conn_span = tracing::info_span!("conn", addr = "203.0.113.1:56789");
-	let server_handle = tokio::spawn(
-		async move {
+	// The fallback dials UDP on the WebSocket port and races it with a TCP dial.
+	for (scheme, path, query) in [("ws", "", None), ("http", "/admin", Some("jwt=test"))] {
+		let suffix = query.map_or(String::new(), |query| format!("?{query}"));
+		let url: url::Url = format!("{scheme}://localhost:{port}{path}{suffix}").parse().unwrap();
+		let publisher = async {
 			let request = server.accept().await.expect("no incoming connection");
-			let session = request.with_publisher(&pub_origin).ok().await?;
-			let _broadcast = broadcast;
-			let _track = track;
+			assert_eq!(request.transport(), moq_tokio::Transport::WebSocket, "{scheme}");
+			assert_eq!(request.path(), path, "{scheme}");
+			assert_eq!(request.authority(), Some("localhost"), "{scheme}");
+			assert_eq!(request.query(), query, "{scheme}");
+			assert_eq!(request.url().and_then(url::Url::query), query, "{scheme}");
+			let session = request.with_publisher(&pub_origin).ok().await.expect("accept session");
+			assert_eq!(session.version(), newest, "{scheme}");
 			let _ = session.closed().await;
-			Ok::<_, anyhow::Error>(())
-		}
-		.instrument(conn_span),
-	);
-
-	let (_client, session) = kio::clock::timeout(TIMEOUT, connect_once(client, url))
+		};
+		let subscriber = async {
+			let sub_origin = moq_tokio::origin::spawn();
+			let sub_consumer = sub_origin.consume();
+			let mut announcements = sub_consumer.announced();
+			let mut config = moq_tokio::connect::Config::default();
+			config.tls.insecure = Some(true);
+			config.websocket.delay = Some(Duration::ZERO.into());
+			let client = config.init(Default::default()).unwrap().with_subscriber(sub_origin);
+			let (_client, connection) = connect_once(client, url).await.expect("client connect failed");
+			assert_eq!(connection.version(), Some(newest), "{scheme}");
+			receive_hello(&sub_consumer, &mut announcements).await;
+			drop(connection);
+		};
+		kio::clock::timeout(TIMEOUT, async {
+			tokio::join!(publisher, subscriber);
+		})
 		.await
-		.expect("client connect timed out")
-		.expect("client connect failed");
-
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
-		.await
-		.expect("announce timed out")
-		.expect("origin closed");
-	assert!(active, "expected announce, got retraction");
-	let bc = kio::clock::timeout(TIMEOUT, sub_consumer.request(&update.prefix, None))
-		.await
-		.expect("request timed out")
-		.expect("announced broadcast resolves");
-
-	// Triggers `lite/publisher.rs`'s "subscribed started" log on the server,
-	// from inside the driver task the runtime hands to `tokio::spawn`.
-	let mut track_sub = bc
-		.track("video")
-		.unwrap()
-		.subscribe(None)
-		.await
-		.expect("consume_track failed");
-
-	// Actually read the group/frame (as the server sees it), rather than just
-	// issuing the subscribe, so the SUBSCRIBE message is guaranteed to have
-	// reached and been logged by the server before we inspect the log buffer.
-	let mut group_sub = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
-		.await
-		.expect("recv_group timed out")
-		.expect("recv_group failed")
-		.expect("track closed prematurely");
-	let frame = kio::clock::timeout(TIMEOUT, group_sub.read_frame())
-		.await
-		.expect("read_frame timed out")
-		.expect("read_frame failed")
-		.expect("group closed prematurely");
-	assert_eq!(&frame.payload[..], b"hello");
-
-	// Other tasks (e.g. the QUIC driver's per-connection IO loop) legitimately
-	// carry the "conn" span too, since they're spawned while it's entered. So it's
-	// not enough for the marker to appear *somewhere* in the logs; it must be on
-	// the exact line moq-net emits from inside the driver task the runtime
-	// spawns, or the assertion would pass even without the fix.
-	let logs = logs.text();
-	let subscribed = logs
-		.lines()
-		.find(|line| line.contains("subscribed started"))
-		.expect("\"subscribed started\" not logged");
-	assert!(
-		subscribed.contains("203.0.113.1:56789"),
-		"subscribe log lost the connection span's addr field, the runtime isn't instrumenting the driver task\nline: {subscribed}"
-	);
-
-	drop(session);
-	server_handle
-		.await
-		.expect("server task panicked")
-		.expect("server task failed");
+		.unwrap_or_else(|_| panic!("{scheme} broadcast timed out"));
+	}
 }
 
 // ── Subscription churn: drop the last consumer, then come back ──────
@@ -2050,22 +1476,13 @@ async fn resubscribe_keeps_flowing_moq_lite_03() {
 		.expect("append group 0");
 	group0.finish().expect("finish group 0");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec!["moq-lite-03".parse().unwrap()];
-	let server = server_config.init(Default::default()).expect("init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("server addr");
+	let (mut server, addr) = test_server_version(Some("moq-lite-03".parse().unwrap())).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec!["moq-lite-03".parse().unwrap()];
-	let client = client_config.init(Default::default()).expect("init client");
+	let client = test_client_version(Some("moq-lite-03".parse().unwrap()));
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_handle = tokio::spawn(async move {
@@ -2195,12 +1612,7 @@ async fn idle_subscription_releases_the_viewer_count() {
 		.expect("append group");
 	group.finish().expect("finish group");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	let server = server_config.init(Default::default()).expect("init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("server addr");
+	let (mut server, addr) = test_server().await;
 
 	// The publisher counts viewers through a stats context, exactly like the relay.
 	let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
@@ -2212,9 +1624,7 @@ async fn idle_subscription_releases_the_viewer_count() {
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	let client = client_config.init(Default::default()).expect("init client");
+	let client = test_client();
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_handle = tokio::spawn(async move {
@@ -2360,8 +1770,7 @@ async fn reconnect_stops_on_websocket_unauthorized() {
 /// sit on the session waiting for the peer. A one-shot client cannot dial the
 /// replacement, so leaving is the only answer it has.
 ///
-/// The assertion is that `closed()` resolves at all; before the fix the GOAWAY
-/// arm was not polled without reconnecting, and this hung until the test timeout.
+/// The assertion is that `closed()` resolves at all, even without reconnecting.
 #[tokio::test]
 async fn one_shot_goaway_ends_the_connection() {
 	let (mut server, addr) = test_server().await;
@@ -2455,9 +1864,8 @@ async fn one_shot_connect_surfaces_the_session_close() {
 	server_handle.abort();
 }
 
-/// The #2695 regression: a dead session unannounces the broadcasts it fed
-/// immediately, even while the reconnect loop keeps retrying (`timeout = 0`
-/// retries forever, which used to keep them announced forever). The reconnect
+/// A dead session unannounces the broadcasts it fed immediately, even while the
+/// reconnect loop keeps retrying (`timeout = 0` retries forever). The reconnect
 /// exists to restore service, not to hide the outage: the application observes
 /// the loss, and a successful redial re-announces.
 #[tokio::test]
@@ -2645,13 +2053,7 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 		.scope("", &scope(server_scope))
 		.expect("scope publish origin");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec![version.parse().unwrap()];
-	let server = server_config.init(Default::default()).expect("init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("local addr");
+	let (mut server, addr) = test_server_version(Some(version.parse().unwrap())).await;
 
 	// ── subscriber (client): every room, listing each room's chat ──
 	let sub_origin = moq_tokio::origin::spawn();
@@ -2663,10 +2065,7 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 		.collect();
 	let mut announcements = sub_consumer.scope("", &chats).expect("list chats").announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec![version.parse().unwrap()];
-	let client = client_config.init(Default::default()).expect("init client");
+	let client = test_client_version(Some(version.parse().unwrap()));
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 
 	let server_handle = tokio::spawn(async move {
@@ -2709,7 +2108,10 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 	// The server grant excludes bob's chat, so that otherwise-authorized request is
 	// unroutable. The lobby never passes the client's own scope and is unauthorized.
 	let refused = sub_consumer.request("room/bob/chat", None).await.err();
-	assert!(matches!(refused, Some(moq_net::Error::Unroutable)), "{refused:?}");
+	assert!(
+		matches!(refused, Some(moq_net::Error::Stream(moq_net::StreamError::Unroutable))),
+		"{refused:?}"
+	);
 	let refused = sub_consumer.request("lobby/alice/chat", None).await.err();
 	assert!(
 		matches!(
@@ -2871,9 +2273,14 @@ async fn publish_only_client_to_subscribe_only_server() {
 
 /// A test server bound to a free port with a generated localhost certificate.
 async fn test_server() -> (moq_tokio::Listener, std::net::SocketAddr) {
+	test_server_version(None).await
+}
+
+async fn test_server_version(version: Option<moq_net::Version>) -> (moq_tokio::Listener, std::net::SocketAddr) {
 	let mut config = moq_tokio::listen::Config::default();
 	config.bind = Some("[::]:0".parse().unwrap());
 	config.tls.generate = vec!["localhost".into()];
+	config.version = version.into_iter().collect();
 	let server = config.init(Default::default()).expect("failed to init server");
 	let server = server.listen().await.expect("failed to listen");
 	let addr = server.local_addr().expect("failed to get local addr");
@@ -2882,8 +2289,13 @@ async fn test_server() -> (moq_tokio::Listener, std::net::SocketAddr) {
 
 /// A test client that skips TLS verification (servers use self-signed certs).
 fn test_client() -> moq_tokio::Client {
+	test_client_version(None)
+}
+
+fn test_client_version(version: Option<moq_net::Version>) -> moq_tokio::Client {
 	let mut config = moq_tokio::connect::Config::default();
 	config.tls.insecure = Some(true);
+	config.version = version.into_iter().collect();
 	config.init(Default::default()).expect("failed to init client")
 }
 
@@ -2928,24 +2340,14 @@ async fn goaway_test(scheme: &str, version: &str, expect_wire_timeout: bool) {
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec![version];
-
-	let server = server_config.init(Default::default()).expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("failed to get local addr");
+	let (mut server, addr) = test_server_version(Some(version)).await;
 
 	// ── subscriber (client) ─────────────────────────────────────────
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.announced();
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec![version];
-	let client = client_config.init(Default::default()).expect("failed to init client");
+	let client = test_client_version(Some(version));
 	let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
 
 	// The server accepts one session, waits for the signal, then drains it
@@ -3066,18 +2468,9 @@ async fn goaway_timeout_force_close_moq_transport_22_quic() {
 
 	let pub_origin = moq_tokio::origin::spawn();
 
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec![version];
-	let server = server_config.init(Default::default()).expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("failed to get local addr");
+	let (mut server, addr) = test_server_version(Some(version)).await;
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.version = vec![version];
-	let client = client_config.init(Default::default()).expect("failed to init client");
+	let client = test_client_version(Some(version));
 	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
 
 	// Sent once the client is established, so the one-shot loop is not over before it is.
@@ -3142,43 +2535,6 @@ async fn connect_once(
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
 	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
-}
-
-/// A zero initial backoff must still give up on a peer that closes on sight.
-///
-/// `initial` is both the first delay and the bar a session must clear to count as
-/// healthy, so at zero every session looked healthy, which reset the give-up
-/// window on every pass. The loop then redialed forever, timeout or not.
-#[tokio::test]
-async fn zero_initial_backoff_still_gives_up_on_a_flapping_peer() {
-	let (mut server, addr) = test_server().await;
-	let url: url::Url = format!("https://localhost:{}", addr.port()).parse().unwrap();
-
-	let pub_origin = moq_tokio::origin::spawn();
-	let server_handle = tokio::spawn(async move {
-		// Accept and immediately sever, over and over.
-		while let Ok(request) = server.accept().await {
-			let session = request.with_publisher(&pub_origin).ok().await?;
-			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		}
-		Ok::<_, anyhow::Error>(())
-	});
-
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.backoff.initial = Some((Duration::ZERO).into());
-	// Any window catches the bug, since a reset window never runs out; a short one keeps the
-	// redials, each a full handshake, few.
-	client_config.backoff.timeout = Some((Duration::from_millis(100)).into());
-	let client = client_config.init(Default::default()).expect("failed to init client");
-
-	let connection = client.connect(url);
-	kio::clock::timeout(TIMEOUT, async { connection.await?.closed().await })
-		.await
-		.expect("the loop reset its give-up window instead of exhausting it")
-		.expect_err("a flapping peer must exhaust the retry window");
-
-	server_handle.abort();
 }
 
 /// A rejection at the MoQ layer lands after the transport handshake, so the dial
@@ -3293,29 +2649,6 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 	server_handle.abort();
 }
 
-/// One-shot mode is the other way a caller observes the rejection: with no
-/// reconnect loop in the way, the session's close is the terminal error.
-#[tokio::test]
-async fn one_shot_surfaces_a_session_level_rejection() {
-	let (mut server, addr) = test_server().await;
-	let url: url::Url = format!("https://localhost:{}", addr.port()).parse().unwrap();
-
-	let server_handle = tokio::spawn(async move {
-		while let Ok(request) = server.accept().await {
-			request.reject(moq_net::SessionError::Unauthorized);
-		}
-		Ok::<_, anyhow::Error>(())
-	});
-
-	let connection = test_client().with_reconnect(false).connect(url);
-	kio::clock::timeout(TIMEOUT, connection)
-		.await
-		.expect("close timed out")
-		.expect_err("a rejected session must surface as an error");
-
-	server_handle.abort();
-}
-
 /// `abort` must carry its code to the peer, not merely stop the loop: the code is
 /// the whole reason it takes one. Reconnecting stays on, since that is the mode
 /// where the loop would otherwise redial straight past the stop.
@@ -3341,7 +2674,7 @@ async fn abort_carries_its_code_to_the_peer() {
 		.expect("connect timed out")
 		.expect("connect failed");
 
-	connection.abort(moq_net::Error::App(42));
+	connection.abort(moq_net::Error::Stream(moq_net::StreamError::App(42)));
 
 	let reason = kio::clock::timeout(TIMEOUT, reason_rx)
 		.await

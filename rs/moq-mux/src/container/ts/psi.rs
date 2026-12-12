@@ -206,6 +206,11 @@ pub(super) struct Pmt {
 }
 
 impl Pmt {
+	/// An explicit program filters tables sharing a PID. A single-program import follows the PAT's PID.
+	pub fn matches(&self, program: Option<u16>) -> bool {
+		program.is_none_or(|number| number == self.program_number)
+	}
+
 	/// Parse one CRC-checked PMT section. `None` for a table not yet in force, one that
 	/// claims more than one section (a PMT never does), or one whose lengths overrun it.
 	pub fn parse(section: &[u8]) -> Option<Self> {
@@ -444,12 +449,13 @@ pub(super) fn has_optional_header(stream_id: u8) -> bool {
 	!matches!(stream_id, 0xbc | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf8 | 0xff)
 }
 
-/// Whether a PMT `stream_type` carries video (ISO 13818-1 Table 2-34, and VC-1's 0xEA), whose
-/// PES alone may leave `PES_packet_length` unbounded.
+/// Whether a PMT `stream_type` carries video (ISO 13818-1 Table 2-34, AVS's 0x42, Dirac's 0xD1,
+/// and VC-1's 0xEA), whose PES alone may leave `PES_packet_length` unbounded. A video stream
+/// carried under a private stream type (0x06 with a registration descriptor) is not recognized.
 pub(super) fn is_video_stream_type(stream_type: u8) -> bool {
 	matches!(
 		stream_type,
-		0x01 | 0x02 | 0x10 | 0x1b | 0x1e..=0x26 | 0x28..=0x2b | 0x31..=0x35 | 0xea
+		0x01 | 0x02 | 0x10 | 0x1b | 0x1e..=0x26 | 0x28..=0x2b | 0x31..=0x35 | 0x42 | 0xd1 | 0xea
 	)
 }
 

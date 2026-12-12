@@ -21,7 +21,7 @@ Decided 2026-11-28 (maintainer, `/quest-import` of
   routes may carry two different streams. Failover between routes with one
   identity already works (`route_health.rs` `silent_kill`), and lite-07
   carries the publisher's identity, so
-  [lite-07 finalization](/quest/m2/lite07-finalize.md) makes it the default.
+  [lite-07 finalization](https://github.com/moq-dev/moq/pull/10595) makes it the default.
   The issue's reply asks the reporter to re-run with `--version
   moq-lite-07-wip` on all four processes.
 - m3: a bug in shipped code that a named user hit.
@@ -49,4 +49,4 @@ not on the message text.
 
 ## Related
 
-- [Route health failover](/quest/m3/route-health/failover.md) - measures how long a dead route takes to detect
+- [Route health](/quest/m3/route-health/README.md) - measures how long a dead route takes to detect

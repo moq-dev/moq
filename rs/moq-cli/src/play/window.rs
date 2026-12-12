@@ -35,6 +35,8 @@ const MAX_PRESENT_RETRIES: u32 = 8;
 
 /// What the media, transport, and signal tasks tell the event loop.
 pub(super) enum Event {
+	/// The rendition whose pictures are reaching the screen.
+	VideoReport(Option<Arc<moq_mux::report::Received>>),
 	/// New media is queued; redraw.
 	Wake,
 	/// Stop now: Ctrl-C, or the transport is gone and there is nothing more coming.
@@ -43,14 +45,14 @@ pub(super) enum Event {
 	/// still queued, then stop.
 	Ended,
 	Failed(String),
-	/// Audio resumed after a declared silence, starting at this media timestamp.
-	Utterance(Duration),
+	/// Audio resumed after a declared silence.
+	Utterance(moq_audio::playout::Utterance),
 	/// Received audio the player discarded rather than played to bound its
-	/// delay: skipped at the fast threshold, or refused by a full sink. `skip`
-	/// marks the first frame of a spell, one jump however many frames it spans.
+	/// delay: skipped at the fast threshold, or refused by a full sink. `skips`
+	/// counts the spells it started, each one jump however many frames it spans.
 	Trimmed {
 		audio: Duration,
-		skip: bool,
+		skips: u64,
 	},
 }
 
@@ -63,6 +65,7 @@ pub fn run(
 	origin: moq_net::origin::Consumer,
 	broadcast: String,
 	args: Args,
+	echo: Option<crate::report::EchoTarget>,
 	network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let event_loop = EventLoop::<Event>::with_user_event()
@@ -82,6 +85,7 @@ pub fn run(
 
 	let media = tokio::spawn(
 		Media {
+			echo,
 			origin,
 			broadcast: broadcast.clone(),
 			args,
@@ -162,7 +166,58 @@ async fn watch_network(mut tasks: tokio::task::JoinSet<anyhow::Result<()>>, prox
 	}
 }
 
+/// Video feedback starts after the first picture and ends with the rendition.
+struct Screen {
+	report: Arc<moq_mux::report::Received>,
+	state: ScreenState,
+}
+
+enum ScreenState {
+	Starting,
+	Playing { deadline: Instant },
+	Stalled,
+}
+
+impl Screen {
+	fn deadline(&self) -> Option<Instant> {
+		match self.state {
+			ScreenState::Playing { deadline } => Some(deadline),
+			_ => None,
+		}
+	}
+
+	fn sample(&mut self, now: Instant) {
+		if let Some(deadline) = self.deadline()
+			&& now >= deadline
+		{
+			self.report.stall(deadline);
+			self.state = ScreenState::Stalled;
+		}
+	}
+
+	fn shown(&mut self, now: Instant) {
+		self.sample(now);
+		if matches!(self.state, ScreenState::Stalled) {
+			self.report.resume();
+		}
+		// As in @moq/watch: half a second without another picture after playback starts.
+		self.state = ScreenState::Playing {
+			deadline: now.saturating_add(Duration::from_millis(500)),
+		};
+	}
+}
+
+impl Drop for Screen {
+	fn drop(&mut self) {
+		self.sample(Instant::now());
+		if matches!(self.state, ScreenState::Stalled) {
+			self.report.resume();
+		}
+	}
+}
+
 struct App {
+	report: Option<Screen>,
 	title: String,
 	video: Arc<Mutex<VecDeque<moq_video::Frame>>>,
 	presentation: Consumer,
@@ -190,6 +245,7 @@ impl App {
 		viewport: tokio::sync::watch::Sender<Option<Orientation>>,
 	) -> Self {
 		Self {
+			report: None,
 			title,
 			video,
 			presentation,
@@ -216,6 +272,11 @@ impl App {
 			.presentation
 			.present(video.iter().map(|frame| frame.timestamp), cutoff)
 		{
+			if let Some(screen) = &self.report
+				&& index > 0
+			{
+				screen.report.late(index as u64);
+			}
 			for _ in 0..=index {
 				due = video.pop_front();
 			}
@@ -244,7 +305,14 @@ impl App {
 		// and an ending stream would exit first. Bounded, so a surface that can
 		// never present fails instead of looping.
 		match presented {
-			Presented::Shown => self.retries = 0,
+			Presented::Shown => {
+				if (popped || self.retries > 0)
+					&& let Some(screen) = &mut self.report
+				{
+					screen.shown(Instant::now());
+				}
+				self.retries = 0;
+			}
 			// Giving up is a dropped frame, not a failure: the next one redraws.
 			// Retrying without a budget would spin, since each retry asks for the
 			// redraw that produces the next one.
@@ -301,6 +369,12 @@ impl ApplicationHandler<Event> for App {
 
 	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
 		match event {
+			Event::VideoReport(report) => {
+				self.report = report.map(|report| Screen {
+					report,
+					state: ScreenState::Starting,
+				})
+			}
 			Event::Wake => {
 				if let Some(display) = &self.display {
 					display.window.request_redraw();
@@ -363,7 +437,15 @@ impl ApplicationHandler<Event> for App {
 		}
 
 		let now = kio::clock::now();
-		match self.next_redraw {
+		if let Some(screen) = &mut self.report {
+			screen.sample(now);
+		}
+		let deadline = self
+			.next_redraw
+			.into_iter()
+			.chain(self.report.as_ref().and_then(Screen::deadline))
+			.min();
+		match deadline {
 			Some(deadline) if deadline <= now => {
 				self.next_redraw = None;
 				if let Some(display) = &self.display {
@@ -650,5 +732,34 @@ impl Presenter {
 			pass.set_bind_group(0, bind, &[]);
 			pass.draw(0..3, 0..1);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn video_feedback_times_each_stall_from_its_deadline() {
+		tokio::time::pause();
+		let report = Arc::new(moq_mux::report::Received::default());
+		let mut screen = Screen {
+			report: report.clone(),
+			state: ScreenState::Starting,
+		};
+		tokio::time::advance(Duration::from_secs(1)).await;
+		screen.shown(Instant::now());
+		assert_eq!(report.stats().stalls, 0);
+		tokio::time::advance(Duration::from_millis(700)).await;
+		screen.sample(Instant::now());
+		screen.sample(Instant::now());
+		assert_eq!(report.stats().stalls, 1);
+		assert_eq!(report.stats().stalled, Duration::from_millis(200));
+		screen.shown(Instant::now());
+		tokio::time::advance(Duration::from_millis(600)).await;
+		drop(screen);
+		tokio::time::advance(Duration::from_secs(1)).await;
+		assert_eq!(report.stats().stalls, 2);
+		assert_eq!(report.stats().stalled, Duration::from_millis(300));
 	}
 }

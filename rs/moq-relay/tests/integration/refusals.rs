@@ -6,27 +6,9 @@ use std::time::Duration;
 
 use moq_relay::{Config, Relay};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+use crate::{certificate, client};
 
-fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
-	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("cert params");
-	let cert = params.self_signed(&key).expect("self-signed cert");
-	let cert_path = dir.join("cert.pem");
-	let key_path = dir.join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).expect("write cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write key");
-	(cert_path, key_path)
-}
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// QUIC and HTTP on ephemeral ports, `/metrics` on the internal listener, and no
 /// admission configured: each test sets its own. WebSocket is served only when `ws`,
@@ -105,16 +87,6 @@ impl Running {
 	}
 }
 
-pub(crate) fn client() -> moq_tokio::Client {
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
-	config
-		.init(Default::default())
-		.expect("client init")
-		.with_reconnect(false)
-}
-
 /// Dial `url` as a publisher or a subscriber and require the relay to refuse.
 /// A client may finish connecting before the relay's verdict lands, so a session
 /// that closes promptly counts as refused too.
@@ -135,45 +107,30 @@ async fn assert_refused(url: url::Url, publisher: bool) {
 	}
 }
 
-/// A path the public rules do not reach is `refused`.
+/// Count path refusals and publishing without a grant separately, with stats disabled.
 #[tokio::test]
-async fn refused_sessions_are_counted() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let mut config = config(dir.path(), false);
-	config.auth.public = vec!["anon".parse().unwrap()];
-	let relay = start(config).await;
-
-	assert_eq!(relay.refused("refused").await, 0);
-	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
-	assert_eq!(relay.refused("refused").await, 1);
-	assert_eq!(relay.refused("forbidden").await, 0);
-	relay.stop().await;
-}
-
-/// The WebSocket path counts a refusal the same way.
-#[tokio::test]
-async fn websocket_refused_sessions_are_counted() {
+async fn admission_refusals_are_counted_by_reason() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path(), true);
-	config.auth.public = vec!["anon".parse().unwrap()];
-	let relay = start(config).await;
-
-	assert_refused(format!("ws://{}/rooms", relay.http).parse().unwrap(), false).await;
-	assert_eq!(relay.refused("refused").await, 1);
-	relay.stop().await;
-}
-
-/// A grant that only allows subscribing refuses a publisher as `forbidden`.
-#[tokio::test]
-async fn forbidden_sessions_are_counted() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let mut config = config(dir.path(), false);
 	config.auth.public_subscribe = vec!["anon".parse().unwrap()];
 	let relay = start(config).await;
 
+	assert_eq!(relay.refused("refused").await, 0);
+	for (index, url) in [
+		format!("https://{}/rooms", relay.quic),
+		format!("ws://{}/rooms", relay.http),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		assert_refused(url.parse().unwrap(), false).await;
+		assert_eq!(relay.refused("refused").await, index as u64 + 1, "{url}");
+		assert_eq!(relay.refused("forbidden").await, 0, "{url}");
+	}
+
 	assert_refused(format!("https://{}/anon", relay.quic).parse().unwrap(), true).await;
 	assert_eq!(relay.refused("forbidden").await, 1);
-	assert_eq!(relay.refused("refused").await, 0);
+	assert_eq!(relay.refused("refused").await, 2);
 	relay.stop().await;
 }
 
@@ -240,6 +197,8 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	config.stats.enabled = true;
 	config.stats.depth = 1;
 	config.stats.node = Some("test".into());
+	// Totals publish on this interval, which each wait below would otherwise sit out.
+	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
@@ -306,6 +265,8 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.enabled = true;
 	config.stats.node = Some("test".into());
+	// Totals publish on this interval, which each wait below would otherwise sit out.
+	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
 	let broadcast = relay
 		.origin
@@ -319,7 +280,7 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 	let mut totals = consumer.totals().unwrap();
 	for (index, error) in [
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
-		moq_net::Error::App(42),
+		moq_net::Error::Stream(moq_net::StreamError::App(42)),
 	]
 	.into_iter()
 	.enumerate()
@@ -447,7 +408,7 @@ async fn web_peer(addr: SocketAddr, alpn: &str) -> moq_tokio::quic::web::Session
 		.unwrap()
 		.await
 		.unwrap();
-	let request = web_transport_proto::ConnectRequest::new(
+	let request = moq_tokio::quic::web::ConnectRequest::new(
 		format!("https://{addr}/room?jwt=url-token")
 			.parse::<url::Url>()
 			.unwrap(),
@@ -464,7 +425,7 @@ async fn uri_setup_paths(io_uring: bool) {
 	let versions: Vec<moq_net::Version> = [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	]

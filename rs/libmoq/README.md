@@ -40,6 +40,7 @@ int32_t moq_error_retry(void);
 // Session
 int32_t moq_session_connect(const char *url, uintptr_t url_len, const moq_client_config *config, uint32_t origin_publish, uint32_t origin_consume, moq_state_callback on_state, void *user_data);
 moq_client_config moq_client_defaults(void);
+moq_idle_timeouts moq_idle_timeout_defaults(void);
 int32_t moq_session_close(uint32_t session);
 int32_t moq_session_allocator(uint32_t session);
 int32_t moq_allocator_reserve(uint32_t allocator, uint32_t track, uint64_t max_bps);
@@ -79,6 +80,8 @@ int32_t moq_session_request_free(uint32_t request);
 
 // Origin
 int32_t moq_origin_create(void);
+int32_t moq_origin_create_with(const moq_origin_config *config);
+// config (NULL for the default): proxy forwards broadcasts learned from other sessions to moq-lite-07 peers, as a relay does.
 int32_t moq_origin_close(uint32_t origin);
 int32_t moq_origin_request(uint32_t origin, const char *path, uintptr_t path_len, uint32_t identity, moq_status_callback on_broadcast, void *user_data);
 int32_t moq_origin_request_cancel(uint32_t task);
@@ -169,7 +172,7 @@ int32_t moq_track_request_accept(uint32_t request, const moq_track_info *info);
 int32_t moq_track_request_video(uint32_t request, const moq_video_init *config);
 int32_t moq_track_request_audio(uint32_t request, const moq_audio_init *config);
 int32_t moq_track_request_encode_video(uint32_t request, const moq_video_encoder_input *input, const moq_video_encoder_output *output, const moq_video_encode_options *options);
-int32_t moq_track_request_encode_audio(uint32_t request, const moq_audio_encoder_input *input, const moq_audio_encoder_output *output, uint32_t allocator);
+int32_t moq_track_request_encode_audio(uint32_t request, const moq_audio_encoder_input *input, const moq_audio_encoder_output *output, const moq_audio_encode_options *options);
 int32_t moq_track_request_abort(uint32_t request, uint16_t error_code);
 int32_t moq_track_request_free(uint32_t request);
 int32_t moq_group_request_start(uint32_t request, uint64_t *dst);
@@ -239,10 +242,10 @@ are exact `moq_timestamp` records, `value` units at `scale` units per second.
 A scale-less track has no time, so there `has_scale` is false and `value` is
 the frame's group key (a datagram's sequence). Every write takes a non-NULL
 timestamp: `moq_publish_track_frame` and `moq_publish_group_frame` convert
-theirs to the track's timescale, a microsecond one unless
-`moq_track_info.timescale` sets another with `timescale_present` true, and `moq_publish_group_start` reads
-the key a scale-less group's frames carry. `timescale_present` with a zero
-`timescale` creates a scale-less raw track, whose writes take unscaled keys.
+theirs to the track's timescale, and `moq_publish_group_start` reads the key a
+scale-less group's frames carry. A raw track is scale-less unless
+`moq_track_info.timescale` sets one, such as 1000000 for microseconds, so a NULL
+or zeroed info takes unscaled keys, like a datagram track.
 `moq_consume_track_read` points
 `moq_raw_read.frame.timestamp` at the timestamp read, never NULL, valid until
 the read is freed.
@@ -254,7 +257,8 @@ A failure that belongs to one group is that group's: a raw reader gets a
 
 `moq_consume_meta` reads a track's metadata: each frame's group, index,
 declared size, and timestamp in a `moq_meta_read`'s `header`, without its
-payload, and a gap for a group that failed partway. Each read is borrowed for
+payload, group by group in start order, and a gap for groups it read past,
+skipped or failed partway, as a raw reader does. Each read is borrowed for
 its callback, so there is nothing to free. It is a subscription of its own
 beside any `moq_consume_track` of the same track.
 

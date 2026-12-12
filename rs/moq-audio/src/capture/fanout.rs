@@ -17,7 +17,7 @@ const RETENTION: Duration = Duration::from_millis(80);
 pub struct Buffer {
 	/// Samples in the consumer's fixed input layout.
 	pub data: Arc<[f32]>,
-	/// When the first sample was captured, stamped once before fanout.
+	/// When the first sample was captured, as the source estimated it before fanout.
 	pub captured: Instant,
 	/// Whether samples were lost before this buffer, including this reader's lag.
 	pub gap: bool,
@@ -25,7 +25,8 @@ pub struct Buffer {
 
 #[derive(Debug)]
 struct State {
-	buffers: VecDeque<Buffer>,
+	buffers: VecDeque<(u64, Buffer)>,
+	end_sample: u64,
 	first: u64,
 	next: u64,
 	samples: usize,
@@ -44,6 +45,7 @@ impl Producer {
 		Self {
 			state: kio::Producer::new(State {
 				buffers: VecDeque::new(),
+				end_sample: 0,
 				first: 0,
 				next: 0,
 				samples: 0,
@@ -56,25 +58,31 @@ impl Producer {
 	}
 
 	pub(super) fn consume(&self) -> Consumer {
+		let reader = self.state.consume();
+		let state = self.state.read();
 		Consumer {
-			state: self.state.consume(),
-			next: self.state.read().next,
+			state: reader,
+			next: state.next,
+			next_sample: state.end_sample,
+			dropped_samples: 0,
 			input: self.input.clone(),
 			source: self.source.clone(),
 			device: self.device.clone(),
 		}
 	}
 
-	pub(super) fn write(&self, buffer: Buffer) {
+	pub(super) fn write(&self, buffer: Buffer, dropped_samples: u64) {
 		let Ok(mut state) = self.state.write() else { return };
 		let limit = (u128::from(self.input.sample_rate) * RETENTION.as_nanos() / 1_000_000_000) as usize
 			* self.input.layout.channels() as usize;
 		state.samples += buffer.data.len();
-		state.buffers.push_back(buffer);
+		let first_sample = state.end_sample.saturating_add(dropped_samples);
+		state.end_sample = first_sample.saturating_add(buffer.data.len() as u64);
+		state.buffers.push_back((first_sample, buffer));
 		state.next += 1;
 		// Keep one complete host buffer even when it is larger than the history budget.
 		while state.samples > limit && state.buffers.len() > 1 {
-			state.samples -= state.buffers.pop_front().unwrap().data.len();
+			state.samples -= state.buffers.pop_front().unwrap().1.data.len();
 			state.first += 1;
 		}
 	}
@@ -104,12 +112,19 @@ impl Drop for Producer {
 pub struct Consumer {
 	state: kio::Consumer<State>,
 	next: u64,
+	next_sample: u64,
+	dropped_samples: u64,
 	input: Input,
 	source: Source,
 	device: Option<Device>,
 }
 
 impl Consumer {
+	/// Known interleaved samples missed before the most recently read buffer.
+	pub(crate) fn dropped_samples(&self) -> u64 {
+		self.dropped_samples
+	}
+
 	/// The PCM format shared by every consumer of this capture.
 	pub fn input(&self) -> &Input {
 		&self.input
@@ -120,7 +135,7 @@ impl Consumer {
 		&self.source
 	}
 
-	/// The concrete microphone in use, or none for system audio.
+	/// The concrete microphone in use, or none for system or application audio.
 	pub fn device(&self) -> Option<&Device> {
 		self.device.as_ref()
 	}
@@ -133,15 +148,17 @@ impl Consumer {
 				return Poll::Ready(Err(error.clone()));
 			}
 			let next = self.next.max(state.first);
-			let Some(buffer) = state.buffers.get((next - state.first) as usize) else {
+			let Some(&(first_sample, ref buffer)) = state.buffers.get((next - state.first) as usize) else {
 				return Poll::Pending;
 			};
 			let mut buffer = buffer.clone();
 			buffer.gap |= self.next < state.first;
-			Poll::Ready(Ok((buffer, next + 1)))
+			Poll::Ready(Ok((buffer, next + 1, first_sample)))
 		}));
 		match result {
-			Ok(Ok((buffer, next))) => {
+			Ok(Ok((buffer, next, first_sample))) => {
+				self.dropped_samples = first_sample - self.next_sample;
+				self.next_sample = first_sample.saturating_add(buffer.data.len() as u64);
 				self.next = next;
 				Poll::Ready(Ok(buffer))
 			}
@@ -175,17 +192,20 @@ mod tests {
 		let mut second = first.clone();
 		for gap in [false, true, false] {
 			let captured = Instant::now();
-			producer.write(buffer(0.25, captured, gap));
+			let lost = if gap { 800 } else { 0 };
+			producer.write(buffer(0.25, captured, gap), lost);
 			let a = first.read().await.unwrap();
 			let b = second.read().await.unwrap();
 			assert!(Arc::ptr_eq(&a.data, &b.data));
 			assert_eq!(a.captured, captured);
 			assert_eq!(b.captured, captured);
+			assert_eq!(first.dropped_samples(), lost);
+			assert_eq!(second.dropped_samples(), lost);
 			assert_eq!(a.gap, gap);
 			assert_eq!(b.gap, gap);
 		}
 		drop(first);
-		producer.write(buffer(0.5, Instant::now(), false));
+		producer.write(buffer(0.5, Instant::now(), false), 0);
 		assert_eq!(second.read().await.unwrap().data[0], 0.5);
 		drop(producer);
 		assert!(matches!(second.read().await, Err(Error::Capture(_))));
@@ -198,18 +218,20 @@ mod tests {
 		let mut slow = producer.consume();
 		let captured = Instant::now();
 		for index in 0..40 {
-			producer.write(buffer(index as f32, captured, false));
+			producer.write(buffer(index as f32, captured, false), 0);
 			let current = fast.read().await.unwrap();
 			assert_eq!(current.data[0], index as f32);
 			assert!(!current.gap);
 		}
-		let state = producer.state.read();
-		assert_eq!(state.buffers.len(), 8);
-		assert_eq!(state.samples, 7680);
-		drop(state);
+		{
+			let state = producer.state.read();
+			assert_eq!(state.buffers.len(), 8);
+			assert_eq!(state.samples, 7680);
+		}
 		let resumed = slow.read().await.unwrap();
 		assert_eq!(resumed.data[0], 32.0);
 		assert!(resumed.gap);
+		assert_eq!(slow.dropped_samples(), 32 * 960);
 		assert!(!slow.read().await.unwrap().gap);
 	}
 
@@ -220,7 +242,7 @@ mod tests {
 		let mut b = producer.consume();
 		let waiter = kio::Waiter::noop();
 		assert!(a.poll_read(&waiter).is_pending());
-		producer.write(buffer(0.5, Instant::now(), false));
+		producer.write(buffer(0.5, Instant::now(), false), 0);
 		producer.abort(Error::Capture("device disconnected".into()));
 		for reader in [&mut a, &mut b] {
 			assert!(matches!(reader.read().await, Err(Error::Capture(message)) if message == "device disconnected"));

@@ -925,46 +925,6 @@ async fn a_move_overlaps_the_routes_until_the_new_one_delivers() {
 	}
 }
 
-/// Pins a duplicate subscription, a decision on moq-dev/moq#8881. A worker `W` claims
-/// `pool` and answers a request for `pool/p` with the exact route, under the claim's
-/// identity; `R` pulls `W`, and `E1`, `E2`, and `E3` pull `R`. `E1` asks for `pool/p`
-/// through the claim, a request naming `W`'s route at depth 1; once the answer's route
-/// arrives, `E1` moves onto it, now naming depth 2, and `R` serves that from another front,
-/// which asks `W` again: one Identity and track, two subscriptions on the one link,
-/// differing only in depth, and `E2` and `E3`, asking after the answer, join the second.
-///
-/// `W` sends the route and its answer to the first subscription at once, on two streams,
-/// and `R` may read either first. When the route wins, the move lands before the first
-/// copy delivers anything, and the first closes at once. When the answer wins, the first
-/// copy is spliced, and like any move's overlap it closes once the new copy delivers a
-/// group the reader lacks, here `W`'s next. Either way one stays open. A fix serves both
-/// depths from one subscription, so the move costs none.
-#[kio::test]
-async fn residual_two_depths_of_one_claim_subscribe_twice() {
-	use crate::claim_continues::{Worker, settle};
-	let links = Links::new();
-	let worker = Worker::new(1, "pool", "w");
-	let [r, e1, e2, e3] = [2, 3, 4, 5].map(produce_origin);
-	let _w_r = links.link("w-r", &worker.origin, &r, 1).await;
-	let _r_e1 = links.link("r-e1", &r, &e1, 1).await;
-	let _r_e2 = links.link("r-e2", &r, &e2, 1).await;
-	let _r_e3 = links.link("r-e3", &r, &e3, 1).await;
-	settle().await;
-	let mut subscribed = Vec::new();
-	for node in [&e1, &e2, &e3] {
-		let broadcast = node.consume().request("pool/p", None).await.unwrap();
-		subscribed.push(broadcast.track("video").unwrap().subscribe(None).await.unwrap());
-		settle().await;
-		assert_eq!(links.subscriptions()["w-r"], 2, "{:?}", links.subscriptions());
-		assert!(links.open()["w-r"] <= 2, "{:?}", links.open());
-	}
-	worker.write();
-	settle().await;
-	assert_eq!(links.subscriptions()["w-r"], 2, "{:?}", links.subscriptions());
-	assert_eq!(links.open()["w-r"], 1, "the first closed: {:?}", links.open());
-	assert_eq!(worker.served(), 1);
-}
-
 /// `P` publishes `live` through `X` to `A` and through `Y` to `B`, and through `C` to
 /// both at a higher cost. `A` and `B` link to each other cheaply, at 50 ms each way, so
 /// each prefers the other's route over `C`'s. Two unrelated links close at once, `X`'s to
@@ -1060,7 +1020,7 @@ async fn a_name_announced_back_over_moq_transport_waits_without_retrying() {
 	let transport: moq_net::Version = "moq-transport-18".parse().unwrap();
 	let [p, r, m, n, o] = [1, 2, 3, 4, 5].map(produce_origin);
 	let live = p.route("live", origin::RouteOptions::hidden()).unwrap();
-	live.broadcast().create_track("video", timed()).unwrap();
+	let _ = live.broadcast().create_track("video", timed()).unwrap();
 	live.announce().unwrap();
 	let mut options = links.options("p-r", &p, &r);
 	options.client_subscribe = Some(r.clone().with_priority(origin::Priority::new(-1)));
@@ -1142,11 +1102,131 @@ async fn a_track_released_while_announced_ends_every_reader() {
 	let mut at_p = reader(&p, "live", start).await;
 	let mut at_r = reader(&r, "live", start).await;
 	feed.run(2 * FRAMES).await;
-	track.abort(Error::Dropped).unwrap();
+	// The feed holds a clone, so the track drops only once both are gone.
+	drop((feed, track));
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let ended =
 		|rx: &mut mpsc::UnboundedReceiver<Got>| std::iter::from_fn(|| rx.try_recv().ok()).find_map(|got| got.err());
 	assert!(ended(&mut at_p).is_some(), "the publisher's own reader ends");
 	assert!(ended(&mut at_r).is_some(), "the next relay's reader ends too");
 	drop(broadcast);
+}
+
+/// `C` reads `live` through the relay `R`, which reaches the publisher `P` over one link. The
+/// link closes and a new one opens after `gap`, for each gap up to past the claim's debounce
+/// and each latency on the link. While `R` shows the claim unavailable, the new link's route
+/// can land just after its debounce ran out: `R`'s front ends, resetting `C`'s subscription
+/// `Unroutable`, and `R` serves the claim again at once. `C` sees the two as one update,
+/// which can arrive on its announce stream before the reset on the subscription's.
+///
+/// Proves the reset after the table moved is the news `C`'s front waits for: no reader on a
+/// relay that never showed the path gone stalls, so each gets every frame once, in order.
+#[kio::test]
+async fn a_route_back_within_its_debounce_strands_no_reader() {
+	let mut online = 0;
+	for latency in [5, 20, 40, 80] {
+		for gap in (300..1000).step_by(50) {
+			online += usize::from(restored_case(Duration::from_millis(latency), Duration::from_millis(gap)).await);
+		}
+	}
+	// Most cases keep `C` online: those are the ones that check anything.
+	assert!(online >= 28, "only {online} cases stayed online");
+}
+
+/// Whether `C` never showed the path gone, in which case its reader read every frame.
+async fn restored_case(latency: Duration, gap: Duration) -> bool {
+	let [p, r, c] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
+	let p_r = peer_with_latency(lite07(), &p, &r, latency).await;
+	let mut options = MockConnectOptions::new(lite07());
+	options.server_publish = Some(r.consume());
+	options.client_subscribe = Some(c.clone());
+	options.latency = Duration::from_millis(20);
+	let _r_c = connect_mock(options).await;
+	let start = kio::clock::now();
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	let mut feed = Feed::new(track, start, MESH_STEP);
+	broadcast.announce().unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let mut at_c = Watch::new(&c, "live", start);
+	let mut rx = reader(&c, "live", start).await;
+	feed.run(5).await;
+	cut(&p_r);
+	kio::clock::sleep(gap).await;
+	let _p_r = peer_with_latency(lite07(), &p, &r, latency).await;
+	feed.run(30).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let gone = (at_c.seen().iter()).any(|seen| matches!(seen.kind, Kind::End | Kind::Offline));
+	let live = Liveness::of(&mut rx, &feed);
+	if !gone {
+		assert!(live.seamless(), "latency {latency:?}, gap {gap:?}: {live:?}");
+	}
+	drop(broadcast);
+	!gone
+}
+
+/// Same as [`a_route_back_within_its_debounce_strands_no_reader`], but the publisher sits
+/// behind a lite-06 hop so the lite-07 bridge `B` mints the identity (`Identity::is_minted()`).
+/// Cutting and reopening `B <-> R` around the debounce must still keep `C` reading whenever
+/// `R` never shows the path gone: a minted lite-07 claim strands and asks again like a carried
+/// one, rather than aborting permanently and stranding `Following`.
+#[kio::test]
+async fn a_bridged_minted_route_back_within_its_debounce_strands_no_reader() {
+	let mut online = 0;
+	for latency in [5, 20, 40, 80] {
+		for gap in (300..1000).step_by(50) {
+			online +=
+				usize::from(restored_bridged_case(Duration::from_millis(latency), Duration::from_millis(gap)).await);
+		}
+	}
+	assert!(online >= 28, "only {online} cases stayed online");
+}
+
+/// Whether `C` stayed online on the minted identity bridged from lite-06 `L` through `B -> R`,
+/// in which case its reader received frames after the flap without ending.
+async fn restored_bridged_case(latency: Duration, gap: Duration) -> bool {
+	let lite06: moq_net::Version = "moq-lite-06".parse().unwrap();
+	let [l, b, r, c] = [1, 2, 3, 4].map(crate::mesh_withdraw::produce_origin);
+	let _l_b = peer_with_latency(lite06, &l, &b, Duration::from_millis(5)).await;
+	let b_r = peer_with_latency(lite07(), &b, &r, latency).await;
+	let mut options = MockConnectOptions::new(lite07());
+	options.server_publish = Some(r.consume());
+	options.client_subscribe = Some(c.clone());
+	options.latency = Duration::from_millis(20);
+	let _r_c = connect_mock(options).await;
+	let start = kio::clock::now();
+	let broadcast = l.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	let mut feed = Feed::new(track, start, MESH_STEP);
+	broadcast.announce().unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let resolved = c.consume().request("live", None).await.unwrap();
+	assert!(
+		resolved
+			.info()
+			.identity
+			.as_ref()
+			.is_some_and(moq_net::Identity::is_minted),
+		"bridged lite-06 broadcast must reach C as a minted identity"
+	);
+	drop(resolved);
+
+	let mut at_c = Watch::new(&c, "live", start);
+	let mut rx = reader(&c, "live", start).await;
+	feed.run(5).await;
+	cut(&b_r);
+	kio::clock::sleep(gap).await;
+	let _b_r = peer_with_latency(lite07(), &b, &r, latency).await;
+	feed.run(30).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let gone = (at_c.seen().iter()).any(|seen| matches!(seen.kind, Kind::End | Kind::Offline));
+	let live = Liveness::of(&mut rx, &feed);
+	if !gone {
+		assert!(live.seamless(), "latency {latency:?}, gap {gap:?}: {live:?}");
+	}
+	drop(broadcast);
+	!gone
 }

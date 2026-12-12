@@ -306,7 +306,6 @@ unsafe fn adopt_plane(
 /// would produce, with pixels it chose itself.
 #[cfg(all(test, feature = "vaapi"))]
 pub(super) mod fixture {
-	use std::sync::Arc;
 
 	use super::*;
 	use crate::frame::DmaBufLayout;
@@ -318,12 +317,12 @@ pub(super) mod fixture {
 	/// planar formats' two vocabularies agree.
 	fn va_fourcc(format: DrmFormat) -> Result<u32, Error> {
 		match format {
-			DrmFormat::XRGB8888 => Ok(moq_vaapi::VA_FOURCC_BGRX),
-			DrmFormat::ARGB8888 => Ok(moq_vaapi::VA_FOURCC_BGRA),
-			DrmFormat::XBGR8888 => Ok(moq_vaapi::VA_FOURCC_RGBX),
-			DrmFormat::ABGR8888 => Ok(moq_vaapi::VA_FOURCC_RGBA),
-			DrmFormat::NV12 => Ok(moq_vaapi::VA_FOURCC_NV12),
-			DrmFormat::YUV420 => Ok(moq_vaapi::VA_FOURCC_I420),
+			DrmFormat::XRGB8888 => Ok(kodecs_vaapi::VA_FOURCC_BGRX),
+			DrmFormat::ARGB8888 => Ok(kodecs_vaapi::VA_FOURCC_BGRA),
+			DrmFormat::XBGR8888 => Ok(kodecs_vaapi::VA_FOURCC_RGBX),
+			DrmFormat::ABGR8888 => Ok(kodecs_vaapi::VA_FOURCC_RGBA),
+			DrmFormat::NV12 => Ok(kodecs_vaapi::VA_FOURCC_NV12),
+			DrmFormat::YUV420 => Ok(kodecs_vaapi::VA_FOURCC_I420),
 			format => Err(err(format!(
 				"no VA-API format for DMA-BUF format {:#x}",
 				format.as_raw()
@@ -354,17 +353,17 @@ pub(super) mod fixture {
 	/// than failing there. It says which on the way out.
 	pub(in crate::render) fn surface(format: DrmFormat, size: Size, pixels: &[u8]) -> Option<DmaBuf> {
 		let fourcc = va_fourcc(format).expect("a VA-API format");
-		let display = moq_vaapi::Display::open()?;
+		let display = kodecs_vaapi::Display::open()?;
 		let mut surface = display
 			.create_surfaces::<()>(
-				moq_vaapi::VA_RT_FORMAT_YUV420,
+				kodecs_vaapi::VA_RT_FORMAT_YUV420,
 				Some(fourcc),
 				size.width,
 				size.height,
 				// The hint a decoder uses, so the driver picks the layout it
 				// would pick for real decoded frames rather than a friendlier
 				// one it keeps for uploads.
-				Some(moq_vaapi::UsageHint::USAGE_HINT_DECODER | moq_vaapi::UsageHint::USAGE_HINT_EXPORT),
+				Some(kodecs_vaapi::UsageHint::USAGE_HINT_DECODER | kodecs_vaapi::UsageHint::USAGE_HINT_EXPORT),
 				vec![()],
 			)
 			.map_err(|e| eprintln!("no {fourcc:#x} surface on this driver: {e}"))
@@ -394,7 +393,7 @@ pub(super) mod fixture {
 	/// importer cannot read: the offsets would address memory it never sees, and
 	/// the comparison would fail somewhere far from the cause.
 	pub(in crate::render) fn adopt(
-		exported: &moq_vaapi::DrmPrimeSurfaceDescriptor,
+		exported: &kodecs_vaapi::DrmPrimeSurfaceDescriptor,
 		format: DrmFormat,
 		size: Size,
 	) -> DmaBuf {
@@ -421,8 +420,8 @@ pub(super) mod fixture {
 	/// offsets and pitches. A `vaCreateImage` upload rather than a derived one,
 	/// so the driver writes the pixels into whatever layout the surface has.
 	fn upload(
-		display: &Arc<moq_vaapi::Display>,
-		surface: &mut moq_vaapi::Surface<()>,
+		display: &kodecs_vaapi::Display,
+		surface: &mut kodecs_vaapi::Surface<()>,
 		format: DrmFormat,
 		size: Size,
 		pixels: &[u8],
@@ -438,7 +437,7 @@ pub(super) mod fixture {
 				None
 			})?;
 
-		let mut image = moq_vaapi::ImageMut::create_uninitialized(surface, image_format)
+		let mut image = kodecs_vaapi::ImageMut::create_uninitialized(surface, image_format)
 			.map_err(|e| eprintln!("this driver will not create a {fourcc:#x} image: {e}"))
 			.ok()?;
 		let va_image = *image.image();

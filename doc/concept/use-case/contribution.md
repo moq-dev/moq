@@ -32,7 +32,7 @@ captions on, or a transcoder's extra renditions.
 
 A broadcast can be announced over several connections. Seamless failover
 between them needs a [publisher identity](/concept/moq-lite#publisher-identities)
-carried on every hop (moq-lite 07, opt-in), which names the stream behind a
+carried on every hop (moq-lite 07), which names the stream behind a
 broadcast: replicas sharing one fail over mid-group, and a restart is a new
 identity that viewers switch to instead of stalling on the old group numbers.
 The RTMP, SRT, and WHIP ingests mint one per connection. Over an older wire the
@@ -44,7 +44,7 @@ route is a restart.
 Contribution and distribution are the same problem with the arrows flipped:
 client to server versus server to client, 1:1 versus 1:N. One protocol for
 both means one implementation to optimize, one relay to deploy, and QUIC's
-congestion control (this project's relay defaults to BBR) instead of a bespoke
+congestion control (this project's relay defaults to KBR, a BBR v3 variant) instead of a bespoke
 UDP stack.
 
 Existing encoders still work: the [OBS plugin](/bin/obs) publishes MoQ

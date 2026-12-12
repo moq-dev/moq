@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.3.10"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -20,21 +20,21 @@ default = []
 # The Lite/IETF sessions, runtime-backed helpers, and the generated async wrappers for the
 # poll methods. Off by default: enable it where you connect, accept, or `.await`. The poll
 # methods and explicit-time model drivers stay available without it.
-async = ["dep:futures", "kio/async", "kio/runtime"]
+async = ["dep:futures", "kio/async", "kio/runtime", "kixel-net/async"]
 
-# Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, and live-edge benches,
+# Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, live-edge, and standby benches,
 # session views of an origin to the viewers bench, the lite publisher's run loop to the
 # publisher bench, and a lite-07 publisher's frame bounds to the ranges bench, through the
 # `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
-fuzz = ["async", "kio/sim"]
+fuzz = ["async", "kio/sim", "kixel-net/fuzz"]
 
 # `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
-# moq-relay's door for its own links, not an API. Off by default and left out of docs.rs.
-relay = []
+# private to moq-relay's own links. Off by default and left out of docs.rs.
+_relay = []
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
 # peer without MoQ Solicit. Meant for dev-dependencies. Off by default and left out of docs.rs.
-test-support = []
+test-support = ["kixel-net/test-support"]
 
 [dependencies]
 arrayvec = "0.7"
@@ -43,9 +43,9 @@ bytes = { workspace = true }
 # space left but the flush unfinished, silently truncating the frame.
 flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
 futures = { workspace = true, optional = true }
-hashbrown = { workspace = true }
-hashlink = { workspace = true }
+hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
+kixel-net = { workspace = true }
 num_enum = { workspace = true }
 rand = { workspace = true }
 rangemap = { workspace = true }
@@ -56,25 +56,25 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
-# Runs the group log's deferred frees before the backing bench reads the live heap.
+# Holds a read open so the pool tests see the group log defer its frees, and runs the
+# deferred frees around the `backing` bench's `evicted` calls.
 crossbeam-epoch = "0.9.21"
 futures = { workspace = true }
-# The tests' executor, with simulated time, and the exhaustive model checker.
-kio = { path = "../kio", features = ["model", "runtime", "sim"] }
+# The tests' executor, with simulated time and the installed manual clock.
+kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
+# The exhaustive model checker for the state-machine tests.
+kla = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
-moq-net = { path = ".", default-features = false, features = ["relay", "test-support"] }
+moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
+swole = { workspace = true }
 # The benches run on tokio, the session fanout bench across worker threads. test-util
 # (tokio::time::pause/advance) is test-only, so it must not leak into the normal
 # dependency feature set.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }
-
-# Thread and process CPU timing in the session benchmark.
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
@@ -98,6 +98,12 @@ required-features = ["fuzz"]
 # Reaches the private announce codec through the `fuzz` module.
 [[bench]]
 name = "announce"
+harness = false
+required-features = ["fuzz"]
+
+# Reaches a lite-07 session's route layer through the `fuzz` module.
+[[bench]]
+name = "claims"
 harness = false
 required-features = ["fuzz"]
 
@@ -251,11 +257,20 @@ name = "edges"
 harness = false
 required-features = ["fuzz"]
 
-# Not the workspace's lints: Verus sets the cfgs below when it proves the timestamp
-# arithmetic (see verify-verus/). The clippy lints repeat the workspace's.
+[[bench]]
+name = "standby"
+harness = false
+required-features = ["fuzz"]
+
+# Not the workspace's lints: Verus sets the `verus_*` cfgs below when it proves the timestamp
+# arithmetic (see verify-verus/), and `cargo kani` sets `kani` for the proofs. The clippy lints repeat the workspace's.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
 
 [lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
+# A guard held across an `.await` blocks every other task on its lock while this one sleeps,
+# and deadlocks one that takes it on the same thread; clippy.toml names kio's guards.
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"

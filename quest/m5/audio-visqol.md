@@ -23,7 +23,7 @@ Decided in planning (2026-10-20):
 - Per-row floors live in `budgets.json` and are enforced like the existing
   ceilings, measured from nightlies by the same rule. Native `pulse` floors
   stay report-only until [Audio outlives
-  video](/quest/m4/audio-bufferbloat-av.md) makes those rows enforceable.
+  video](/quest/0.22.x/audio-bufferbloat-av.md) makes those rows enforceable.
 
 Recommendations:
 
@@ -43,4 +43,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Audio outlives video](/quest/m4/audio-bufferbloat-av.md) - the other extension of the same harness
+- [Audio outlives video](/quest/0.22.x/audio-bufferbloat-av.md) - the other extension of the same harness

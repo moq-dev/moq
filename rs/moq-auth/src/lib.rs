@@ -8,7 +8,7 @@
 //! - [`lease::Producer`] / [`lease::Consumer`]: the handle a session holds for its
 //!   grant, so whoever runs the accept loop decides how, in process or over HTTP.
 //! - [`Client`]: drives a lease over HTTP against `--auth-url` or over a custom transport.
-//! - [`serve::Server`]: the reference server behind `moq auth serve`, holding the
+//! - `serve::Server` (the `serve` feature): the reference server behind `moq auth serve`, holding the
 //!   policy a relay used to: keys, public rules, an mTLS grant, tiers, and limits.
 //! - [`Claims`], [`Key`], and [`KeySet`]: the JWT a client presents in its query, with
 //!   the keys that sign and verify it. `moq auth generate|sign|verify` is the CLI.
@@ -19,7 +19,8 @@
 //! version migrations, a token, key scope, or [`Grant`] is written with each prefix as
 //! the subtree pattern releases before 0.22 read, `foo/**` or `**`, and reads one back
 //! as its prefix; any other wildcard there is refused.
-//! Each role is an [`Access`]: its prefixes, and optionally a bitrate cap, a [`Rate`].
+//! Each role is an [`Access`]: its prefixes, and optionally a bitrate cap, a [`Rate`]. A
+//! [`Grant`]'s publish role is a [`Publish`], which may also withhold hidden paths.
 //!
 //! The lease `poll_*` methods are always available. Enable the `async` feature for their
 //! generated async wrappers (`changed`, `closed`, and `revalidate_requested`) and

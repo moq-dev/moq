@@ -23,28 +23,33 @@ func OpusCodec() Codec { return ffi.MoqAudioCodecOpus() }
 // Leave FrameDuration at 0 for AAC's own frame.
 func AacCodec() Codec { return ffi.MoqAudioCodecAac() }
 
-// SampleFormat is a raw PCM sample layout, mirroring WebCodecs AudioData.format.
-type SampleFormat = ffi.MoqAudioSampleFormat
+// SampleFormat is a raw PCM sample layout, mirroring WebCodecs AudioData.format; build one
+// with F32SampleFormat and the like, and compare a received one with Eq or by Name.
+type SampleFormat = *ffi.MoqAudioSampleFormat
 
-// SampleFormat values.
-const (
-	// SampleFormatU8 is unsigned 8-bit interleaved PCM.
-	SampleFormatU8 = ffi.MoqAudioSampleFormatU8
-	// SampleFormatS16 is signed 16-bit interleaved PCM.
-	SampleFormatS16 = ffi.MoqAudioSampleFormatS16
-	// SampleFormatS32 is signed 32-bit interleaved PCM.
-	SampleFormatS32 = ffi.MoqAudioSampleFormatS32
-	// SampleFormatF32 is 32-bit float interleaved PCM.
-	SampleFormatF32 = ffi.MoqAudioSampleFormatF32
-	// SampleFormatU8Planar is unsigned 8-bit planar PCM, one buffer per channel.
-	SampleFormatU8Planar = ffi.MoqAudioSampleFormatU8Planar
-	// SampleFormatS16Planar is signed 16-bit planar PCM, one buffer per channel.
-	SampleFormatS16Planar = ffi.MoqAudioSampleFormatS16Planar
-	// SampleFormatS32Planar is signed 32-bit planar PCM, one buffer per channel.
-	SampleFormatS32Planar = ffi.MoqAudioSampleFormatS32Planar
-	// SampleFormatF32Planar is 32-bit float planar PCM, one buffer per channel.
-	SampleFormatF32Planar = ffi.MoqAudioSampleFormatF32Planar
-)
+// U8SampleFormat is unsigned 8-bit interleaved PCM.
+func U8SampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatU8() }
+
+// S16SampleFormat is signed 16-bit interleaved PCM.
+func S16SampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatS16() }
+
+// S32SampleFormat is signed 32-bit interleaved PCM.
+func S32SampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatS32() }
+
+// F32SampleFormat is 32-bit float interleaved PCM.
+func F32SampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatF32() }
+
+// U8PlanarSampleFormat is unsigned 8-bit planar PCM, one buffer per channel.
+func U8PlanarSampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatU8Planar() }
+
+// S16PlanarSampleFormat is signed 16-bit planar PCM, one buffer per channel.
+func S16PlanarSampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatS16Planar() }
+
+// S32PlanarSampleFormat is signed 32-bit planar PCM, one buffer per channel.
+func S32PlanarSampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatS32Planar() }
+
+// F32PlanarSampleFormat is 32-bit float planar PCM, one buffer per channel.
+func F32PlanarSampleFormat() SampleFormat { return ffi.MoqAudioSampleFormatF32Planar() }
 
 // EncoderInput declares the PCM layout written to a Producer.
 type EncoderInput = ffi.MoqAudioEncoderInput
@@ -60,7 +65,7 @@ type EncoderOutput struct {
 	Codec         Codec
 	SampleRate    *uint32
 	Channels      *uint32
-	Bitrate       *uint32
+	Bitrate       *uint64
 	FrameDuration time.Duration
 }
 
@@ -80,17 +85,23 @@ type DecoderOutput struct {
 	Channels   *uint32
 	// Delay.Min is the jitter buffer to hold ahead of the playhead, and where a cold join starts;
 	// Delay.Max bounds how stale a group may get before it is skipped, and adds no buffering. The
-	// zero Delay leaves Min unstated, which the decoder starts as zero, and Max zero.
+	// zero Delay leaves Min unstated, which the decoder starts as zero, or with Estimate at the
+	// estimator's cold start, and Max zero.
 	Delay moq.Delay
 	// Estimate measures the playout delay from arrival timing, never below Delay.Min; false holds
 	// exactly Delay.Min. nil estimates.
 	Estimate *bool
 	// Start is where to begin on a track that already holds groups; zero is media.DecodeStartOldest.
-	// A live player sets media.DecodeStartLatest so a reopened decoder skips the cached backlog.
+	// A live player sets media.DecodeStartLatest, which skips the cached backlog but reaches back by
+	// the playout delay plus the warmup, as far as the max delay and the track's max age keep groups,
+	// so a player switching renditions trims at the last media it played.
 	Start media.DecodeStart
 }
 
 func (o DecoderOutput) ffi() (ffi.MoqAudioDecoderOutput, error) {
+	if o.Format == nil {
+		return ffi.MoqAudioDecoderOutput{}, fmt.Errorf("audio decoder output needs a Format")
+	}
 	delay, err := bridge.Delay(o.Delay)
 	if err != nil {
 		return ffi.MoqAudioDecoderOutput{}, err
@@ -107,7 +118,8 @@ func (o DecoderOutput) ffi() (ffi.MoqAudioDecoderOutput, error) {
 // Frame is interleaved PCM with its presentation timestamp.
 type Frame = ffi.MoqAudioFrame
 
-// Read is one item a Consumer reads, in delivery order: a ReadFrame, ReadGap, or ReadEnd.
+// Read is one item a Consumer reads, in delivery order: a ReadFrame, ReadGap, ReadEnd, or
+// ReadUnknown.
 type Read interface{ read() }
 
 // ReadFrame is decoded PCM.
@@ -131,9 +143,13 @@ type ReadEnd struct {
 	End moq.Timestamp
 }
 
-func (ReadFrame) read() {}
-func (ReadGap) read()   {}
-func (ReadEnd) read()   {}
+// ReadUnknown is a read this version of the package cannot name yet; skip it.
+type ReadUnknown struct{}
+
+func (ReadFrame) read()   {}
+func (ReadGap) read()     {}
+func (ReadEnd) read()     {}
+func (ReadUnknown) read() {}
 
 func audioRead(raw ffi.MoqAudioRead) (Read, error) {
 	switch read := raw.(type) {
@@ -143,6 +159,8 @@ func audioRead(raw ffi.MoqAudioRead) (Read, error) {
 		return ReadGap{Timestamp: read.Timestamp, Duration: read.Duration}, nil
 	case ffi.MoqAudioReadEnd:
 		return ReadEnd{End: read.End}, nil
+	case ffi.MoqAudioReadUnknown:
+		return ReadUnknown{}, nil
 	}
 	return nil, fmt.Errorf("unknown audio read: %T", raw)
 }
@@ -195,6 +213,9 @@ func NewRequestedProducer(catalog *media.CatalogProducer, request *moq.TrackRequ
 }
 
 func (o ProducerOptions) ffi() (ffi.MoqAudioProducerOptions, error) {
+	if o.Input.Format == nil {
+		return ffi.MoqAudioProducerOptions{}, fmt.Errorf("audio encoder input needs a Format")
+	}
 	out, err := o.Output.ffi()
 	if err != nil {
 		return ffi.MoqAudioProducerOptions{}, err
@@ -242,15 +263,23 @@ func (p *Producer) Close() { p.inner.Destroy() }
 func (p *Producer) Finish() error { return p.inner.Finish() }
 
 // Encoder encodes PCM without publishing it.
+//
+// AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot declare:
+// 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation (Windows). Stamp
+// packet n at origin + n*1024 - priming samples, as Producer does, or the audio decodes that much
+// late. Producer picks an origin at least the priming past zero and past the previous stream's
+// end, so no packet stamps negative or overlaps it.
 type Encoder struct{ inner *ffi.MoqAudioEncoder }
 
-// NewEncoder opens a codec-only encoder.
-func NewEncoder(output EncoderOutput) (*Encoder, error) {
+// NewEncoder opens a codec-only encoder, blocking while it starts.
+func NewEncoder(ctx context.Context, output EncoderOutput) (*Encoder, error) {
 	raw, err := output.ffi()
 	if err != nil {
 		return nil, err
 	}
-	inner, err := ffi.NewMoqAudioEncoder(raw)
+	inner, err := bridge.Call(ctx, nil, func(ctx context.Context) (*ffi.MoqAudioEncoder, error) {
+		return ffi.MoqAudioEncoderOpen(ctx, raw)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -264,33 +293,65 @@ func (e *Encoder) FrameSize() (uint64, error) { return e.inner.FrameSize() }
 func (e *Encoder) TrackInit() (media.AudioInit, error) { return e.inner.TrackInit() }
 
 // SetBitrate retunes the live encoder in bits per second.
-func (e *Encoder) SetBitrate(value uint64) error { return e.inner.SetBitrate(value) }
+func (e *Encoder) SetBitrate(ctx context.Context, value uint64) error {
+	return bridge.CallErr(ctx, nil, func(ctx context.Context) error { return e.inner.SetBitrate(ctx, value) })
+}
 
-// Encode submits one codec-sized interleaved f32 frame, whose packet Receive returns.
-func (e *Encoder) Encode(pcm []float32) error { return e.inner.Encode(pcm) }
+// Encode submits one codec-sized interleaved f32 frame, whose packet Receive returns,
+// blocking until the codec takes it.
+func (e *Encoder) Encode(ctx context.Context, pcm []float32) error {
+	return bridge.CallErr(ctx, nil, func(ctx context.Context) error { return e.inner.Encode(ctx, pcm) })
+}
 
 // Receive pops the oldest ready packet, or nil while the codec holds the rest; call it until nil.
 func (e *Encoder) Receive() (*Packet, error) { return e.inner.Receive() }
 
 // Flush marks the end of input, so Receive returns every packet the codec still holds, without closing the encoder.
-func (e *Encoder) Flush() error { return e.inner.Flush() }
+//
+// Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC on
+// AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from the next frame.
+// Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with Finish instead.
+func (e *Encoder) Flush(ctx context.Context) error { return bridge.CallErr(ctx, nil, e.inner.Flush) }
 
 // Finish pads an optional partial frame, drains the codec, and closes the encoder.
-func (e *Encoder) Finish(pcm []float32) (EncoderFinish, error) { return e.inner.Finish(pcm) }
+//
+// ctx is checked only before the drain starts: the drain closes the encoder, so its packets are
+// returned even if ctx ends meanwhile, since nothing could recover them afterward.
+func (e *Encoder) Finish(ctx context.Context, pcm []float32) (EncoderFinish, error) {
+	if err := ctx.Err(); err != nil {
+		return EncoderFinish{}, err
+	}
+	return bridge.Call(context.WithoutCancel(ctx), nil, func(ctx context.Context) (EncoderFinish, error) {
+		return e.inner.Finish(ctx, pcm)
+	})
+}
+
+// Close releases the encoder, dropping any packet not yet received.
+func (e *Encoder) Close() { e.inner.Destroy() }
 
 // Consumer subscribes to an audio rendition and yields decoded PCM.
 type Consumer struct{ inner *ffi.MoqAudioConsumer }
 
-// Subscribe subscribes to the catalog rendition id, following its broadcast and track.
-func Subscribe(ctx context.Context, broadcast *moq.BroadcastConsumer, id string, rendition media.Audio, output DecoderOutput) (*Consumer, error) {
-	if err := bridge.Audio(rendition); err != nil {
+// TrackConfig names a catalog rendition and how to decode it.
+type TrackConfig struct {
+	// ID is the rendition's key in the catalog.
+	ID string
+	// Rendition is the rendition configuration, from the catalog.
+	Rendition media.Audio
+	// Output is the PCM layout and playout to decode to.
+	Output DecoderOutput
+}
+
+// Subscribe subscribes to and decodes a catalog rendition, following its broadcast and track.
+func Subscribe(ctx context.Context, broadcast *moq.BroadcastConsumer, config TrackConfig) (*Consumer, error) {
+	if err := bridge.Audio(config.Rendition); err != nil {
 		return nil, err
 	}
-	out, err := output.ffi()
+	out, err := config.Output.ffi()
 	if err != nil {
 		return nil, err
 	}
-	inner, err := ffi.MoqAudioConsumerSubscribe(ctx, bridge.BroadcastConsumer(broadcast), id, rendition, out)
+	inner, err := ffi.MoqAudioConsumerSubscribe(ctx, bridge.BroadcastConsumer(broadcast), ffi.MoqAudioTrackConfig{Id: config.ID, Rendition: config.Rendition, Output: out})
 	if err != nil {
 		return nil, err
 	}

@@ -172,6 +172,7 @@ impl Registry {
 /// beneath it. `remote` is an IP or CIDR with the port dropped and IPv4-mapped IPv6
 /// folded. `query` and `token` are not fields: they carry the credential.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Filter {
 	/// Session id.
 	pub id: Option<String>,
@@ -197,10 +198,13 @@ pub struct Filter {
 	pub tls_fingerprint: Option<String>,
 	/// Certificate issuer DN.
 	pub tls_issuer: Option<String>,
+	/// The peer identity an embedder's transport verified; sessions without one never match.
+	pub identity: Option<String>,
 }
 
 /// An IP or a CIDR used to match a session's remote address.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Remote {
 	/// A single address; IPv4-mapped IPv6 folds to IPv4.
 	Ip(IpAddr),
@@ -294,6 +298,7 @@ impl Filter {
 				"tls.name" => filter.tls_name = Some(value.into_owned()),
 				"tls.fingerprint" => filter.tls_fingerprint = Some(value.into_owned()),
 				"tls.issuer" => filter.tls_issuer = Some(value.into_owned()),
+				"identity" => filter.identity = Some(value.into_owned()),
 				other => return Err(Error::Unknown(other.to_string())),
 			}
 			if !seen.insert(key.clone()) {
@@ -347,16 +352,19 @@ impl Filter {
 		if self.role.is_some_and(|role| request.role != Some(role)) {
 			return false;
 		}
-		if !tls_matches(&self.tls_name, request.tls.as_ref().map(|tls| tls.name.as_str())) {
+		if !optional_matches(&self.tls_name, request.tls.as_ref().map(|tls| tls.name.as_str())) {
 			return false;
 		}
-		if !tls_matches(
+		if !optional_matches(
 			&self.tls_fingerprint,
 			request.tls.as_ref().map(|tls| tls.fingerprint.as_str()),
 		) {
 			return false;
 		}
-		if !tls_matches(&self.tls_issuer, request.tls.as_ref().map(|tls| tls.issuer.as_str())) {
+		if !optional_matches(&self.tls_issuer, request.tls.as_ref().map(|tls| tls.issuer.as_str())) {
+			return false;
+		}
+		if !optional_matches(&self.identity, request.identity.as_deref()) {
 			return false;
 		}
 		true
@@ -393,7 +401,7 @@ fn in_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
 	}
 }
 
-fn tls_matches(want: &Option<String>, have: Option<&str>) -> bool {
+fn optional_matches(want: &Option<String>, have: Option<&str>) -> bool {
 	match want {
 		Some(want) => have == Some(want.as_str()),
 		None => true,
@@ -458,8 +466,8 @@ impl IntoResponse for Error {
 	}
 }
 
-/// One live session as the list route returns it: the request the server saw,
-/// minus its credentials (`query` and `token`), plus its admission and close times.
+/// One live session as the list route returns it: a subset of the request the server
+/// saw, never its credentials (`query` and `token`), plus its admission and close times.
 #[serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -485,6 +493,8 @@ pub struct View {
 	pub role: Option<Role>,
 	/// The verified client certificate, when one was presented.
 	pub tls: Option<Peer>,
+	/// The peer identity an embedder's transport verified, when it reported one.
+	pub identity: Option<String>,
 	/// When the session was admitted, as unix seconds.
 	#[serde_as(as = "kio::clock::serde::UnixSeconds")]
 	pub started: Wall,
@@ -506,6 +516,7 @@ impl View {
 			path: request.path.clone(),
 			role: request.role,
 			tls: request.tls.clone(),
+			identity: request.identity.clone(),
 			started,
 			closed,
 		}
@@ -513,14 +524,16 @@ impl View {
 }
 
 /// `GET /sessions` body.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct List {
 	/// Matching sessions, credentials omitted.
 	pub sessions: Vec<View>,
 }
 
 /// `POST /sessions/revalidate` body.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Nudged {
 	/// Matching session ids; the re-checks run in the background.
 	pub ids: Vec<String>,
@@ -564,6 +577,7 @@ mod tests {
 			Transport::Srt,
 			Transport::WebRtc,
 			Transport::WebTransport,
+			Transport::Embedded,
 			Transport::Unknown,
 		] {
 			let filter = Filter::from_query(Some(&format!("transport={transport}"))).unwrap();
@@ -614,15 +628,12 @@ mod tests {
 		assert!("::ffff:203.0.113.0/129".parse::<Remote>().is_err());
 	}
 
-	#[test]
-	fn list_omits_credentials() {
+	#[kio::test]
+	async fn list_omits_credentials() {
 		let registry = Registry::new();
 		let mut session = request("abc", "/room", "127.0.0.1:1");
 		session.query = Some("jwt=secret".into());
-		session.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::OUT_OF_BAND,
-			value: b"secret".to_vec(),
-		});
+		session.token = Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"secret".to_vec()));
 		let _reg = registry.register(session);
 		let list = registry.list(&Filter::default());
 		assert_eq!(list.len(), 1);
@@ -632,10 +643,33 @@ mod tests {
 		assert!(json.get("token").is_none());
 	}
 
+	/// A verified identity an embedder reported is listed and filterable, like a
+	/// certificate's name.
+	#[test]
+	fn list_shows_and_filters_the_verified_identity() {
+		let registry = Registry::new();
+		let mut embedded = Request::new("relay-1", Transport::Embedded, "/room");
+		embedded.id = "a".into();
+		embedded.identity = Some("ed25519:9c41".into());
+		let _a = registry.register(embedded);
+		let _b = registry.register(request("b", "/room", "127.0.0.1:1"));
+
+		let filter = Filter::from_query(Some("identity=ed25519:9c41")).unwrap();
+		let list = registry.list(&filter);
+		assert_eq!(list.len(), 1);
+		assert_eq!(list[0].id, "a");
+		let json = serde_json::to_value(&list[0]).unwrap();
+		assert_eq!(json["identity"], "ed25519:9c41");
+
+		let all = registry.list(&Filter::default());
+		let unverified = all.iter().find(|view| view.id == "b").unwrap();
+		assert!(serde_json::to_value(unverified).unwrap().get("identity").is_none());
+	}
+
 	/// Two live sessions sharing an id are both listed and nudged, and ending one
 	/// leaves the other registered.
-	#[test]
-	fn a_shared_id_keeps_each_registration_apart() {
+	#[kio::test]
+	async fn a_shared_id_keeps_each_registration_apart() {
 		let registry = Registry::new();
 		let first = registry.register(request("abc", "/one", "127.0.0.1:1"));
 		let second = registry.register(request("abc", "/two", "127.0.0.1:2"));
@@ -650,7 +684,7 @@ mod tests {
 		assert!(registry.list(&Filter::default()).is_empty());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_push_wakes_the_registration_once() {
 		use futures::FutureExt;
 

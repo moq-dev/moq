@@ -56,6 +56,29 @@ pub struct Options {
 	/// across a pause or [`Producer::reanchor`] until the next write; use
 	/// [`Producer::discontinuity`] to close it when capture stops.
 	pub join: std::time::Duration,
+	/// Which clock stamps the published audio. Defaults to [`Clock::Samples`].
+	pub clock: Clock,
+}
+
+/// The clock an encode follows when it stamps the audio it publishes, set by [`Options::clock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+	/// Advance the timeline by the count of samples written, taking only the first frame's
+	/// timestamp as its anchor. For audio that is not captured live, such as a decoded file, or
+	/// whose source has no clock of its own to follow.
+	#[default]
+	Samples,
+	/// Follow the host's clock, for a live capture device.
+	///
+	/// A device counts samples on a clock of its own, so a timeline advanced by the sample count
+	/// alone drifts from audio and video stamped on the host's clock (0.36 s an hour at 100 ppm).
+	/// Here each frame's timestamp is read as when its first sample was captured, and the encode
+	/// resamples by up to 2000 ppm to stay on it, re-anchoring when the stamps jump further than
+	/// that can follow. Write each frame stamped with the capture time of its first sample, on the
+	/// same clock as the broadcast's video (map it through the catalog's
+	/// [`clock`](moq_mux::catalog::Producer::clock)) and without smoothing it first.
+	/// `publish_capture` (the `capture` feature) sets this.
+	Host,
 }
 
 impl Default for Options {
@@ -65,6 +88,7 @@ impl Default for Options {
 			config: Config::default(),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			join: moq_mux::container::Join::DEFAULT,
+			clock: Clock::default(),
 		}
 	}
 }
@@ -80,9 +104,6 @@ impl Default for Options {
 /// track.
 pub struct Producer {
 	encoder: Encoder,
-	/// A publish that failed after the codec advanced past its packet, which ended the track with an
-	/// error: every later call reports the cause rather than stamping what follows.
-	failed: Option<Error>,
 	bitrate: moq_net::bandwidth::Rate,
 	input: Input,
 	/// Converts the input layout to the codec's, when they differ.
@@ -91,7 +112,11 @@ pub struct Producer {
 	/// Steers the resampler onto the input's timestamps, for a capture whose device counts
 	/// samples on a clock of its own.
 	drift: Option<Drift>,
-	track: moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
+	track: Publish,
+	/// The published track's demand and name, still watchable once a failure dropped the mux
+	/// producer. The demand is weak, so it doesn't keep a failed track alive.
+	demand: moq_net::track::Demand,
+	name: String,
 	pending: Vec<f32>,
 	backlog: Backlog,
 	active: bool,
@@ -108,12 +133,11 @@ pub struct Producer {
 	/// Taken from the first frame after each (re)start. `None` until the first write so the
 	/// next frame re-anchors to its timestamp.
 	anchor: Option<Anchor>,
-	/// Where the latest stamped packet ends, in microseconds: the next anchor's floor, since
-	/// group starts strictly increase.
+	/// Where the latest stamped packet ends, in microseconds: the next timeline's packets start no
+	/// earlier, since group starts strictly increase.
 	stamped: u64,
 	/// Where the newest published packet ends: the open group's end when encoding stops, since
-	/// frames stamped since may still wait in the backlog or the codec. `None` after priming,
-	/// which ends where it starts and which the muxer may write a unit past a marker.
+	/// frames stamped since may still wait in the backlog or the codec. `None` until one is.
 	published: Option<Timestamp>,
 	/// An encoder reset that still needs a marker group before its next packet.
 	pending_discontinuity: bool,
@@ -127,14 +151,37 @@ pub struct Producer {
 	silent: bool,
 }
 
+type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>;
+
+/// Where a producer publishes: its mux producer, until a publish fails after the codec advanced
+/// past its packet.
+enum Publish {
+	Live(Box<Mux>),
+	/// The mux producer was dropped unfinished, which released the catalog rendition: every later
+	/// call reports the cause rather than stamping what follows.
+	Failed(Error),
+}
+
+impl Publish {
+	/// The mux producer, or the cause of the failure that dropped it.
+	fn live(&mut self) -> Result<&mut Mux, Error> {
+		match self {
+			Self::Live(track) => Ok(track.as_mut()),
+			Self::Failed(err) => Err(err.clone()),
+		}
+	}
+}
+
 /// Where a timeline begins: emitted PTS = `at + frames_produced / codec_rate`.
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
-	/// The first frame's timestamp in microseconds, raised to `floor`.
+	/// The first frame's timestamp in microseconds, raised so the codec priming folded below it
+	/// starts no earlier than where the packets stamped before this timeline end.
 	at: u64,
-	/// Where the packets stamped before this timeline end, in microseconds. Codec priming folded
-	/// below `at` stops here.
-	floor: u64,
+	/// `at` less the part of that raise that only makes room for the priming, where a capture
+	/// steers the first frame to: the room is a fixed offset the device's clock has no part in,
+	/// so steering it out would read as drift and wind a false rate into the loop.
+	clock: u64,
 }
 
 struct Terminal {
@@ -157,43 +204,37 @@ struct Reserved {
 }
 
 impl Reserved {
-	/// Publish on the track `create` makes from the catalog's info.
+	/// Publish on the track `create` makes from the catalog's info, registering the rendition
+	/// `registered` describes.
 	fn new<E: CatalogExt>(
 		catalog: moq_mux::catalog::Producer<E>,
-		options: &Options,
+		registered: &Registered,
 		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
 	) -> Result<Self, Error> {
-		if options.join.is_zero() {
-			return Err(Error::Unsupported("a join of zero opens no group".to_owned()));
-		}
 		// The catalog's info carries the microsecond timescale audio hang frames stamp, so
 		// Lite05 subscribers know what scale to expect and the model layer accepts
 		// Frame::timestamp on append, plus whatever max age the catalog declared.
 		let track = create(catalog.track_info(hang::catalog::PRIORITY.audio))?;
-		// Held to end the track if the catalog refuses the rendition, so a subscriber already
-		// waiting on it learns that rather than reading a drop.
-		let held = track.clone();
-		let track = match catalog.audio(
+		// A rendition the catalog refuses drops the track unfinished.
+		let mut track = catalog.audio(
 			track,
 			moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
 			None,
-		) {
-			Ok(track) => track,
-			Err(err) => {
-				let _ = held.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-				return Err(err.into());
-			}
-		};
-
+		)?;
+		track.set(registered.config.clone())?;
 		Ok(Self { track })
 	}
+}
 
-	/// Build the encoder for `input` and register the rendition describing it.
-	///
-	/// Separate from [`encode`](Self::encode), which cannot fail, so a layout the
-	/// codec rejects leaves the track intact to abort with that error. A `drift`
-	/// encode always resamples, so its ratio can follow the input's timestamps.
-	fn register(&mut self, input: Input, options: &Options, drift: Option<Drift>) -> Result<Registered, Error> {
+impl Registered {
+	/// Build the encoder for `input` and the rendition describing it, before any track exists,
+	/// so a layout the codec rejects fails before a request is accepted or a track created. A
+	/// [`Clock::Host`] encode always resamples, so its ratio can follow the input's timestamps.
+	fn new(input: Input, options: &Options) -> Result<Self, Error> {
+		let drift = (options.clock == Clock::Host).then(Drift::new);
+		if options.join.is_zero() {
+			return Err(Error::Unsupported("a join of zero opens no group".to_owned()));
+		}
 		let remix = (input.layout != options.config.layout)
 			.then(|| Remix::new(input.layout, options.config.layout))
 			.transpose()?;
@@ -226,21 +267,23 @@ impl Reserved {
 		if resampler.is_some() {
 			catalog.delay = None;
 		}
-		self.track.set(catalog)?;
 
 		let group_samples = options.join.as_nanos() * u128::from(encoder.codec_rate());
 		let group_samples = u64::try_from(group_samples.div_ceil(1_000_000_000)).unwrap_or(u64::MAX);
 
-		Ok(Registered {
+		Ok(Self {
 			encoder,
 			input,
 			remix,
 			resampler,
 			drift,
 			group_samples,
+			config: catalog,
 		})
 	}
+}
 
+impl Reserved {
 	/// Spend the reservation on a registered encoder, publishing through the track.
 	fn encode(self, registered: Registered) -> Producer {
 		let history = self.track.track().info().max_age.unwrap_or(hang::container::MAX_AGE);
@@ -257,12 +300,13 @@ impl Reserved {
 			reset_pending: false,
 			bitrate,
 			encoder: registered.encoder,
-			failed: None,
 			input: registered.input,
 			remix: registered.remix,
 			resampler: registered.resampler,
 			drift: registered.drift,
-			track: self.track,
+			demand: self.track.demand(),
+			name: self.track.name().to_string(),
+			track: Publish::Live(Box::new(self.track)),
 			pending: Vec::new(),
 			group_samples: registered.group_samples,
 			grouped: 0,
@@ -279,21 +323,6 @@ impl Reserved {
 	}
 }
 
-/// Create the track [`Options::track`] names in `broadcast`, or a unique one after the codec.
-fn named<'a>(
-	broadcast: &'a moq_net::broadcast::Producer,
-	options: &'a Options,
-) -> impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error> + 'a {
-	move |info| match &options.track {
-		Some(name) => Ok(broadcast
-			.create_track(name.clone(), info)
-			.ok_or_else(|| hang::Error::Duplicate(name.clone()))?),
-		// Mirrors the video side, which derives a unique name from the codec
-		// rather than making every caller invent one.
-		None => Ok(broadcast.unique_track(&format!(".{}", options.config.codec), info)),
-	}
-}
-
 /// Accept `request` with `info`, failing if that ended the track, as a renewal with another
 /// info does, so nothing registers a rendition for a track that will never carry frames.
 fn accepted(
@@ -307,10 +336,10 @@ fn accepted(
 	}
 }
 
-/// A registered rendition, waiting for its [`Reserved`] to be spent on it.
+/// An encoder built for its input, with the rendition describing it, waiting for a track.
 ///
-/// Proof that [`Reserved::register`] succeeded, so [`Reserved::encode`] takes no
-/// fallible step and cannot strand the track it consumes.
+/// Built before the track, so [`Reserved::encode`] takes no fallible step and cannot strand the
+/// track it consumes.
 struct Registered {
 	encoder: Encoder,
 	input: Input,
@@ -318,18 +347,95 @@ struct Registered {
 	resampler: Option<Resampler>,
 	drift: Option<Drift>,
 	group_samples: u64,
+	config: hang::catalog::AudioConfig,
+}
+
+/// An encoder opened for a track not yet published: the fallible codec half of
+/// [`Producer::new`].
+///
+/// Opening a codec can take long enough that a caller serializing its publishes behind a lock
+/// should not hold it meanwhile. Open here first, then [`publish`](Self::publish) or serve a
+/// [`requested`](Self::requested) track under the lock; neither opens a codec.
+pub struct Opened {
+	registered: Registered,
+	track: Option<String>,
+	codec: super::Codec,
+}
+
+impl Opened {
+	/// Open the encoder for `input` that `options` describe. A layout or config the codec
+	/// rejects fails here, before any track exists.
+	pub fn new(input: Input, options: &Options) -> Result<Self, Error> {
+		Ok(Self {
+			registered: Registered::new(input, options)?,
+			track: options.track.clone(),
+			codec: options.config.codec,
+		})
+	}
+
+	/// Publish a track for the encoder in `broadcast`, registering its rendition in `catalog`
+	/// immediately, as [`Producer::new`] does.
+	pub fn publish<E: CatalogExt>(
+		self,
+		broadcast: &moq_net::broadcast::Producer,
+		catalog: moq_mux::catalog::Producer<E>,
+	) -> Result<Producer, Error> {
+		let Self {
+			registered,
+			track,
+			codec,
+		} = self;
+		let reserved = Reserved::new(catalog, &registered, |info| match track {
+			Some(name) => Ok(broadcast
+				.create_track(name.clone(), info)
+				.ok_or(hang::Error::Duplicate(name))?),
+			// Mirrors the video side, which derives a unique name from the codec rather than
+			// making every caller invent one.
+			None => Ok(broadcast.unique_track(&format!(".{codec}"), info)),
+		})?;
+		Ok(reserved.encode(registered))
+	}
+
+	/// Publish the encoder on the track a subscriber's `request` asks for, as
+	/// [`Producer::requested`] does, which documents what is checked and how a failure answers the
+	/// request.
+	pub fn requested<E: CatalogExt>(
+		self,
+		request: moq_net::track::Request,
+		catalog: moq_mux::catalog::Producer<E>,
+	) -> Result<Producer, Error> {
+		let mut request = Some(request);
+		let claims = catalog.clone();
+		let published = match self.track {
+			Some(_) => Err(Error::Unsupported("a requested track is already named".to_owned())),
+			None => Reserved::new(catalog, &self.registered, |info| {
+				let name = request.as_ref().expect("accepted once").name();
+				if claims.is_claimed::<hang::catalog::AudioConfig>(name) {
+					return Err(hang::Error::Duplicate(name.to_owned()).into());
+				}
+				Ok(accepted(request.take().expect("accepted once"), info)?)
+			})
+			.map(|reserved| reserved.encode(self.registered)),
+		};
+		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
+		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
+		if let (Err(_), Some(request)) = (&published, request) {
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		}
+		published
+	}
 }
 
 impl Producer {
 	/// Publish a track encoding `input` into `broadcast`, registering its
-	/// rendition in `catalog` immediately.
+	/// rendition in `catalog` immediately. [`Opened`] splits the codec open from the publish.
 	pub fn new<E: CatalogExt>(
-		broadcast: &mut moq_net::broadcast::Producer,
+		broadcast: &moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer<E>,
 		input: Input,
 		options: &Options,
 	) -> Result<Self, Error> {
-		Self::build(catalog, input, options, None, named(broadcast, options))
+		Opened::new(input, options)?.publish(broadcast, catalog)
 	}
 
 	/// Publish a track encoding `input` on the track a subscriber's `request` asks for,
@@ -340,90 +446,67 @@ impl Producer {
 	/// hold the track info they set, so options that change it end the track with
 	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
 	/// readers also decode with the codec settings they were first given, so keep those too. The
-	/// request names the track, so [`Options::track`] must be `None`. A config the codec refuses
-	/// rejects the request with [`NotFound`](moq_net::StreamError::NotFound), or ends the
-	/// accepted track with it.
+	/// request names the track, so [`Options::track`] must be `None`. The encoder and catalog name
+	/// are checked before the request is accepted, and a failure there rejects it with
+	/// [`NotFound`](moq_net::StreamError::NotFound); a failure after, such as the track info
+	/// changing, drops the accepted track unfinished.
 	pub fn requested<E: CatalogExt>(
 		request: moq_net::track::Request,
 		catalog: moq_mux::catalog::Producer<E>,
 		input: Input,
 		options: &Options,
 	) -> Result<Self, Error> {
-		let mut request = Some(request);
-		let built = match options.track {
+		// Checked before the codec opens, which would be wasted.
+		let opened = match options.track {
 			Some(_) => Err(Error::Unsupported("a requested track is already named".to_owned())),
-			None => Self::build(catalog, input, options, None, |info| {
-				Ok(accepted(request.take().expect("accepted once"), info)?)
-			}),
+			None => Opened::new(input, options),
 		};
-		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
-		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
-		if let (Err(_), Some(request)) = (&built, request) {
-			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-		}
-		built
-	}
-
-	/// [`new`](Self::new) for a capture device, whose samples keep its own clock: each frame's
-	/// timestamp is when its first sample was captured on the host's clock, and the encode
-	/// resamples by up to 2000 ppm to stay on it rather than drift from it by the sample count.
-	#[cfg(any(feature = "capture", test))]
-	pub(crate) fn capture<E: CatalogExt>(
-		broadcast: &mut moq_net::broadcast::Producer,
-		catalog: moq_mux::catalog::Producer<E>,
-		input: Input,
-		options: &Options,
-	) -> Result<Self, Error> {
-		Self::build(catalog, input, options, Some(Drift::new()), named(broadcast, options))
-	}
-
-	fn build<E: CatalogExt>(
-		catalog: moq_mux::catalog::Producer<E>,
-		input: Input,
-		options: &Options,
-		drift: Option<Drift>,
-		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
-	) -> Result<Self, Error> {
-		let mut reserved = Reserved::new(catalog, options, create)?;
-		match reserved.register(input, options, drift) {
-			Ok(registered) => Ok(reserved.encode(registered)),
+		match opened {
+			Ok(opened) => opened.requested(request, catalog),
 			Err(err) => {
-				// A subscriber may already be waiting on the track; tell it the track won't be served.
-				reserved
-					.track
-					.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				Err(err)
 			}
 		}
 	}
 
-	/// The cause of an earlier publish failure, which ended the track.
+	/// The cause of an earlier publish failure, which dropped the track.
 	fn check(&self) -> Result<(), Error> {
-		self.failed.clone().map_or(Ok(()), Err)
+		match &self.track {
+			Publish::Live(_) => Ok(()),
+			Publish::Failed(err) => Err(err.clone()),
+		}
 	}
 
-	/// End the track with an error past everything published, so subscribers stop waiting on it
-	/// while this producer is still held. Readers keep every packet published before it.
-	fn fail_track(&mut self) {
-		let _ = self.track.cut(None);
-		let _ = self.track.track().clone().fail(moq_net::StreamError::Internal.into());
+	/// Drop the track unfinished and release its catalog rendition, so subscribers stop waiting
+	/// on it while this producer is still held, keeping `cause` for every later call. The open
+	/// group is cut first, so a local reader already draining gets every packet published before
+	/// the failure.
+	fn fail_track(&mut self, cause: Error) {
+		if let Publish::Live(mut track) = std::mem::replace(&mut self.track, Publish::Failed(cause)) {
+			let _ = track.cut(None);
+		}
 	}
 
 	/// The name of the published track, which is [`Options::track`] resolved.
 	pub fn track_name(&self) -> &str {
-		self.track.name()
+		&self.name
 	}
 
 	/// A watch-only handle to the track's subscriber demand, created eagerly so
 	/// subscription state is observable before any frames arrive. Watch it via
 	/// [`wanted`](moq_net::track::Demand::wanted) / [`wanted_changed`](moq_net::track::Demand::wanted_changed).
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.track.track().demand()
+		self.demand.clone()
 	}
 
+	/// The published track, or the cause of the failure that dropped it.
 	#[cfg(any(feature = "capture", test))]
-	pub(crate) fn track(&self) -> &moq_net::track::Producer {
-		self.track.track()
+	pub(crate) fn track(&self) -> Result<&moq_net::track::Producer, Error> {
+		match &self.track {
+			Publish::Live(track) => Ok(track.track()),
+			Publish::Failed(err) => Err(err.clone()),
+		}
 	}
 
 	/// Whether a [`Kind::Voice`](super::Kind::Voice) encode is sending its talker, or
@@ -449,14 +532,14 @@ impl Producer {
 		let previous = encoder.bitrate();
 		encoder.set_bitrate(bitrate)?;
 		// Advertise the configured target in place, so encoded-byte estimates cannot replace it.
-		if let Err(err) = self.track.set_bitrate(encoder.bitrate().as_bps()) {
+		if let Err(err) = self.track.live()?.set_bitrate(encoder.bitrate().as_bps()) {
 			// Keep the encoder on what the catalog still advertises. It accepted that rate before,
 			// so the publish error is the one to report.
 			let _ = encoder.set_bitrate(previous);
 			return Err(err.into());
 		}
 		self.bitrate = encoder.bitrate();
-		self.track.report_bitrate(self.bitrate);
+		self.track.live()?.report_bitrate(self.bitrate);
 		Ok(())
 	}
 
@@ -464,7 +547,8 @@ impl Producer {
 	/// partial input frame. Call this when resuming after an idle gap (e.g. a
 	/// released-then-reopened microphone) so the gap appears in the PTS and
 	/// audio stays aligned with a wall-clock video track, rather than the gap
-	/// being compressed out by the running sample count. If the codec had
+	/// being compressed out by the running sample count ([`Clock::Samples`]) or
+	/// left to the [`Clock::Host`] steering to notice a second later. If the codec had
 	/// started, a marker group is published before the next packet so
 	/// subscribers jump the playhead.
 	///
@@ -478,6 +562,20 @@ impl Producer {
 			self.pending_discontinuity = true;
 		}
 		self.reset_state();
+	}
+
+	#[cfg(feature = "capture")]
+	pub(super) fn report_capture_loss(&self, samples: u64, remainder: &mut u128) {
+		// Convert interleaved input samples to codec packets, carrying fractional packets
+		// across gaps even when the encoder resamples.
+		let denominator = u128::from(self.input.sample_rate)
+			* u128::from(self.input.layout.channels())
+			* self.encoder.frame_size() as u128;
+		let scaled = u128::from(samples) * u128::from(self.encoder.codec_rate()) + *remainder;
+		if let Publish::Live(track) = &self.track {
+			track.report_skipped((scaled / denominator) as u64);
+		}
+		*remainder = scaled % denominator;
 	}
 
 	fn reset_state(&mut self) {
@@ -507,13 +605,20 @@ impl Producer {
 	/// frame is carried to the next call.
 	///
 	/// The first frame after construction (or [`reanchor`](Self::reanchor))
-	/// anchors the timeline: its timestamp becomes the anchor, and emitted PTS
-	/// then advances purely by the running sample count, so subsequent frames'
-	/// timestamps are ignored. A timeline only moves forward, so an anchor before
-	/// where the packets already stamped end is raised to there. An idle gap is
-	/// only reflected in the PTS if you call [`reanchor`](Self::reanchor) on
-	/// resume (which re-anchors from the next frame's wall-clock stamp); writing
-	/// straight across a gap without resetting compresses it out.
+	/// anchors the timeline: its timestamp becomes the anchor. With
+	/// [`Clock::Samples`], emitted PTS then advances purely by the running sample
+	/// count, so subsequent frames' timestamps are ignored, an idle gap is only
+	/// reflected in the PTS if you call [`reanchor`](Self::reanchor) on resume
+	/// (which re-anchors from the next frame's wall-clock stamp), and writing
+	/// straight across a gap without resetting compresses it out. With
+	/// [`Clock::Host`], every frame's timestamp steers the timeline, which
+	/// re-anchors itself on a gap it was not told of, but only after a full second
+	/// of input stays over 100 ms off, and drops input stamped behind audio already
+	/// published. Call [`reanchor`](Self::reanchor) before the first buffer after a
+	/// gap you know of, as `publish_capture` does, rather than rely on that.
+	/// A timeline only moves forward, so an anchor whose packets, codec priming
+	/// included, would start before where the packets already stamped end is
+	/// raised until they start there.
 	///
 	/// [`Frame::activity`] is ignored: the encoder classifies what it actually
 	/// produced, which [`activity`](Self::activity) reports.
@@ -532,11 +637,10 @@ impl Producer {
 		{
 			return Ok(());
 		}
-		let floor = self.stamped;
-		let anchor = *self.anchor.get_or_insert(Anchor {
-			at: timestamp_us.max(floor),
-			floor,
-		});
+		let anchor = match self.anchor {
+			Some(anchor) => anchor,
+			None => *self.anchor.insert(self.anchor_at(timestamp_us)),
+		};
 
 		let input = &self.input;
 		let (format, channels) = (input.format, input.layout.channels());
@@ -555,9 +659,10 @@ impl Producer {
 		self.publish_full_frames(anchor)
 	}
 
-	/// Steer a capture's resampler so `frame`'s first sample is stamped when it was captured, or
-	/// re-anchor on it when the stamps jumped further than a ratio can follow. False for a frame
-	/// to drop, whose time the published audio already covers.
+	/// Steer a capture's resampler so `frame`'s first sample is stamped when it was captured, past
+	/// any room the anchor made for the codec priming, or re-anchor on it when the stamps jumped
+	/// further than a ratio can follow. False for a frame to drop, whose time the published audio
+	/// already covers.
 	fn steer(&mut self, anchor: Anchor, frame: &Frame) -> Result<bool, Error> {
 		let (Some(drift), Some(resampler)) = (self.drift.as_mut(), self.resampler.as_mut()) else {
 			return Ok(true);
@@ -568,7 +673,7 @@ impl Producer {
 		let duration = std::time::Duration::from_micros(frames * 1_000_000 / u64::from(self.input.sample_rate));
 		let codec_rate = f64::from(self.encoder.codec_rate());
 		let offset = (resampler.position() * 1e6 / codec_rate).round() as u64;
-		let pts = Timestamp::from_micros(anchor.at.saturating_add(offset))?;
+		let pts = Timestamp::from_micros(anchor.clock.saturating_add(offset))?;
 		match drift.observe(frame.timestamp, pts, duration) {
 			Steer::Hold => {}
 			Steer::Ratio(relative) => resampler.adjust(relative)?,
@@ -603,11 +708,11 @@ impl Producer {
 	/// Stamp one codec frame, then encode it now or keep it in the backlog.
 	fn publish_frame(&mut self, anchor: Anchor, samples: &[f32]) -> Result<(), Error> {
 		let stamp = self.stamp(anchor)?;
-		let end = Self::timestamp(anchor, self.frames_produced, 0, self.encoder.codec_rate())?;
+		let end = self.input_end(anchor, self.frames_produced)?;
 		let reset = std::mem::take(&mut self.reset_pending);
 		let discontinuity = std::mem::take(&mut self.pending_discontinuity);
 		if self.active && self.backlog.is_empty() {
-			return self.encode_frame(samples, stamp, reset, discontinuity);
+			return self.encode_frame(samples, stamp, reset, discontinuity, false);
 		}
 		// Only a frame that waits needs its own copy.
 		self.backlog.push(Raw {
@@ -616,6 +721,7 @@ impl Producer {
 			end,
 			reset,
 			discontinuity,
+			ends: false,
 		});
 		Ok(())
 	}
@@ -630,12 +736,21 @@ impl Producer {
 		Ok(Stamp { start, end })
 	}
 
-	fn encode_frame(&mut self, samples: &[f32], stamp: Stamp, reset: bool, discontinuity: bool) -> Result<(), Error> {
+	/// Encode and publish one codec frame. `ends` declares a break right after it, for a retained
+	/// frame that was the last before a [`discontinuity`](Self::discontinuity).
+	fn encode_frame(
+		&mut self,
+		samples: &[f32],
+		stamp: Stamp,
+		reset: bool,
+		discontinuity: bool,
+		ends: bool,
+	) -> Result<(), Error> {
 		self.check()?;
 		// A break before anything was published, such as history expiring before the first
 		// subscriber, has nothing to separate.
 		if discontinuity && !self.decoder_boundary {
-			self.track.discontinuity()?;
+			self.track.live()?.discontinuity()?;
 			self.decoder_boundary = true;
 		}
 		let encoder = &mut self.encoder;
@@ -643,8 +758,33 @@ impl Producer {
 			encoder.reset();
 			self.in_flight.clear();
 		}
-		encoder.encode(samples)?;
-		self.publish_ready(Some(stamp))
+		if let Err(err) = encoder.encode(samples) {
+			// The encoder restarted, dropping the packets these stamps were held for, and its
+			// next packet starts a new stream a decoder must not run on into.
+			self.in_flight.clear();
+			self.pending_discontinuity = true;
+			return Err(err);
+		}
+		self.publish_ready(Some(stamp))?;
+		if ends && !self.decoder_boundary {
+			self.end_published()?;
+		}
+		Ok(())
+	}
+
+	/// Declare a break after the newest published packet, bounding its group there first, as a
+	/// voice encode's pause does, so the marker follows a group of known span.
+	/// A group ending in priming has no span to bound, so the marker closes it as it stands.
+	fn end_published(&mut self) -> Result<(), Error> {
+		let track = self.track.live()?;
+		if !track.needs_keyframe()
+			&& let Some(end) = self.published
+		{
+			track.cut(Some(end))?;
+		}
+		track.discontinuity()?;
+		self.decoder_boundary = true;
+		Ok(())
 	}
 
 	/// Publish every packet the codec has ready, each stamped with the frame it pairs with:
@@ -661,8 +801,7 @@ impl Producer {
 			// The codec and its timestamp queue already advanced past this packet, so no later
 			// write could stamp what follows: end the producer with the cause.
 			if let Err(err) = self.publish_gated(packet, stamp) {
-				self.fail_track();
-				self.failed = Some(err.clone());
+				self.fail_track(err.clone());
 				return Err(err);
 			}
 		}
@@ -676,7 +815,10 @@ impl Producer {
 		self.backlog.expire(now);
 		// Replayed groups land as fresh arrivals, so only this cut keeps a rejoining live
 		// subscriber from receiving all the retained audio before the live edge.
-		if active && let Some(budget) = self.track.track().subscription().and_then(|sub| replay_budget(&sub)) {
+		if active
+			&& let Publish::Live(track) = &self.track
+			&& let Some(budget) = track.subscription().and_then(|sub| replay_budget(&sub))
+		{
 			self.backlog.expire_within(now, budget);
 		}
 		// Live input completes the partial frame within one codec frame, so only idle refreshes expire it.
@@ -687,22 +829,26 @@ impl Producer {
 			self.reset_pending = true;
 			self.pending_discontinuity = true;
 		}
+		// The frame that carried a break expired, yet the audio already replayed ahead of it still
+		// ends there: declare it now, since a muted capture writes nothing that would.
+		if self.backlog.take_ended() && !self.decoder_boundary {
+			self.end_published()?;
+		}
 		// Nothing reads on, so the open group ends where its last packet does: a reader of it,
 		// such as a fetch, finishes while the audio is retained. The epoch continues, so the
 		// replay that follows opens the next group with no marker.
-		// A group ending in priming stays open for the packet that moves on, as `publish` leaves it.
 		if self.active
 			&& !active
-			&& !self.track.needs_keyframe()
+			&& !self.track.live()?.needs_keyframe()
 			&& let Some(end) = self.published
 		{
-			self.track.cut(Some(end))?;
+			self.track.live()?.cut(Some(end))?;
 		}
 		self.active = active;
 		// One codec frame per turn lets capture keep draining while catching up.
 		if active && let Some(raw) = self.backlog.pop() {
-			self.track.history(raw.stamp.start);
-			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity)?;
+			self.track.live()?.history(raw.stamp.start);
+			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity, raw.ends)?;
 		}
 		Ok(())
 	}
@@ -717,7 +863,7 @@ impl Producer {
 		}
 		let channels = self.encoder.codec_channels() as usize;
 		let frames = self.frames_produced + (self.pending.len() / channels) as u64;
-		let end = Self::timestamp(anchor, frames, 0, self.encoder.codec_rate())?;
+		let end = self.input_end(anchor, frames)?;
 		if self.backlog.expired(end, now) {
 			self.reanchor();
 		}
@@ -734,22 +880,38 @@ impl Producer {
 		self.backlog.deadline()
 	}
 
-	/// Whether unencoded history is still retained.
-	#[cfg(feature = "capture")]
-	pub(crate) fn retains(&self) -> bool {
-		!self.backlog.is_empty()
+	/// A timeline whose first frame is stamped `timestamp_us`, or later where the codec priming
+	/// folded before it would start below where the packets already stamped end (zero, or the
+	/// previous timeline's end): group starts strictly increase, and priming squeezed onto one
+	/// stamp would read as duplicates a decoder resets between. Shifting the whole timeline,
+	/// terminal end included, keeps every packet its spacing.
+	fn anchor_at(&self, timestamp_us: u64) -> Anchor {
+		let delay = self.encoder.folded_delay() as u64;
+		let rate = u64::from(self.encoder.codec_rate());
+		// Rounded up, as `timestamp` rounds the folded offset down.
+		let priming_us = (delay * 1_000_000).div_ceil(rate);
+		Anchor {
+			at: timestamp_us.max(self.stamped.saturating_add(priming_us)),
+			clock: timestamp_us.max(self.stamped),
+		}
+	}
+
+	/// When the input `frames` samples past the anchor was captured, which retention ages from:
+	/// the room the anchor made for codec priming holds no input, so it extends no retention.
+	fn input_end(&self, anchor: Anchor, frames: u64) -> Result<Timestamp, Error> {
+		let input = Anchor {
+			at: anchor.clock,
+			..anchor
+		};
+		Self::timestamp(input, frames, 0, self.encoder.codec_rate())
 	}
 
 	/// PTS of the frame `frames` samples past the anchor, stamped `delay` samples
 	/// earlier to fold in codec priming the catalog can't signal.
-	///
-	/// Priming that would land before the anchor's floor, zero or where the previous
-	/// timeline's packets end, is stamped at the floor instead: it decodes to the
-	/// codec's warm-up rather than to input, so only its spacing is lost.
 	fn timestamp(anchor: Anchor, frames: u64, delay: usize, codec_rate: u32) -> Result<Timestamp, Error> {
 		let frames = i128::from(frames) - delay as i128;
 		let offset_us = (frames * 1_000_000).div_euclid(i128::from(codec_rate));
-		let micros = (i128::from(anchor.at) + offset_us).max(i128::from(anchor.floor));
+		let micros = i128::from(anchor.at) + offset_us;
 		let micros = u64::try_from(micros).map_err(|_| moq_net::TimeOverflow)?;
 		Ok(Timestamp::from_micros(micros)?)
 	}
@@ -775,10 +937,10 @@ impl Producer {
 		}
 		if !std::mem::replace(&mut self.silent, true) && !self.decoder_boundary {
 			// Bound a group the join left open where speech ended, so the marker follows it.
-			if !self.track.needs_keyframe() {
-				self.track.cut(Some(stamp.start))?;
+			if !self.track.live()?.needs_keyframe() {
+				self.track.live()?.cut(Some(stamp.start))?;
 			}
-			self.track.discontinuity()?;
+			self.track.live()?.discontinuity()?;
 			self.decoder_boundary = true;
 		}
 		Ok(())
@@ -787,43 +949,31 @@ impl Producer {
 	fn publish(&mut self, encoded: Encoded, stamp: Stamp) -> Result<(), Error> {
 		// Every packet decodes on its own, so a group may start at any of them: the first packet
 		// after a cut opens one. Codecs recover independently after a dropped group.
-		let keyframe = self.track.needs_keyframe();
+		let keyframe = self.track.live()?.needs_keyframe();
 		if keyframe {
 			self.grouped = 0;
 		}
-		let mux_frame = MuxFrame {
-			timestamp: stamp.start,
-			decode: None,
-			payload: encoded.payload,
-			keyframe,
-			duration: None,
-		};
-		self.track.write(mux_frame)?;
-		self.published = (stamp.end > stamp.start).then_some(stamp.end);
+		let mux_frame = MuxFrame::new(stamp.start, encoded.payload).with_keyframe(keyframe);
+		self.track.live()?.write(mux_frame)?;
+		self.published = Some(stamp.end);
 		self.grouped += self.encoder.frame_size() as u64;
 		// Cut as soon as the group is long enough rather than when the next packet arrives, so
 		// the relay sees it finish without waiting. The group ends whole where its last packet
 		// ends, which is where the next one starts, so a reader can tell the group starting there
-		// continues it. Priming stamped at the floor ends where it starts, as the packet after it
-		// does: group starts strictly increase, so the group stays open for the packet that moves on.
-		if self.grouped >= self.group_samples && stamp.end > stamp.start {
-			self.track.cut(Some(stamp.end))?;
+		// continues it.
+		if self.grouped >= self.group_samples {
+			self.track.live()?.cut(Some(stamp.end))?;
 		}
 		Ok(())
 	}
 
-	/// Publish terminal packets after an empty frame that carries their logical endpoint.
+	/// Publish terminal packets after an empty frame that carries their logical endpoint, returning
+	/// where their group ends.
 	fn publish_terminal(
 		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 		terminal: Terminal,
-	) -> Result<(), Error> {
-		track.write(MuxFrame {
-			timestamp: terminal.end,
-			decode: None,
-			payload: Bytes::new(),
-			keyframe: true,
-			duration: None,
-		})?;
+	) -> Result<Timestamp, Error> {
+		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(true))?;
 
 		// The group ends where the source does, unless the padding the codec needs to finish it
 		// starts past that: a group never ends below a frame of its own.
@@ -833,40 +983,59 @@ impl Producer {
 				.convert(terminal.start.scale().ok_or(moq_net::TimeOverflow)?)?;
 
 			let timestamp = terminal.start.checked_add(offset)?;
-			track.write(MuxFrame {
-				timestamp,
-				decode: None,
-				payload: packet.payload,
-				keyframe: false,
-				duration: None,
-			})?;
+			track.write(MuxFrame::new(timestamp, packet.payload))?;
 			if timestamp > end {
 				end = timestamp;
 			}
 		}
 
 		track.cut(Some(end))?;
-		Ok(())
+		Ok(end)
 	}
 
-	/// Mark a break in the published timeline and reset codec state.
+	/// Publish every sample written so far, mark a break in the published timeline, and reset
+	/// codec state, keeping the track open.
 	///
-	/// Call this when capture stops rather than merely gapping between packets: going idle,
-	/// switching source, or anything else that resumes on a new anchor. Buffered samples
-	/// are dropped, and the next frame sets a fresh anchor. See
-	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity).
+	/// Call this when the source stops rather than merely gapping between packets: a clip
+	/// ending while the source stays live, going idle, switching source, or anything else that
+	/// resumes on a new anchor. The partial frame, resampler, and codec lookahead are flushed
+	/// as [`finish`](Self::finish) flushes them, so the end of the audio is heard, and the next
+	/// frame sets a fresh anchor no earlier than where the flushed audio ends. A capture that
+	/// still retains audio for a later subscriber drops its unencoded partial frame instead. See
+	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity). A flush that
+	/// fails ends the track with its cause, as a failed [`finish`](Self::finish) does.
 	///
-	/// Unlike [`reanchor`](Self::reanchor), the marker goes out now and closes the
-	/// open group, so subscribers hear the silence as declared from its start: the
-	/// decoder reports it as [`Read::End`](crate::decode::Read::End), and a player
-	/// fills it with comfort noise rather than counting a gap.
+	/// Unlike [`reanchor`](Self::reanchor), the marker closes the open group where its last
+	/// packet ends, so subscribers hear the silence as declared from its start: the decoder
+	/// reports it as [`Read::End`](crate::decode::Read::End), and a player fills it with
+	/// comfort noise rather than counting a gap. The marker goes out now unless the producer
+	/// still retains audio for a later subscriber, as a capture encode's does: it then follows
+	/// the newest retained frame out, once that is replayed, or at the next refresh after it
+	/// expires unpublished, so a subscriber reading the replay hears the audio before the end.
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
-		// A marker already ends what was published, such as a voice encode's pause.
-		if !self.decoder_boundary {
-			self.track.discontinuity()?;
+		self.check()?;
+		// Retained capture audio is not encoded yet, and an inactive capture retains what it
+		// encodes next, so the partial frame can't go out ahead of either; it drops with the rest
+		// of the epoch's input.
+		if self.active
+			&& self.backlog.is_empty()
+			&& let Err(cause) = self.flush_held()
+		{
+			// The codec already moved past what failed to publish, so nothing could follow it.
+			self.fail_track(cause.clone());
+			return Err(cause);
+		}
+		// Only a capture retains audio for a later subscriber, which comes before the break: the
+		// retained frames are kept, and the marker follows the newest of them out, once it is
+		// replayed or at the next refresh after it expires unpublished.
+		if !self.backlog.end() {
+			// A marker already ends what was published, such as a voice encode's pause.
+			if !self.decoder_boundary {
+				self.end_published()?;
+			}
+			self.decoder_boundary = true;
 		}
 		self.pending_discontinuity = false;
-		self.decoder_boundary = true;
 		self.reset_state();
 		Ok(())
 	}
@@ -875,34 +1044,21 @@ impl Producer {
 	/// the track.
 	///
 	/// Consumes the producer, releasing the codec and input scratch. The returned [`Finished`]
-	/// keeps the track and its catalog rendition published, and can still
-	/// [`abort`](Finished::abort) them. A finish that fails ends the track with an error instead.
-	pub fn finish(self) -> Result<Finished, Error> {
-		self.end(None)
-	}
-
-	/// [`finish`](Self::finish) the track with `err`, for a source that failed: subscribers keep
-	/// every packet published, then get `err` instead of the end of stream.
-	#[cfg(feature = "capture")]
-	pub(crate) fn fail(self, err: moq_net::Error) -> Result<Finished, Error> {
-		self.end(Some(err))
-	}
-
-	/// Publish everything still held, then end the track with `err` or cleanly.
-	fn end(mut self, err: Option<moq_net::Error>) -> Result<Finished, Error> {
+	/// keeps the track and its catalog rendition published. A finish that fails drops the track
+	/// unfinished instead.
+	pub fn finish(mut self) -> Result<Finished, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
-			// Every published packet stays readable, then subscribers get an error rather than an
-			// end that would claim the source was published whole: `err` when the source failed.
-			let _ = self
-				.track
-				.fail(err.unwrap_or_else(|| moq_net::StreamError::Internal.into()));
+			// Subscribers get an error rather than an end that would claim the source was published
+			// whole.
+			self.fail_track(cause.clone());
 			return Err(cause);
 		}
-		let track = match err {
-			None => self.track.finish()?,
-			Some(err) => self.track.fail(err)?,
-		};
-		Ok(Finished { track })
+		match self.track {
+			Publish::Live(track) => Ok(Finished {
+				track: (*track).finish()?,
+			}),
+			Publish::Failed(err) => Err(err),
+		}
 	}
 
 	/// Publish everything the codec, resampler, and backlog still hold.
@@ -910,46 +1066,31 @@ impl Producer {
 		// Preserve the final retained history after capture ends, even without live demand.
 		self.active = true;
 		while let Some(raw) = self.backlog.pop() {
-			self.track.history(raw.stamp.start);
-			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity)?;
+			self.track.live()?.history(raw.stamp.start);
+			self.encode_frame(&raw.samples, raw.stamp, raw.reset, raw.discontinuity, raw.ends)?;
 		}
+		self.flush_held()
+	}
+
+	/// Publish what the codec, resampler, and partial frame still hold, ending the epoch on the
+	/// encoder's terminal drain. Every retained frame must already be encoded.
+	fn flush_held(&mut self) -> Result<(), Error> {
 		if self.reset_pending {
 			self.encoder.reset();
 			self.in_flight.clear();
 		}
-		// Whatever the resampler still holds belongs to this track: its last partial
+		// Whatever the resampler still holds belongs to this epoch: its last partial
 		// chunk, plus the audio its filter is running behind on. Dropping it here
-		// would publish a track that ends before its source did.
-		if let Some(resampler) = self.resampler.take() {
-			self.pending.extend(resampler.flush()?);
+		// would end the epoch before its source did.
+		if let Some(resampler) = self.resampler.as_mut() {
+			self.pending.extend(resampler.drain()?);
 		}
 
 		// The drained resampler tail can span multiple frames. Publish those first
 		// so only the final partial frame reaches the encoder's terminal drain.
 		// Nothing written since a reanchor: whatever is left continues where the stamps end.
-		let anchor = self.anchor.unwrap_or(Anchor {
-			at: self.stamped,
-			floor: self.stamped,
-		});
+		let anchor = self.anchor.unwrap_or_else(|| self.anchor_at(self.stamped));
 		self.publish_full_frames(anchor)?;
-		// What the codec still holds came from full frames, so it goes out at their stamps, leaving
-		// the terminal drain's packets to start where the source's partial tail does.
-		self.encoder.flush()?;
-		self.publish_ready(None)?;
-		if !self.in_flight.is_empty() {
-			return Err(Error::Codec(format!(
-				"{} kept {} packet(s) past its flush",
-				self.encoder.name(),
-				self.in_flight.len()
-			)));
-		}
-		// A gap no full frame carried, such as history expiring right before capture ended,
-		// still separates the final partial frame from the epoch before it.
-		if std::mem::take(&mut self.pending_discontinuity) && !self.decoder_boundary && !self.pending.is_empty() {
-			self.track.discontinuity()?;
-			self.decoder_boundary = true;
-		}
-
 		let frame_size = self.encoder.frame_size();
 		let codec_rate = self.encoder.codec_rate();
 		let channels = self.encoder.codec_channels() as usize;
@@ -958,9 +1099,39 @@ impl Producer {
 		let start = Self::timestamp(anchor, self.frames_produced, delay, codec_rate)?;
 		// The source ends where it ends: priming only moves the packets carrying it.
 		let end = Self::timestamp(anchor, self.frames_produced + source_frames as u64, 0, codec_rate)?;
+		// One drain on the running codec, so the input its lookahead still holds comes out in the
+		// terminal packets rather than being cut off at a flush, and the tail joins the codec stream
+		// the full frames are in: a codec whose flush restarts its stream (Media Foundation) would
+		// otherwise code it as a fresh stream's first frame, which the decoder, reading on without a
+		// reset, overlaps wrongly with the frame before.
 		let finish = self.encoder.drain(&self.pending)?;
 		let discard_padding = finish.discard_padding();
-		let packets = finish.into_packets();
+		let mut packets = finish.into_packets();
+
+		// What the codec still held came from full frames, so it goes out first at their stamps,
+		// leaving the rest to start where the source's partial tail does.
+		if packets.len() < self.in_flight.len() {
+			return Err(Error::Codec(format!(
+				"{} kept {} packet(s) past its drain",
+				self.encoder.name(),
+				self.in_flight.len() - packets.len()
+			)));
+		}
+		let tail = packets.split_off(self.in_flight.len());
+		for (packet, stamp) in packets.into_iter().zip(std::mem::take(&mut self.in_flight)) {
+			if let Err(err) = self.publish_gated(packet, stamp) {
+				self.fail_track(err.clone());
+				return Err(err);
+			}
+		}
+		let packets = tail;
+
+		// A gap no full frame carried, such as history expiring right before capture ended,
+		// still separates the final partial frame from the epoch before it.
+		if std::mem::take(&mut self.pending_discontinuity) && !self.decoder_boundary && !self.pending.is_empty() {
+			self.track.live()?.discontinuity()?;
+			self.decoder_boundary = true;
+		}
 
 		// A voice encode that ends silent already declared the end of speech, so its tail is
 		// silence nobody needs.
@@ -968,8 +1139,8 @@ impl Producer {
 			return Ok(());
 		}
 		if discard_padding > 0 {
-			Self::publish_terminal(
-				&mut self.track,
+			let cut = Self::publish_terminal(
+				self.track.live()?,
 				Terminal {
 					packets,
 					end,
@@ -978,6 +1149,10 @@ impl Producer {
 					codec_rate,
 				},
 			)?;
+			// What resumes after a discontinuity opens a group, which starts past the newest frame:
+			// the terminal's End, at or before where its group was cut.
+			self.stamped = self.stamped.max(cut.as_micros()? as u64 + 1);
+			self.decoder_boundary = false;
 		} else {
 			for packet in packets {
 				let stamp = self.stamp(anchor)?;
@@ -986,16 +1161,10 @@ impl Producer {
 		}
 		Ok(())
 	}
-
-	/// Abort the track with `err` instead of finishing it, so subscribers see the
-	/// real cause rather than [`moq_net::Error::Dropped`]. Pending samples are dropped.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
-	}
 }
 
 /// An audio track whose [`Producer`] [finished](Producer::finish) it: every packet is published,
-/// and it can still be watched or aborted, but not written to.
+/// and it can still be watched, but not written to.
 ///
 /// Dropping it releases the track like dropping a [`Producer`].
 ///
@@ -1018,13 +1187,6 @@ impl Finished {
 	/// A watch-only handle to the track's subscriber demand; see [`Producer::demand`].
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.track.demand()
-	}
-
-	/// Abort the track with `err`; see [`Producer::abort`]. Readers still draining get the end the
-	/// track declared instead once every group below it finished: the clean end after
-	/// [`Producer::finish`], or the capture's error when the source failed.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 }
 
@@ -1094,9 +1256,12 @@ mod tests {
 		let mut requests = broadcast.requests();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), input.clone(), &options).unwrap();
-		let name = producer.track_name().to_owned();
-		let track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+		// Only a track a handler served is asked for again, so the first producer serves one too.
+		let name = "audio";
+		let track = consumer.track(name).unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
+		let mut producer = Producer::requested(request, catalog.clone(), input.clone(), &options).unwrap();
+		let track = track.await.unwrap();
 		let mut reader =
 			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));
 		producer.write(&pcm_frame(&[0.5; 1920], 0)).unwrap();
@@ -1108,13 +1273,78 @@ mod tests {
 
 		let request = requests.requested_track().await.unwrap();
 		assert_eq!(request.name(), name);
+		assert!(!catalog.snapshot().audio.renditions.contains_key(name));
 		let mut next = Producer::requested(request, catalog.clone(), input, &options).unwrap();
-		assert!(catalog.snapshot().audio.renditions.contains_key(&name));
+		assert!(catalog.snapshot().audio.renditions.contains_key(name));
 		next.write(&pcm_frame(&[0.25; 1920], 20_000)).unwrap();
 		assert_eq!(
 			packet(&mut reader).await.unwrap().timestamp,
 			Timestamp::from_micros(20_000).unwrap()
 		);
+	}
+
+	/// The clock is an option, so a requested producer follows capture stamps as a new one does:
+	/// stamps that jump forward and stay there for a window move its PTS with them, where
+	/// [`Clock::Samples`] counts on from the first frame.
+	#[kio::test]
+	async fn a_requested_producer_follows_the_clock_it_is_given() {
+		let last_pts = |clock: Clock| async move {
+			let input = Input::default();
+			let options = Options {
+				config: Config::from_input(super::super::Codec::Pcm, &input),
+				clock,
+				..Options::default()
+			};
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let mut requests = broadcast.requests();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let track = consumer.track("audio").unwrap().subscribe(None);
+			let request = requests.requested_track().await.unwrap();
+			let mut producer = Producer::requested(request, catalog, input, &options).unwrap();
+			let mut reader = moq_mux::container::Consumer::new(
+				track.await.unwrap(),
+				moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
+			);
+			let mut last = 0;
+			// 20 ms frames, 4 s in all, whose stamps jump 10 s forward after the first 2 s.
+			for index in 0..200_u64 {
+				let jump = if index >= 100 { 10_000_000 } else { 0 };
+				producer.write(&pcm_frame(&[0.5; 1920], index * 20_000 + jump)).unwrap();
+				while let Some(Some(packet)) = now_or_never(packet(&mut reader)) {
+					last = packet.timestamp.as_micros().unwrap();
+				}
+				kio::clock::sim::yield_now().await;
+			}
+			last
+		};
+		assert!(last_pts(Clock::Samples).await < 5_000_000);
+		assert!(last_pts(Clock::Host).await > 10_000_000);
+	}
+
+	/// A packet that fails to publish drops the track and releases its catalog rendition while the
+	/// producer is still held, and every later call reports the same cause.
+	#[tokio::test]
+	async fn a_failed_publish_releases_the_rendition() {
+		let input = Input::default();
+		let options = Options {
+			config: Config::from_input(super::super::Codec::Pcm, &input),
+			..Options::default()
+		};
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
+		let name = producer.track_name().to_owned();
+		assert!(catalog.snapshot().audio.renditions.contains_key(&name));
+
+		// Another handle ends the track, so the next packet has nowhere to go.
+		drop(producer.track().unwrap().clone().finish().unwrap());
+		let err = producer.write(&pcm_frame(&[0.5; 1920], 0)).unwrap_err();
+		assert!(!catalog.snapshot().audio.renditions.contains_key(&name));
+		let again = producer.write(&pcm_frame(&[0.5; 1920], 20_000)).unwrap_err();
+		assert_eq!(again.to_string(), err.to_string());
+		assert_eq!(producer.track_name(), name);
+		assert!(producer.finish().is_err());
 	}
 
 	/// A renewal served with options that change its track info ends the track with
@@ -1129,16 +1359,13 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let track = broadcast
-			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio - 1))
-			.unwrap();
-		let mut reader = broadcast
-			.consume()
-			.track("audio")
-			.unwrap()
-			.subscribe(None)
+		let reader = broadcast.consume().track("audio").unwrap().subscribe(None);
+		let track = requests
+			.requested_track()
 			.await
-			.unwrap();
+			.unwrap()
+			.accept(catalog.track_info(hang::catalog::PRIORITY.audio - 1));
+		let mut reader = reader.await.unwrap();
 		drop(track);
 
 		let request = requests.requested_track().await.unwrap();
@@ -1148,10 +1375,10 @@ mod tests {
 		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::MalformedTrack)));
 	}
 
-	/// A rendition the catalog refuses after the request was accepted, here a name another
-	/// producer claims, ends the track with `NotFound` rather than leaving it to drop.
+	/// A name the catalog already gives another producer is refused before the request is
+	/// accepted, rejecting it with `NotFound` rather than a drop its reader would ask again for.
 	#[tokio::test]
-	async fn a_requested_producer_ends_a_track_the_catalog_refuses() {
+	async fn a_requested_producer_rejects_a_name_the_catalog_refuses() {
 		let input = Input::default();
 		let options = Options {
 			config: Config::from_input(super::super::Codec::Pcm, &input),
@@ -1160,29 +1387,19 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut other = moq_net::broadcast::Info::new().produce();
+		let other = moq_net::broadcast::Info::new().produce();
 		let claimed = Options {
 			track: Some("audio".into()),
 			..options.clone()
 		};
-		let _claim = Producer::new(&mut other, catalog.clone(), input.clone(), &claimed).unwrap();
+		let _claim = Producer::new(&other, catalog.clone(), input.clone(), &claimed).unwrap();
 
-		let track = broadcast
-			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
-			.unwrap();
-		let mut reader = broadcast
-			.consume()
-			.track("audio")
-			.unwrap()
-			.subscribe(None)
-			.await
-			.unwrap();
-		drop(track);
-
+		let reader = broadcast.consume().track("audio").unwrap().subscribe(None);
 		let request = requests.requested_track().await.unwrap();
-		assert!(Producer::requested(request, catalog, input, &options).is_err());
+		let refused = Producer::requested(request, catalog, input, &options);
+		assert!(matches!(refused, Err(Error::Hang(hang::Error::Duplicate(_)))));
 		assert!(matches!(
-			reader.recv_group().await,
+			reader.await,
 			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 		));
 	}
@@ -1207,6 +1424,25 @@ mod tests {
 		));
 	}
 
+	#[cfg(feature = "capture")]
+	#[tokio::test]
+	async fn capture_gaps_accumulate_in_codec_packets() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let options = Options {
+			track: Some("audio".into()),
+			..Options::default()
+		};
+		let input = Input::new(44_100, crate::Layout::Stereo);
+		let producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
+		let mut remainder = 0;
+		// A 20 ms packet at this stereo input is 1,764 interleaved samples.
+		for (lost, packets) in [(1_763, 0), (2, 1), (3_527, 3)] {
+			producer.report_capture_loss(lost, &mut remainder);
+			assert_eq!(catalog.stats()["audio"].skipped, packets);
+		}
+	}
+
 	/// The catalog's stats follow the encoder's target from the first rendition on.
 	#[tokio::test]
 	async fn stats_follow_the_target_bitrate() {
@@ -1216,7 +1452,7 @@ mod tests {
 			track: Some("audio".into()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options).unwrap();
 		let reported = || catalog.stats().remove("audio").and_then(|stats| stats.bitrate);
 		assert_eq!(reported(), Some(producer.bitrate().as_bps()));
 
@@ -1243,8 +1479,7 @@ mod tests {
 					.unwrap();
 					let mut producers: Vec<_> = (0..tracks)
 						.map(|_| {
-							Producer::new(&mut broadcast, catalog.clone(), Input::default(), &Options::default())
-								.unwrap()
+							Producer::new(&broadcast, catalog.clone(), Input::default(), &Options::default()).unwrap()
 						})
 						.collect();
 					for producer in &mut producers {
@@ -1300,7 +1535,7 @@ mod tests {
 			moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(1)),
 		)
 		.unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..150 {
@@ -1384,13 +1619,13 @@ mod tests {
 			moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(30)),
 		)
 		.unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(true, at(0)).unwrap();
 		producer
 			.write(&pcm_frame(&vec![0.5; 1920], at(0).as_micros().unwrap() as u64))
 			.unwrap();
-		let open = producer.track().largest().expect("a group opened").group;
+		let open = producer.track().unwrap().largest().expect("a group opened").group;
 		producer.set_active(false, at(1)).unwrap();
 		producer
 			.write(&pcm_frame(&vec![0.5; 1920], at(1).as_micros().unwrap() as u64))
@@ -1403,7 +1638,7 @@ mod tests {
 
 		producer.set_active(true, at(2)).unwrap();
 		assert_eq!(
-			producer.track().largest().unwrap().group,
+			producer.track().unwrap().largest().unwrap().group,
 			at(1).as_micros().unwrap() as u64
 		);
 		let _finished = producer.finish().unwrap();
@@ -1427,7 +1662,7 @@ mod tests {
 			moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(30)),
 		)
 		.unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..3 {
@@ -1438,13 +1673,13 @@ mod tests {
 		// Each turn replays one retained frame.
 		producer.set_active(true, at(3)).unwrap();
 		assert_eq!(
-			producer.track().largest().unwrap().group,
+			producer.track().unwrap().largest().unwrap().group,
 			at(0).as_micros().unwrap() as u64
 		);
 		producer.set_active(false, at(3)).unwrap();
 		producer.set_active(true, at(3)).unwrap();
 		assert_eq!(
-			producer.track().largest().unwrap().group,
+			producer.track().unwrap().largest().unwrap().group,
 			at(1).as_micros().unwrap() as u64
 		);
 		let _finished = producer.finish().unwrap();
@@ -1512,7 +1747,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..150 {
@@ -1548,8 +1783,8 @@ mod tests {
 			track: Some(track.into()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options("audio")).unwrap();
-		let mut other = Producer::new(&mut broadcast, catalog, Input::default(), &options("other")).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options("audio")).unwrap();
+		let mut other = Producer::new(&broadcast, catalog, Input::default(), &options("other")).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..50 {
@@ -1595,7 +1830,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -1645,7 +1880,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -1667,7 +1902,7 @@ mod tests {
 			.unwrap();
 		// A full retained frame, then half of one.
 		producer.write(&pcm_frame(&vec![0.1; 2880], 1_020_000)).unwrap();
-		// Past the partial frame's retention too, as when a failed source's history runs out.
+		// Past the partial frame's retention too.
 		producer
 			.set_active(false, Timestamp::from_micros(31_100_000).unwrap())
 			.unwrap();
@@ -1694,7 +1929,7 @@ mod tests {
 	fn raw_history_expires_without_more_capture() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, Input::default(), &Options::default()).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, Input::default(), &Options::default()).unwrap();
 		producer.set_active(false, Timestamp::ZERO).unwrap();
 		producer.write(&pcm_frame(&vec![0.1; 1920], 0)).unwrap();
 		assert_eq!(producer.backlog_deadline(), Some(Duration::from_millis(30_020)));
@@ -1703,6 +1938,82 @@ mod tests {
 			.unwrap();
 		assert!(producer.backlog.is_empty());
 		assert!(!producer.encoder.started());
+		let _finished = producer.finish().unwrap();
+	}
+
+	/// A zero-epoch AAC timeline starts its packets 44 ms late to make room for the priming, but
+	/// its input was captured on time, so retention ages from the capture clock.
+	#[test]
+	fn retention_ignores_the_priming_room() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let input = Input::new(48_000, Layout::Mono);
+		let options = Options {
+			config: Config::from_input(crate::encode::Codec::Aac, &input),
+			..Options::default()
+		};
+		let _stub = crate::encode::backend::stub::install();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		producer.set_active(false, Timestamp::ZERO).unwrap();
+		producer.write(&pcm_frame(&[0.1; 1024], 0)).unwrap();
+		// 1024 frames at 48 kHz end at 21_333 us, not 65_333 us.
+		assert_eq!(producer.backlog_deadline(), Some(Duration::from_micros(30_021_333)));
+	}
+
+	/// A replay that published the audio before a break, then lost the frame carrying the break to
+	/// expiry, still declares the end right away: a muted capture writes nothing that would.
+	#[tokio::test(start_paused = true)]
+	async fn an_expired_end_still_follows_the_replayed_audio() {
+		let input = Input::default();
+		let options = Options {
+			track: Some("audio".into()),
+			config: Config::from_input(super::super::Codec::Pcm, &input),
+			..Options::default()
+		};
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		let track = consumer
+			.track("audio")
+			.unwrap()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(60)),
+						max: Some(Duration::from_secs(60)),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let mut reader =
+			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));
+		producer
+			.set_active(false, Timestamp::from_micros(1_000_000).unwrap())
+			.unwrap();
+		producer.write(&pcm_frame(&vec![0.1; 1920], 1_000_000)).unwrap();
+		producer.write(&pcm_frame(&vec![0.2; 1920], 1_020_000)).unwrap();
+		// The mute marks the newest retained frame.
+		producer.discontinuity().unwrap();
+		// One replay turn publishes the first frame, then the second expires before the next turn.
+		producer
+			.set_active(true, Timestamp::from_micros(1_040_000).unwrap())
+			.unwrap();
+		producer
+			.set_active(true, Timestamp::from_micros(31_040_000).unwrap())
+			.unwrap();
+
+		let first = reader.read().await.unwrap().unwrap();
+		assert!(
+			matches!(&first, moq_mux::container::Read::Frame { frame, .. } if frame.timestamp.as_micros().unwrap() == 1_000_000),
+			"{first:?}"
+		);
+		let next = now_or_never(reader.read()).expect("the end follows the replayed audio");
+		assert!(
+			matches!(next, Ok(Some(moq_mux::container::Read::End { .. }))),
+			"{next:?}"
+		);
 		let _finished = producer.finish().unwrap();
 	}
 
@@ -1715,7 +2026,7 @@ mod tests {
 			track: Some("audio".into()),
 			..Options::default()
 		};
-		let producer = Producer::new(&mut broadcast, catalog, Input::default(), &options).unwrap();
+		let producer = Producer::new(&broadcast, catalog, Input::default(), &options).unwrap();
 		let mut demand = producer.demand();
 
 		assert_eq!(demand.name(), "audio");
@@ -1770,7 +2081,7 @@ mod tests {
 				config: Config::from_input(crate::encode::Codec::Aac, &Input::new(48_000, Layout::Mono)),
 				..Options::default()
 			};
-			let mut producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 			assert_eq!(backend.resources(), 1);
 			producer.write(&pcm_frame(&vec![0.1; 4096], 0)).unwrap();
 			assert!(producer.pending.capacity() > 0);
@@ -1824,7 +2135,7 @@ mod tests {
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let consumer = broadcast.consume();
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut audio = AudioConsumer::new(
 				&consumer,
 				&decoder_config,
@@ -1858,6 +2169,91 @@ mod tests {
 		}
 	}
 
+	/// A clip that ends while the source stays live is heard whole: `discontinuity` publishes its
+	/// partial last frame and the codec's lookahead, and the clip after it decodes on its own.
+	#[kio::test]
+	async fn discontinuity_publishes_the_clip_tail() {
+		for (codec, rate) in [(super::super::Codec::Opus, 48_000), (super::super::Codec::Pcm, 44_100)] {
+			let options = Options {
+				track: Some("audio".to_string()),
+				config: Config { codec, ..mono(None) },
+				..Options::default()
+			};
+			let mut decoder_config = Encoder::new(&options.config).unwrap().catalog();
+			decoder_config.warmup = None;
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let consumer = broadcast.consume();
+			let input = Input {
+				format: Format::F32,
+				sample_rate: rate,
+				layout: Layout::Mono,
+			};
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+			let mut audio = AudioConsumer::new(
+				&consumer,
+				&decoder_config,
+				"audio",
+				DecodeOptions {
+					delay: crate::decode::Delay::default().with_max(Duration::from_secs(60)),
+					..DecodeOptions::new()
+				},
+			)
+			.await
+			.unwrap();
+
+			// Not a whole number of codec frames, with an impulse in the partial last one.
+			let frames = rate as usize / 10 + 123;
+			let mut clip = vec![0.0f32; frames];
+			clip[frames - 50] = 1.0;
+			producer.write(&pcm_frame(&clip, 0)).unwrap();
+			producer.discontinuity().unwrap();
+			producer.write(&pcm_frame(&tone(), 50_000)).unwrap();
+			let _finished = producer.finish().unwrap();
+
+			// The clip's padded tail decodes after the End that bounds it, so its frames are told apart
+			// from the next clip's by where they start.
+			let clip_end = frames as u64 * 1_000_000 / u64::from(rate);
+			let (mut first, mut second, mut ends) = (Vec::new(), Vec::new(), 0);
+			let mut resumed_at = None;
+			while let Some(read) = audio.read().await.unwrap() {
+				match read {
+					crate::decode::Read::Frame(frame) => {
+						let pcm = Format::F32.as_interleaved_f32(&frame.data, 1).unwrap().into_owned();
+						if micros(frame.timestamp) < clip_end {
+							first.extend(pcm);
+						} else {
+							resumed_at.get_or_insert(micros(frame.timestamp));
+							second.extend(pcm);
+						}
+					}
+					crate::decode::Read::End { .. } => ends += 1,
+					crate::decode::Read::Gap { .. } => panic!("{codec:?}: the flush read as lost media"),
+				}
+			}
+			let output = audio.sample_rate() as usize;
+			let expected = frames * output / rate as usize;
+			assert!(
+				first.len().abs_diff(expected) <= 1,
+				"{codec:?}: the clip decoded {} of {expected} samples",
+				first.len()
+			);
+			let peak = first[first.len() - 200..]
+				.iter()
+				.fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+			assert!(peak > 0.1, "{codec:?}: the clip's tail lost its impulse: peak {peak}");
+			assert!(!second.is_empty(), "{codec:?}: nothing decoded after the discontinuity");
+			// The next clip was stamped inside the flushed one, so it starts right where that ends.
+			let resumed_at = resumed_at.unwrap();
+			assert!(
+				(clip_end..clip_end + 1_000).contains(&resumed_at),
+				"{codec:?}: resumed at {resumed_at} after a clip ending at {clip_end}"
+			);
+			// The clip's tail and the marker each end it, then the track's own finish does.
+			assert_eq!(ends, 3, "{codec:?}");
+		}
+	}
+
 	/// Batching cannot change what is published: every packet, timestamp, group boundary
 	/// and the flushed tail match whether PCM arrives a frame at a time or in one burst,
 	/// with or without resampling.
@@ -1882,7 +2278,7 @@ mod tests {
 					..Options::default()
 				};
 				options.config.sample_rate = 48_000;
-				let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+				let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 				let track = consumer
 					.track("audio")
 					.unwrap()
@@ -1957,7 +2353,7 @@ mod tests {
 			config: Config::new(48_000, Layout::Mono),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 
 		// Subscribe before the track ends, or there is nothing left to subscribe to.
 		let mut track = moq_mux::container::Consumer::new(
@@ -2011,7 +2407,7 @@ mod tests {
 			track: Some("audio".to_string()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 
 		let mut track = moq_mux::container::Consumer::new(
 			consumer
@@ -2047,7 +2443,7 @@ mod tests {
 			..Options::default()
 		};
 		let mut producer = Producer::new(
-			&mut broadcast,
+			&broadcast,
 			catalog,
 			Input {
 				layout: Layout::Mono,
@@ -2094,7 +2490,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let subscriber = broadcast.consume();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let mut audio = AudioConsumer::new(
 			&subscriber,
 			&decoder_config,
@@ -2175,7 +2571,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let consumer = broadcast.consume();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -2313,7 +2709,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let consumer = broadcast.consume();
-		let mut producer = Producer::new(&mut broadcast, catalog, Input::new(48_000, Layout::Mono), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, Input::new(48_000, Layout::Mono), &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -2364,7 +2760,7 @@ mod tests {
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let subscriber = broadcast.consume();
 		let input = Input::new(48_000, Layout::Mono);
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		// Everything is published before the first read, so the player keeps it all.
 		let decode = DecodeOptions {
 			delay: crate::decode::Delay::default().with_max(Duration::from_secs(60)),
@@ -2424,7 +2820,7 @@ mod tests {
 			track: Some("audio".to_string()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 
 		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
 		let mut reader =
@@ -2452,7 +2848,7 @@ mod tests {
 			join: Duration::ZERO,
 			..Options::default()
 		};
-		let Err(err) = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options) else {
+		let Err(err) = Producer::new(&broadcast, catalog.clone(), Input::default(), &options) else {
 			panic!("a zero join cannot open");
 		};
 		assert!(matches!(err, Error::Unsupported(_)), "unexpected error: {err:?}");
@@ -2477,7 +2873,7 @@ mod tests {
 				join: Duration::from_millis(group_ms),
 				..Options::default()
 			};
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut track = consumer
 				.track("audio")
 				.unwrap()
@@ -2526,7 +2922,7 @@ mod tests {
 			};
 			options.config.layout = Layout::Mono;
 			options.config.frame_duration = Duration::from_micros(frame_us);
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut track = consumer
 				.track("audio")
 				.unwrap()
@@ -2577,7 +2973,7 @@ mod tests {
 				join: Duration::from_millis(100),
 				..Options::default()
 			};
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
 
 			for index in 0..2 {
@@ -2639,7 +3035,7 @@ mod tests {
 				..Options::default()
 			};
 			let stub = crate::encode::backend::stub::install();
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			drop(stub);
 
 			let track = consumer
@@ -2677,13 +3073,14 @@ mod tests {
 
 		// 2112 frames of delay at 48 kHz is 44 ms, rounded down per packet.
 		assert_eq!(pts(1_000_000).await, vec![956_000, 977_333, 998_666, 1_020_000]);
-		// Priming before a zero anchor stamps at zero; the input still starts on time.
-		assert_eq!(pts(0).await, vec![0, 0, 0, 20_000]);
+		// Priming can't start before zero, so a zero anchor shifts the whole timeline by the
+		// deficit rather than squeezing the priming onto one stamp a decoder reads as duplicates.
+		assert_eq!(pts(0).await, vec![0, 21_333, 42_666, 64_000]);
 	}
 
 	/// Group starts strictly increase, so a reanchor never stamps below where the packets before
-	/// it end: an AAC resume closer than its encoder delay stamps the priming there, and a resume
-	/// that rewinds starts there.
+	/// it end: an AAC resume closer than its encoder delay, or one that rewinds, shifts its
+	/// timeline so the priming starts there, keeping each packet's spacing.
 	#[kio::test]
 	async fn a_reanchor_resumes_no_earlier_than_the_packets_before_it_end() {
 		async fn pts(resume_us: u64) -> Vec<u128> {
@@ -2700,7 +3097,7 @@ mod tests {
 				..Options::default()
 			};
 			let stub = crate::encode::backend::stub::install();
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			drop(stub);
 
 			let track = consumer
@@ -2739,16 +3136,16 @@ mod tests {
 			pts.split_off(4)
 		}
 
-		// Priming would start at 1_006_000. The break's marker starts where the packets before it
-		// end, so the group after it starts a microsecond later, and so does every packet stamped
-		// with its first.
-		assert_eq!(pts(1_050_000).await, vec![1_041_334, 1_041_334, 1_048_666, 1_070_000]);
-		assert_eq!(pts(1_000_000).await, vec![1_041_334, 1_041_334, 1_041_334, 1_061_333]);
+		// Priming would start at 1_006_000, so the timeline shifts to start it at 1_041_333. The
+		// break's marker starts there, so the group after it starts a microsecond later.
+		let shifted = vec![1_041_334, 1_062_666, 1_083_999, 1_105_333];
+		assert_eq!(pts(1_050_000).await, shifted);
+		assert_eq!(pts(1_000_000).await, shifted);
 	}
 
-	/// Priming stamped where the packets before a reanchor end lands on the break's marker, so the
-	/// muxer writes it a unit later. Stopping with only priming in the open group leaves that group
-	/// open for the packet that moves on, as `publish` does, rather than cutting below its packets.
+	/// Priming starting where the packets before a reanchor end lands on the break's marker, so the
+	/// muxer writes its first packet a unit later. Stopping with only priming in the open group
+	/// still cuts it at or past its packets, keeping the track.
 	#[tokio::test]
 	async fn stopping_after_priming_on_a_marker_keeps_the_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -2760,12 +3157,12 @@ mod tests {
 			..Options::default()
 		};
 		let stub = crate::encode::backend::stub::install();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		drop(stub);
 
 		producer.write(&pcm_frame(&[0.1; 4 * 1024], 1_000_000)).unwrap();
 		producer.reanchor();
-		// The codec returns two priming packets, stamped at 1_041_333 and written at 1_041_334.
+		// The codec returns two priming packets, the first stamped at 1_041_333 and written at 1_041_334.
 		producer.write(&pcm_frame(&[0.1; 2 * 1024], 1_000_000)).unwrap();
 		producer
 			.set_active(false, Timestamp::from_micros(1_100_000).unwrap())
@@ -2778,7 +3175,7 @@ mod tests {
 	}
 
 	/// A codec that holds frames returns their packets late, and each still goes out at the stamp
-	/// of the frame it encoded, including the one only `finish` flushes out ahead of the drain.
+	/// of the frame it encoded, including the one only `finish`'s drain releases.
 	#[kio::test]
 	async fn held_packets_keep_their_frames_stamps() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -2792,7 +3189,7 @@ mod tests {
 			..Options::default()
 		};
 		let stub = crate::encode::backend::stub::install();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		drop(stub);
 
 		let track = consumer
@@ -2834,6 +3231,73 @@ mod tests {
 		);
 	}
 
+	/// Media Foundation restarts its stream at a flush, so `finish` codes a partial tail in the
+	/// stream the full frames are in: a tail coded as a fresh stream's first frame would decode
+	/// as a fade-in, overlapped wrongly with the frame before it.
+	#[cfg(target_os = "windows")]
+	#[kio::test]
+	async fn aac_tail_joins_the_codec_stream() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let consumer = broadcast.consume();
+
+		let input = Input::new(48_000, Layout::Mono);
+		let config = Config::from_input(crate::encode::Codec::Aac, &input);
+		let options = Options {
+			track: Some("audio".to_string()),
+			config: config.clone(),
+			..Options::default()
+		};
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		let track = consumer
+			.track("audio")
+			.unwrap()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(1)),
+						max: Some(Duration::from_secs(1)),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let mut reader =
+			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));
+
+		let (full, tail) = (8 * 1024, 300);
+		let source: Vec<f32> = (0..full + tail)
+			.map(|i| 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+			.collect();
+		producer.write(&pcm_frame(&source, 1_000_000)).unwrap();
+		let _finished = producer.finish().unwrap();
+
+		let catalog = crate::encode::Encoder::new(&config).unwrap().catalog();
+		let mut decoder = crate::decode::Decoder::new(&catalog, &crate::decode::Config::default()).unwrap();
+		let mut decoded = Vec::new();
+		while let Some(frame) = packet(&mut reader).await {
+			decoded.extend(
+				decoder
+					.decode_all(&frame.payload)
+					.unwrap()
+					.into_iter()
+					.flat_map(|d| d.samples),
+			);
+		}
+		decoded.extend(decoder.flush_all().unwrap().into_iter().flat_map(|d| d.samples));
+		assert!(decoded.len() >= full + tail, "{} samples", decoded.len());
+
+		let (signal, noise) = source[full..].iter().zip(&decoded[full..full + tail]).fold(
+			(0.0f64, 0.0f64),
+			|(signal, noise), (&a, &b)| {
+				let (a, b) = (f64::from(a), f64::from(b));
+				(signal + a * a, noise + (a - b) * (a - b))
+			},
+		);
+		let snr = 10.0 * (signal / noise).log10();
+		assert!(snr > 30.0, "the tail decodes at {snr:.1} dB");
+	}
+
 	/// The encoder needs no correction for the resampler's own delay: it anchors
 	/// the anchor to the first input timestamp and advances by emitted samples,
 	/// while `Resampler::process` drops its startup silence rather than passing it
@@ -2856,7 +3320,7 @@ mod tests {
 			track: Some("audio".to_string()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 
 		// A whole second goes out before the first read, so the default budget of zero
 		// would shed all but the last packet and the first PTS read would be the tail's.
@@ -2907,10 +3371,10 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
-		let first = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &Options::default()).unwrap();
+		let first = Producer::new(&broadcast, catalog.clone(), Input::default(), &Options::default()).unwrap();
 		assert_eq!(first.track_name(), "0.opus");
 
-		let second = Producer::new(&mut broadcast, catalog, Input::default(), &Options::default()).unwrap();
+		let second = Producer::new(&broadcast, catalog, Input::default(), &Options::default()).unwrap();
 		assert_eq!(second.track_name(), "1.opus");
 	}
 
@@ -2922,7 +3386,7 @@ mod tests {
 			track: Some("audio".into()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options).unwrap();
 		let before = catalog.snapshot().audio.renditions["audio"].clone();
 		let bitrate = moq_net::bandwidth::Rate::from_bps(64_000);
 		producer.set_bitrate(bitrate).unwrap();
@@ -2954,7 +3418,7 @@ mod tests {
 				},
 				..Options::default()
 			};
-			let _producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options).unwrap();
+			let _producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options).unwrap();
 			let published = catalog.snapshot().audio.renditions.remove("audio").unwrap();
 			assert_eq!(published, Encoder::new(&options.config).unwrap().catalog(), "{codec:?}");
 		}
@@ -2972,7 +3436,7 @@ mod tests {
 				..Options::default()
 			};
 			let input = Input::new(rate, crate::Layout::Stereo);
-			let _producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+			let _producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 			assert_eq!(catalog.snapshot().audio.renditions["audio"].delay, delay, "{rate} Hz");
 		}
 	}
@@ -3005,12 +3469,13 @@ mod tests {
 		let options = Options {
 			track: Some("audio".into()),
 			config,
+			clock: Clock::Host,
 			..Options::default()
 		};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::capture(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
 		let mut reader =
 			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));
@@ -3110,5 +3575,38 @@ mod tests {
 			let stamps: Vec<f64> = offsets.iter().map(|(at, offset)| at * 1e6 + offset).collect();
 			assert!(stamps.is_sorted(), "a {jump} us jump moved the PTS backwards");
 		}
+	}
+
+	/// The room a zero-epoch AAC timeline makes for its priming is a fixed offset, not drift: a
+	/// device on the host clock resamples the same number of frames whether its timeline shifted
+	/// or not. Steering the 44 ms out would slew it at the ratio bound for some 20 s and wind a
+	/// false rate into the loop.
+	#[kio::test]
+	async fn capture_steers_past_the_priming_room() {
+		fn produced(epoch_us: u64) -> u64 {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let input = Input::new(48_000, Layout::Mono);
+			let options = Options {
+				track: Some("audio".to_string()),
+				config: Config::from_input(crate::encode::Codec::Aac, &input),
+				clock: Clock::Host,
+				..Options::default()
+			};
+			let _stub = crate::encode::backend::stub::install();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+			let block = [0.1; 480];
+			for index in 0..2_000u64 {
+				producer.write(&pcm_frame(&block, epoch_us + index * 10_000)).unwrap();
+			}
+			producer.frames_produced
+		}
+
+		let shifted = produced(0);
+		let unshifted = produced(1_000_000);
+		assert!(
+			shifted.abs_diff(unshifted) < 1024,
+			"the priming room was steered out: {shifted} frames against {unshifted}"
+		);
 	}
 }

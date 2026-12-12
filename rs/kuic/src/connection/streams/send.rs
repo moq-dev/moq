@@ -23,13 +23,16 @@ pub(super) struct Send {
 	pub(super) data_blocked_limit: Option<u64>,
 	/// Who stopped the stream's writer, if anyone, which its writes and finish then fail with
 	pub(super) stopped: Option<Stop>,
-	/// The lowest offset a [`Stream::acked`] call is waiting for
+	/// The lowest offset a [`Stream::poll_acked`] call is waiting for
 	pub(super) notify: Option<u64>,
 	/// The application gave up the stream's ID with [`Stream::release`], so its end is not kept
 	pub(super) released: bool,
 	/// The acknowledged prefix past what `pending` still tracks: what was acknowledged before a
 	/// reset truncated it, extended by data sent before the reset and acknowledged after
 	pub(super) truncated_acked: u64,
+	/// The transmitted prefix past what `pending` still tracks: what went out before a reset
+	/// truncated it
+	pub(super) truncated_sent: u64,
 }
 
 impl Send {
@@ -45,6 +48,7 @@ impl Send {
 			notify: None,
 			released: false,
 			truncated_acked: 0,
+			truncated_sent: 0,
 		})
 	}
 
@@ -59,8 +63,8 @@ impl Send {
 	}
 
 	pub(super) fn finish(&mut self) -> Result<(), Error> {
-		if self.stopped.is_some() {
-			Err(Error::Stopped)
+		if let Some(stop) = self.stopped {
+			Err(Error::Stopped(stop.code()))
 		} else if self.state == SendState::Ready {
 			self.state = SendState::DataSent {
 				finish_acked: false,
@@ -78,11 +82,12 @@ impl Send {
 	/// Each chunk is taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes) source
 	/// splits off without copying.
 	pub(super) fn write(&mut self, data: &mut impl Buf, limit: u64) -> Result<Option<usize>, Error> {
+		// A stop wins over the finish or reset it interrupted, as in `end`
+		if let Some(stop) = self.stopped {
+			return Err(Error::Stopped(stop.code()));
+		}
 		if !self.is_writable() {
 			return Err(Error::Closed);
-		}
-		if self.stopped.is_some() {
-			return Err(Error::Stopped);
 		}
 		// Nothing to queue, so neither flow control nor an empty STREAM frame is involved
 		if !data.has_remaining() {
@@ -342,9 +347,15 @@ impl Send {
 		self.pending.acked().max(self.truncated_acked)
 	}
 
-	/// Drop the data from `end` on, remembering the acknowledged prefix
+	/// The end of the prefix transmitted at least once, including what a reset discarded after it
+	pub(super) fn sent_len(&self) -> u64 {
+		self.pending.sent().max(self.truncated_sent)
+	}
+
+	/// Drop the data from `end` on, remembering the acknowledged and transmitted prefixes
 	fn truncate(&mut self, end: u64) {
 		self.truncated_acked = self.acked_len();
+		self.truncated_sent = self.sent_len();
 		self.pending.truncate(end);
 	}
 
@@ -439,8 +450,12 @@ impl<'a> Stream<'a> {
 	/// Each chunk is taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes) source
 	/// splits off without copying. Pending registers `waiter` until flow control or the send
 	/// buffer has room, the peer stops the stream, or it is finished, reset, or released. Fails
-	/// with [`Error::Stopped`] once the peer stopped it, which [`Self::stopped`] gives the code
-	/// of, and with [`Error::ConnectionLost`] once the connection is lost.
+	/// with [`Error::Stopped`] and the code from then until [`Self::release`] once the stream
+	/// was stopped, even if it was since reset, and with [`Error::ConnectionLost`] once the
+	/// connection is lost.
+	///
+	/// Use `&kio::Waiter::noop()` to poll without waiting. A blocked poll can still queue
+	/// DATA_BLOCKED or STREAM_DATA_BLOCKED for the peer.
 	pub fn poll_write(&mut self, waiter: &kio::Waiter, data: &mut impl Buf) -> Poll<Result<usize, Error>> {
 		if let Some(written) = self.write_now(data)? {
 			return Poll::Ready(Ok(written));
@@ -473,13 +488,19 @@ impl<'a> Stream<'a> {
 	/// The bytes of `data` queued, or `None` when nothing fits.
 	fn write_now(&mut self, data: &mut impl Buf) -> Result<Option<usize>, Error> {
 		if self.closed {
+			// A stop still wins over the connection's end, as it does for `finish`
+			if let Ok(Some(code)) = self.stopped() {
+				return Err(Error::Stopped(code));
+			}
 			trace!(%self.id, "write blocked; connection draining");
 			return Ok(None);
 		}
 
 		let limit = self.state.write_limit();
 		let max_data = self.state.max_send_data(self.id);
-		let stream = StreamsState::send_mut(&mut self.state.send, self.id, max_data)?;
+		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
+			return Err(self.gone());
+		};
 		let was_pending = stream.is_pending();
 		let Some(written) = stream.write(data, limit)? else {
 			if limit == 0 {
@@ -519,6 +540,15 @@ impl<'a> Stream<'a> {
 		}
 		self.state.waits.wake_transmit();
 		Ok(Some(written))
+	}
+
+	/// Why a write or finish on a stream without state fails: the stop that ended it, which is
+	/// kept until [`Self::release`], or [`Error::Closed`]
+	fn gone(&self) -> Error {
+		match self.state.ends.get(&self.id) {
+			Some(&(End::Stopped(code), ..)) => Error::Stopped(code),
+			_ => Error::Closed,
+		}
 	}
 
 	/// The code of the peer's STOP_SENDING, or `None` while it sent none
@@ -568,7 +598,7 @@ impl<'a> Stream<'a> {
 				.state
 				.ends
 				.get(&self.id)
-				.map(|&(end, _)| Some(end))
+				.map(|&(end, ..)| Some(end))
 				.ok_or(Error::Closed),
 		}
 	}
@@ -597,10 +627,15 @@ impl<'a> Stream<'a> {
 
 	/// Finish the stream, signalling that no more data will be sent
 	///
-	/// If this fails, the peer never acknowledges a finish.
+	/// Fails with [`Error::Stopped`] and the code once the stream was stopped, as
+	/// [`Self::poll_write`] does, or with [`Error::Closed`] once it was finished, reset, or
+	/// released. If this fails, the peer never
+	/// acknowledges a finish.
 	pub fn finish(&mut self) -> Result<(), Error> {
 		let max_data = self.state.max_send_data(self.id);
-		let stream = StreamsState::send_mut(&mut self.state.send, self.id, max_data)?;
+		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
+			return Err(self.gone());
+		};
 		let was_pending = stream.is_pending();
 		stream.finish()?;
 		self.state.connection_blocked.swap_remove(&self.id);
@@ -639,29 +674,33 @@ impl<'a> Stream<'a> {
 
 	/// How many leading bytes of the stream the peer acknowledged, each counted once
 	///
-	/// Like [`Self::acked`], an acknowledgment only means the peer's QUIC stack holds the data.
+	/// Like [`Self::poll_acked`], an acknowledgment only means the peer's QUIC stack holds the data.
 	/// After a reset, the prefix acknowledged before the stream was freed. Zero once the stream
 	/// is gone.
 	pub fn acked_len(&self) -> u64 {
 		match self.state.send.get(&self.id) {
 			Some(Some(stream)) => stream.acked_len(),
 			Some(None) => 0,
-			None => self.state.ends.get(&self.id).map_or(0, |&(_, acked)| acked),
+			None => self.state.ends.get(&self.id).map_or(0, |&(_, acked, _)| acked),
 		}
 	}
 
-	/// Whether the peer acknowledged every byte before `offset`
+	/// How many leading bytes of the stream went out at least once, retransmits counted once
 	///
-	/// An acknowledgment only means the peer's QUIC stack holds the data,
-	/// not that its application read it.
-	///
-	/// Fails with [`Error::Closed`] once the peer will never acknowledge it, or no longer reads
-	/// it: a reset dropped the data before `offset`, the peer sent STOP_SENDING, or the
-	/// connection closed before the peer acknowledged it.
-	///
-	/// # Panics
-	/// - when `offset` came from another stream
-	pub fn acked(&mut self, offset: Offset) -> Result<bool, Error> {
+	/// Bytes written but still queued are not part of it, and a reset keeps what went out before
+	/// it. After a reset, the prefix transmitted before the stream was freed. Zero once the stream
+	/// is gone.
+	pub fn sent_len(&self) -> u64 {
+		match self.state.send.get(&self.id) {
+			Some(Some(stream)) => stream.sent_len(),
+			Some(None) => 0,
+			None => self.state.ends.get(&self.id).map_or(0, |&(.., sent)| sent),
+		}
+	}
+
+	/// Whether the peer acknowledged every byte before `offset`, as [`Self::poll_acked`] answers
+	/// it without waiting
+	pub(crate) fn acked(&mut self, offset: Offset) -> Result<bool, Error> {
 		let offset = self.own(offset);
 		let acked = match self.state.send.get_mut(&self.id) {
 			Some(Some(stream)) if !stream.released => stream.acked(offset),
@@ -670,8 +709,8 @@ impl<'a> Stream<'a> {
 			Some(Some(_)) => Err(Error::Closed),
 			// A reset keeps answering for the prefix the peer acknowledged before it freed the stream.
 			None => match self.state.ends.get(&self.id) {
-				Some((End::Finished, _)) => Ok(true),
-				Some((End::Reset(_), acked)) if offset <= *acked => Ok(true),
+				Some((End::Finished, ..)) => Ok(true),
+				Some((End::Reset(_), acked, _)) if offset <= *acked => Ok(true),
 				_ => Err(Error::Closed),
 			},
 		};
@@ -681,11 +720,15 @@ impl<'a> Stream<'a> {
 		}
 	}
 
-	/// Wait for the peer to acknowledge every byte before `offset`, as [`Self::acked`] answers it
+	/// Wait for the peer to acknowledge every byte before `offset`
 	///
-	/// Pending registers `waiter` until the answer changes. The stream holds only its lowest
-	/// waiting offset, so every waiter on it polls again then. Fails with [`Error::ConnectionLost`]
-	/// instead of [`Error::Closed`] once the connection is lost.
+	/// An acknowledgment only means the peer's QUIC stack holds the data, not that its
+	/// application read it. Pending registers `waiter` until the answer changes. The stream holds
+	/// only its lowest waiting offset, so every waiter on it polls again then.
+	///
+	/// Fails with [`Error::Closed`] once the peer will never acknowledge it, or no longer reads
+	/// it: a reset dropped the data before `offset`, the peer sent STOP_SENDING, or the stream
+	/// was released. Fails with [`Error::ConnectionLost`] instead once the connection is lost.
 	///
 	/// # Panics
 	/// - when `offset` came from another stream
@@ -932,19 +975,13 @@ impl Group {
 	}
 }
 
-/// Why a stream write or datagram failed
+/// Why a stream write failed
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-	/// The peer asked us to stop sending; [`Stream::stopped`] gives its code
-	#[error("stopped by peer")]
-	Stopped,
-	/// The datagram is larger than the path or the peer's limit allows
-	#[error("datagram too large")]
-	TooLarge,
-	/// Datagrams are disabled locally or unsupported by the peer
-	#[error("datagrams unsupported")]
-	Unsupported,
+	/// The stream was stopped with this code: by the peer's STOP_SENDING, or by a quiesce
+	#[error("stopped: {0}")]
+	Stopped(VarInt),
 	/// The stream was finished, reset, or released, or was never opened
 	#[error("closed stream")]
 	Closed,
@@ -957,9 +994,7 @@ pub enum Error {
 impl From<Error> for io::Error {
 	fn from(err: Error) -> Self {
 		let kind = match err {
-			Error::Stopped => io::ErrorKind::ConnectionReset,
-			Error::TooLarge => io::ErrorKind::InvalidInput,
-			Error::Unsupported => io::ErrorKind::Unsupported,
+			Error::Stopped(_) => io::ErrorKind::ConnectionReset,
 			Error::Closed | Error::ConnectionLost => io::ErrorKind::NotConnected,
 		};
 		Self::new(kind, err)

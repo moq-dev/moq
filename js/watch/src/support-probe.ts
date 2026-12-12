@@ -62,7 +62,7 @@ export class SupportProbe<Config extends { codec: string }> {
 					try {
 						// A decoder's probe need not ever settle. A rerun waits for the tasks it
 						// spawned, so an unraced probe would hold it shut.
-						const result = await effect.race(probe.supported(config));
+						const result = await effect.race([probe.supported(config)]);
 						// Undefined when torn down; the abort check below handles it.
 						if (result !== undefined) {
 							isSupported = !!result;

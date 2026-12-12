@@ -2,79 +2,105 @@
 //!
 //! Run with `cargo bench -p moq-e2ee --bench protect`.
 
-use std::hint::black_box;
-use std::time::Duration;
-
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use moq_e2ee::credential::Config;
-use moq_e2ee::datagram::Datagram;
-use moq_e2ee::group::Frame;
+use moq_e2ee::credential::{Config, Key};
 use moq_e2ee::{Credential, Profile};
-use moq_net::Timestamp;
+
+const GROUPED: [u8; 1024] = [0; 1024];
+const OPUS: [u8; 160] = [0; 160];
 
 fn credential() -> Credential {
-	Credential::new(Config::new(Profile::E2ee01, "bench", 0, [0x11; 32])).unwrap()
+	let key = Key {
+		kid: 0,
+		secret: [0x11; 32],
+	};
+	Credential::new(Config::new(Profile::E2ee01, "bench", key)).unwrap()
 }
 
 /// Each producer is its own publisher instance.
-fn broadcast(credential: &Credential) -> moq_e2ee::broadcast::Producer {
-	let generation = credential.produce("bench.hang", None).unwrap();
+fn broadcast() -> moq_e2ee::broadcast::Producer {
+	let generation = credential().produce("bench.hang", None).unwrap();
 	moq_e2ee::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation)
 }
 
-/// Write one datagram per iteration, `step` microseconds after the last.
-fn datagrams(c: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>, name: &str, step: u64) {
-	let credential = credential();
-	let opus = bytes::Bytes::from(vec![0u8; 160]);
-	c.bench_function(name, |b| {
-		let info = moq_net::datagram::Info::default().with_timescale(moq_net::Timescale::MICRO);
-		let mut producer = broadcast(&credential).create_datagrams("audio", info).unwrap().unwrap();
-		let mut us = 0u64;
-		b.iter(|| {
-			us += step;
-			producer
-				.write(Datagram::new(
-					Timestamp::from_micros(us).unwrap(),
-					black_box(opus.clone()),
-				))
-				.unwrap()
-		});
-	});
-}
+mod protect {
+	use std::time::Duration;
 
-fn bench_protect(c: &mut Criterion) {
-	let credential = credential();
-	let grouped = bytes::Bytes::from(vec![0u8; 1024]);
+	use moq_e2ee::datagram::Datagram;
+	use moq_e2ee::group::Frame;
+	use moq_net::Timestamp;
+	use swole::bench;
 
-	let mut group = c.benchmark_group("protect");
-	group.throughput(Throughput::Bytes(grouped.len() as u64));
-	// One frame per group, so every iteration derives the group's key.
-	group.bench_function("grouped_1k", |b| {
+	use super::{GROUPED, OPUS, broadcast};
+
+	/// A track producer and the millisecond its next group starts at.
+	struct Track {
+		producer: moq_e2ee::track::Producer,
+		ms: u64,
+	}
+
+	fn track() -> Track {
 		// Advancing timestamps plus a zero max age leave only the newest group fresh.
 		let info = moq_net::track::Info::default()
 			.with_timescale(moq_net::Timescale::MILLI)
 			.with_max_age(Duration::ZERO);
-		let producer = broadcast(&credential).create_track("video", info).unwrap().unwrap();
-		let mut ms = 0u64;
-		b.iter(|| {
-			ms += 1;
-			let group = producer
-				.append_group(Frame::new(
-					Timestamp::from_millis(ms).unwrap(),
-					black_box(grouped.clone()),
-				))
-				.unwrap();
-			group.finish().unwrap();
-		});
-	});
-	group.throughput(Throughput::Bytes(160));
-	// 20 ms Opus packets: a run of timestamps covers many, so most reuse the run's key.
-	datagrams(&mut group, "datagram_opus160", 20_000);
-	// Each datagram lands in a run of its own, past any key shift up to 24, so every one
-	// derives a key: the cost a shift amortizes.
-	datagrams(&mut group, "datagram_opus160_rekey", 1 << 24);
-	group.finish();
+		let producer = broadcast().create_track("video", info).unwrap().unwrap();
+		Track { producer, ms: 0 }
+	}
+
+	/// One frame per group, so every call derives the group's key.
+	#[bench(setup = track, bytes = GROUPED.len())]
+	fn grouped_1k(track: &mut Track) {
+		track.ms += 1;
+		let at = Timestamp::from_millis(track.ms).unwrap();
+		let frame = Frame::new(at, bytes::Bytes::from_static(&GROUPED));
+		let group = track.producer.append_group(frame).unwrap();
+		group.finish().unwrap();
+	}
+
+	/// A datagram producer, the microsecond its last datagram carried, and the step to the next.
+	struct Datagrams {
+		producer: moq_e2ee::datagram::Producer,
+		us: u64,
+		step: u64,
+	}
+
+	fn datagrams(step: u64) -> Datagrams {
+		let info = moq_net::datagram::Info::default().with_timescale(moq_net::Timescale::MICRO);
+		let producer = broadcast().create_datagrams("audio", info).unwrap().unwrap();
+		Datagrams { producer, us: 0, step }
+	}
+
+	fn write(datagrams: &mut Datagrams) {
+		datagrams.us += datagrams.step;
+		let at = Timestamp::from_micros(datagrams.us).unwrap();
+		datagrams
+			.producer
+			.write(Datagram::new(at, bytes::Bytes::from_static(&OPUS)))
+			.unwrap()
+	}
+
+	/// 20 ms Opus packets: a run of timestamps covers many, so most reuse the run's key.
+	fn opus() -> Datagrams {
+		datagrams(20_000)
+	}
+
+	#[bench(setup = opus, bytes = OPUS.len())]
+	fn datagram_opus160(datagrams: &mut Datagrams) {
+		write(datagrams)
+	}
+
+	/// Each datagram lands in a run of its own, past any key shift up to 24, so every one
+	/// derives a key: the cost a shift amortizes.
+	fn rekey() -> Datagrams {
+		datagrams(1 << 24)
+	}
+
+	#[bench(setup = rekey, bytes = OPUS.len())]
+	fn datagram_opus160_rekey(datagrams: &mut Datagrams) {
+		write(datagrams)
+	}
 }
 
-criterion_group!(benches, bench_protect);
-criterion_main!(benches);
+fn main() {
+	swole::main();
+}

@@ -21,7 +21,7 @@ use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSo
 ///
 /// let mut server = moq_tokio::server::Config::default();
 /// server.listen = listen;
-/// let workers = worker::Workers::bind(server, worker::Config::new(8))?;
+/// let workers = worker::Workers::bind(server, worker::Config::new(std::num::NonZeroU16::new(8).unwrap()))?;
 /// println!("listening on {}", workers.local_addr());
 ///
 /// // The group owns the threads, so keep it alive as long as you want the
@@ -89,10 +89,11 @@ impl Workers {
 	/// the process it replaces, one worker per member this process serves.
 	///
 	/// Like [`Self::bind`], with the group in place of [`Config::count`]: build
-	/// one with [`kuic_sock::shard::Config`], or take a predecessor's with
-	/// [`kuic_sock::shard::Bound::adopt`]. `server.listen.bind` is replaced with the
-	/// group's address. The group stays reachable through [`Self::sockets`], to
-	/// steer it or hand it on.
+	/// one with [`kuic_sock::shard::Config`] or, on Linux, take a predecessor's with
+	#[cfg_attr(target_os = "linux", doc = "[`kuic_sock::shard::Bound::adopt`].")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`kuic_sock::shard::Bound::adopt`.")]
+	/// `server.listen.bind` is replaced with the group's address. The group stays
+	/// reachable through [`Self::sockets`], to steer it or hand it on.
 	///
 	/// Fails if a member was already taken with [`kuic_sock::shard::Bound::member`].
 	pub fn from_group(
@@ -168,7 +169,9 @@ impl Workers {
 	}
 
 	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
-	/// or [hand to a successor](kuic_sock::shard::Bound::handoff).
+	/// or, on Linux, hand to a successor with
+	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
 	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
 		&self._group
 	}
@@ -315,7 +318,9 @@ impl Group {
 	}
 
 	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
-	/// or [hand to a successor](kuic_sock::shard::Bound::handoff).
+	/// or, on Linux, hand to a successor with
+	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
+	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
 	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
 		&self._group
 	}
@@ -590,7 +595,7 @@ impl Spawner<'_> {
 		// siblings: dropping an unpolled future drops its captures without
 		// running any of the body that would have created the guard.
 		let cancel = CancelOnDrop(shared.clone());
-		self.handle.spawn(async move {
+		self.handle.spawn(crate::runtime::boxed(async move {
 			let _cancel = cancel;
 			let mut task = task_rx.await.expect("worker stopped before spawning task");
 			match (&mut *task).await {
@@ -598,7 +603,7 @@ impl Spawner<'_> {
 				Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
 				Err(err) => panic!("worker-local task cancelled: {err}"),
 			}
-		})
+		}))
 	}
 
 	/// Build and drive a future on this worker's thread, where its QUIC driver lives.
@@ -636,14 +641,14 @@ impl Spawner<'_> {
 		});
 		let _ = self.spawn.send(spawn);
 
-		self.handle.spawn(async move {
+		self.handle.spawn(crate::runtime::boxed(async move {
 			let mut task = task_rx.await.expect("worker stopped before spawning task");
 			match (&mut *task).await {
 				Ok(output) => output,
 				Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
 				Err(err) => panic!("worker-local task cancelled: {err}"),
 			}
-		})
+		}))
 	}
 
 	/// This worker's position in the group, from zero.

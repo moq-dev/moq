@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use mpeg2ts::ts::{Pid, TsPacket};
 
 use super::import::{Framer, PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr};
@@ -19,8 +19,8 @@ const FALLBACK_TICKS: u64 = PCR_HZ;
 /// PCR ticks in a microsecond, the unit of an object's timestamp.
 pub(super) const TICKS_PER_MICRO: u64 = PCR_HZ / 1_000_000;
 
-/// The longest unflagged step forward taken as elapsed time, in PCR ticks: the media-aware
-/// import's [`LEAP`](super::step::LEAP).
+/// The longest step forward taken as elapsed time, in PCR ticks: the media-aware import's
+/// [`LEAP`](super::step::LEAP).
 const LEAP_TICKS: u64 = super::step::LEAP.as_micros() as u64 * TICKS_PER_MICRO;
 
 /// The most bytes a group holds before its next object starts another, so a source with sparse
@@ -44,23 +44,6 @@ const SYNC_RUN: usize = 4;
 /// The bytes from a candidate first sync byte to the last one a run of the widest stride needs.
 const SYNC_WINDOW: usize = 204 * (SYNC_RUN - 1) + 1;
 
-/// The stream types a PMT declares video with. A video stream carried under a private stream
-/// type (0x06 with a registration descriptor) is not recognized, and its program groups on the
-/// clock PID's random access points instead.
-const VIDEO_STREAM_TYPES: &[u8] = &[
-	0x01, // MPEG-1 video
-	0x02, // MPEG-2 video
-	0x10, // MPEG-4 part 2
-	0x1B, // H.264
-	0x1F, // H.264 SVC sub-bitstream
-	0x20, // H.264 MVC sub-bitstream
-	0x24, // H.265
-	0x33, // H.266
-	0x42, // AVS
-	0xD1, // Dirac
-	0xEA, // VC-1
-];
-
 /// Publishes a transport stream verbatim, as one track of whole 188-byte packets.
 ///
 /// Every packet goes out in input order, on the track the catalog's `mpegts` section names in
@@ -75,7 +58,8 @@ const VIDEO_STREAM_TYPES: &[u8] = &[
 /// group starts. A group starts at:
 ///
 /// - a packet with `random_access_indicator` on the video PID, or on the clock PID when the
-///   program has no video;
+///   program has no video (a temporal video subset, stream type 0x25 or 0x34, shares its base
+///   layer's random access points and counts as no video stream, here or below);
 /// - a PCR that breaks the count (see Timestamps): one with `discontinuity_indicator`, or a
 ///   step not taken as elapsed time, since no group may hold a PCR discontinuity;
 /// - the first PCR at least one second after the group's start, for a source that never marks
@@ -106,15 +90,16 @@ const VIDEO_STREAM_TYPES: &[u8] = &[
 /// that object places the clock, and otherwise whatever lands it at now on a clock already in use.
 ///
 /// PCRs are unwrapped into a 64-bit count of 27 MHz ticks that never goes back. A step forward of
-/// at most half the 2^33 * 300 tick period adds to the count, across the wrap included, unless it
-/// is more than 10 s without `discontinuity_indicator`. A PCR with the flag whose step is forward
-/// adds the step too. Every other step, back with or without the flag or that unflagged leap, is
-/// another timeline, such as a switch between two encoders whose clocks were never locked, and is
-/// spliced: the count carries on from the time the rate before the PCR gives it. Either way the
-/// bytes before it are timed at the rate before it, and the next group starts at the break. The bytes still go out verbatim, so a decoder downstream sees the step as the source
-/// sent it. The timeline therefore depends only on the bytes since the importer's
-/// first PCR and its shift, and two importers of one feed started at the same packet each placing
-/// its own catalog's clock publish identical objects.
+/// at most 10 s adds to the count, across the wrap included. Every other step (back, a leap
+/// further forward, or any step a PCR with `discontinuity_indicator` declares) is another
+/// timeline, such as a switch between two encoders whose clocks were never locked, and is
+/// spliced: the count carries on from the time the rate before the PCR gives it, so no break
+/// moves the timeline by more than the bytes before it took, and a group cached before it stays
+/// within a subscriber's live window. The bytes before it are timed at the rate before it, and
+/// the next group starts at the break. The bytes still go out verbatim, so a decoder downstream
+/// sees the step as the source sent it. The timeline therefore depends only on the bytes since
+/// the importer's first PCR and its shift, and two importers of one feed started at the same
+/// packet each placing its own catalog's clock publish identical objects.
 ///
 /// The catalog's extension must carry the `mpegts` section ([`Catalog`](super::Catalog)), such as
 /// [`Ext`](super::Ext): [`new`](Self::new) refuses one that does not.
@@ -137,7 +122,6 @@ pub struct Passthrough<E: super::Catalog = super::Ext> {
 	offset: u64,
 
 	pat: PatReader,
-	crc_errors: u64,
 	/// The programs the PAT lists, in PAT order, without the network PID.
 	programs: Vec<psi::Association>,
 	pmt_sections: HashMap<Pid, SectionReassembler>,
@@ -156,6 +140,9 @@ pub struct Passthrough<E: super::Catalog = super::Ext> {
 	mapped: bool,
 
 	timing: Clock,
+	/// The packets of the object being filled. Each closed object takes an exact copy, so what
+	/// it pins is only what `moq-net` counts of it, and this buffer is reused for the next.
+	filling: BytesMut,
 	/// A `discontinuity_indicator` on the clock PID, waiting for the PCR that it flags (normally
 	/// in the same packet).
 	pending_break: bool,
@@ -168,6 +155,9 @@ pub struct Passthrough<E: super::Catalog = super::Ext> {
 	all_random_access: bool,
 
 	mux_rate: Meter,
+	/// The rate as this passthrough last saw it in the catalog: written by it, or there when it
+	/// started. Only a change of its own meter's value from this overwrites a co-resident lane's.
+	recorded_rate: Option<u64>,
 }
 
 /// Owns the passthrough's catalog entry once written, removing it however the track ends, as the
@@ -183,11 +173,10 @@ struct Written {
 	track: super::PassthroughTrack,
 	program_number: Option<u16>,
 	multiplex: bool,
-	mux_rate: Option<u64>,
 }
 
 /// A passthrough that [finished](Passthrough::finish): its track has ended, and it can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it releases the track and removes it from the catalog's `mpegts` section.
 ///
@@ -205,12 +194,6 @@ impl<E: super::Catalog> Finished<E> {
 	/// The name of the track carrying the packets.
 	pub fn track(&self) -> &str {
 		self.passthrough.track()
-	}
-
-	/// Abort the track with `err`; see [`Passthrough::abort`]. Readers still draining get the clean end
-	/// instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.passthrough.abort(err);
 	}
 }
 
@@ -241,8 +224,9 @@ enum Clock {
 	Unseen,
 	Seen {
 		timebase: Timebase,
-		/// The object being filled, from its first packet.
-		open: Option<Object>,
+		/// The object being filled, from its first packet, its bytes in
+		/// [`filling`](Passthrough::filling).
+		open: Option<Open>,
 		/// Closed objects waiting on the next PCR for their timestamps.
 		queue: VecDeque<Object>,
 	},
@@ -273,12 +257,33 @@ pub(super) struct Sample {
 	pub(super) ticks: u64,
 }
 
+/// An object being filled.
+struct Open {
+	/// Where the object's first byte sits in the input.
+	at: u64,
+	/// Why this object starts a group, if it does.
+	start: Option<Start>,
+}
+
 struct Object {
 	/// Where the object's first byte sits in the input.
 	at: u64,
-	payload: BytesMut,
+	payload: Bytes,
 	/// Why this object starts a group, if it does.
 	start: Option<Start>,
+}
+
+impl Open {
+	/// Close the object, copying its bytes out of `filling` and clearing it for the next.
+	fn close(self, filling: &mut BytesMut) -> Object {
+		let payload = Bytes::copy_from_slice(filling);
+		filling.clear();
+		Object {
+			at: self.at,
+			payload,
+			start: self.start,
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,13 +306,13 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// A passthrough importer publishing one track on `broadcast`, listed in the catalog behind
 	/// `reserved`.
 	///
-	/// Fails with [`NoMpegtsSection`](crate::Error::NoMpegtsSection) when the catalog's extension
+	/// Fails with [`NoMpegtsSection`](crate::container::ts::Error::NoMpegtsSection) when the catalog's extension
 	/// carries no `mpegts` section to list the track in.
 	pub fn new(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> crate::Result<Self> {
 		let catalog = reserved.producer();
 		let mut snapshot = catalog.snapshot();
 		let Some(mpegts) = snapshot.ext.mpegts_mut() else {
-			return Err(crate::Error::NoMpegtsSection);
+			return Err(crate::Error::from(crate::container::ts::Error::NoMpegtsSection));
 		};
 		// A rate the catalog already records measured this multiplex; the meter confirms,
 		// replaces, or clears it.
@@ -326,7 +331,6 @@ impl<E: super::Catalog> Passthrough<E> {
 			sized: false,
 			offset: 0,
 			pat: PatReader::default(),
-			crc_errors: 0,
 			programs: Vec::new(),
 			pmt_sections: HashMap::new(),
 			pmts: BTreeMap::new(),
@@ -336,11 +340,13 @@ impl<E: super::Catalog> Passthrough<E> {
 			single: false,
 			mapped: false,
 			timing: Clock::Unseen,
+			filling: BytesMut::new(),
 			pending_break: false,
 			written: 0,
 			groups: Groups::Waiting(None),
 			all_random_access: true,
 			mux_rate: Meter::measured(measured),
+			recorded_rate: measured,
 		})
 	}
 
@@ -391,13 +397,9 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// interval before it. The catalog keeps listing the track until the [`Finished`] passthrough
 	/// drops.
 	///
-	/// A finish that fails ends the track with an error, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
-		if let Err(err) = self.end() {
-			// The objects already written stay readable, then subscribers get an error.
-			let _ = self.media.end_with(Some(err.reason()));
-			return Err(err);
-		}
+		self.end()?;
 		Ok(Finished { passthrough: self })
 	}
 
@@ -410,16 +412,8 @@ impl<E: super::Catalog> Passthrough<E> {
 		self.close_object();
 		self.drain_queue()?;
 		self.reservation = None;
-		self.media.end_with(None)?;
+		self.media.finish_in_place()?;
 		Ok(())
-	}
-
-	/// Abort the track with `err` instead of finishing, so subscribers see the real cause rather
-	/// than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		let Self { media, section, .. } = self;
-		media.abort(err);
-		drop(section);
 	}
 
 	/// Publish every whole packet in the scratch buffer, once the packet size is settled.
@@ -428,12 +422,18 @@ impl<E: super::Catalog> Passthrough<E> {
 			return Ok(());
 		}
 		let mut off = 0;
+		let mut result = Ok(());
 		while let Some(at) = self.framer.next(&self.scratch, &mut off) {
 			let pkt: [u8; TsPacket::SIZE] = self.scratch[at..at + TsPacket::SIZE].try_into().unwrap();
-			self.packet(&pkt)?;
+			result = self.packet(&pkt);
+			if result.is_err() {
+				break;
+			}
 		}
+		// The packets read, the failing one included, are gone either way: a later call must not
+		// read them again.
 		self.scratch.drain(..off);
-		Ok(())
+		result
 	}
 
 	/// Settle the packet size before the 188-byte framer can lock onto a false grid, refusing a
@@ -441,8 +441,8 @@ impl<E: super::Catalog> Passthrough<E> {
 	///
 	/// Each offset is tried, in order, once the bytes a run of every stride needs from it have
 	/// arrived, so where the grid is found does not depend on how the input was chunked. At the
-	/// end of the input a shorter run settles the offsets left, so a stream too short for a full
-	/// run still publishes.
+	/// end of the input a shorter run of at least two settles the offsets left, so a stream too
+	/// short for a full run still publishes, while a lone `0x47` in trailing junk does not.
 	fn probe_packet_size(&mut self, eof: bool) -> crate::Result<()> {
 		let scratch = &self.scratch;
 		let syncs = |k: usize, size: usize, run: usize| (0..run).all(|i| scratch.get(k + i * size) == Some(&0x47));
@@ -462,9 +462,7 @@ impl<E: super::Catalog> Passthrough<E> {
 				.find_map(|k| {
 					PACKET_SIZES
 						.iter()
-						.find(|&&size| {
-							fits(k, size) >= 2 - usize::from(size == TsPacket::SIZE) && syncs(k, size, fits(k, size))
-						})
+						.find(|&&size| fits(k, size) >= 2 && syncs(k, size, fits(k, size)))
 						.map(|&size| (k, size))
 				});
 		}
@@ -474,7 +472,7 @@ impl<E: super::Catalog> Passthrough<E> {
 				self.scratch.drain(..k);
 				self.sized = true;
 			}
-			Some((_, size)) => return Err(crate::Error::TsPacketSize(size)),
+			Some((_, size)) => return Err(crate::Error::from(crate::container::ts::Error::PacketSize(size))),
 			// No grid starts at any offset tried: leading junk.
 			None => {
 				self.scratch.drain(..checkable);
@@ -521,22 +519,27 @@ impl<E: super::Catalog> Passthrough<E> {
 		if opens {
 			// A PCR packet already closed the object before it.
 			if !clock && let Some(object) = open.take() {
-				queue.push_back(object);
+				queue.push_back(object.close(&mut self.filling));
 			}
-			let mut payload = BytesMut::with_capacity(TsPacket::SIZE * 8);
-			payload.extend_from_slice(pkt);
-			*open = Some(Object { at, payload, start });
-		} else if let Some(open) = open.as_mut() {
-			open.payload.extend_from_slice(pkt);
+			*open = Some(Open { at, start });
+		}
+		if open.is_some() {
+			self.filling.extend_from_slice(pkt);
 		}
 
-		let waiting = open.as_ref().map_or(0, |open| open.payload.len() as u64)
-			+ queue.iter().map(|object| object.payload.len() as u64).sum::<u64>();
-		if waiting > GROUP_BYTES_MAX {
-			return Err(crate::Error::PcrGap {
+		// Once the first object opens, every packet lands in one, so what waits on a PCR runs
+		// from the oldest waiting object's first byte to here. Counting objects too bounds what
+		// each costs beyond its bytes.
+		let oldest = queue
+			.front()
+			.map(|object| object.at)
+			.or(open.as_ref().map(|open| open.at));
+		let waiting = oldest.map_or(0, |oldest| self.offset - oldest);
+		if waiting > GROUP_BYTES_MAX || queue.len() >= GROUP_OBJECTS_MAX {
+			return Err(crate::Error::from(crate::container::ts::Error::PcrGap {
 				pid: self.pcr_pid.unwrap_or_default(),
 				bytes: waiting,
-			});
+			}));
 		}
 		Ok(())
 	}
@@ -571,15 +574,14 @@ impl<E: super::Catalog> Passthrough<E> {
 		let flagged = flagged && !(timebase.samples.len() == 1 && timebase.raw == raw);
 		let step = (raw + PCR_WRAP - timebase.raw) % PCR_WRAP;
 		let last = timebase.samples.back().expect("a timebase has a sample").ticks;
-		// A step back, or one forward too far to be elapsed time, is another timeline: the
-		// count carries on from where the rate before it puts this PCR, ignoring the step.
-		let spliced = (splice(step, flagged)).then(|| locate(at, &timebase.samples));
 
-		if flagged || spliced.is_some() {
-			// No PCR on the old side is coming: what waits on one is timed by the rate before it,
-			// and the new side carries on from there.
+		if splice(step, flagged) {
+			// Another timeline: the count carries on from where the rate before it puts this
+			// PCR, ignoring the step. No PCR on the old side is coming, so what waits on one is
+			// timed by that rate too.
+			let ticks = locate(at, &timebase.samples);
 			self.drain_queue()?;
-			let ticks = spliced.unwrap_or(last + step).max(self.written);
+			let ticks = ticks.max(self.written);
 			// The object before was closed and the queue drained, so both start empty.
 			self.timing = Clock::Seen {
 				timebase: Timebase {
@@ -589,9 +591,7 @@ impl<E: super::Catalog> Passthrough<E> {
 				open: None,
 				queue: VecDeque::new(),
 			};
-			if self.mux_rate.discontinuity() {
-				self.record()?;
-			}
+			self.mux_rate.discontinuity();
 			if self.mux_rate.pcr(raw, self.offset / TsPacket::SIZE as u64) {
 				self.record()?;
 			}
@@ -639,7 +639,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		if let Clock::Seen { open, queue, .. } = &mut self.timing
 			&& let Some(object) = open.take()
 		{
-			queue.push_back(object);
+			queue.push_back(object.close(&mut self.filling));
 		}
 	}
 
@@ -696,7 +696,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			timestamp,
 			decode: None,
 			duration: None,
-			payload: object.payload.freeze(),
+			payload: object.payload,
 			keyframe: start.is_some(),
 		})?;
 		if start.is_some() {
@@ -725,22 +725,21 @@ impl<E: super::Catalog> Passthrough<E> {
 					.map(|_| program.program_number)
 			}),
 			multiplex: self.programs.len() > 1,
-			mux_rate: self.mux_rate.published(),
 		};
-		if self.section.as_ref().is_some_and(|section| section.written == written) {
-			return Ok(());
-		}
 		// The demultiplexing lane of the same source may record the rate too, so write it only
 		// when this meter's own value changes: one that has measured nothing leaves it alone.
-		let rate_changed = self.section.as_ref().and_then(|section| section.written.mux_rate) != written.mux_rate;
-		let update = written.clone();
+		let rate = self.mux_rate.published();
+		let rate_changed = rate != self.recorded_rate;
+		if !rate_changed && self.section.as_ref().is_some_and(|section| section.written == written) {
+			return Ok(());
+		}
 		{
 			let mut catalog = self.catalog.edit()?;
 			// `new` checked the section exists, and an extension keeps it for its life.
 			if let Some(mpegts) = catalog.ext.mpegts_mut() {
-				mpegts.passthrough = Some(update.track);
+				mpegts.passthrough = Some(written.track.clone());
 				if rate_changed {
-					mpegts.mux_rate = update.mux_rate;
+					mpegts.mux_rate = rate;
 				}
 			}
 			let mut track = moq_msf::Track::new(&written.track.track, moq_msf::Packaging::Mpeg2ts);
@@ -760,6 +759,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			catalog.mpeg2ts(Some(track));
 			catalog.commit()?;
 		}
+		self.recorded_rate = rate;
 		match &mut self.section {
 			Some(section) => section.written = written,
 			None => {
@@ -773,7 +773,8 @@ impl<E: super::Catalog> Passthrough<E> {
 	}
 
 	fn pat_packet(&mut self, pkt: &[u8; TsPacket::SIZE]) -> crate::Result<()> {
-		let Some(pat) = self.pat.push(pkt, &mut self.crc_errors) else {
+		// A section with a bad CRC is dropped: the passthrough reports no table health.
+		let Some(pat) = self.pat.push(pkt, &mut 0) else {
 			return Ok(());
 		};
 		let programs: Vec<_> = pat
@@ -818,7 +819,10 @@ impl<E: super::Catalog> Passthrough<E> {
 				video: pmt
 					.streams
 					.iter()
-					.filter(|es| VIDEO_STREAM_TYPES.contains(&es.stream_type))
+					// A temporal subset (HEVC's 0x25, VVC's 0x34) carries only pictures above the
+					// base layer's lowest sub-layer, so it has no random access point of its own:
+					// the base layer's cover it.
+					.filter(|es| psi::is_video_stream_type(es.stream_type) && !matches!(es.stream_type, 0x25 | 0x34))
 					.map(|es| es.pid.as_u16())
 					.collect(),
 			};
@@ -863,9 +867,11 @@ impl<E: super::Catalog> Passthrough<E> {
 		let single = self.programs.len() == 1 && owned && pmt.is_some_and(|pmt| pmt.video.len() <= 1);
 
 		if pcr_pid != self.pcr_pid {
-			// A new clock PID is a new clock: its next PCR is taken as flagged.
+			// A new clock PID is a new clock: its next PCR is taken as flagged, and no interval
+			// the meter pools spans the two.
 			if self.pcr_pid.is_some() {
 				self.pending_break = true;
+				self.mux_rate.discontinuity();
 			}
 			self.pcr_pid = pcr_pid;
 		}
@@ -908,7 +914,146 @@ pub(super) fn locate(at: u64, samples: &VecDeque<Sample>) -> u64 {
 	}
 }
 
-/// A PCR step that belongs to another clock instead of extending this one.
+/// A PCR step that belongs to another clock instead of extending this one: any a
+/// `discontinuity_indicator` declares, and any back or too far forward to be elapsed time. A
+/// step back wraps to more than half the period, far past [`LEAP_TICKS`].
 pub(super) fn splice(step: u64, flagged: bool) -> bool {
-	step > PCR_WRAP / 2 || (!flagged && step > LEAP_TICKS)
+	flagged || step > LEAP_TICKS
+}
+
+#[cfg(test)]
+mod test {
+	use super::super::fixture::{ACCESS, Flags, MS, Mux, paced, program};
+	use super::*;
+
+	fn open() -> (Passthrough, crate::catalog::Producer<super::super::Ext>) {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config =
+			crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());
+		let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+		(Passthrough::new(broadcast, catalog.reserve()).unwrap(), catalog)
+	}
+
+	/// A one-packet object allocates its packet and no more, so the cache governor, which counts
+	/// payload bytes, sees all it pins; the buffer it was filled in is kept for the next.
+	#[test]
+	fn an_object_pins_only_its_own_bytes() {
+		let mut filling = BytesMut::with_capacity(TsPacket::SIZE * 8);
+		filling.extend_from_slice(&[0x47; TsPacket::SIZE]);
+		let object = Open { at: 0, start: None }.close(&mut filling);
+		let payload = object.payload.try_into_mut().expect("the only reference");
+		assert_eq!(payload.capacity(), TsPacket::SIZE);
+		assert!(filling.is_empty());
+		assert_eq!(filling.capacity(), TsPacket::SIZE * 8);
+	}
+
+	/// A random access point in every packet with no PCR between them queues an object per
+	/// packet, each a few hundred bytes: the count is refused long before the bytes would be, and
+	/// the packets read up to the refusal are not read again.
+	#[test]
+	fn a_flood_of_objects_waiting_on_a_pcr_is_refused() {
+		let mut mux = Mux::default();
+		program(&mut mux, 0x100);
+		mux.packet(0x100, Flags::pcr(0).random_access());
+		for _ in 0..GROUP_OBJECTS_MAX {
+			mux.packet(0x100, ACCESS);
+		}
+		let (mut passthrough, _catalog) = open();
+		let err = passthrough
+			.decode(&mux.bytes())
+			.expect_err("an untimed flood was accepted");
+		assert!(
+			matches!(
+				err,
+				crate::Error::Ts(crate::container::ts::Error::PcrGap { pid: 0x100, bytes }) if bytes < GROUP_BYTES_MAX
+			),
+			"{err:?}"
+		);
+		assert!(passthrough.scratch.is_empty());
+		passthrough.decode(&[]).expect("nothing is left to read again");
+	}
+
+	/// At the end of the input, one sync byte a packet before the end is junk, not a stream.
+	#[test]
+	fn a_lone_sync_byte_at_the_end_is_not_a_grid() {
+		let (mut passthrough, _catalog) = open();
+		let mut junk = vec![0; 300];
+		junk[300 - TsPacket::SIZE] = 0x47;
+		passthrough.decode(&junk).unwrap();
+		passthrough.probe_packet_size(true).unwrap();
+		assert!(!passthrough.sized);
+
+		// Two in a row settle it.
+		let (mut passthrough, _catalog) = open();
+		let mut short = vec![0; 2 * TsPacket::SIZE + 5];
+		short[5] = 0x47;
+		short[5 + TsPacket::SIZE] = 0x47;
+		passthrough.decode(&short).unwrap();
+		passthrough.probe_packet_size(true).unwrap();
+		assert!(passthrough.sized);
+	}
+
+	/// A flagged clock break keeps the multiplex's rate in the catalog: the packets keep their
+	/// pace across it, and a window on the new clock confirms it.
+	#[test]
+	fn a_clock_break_keeps_the_recorded_rate() {
+		let (mut passthrough, catalog) = open();
+		let mut mux = Mux::default();
+		program(&mut mux, 0x100);
+		paced(&mut mux, 0x100, 0, 100, 1, 4);
+		passthrough.decode(&mux.bytes()).unwrap();
+		let rate = catalog.snapshot().ext.mpegts.mux_rate;
+		assert!(rate.is_some(), "a constant-rate multiplex records its rate");
+
+		let mut mux = Mux::default();
+		mux.packet(0x100, Flags::pcr(3_600_000 * MS).discontinuity());
+		mux.packet(0x100, ACCESS);
+		mux.fill(0x101, 4);
+		paced(&mut mux, 0x100, 3_600_040 * MS, 10, 1, 4);
+		passthrough.decode(&mux.bytes()).unwrap();
+		assert_eq!(catalog.snapshot().ext.mpegts.mux_rate, rate, "the break keeps it");
+	}
+
+	/// A rate another lane records after the passthrough started is not overwritten by the one
+	/// that was there before, which this passthrough never measured.
+	#[test]
+	fn a_rate_recorded_by_another_lane_is_kept() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config =
+			crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+		catalog
+			.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None)
+			.unwrap();
+		let mut passthrough = Passthrough::new(broadcast, catalog.reserve()).unwrap();
+		catalog
+			.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(500_000), None)
+			.unwrap();
+
+		let mut mux = Mux::default();
+		program(&mut mux, 0x100);
+		paced(&mut mux, 0x100, 0, 10, 5, 4);
+		passthrough.decode(&mux.bytes()).unwrap();
+		let snapshot = catalog.snapshot();
+		assert!(snapshot.ext.mpegts.passthrough.is_some(), "the first group is listed");
+		assert_eq!(snapshot.ext.mpegts.mux_rate, Some(500_000));
+	}
+
+	/// A PMT moving the clock to another PID restarts the meter's window at once, before any PCR
+	/// on the new PID.
+	#[test]
+	fn a_new_clock_pid_restarts_the_meter() {
+		let (mut passthrough, _catalog) = open();
+		let mut mux = Mux::default();
+		program(&mut mux, 0x100);
+		paced(&mut mux, 0x100, 0, 10, 5, 4);
+		passthrough.decode(&mux.bytes()).unwrap();
+		assert!(passthrough.mux_rate.started());
+
+		let mut mux = Mux::default();
+		mux.pmt_at(1, 0x20, 1, 0x101, &[(0x1b, 0x100, &[][..]), (0x0f, 0x101, &[][..])], 0);
+		passthrough.decode(&mux.bytes()).unwrap();
+		assert_eq!(passthrough.pcr_pid, Some(0x101));
+		assert!(!passthrough.mux_rate.started());
+	}
 }

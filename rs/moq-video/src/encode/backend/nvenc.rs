@@ -7,6 +7,8 @@
 //! inline avc3 / hev1 mode directly. The codec is chosen by [`Config::codec`];
 //! only the codec GUID differs, the preset / GOP / rate-control setup is shared.
 //! [`Config::preset`] picks the NVENC preset (P1, P4, or P7); see [`nvenc_preset`].
+//! Rate control is a constant quality target under the cap ([`target_quality`]),
+//! bounded by the minimum and maximum QP when [`Config::qp`] sets them.
 //!
 //! Three hardware details this backend gets right (all verified on a Linux +
 //! NVIDIA box, see the tests below):
@@ -44,12 +46,13 @@ use bytes::Bytes;
 use cudarc::driver::CudaContext;
 use kodecs_nvenc::sys::nvEncodeAPI::{
 	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE,
-	NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_TUNING_INFO,
-	NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
+	NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_QP,
+	NV_ENC_TUNING_INFO, NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC,
+	NV_ENC_VUI_VIDEO_FORMAT,
 };
 use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 
-use super::super::encoder::{Applied, Codec, Config, Preset};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, cuda, interleave_uv, vulkan};
@@ -90,6 +93,27 @@ fn target_quality(codec: Codec) -> u8 {
 	match codec {
 		Codec::H264 => 30,
 		Codec::H265 => 31,
+	}
+}
+
+/// The same quantizer for every frame type.
+fn frame_qp(qp: u8) -> NV_ENC_QP {
+	let qp = u32::from(qp);
+	NV_ENC_QP {
+		qpInterP: qp,
+		qpInterB: qp,
+		qpIntra: qp,
+	}
+}
+
+/// How [`Applied`] names the bounds `qp` sets around the target quality, empty
+/// when it sets none.
+fn qp_bounds(qp: Qp) -> String {
+	match (qp.min, qp.max) {
+		(Some(min), Some(max)) => format!(" within QP {min}-{max}"),
+		(Some(min), None) => format!(" within QP {min}-{}", Qp::LIMIT),
+		(None, Some(max)) => format!(" within QP 0-{max}"),
+		(None, None) => String::new(),
 	}
 }
 
@@ -140,6 +164,7 @@ impl Target {
 				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
 				frame.device_ptr() as *mut std::ffi::c_void,
 				frame.pitch,
+				frame.height,
 			)
 		}
 		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC register CUDA input: {e}")))?;
@@ -195,6 +220,17 @@ impl Nvenc {
 			.min(u64::from(u32::MAX)) as u32;
 		cfg.rcParams.vbvBufferSize = vbv;
 		cfg.rcParams.vbvInitialDelay = vbv;
+		// Bounds around the target quality, the same for every frame type. The
+		// session keeps them across `reconfigure`, which moves only the peak.
+		let bounds = qp_bounds(config.qp);
+		if let Some(min) = config.qp.min {
+			cfg.rcParams.set_enableMinQP(1);
+			cfg.rcParams.minQP = frame_qp(min.min(Qp::LIMIT));
+		}
+		if let Some(max) = config.qp.max {
+			cfg.rcParams.set_enableMaxQP(1);
+			cfg.rcParams.maxQP = frame_qp(max.min(Qp::LIMIT));
+		}
 
 		// Two codec-specific knobs the importer relies on, verified on hardware:
 		//   - repeatSPSPPS: emit the parameter sets in-band ahead of *every* IDR,
@@ -244,6 +280,9 @@ impl Nvenc {
 					vui.colourPrimaries = primaries;
 					vui.transferCharacteristics = transfer;
 					vui.colourMatrix = matrix;
+					// State that pictures leave in decode order. Without it a decoder sizes its
+					// reorder buffer from the level, and Chrome's holds pictures for most of a GOP.
+					vui.bitstreamRestrictionFlag = 1;
 				}
 				Codec::H265 => {
 					cfg.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
@@ -289,13 +328,16 @@ impl Nvenc {
 		Ok(Box::new(Self {
 			session,
 			// Every control above is checked, so a session that started has them all.
+			// NVENC's rate control has no frame skip: under VBV pressure it raises the
+			// quantizer, and every picture still yields a bitstream.
 			applied: Applied::new(
 				config.preset,
 				format!(
-					"{label}, low-latency tuning, no B-frames, CQ {} under the cap, {VBV_FRAMES}-frame VBV",
+					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV, no frame skipping",
 					target_quality(config.codec)
 				),
-			),
+			)
+			.with_frame_drops(FrameDrops::Never),
 			converter: config
 				.input
 				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
@@ -443,7 +485,8 @@ impl Backend for Nvenc {
 
 		// The bitstream lock above is synchronous, so this is that frame's output.
 		if !data.is_empty() {
-			// kodecs-nvenc hands back only the bytes, not the picture type it locked them with.
+			// Read from the bytes rather than the driver's picture type: the
+			// bitstream is what a subscriber starts decoding at.
 			let keyframe = keyframe_annexb(self.codec, &data);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
@@ -490,9 +533,10 @@ impl Backend for Nvenc {
 /// finished reading the frame's input resource, so call this while that input
 /// is still alive.
 fn drain_output<I>(submission: kodecs_nvenc::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
-	submission
+	let (data, _picture_type, input, output) = submission
 		.finish()
-		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))
+		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))?;
+	Ok((data, input, output))
 }
 
 /// The CUDA device NVENC opens: the declared Vulkan device's, the named render
@@ -705,6 +749,28 @@ mod tests {
 		assert!(types.contains(&8), "forced IDR is missing inline PPS: {types:?}");
 	}
 
+	/// Real-hardware: the H.264 SPS declares that no picture is reordered, so a
+	/// decoder outputs each one as it decodes it. Same skip rule as the other
+	/// hardware tests.
+	#[test]
+	fn nvenc_h264_sps_declares_no_reordering() {
+		if !driver_available() {
+			return;
+		}
+		let config = crate::encode::Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+			return;
+		};
+
+		encoder.cut().unwrap();
+		let encoded = encoder.encode_all(&gray_frame(&gray_rgba(320, 240), 0)).unwrap();
+		let keyframe: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
+		assert_eq!(super::super::test_util::declared_reorder(&keyframe), Some(0));
+	}
+
 	/// Every preset opens a session for both codecs on real hardware, and none
 	/// holds a frame: each packet comes back from the call that submitted it,
 	/// which is what lets the presets differ in effort alone. Same skip rule as
@@ -738,6 +804,25 @@ mod tests {
 					assert_eq!(encoded.len(), 1, "{codec:?} {preset:?} held frame {i}");
 				}
 			}
+		}
+	}
+
+	/// Rate control never drops a frame, even under a cap far below what fresh
+	/// noise costs. Skips without an NVIDIA GPU.
+	#[test]
+	fn nvenc_codes_every_frame_under_a_tight_cap() {
+		use super::super::test_util::noise_units;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			config.codec = codec;
+			config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
+			config.frame_drops = FrameDrops::Never;
+			let Some((fed, units)) = noise_units(&config, 30) else {
+				return;
+			};
+			assert_eq!(units, fed, "{codec:?} dropped a frame");
 		}
 	}
 
@@ -779,6 +864,61 @@ mod tests {
 			assert!(
 				(200_000..=262_500).contains(&moved.peak),
 				"{codec:?}: the peak did not follow set_bitrate: {moved:?}"
+			);
+		}
+	}
+
+	/// A still, detailed picture's periodic keyframe is held to the VBV, a few
+	/// frames of the cap; a ceiling keeps it sharp by spending past the cap
+	/// instead. Skips without NVENC.
+	#[test]
+	fn nvenc_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let at = |qp| crate::encode::Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				codec,
+				qp,
+				..crate::encode::Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
+				eprintln!("skipping: no NVENC {codec:?} encoder");
+				return;
+			};
+			let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+			assert!(controls.contains("within QP 0-34"), "{codec:?}: {controls}");
+			eprintln!("{codec:?} second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
+			assert!(
+				sharp > 2 * held,
+				"{codec:?}: the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+			);
+		}
+	}
+
+	/// A floor above the target quality holds a calm scene coarser, and so
+	/// cheaper, under a ceiling as well. Skips without NVENC.
+	#[test]
+	fn nvenc_qp_floor_holds_under_a_ceiling() {
+		use super::super::test_util::{Scene, spend};
+
+		for codec in [Codec::H264, Codec::H265] {
+			let at = |qp| crate::encode::Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(4_000_000)),
+				codec,
+				join: std::time::Duration::from_secs(10),
+				qp,
+				..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let Some(floored) = spend(&at(Qp::default().with_min(38).with_max(42)), Scene::Calm, None) else {
+				eprintln!("skipping: no NVENC {codec:?} encoder");
+				return;
+			};
+			let unfloored = spend(&at(Qp::default().with_max(42)), Scene::Calm, None).unwrap();
+			assert!(
+				unfloored.mean > floored.mean * 3 / 2,
+				"{codec:?}: a floor of 38 {floored:?} against none {unfloored:?}"
 			);
 		}
 	}

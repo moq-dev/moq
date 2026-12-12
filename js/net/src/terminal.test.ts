@@ -6,7 +6,7 @@ import { hooks } from "./internal.ts";
 import { Connection } from "./lite/connection.ts";
 import { StreamId } from "./lite/stream.ts";
 import { ALPN_06, Version } from "./lite/version.ts";
-import { createMockTransportPair, textFrame } from "./mock.ts";
+import { createMockTransportPair, frameText, textFrame } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream } from "./stream.ts";
@@ -16,7 +16,7 @@ import { wireOf } from "./wire.ts";
 
 for (const release of [false, true]) {
 	test(`${release ? "releasing" : "closing"} a track preserves finished groups and aborts its unfinished tail`, async () => {
-		const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI });
+		const producer = new TrackProducer("video", { timescale: Timescale.MILLI });
 		const complete = hooks.appendNext(producer);
 		complete.writeFrame(textFrame("complete", Timestamp.fromMillis(0)));
 		complete.finish();
@@ -28,9 +28,9 @@ for (const release of [false, true]) {
 		try {
 			if (release) hooks.releaseTrack(producer);
 			else producer.close();
-			expect(await finished.readString()).toBe("complete");
+			expect(await finished.readFrame().then(frameText)).toBe("complete");
 			expect(await finished.readFrame()).toBeUndefined();
-			expect(await unfinished.readString()).toBe("prefix");
+			expect(await unfinished.readFrame().then(frameText)).toBe("prefix");
 			await expect(unfinished.readFrame()).rejects.toMatchObject({ code: StreamCode.Cancel });
 		} finally {
 			finished.close();
@@ -74,7 +74,7 @@ test("a lite protocol violation reaches the subscribed track and its open group"
 	const track = broadcast.track("video").subscribe();
 	const group = await track.recvGroup();
 	try {
-		expect(await group?.readString()).toBe("prefix");
+		expect(await group?.readFrame().then(frameText)).toBe("prefix");
 		const duplicate = await Stream.open(pair.server, { version: Version.DRAFT_06 });
 		await duplicate.writer.u53(StreamId.Session);
 		expect((await pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);

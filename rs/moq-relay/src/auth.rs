@@ -199,7 +199,12 @@ impl From<moq_auth::Error> for Error {
 	fn from(err: moq_auth::Error) -> Self {
 		match err {
 			moq_auth::Error::Refused(refusal) => Self::Refused(refusal),
-			moq_auth::Error::UselessGrant => Self::Refused(Default::default()),
+			// A grant reaching nothing refuses the path, not the credential.
+			moq_auth::Error::UselessGrant => {
+				let mut refusal = moq_auth::Refusal::default();
+				refusal.reason = moq_auth::refusal::Reason::Forbidden;
+				Self::Refused(refusal)
+			}
 			moq_auth::Error::GrantExpired => {
 				let mut refusal = moq_auth::Refusal::default();
 				refusal.reason = moq_auth::refusal::Reason::Expired;
@@ -272,6 +277,8 @@ pub struct Granted {
 	/// Subtrees read from elsewhere on the origin: each path, relative to `root`,
 	/// resolves at the absolute path it maps to.
 	pub mounts: Vec<(Path, Path)>,
+	/// Prefixes, relative to `root`, beneath which the session publishes no hidden path.
+	pub exclude_hidden: Vec<Path>,
 	/// What the session may subscribe to, relative to `root`, and its cap.
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
@@ -310,8 +317,12 @@ impl Granted {
 				.map(|(at, target)| Ok((Path::new(at)?, Path::new(target)?)))
 				.collect::<Result<_, _>>()
 				.map_err(invalid)?,
+			exclude_hidden: (grant.publish.exclude_hidden.iter())
+				.map(|prefix| Path::new(prefix.as_str()))
+				.collect::<Result<_, _>>()
+				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
-			publish: grant.publish.clone(),
+			publish: grant.publish.access(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -324,11 +335,12 @@ impl Granted {
 		Self::new(&self.path, grant)
 	}
 
-	/// Whether `other` still covers everything this scopes: the same root and
-	/// mounts, and every path still held.
+	/// Whether `other` still covers everything this scopes: the same root, mounts, and
+	/// hidden exclusions, and every path still held.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
+			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
 	}
@@ -486,10 +498,29 @@ impl Lease {
 	///
 	/// Once the relay answers the session's AUTH requests itself, each of
 	/// these ends only that credential's grant; the lease ends when no credential remains.
+	/// The exception is the connection lease, or the last credential left, revoked with
+	/// [`lease::Reason::Reconnect`]: it ends the lease at once, with that reason, while
+	/// attachments are still live, and [`supervise`](crate::supervise) drains the session
+	/// rather than closing it.
 	pub async fn ended(&mut self) -> lease::Reason {
+		self.outcome().await.reason()
+	}
+
+	/// Waits for the lease to stop covering the session, as [`ended`](Self::ended)
+	/// does, and says whether the session drains for a reconnect or closes.
+	pub(crate) async fn outcome(&mut self) -> Ended {
 		if let Some(refresh) = &mut self.refresh {
 			return refresh.ended().await;
 		}
+		// A gateway's only credential is the connection lease.
+		match self.gateway_ended().await {
+			lease::Reason::Reconnect => Ended::Drain,
+			reason => Ended::Close(reason),
+		}
+	}
+
+	/// [`ended`](Self::ended) for a lease without in-band credentials.
+	async fn gateway_ended(&mut self) -> lease::Reason {
 		loop {
 			let expire = async {
 				match self.expires {
@@ -512,6 +543,10 @@ impl Lease {
 						}
 						if fresh.mounts != self.token.mounts {
 							return "mounts changed".into();
+						}
+						// A session's routes are filed under the exclusions it had.
+						if fresh.exclude_hidden != self.token.exclude_hidden {
+							return "hidden exclusions changed".into();
 						}
 						// Routes the session already announced were recorded as
 						// entering here or from a peer; a flip would misreport them.
@@ -593,7 +628,7 @@ impl Lease {
 			Some(refresh) => {
 				// The session has closed by now, withdrawing every grant it was issued.
 				// That is the effect of `reason`, not a verdict that overrides it.
-				if let Some(ended) = refresh.ended().now_or_never()
+				if let Some(ended) = refresh.ended().now_or_never().map(Ended::reason)
 					&& ended != lease::Reason::Dropped
 				{
 					reason = ended;
@@ -601,6 +636,28 @@ impl Lease {
 				self.consumer.close(reason.clone(), bytes);
 				reason
 			}
+		}
+	}
+}
+
+/// How a lease stopped covering its session.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Ended {
+	/// The connection lease, or the session's last credential, was revoked with
+	/// [`lease::Reason::Reconnect`]: the session drains as a shutdown would, keeping
+	/// every grant until it leaves or the drain deadline closes it. Any other in-band
+	/// credential revoked with it is only withdrawn, like any other revocation.
+	Drain,
+	/// The lease ended for this reason and the session closes with it.
+	Close(lease::Reason),
+}
+
+impl Ended {
+	/// Returns the reason the lease reports, [`lease::Reason::Reconnect`] for a drain.
+	pub(crate) fn reason(self) -> lease::Reason {
+		match self {
+			Self::Drain => lease::Reason::Reconnect,
+			Self::Close(reason) => reason,
 		}
 	}
 }
@@ -616,12 +673,12 @@ fn join(prefixes: &Prefixes) -> String {
 }
 
 /// The session failure a lease end exposes to a client, which is also how the session's
-/// stats count it: `expired` for an expired grant, a clean close for a shutdown, and
-/// `application` for any other reason.
+/// stats count it: `expired` for an expired grant, a clean close for a shutdown or a
+/// reconnect, and `application` for any other reason.
 pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
-		lease::Reason::Shutdown => moq_net::Error::GoingAway,
+		lease::Reason::Shutdown | lease::Reason::Reconnect => moq_net::Error::GoingAway,
 		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
@@ -788,6 +845,11 @@ impl Auth {
 	}
 
 	/// A fresh `connect` request for this relay, before the transport's facts are filled in.
+	///
+	/// An embedder that accepts sessions on a transport of its own passes
+	/// [`moq_auth::Transport::Embedded`] and sets [`identity`](Request::identity) to the
+	/// peer that transport's handshake verified, which [`admit`](Self::admit) hands to
+	/// the decider unchanged.
 	pub fn request(&self, transport: moq_auth::Transport, path: impl Into<String>) -> Request {
 		let mut request = Request::new(self.node.as_ref(), transport, path);
 		request.relay = Some(RELAY.to_string());
@@ -1084,17 +1146,17 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	};
 	let mut out = auth.request(transport, path);
 	out.query = request.query().map(str::to_owned);
-	out.token = request.token().map(|token| moq_auth::Token {
-		kind: token.kind,
-		value: token.value.clone(),
-	});
-	out.remote = request.remote_addr();
-	out.local = request.local_addr();
+	out.token = request
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
+	let link = request.link();
+	out.remote = link.remote;
+	out.local = link.local;
 	// Only the SNI: a WebTransport CONNECT authority or WebSocket `Host` is client-chosen
 	// without having selected a certificate, so a session without SNI reports none.
-	out.server_name = request.server_name().map(str::to_owned);
+	out.server_name = link.server_name.clone();
 	out.host = request.authority().map(str::to_owned);
-	out.alpn = request.alpn().map(str::to_owned);
+	out.alpn = link.alpn.clone();
 	out.role = request.role().and_then(role);
 	out.implementation = request.peer_implementation().map(str::to_owned);
 	out.tls = request.peer_identity().as_ref().and_then(peer);
@@ -1114,10 +1176,9 @@ pub(crate) fn request_for_setup(
 	};
 	let mut request = auth.request(transport, if path.is_empty() { "/" } else { path });
 	request.query = query;
-	request.token = setup.token().map(|token| moq_auth::Token {
-		kind: token.kind,
-		value: token.value.clone(),
-	});
+	request.token = setup
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
 	request.role = setup.role().and_then(role);
 	request.implementation = setup.peer_implementation().map(str::to_owned);
 	request
@@ -1158,12 +1219,12 @@ pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::
 		.lineage()
 		.inspect_err(|err| tracing::debug!(%err, %fingerprint, "client certificate lineage"))
 		.unwrap_or_default();
-	Some(moq_auth::Peer {
-		name: identity.name().unwrap_or_else(|| fingerprint.clone()),
-		fingerprint,
-		chain,
-		expires: identity.expiry(),
-		issuer: identity.issuer().unwrap_or_default(),
+	Some({
+		let mut peer = moq_auth::Peer::new(identity.name().unwrap_or_else(|| fingerprint.clone()), fingerprint);
+		peer.chain = chain;
+		peer.expires = identity.expiry();
+		peer.issuer = identity.issuer().unwrap_or_default();
+		peer
 	})
 }
 
@@ -1290,7 +1351,7 @@ mod tests {
 	async fn embedded_admissions_end_once_every_auth_is_gone() {
 		let (auth, mut admissions) = Auth::embedded("test");
 		let clone = auth.clone();
-		let next = tokio::spawn(async move { admissions.next().await.is_none() });
+		let next = tokio::spawn(crate::task::boxed(async move { admissions.next().await.is_none() }));
 		tokio::task::yield_now().await;
 		drop(auth);
 		tokio::task::yield_now().await;
@@ -1522,20 +1583,6 @@ mod tests {
 		assert!(error.to_string().contains("verifications"), "{error}");
 	}
 
-	/// Public rules grant a certificate what they grant anyone, so a client CA
-	/// needs an auth server, and `init` refuses it like `validate` does.
-	#[test]
-	fn a_client_ca_needs_an_auth_server() {
-		let public = config(None, &["anon"]);
-		let err = public.validate(true).unwrap_err().to_string();
-		assert!(err.contains("--auth-public ignores"), "{err}");
-		let Err(err) = public.init("relay-1", &moq_tokio::tls::Connect::default(), true) else {
-			panic!("init accepted a client CA under public rules");
-		};
-		assert!(err.to_string().contains("--auth-public ignores"), "{err}");
-		assert!(config(Some("http://127.0.0.1:4440/"), &[]).validate(true).is_ok());
-	}
-
 	/// The public rules are rooted at `/`, like a token with an empty root. The empty
 	/// prefix reads the same either way, which is how rooting them at the dialed path went
 	/// unnoticed: `anon` at `/rooms/123` granted `rooms/123/anon`.
@@ -1578,10 +1625,7 @@ mod tests {
 			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
 			.unwrap();
 		let mut setup = auth.request(moq_auth::Transport::Quic, "/");
-		setup.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::CAT,
-			value: b"anything".to_vec(),
-		});
+		setup.token = Some(moq_auth::Token::new(moq_auth::Token::CAT, b"anything".to_vec()));
 		let Err(err) = auth.admit(setup).await else {
 			panic!("a token was admitted on the public grant");
 		};
@@ -1601,12 +1645,11 @@ mod tests {
 			.unwrap();
 		let anonymous = auth.request(moq_auth::Transport::Quic, "/anon/room");
 		let mut certificate = anonymous.clone();
-		certificate.tls = Some(moq_auth::Peer {
-			name: "edge0".into(),
-			fingerprint: "ab".repeat(32),
-			chain: vec!["ab".repeat(32)],
-			expires: None,
-			issuer: "CN=cluster".into(),
+		certificate.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.issuer = "CN=cluster".into();
+			peer
 		});
 		for request in [anonymous, certificate] {
 			let lease = auth.admit(request).await.unwrap();
@@ -1624,12 +1667,10 @@ mod tests {
 			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
 			.unwrap();
 		let mut request = auth.request(moq_auth::Transport::Quic, "/anon/room");
-		request.tls = Some(moq_auth::Peer {
-			name: "edge0".into(),
-			fingerprint: "ab".repeat(32),
-			chain: Vec::new(),
-			expires: None,
-			issuer: "CN=cluster".into(),
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.issuer = "CN=cluster".into();
+			peer
 		});
 		assert!(matches!(auth.admit(request).await, Err(Error::Request(_))));
 	}

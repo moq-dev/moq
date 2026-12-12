@@ -336,7 +336,7 @@ impl<E> Catalog<E> {
 	/// Refuse a catalog with an ID naming both a video and an audio rendition, or with a
 	/// rendition field out of range, such as a zero sample rate or a projection out of bounds.
 	///
-	/// Decoding already refuses an out-of-range rendition, so this catches a catalog built by hand.
+	/// Decoding already runs this, so it catches a catalog built by hand.
 	pub fn check_renditions(&self) -> Result<()> {
 		use crate::catalog::Entry;
 
@@ -452,6 +452,7 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 			root.remove("version");
 		}
 		let mut catalog: Self = Wire::deserialize(value)?;
+		catalog.check_renditions()?;
 		catalog.skipped = probe.skipped;
 		Ok(catalog)
 	}
@@ -512,10 +513,7 @@ mod test {
 		let cases: Vec<ParityCase> = serde_json::from_str(include_str!("../../fixtures/catalog-parity.json")).unwrap();
 		let mut failures = Vec::new();
 		for case in cases {
-			let parsed = Catalog::<()>::from_str(&case.catalog.to_string()).and_then(|catalog| {
-				catalog.check_renditions()?;
-				Ok(catalog)
-			});
+			let parsed = Catalog::<()>::from_str(&case.catalog.to_string());
 			match (parsed, case.refused) {
 				(Err(_), true) => {}
 				(Ok(catalog), true) => failures.push(format!("{}: accepted {catalog:?}", case.name)),
@@ -640,19 +638,20 @@ mod test {
 		}
 	}
 
+	/// Decoding refuses an ID naming both a video and an audio rendition, through `FromStr` and
+	/// `Deserialize` alike.
 	#[test]
 	fn cross_kind_duplicate_id_is_refused() {
-		let catalog = Catalog::<()>::from_str(
-			r#"{
-				"video": {"renditions": {"main": {"codec": "avc1.64001f", "container": {"kind": "legacy"}}}},
-				"audio": {"renditions": {"main": {"codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": {"kind": "legacy"}}}}
-			}"#,
-		)
-		.unwrap();
+		let json = r#"{
+			"video": {"renditions": {"main": {"codec": "avc1.64001f", "container": {"kind": "legacy"}}}},
+			"audio": {"renditions": {"main": {"codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": {"kind": "legacy"}}}}
+		}"#;
 		assert!(matches!(
-			catalog.check_renditions(),
+			Catalog::<()>::from_str(json),
 			Err(crate::Error::DuplicateRendition(id)) if id == "main"
 		));
+		let err = serde_json::from_str::<Catalog<()>>(json).unwrap_err();
+		assert!(err.to_string().contains("main"), "{err}");
 	}
 
 	/// A publisher building the catalog by hand is caught before it writes a value every reader refuses.
@@ -686,6 +685,18 @@ mod test {
 			Err(crate::Error::Zero("codedWidth"))
 		));
 		catalog.video.remove("empty");
+
+		for framerate in [f64::NAN, f64::INFINITY] {
+			let mut config = VideoConfig::new(VideoCodec::VP8);
+			config.framerate = Some(framerate);
+			catalog.video.insert("fps", config).unwrap();
+			assert!(matches!(
+				catalog.check_renditions(),
+				Err(crate::Error::NotFinite("framerate"))
+			));
+			assert!(serde_json::to_string(&catalog).is_err(), "JSON would write it as null");
+			catalog.video.remove("fps");
+		}
 
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		config.projection = Some(Projection::Equirectangular { fov: Some(400.0) });
@@ -731,7 +742,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
@@ -779,6 +790,7 @@ mod test {
 			"audio": {
 				"renditions": {
 					"audio": {
+						"lang": "es-419",
 						"codec": "opus",
 						"sampleRate": 48000,
 						"numberOfChannels": 2,
@@ -802,7 +814,7 @@ mod test {
 					profile: 0x64,
 					constraints: 0x00,
 					level: 0x1f,
-					inline: false,
+					in_band: false,
 				}
 				.into(),
 				description: None,
@@ -826,30 +838,14 @@ mod test {
 			},
 		);
 
-		let mut audio_renditions = BTreeMap::new();
-		audio_renditions.insert(
-			"audio".to_string(),
-			AudioConfig {
-				broadcast: None,
-				track: None,
-				label: None,
-				codec: Opus,
-				sample_rate: 48_000,
-				channel_count: 2,
-				layout: None,
-				bitrate: None,
-				enabled: true,
-				description: None,
-				container: Container::Legacy,
-				warmup: None,
-				jitter: Some(std::time::Duration::from_millis(40)),
-				delay: None,
-			},
-		);
+		let mut audio = AudioConfig::new(Opus, 48_000, 2);
+		audio.lang = Some("es-419".into());
+		audio.container = Container::Legacy;
+		audio.jitter = Some(std::time::Duration::from_millis(40));
 
 		let mut catalog = Catalog::<()>::default();
 		catalog.video.renditions = video_renditions;
-		catalog.audio.renditions = audio_renditions;
+		catalog.audio.insert("audio", audio).unwrap();
 
 		let decoded = Catalog::<()>::from_str(&encoded).expect("failed to decode");
 		assert_eq!(catalog, decoded, "decode mismatch");
@@ -899,7 +895,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.container = Container::Legacy;
 
@@ -1491,7 +1487,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config
@@ -1697,7 +1693,7 @@ mod test {
 				profile: 0x64,
 				constraints: 0,
 				level: 0x28,
-				inline: false,
+				in_band: false,
 			}),
 		);
 		catalog

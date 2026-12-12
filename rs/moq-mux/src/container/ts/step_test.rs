@@ -122,8 +122,8 @@ fn replay(gap: i64, by: impl Fn(Clock) -> i64) -> (Vec<u8>, usize) {
 fn feed(data: &[u8], chunk: usize) -> Result<Option<(Restart, Vec<u8>)>, super::Error> {
 	let (_catalog, mut import) = open();
 	for (index, piece) in data.chunks(chunk).enumerate() {
-		if let Some(restart) = import.decode_or_restart(piece)? {
-			let mut rest = restart.remainder.to_vec();
+		if let Some(restart) = import.decode_or_restart(piece, None)? {
+			let mut rest = restart.rest();
 			rest.extend(data.chunks(chunk).skip(index + 1).flatten());
 			// The identity before the step ends cleanly.
 			let _finished = import.finish().unwrap();
@@ -168,7 +168,7 @@ fn retagged(ts: &[u8]) -> Vec<u8> {
 
 /// The clip, then a `discontinuity_indicator` on its clock PID, then the clip again as another
 /// source: its PAT names `transport_stream_id` 7 and its streams and clock sit on other PIDs.
-/// The old PIDs never speak again, so the flagged break stays judged until the input ends.
+/// The old PIDs never speak again. Only the new PAT can settle the flagged break.
 pub(super) fn flagged_switch() -> Vec<u8> {
 	const PCR_PID: u16 = 0x100;
 	const PMT_PID: u16 = 0x1000;
@@ -247,20 +247,18 @@ fn an_unflagged_switch_restarts_either_way() {
 fn a_switch_fails_a_raw_import() {
 	let (data, _) = replay(SWITCH, |_| 0);
 	let (_catalog, mut import) = open();
-	let err = import.decode(&data).unwrap_err();
+	let err = import.decode_at(&data, None).unwrap_err();
 	assert!(matches!(err, super::Error::Restarted(Step::Leap { .. })), "{err:?}");
-	let again = import.decode(&[]).unwrap_err();
+	let again = import.decode_at(&[], None).unwrap_err();
 	assert!(matches!(again, super::Error::Restarted(Step::Leap { .. })), "{again:?}");
 	let _finished = import.finish().unwrap();
 }
 
-/// A switch the input ends while judging is found by `finish`, which fails as `decode` would
-/// have rather than drop the broadcast after the step.
+/// A raw import reports the new PAT identity as soon as it arrives on a PID-changing switch.
 #[test]
-fn a_switch_found_at_the_end_fails_a_raw_finish() {
+fn a_pid_changing_switch_fails_a_raw_decode() {
 	let (_catalog, mut import) = open();
-	import.decode(&flagged_switch()).unwrap();
-	let err = import.finish().err().expect("the switch fails the finish");
+	let err = import.decode_at(&flagged_switch(), None).unwrap_err();
 	let identity = Step::Identity {
 		transport_stream_id: 7,
 		program_number: 1,

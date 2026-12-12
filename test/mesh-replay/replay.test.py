@@ -192,6 +192,21 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(totals.changed, 0.0)
         totals.observe({"moq_relay_control_tx_messages_total|class=announce": 1.0}, now=2.0)
         self.assertEqual(totals.changed, 2.0)
+        # A release counts announce bytes but no messages.
+        totals.observe({"moq_relay_control_tx_bytes_total|class=announce": 9.0}, now=3.0)
+        self.assertEqual(totals.changed, 3.0)
+
+
+class ShaperBytesTest(unittest.TestCase):
+    def test_reads_both_ways_of_the_newest_counter_line(self):
+        log = mesh_file("")
+        self.assertEqual(replay.shaper_bytes(log), 0)
+        line = '{"profile":"a-b","seed":1,"up":{"bytes":%d},"down":{"bytes":%d}}\n'
+        log.write_text("==== start moq-shaper\nshaper: 127.0.0.1:1 -> 127.0.0.1:2\n" + line % (5, 7) + line % (50, 70))
+        self.assertEqual(replay.shaper_bytes(log), 120)
+        # A long log is read from its tail, whose first line the window may cut in two.
+        log.write_text(line % (1, 1) * 1000 + line % (100, 1))
+        self.assertEqual(replay.shaper_bytes(log), 101)
 
 
 class ReaderTest(unittest.TestCase):
@@ -343,6 +358,146 @@ class KnownTest(unittest.TestCase):
         self.assertNotIn("began", fresh)
         self.assertNotIn("known", fresh)
 
+    def test_known_build_excuses_only_readers_on_that_relay_build(self):
+        follow_old = replay.Follow(last=5.0)
+        follow_new = replay.Follow(last=5.0)
+        run = SimpleNamespace(
+            script=SimpleNamespace(
+                known=[{"check": "unfed", "kind": "stuck", "event": "roll", "build": "old", "quest": "/q.md"}]
+            ),
+            relays={
+                "old_r": SimpleNamespace(
+                    name="old_r",
+                    build=SimpleNamespace(name="old"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_old}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+                "new_r": SimpleNamespace(
+                    name="new_r",
+                    build=SimpleNamespace(name="new"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_new}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+            },
+            procs=lambda: [],
+            violations=[],
+            strands={},
+        )
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        report = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            report,
+            [
+                {"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "old"},
+                {"reader": "new_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"},
+            ],
+            [],
+        )
+        by_reader = {v["items"][0]["reader"]: v for v in report["violations"]}
+        self.assertEqual(by_reader["old_r"]["known"], "/q.md")
+        self.assertNotIn("known", by_reader["new_r"])
+
+        # Carrying the same strand into another event with the same report name keeps its original build.
+        repeat = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            repeat,
+            [{"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"}],
+            [],
+        )
+        self.assertEqual(repeat["violations"][0]["known"], "/q.md")
+
+    def test_known_build_rejected_for_non_unfed_check(self):
+        mesh = replay.load_mesh(mesh_file(RING))
+        script = mesh_file('start = "old"\n[[known]]\ncheck = "shown"\nbuild = "old"\nquest = "/q.md"\n')
+        with self.assertRaisesRegex(ValueError, "unfed"):
+            replay.load_script(script, mesh)
+
+
+class HungryTest(unittest.TestCase):
+    """Who `hungry` counts unfed: a's reader follows b's one broadcast, and a publishes none."""
+
+    def run_of(self, shows):
+        run = SimpleNamespace(
+            script=SimpleNamespace(stall=3.0, known=[]),
+            broadcasts=1,
+            follow=0,
+            procs=lambda: [],
+            violations=[],
+            strands={},
+        )
+        run.relays = {}
+        for name in "ab":
+            relay = replay.Relay.__new__(replay.Relay)
+            relay.run, relay.name = run, name
+            relay.proc = SimpleNamespace(alive=True)
+            relay.publisher = SimpleNamespace(alive=True)
+            relay.readout = replay.ReaderLog(Path("/nonexistent"))
+            relay.announced = lambda: shows
+            run.relays[name] = relay
+        # a publishes nothing, so b's reader owes no read.
+        run.relays["a"].paths = lambda: []
+        run.readers = lambda: replay.Run.readers(run)
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        run.baseline = lambda kind: kind == "start"
+        return run
+
+    def status(self, run, ms, online, last):
+        paths = {"replay/b/0": {"online": online, "groups": 1, "last": last}}
+        run.relays["a"].readout.apply({"ms": ms, "event": "status", "paths": paths})
+
+    def event(self, run, name, restored, now):
+        unfed, unrouted = replay.Run.hungry(run, now, restored)
+        report = {"name": name, "kind": name}
+        replay.Run.check(run, report, unfed, unrouted)
+        return unfed, unrouted, report.get("violations", [])
+
+    def test_an_online_follow_stalled_across_events_fails_where_it_began(self):
+        # Its relay stopped showing the broadcast, or stopped answering, yet the follow still holds
+        # it online and reads nothing: a stall no later event clears.
+        for shows in (set(), None):
+            with self.subTest(shows=shows):
+                run = self.run_of(shows)
+                self.status(run, 120_000, True, 100_000)
+                unfed, unrouted, violations = self.event(run, "kill", 110.0, 120.0)
+                self.assertEqual([(v["check"], v["kind"]) for v in violations], [("unfed", "starved")])
+                self.assertEqual(unfed[0]["since_s"], 20.0)
+                self.assertEqual(len(unrouted), 0 if shows is None else 1)
+                # Unread through the next event: carried, measured from its last read, counted once.
+                self.status(run, 160_000, True, 100_000)
+                unfed, _, violations = self.event(run, "reopen-link", 150.0, 160.0)
+                self.assertEqual((violations[0]["began"], unfed[0]["since_s"]), ("kill", 60.0))
+                self.assertEqual([v["event"] for v in run.violations], ["kill"])
+                # Reading again, it is fed.
+                self.status(run, 171_000, True, 170_500)
+                self.assertEqual(self.event(run, "roll", 165.0, 171.0)[2], [])
+
+    def test_a_reader_nothing_owes_a_read_is_not_unfed(self):
+        # Offline and not shown: unrouted, which only the start fails.
+        run = self.run_of(set())
+        self.status(run, 120_000, False, 100_000)
+        unfed, unrouted, _ = self.event(run, "kill", 110.0, 120.0)
+        self.assertEqual((unfed, unrouted), ([], [{"reader": "a", "path": "replay/b/0"}]))
+        # Offline behind a relay that did not answer: nothing is known of its route.
+        run = self.run_of(None)
+        self.status(run, 120_000, False, 100_000)
+        self.assertEqual(self.event(run, "kill", 110.0, 120.0)[:2], ([], []))
+        # Online, but its relay or its source is down, or its source stopped publishing.
+        for down in ("a.proc", "b.proc", "b.publisher"):
+            with self.subTest(down=down):
+                run = self.run_of({"replay/b/0"})
+                self.status(run, 120_000, True, 100_000)
+                relay, proc = down.split(".")
+                setattr(run.relays[relay], proc, SimpleNamespace(alive=False))
+                self.assertEqual(replay.Run.hungry(run, 120.0, 110.0), ([], []))
+        # Shown, online, and read within `stall` since the fault ended.
+        run = self.run_of({"replay/b/0"})
+        self.status(run, 120_000, True, 118_000)
+        self.assertEqual(replay.Run.hungry(run, 120.0, 110.0), ([], []))
+
 
 class ProcTest(unittest.TestCase):
     def test_only_an_exit_the_run_did_not_ask_for_is_a_death(self):
@@ -418,9 +573,9 @@ class BuildTest(unittest.TestCase):
         # A newer session wins; the older one ending changes nothing.
         events.append({"event": "connect", "id": "bb", "peer": "a", "t": 2.0})
         with log.open("a") as f:
-            f.write("ten\n" + line("bb", "moq-lite-07-wip"))
+            f.write("ten\n" + line("bb", "moq-lite-07"))
         events.append({"event": "end", "id": "aa", "peer": "a", "t": 3.0})
-        self.assertEqual(versions(), {"a-b": "moq-lite-07-wip"})
+        self.assertEqual(versions(), {"a-b": "moq-lite-07"})
         events.append({"event": "end", "id": "bb", "peer": "a", "t": 4.0})
         self.assertEqual(versions(), {"a-b": "down"})
         # A restarted acceptor holds none of its last process's sessions.
@@ -436,27 +591,27 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(versions(), {"a-b": "down"})
         events.append({"event": "connect", "id": "dd", "peer": "a", "t": 7.0})
         with log.open("a") as f:
-            f.write(line("dd", "moq-lite-07-wip"))
-        self.assertEqual(versions(), {"a-b": "moq-lite-07-wip"})
+            f.write(line("dd", "moq-lite-07"))
+        self.assertEqual(versions(), {"a-b": "moq-lite-07"})
         negotiated.restart()
         self.assertEqual(versions(), {"a-b": "down"})
         # On the old build, the dialer dials its own link too.
         run.relays["c"].build = old
         self.assertEqual(versions(), {"a-b": "down", "c-b": "down"})
-        self.assertTrue(replay.is_lite07("moq-lite-07-wip") and replay.is_lite07("moq-lite-07"))
+        self.assertTrue(replay.is_lite07("moq-lite-07") and replay.is_lite07("moq-lite-07"))
         self.assertFalse(replay.is_lite07("moq-lite-06") or replay.is_lite07("down"))
 
     def test_the_report_lists_each_event_that_moved_a_link(self):
         events = [
             {"name": "start", "versions": {"a-b": "moq-lite-06", "a-c": "moq-lite-06"}},
             {"name": "kill b", "versions": {"a-b": "moq-lite-06", "a-c": "moq-lite-06"}},
-            {"name": "roll a to new", "versions": {"a-b": "moq-lite-07-wip"}},
+            {"name": "roll a to new", "versions": {"a-b": "moq-lite-07"}},
         ]
         self.assertEqual(
             replay.version_rows(events),
             [
                 "| start | moq-lite-06 2 | - |",
-                "| roll a to new | moq-lite-07-wip 1 | a-b: moq-lite-06 to moq-lite-07-wip; a-c: moq-lite-06 to - |",
+                "| roll a to new | moq-lite-07 1 | a-b: moq-lite-06 to moq-lite-07; a-c: moq-lite-06 to - |",
             ],
         )
         mesh = {"links": [{"build": None}, {"build": "old"}], "diameter": {"old": 1, "new": 2}}
@@ -530,6 +685,30 @@ class EventTest(unittest.TestCase):
         self.assertFalse(replay.Run.baseline(run(True, "new"), "start"))
         # The old build is written no mark, so nothing may hide its routes.
         self.assertTrue(replay.Run.baseline(run(True, "old"), "start"))
+
+    def test_quiet_waits_for_links_back_and_restarts_when_one_drops(self):
+        clock = SimpleNamespace(now=0.0)
+        fake = SimpleNamespace(time=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s))
+
+        def versions():
+            # a-b connects at 1, drops at 2, and is back at 3.
+            up = 1.0 <= clock.now < 2.0 or clock.now >= 3.0
+            return {"a-b": "moq-lite-07" if up else "down"}
+
+        run = SimpleNamespace(
+            script=SimpleNamespace(settle=10.0, quiet=1.0),
+            versions=versions,
+            changed=lambda: 0.0,
+            hungry=lambda now, restored: ([], []),
+        )
+        original = replay.time
+        replay.time = fake
+        try:
+            quiet_at, fed_at, _, _ = replay.Run.settle(run, 0.0, False)
+        finally:
+            replay.time = original
+        self.assertEqual(quiet_at, 3.0)
+        self.assertEqual(fed_at, 0.0)
 
 
 if __name__ == "__main__":

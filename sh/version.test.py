@@ -75,7 +75,6 @@ class Versions(unittest.TestCase):
             value = {
                 "python": '[project]\nname = "moq-rs"\nversion = "0.21.3"\ndependencies = ["moq-ffi ~= 0.21.0"]\n',
                 "kotlin": "moq.version=0.21.3\n",
-                "dart": "name: moq\nversion: 0.21.3\ndependencies:\n  moq_ffi: ^0.21.0\n",
                 "go": "0.21\n",
             }.get(ecosystem, "0.21.3\n")
             self.write(path, value)
@@ -84,6 +83,13 @@ class Versions(unittest.TestCase):
             "uv.lock",
             'version = 1\n\n[[package]]\nname = "moq-rs"\nversion = "0.21.3"\nsource = { editable = "py/moq-rs" }\n'
             '\n[[package]]\nname = "unrelated"\nversion = "1.2.3"\n',
+        )
+        # A project outside the workspace that path-depends on it, and a registry crate of the same name.
+        self.write("demo/bridge/Cargo.toml", '[package]\nname = "bridge"\nversion = "0.0.0"\n')
+        self.write(
+            "demo/bridge/Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "shared"\nversion = "0.21.3"\ndependencies = []\n'
+            '\n[[package]]\nname = "promoted"\nversion = "0.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n',
         )
         self.call("git", "init", "-q")
         self.call("git", "config", "user.name", "Fixture")
@@ -139,10 +145,10 @@ class Versions(unittest.TestCase):
         for value in ("", "0.22.0", "0.0", "0.022"):
             self.write("version.json", json.dumps({**self.config, "minor": value}))
             self.assertNotEqual(self.check(ok=False).returncode, 0)
-        for value in ("additive", "api", "wire"):
+        for value in ("additive", "breaking"):
             self.write("version.json", json.dumps({**self.config, "phase": value}))
             self.assertIn("disabled", self.check().stdout)
-        for value in ("", "Additive", "breaking"):
+        for value in ("", "Additive", "api", "wire"):
             self.write("version.json", json.dumps({**self.config, "phase": value}))
             self.assertNotEqual(self.check(ok=False).returncode, 0)
 
@@ -185,6 +191,10 @@ class Versions(unittest.TestCase):
         self.assertEqual(bun_before, bun_after)
         self.assertIn('name = "unrelated"\nversion = "1.2.3"', (self.root / "uv.lock").read_text())
         self.assertEqual(json.loads((self.root / "version.json").read_text())["minor"], "0.22")
+        self.assertIn('"rust": ["independent"]', (self.root / "version.json").read_text())
+        bridge = (self.root / "demo/bridge/Cargo.lock").read_text()
+        self.assertIn('name = "shared"\nversion = "0.22.0"\n', bridge)
+        self.assertIn('name = "promoted"\nversion = "0.0.1"\nsource', bridge)
 
     def test_check_reports_each_ecosystem_mismatch_promotion_and_stale_exemption(self):
         self.cut()

@@ -7,16 +7,8 @@ import { join } from "node:path";
 
 const workflow = async (name: string) => Bun.YAML.parse(await Bun.file(`.github/workflows/${name}.yml`).text());
 const platform = await workflow("platform");
-const dart = await workflow("release-dart-ffi");
+const sharedFfi = await workflow("release-shared-ffi");
 const nightly = await workflow("nightly");
-
-function condition(expression: string, event: string, selected: boolean): unknown {
-	const source = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
-	const outputs = Object.fromEntries(
-		["needed", "rs", "swift", "cpp", "obs", "moq_sh"].map((key) => [key, String(selected)]),
-	);
-	return new Function("github", "needs", `return (${source});`)({ event_name: event }, { scope: { outputs } });
-}
 
 // No workflow lands around the merge queue.
 assert.equal(
@@ -27,7 +19,7 @@ assert.equal(
 
 // Queue is the one merge group build: the main and release rulesets require the
 // `Merge queue / CI` context, which queue-pr.yml reports (skipped) on their PRs and the build below
-// reports from the merge queue, on the host's runner, without secrets.
+// reports from the merge queue, on a `public` runner, without secrets.
 const queue = await workflow("queue");
 // Inside the call, github.workflow is this name, which rust-cache's self-hosted guard requires.
 assert.equal(queue.name, "Queue");
@@ -40,7 +32,7 @@ assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
 	"moq-dev/moq/.github/workflows/queue-build.yml@main",
-	"the runner group admits only main's queue-build.yml",
+	"the `public` runner group admits this repository's queue-build.yml only at main",
 );
 assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
@@ -110,15 +102,15 @@ try {
 	rmSync(dispatchStub, { recursive: true, force: true });
 }
 
-// queue-build.yml is the build queue.yml calls at main, the one workflow the
-// moq-queue runner group admits. Only that call runs it, and it builds
-// only in the merge queue, on the host's runner, read-only and without secrets.
+// queue-build.yml is the build queue.yml calls at main, the workflow the
+// `public` runner group admits for this repository. Only that call runs it, and it builds
+// only in the merge queue, on a `public` runner, read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
 assert.deepEqual(Object.keys(build.jobs), ["build"]);
 assert.equal(build.jobs.build.name, "CI");
-assert.equal(build.jobs.build.if, "github.event_name == 'merge_group'");
-assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "moq-queue"]);
+assert.equal(build.jobs.build.if, "github.repository == 'moq-dev/moq' && github.event_name == 'merge_group'");
+assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "public"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
 // A hung build must report before the queue's timeout: 90 minutes on main, 240 on
 // release, whose group runs every module and the API diff.
@@ -185,14 +177,14 @@ try {
 		return git("rev-parse", "HEAD");
 	};
 	git("init", "-q", "-b", "release");
-	const base = commit("release", "api");
+	const base = commit("release", "breaking");
 	git("checkout", "-q", "-b", "main");
-	const mainApi = commit("main api", "api");
+	const mainBreaking = commit("main breaking", "breaking");
 	git("checkout", "-q", "-b", "additive", base);
 	const mainAdditive = commit("main additive", "additive");
 	git("checkout", "-q", "-b", "backport", base);
-	const backport = commit("backport", "api");
-	git("update-ref", "refs/remotes/origin/main", mainApi);
+	const backport = commit("backport", "breaking");
+	git("update-ref", "refs/remotes/origin/main", mainBreaking);
 	git("branch", "-f", "main", mainAdditive);
 	const bin = join(apiRepo, ".bin");
 	Bun.spawnSync(["mkdir", bin]);
@@ -210,12 +202,12 @@ try {
 		return run.stdout.toString().trim();
 	};
 	const merge = (head: string) => () => git("merge", "-q", "--no-ff", "-m", "merge", head);
-	assert.equal(diff(merge(mainApi)), "api-diff", "a cut in the API phase only reports");
+	assert.equal(diff(merge(mainBreaking)), "api-diff", "a cut in the breaking phase only reports");
 	git("update-ref", "refs/remotes/origin/main", mainAdditive);
 	assert.equal(diff(merge(mainAdditive)), "api-diff --deny", "a cut in the additive phase denies");
 	assert.equal(diff(merge(backport)), "api-diff --deny", "a backport denies");
 	assert.equal(
-		diff(() => git("cherry-pick", mainApi)),
+		diff(() => git("cherry-pick", mainBreaking)),
 		"api-diff --deny",
 		"a single-parent group, even of main's change, denies",
 	);
@@ -246,27 +238,32 @@ for (const file of files) {
 
 const dependabot = await workflow("dependabot");
 const request = dependabot.jobs["request-landing"];
-const enqueue = request.steps.find((step: { name?: string }) => step.name === "Request checked landing");
+const classifyIndex = request.steps.findIndex((step: { id?: string }) => step.id === "classify");
+const tokenIndex = request.steps.findIndex((step: { name?: string }) => step.name === "Generate moq-bot token");
+const enqueueIndex = request.steps.findIndex((step: { name?: string }) => step.name === "Request checked landing");
+assert.ok(classifyIndex >= 0 && tokenIndex > classifyIndex && enqueueIndex > tokenIndex);
+const tokenStep = request.steps[tokenIndex];
+const enqueue = request.steps[enqueueIndex];
+assert.equal(tokenStep.if, "steps.classify.outputs.request_landing == 'true'");
+assert.equal(tokenStep.with["permission-workflows"], undefined, "moq-bot must not hold workflows permission");
+assert.equal(enqueue.if, "steps.classify.outputs.request_landing == 'true'");
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 assert.equal(enqueue.env.PR_HEAD, "${{ github.event.pull_request.head.sha }}");
 assert.ok(enqueue.run.includes('quest merge "$PR_URL" --land "$PR_HEAD"'));
 // Requesting a landing only enqueues the pinned head; the queue and its watcher do the rest.
 assert.ok(!enqueue.run.includes("quest land"), "Dependabot must not run the land daemons' commands");
 assert.ok(!JSON.stringify(request).includes("gh pr merge"));
+for (const checkout of request.steps.filter((step: { uses?: string }) => step.uses?.startsWith("actions/checkout@"))) {
+	assert.equal(checkout.with?.ref, "main", "Dependabot must only check out main");
+}
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
-assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "scope", "windows"]);
-// The selector runs before any toolchain, through the same query as the merge queue.
-assert.equal(platform.jobs.scope.steps.at(-1).run, 'just ci-select-platform --all >> "$GITHUB_OUTPUT"');
-for (const job of [platform.jobs.macos, platform.jobs.windows]) {
-	assert.equal(condition(job.if, "schedule", false), false);
-	assert.equal(condition(job.if, "schedule", true), true);
-}
+assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
 // Nightly covers what the merge queue skips.
-for (const name of ["x11", "android", "cpp", "audio-quality", "oss-scanner", "runner-vm", "features"]) {
+for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "features"]) {
 	assert.ok(
 		Object.values(nightly.jobs).some(
 			(job) => (job as { uses?: string }).uses === `./.github/workflows/${name}.yml`,
@@ -275,14 +272,12 @@ for (const name of ["x11", "android", "cpp", "audio-quality", "oss-scanner", "ru
 	);
 }
 // The Kotlin wrapper stages inside release-shared-ffi's Kotlin package job.
-for (const job of ["release-swift-lib", "release-shared-ffi", "release-dart", "release-js"]) {
+for (const job of ["release-swift-lib", "release-shared-ffi", "release-js"]) {
 	assert.ok(nightly.jobs[job], `nightly must dry-run ${job}`);
 }
 
-assert.deepEqual((await workflow("obs")).on.push.branches, ["release"]);
-
-// Release Dart FFI only runs nightly and on tags, so it packages every platform.
-const targets = JSON.parse(dart.jobs.ffi.with.targets);
+// Release FFI only runs nightly and on tags, so it builds every platform.
+const targets = JSON.parse(sharedFfi.jobs.native.with.targets);
 assert.ok(targets.some((target: string) => target.includes("-apple-")));
 assert.ok(targets.some((target: string) => target.includes("-windows-")));
 

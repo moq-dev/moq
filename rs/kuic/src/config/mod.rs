@@ -17,12 +17,19 @@ pub enum ConfigError {
 	/// The idle timeout is under a millisecond, or does not fit a QUIC varint in milliseconds
 	#[error("idle timeout out of range")]
 	IdleTimeout,
-	/// An MTU is outside 1200 to 65527 bytes, or MTU discovery's minimum change is zero
-	#[error("mtu out of range")]
-	Mtu,
 	/// The maximum UDP payload size is outside 1200 to 65527 bytes
 	#[error("max UDP payload size out of range")]
 	MaxUdpPayloadSize,
+	/// A path limit is set where multipath cannot run ([RFC 10069] section 2): the endpoint issues
+	/// empty connection IDs, its TLS provider cannot protect packets per path, or a client also
+	/// asks for receive timestamps, which its ClientHello would send before it knows whether the
+	/// server takes multipath
+	///
+	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
+	#[error(
+		"multipath needs non-empty connection IDs, a TLS provider with per-path packet protection, and on a client no receive timestamps"
+	)]
+	Multipath,
 	/// The crypto provider lacks a cipher suite the endpoint needs
 	#[error("the crypto provider lacks {0:?}")]
 	MissingSuite(rustls::CipherSuite),

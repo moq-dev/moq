@@ -6,42 +6,21 @@ use std::collections::BTreeMap;
 
 use bytes::{Buf, Bytes, BytesMut};
 
-/// A bit reader over an H.264 or H.265 parameter set or SEI NAL unit's RBSP: the bytes after its
-/// `header`-byte NAL header, with emulation prevention removed as they are read.
+/// The RBSP of an H.264 or H.265 parameter set or SEI NAL unit: the bytes after its
+/// `header`-byte NAL header with emulation prevention removed, up to any byte sequence 7.4.1
+/// forbids, so a reader still reaches the syntax before the damage, such as a parameter set's id.
 ///
 /// These NAL units end in `rbsp_trailing_bits`, so a trailing zero byte is Annex B's
 /// `trailing_zero_8bits` left behind by the splitter, and is dropped.
-pub(crate) fn rbsp(nal: &[u8], header: usize) -> kodecs_h264::BitReader<'_> {
-	kodecs_h264::BitReader::ebsp(payload(nal, header))
+pub(crate) fn rbsp_prefix(nal: &[u8], header: usize) -> Vec<u8> {
+	kodecs_h264::unescape_prefix(payload(nal, header)).0
 }
 
-/// The RBSP bytes of an H.264 or H.265 parameter set or SEI NAL unit, as [`rbsp`] reads them.
-/// `None` when the payload holds a byte sequence emulation prevention forbids.
-pub(crate) fn rbsp_bytes(nal: &[u8], header: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-	let payload = payload(nal, header);
-	escaped(payload).then(|| kodecs_h264::unescape(payload))
-}
-
-/// True if `payload` holds none of the sequences 7.4.1 keeps out of a NAL unit: `00 00 00` to
-/// `00 00 02`, or an emulation prevention byte (`00 00 03`) followed by `04` or more.
-/// [`kodecs_h264::unescape`] strips emulation prevention bytes without checking.
-fn escaped(payload: &[u8]) -> bool {
-	let mut zeros = 0;
-	for (i, &byte) in payload.iter().enumerate() {
-		if zeros >= 2 {
-			match byte {
-				0x00..=0x02 => return false,
-				0x03 if payload.get(i + 1).is_some_and(|&next| next > 0x03) => return false,
-				0x03 => {
-					zeros = 0;
-					continue;
-				}
-				_ => {}
-			}
-		}
-		zeros = if byte == 0 { zeros + 1 } else { 0 };
-	}
-	true
+/// The whole RBSP of an H.264 or H.265 parameter set or SEI NAL unit, as [`rbsp_prefix`] reads
+/// it. `None` when the payload holds a byte sequence emulation prevention forbids.
+pub(crate) fn rbsp_bytes(nal: &[u8], header: usize) -> Option<Vec<u8>> {
+	// The caller already holds the whole unit, so its size needs no budget here.
+	kodecs_h264::unescape(payload(nal, header), usize::MAX).ok()
 }
 
 /// The `(payloadType, payload)` of each message in an H.264 or H.265 SEI RBSP, which share the
@@ -83,7 +62,7 @@ fn payload(nal: &[u8], header: usize) -> &[u8] {
 }
 
 /// The four-byte Annex B start code preceding a NAL unit.
-pub const START_CODE: Bytes = Bytes::from_static(&[0, 0, 0, 1]);
+pub(crate) const START_CODE: Bytes = Bytes::from_static(&[0, 0, 0, 1]);
 
 /// Annex B parsing errors.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -239,11 +218,19 @@ pub(crate) type ParameterSets = BTreeMap<(u8, u32), Bytes>;
 /// Adopt the parameter sets of one type that an access unit or init defined: each layer it
 /// defined any for replaces that layer's retained sets, dropping ids the new configuration no
 /// longer uses, while every other layer keeps its own. An empty `sets` changes nothing.
-pub(crate) fn adopt_parameter_sets(retained: &mut ParameterSets, mut sets: ParameterSets) {
+///
+/// Returns whether the retained sets changed. Only the replaced layers are compared, so this
+/// reads no more bytes than `sets` holds.
+pub(crate) fn adopt_parameter_sets(retained: &mut ParameterSets, mut sets: ParameterSets) -> bool {
 	let defined = layers(&sets);
+	let changed = retained
+		.iter()
+		.filter(|&(&(layer, _), _)| defined & 1 << layer != 0)
+		.ne(sets.iter());
 	retained.retain(|&(layer, _), _| defined & 1 << layer == 0);
 	// Appending to an emptied map moves `sets` in rather than inserting each set.
 	retained.append(&mut sets);
+	changed
 }
 
 /// The layers `sets` holds any for, as a bitmask: `nuh_layer_id` has six bits.
@@ -290,12 +277,16 @@ impl InBandCodec {
 				crate::codec::h265::layer_id(nal).ok_or(Error::ParameterSetId(nal_type))?,
 			),
 		};
-		let r = &mut rbsp(nal, header);
+		let rbsp = rbsp_prefix(nal, header);
+		let r = &mut kodecs_h264::BitReader::new(&rbsp).map_err(|_| Error::ParameterSetId(nal_type))?;
+		// Each id stays within its syntax range, so a stream can't grow the map past what the
+		// codec defines.
 		let id = match (self, nal_type) {
 			// seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
-			(Self::H264, 7) => r.skip_bits(24).and_then(|()| r.read_ue()),
+			(Self::H264, 7) => r.skip_bits(24).and_then(|()| r.read_ue_max(31)),
 			// pic_parameter_set_id opens a PPS in both codecs.
-			(Self::H264, 8) | (Self::H265, 34) => r.read_ue(),
+			(Self::H264, 8) => r.read_ue_max(255),
+			(Self::H265, 34) => r.read_ue_max(63),
 			(Self::H265, 32) => r.read_bits(4),
 			(Self::H265, 33) => crate::codec::h265::sps_id(r, layer),
 			_ => return Err(Error::ParameterSetId(nal_type)),
@@ -308,8 +299,8 @@ impl InBandCodec {
 	/// Annex-B init defines. A type the init omits keeps its retained sets.
 	///
 	/// Each init replaces the last one's sets rather than accumulating onto them, as a keyframe's
-	/// inline sets do in [`reconcile_keyframe_params`].
-	pub(crate) fn adopt_init(self, data: &[u8], retained: &mut [&mut ParameterSets]) -> Result<()> {
+	/// inline sets do in [`reconcile_keyframe_params`]. Returns whether the retained sets changed.
+	pub(crate) fn adopt_init(self, data: &[u8], retained: &mut [&mut ParameterSets]) -> Result<bool> {
 		let types = self.parameter_sets();
 		debug_assert_eq!(types.len(), retained.len());
 		let mut sets = vec![ParameterSets::new(); types.len()];
@@ -322,10 +313,11 @@ impl InBandCodec {
 				self.insert_parameter_set(&mut sets[index], &nal)?;
 			}
 		}
+		let mut changed = false;
 		for (retained, set) in retained.iter_mut().zip(sets) {
-			adopt_parameter_sets(retained, set);
+			changed |= adopt_parameter_sets(retained, set);
 		}
-		Ok(())
+		Ok(changed)
 	}
 
 	fn delimiter(self) -> u8 {
@@ -454,21 +446,22 @@ fn length_prefix(out: &mut BytesMut, nal: &[u8]) -> Result<()> {
 ///   and each after those it references.
 ///
 /// `seen` is this AU's inline NALs (already appended to `chunks`); `retained` is
-/// the cross-GOP set re-injected on bare keyframes.
+/// the cross-GOP set re-injected on bare keyframes. Returns whether the retained sets changed.
 pub(crate) fn reconcile_keyframe_params(
 	codec: InBandCodec,
 	chunks: &mut BytesMut,
 	retained: &mut [&mut ParameterSets],
 	seen: &mut [&mut ParameterSets],
-) -> Result<()> {
+) -> Result<bool> {
 	let mut missing = false;
+	let mut changed = false;
 	for (retained, seen) in retained.iter_mut().zip(seen.iter_mut()) {
 		missing |= layers(retained) & !layers(seen) != 0;
-		adopt_parameter_sets(retained, std::mem::take(*seen));
+		changed |= adopt_parameter_sets(retained, std::mem::take(*seen));
 		seen.clone_from(retained);
 	}
 	if !missing {
-		return Ok(());
+		return Ok(changed);
 	}
 
 	let block = build_prefix(retained.iter().flat_map(|sets| sets.values()));
@@ -492,7 +485,7 @@ pub(crate) fn reconcile_keyframe_params(
 	if !injected {
 		chunks.extend_from_slice(&block);
 	}
-	Ok(())
+	Ok(changed)
 }
 
 /// Every NAL in a complete Annex-B buffer, including the final one that no start code terminates.
@@ -557,20 +550,8 @@ impl<'a, T: Buf + AsRef<[u8]> + 'a> Iterator for NalIterator<'a, T> {
 	}
 }
 
-/// Rewrite a length-prefixed NALU buffer (avc1/hvc1 sample, each NAL preceded
-/// by a `length_size`-byte big-endian length) into Annex-B by replacing every
-/// length prefix with a 4-byte start code. This is the inverse of the
-/// length-prefixing done by [`crate::codec::h264::Avc1`] / [`crate::codec::h265::Hvc1`].
-pub fn length_prefixed_to_annexb(data: &[u8], length_size: usize, out: &mut Vec<u8>) -> Result<()> {
-	for nal in length_prefixed_nals(data, length_size)? {
-		out.extend_from_slice(&START_CODE);
-		out.extend_from_slice(nal?);
-	}
-	Ok(())
-}
-
 /// Return the leading start code size, or `None` if more bytes are needed.
-pub fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
+pub(crate) fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
 	if b.len() < 3 {
 		return Ok(None);
 	}
@@ -607,26 +588,23 @@ pub fn find_start_code(b: &[u8]) -> Option<(usize, usize)> {
 mod tests {
 	use super::*;
 
-	/// `escaped` accepts exactly the payloads kodecs-h264's checked reader reads to the end, over
-	/// every payload of up to six bytes drawn from the values emulation prevention cares about.
+	/// A payload holding a sequence 7.4.1 forbids has no RBSP, while the id reader still reads
+	/// the bytes before it.
 	#[test]
-	fn escaped_matches_the_checked_reader() {
-		let alphabet = [0x00, 0x01, 0x02, 0x03, 0x04];
-		for len in 0..=6u32 {
-			for mut index in 0..alphabet.len().pow(len) {
-				let payload: Vec<u8> = (0..len)
-					.map(|_| {
-						let byte = alphabet[index % alphabet.len()];
-						index /= alphabet.len();
-						byte
-					})
-					.collect();
-				let rbsp = kodecs_h264::unescape(&payload);
-				let mut r = kodecs_h264::BitReader::ebsp(&payload);
-				let read = rbsp.iter().all(|&byte| r.read_bits::<u8>(8) == Ok(byte));
-				assert_eq!(escaped(&payload), read, "{payload:02x?}");
-			}
+	fn forbidden_sequences_have_no_rbsp() {
+		for payload in [
+			[0x00, 0x00, 0x00, 0x01],
+			[0x00, 0x00, 0x02, 0x01],
+			[0x00, 0x00, 0x03, 0x04],
+		] {
+			let nal = [&[0x06, 0x80][..], &payload].concat();
+			assert_eq!(rbsp_bytes(&nal, 1), None, "{payload:02x?}");
+			assert_eq!(rbsp_prefix(&nal, 1)[0], 0x80, "{payload:02x?}");
 		}
+		assert_eq!(
+			rbsp_bytes(&[0x06, 0x00, 0x00, 0x03, 0x01], 1),
+			Some(vec![0x00, 0x00, 0x01])
+		);
 	}
 
 	// Tests for from_length_prefixed - converts avc1/hvc1 to Annex-B,
@@ -710,6 +688,23 @@ mod tests {
 		}
 	}
 
+	/// An id past its syntax range is refused rather than stored, so a stream can't grow the map.
+	#[test]
+	fn parameter_set_ids_stay_in_range() {
+		let mut sets = ParameterSets::new();
+		// pic_parameter_set_id 255, the largest, then 256.
+		InBandCodec::H264
+			.insert_parameter_set(&mut sets, &Bytes::from_static(&[0x68, 0x00, 0x80, 0x40]))
+			.unwrap();
+		assert!(sets.contains_key(&(0, 255)));
+		assert!(
+			InBandCodec::H264
+				.insert_parameter_set(&mut sets, &Bytes::from_static(&[0x68, 0x00, 0x80, 0xc0]))
+				.is_err()
+		);
+		assert_eq!(sets.len(), 1);
+	}
+
 	#[test]
 	fn from_length_prefixed_distinguishes_codec_headers() {
 		// H.265 TSA_N with nuh_layer_id 32 has the same first byte as an H.264 AUD.
@@ -718,23 +713,6 @@ mod tests {
 		let mut expected = prefix.to_vec();
 		expected.extend_from_slice(&[0, 0, 0, 1, 0x09, 1, 0x80]);
 		assert_eq!(from_length_prefixed(payload, 4, Some(&prefix)).unwrap(), expected);
-	}
-
-	#[test]
-	fn length_prefixed_to_annexb_rewrites_prefixes() {
-		// Two 4-byte-length-prefixed NALs -> two start-code-delimited NALs.
-		let input = [0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 3, 0x68, 0xce, 0x3c];
-		let mut out = Vec::new();
-		length_prefixed_to_annexb(&input, 4, &mut out).unwrap();
-		assert_eq!(out, vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0x3c]);
-	}
-
-	#[test]
-	fn length_prefixed_to_annexb_rejects_truncated() {
-		// Declared length (5) overruns the buffer.
-		let input = [0, 0, 0, 5, 0x67];
-		let mut out = Vec::new();
-		assert!(length_prefixed_to_annexb(&input, 4, &mut out).is_err());
 	}
 
 	// Tests for after_start_code - validates and measures start code at buffer beginning

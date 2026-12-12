@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { FrameTooLarge, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
-import { encodable } from "./flate/group.ts";
+import { Encoder } from "./flate/encoder.ts";
 import { Producer } from "./group.ts";
+import { timestampObjectId } from "./ietf/object.ts";
 import { hooks, type Replacement } from "./internal.ts";
-import { textFrame } from "./mock.ts";
+import { frameText, manual, textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, Producer as TrackProducer } from "./track.ts";
 
@@ -104,130 +104,178 @@ test("timed Object IDs follow the held frames from frame 0", () => {
 	resumed.finish();
 });
 
-test("a frame read late keeps the instant it landed, plain, compressed, or resumed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const plain = new Producer(0n);
-		const compressed = new Producer(0n);
-		// Frame 0 lands before compression binds, so the restored copy must carry its stamp too.
-		compressed.writeFrame(textFrame("a"));
-		hooks.bindGroupCompression(compressed, true);
-		const first = clock.now();
-		plain.writeFrame(textFrame("a"));
-		clock.jump(Duration.millis(10));
-		const second = clock.now();
-		plain.writeFrame(textFrame("b"));
-		compressed.writeFrame(textFrame("b"));
-		clock.jump(Duration.millis(1000));
-
-		const reader = plain.consume();
-		expect(reader.tryReadFrame()?.created).toEqual(first);
-		expect((await reader.readFrameIndex())?.created).toEqual(second);
-		const stored = compressed.consume();
-		expect((await hooks.readGroupFrame(stored, true))?.frame.created).toEqual(first);
-		expect((await stored.readFrame())?.created).toEqual(second);
-
-		// A frame written in with a stamp of its own still gets this node's.
-		const forwarded = new Producer(0n);
-		forwarded.writeFrame({
-			payload: new Uint8Array([1]),
-			created: first,
-			timestamp: Timestamp.unscaled(forwarded.start),
-		});
-		expect(forwarded.consume().tryReadFrame()?.created).toEqual(clock.now());
-
-		// A resumed read takes the stamp the replacement copy holds, not when it was adopted.
-		const failing = new Producer(0n);
-		const resumed = failing.mirror();
-		const replacement = new Producer(0n);
-		replacement.writeFrame(textFrame("a"));
-		const landed = clock.now();
-		replacement.writeFrame(textFrame("b"));
-		hooks.recoverGroup(resumed, {
-			changed: new Signal(0),
-			wants: (cause) => cause.kind === "failed",
-			replace: async () => ({
-				group: replacement.mirror(),
-				expiry: { expired: () => false, changed: [] },
-				adopt: () => {},
-				discard: () => {},
-			}),
-		});
-		failing.writeFrame(textFrame("a"));
-		await resumed.readFrame();
-		clock.jump(Duration.millis(1000));
-		hooks.abortGroup(failing, new Error("copy failed"));
-		expect((await resumed.readFrame())?.created).toEqual(landed);
-
-		for (const producer of [plain, compressed, forwarded, replacement]) producer.finish();
-	} finally {
-		installed.close();
+// A join's Largest Object resumes the moq-timestamp derivation from the last frame it reached, and
+// always agrees with deriving every ID from frame 0: across ties, skipped ticks, streamed frames,
+// queries that skip several writes, and queries below the last one answered. Mirrors the Rust
+// `the_last_timed_id_matches_a_fresh_derivation`.
+test("the last timed Object ID matches a fresh derivation", () => {
+	const start = 1000n;
+	const track = authoredInfo({ timescale: Timescale.MILLI });
+	const producer = new Producer(start);
+	hooks.bindGroupTimed(producer, track);
+	const reader = producer.consume();
+	const written: bigint[] = [];
+	const fresh = (index: number) => {
+		let id: bigint | undefined;
+		for (const dts of written.slice(0, index + 1)) id = timestampObjectId(start, id, dts).id;
+		return id;
+	};
+	let seed = 0x9e3779b9;
+	let time = start;
+	for (let step = 0; step < 200; step++) {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		if (step > 0) time += [0n, 0n, 1n, 33n][seed % 4] ?? 0n;
+		written.push(time);
+		const timestamp = Timestamp.fromMillis(Number(time));
+		if (step % 7 === 3) {
+			const frame = producer.createFrame({ size: 1, timestamp });
+			frame.write(new Uint8Array([1]));
+			frame.finish();
+		} else producer.writeFrame({ payload: new Uint8Array([1]), timestamp });
+		if (seed % 3 !== 0) expect(hooks.groupLastTimedId(producer, Timescale.MILLI)).toBe(fresh(step));
+		if (seed % 5 === 0) {
+			const earlier = seed % (step + 1);
+			expect(hooks.groupTimedId(reader, earlier, Timescale.MILLI)).toBe(fresh(earlier));
+		}
 	}
+	expect(hooks.groupLastTimedId(producer, Timescale.MILLI)).toBe(fresh(written.length - 1));
+	expect(fresh(written.length - 1)).toBeGreaterThan(BigInt(written.length));
+	reader.close();
+	producer.finish();
+});
+
+// A join reads the cached group's moq-timestamp Object ID from the group itself, never replaying it
+// into a mirror, and agrees with what a mirror of it derives.
+test("a join reads the cached timed Object ID without mirroring the group", () => {
+	const producer = new TrackProducer("timed", { timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
+	const subscriber = producer.subscribe({ ranges: [{}] });
+	const group = hooks.createEmpty(producer, 1000n);
+	const ids: (bigint | undefined)[] = [];
+	for (const [index, ms] of [1000, 1033, 1033, 1100].entries()) {
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		const direct = hooks.cachedTimedId(subscriber, 1000n, index, Timescale.MILLI);
+		const mirrored = hooks.cachedGroup(subscriber, 1000n);
+		if (!mirrored) throw new Error("the group is not cached");
+		expect(direct).toBe(hooks.groupTimedId(mirrored, index, Timescale.MILLI));
+		mirrored.close();
+		ids.push(direct);
+	}
+	expect(ids).toEqual([0n, 33n, 34n, 100n]);
+	group.finish();
+	subscriber.close();
+	producer.close();
+});
+
+test("a frame read late keeps the instant it landed, plain, compressed, or resumed", async () => {
+	using clock = manual();
+	const plain = new Producer(0n);
+	const compressed = new Producer(0n);
+	// Frame 0 lands before compression binds, so the restored copy must carry its stamp too.
+	compressed.writeFrame(textFrame("a"));
+	hooks.bindGroupCompression(compressed, true);
+	const first = clock.now();
+	plain.writeFrame(textFrame("a"));
+	clock.jump(Duration.millis(10));
+	const second = clock.now();
+	plain.writeFrame(textFrame("b"));
+	compressed.writeFrame(textFrame("b"));
+	clock.jump(Duration.millis(1000));
+
+	const reader = plain.consume();
+	expect(reader.tryReadFrame()?.created).toEqual(first);
+	expect((await reader.readFrameIndex())?.created).toEqual(second);
+	const stored = compressed.consume();
+	expect((await hooks.readGroupFrame(stored, true))?.frame.created).toEqual(first);
+	expect((await stored.readFrame())?.created).toEqual(second);
+
+	// A frame written in with a stamp of its own still gets this node's.
+	const forwarded = new Producer(0n);
+	forwarded.writeFrame({
+		payload: new Uint8Array([1]),
+		created: first,
+		timestamp: Timestamp.unscaled(forwarded.start),
+	});
+	expect(forwarded.consume().tryReadFrame()?.created).toEqual(clock.now());
+
+	// A resumed read takes the stamp the replacement copy holds, not when it was adopted.
+	const failing = new Producer(0n);
+	const resumed = failing.mirror();
+	const replacement = new Producer(0n);
+	replacement.writeFrame(textFrame("a"));
+	const landed = clock.now();
+	replacement.writeFrame(textFrame("b"));
+	hooks.recoverGroup(resumed, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "failed",
+		replace: async () => ({
+			group: replacement.mirror(),
+			expiry: { expired: () => false, changed: [] },
+			adopt: () => {},
+			discard: () => {},
+		}),
+	});
+	failing.writeFrame(textFrame("a"));
+	await resumed.readFrame();
+	clock.jump(Duration.millis(1000));
+	hooks.abortGroup(failing, new Error("copy failed"));
+	expect((await resumed.readFrame())?.created).toEqual(landed);
+
+	for (const producer of [plain, compressed, forwarded, replacement]) producer.finish();
 });
 
 test("a group read late keeps the instant it joined, alone, on a track, or resumed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const created = clock.now();
-		const alone = new Producer(0n);
-		const track = new TrackProducer("test");
-		const subscriber = track.subscribe();
-		const live = hooks.createEmpty(track, 0n);
-		live.writeFrame(textFrame("a"));
-		clock.jump(Duration.millis(1000));
+	using clock = manual();
+	const created = clock.now();
+	const alone = new Producer(0n);
+	const track = new TrackProducer("test", { timescale: Timescale.MILLI });
+	const subscriber = track.subscribe();
+	const live = hooks.createEmpty(track, 0n);
+	live.writeFrame(textFrame("a"));
+	clock.jump(Duration.millis(1000));
 
-		expect(alone.consume().created).toEqual(created);
-		expect((await subscriber.recvGroup())?.created).toEqual(created);
+	expect(alone.consume().created).toEqual(created);
+	expect((await subscriber.recvGroup())?.created).toEqual(created);
 
-		// A resumed read keeps the original group's arrival, not the replacement copy's.
-		const original = clock.now();
-		const failing = new Producer(0n);
-		const resumed = failing.mirror();
-		clock.jump(Duration.millis(1000));
-		const replacement = new Producer(0n);
-		replacement.writeFrame(textFrame("a"));
-		replacement.writeFrame(textFrame("b"));
-		hooks.recoverGroup(resumed, {
-			changed: new Signal(0),
-			wants: (cause) => cause.kind === "failed",
-			replace: async () => ({
-				group: replacement.mirror(),
-				expiry: { expired: () => false, changed: [] },
-				adopt: () => {},
-				discard: () => {},
-			}),
-		});
-		failing.writeFrame(textFrame("a"));
-		await resumed.readFrame();
-		hooks.abortGroup(failing, new Error("copy failed"));
-		expect((await resumed.readFrame())?.payload).toEqual(textFrame("b").payload);
-		expect(resumed.created).toEqual(original);
+	// A resumed read keeps the original group's arrival, not the replacement copy's.
+	const original = clock.now();
+	const failing = new Producer(0n);
+	const resumed = failing.mirror();
+	clock.jump(Duration.millis(1000));
+	const replacement = new Producer(0n);
+	replacement.writeFrame(textFrame("a"));
+	replacement.writeFrame(textFrame("b"));
+	hooks.recoverGroup(resumed, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "failed",
+		replace: async () => ({
+			group: replacement.mirror(),
+			expiry: { expired: () => false, changed: [] },
+			adopt: () => {},
+			discard: () => {},
+		}),
+	});
+	failing.writeFrame(textFrame("a"));
+	await resumed.readFrame();
+	hooks.abortGroup(failing, new Error("copy failed"));
+	expect((await resumed.readFrame())?.payload).toEqual(textFrame("b").payload);
+	expect(resumed.created).toEqual(original);
 
-		for (const producer of [alone, live, replacement]) producer.finish();
-		subscriber.close();
-		track.close();
-	} finally {
-		installed.close();
-	}
+	for (const producer of [alone, live, replacement]) producer.finish();
+	subscriber.close();
+	track.close();
 });
 
 test("zero group PTS keeps its scale and scale-less groups stay unstamped", () => {
-	const installed = new Manual().install();
-	try {
-		for (const timestamp of [Timestamp.unscaled(0n), Timestamp.fromMicros(0)]) {
-			const producer = new Producer(0n);
-			const consumer = producer.consume();
-			expect(hooks.groupLatest(consumer)).toBeUndefined();
-			producer.writeFrame({ payload: new Uint8Array(), timestamp });
-			// A group key is no presentation time.
-			expect(hooks.groupLatest(consumer)).toBe(timestamp.scale === undefined ? undefined : timestamp);
-			consumer.close();
-			producer.finish();
-		}
-	} finally {
-		installed.close();
+	using _clock = manual();
+	for (const timestamp of [Timestamp.unscaled(0n), Timestamp.fromMicros(0)]) {
+		const producer = new Producer(0n);
+		const consumer = producer.consume();
+		expect(hooks.groupLatest(consumer)).toBeUndefined();
+		producer.writeFrame({ payload: new Uint8Array(), timestamp });
+		// A group key is no presentation time.
+		expect(hooks.groupLatest(consumer)).toBe(timestamp.scale === undefined ? undefined : timestamp);
+		consumer.close();
+		producer.finish();
 	}
 });
 
@@ -497,7 +545,7 @@ test("readable waits past replayed frames after adopting an open replacement", a
 		},
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	replacement.writeFrame(textFrame("zero"));
 	route.set(true);
 
@@ -538,7 +586,7 @@ test("done ignores replayed frames an adopted copy buffers", async () => {
 		}),
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	route.set(true);
 
 	const readable = consumer.readable();
@@ -560,62 +608,58 @@ test("buffered frames are still readable after the group closes", async () => {
 	producer.finish();
 
 	// Closing doesn't discard buffered frames; the blocking reader drains them before ending.
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	expect(await consumer.readFrame()).toBeUndefined();
 });
 
-test("a plain frame has no size cap, while a compressed one keeps its whole-frame guard", () => {
+test("a frame written whole has no size cap, compressed or not", async () => {
+	// One byte over the receive limit is sufficient to distinguish local writes.
+	const size = 32 * 1024 * 1024 + 1;
+	const payload = new Uint8Array(size);
 	const producer = new Producer(0n);
 	producer.writeFrame({
-		payload: new Uint8Array(32 * 1024 * 1024 + 1),
+		payload,
 		timestamp: Timestamp.unscaled(producer.start),
 	});
 	expect(hooks.groupFrameCount(producer)).toBe(1);
 	producer.finish();
 
+	// A compressed frame is the writer's own buffer too, encoded whole however large.
 	const compressed = new Producer(1n);
 	hooks.bindGroupCompression(compressed, true);
-	expect(() =>
-		compressed.writeFrame({
-			payload: new Uint8Array(32 * 1024 * 1024 + 1),
-			timestamp: Timestamp.unscaled(compressed.start),
-		}),
-	).toThrow(FrameTooLarge);
-	expect(() =>
-		compressed.createFrame({ size: 32 * 1024 * 1024 + 1, timestamp: Timestamp.unscaled(compressed.start) }),
-	).toThrow(FrameTooLarge);
-	expect(hooks.groupFrameCount(compressed)).toBe(0);
+	const reader = compressed.consume();
+	// Each read before the next write, which sheds the frame before it from the full tail.
+	compressed.writeFrame({ payload, timestamp: Timestamp.unscaled(compressed.start) });
+	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
+	const streamed = compressed.createFrame({ size, timestamp: Timestamp.unscaled(compressed.start) });
+	streamed.write(payload);
+	streamed.finish();
+	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
+	expect(hooks.groupFrameCount(compressed)).toBe(2);
 	compressed.finish();
+
+	// So is a frame written before the track chose compression.
+	const early = new Producer(2n);
+	early.writeFrame({ payload, timestamp: Timestamp.unscaled(early.start) });
+	hooks.bindGroupCompression(early, true);
+	expect(hooks.groupFrameCount(early)).toBe(1);
+	early.finish();
 });
 
-// The bound's soundness for incompressible input lives in flate/codec.test.ts; deflating 32 MiB of
-// noise here would cost seconds under load.
-test("a compressed frame is refused unless its worst-case slice fits a peer's frame cap", async () => {
+test("a received slice is capped by the plain size it declares", () => {
 	const MAX = 32 * 1024 * 1024;
-	let largest = MAX;
-	while (!encodable(largest)) largest--;
-	const compressed = new Producer(0n);
-	hooks.bindGroupCompression(compressed, true);
-	const reader = compressed.consume();
-	// Refused by size alone, even though zeros would compress far below the cap.
-	expect(() =>
-		compressed.writeFrame({
-			payload: new Uint8Array(largest + 1),
-			timestamp: Timestamp.unscaled(compressed.start),
-		}),
-	).toThrow(FrameTooLarge);
-	expect(() =>
-		compressed.createFrame({ size: largest + 1, timestamp: Timestamp.unscaled(compressed.start) }),
-	).toThrow(FrameTooLarge);
-	compressed.writeFrame({ payload: new Uint8Array(largest), timestamp: Timestamp.unscaled(compressed.start) });
-	const read = await hooks.readGroupFrame(reader, true);
-	expect(read?.frame.payload.byteLength).toBeLessThanOrEqual(MAX);
-	compressed.finish();
-
-	// A frame written before the track chose compression is held to the same cap.
-	const early = new Producer(1n);
-	early.writeFrame({ payload: new Uint8Array(largest + 1), timestamp: Timestamp.unscaled(early.start) });
-	expect(() => hooks.bindGroupCompression(early, true)).toThrow(FrameTooLarge);
+	const group = new Producer(0n);
+	hooks.bindGroupCompression(group, true);
+	const write = (size: number, inflated: number) =>
+		hooks.writeGroupFrame(
+			group,
+			{ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) },
+			inflated,
+		);
+	expect(() => write(10, MAX + 1)).toThrow(FrameTooLarge);
+	expect(() => write(Encoder.bound(1000) + 1, 1000)).toThrow(FrameTooLarge);
+	expect(hooks.groupFrameCount(group)).toBe(0);
+	group.abort();
 });
 
 test("closing a reader ends a whole read of a stalled frame", async () => {
@@ -972,13 +1016,62 @@ test("a stalled group whose copy then fails asks again with the failure", async 
 	await expect(read).rejects.toBe(verdict);
 });
 
+test.each([false, true])("an open DEFLATE header wins a stalled read's race (replacement ready: %s)", async (ready) => {
+	const producer = new Producer(0n);
+	hooks.bindGroupCompression(producer, true);
+	const consumer = producer.mirror();
+	const payload = producer.mirror();
+	const alternate = new Producer(0n);
+	const replace = Promise.withResolvers<Replacement>();
+	let adopted = false;
+	let discarded = false;
+	const replacement = {
+		group: alternate.mirror(),
+		expiry: { expired: () => false, changed: [] },
+		adopt: () => {
+			adopted = true;
+		},
+		discard: () => {
+			discarded = true;
+		},
+	};
+	hooks.recoverGroup(consumer, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "stalled",
+		replace: () => replace.promise,
+	});
+	let size: number | undefined;
+	const read = hooks.readGroupFrame(consumer, true, 0, true).then((frame) => {
+		size = frame?.inflated;
+	});
+	let payloadReady = false;
+	const body = payload.readFrame().then((frame) => {
+		payloadReady = true;
+		return frame;
+	});
+	if (ready) replace.resolve(replacement);
+	const frame = producer.createFrame({ size: 1, timestamp: Timestamp.fromMillis(0) });
+	await yieldNow();
+	expect(size).toBe(1);
+	await read;
+	expect(payloadReady).toBe(false);
+	expect(adopted).toBe(false);
+	if (ready) expect(discarded).toBe(true);
+	frame.write(new Uint8Array([7]));
+	frame.finish().finish();
+	expect((await body)?.payload).toEqual(new Uint8Array([7]));
+	consumer.close();
+	if (!ready) replace.resolve(replacement);
+	alternate.finish();
+});
+
 test("a drained unfinished group fails with Old when its budget gives up", async () => {
 	const { producer, consumer } = pair(0n);
 	producer.writeFrame(textFrame("a"));
 	const expired = new Signal(false);
 	hooks.expireGroup(consumer, { expired: () => expired.peek(), changed: [expired] });
 
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	const pending = consumer.readFrame();
 	expired.set(true);
 

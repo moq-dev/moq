@@ -55,9 +55,10 @@ async fn setup(version: &str) -> Setup {
 	broadcast.announce().unwrap();
 
 	let subscriber = origin(2);
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let client_transport = client.clone();
 	let dial = crate::Client::new()
@@ -104,7 +105,7 @@ async fn a_subscription_keeps_both_ends_busy() {
 	for version in [
 		"moq-lite-04",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -156,7 +157,7 @@ async fn a_subscription_keeps_both_ends_busy() {
 /// moq-transport refuses a FETCH of the whole live group rather than waiting on it.
 #[kio::test]
 async fn a_fetch_keeps_both_ends_busy() {
-	for version in ["moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		let Setup {
 			pair,
 			track,
@@ -205,6 +206,54 @@ async fn a_fetch_keeps_both_ends_busy() {
 	}
 }
 
+/// A burst written before the session's sender runs, such as a keyframe split across
+/// datagrams, reaches the subscriber whole: only the transport drops datagrams.
+#[kio::test]
+async fn a_datagram_burst_crosses_the_session_whole() {
+	const BURST: u64 = 150;
+	const SIZE: usize = 1000;
+
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
+		let Setup {
+			pair: _pair,
+			track: _track,
+			remote,
+			broadcast,
+		} = setup(version).await;
+		let info = crate::datagram::Info::default().with_timescale(crate::Timescale::MICRO);
+		let mut producer = broadcast.broadcast().create_datagrams("burst", info).unwrap();
+		let mut consumer = remote.datagrams(producer.name()).unwrap();
+		consumer.set_priority(1);
+		kio::clock::timeout(TIMEOUT, async {
+			let mut priority = producer.priority();
+			while priority != Some(1) {
+				priority = kio::wait(|waiter| producer.poll_priority(waiter, priority)).await;
+			}
+		})
+		.await
+		.expect("the request never reached the publisher");
+		kio::clock::timeout(TIMEOUT, consumer.info())
+			.await
+			.expect("info timeout")
+			.expect("the publisher answered");
+
+		for micros in 0..BURST {
+			let timestamp = Timestamp::from_micros(micros).unwrap();
+			producer
+				.write(crate::datagram::Datagram::new(timestamp, vec![0; SIZE]))
+				.unwrap();
+		}
+		for micros in 0..BURST {
+			let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: datagram {micros} of the burst was lost"))
+				.unwrap()
+				.unwrap();
+			assert_eq!(datagram.timestamp.value(), micros, "{version}");
+		}
+	}
+}
+
 /// A track's end waits for the subscriber to read the datagrams queued with it, so a flood
 /// that keeps its receive queue full delays the end. Meanwhile the track keeps its stream, and
 /// the session stays busy, so the peer's stream credit bounds the ends a flood can leave queued.
@@ -212,7 +261,7 @@ async fn a_fetch_keeps_both_ends_busy() {
 async fn a_track_ended_under_a_datagram_flood_keeps_its_stream() {
 	use crate::transport::poll::Session as _;
 
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let Setup {
 			pair,
 			remote,

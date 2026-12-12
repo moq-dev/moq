@@ -1,11 +1,11 @@
-# [XS] Interop passes on main
+# Interop passes on main
 
 ## Goal
 
 The scheduled Interop workflow passes on `main`, so a red run means a new
 break. Interop has failed every scheduled run since 2026-10-22. Video, a
 release-check member since 2026-12-01, belongs to m0's
-[scheduled CI epic](/quest/m0/nightly/README.md).
+[scheduled CI epic](/quest/m3/ci/nightly/README.md).
 
 ## Waiting
 
@@ -25,7 +25,7 @@ release-check member since 2026-12-01, belongs to m0's
 
 Decided 2026-12-01 (maintainer, cross-repo release model): ✅ Interop is never a release gate; it is batch signal, and its alert stays open until it passes. This supersedes the 2026-11-29 decision below that the `0.22.0` cut waits for a green scheduled Interop run, and [cut](/quest/m3/release/cut.md) no longer requires this epic. Its Goal stands as signal: a red Interop run should still mean a new break.
 
-Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ moved from m0 to m3 with [test-flakes-5](/quest/m3/test-flakes-5/README.md), keeping its Goal as signal (rejected: keeping both in m0), since m0 holds what blocks a release and Interop blocks none.
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ moved from m0 to m3 with [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), keeping its Goal as signal (rejected: keeping both in m0), since m0 holds what blocks a release and Interop blocks none.
 
 Found 2026-11-19 by the Nightly triage of run
 [44562804083](https://github.com/moq-dev/moq/actions/runs/44562804083):
@@ -169,7 +169,7 @@ Three causes, plus one media flake:
   steps have, so a failing cell uploads its relay log and report.
 - Found validating that fix: one Chromium lite-06 cell left 4 subscriptions open, each holding
   group 39's stream after its first frame, though the relay had completed them. Most likely
-  Chromium lost the group's reset ([the Chromium reset fix](/quest/m4/browser-fixes/chromium-reset-before-accept.md)),
+  Chromium lost the group's reset (the upstream browser-fix quest was deleted 2026-12-07 because the workaround stays),
   and lite-06 has no drop to name the group. Recurred in scheduled run 46166329015; fixed in
   [moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864): a lite-06 group stream silent for
   the grace after the subscription's end is ended with an error, so the reader fetches it.
@@ -203,7 +203,7 @@ every fetch and fill (`NOT_SUPPORTED`, code 48) while three harnesses still aske
 
 [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954) (lite-05/06 keys by wire sequence)
 leaves these decisions as they are: it keeps FETCH refused on lite-05/06. No `finish * -> gst` cell
-failed ([the gst quest](/quest/m3/gst-finish-late-tail.md) has no new evidence), and
+failed ([the gst quest](/quest/0.22.0/gst-finish-late-tail.md) has no new evidence), and
 [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) and
 [moq-dev/moq#9952](https://github.com/moq-dev/moq/pull/9952) own only the Nightly's failures, none of
 these steps. [moq-dev/moq#9552](https://github.com/moq-dev/moq/pull/9552) edits this file's
@@ -227,7 +227,7 @@ and a triage of Interop runs
 [40344007093](https://github.com/moq-dev/moq/actions/runs/40344007093), and
 [40195571889](https://github.com/moq-dev/moq/actions/runs/40195571889):
 one child per distinct cause, each landing on its own, as the
-[Nightly epic](/quest/m0/nightly/README.md) does.
+[Nightly epic](/quest/m3/ci/nightly/README.md) does.
 
 Not failures: the `FAIL pinned round`, `timeout round`, `empty round`, and
 port-reservation lines are negative self-tests in
@@ -316,7 +316,7 @@ they were owned by the JS route port, which landed as
 
 - Datagram tracks: `datagram_tracks_javascript` times out in its first case
   (relay false, JS publishes false). It fails every time on main's content
-  (`just test datagram-tracks`), not under load.
+  (`just test js-peers`), not under load.
 - Media output and lifecycle: chromium's `replacement` case crashes both
   moq-lite-07-wip pages with `page crashed`. It fails every time on main's
   content (`just test media --media-cases replacement`), though it passed on an

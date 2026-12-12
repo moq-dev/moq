@@ -35,9 +35,9 @@ in sync at the latency you ask for.
 | `delay` | How far playback trails the live edge: `"auto"` (the default, sized from how late frames arrive, at most 10 s; see [audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` to paint video as it decodes, with no audio. |
 | `lookahead` | How far ahead of the live edge media may run; see [buffered playback](#buffered-playback). |
 | `stretch` | How far audio may trail the clock before it skips onto it: a duration like `"200ms"` (the default), or `"0"` to turn the time stretch off; see [catching up](#catching-up). |
-| `captions` | The caption track to show. |
+| `captions` | The caption track to show: any `vtt`, `utf8`, `transcript`, or `cea608` text rendition, such as the CC1 track an importer extracts from the video's CEA-608 captions. A `cea608` track keeps its caption state across pauses between captions only over moq-lite-07 or moq-transport, which declare the groups a pause skipped; over moq-lite-06 every pause reads as a loss, so the screen clears and roll-up captions start over. |
 | `visible` | Only download video while the element is on screen (or near it). |
-| `backend` | How the canvas is drawn; see [@moq/video](/lib/js/video). `auto` (default), `webgpu`, or `2d`. |
+| `backend` | How the canvas is drawn; see [WebGPU or Canvas2D](#webgpu-or-canvas2d). `auto` (default), `webgpu`, or `2d`. |
 | `follow` | Follow the broadcast's announcements (default on): wait for one before subscribing, so a player can mount before the stream exists, and move to each restart. Off requests the name once. |
 | `catalog-format` | `hang`, `msf`, or `manual`; detected from the name by default. |
 | `echo` | The viewer's name for [feedback](/concept/stats#media-reports), one path segment not starting with `.`. Once the catalog solicits feedback, the player publishes `<echo path>/<name>.echo`. Absent publishes none. |
@@ -47,6 +47,8 @@ back into the attributes. An invalid value is refused rather than defaulted: the
 property setter throws, and invalid markup reports a browser `error` event and
 suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/watch) lists types and defaults.
+Removing the element only suspends it, so a reattached element resumes; call
+`el.close()` to release its connection and media for good.
 The overlay adds play/pause, volume, fullscreen, a quality selector, a
 buffering indicator, and a stats panel.
 
@@ -83,6 +85,28 @@ name outside the origin's scope is an `error`. A restarted publisher at the same
 once, with a fresh catalog, and video, audio, and the clock start over on its
 timeline instead of waiting for it to catch up to the old one.
 
+## WebGPU or Canvas2D
+
+The `backend` attribute picks the graphics API that draws the canvas:
+
+- `auto` (default): WebGPU where it can render a `VideoFrame`, else Canvas2D.
+  WebGPU imports each frame without a copy where the browser allows, in the
+  frame's own colour space (sRGB or Display P3), and draws faster, most of all
+  on Firefox and Safari. WebGPU is still missing on Firefox for Linux, Intel
+  Mac, and Android, and on Linux Chrome with many GPUs, so the console logs
+  which one was picked and why.
+- `webgpu`: WebGPU only. Where it is missing, nothing draws and `out.error` is
+  a `NotSupportedError`.
+- `2d`: Canvas2D only.
+
+The choice is made once per canvas, before drawing, since a canvas keeps the
+first kind of context it hands out. A lost GPU device is replaced. If no GPU
+comes back, drawing stops and `out.error` is an `InvalidStateError`: the
+element swaps its `<canvas>` child for a fresh copy, and `auto` picks again.
+
+The Rust twin is [`moq-video`](/lib/rs/moq-video), whose `render` module draws
+on the GPU with wgpu.
+
 ## Feedback
 
 A publisher solicits feedback with the catalog's `echo` section, such as
@@ -91,7 +115,8 @@ that path against the broadcast and publishes `alice.echo` there, with one
 `feedback.json` track reporting what each rendition was received and played
 under its catalog ID: frames, bytes, decoded, late, decode errors, stalls and
 stalled time, audio underruns, and the newest arrival, plus the PROBE
-round-trip time. It writes about once a second while someone subscribes, and
+round-trip time and receive-rate estimate the peer sends over PROBE, uptime, and the
+WebTransport loss counters the browser exposes. It writes about once a second while someone subscribes, and
 follows the catalog: a removed or moved section retracts the broadcast. Each
 player publishes its own broadcast, reporting only what it counted, so a second
 player on one connection that resolves the same feedback path, for any catalog,
@@ -152,7 +177,7 @@ const dispose = el.signals.run((effect) => {
     effect.cleanup(() => consumer.close());
     effect.spawn(async () => {
         for (;;) {
-            const state = await effect.race(consumer.latest());
+            const state = await effect.race([consumer.latest()]);
             if (state === undefined) break;
             console.log("metadata", state.value);
         }
@@ -243,6 +268,19 @@ lookahead and `stretch`; a zero `stretch` still turns the stretch off:
 `lookahead` is not a jitter buffer: a live stream leaves it at zero and tunes
 `delay`, since playback only skips ahead once media sits more than
 `delay + lookahead` past the playhead.
+
+A nonzero `lookahead` joins audio, video, and captions `delay + lookahead`
+behind the newest frame, rather than `delay`, and subscribes oldest group first. A reply
+written in one burst before the player subscribes has its future-dated end as
+the newest frame, so it still plays from its opening as long as it fits in the
+lookahead, and the opening arrives before its live edge rather than after it.
+A track joined mid-stream starts up to `lookahead` behind its newest content. Live
+playback asks for the newest group first, which lets it skip a backlog after a
+stall. The order needs moq-lite-07 end to end; an older hop sends newest first.
+The order is a send preference: a relay serving both kinds of viewer at the
+same priority asks upstream for newest first wherever their ranges overlap, so
+a track with a mixed audience can reach a buffered viewer newest first too, and
+audio sorts the opening before decoding it.
 
 Durations need a unit; a bare number other than zero is rejected. From script,
 the `delay`, `lookahead`, and `stretch` properties take a `Duration` from

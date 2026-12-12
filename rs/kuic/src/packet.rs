@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{
 	ConnectionId,
 	coding::{self, BufExt, BufMutExt},
-	crypto,
+	crypto, path,
 };
 
 /// Decodes a QUIC packet's invariant header
@@ -29,6 +29,14 @@ pub struct PartialDecode {
 }
 
 impl PartialDecode {
+	/// A copy, for a decode that must leave this one to the packet's own handling
+	pub(crate) fn duplicate(&self) -> Self {
+		Self {
+			plain_header: self.plain_header.clone(),
+			buf: self.buf.clone(),
+		}
+	}
+
 	/// Begin decoding a QUIC packet from `bytes`, returning any trailing data not part of that packet
 	///
 	/// 0-RTT packets are skipped unread, so the packet decoded is the first one after them. A
@@ -462,7 +470,7 @@ impl PartialEncode {
 		self,
 		buf: &mut [u8],
 		header_crypto: &dyn crypto::HeaderKey,
-		crypto: Option<(u64, &dyn crypto::PacketKey)>,
+		crypto: Option<(path::Id, u64, &dyn crypto::PacketKey)>,
 	) {
 		let Self { header_len, pn, .. } = self;
 		let Some((pn_len, len_size)) = pn else {
@@ -485,8 +493,8 @@ impl PartialEncode {
 			_ => unreachable!("unsupported Length field size"),
 		}
 
-		if let Some((number, crypto)) = crypto {
-			crypto.encrypt(number, buf, header_len);
+		if let Some((path, number, crypto)) = crypto {
+			crypto.encrypt(path, number, buf, header_len);
 		}
 
 		debug_assert!(
@@ -892,7 +900,7 @@ const KEY_PHASE_BIT: u8 = 0x04;
 /// Packet number space identifiers
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 #[non_exhaustive]
-pub enum SpaceId {
+pub(crate) enum SpaceId {
 	/// Unprotected packets, used to bootstrap the handshake
 	Initial = 0,
 	/// Packets protected with handshake keys, used to complete the handshake
@@ -1022,7 +1030,11 @@ mod tests {
 		let encode = header.encode(&mut buf, crate::INITIAL_MTU.into());
 		let header_len = buf.len();
 		buf.resize(header_len + 16 + client.packet.local.tag_len(), 0);
-		encode.finish(&mut buf, &*client.header.local, Some((0, &*client.packet.local)));
+		encode.finish(
+			&mut buf,
+			&*client.header.local,
+			Some((path::Id::ZERO, 0, &*client.packet.local)),
+		);
 
 		for byte in &buf {
 			print!("{byte:02x}");
@@ -1048,7 +1060,7 @@ mod tests {
 		server
 			.packet
 			.remote
-			.decrypt(0, &packet.header_data, &mut packet.payload)
+			.decrypt(path::Id::ZERO, 0, &packet.header_data, &mut packet.payload)
 			.unwrap();
 		assert_eq!(packet.payload[..], [0; 16]);
 		match packet.header {

@@ -18,7 +18,7 @@ pub struct Error {
 	/// Type of error
 	pub code: Code,
 	/// Frame type that triggered the error
-	pub frame: Option<frame::FrameType>,
+	pub(crate) frame: Option<frame::FrameType>,
 	/// Human-readable explanation of the reason
 	pub reason: String,
 	/// An underlying crypto (e.g. TLS) layer error
@@ -69,6 +69,11 @@ impl Code {
 	pub fn crypto(code: u8) -> Self {
 		Self(0x100 | u64::from(code))
 	}
+
+	/// The code a frame carried, as PATH_ABANDON's Error Code
+	pub(crate) fn from_varint(x: crate::VarInt) -> Self {
+		Self(x.into_inner())
+	}
 }
 
 impl coding::Codec for Code {
@@ -83,6 +88,12 @@ impl coding::Codec for Code {
 impl From<Code> for u64 {
 	fn from(x: Code) -> Self {
 		x.0
+	}
+}
+
+impl From<Code> for crate::VarInt {
+	fn from(x: Code) -> Self {
+		Self::from_u64(x.0).expect("error codes are varints")
 	}
 }
 
@@ -142,4 +153,8 @@ errors! {
 	KEY_UPDATE_ERROR(0xE) "key update error";
 	AEAD_LIMIT_REACHED(0xF) "the endpoint has reached the confidentiality or integrity limit for the AEAD algorithm";
 	NO_VIABLE_PATH(0x10) "no viable network path exists";
+	APPLICATION_ABANDON_PATH(0x3e) "the path is abandoned at the application's request";
+	PATH_RESOURCE_LIMIT_REACHED(0x3e75) "the path is abandoned for lack of resources to maintain it";
+	PATH_UNSTABLE_OR_POOR(0x3e76) "the path is abandoned as unstable or poor";
+	NO_CID_AVAILABLE_FOR_PATH(0x3e77) "the path is abandoned for lack of a connection ID";
 }

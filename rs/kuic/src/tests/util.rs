@@ -5,6 +5,7 @@ use std::{
 	io::{self, Write},
 	mem,
 	net::{Ipv6Addr, SocketAddr, UdpSocket},
+	rc::Rc,
 	str,
 	sync::{Arc, LazyLock, Mutex},
 	task::Poll,
@@ -21,7 +22,7 @@ use tracing::{debug_span, trace};
 
 use super::crypto::rustls::QuicServerConfig;
 use super::*;
-pub(super) use crate::sim::{Bottleneck, Link, QueueStats, Rules};
+pub(super) use crate::sim::{Bottleneck, Clock, Link, QueueStats, Rules};
 use crate::{
 	Duration, Instant,
 	connection::{Datagrams, Streams, WindowState},
@@ -60,6 +61,26 @@ pub(super) struct Pair {
 	port: u16,
 	/// Judges every datagram either side sends, failing the test on the first that breaks a rule
 	pub(super) rules: Rules,
+	/// Every datagram either side sent, in order, while recording
+	pub(super) sent: Option<Vec<Bytes>>,
+	/// Network paths besides the one above, each from a client address of its own, which a
+	/// multipath client opens paths on
+	pub(super) extra: Vec<ExtraPath>,
+}
+
+/// A network path between the client and the server besides the pair's own: the client sends on
+/// it what it sends from `local`, and the server sees it come from `addr`
+pub(super) struct ExtraPath {
+	/// The local end the client names for it
+	pub(super) local: crate::path::Local,
+	/// The client's address on it
+	pub(super) addr: SocketAddr,
+	/// The client-to-server direction
+	pub(super) to_server: Link,
+	/// The server-to-client direction
+	pub(super) to_client: Link,
+	/// One-way
+	pub(super) latency: Duration,
 }
 
 impl Pair {
@@ -90,9 +111,11 @@ impl Pair {
 
 	pub(super) fn new_from_endpoint(client: Endpoint, server: Endpoint) -> Self {
 		let now = Instant::now();
+		// Shared, so both sides stamp and check tokens on one wall clock
+		let clock = Rc::new(Clock::new(now));
 		let mut pair = Self {
-			server: TestEndpoint::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433)),
-			client: TestEndpoint::new(client, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 44433)),
+			server: TestEndpoint::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433), clock.clone()),
+			client: TestEndpoint::new(client, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 44433), clock),
 			epoch: now,
 			time: now,
 			mtu: DEFAULT_MTU,
@@ -106,6 +129,8 @@ impl Pair {
 			rng: StdRng::from_rng(&mut entropy::rng()),
 			port: 44434,
 			rules: Rules::new(),
+			sent: None,
+			extra: Vec::new(),
 		};
 		pair.server.bind();
 		pair.client.bind();
@@ -167,10 +192,52 @@ impl Pair {
 		true
 	}
 
+	/// Add a network path whose client end the client names `local`, at a client address of its
+	/// own, unimpaired and as slow as the pair's, returning its index in [`Self::extra`]
+	pub(super) fn add_path(&mut self, local: crate::path::Local) -> usize {
+		let addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), self.next_port());
+		self.extra.push(ExtraPath {
+			local,
+			addr,
+			to_server: Link::default(),
+			to_client: Link::default(),
+			latency: self.latency,
+		});
+		self.extra.len() - 1
+	}
+
 	pub(super) fn drive_client(&mut self) {
 		let span = debug_span!("client");
 		let _guard = span.enter();
 		self.client.drive(self.time, self.server.addr);
+		// What leaves from a local end the client named goes on that end's network path
+		for (local, packet, buffer) in mem::take(&mut self.client.outbound_on) {
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
+			let path = self
+				.extra
+				.iter_mut()
+				.find(|path| path.local == local)
+				.expect("a path the client sends on");
+			if packet_size(&packet, &buffer) > self.mtu {
+				info!(len = buffer.len(), "dropping packet (max size exceeded)");
+				continue;
+			}
+			if let Err(violation) = self.rules.sent(self.time, path.addr, packet.remote, &buffer) {
+				panic!("{violation}");
+			}
+			if self.server.addr == packet.remote {
+				let (marked, arrivals) = path
+					.to_server
+					.transmit(&mut self.rng, self.time, path.latency, buffer.len());
+				let ecn = set_congestion_experienced(packet.ecn, marked);
+				for arrival in arrivals {
+					self.rules.received(arrival, path.addr, packet.remote, &buffer);
+					self.server.receive_from(arrival, ecn, &buffer, path.addr);
+				}
+			}
+		}
 		for (packet, buffer) in self.client.outbound.drain(..) {
 			let packet_size = packet_size(&packet, &buffer);
 			if packet_size > self.mtu {
@@ -184,6 +251,9 @@ impl Pair {
 			}
 			if let Some(socket) = &self.client.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
+			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
 			}
 			if let Err(violation) = self.rules.sent(self.time, self.client.addr, packet.remote, &buffer) {
 				panic!("{violation}");
@@ -216,6 +286,9 @@ impl Pair {
 			if let Some(socket) = &self.server.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
 			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			if let Err(violation) = self.rules.sent(self.time, self.server.addr, packet.remote, &buffer) {
 				panic!("{violation}");
 			}
@@ -226,6 +299,15 @@ impl Pair {
 				let ecn = self
 					.rewrite_ecn
 					.unwrap_or_else(|| set_congestion_experienced(packet.ecn, self.congestion_experienced || marked));
+				for arrival in arrivals {
+					self.rules.received(arrival, self.server.addr, packet.remote, &buffer);
+					self.client.receive(arrival, ecn, &buffer);
+				}
+			} else if let Some(path) = self.extra.iter_mut().find(|path| path.addr == packet.remote) {
+				let (marked, arrivals) = path
+					.to_client
+					.transmit(&mut self.rng, self.time, path.latency, buffer.len());
+				let ecn = set_congestion_experienced(packet.ecn, marked);
 				for arrival in arrivals {
 					self.rules.received(arrival, self.server.addr, packet.remote, &buffer);
 					self.client.receive(arrival, ecn, &buffer);
@@ -347,9 +429,14 @@ pub(super) struct TestEndpoint {
 	/// Each connection's next timer, as of its last poll
 	pub(super) timeouts: BTreeMap<ConnectionHandle, Instant>,
 	pub(super) outbound: VecDeque<(Transmit, Bytes)>,
+	/// What leaves from a local end a multipath client named, on that end's network path
+	pub(super) outbound_on: Vec<(crate::path::Local, Transmit, Bytes)>,
 	delayed: VecDeque<(Transmit, Bytes)>,
 	/// Datagrams in flight to this endpoint, in arrival order
 	pub(super) inbound: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
+	/// Datagrams in flight to this endpoint from another address than its peer's, as on another
+	/// network path, in arrival order
+	pub(super) inbound_from: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut, SocketAddr)>,
 	accepted: Option<Result<ConnectionHandle, ConnectionError>>,
 	// Ordered, so connections are driven in the same order every run
 	pub(super) connections: BTreeMap<ConnectionHandle, Connection>,
@@ -360,6 +447,9 @@ pub(super) struct TestEndpoint {
 	pub(super) waiting_incoming: Vec<Incoming>,
 	/// Every draining and drained endpoint event, in the order connections raised them
 	pub(super) lifecycle: Vec<(ConnectionHandle, Lifecycle)>,
+	/// The ambient clock while the endpoint or its connections run, so their token stamps read
+	/// the test's instants
+	clock: Rc<Clock>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -385,15 +475,17 @@ pub(super) fn validate_incoming(incoming: &Incoming) -> IncomingConnectionBehavi
 }
 
 impl TestEndpoint {
-	fn new(endpoint: Endpoint, addr: SocketAddr) -> Self {
+	fn new(endpoint: Endpoint, addr: SocketAddr, clock: Rc<Clock>) -> Self {
 		Self {
 			endpoint,
 			addr,
 			socket: None,
 			timeouts: BTreeMap::new(),
 			outbound: VecDeque::new(),
+			outbound_on: Vec::new(),
 			delayed: VecDeque::new(),
 			inbound: VecDeque::new(),
+			inbound_from: VecDeque::new(),
 			accepted: None,
 			connections: BTreeMap::new(),
 			conn_events: BTreeMap::new(),
@@ -402,6 +494,7 @@ impl TestEndpoint {
 			handle_incoming: Box::new(|_| IncomingConnectionBehavior::Accept),
 			waiting_incoming: Vec::new(),
 			lifecycle: Vec::new(),
+			clock,
 		}
 	}
 
@@ -424,12 +517,19 @@ impl TestEndpoint {
 		self.inbound.insert(index, (at, ecn, datagram.into()));
 	}
 
+	/// Queues a datagram from `from` that arrives at `at`, behind any that arrive no later
+	pub(super) fn receive_from(&mut self, at: Instant, ecn: Option<EcnCodepoint>, datagram: &[u8], from: SocketAddr) {
+		let index = self.inbound_from.partition_point(|(arrival, ..)| *arrival <= at);
+		self.inbound_from.insert(index, (at, ecn, datagram.into(), from));
+	}
+
 	pub(super) fn drive(&mut self, now: Instant, remote: SocketAddr) {
 		self.drive_incoming(now, remote);
 		self.drive_outgoing(now);
 	}
 
 	pub(super) fn drive_incoming(&mut self, now: Instant, remote: SocketAddr) {
+		let _clock = self.clock.enter(now);
 		if let Some(socket) = &self.socket {
 			loop {
 				let mut buf = [0; 8192];
@@ -441,8 +541,21 @@ impl TestEndpoint {
 		let buffer_size = self.endpoint.max_udp_payload_size() as usize;
 		let mut buf = Vec::with_capacity(buffer_size);
 
-		while self.inbound.front().is_some_and(|x| x.0 <= now) {
-			let (recv_time, ecn, packet) = self.inbound.pop_front().unwrap();
+		loop {
+			// The earlier of the datagrams due from either queue, the peer's own address first
+			let from = match (self.inbound.front(), self.inbound_from.front()) {
+				(Some(a), Some(b)) if a.0 <= now && b.0 < a.0 => true,
+				(_, Some(b)) if b.0 <= now && self.inbound.front().is_none_or(|a| a.0 > now) => true,
+				(Some(a), _) if a.0 <= now => false,
+				_ => break,
+			};
+			let (recv_time, ecn, packet, remote) = match from {
+				true => self.inbound_from.pop_front().unwrap(),
+				false => {
+					let (time, ecn, packet) = self.inbound.pop_front().unwrap();
+					(time, ecn, packet, remote)
+				}
+			};
 			if let Some(event) = self.endpoint.handle(
 				recv_time,
 				Received {
@@ -463,7 +576,7 @@ impl TestEndpoint {
 							self.reject(incoming);
 						}
 						IncomingConnectionBehavior::Retry => {
-							self.retry(incoming);
+							self.retry(incoming, now);
 						}
 						IncomingConnectionBehavior::Wait => {
 							self.waiting_incoming.push(incoming);
@@ -499,6 +612,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn drive_outgoing(&mut self, now: Instant) {
+		let _clock = self.clock.enter(now);
 		let buffer_size = self.endpoint.max_udp_payload_size() as usize;
 		let mut buf = Vec::with_capacity(buffer_size);
 
@@ -518,12 +632,18 @@ impl TestEndpoint {
 				}
 				loop {
 					let before = conn.window_state();
-					let Some(transmit) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) else {
+					let Some((transmit, local)) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) else {
 						break;
 					};
 					check_congestion_window(before, conn.window_state());
 					let size = transmit.size;
-					self.outbound.extend(split_transmit(transmit, &buf[..size]));
+					let datagrams = split_transmit(transmit, &buf[..size]);
+					match local {
+						Some(local) => self
+							.outbound_on
+							.extend(datagrams.into_iter().map(|(transmit, data)| (local, transmit, data))),
+						None => self.outbound.extend(datagrams),
+					}
 					buf.clear();
 				}
 				match conn.poll_timeout() {
@@ -559,8 +679,34 @@ impl TestEndpoint {
 			.filter(|(ch, _)| self.connections.contains_key(ch))
 			.map(|(_, &timeout)| timeout)
 			.min();
-		let next_inbound = self.inbound.front().map(|x| x.0);
+		let next_inbound = min_opt(
+			self.inbound.front().map(|x| x.0),
+			self.inbound_from.front().map(|x| x.0),
+		);
 		min_opt(next_timeout, next_inbound)
+	}
+
+	/// Let the endpoint answer what its connections asked of it, such as connection IDs, without
+	/// letting them transmit
+	pub(super) fn endpoint_events_only(&mut self) {
+		loop {
+			let mut events = Vec::new();
+			for (&ch, conn) in self.connections.iter_mut() {
+				while let Some(event) = conn.poll_endpoint_events() {
+					events.push((ch, event));
+				}
+			}
+			if events.is_empty() {
+				return;
+			}
+			for (ch, event) in events {
+				if let Some(event) = self.handle_event(ch, event)
+					&& let Some(conn) = self.connections.get_mut(&ch)
+				{
+					conn.handle_event(event);
+				}
+			}
+		}
 	}
 
 	fn is_idle(&self) -> bool {
@@ -577,6 +723,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn try_accept(&mut self, incoming: Incoming, now: Instant) -> Result<ConnectionHandle, ConnectionError> {
+		let _clock = self.clock.enter(now);
 		let mut buf = Vec::new();
 		match self.endpoint.accept(incoming, now, &mut buf) {
 			Ok((ch, conn)) => {
@@ -625,7 +772,8 @@ impl TestEndpoint {
 		error.cause
 	}
 
-	pub(super) fn retry(&mut self, incoming: Incoming) {
+	pub(super) fn retry(&mut self, incoming: Incoming, now: Instant) {
+		let _clock = self.clock.enter(now);
 		let mut buf = Vec::new();
 		let transmit = self.endpoint.retry(incoming, &mut buf).unwrap();
 		let size = transmit.size;
@@ -696,13 +844,7 @@ pub(super) fn poll_read(
 	s: StreamId,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Option<Bytes>, recv::Error>> {
-	let mut recv = pair.server_recv(ch, s);
-	let mut chunks = recv.read().unwrap();
-	let poll = chunks
-		.poll_next(waiter, usize::MAX)
-		.map(|r| r.map(|chunk| chunk.map(|c| c.bytes)));
-	chunks.finalize();
-	poll
+	pair.server_recv(ch, s).test_reader().poll_next(waiter, usize::MAX)
 }
 
 /// Polls a wait with a waiter nothing wakes, to read its answer as it stands
@@ -874,6 +1016,26 @@ pub(super) fn client_config() -> client::Config {
 	cfg
 }
 
+/// Keep `transport` on one path whatever path limit `just rs kuic-many` gives every test, for a
+/// test that multipath refuses (`ConfigError::Multipath`), which says why where it calls this
+pub(super) fn one_path(transport: &mut transport::Config) {
+	transport.max_paths = None;
+}
+
+/// A server config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_server_config() -> server::Config {
+	let mut config = server_config();
+	one_path(&mut config.transport);
+	config
+}
+
+/// A client config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_client_config() -> client::Config {
+	let mut config = client_config();
+	one_path(&mut config.transport);
+	config
+}
+
 pub(super) fn client_config_with_deterministic_pns() -> client::Config {
 	let mut cfg = client::Config::new(Arc::new(client_crypto()));
 	let transport = transport::Config {
@@ -1002,6 +1164,47 @@ impl TokenLog for SimpleTokenLog {
 			Ok(())
 		} else {
 			Err(TokenReuseError)
+		}
+	}
+}
+
+/// A test application that returns each chunk's credit and remembers the peer's FIN.
+pub(crate) struct TestReader<'a, 'b> {
+	stream: &'a mut recv::Stream<'b>,
+	finished: bool,
+}
+
+impl<'b> recv::Stream<'b> {
+	pub(crate) fn test_reader(&mut self) -> TestReader<'_, 'b> {
+		TestReader {
+			stream: self,
+			finished: false,
+		}
+	}
+}
+
+impl TestReader<'_, '_> {
+	pub(crate) fn poll_next(&mut self, waiter: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, recv::Error>> {
+		if self.finished {
+			return Poll::Ready(Ok(None));
+		}
+		let mut lease = std::task::ready!(self.stream.poll_lease(waiter, 1))?;
+		let chunk = lease
+			.has_remaining()
+			.then(|| lease.copy_to_bytes(max.min(lease.chunk().len())));
+		self.finished = lease.is_fin() && !lease.has_remaining();
+		self.stream.release(lease);
+		Poll::Ready(Ok(chunk))
+	}
+
+	pub(crate) fn try_next(&mut self, max: usize) -> Poll<Result<Option<Bytes>, recv::Error>> {
+		self.poll_next(&kio::Waiter::noop(), max)
+	}
+
+	pub(crate) fn next(&mut self, max: usize) -> Result<Option<Bytes>, recv::Error> {
+		match self.try_next(max) {
+			Poll::Ready(result) => result,
+			Poll::Pending => panic!("expected data or stream end"),
 		}
 	}
 }

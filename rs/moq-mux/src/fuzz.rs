@@ -1,10 +1,10 @@
 //! Test support, enabled by the `fuzz` feature: fuzz target bodies for the media parsers an
-//! untrusted publisher reaches, plus their seeds.
+//! untrusted publisher reaches (LOC frames included) and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
 //! ingest or a subscriber does, and returns whether the input was accepted. [`run`] wraps a target
 //! with the invariant the fuzzer checks beyond "no panic": heap traffic bounded in proportion to
-//! the input. The bodies live here rather than in `fuzz/fuzz_targets/` so the tests below replay
+//! the input. The bodies live here rather than in the root `fuzz/` package's shims so the tests below replay
 //! them on stable, which is what turns a crash the fuzzer found into a regression `just check`
 //! runs.
 //!
@@ -16,21 +16,24 @@ use std::task::Poll;
 use bytes::Bytes;
 
 pub use crate::allocation::{Counting, Usage, measure};
-use crate::import::{ContainerFormat, ContainerInit, Demuxer, TrackStream, VideoFormat, VideoInit};
+use crate::import::{ContainerFormat, ContainerInit, Demuxer, StreamFormat, TrackStream, VideoInit};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-mux/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("fmp4", fmp4),
+	("mp4", mp4),
 	("mkv", mkv),
 	("ts", ts),
 	("flv", flv),
 	("cmaf", cmaf),
 	("annexb", annexb),
 	("catalog", catalog),
+	("mp4_repair", mp4_repair),
+	("loc", loc),
 ];
 
 /// Bytes a target may allocate per input byte, summed over the whole run.
@@ -116,6 +119,26 @@ pub fn fmp4(data: &[u8]) -> bool {
 	container(ContainerFormat::Fmp4, data)
 }
 
+/// MP4 import, plain or fragmented, and the sample index a seekable reader builds of the same
+/// bytes, with every sample it lists read back while the reads stay within the input's size.
+pub fn mp4(data: &[u8]) -> bool {
+	if let Some((_, file)) = data.split_first()
+		&& let Ok(mut reader) = crate::container::mp4::Reader::new(std::io::Cursor::new(file))
+	{
+		// Samples may share bytes, so reading each could cost far more than the file holds.
+		let mut budget = file.len();
+		let tracks = reader.tracks().to_vec();
+		for sample in tracks.iter().flat_map(|track| &track.samples) {
+			let Some(left) = budget.checked_sub(sample.size as usize) else {
+				break;
+			};
+			budget = left;
+			let _ = reader.read(sample);
+		}
+	}
+	container(ContainerFormat::Mp4, data)
+}
+
 /// Matroska / WebM import.
 pub fn mkv(data: &[u8]) -> bool {
 	container(ContainerFormat::Mkv, data)
@@ -150,7 +173,7 @@ pub fn cmaf(data: &[u8]) -> bool {
 }
 
 /// The codecs [`annexb`] splits, selected by the leading byte modulo their count.
-const STREAMS: &[VideoFormat] = &[VideoFormat::H264, VideoFormat::H265, VideoFormat::Av01];
+const STREAMS: &[StreamFormat] = &[StreamFormat::H264, StreamFormat::H265, StreamFormat::Av01];
 
 /// A raw byte stream of unknown frame boundaries: H.264 or H.265 Annex-B, or AV1 OBUs.
 ///
@@ -241,6 +264,85 @@ fn containers(catalog: &crate::catalog::hang::Catalog<()>) -> bool {
 	video.chain(audio).all(|container| container.is_ok())
 }
 
+/// The chapters [`mp4_repair`] finishes with when its leading byte is odd.
+fn repair_chapters(selector: u8) -> Vec<crate::container::mp4::Chapter> {
+	if selector & 1 == 0 {
+		return Vec::new();
+	}
+	let chapter = |millis, title: &str| crate::container::mp4::Chapter {
+		time: moq_net::Timestamp::from_millis(millis).expect("a fixed time"),
+		title: title.to_string(),
+	};
+	vec![chapter(0, "First"), chapter(40, "Second")]
+}
+
+/// A recording left on disk after a crash, as `moq repair` finishes it: a selector byte whose
+/// low bit finishes with chapters, then the file.
+///
+/// A repair that rebuilds a finish leaves a file that repairs as already finished, whose boxes
+/// all decode and end with the `moov` it appended.
+pub fn mp4_repair(data: &[u8]) -> bool {
+	use crate::container::mp4;
+	use mp4_atom::DecodeMaybe;
+
+	let Some((&selector, file)) = data.split_first() else {
+		return false;
+	};
+	let chapters = repair_chapters(selector);
+	let Ok(finish) = mp4::repair(&mut std::io::Cursor::new(file), &chapters) else {
+		return false;
+	};
+	let Some(finish) = finish else {
+		return true;
+	};
+	let mut repaired = file.to_vec();
+	finish.write_to(&mut repaired).expect("memory takes every write");
+
+	let again = mp4::repair(&mut std::io::Cursor::new(&repaired[..]), &chapters)
+		.unwrap_or_else(|err| panic!("a repaired file does not repair: {err}"));
+	assert!(again.is_none(), "a repaired file is not finished");
+
+	let mut cursor = std::io::Cursor::new(&repaired[..]);
+	let mut last = None;
+	while let Some(atom) =
+		mp4_atom::Any::decode_maybe(&mut cursor).unwrap_or_else(|err| panic!("a repaired file does not decode: {err}"))
+	{
+		last = Some(atom);
+	}
+	assert!(
+		matches!(last, Some(mp4_atom::Any::Moov(_))),
+		"a repaired file does not end with its moov"
+	);
+	true
+}
+
+/// bbb.mp4's first four fragments as a recording that crashed: its `ftyp`, the reserved `free`
+/// box, then the fragmented `moov` and the fragments.
+fn crashed_recording() -> Vec<u8> {
+	let bbb = &include_bytes!("container/fmp4/test_data/bbb.mp4")[..2035];
+	// The ftyp is bbb.mp4's first 28 bytes.
+	let (ftyp, rest) = bbb.split_at(28);
+	[ftyp, &crate::container::mp4::FREE[..], rest].concat()
+}
+
+/// A LOC frame, as a subscriber receives it.
+///
+/// A frame that decodes encodes to one that decodes to the same timestamp, timescale, and
+/// payload.
+pub fn loc(data: &[u8]) -> bool {
+	use crate::container::loc;
+
+	let Ok(frame) = loc::decode(Bytes::copy_from_slice(data)) else {
+		return false;
+	};
+	let encoded = loc::encode(&frame).unwrap_or_else(|err| panic!("{frame:?} does not encode: {err}"));
+	let again = loc::decode(encoded.clone()).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
+	assert_eq!(again.timestamp, frame.timestamp, "{data:?}");
+	assert_eq!(again.timescale, frame.timescale, "{data:?}");
+	assert_eq!(again.payload, frame.payload, "{data:?}");
+	true
+}
+
 /// One input to start a target from.
 pub struct Seed {
 	/// The target it feeds, a key of [`TARGETS`].
@@ -271,6 +373,16 @@ pub fn seeds() -> Vec<Seed> {
 	}
 	// Small writes too, so the corpus covers an atom split across reads.
 	add("fmp4", 100, bbb);
+
+	for mp4 in [
+		&include_bytes!("container/mp4/test_data/faststart.mp4")[..],
+		include_bytes!("container/mp4/test_data/bframes.mp4"),
+		include_bytes!("container/mp4/test_data/hybrid.mp4"),
+		bbb,
+	] {
+		add("mp4", 0, mp4);
+	}
+	add("mp4", 100, include_bytes!("container/mp4/test_data/faststart.mp4"));
 
 	add("mkv", 0, include_bytes!("container/mkv/test_data/opus.webm"));
 	add("mkv", 100, include_bytes!("container/mkv/test_data/opus.webm"));
@@ -325,8 +437,44 @@ pub fn seeds() -> Vec<Seed> {
 			add(0, &[hang.as_bytes(), br#"{"user":{"name":"bunny"}}"#]);
 		}
 	}
-	add(0, &[include_bytes!("../../hang/fixtures/catalog-clock.json")]);
-	add(0, &[include_bytes!("../../hang/fixtures/catalog-stats-echo.json")]);
+	// Copies of hang's fixtures: the published crate only holds files beneath its own root.
+	add(0, &[include_bytes!("../fixtures/catalog-clock.json")]);
+	add(0, &[include_bytes!("../fixtures/catalog-stats-echo.json")]);
+
+	let crashed = crashed_recording();
+	for selector in [0, 1] {
+		// Whole, cut mid-fragment, and finished.
+		let mut finished = crashed.clone();
+		crate::container::mp4::repair(&mut std::io::Cursor::new(&crashed[..]), &repair_chapters(selector))
+			.expect("the recording repairs")
+			.expect("the recording is unfinished")
+			.write_to(&mut finished)
+			.expect("memory takes every write");
+		for file in [&crashed[..], &crashed[..crashed.len() - 20], &finished] {
+			seeds.push(Seed {
+				target: "mp4_repair",
+				data: [&[selector][..], file].concat(),
+			});
+		}
+	}
+
+	// LOC frames the encoder writes, with and without a timescale, then properties
+	// [0x06 = 7] (a draft-03 timestamp) and [0x0d = 0xaa 0xbb, then a delta of 3 to 0x10 = 1]
+	// (a skipped Video Config).
+	for (timestamp, timescale) in [(0, None), (12_345, Some(90_000)), ((1 << 62) - 1, Some(1))] {
+		let mut frame = crate::container::loc::Frame::new(timestamp, Bytes::from_static(b"payload"));
+		frame.timescale = timescale.map(|scale| moq_net::Timescale::new(scale).expect("a nonzero timescale"));
+		let data = crate::container::loc::encode(&frame).expect("a seed encodes").to_vec();
+		seeds.push(Seed { target: "loc", data });
+	}
+	seeds.push(Seed {
+		target: "loc",
+		data: vec![2, 0x06, 7, b'x'],
+	});
+	seeds.push(Seed {
+		target: "loc",
+		data: vec![6, 0x0d, 2, 0xaa, 0xbb, 3, 1, b'x'],
+	});
 
 	seeds
 }
@@ -414,6 +562,18 @@ fn cmaf_fixtures() -> Vec<CmafFixture> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn catalog_fixtures_match_hang() {
+		assert_eq!(
+			include_bytes!("../fixtures/catalog-clock.json"),
+			include_bytes!("../../hang/fixtures/catalog-clock.json")
+		);
+		assert_eq!(
+			include_bytes!("../fixtures/catalog-stats-echo.json"),
+			include_bytes!("../../hang/fixtures/catalog-stats-echo.json")
+		);
+	}
 
 	fn target(name: &str) -> Target {
 		TARGETS

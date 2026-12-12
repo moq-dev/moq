@@ -21,7 +21,7 @@ Scope and guidance:
   - Keep the `moql` bidirectional SETUP negotiation in `connect.ts` and `accept.ts` (including its lite-02 SETUP wire framing even after the `DRAFT_02` enum entry is removed) so browsers and peers that open WebTransport without a subprotocol (such as Firefox 153 to 154) still negotiate `lite-05`, `lite-06`, or `lite-07`. Offer only `lite-05+` in that negotiation and drop only the branch where `handsOff` returns `false` (which kept the bidi SETUP stream open for `lite-01`/`02`).
 - Update `js/net` unit tests and sweep stale `moq-lite-01..04` references across the repo (`git grep 'moq-lite-0[1-4]'`), including `js/net/src/connection/stats.ts`, `js/qmux` docs and tests (`js/qmux/src/session.ts`), and `test/smoke` (`test/smoke/clients/js/jsdelivr/setup.js`).
 - **Preserve released-client wire-compat coverage:** in `test/wire-compat` and `test/interop`, apply exceptions only to cells running the checkout's JavaScript client (testing `lite-05`..`lite-07` and `draft-18`..`draft-23`), retain legacy `lite-01`..`lite-04` cells for released JavaScript clients and Rust clients against the relay so relay regressions affecting deployed readers stay caught, and keep full IETF coverage in Interop.
-- Document the dropped legacy `moq-lite-01..04` client versions in `js/net`'s `MIGRATE.md` and PR Impact section. This quest sits in `m4` (behind `0.22.0`) and waits to be sorted into the breaking/wire phase when `m4` shifts at a wire cut (`quest/m4/README.md`).
+- Document the dropped legacy `moq-lite-01..04` client versions in `js/net`'s `MIGRATE.md` and PR Impact section. This quest sits in `m4` (behind `0.22.0`) and waits to be sorted into `m3` (breaking API and wire changes) when `m4` shifts at a cycle cut (`/quest/m4/cycle-cut.md`, `quest/m4/README.md`).
 - Measure before/after `js/net` LOC and brotli bundle size (`sh/size/bundles.ts`), and run `just check` and `just test interop --all`.
 
 Public API / Wire: breaking wire-compat removal of `moq-lite-01` through `moq-lite-04` in `@moq/net` (clients only; `rs/moq-net` and `moq-relay` unchanged).
@@ -29,5 +29,4 @@ Public API / Wire: breaking wire-compat removal of `moq-lite-01` through `moq-li
 ## Related
 
 - [Audit build and CI cost](/quest/m3/audit-cost.md) - tracks `@moq/net` shipping bundle size growth
-- [Prune and consolidate js/net tests](/quest/m4/prune-tests/js-net.md) - complementary `js/net` test reduction
 - [@moq/net runs the Rust model in the browser](/quest/m5/rs2ts-js.md) - longer-term replacement of hand-written `@moq/net`

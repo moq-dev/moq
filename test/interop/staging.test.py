@@ -173,6 +173,39 @@ rm -rf "$TARGET_BASE"
 """
         )
 
+    def test_diff_scope_and_full_matrix_preflight(self):
+        runner = self.root / "test/interop/run.sh"
+        runner.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "test/interop/run.sh", runner)
+        executable(runner.with_name("interop.sh"), 'echo "interop $*"\n')
+        executable(self.tools / "uv", 'echo "wire deps"\n')
+        executable(self.tools / "just", 'echo "wire tests"\n')
+        executable(self.root / "sh/changed.sh", '[[ "$1" == main ]]\nprintf "%s" "$FIXTURE_DIFF"\n')
+
+        for diff, args, expected in (
+            (
+                "py/moq-rs/a.py\ngo/wrapper/b.go\nrs/libmoq/src/lib.rs\n",
+                "--changed main --parallel",
+                [
+                    "interop scope: publishers=rust,python,go subscribers=rust,python,go,c",
+                    "interop --publishers rust,python,go --subscribers rust,python,go,c --parallel",
+                ],
+            ),
+            ("doc/lib/c/README.md\n", "--changed main", ["interop scope: no client changes"]),
+            (
+                "go/wrapper/b.go\nrs/moq-ffi/src/lib.rs\n",
+                "--changed main",
+                ["interop scope: full matrix (rs/moq-ffi/src/lib.rs)", "wire deps", "wire tests", "interop --all"],
+            ),
+            ("", "--all --versions ietf", ["wire deps", "wire tests", "interop --all --versions ietf"]),
+        ):
+            with self.subTest(diff=diff, args=args):
+                self.env["FIXTURE_DIFF"] = diff
+                result = self.run_script(f"bash {shlex.quote(str(runner))} {args}")
+                self.assertEqual(result.stdout.splitlines(), expected)
+        self.run_script(f"bash {shlex.quote(str(runner))} --changed main --all", expected=2)
+        self.run_script(f"bash {shlex.quote(str(runner))} --changed missing", expected=1)
+
     def test_gst_without_development_files_is_unavailable(self):
         source = (ROOT / "test/interop/interop.sh").read_text().split("# ── setup", 1)[0]
         source = re.sub(
@@ -199,6 +232,9 @@ prepare_gst
 
     def test_wire_compat_adapters_and_current_binaries_are_owned(self):
         executable(self.tools / "gh", "exit 1\n")
+        # The checkout's dependency install is outside this fixture. A stub installer keeps a
+        # fresh worktree from installing, or stamping, its real node_modules.
+        executable(self.tools / "uv", "exit 0\n")
         executable(
             self.tools / "bun",
             """

@@ -13,6 +13,8 @@
 	)
 )]
 
+#[cfg(all(test, feature = "async"))]
+mod accounting_model;
 mod announce;
 mod auth;
 #[cfg(test)]
@@ -22,7 +24,6 @@ mod compress;
 mod corpus;
 mod datagram;
 pub(crate) mod error;
-mod fetch;
 mod goaway;
 mod group;
 mod identity;
@@ -36,6 +37,8 @@ pub(crate) mod priority;
 mod probe;
 #[cfg(feature = "async")]
 mod publisher;
+#[cfg(all(feature = "async", feature = "fuzz"))]
+pub use publisher::RequestBench;
 #[cfg(all(feature = "async", any(test, feature = "fuzz")))]
 pub use publisher::{CoverageBench, UpdateBench};
 #[cfg(feature = "async")]
@@ -47,6 +50,8 @@ mod stream;
 mod subscribe;
 #[cfg(feature = "async")]
 mod subscriber;
+#[cfg(all(feature = "async", feature = "fuzz"))]
+pub use subscriber::{ClaimBench, ClaimShape};
 #[cfg(all(test, feature = "async"))]
 pub(crate) mod test_transport;
 mod track;
@@ -57,7 +62,6 @@ pub use announce::*;
 pub use auth::*;
 pub(crate) use compress::*;
 pub use datagram::*;
-pub use fetch::*;
 pub use goaway::*;
 pub use group::*;
 pub use info::*;

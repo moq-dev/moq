@@ -22,7 +22,7 @@ The fork is kodecs's `kodecs-srt` (decided 2026-11-30), so the statistics land i
 Decided 2026-11-28 (maintainer, `/quest-import` of
 [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)):
 
-- ✅ Build on the [SRT fork](/quest/m3/srt-fork.md) and fill the figures
+- ✅ Build on the [SRT fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) and fill the figures
   srt-protocol 0.4.4 leaves at 0, where they are computed (rejected: deriving
   them in the srt-demux driver from ACK and NAK packets, and waiting for
   srt-demux before reporting anything). In 0.4.4, nothing writes
@@ -35,7 +35,7 @@ Decided 2026-11-28 (maintainer, `/quest-import` of
   Receive-side loss would skew `wire_lost / wire_tx` (`doc/concept/stats.md`).
   So only an export's sender-side loss goes there.
 - RTT and loss reach the hang stats track through `srt --report`, which
-  [stats/rust.md](/quest/m3/stats/rust.md) plans. This quest gives it real
+  [moq-dev/moq#10436](https://github.com/moq-dev/moq/pull/10436) added. This quest gives it real
   numbers to carry.
 - m3: a named contribution user is waiting on it.
 
@@ -53,10 +53,6 @@ Guidance:
   latency, so retransmits climb and too-late drops stay 0. Second case: a
   short latency with the cap well below the bitrate, so too-late drops climb.
   Assert direction only, and mock time where the fork's driver allows it.
-
-## Required
-
-- [SRT fork](/quest/m3/srt-fork.md) - the owned stack whose statistics this fills
 
 ## Closes
 

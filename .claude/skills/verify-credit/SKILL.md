@@ -1,6 +1,9 @@
 ---
 name: verify-credit
 description: Model-check receive and send stream credit, pacing, paused budgets, and stuck-window eviction (`rs/moq-net/verify/credit/`) with TLA+. Use when changing flow-control, pacing, or credit-accounting code in `rs/kuic` or `rs/moq-net`.
+paths:
+  - "rs/kuic/**"
+  - "rs/moq-net/**"
 ---
 
 # Verify credit
@@ -41,8 +44,8 @@ Every config passes.
 Follow `rs/moq-net/verify/README.md`. Replay on the code:
 
 - kuic: the stuck-window tests in `connection/streams/state.rs` (`stuck`, `lease_out_holds_eviction_off`, `evicted_taken_bytes_keep_credit_until_stop`); orderings against the packet builder in `tests/sim.rs`.
-- ingest: `Credited` in `coding/reader.rs` tests.
-- send: the `Opener` tests in `transport/open.rs` and `TrackRun`'s tests in `lite/publisher.rs`.
+- ingest: `Credited` in `coding/reader/tests.rs`.
+- send: the `Opener` tests in `transport/open/tests.rs` and `TrackRun`'s tests in `lite/publisher/serve_group_test.rs`.
 
 In a receive trace, follow `pc`, `q[s]`'s `arr`, `taken`, `rel`, and `msd`, `charge`, and `slot` per stream.
 
@@ -56,14 +59,14 @@ Sync commit: `d672e2cd4b0aa87037ba88ad4bde455e30ce4e7b`. Run `git log d672e2cd4b
 | `rs/kuic/src/connection/streams/state.rs` `StreamsState::write_control_frames`; `rs/kuic/src/connection/streams/recv.rs` `Recv::max_stream_data`, `Recv::can_send_flow_control`, `Recv::sent_max_stream_data`, `Recv::set_window`, `Recv::credit` | `Transmit`, `Limit`, `CanGrant`, `Credit` |
 | `rs/kuic/src/connection/streams/lease.rs` `poll_lease`, `restore`, `release`, `queue_max_stream_data`, `Leased::release`, `Lease::set_window` | `Lease`, `HandBack`, `Queue`, `Shape` |
 | `rs/kuic/src/connection/streams/lease.rs` `evict_if_stuck`, `trim_unlooked`; `rs/kuic/src/connection/streams/state.rs` `StreamsState::ranks`, `StreamsState::unlooked`, `StreamsState::stuck_waiting`, `StreamsState::evicted_held` | `Pass`, `EvictLoop`, `Evict`, `Unlooked`, `Order`, `stuckWaiting` |
-| `rs/kuic/src/connection/streams/recv.rs` `Chunks::finalize_inner`; `rs/kuic/src/connection/streams/state.rs` `StreamsState::set_receive_window`, `StreamsState::add_read_credits` | `Read`, `ShrinkWindow`, `MaxData` |
+| `rs/kuic/src/connection/streams/state.rs` `StreamsState::stream_recv_freed`, `StreamsState::set_receive_window`, `StreamsState::add_read_credits` | `HandBack`, `ShrinkWindow`, `MaxData` |
 | `rs/moq-net/src/coding/reader.rs` `Reader::poll_read_frame`, `Reader::poll_admit`, `Reader::poll_pace` | `Step`, `Park`, `Write` |
 | `rs/moq-net/src/model/frame.rs` `Producer::poll_ready`, `Producer::unsealed`, `Producer::room`, `Producer::unsealed_after`; `rs/moq-net/src/model/pace.rs` `window`, `Pace::paced`, `Pace::ahead`, `Pace::took`, `Pace::park`, `Pace::room` | `Paced`, `Unsealed`, `PaceWindow`, `Take`, `Room` |
 | `rs/moq-net/src/model/group.rs` `Producer::poll_paced`, `Producer::room`, `Handle::poll_unowed`, `Handle::owed`, `Handle::hold`, `Handle::held` | `Paced`, `Room`, `Arrive`, `Drop` |
-| `rs/moq-net/src/model/track/admits.rs` `Admits::admits`, `Admits::poll_passed`, `Counted`, `StandIn`; `rs/moq-net/src/model/track.rs` `Cursor::count_admitted`, `Subscribing::reading`, `Subscribing::stand_in`; `rs/moq-net/src/model/resume.rs` `Copy::reading`, `Producer::subscribe` | `Arrive`, `PassOver`, `Again` |
+| `rs/moq-net/src/model/track/admits.rs` `Admits::admits`, `Admits::poll_passed`, `Counted`, `StandIn`; `rs/moq-net/src/model/track/cursor.rs` `Cursor::count_admitted`; `rs/moq-net/src/model/track/consumer.rs` `Subscribing::reading`, `Subscribing::stand_in`; `rs/moq-net/src/model/resume/copy.rs` `Copy::reading`; `rs/moq-net/src/model/resume.rs` `Producer::subscribe` | `Arrive`, `PassOver`, `Again` |
 | `rs/moq-net/src/transport/boxed.rs` `Budgeted::window`, `Budgeted::pause`, `Budgeted::held`, `Budgeted::release`, `Shared::reserve`, `Pacing::cap`, `Pacing::allowance`, `Slots::take`, `Budgeted::shape`, `Budgeted::shaper`, `Shaper::window` | `PaceWindow`, `Charge`, `charge`, `Stop`, `Cap`, `Allowance`, `LowestFree`, `Shape` |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::opening`, `TrackRun::gave_way`, `GroupServe::poll_open`, `TrackRun::stuck`, `TrackRun::give_way`, `GroupServe::give_way`, `TrackRun::rerank`, `GroupServe::poll_rank`, `TrackRun::poll_step`, `TrackRun::poll_track`, `poll_policy` | `PollOpen`, `Stuck`, `Admitted`, `Outranking`, `Cursor`, `InGroup`, `Age`, `Step` |
-| `rs/moq-net/src/model/track.rs` `Subscriber::poll_recv_group_above`, `Subscriber::give_back`, `Cursor::give_back`, `Cursor::best_unread`, `Cursor::first_unread`; `rs/moq-net/src/model/resume.rs` `Reader::poll_first`, `Subscriber::give_back` | `Best`, `Outranking`, `Admitted`, `Cursor` |
+| `rs/moq-net/src/model/track/subscriber.rs` `Subscriber::poll_recv_group_above`, `Subscriber::give_back`; `rs/moq-net/src/model/track/cursor.rs` `Cursor::give_back`, `Cursor::best_unread`, `Cursor::first_unread`; `rs/moq-net/src/model/resume/reader.rs` `Reader::poll_first`; `rs/moq-net/src/model/resume/subscriber.rs` `Subscriber::give_back` | `Best`, `Outranking`, `Admitted`, `Cursor` |
 | `rs/moq-net/src/transport/open.rs` `Rank::preempts`, `Line::join`, `Line::leave`, `Line::wake_head`, `Line::resets`, `Lines::make_room`; `rs/moq-net/src/priority.rs` `in_group` | `Rank`, `Above`, `Join`, `Leave`, `Preempts`, `MakeRoom`, `InGroup` |
 
 What the model assumes of that code:
@@ -77,4 +80,4 @@ What the model assumes of that code:
 
 ## Not covered
 
-Beyond the headers' scope: rate caps, a want past a shrunk window (`TooLarge`), frame header bytes, peer resets on receive, relay chains (pausing is per hop), the front's shedding past a pause, group expiry and a cursor that admits a group but never reads, retunes, and transports without shaping (`Budgeted::unshaped`, no eviction to model). A reader that restores a lease and parks elsewhere is left out: `restore()` reruns eviction only if an earlier pass waited on that lease, so such a reader must release or stop. TLC's simulate mode crashes on ReceiveCredit.tla, so run larger shapes exhaustively.
+Beyond the headers' scope: rate caps, a want past a shrunk window (`TooLarge`), frame header bytes, peer resets on receive, relay chains (pausing is per hop), the front's shedding past a pause, group expiry and a cursor that admits a group but never reads, retunes, and transports without shaping (`Shaping::Unsupported` in `Budgeted`, no eviction to model). A reader that restores a lease and parks elsewhere is left out: `restore()` reruns eviction only if an earlier pass waited on that lease, so such a reader must release or stop. TLC's simulate mode crashes on ReceiveCredit.tla, so run larger shapes exhaustively.

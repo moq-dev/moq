@@ -11,7 +11,7 @@ use ::rustls::pki_types::CertificateDer;
 use bytes::BytesMut;
 
 use crate::{
-	Side, TransportError, Version, endpoint::ConnectError, shared::ConnectionId,
+	Side, TransportError, Version, endpoint::ConnectError, packet::SpaceId, path, shared::ConnectionId,
 	transport_parameters::TransportParameters,
 };
 
@@ -56,13 +56,13 @@ pub(crate) trait Session: Send + Sync + 'static {
 
 	/// Read bytes of handshake data
 	///
-	/// This should be called with the contents of `CRYPTO` frames. If it returns `Ok`, the
-	/// caller should call `write_handshake()` to check if the crypto protocol has anything
-	/// to send to the peer. This method will only return `true` the first time that
+	/// This should be called with the contents of `CRYPTO` frames received in `space`. If it
+	/// returns `Ok`, the caller should call `write_handshake()` to check if the crypto protocol
+	/// has anything to send to the peer. This method will only return `true` the first time that
 	/// handshake data is available. Future calls will always return false.
 	///
 	/// On success, returns `true` iff `self.handshake_data()` has been populated.
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
 	/// The peer's QUIC transport parameters
 	///
@@ -115,6 +115,10 @@ pub(crate) trait ClientConfig: Send + Sync {
 		server_name: &str,
 		params: &TransportParameters,
 	) -> Result<Box<dyn Session>, ConnectError>;
+
+	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
+	/// multipath needs
+	fn multipath(&self) -> bool;
 }
 
 /// Server-side configuration for the crypto protocol
@@ -140,14 +144,21 @@ pub(crate) trait ServerConfig: Send + Sync {
 		version: Version,
 		params: &TransportParameters,
 	) -> Result<Box<dyn Session>, TransportError>;
+
+	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
+	/// multipath needs
+	fn multipath(&self) -> bool;
 }
 
 /// Keys used to protect packet payloads
+///
+/// The nonce folds in the path ID as RFC 10069 section 2.4 specifies, which leaves path 0's
+/// nonce as RFC 9001 forms it, so a connection without multipath seals the same bytes.
 pub(crate) trait PacketKey: Send + Sync {
-	/// Encrypt the packet payload with the given packet number
-	fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize);
-	/// Decrypt the packet payload with the given packet number
-	fn decrypt(&self, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError>;
+	/// Encrypt the payload of the packet numbered `packet` on `path`
+	fn encrypt(&self, path: path::Id, packet: u64, buf: &mut [u8], header_len: usize);
+	/// Decrypt the payload of the packet numbered `packet` on `path`
+	fn decrypt(&self, path: path::Id, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError>;
 	/// The length of the AEAD tag appended to packets on encryption
 	fn tag_len(&self) -> usize;
 	/// Maximum number of packets that may be sent using a single key
@@ -167,11 +178,14 @@ pub(crate) trait HeaderKey: Send + Sync {
 	fn sample_size(&self) -> usize;
 }
 
+/// The longest HMAC output, SHA-512's
+pub(crate) const MAX_HMAC_LEN: usize = 64;
+
 /// A key for signing with HMAC-based algorithms
 pub(crate) trait HmacKey: Send + Sync {
 	/// Method for signing a message
 	fn sign(&self, data: &[u8], signature_out: &mut [u8]);
-	/// Length of `sign`'s output
+	/// Length of `sign`'s output, at most [`MAX_HMAC_LEN`]
 	fn signature_len(&self) -> usize;
 }
 

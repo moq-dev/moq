@@ -26,12 +26,16 @@
 		//   - crate2nix's hash cache, which `just rs cargo-nix` writes.
 		"includes": [
 			"**",
+			// Keep the project scanner out of build output and other checkouts.
+			"!!**/target",
+			"!!**/.worktrees",
+			"!!**/.claude/worktrees",
 			"!rs/moq-mux/src/container/ts/test_data",
 			"!rs/moq-audio/src/decode/test_data/*.ts",
 			"!**/*.svg",
 			"!doc/concept/audio-jitter/**/*.json",
 			"!test/audio-quality/traces/*.json",
-			"!nix/crate-hashes.json"
+			"!rs/crate-hashes.json"
 		]
 	},
 	"linter": {
@@ -60,7 +64,10 @@
 				// (await/void/catch), and a promise can't be used where a non-promise is
 				// expected (e.g. an `async` callback passed to a sync `() => void`).
 				"noFloatingPromises": "error",
-				"noMisusedPromises": "error"
+				"noMisusedPromises": "error",
+				// A switch over a union names every variant, so adding one breaks each switch that
+				// must decide what it means instead of silently falling through.
+				"useExhaustiveSwitchCases": "error"
 			}
 		}
 	},

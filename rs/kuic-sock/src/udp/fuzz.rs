@@ -7,7 +7,7 @@
 //! An input describes well-formed control messages, laid out as the kernel lays them, optionally
 //! followed by a malformed header and arbitrary bytes. The walk must read exactly what a byte-level
 //! reference model reads from the well-formed messages, whether or not the malformed tail follows.
-//! The body lives here rather than in `fuzz/fuzz_targets/` because the walk is private, and so the
+//! The body lives here rather than in the root `fuzz/` package's shims because the walk is private, and so the
 //! tests below replay it on stable and under Miri.
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the
@@ -26,7 +26,7 @@ use super::{EcnCodepoint, RecvMeta, imp::decode_recv};
 /// One fuzz target body.
 pub type Target = fn(&[u8]);
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/kuic-sock/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[("sock_cmsg", sock_cmsg)];
 
 /// The control messages an input names by index; anything else is spelled out in full.

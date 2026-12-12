@@ -22,7 +22,6 @@ mod args;
 mod buffer;
 mod layout;
 mod playback;
-mod timeline;
 
 #[cfg(all(test, feature = "play"))]
 mod fake;
@@ -34,6 +33,8 @@ mod media;
 mod metrics;
 #[cfg(feature = "play")]
 mod output;
+#[cfg(feature = "play")]
+mod timeline;
 #[cfg(feature = "play")]
 mod video;
 #[cfg(feature = "play")]
@@ -47,11 +48,12 @@ pub async fn run(
 	origin: moq_net::origin::Consumer,
 	broadcast: String,
 	args: Args,
+	echo: Option<crate::report::EchoTarget>,
 	network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	if args.select.video == Some(crate::subscribe::Mode::Off) {
-		headless::run(origin, broadcast, args, network).await
+		headless::run(origin, broadcast, args, echo, network).await
 	} else {
-		window::run(origin, broadcast, args, network)
+		window::run(origin, broadcast, args, echo, network)
 	}
 }

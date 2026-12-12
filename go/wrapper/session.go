@@ -36,7 +36,7 @@ type ConnectionState struct {
 
 // ConnectionPhase is where a connection is in its lifecycle, carrying that phase's data:
 // ConnectionPhaseConnecting, ConnectionPhaseConnected, ConnectionPhaseDisconnected,
-// ConnectionPhaseMigrating, or ConnectionPhaseClosed.
+// ConnectionPhaseMigrating, ConnectionPhaseClosed, or ConnectionPhaseUnknown.
 type ConnectionPhase interface {
 	isConnectionPhase()
 }
@@ -75,7 +75,11 @@ type ConnectionPhaseClosed struct {
 	Failure error
 }
 
+// ConnectionPhaseUnknown is a phase this version of the package cannot name yet.
+type ConnectionPhaseUnknown struct{}
+
 func (ConnectionPhaseConnecting) isConnectionPhase()   {}
+func (ConnectionPhaseUnknown) isConnectionPhase()      {}
 func (ConnectionPhaseConnected) isConnectionPhase()    {}
 func (ConnectionPhaseDisconnected) isConnectionPhase() {}
 func (ConnectionPhaseMigrating) isConnectionPhase()    {}
@@ -102,6 +106,8 @@ func connectionStateFromFFI(state ffi.MoqConnectionState) ConnectionState {
 		phase = ConnectionPhaseMigrating{Version: p.Version, Failure: failure(p.Failure)}
 	case ffi.MoqConnectionPhaseClosed:
 		phase = ConnectionPhaseClosed{Failure: failure(p.Failure)}
+	case ffi.MoqConnectionPhaseUnknown:
+		phase = ConnectionPhaseUnknown{}
 	}
 	return ConnectionState{Revision: state.Revision, Connects: state.Connects, Phase: phase}
 }
@@ -141,7 +147,7 @@ func (s *Session) Grants() *GrantConsumer {
 // GrantConsumer follows the grant a session's peer gave it: the union of every
 // token the session presented.
 //
-// AUTH is only on moq-lite-07-wip; elsewhere the grant stays nil.
+// AUTH is only on moq-lite-07; elsewhere the grant stays nil.
 type GrantConsumer struct {
 	inner *ffi.MoqGrantConsumer
 }
@@ -258,7 +264,8 @@ func (a *Allocator) Reserve(demand *TrackDemand, maxBps uint64) *Reservation {
 // Reservation is one track's standing claim on an Allocator.
 //
 // Rate is a snapshot: nil means no estimate, so hold the current rate, and 0 is
-// a real zero rate. While nothing subscribes it is the share the track would get.
+// a real zero rate. While nothing subscribes (on a session's allocator, nothing
+// through its own connection) it is the share the track would get.
 // Update(0) relinquishes the allocation while the track stays subscribed; the
 // handle remains usable and a later Update can claim bandwidth again.
 type Reservation struct {
@@ -275,6 +282,13 @@ func (r *Reservation) Rate() *uint64 {
 // target; it does not close the track or destroy the native handle.
 func (r *Reservation) Update(maxBps uint64) {
 	r.inner.Update(maxBps)
+}
+
+// Cancel lets go of the claim now, from any goroutine: one from Allocator.Reserve
+// returns its slice to the other reservations, while a producer's own claim stays
+// the producer's and only this view of it ends. Rate is nil afterwards. Terminal.
+func (r *Reservation) Cancel() {
+	r.inner.Cancel()
 }
 
 // Viewers returns the session's viewers, dividing the connection's receive
@@ -329,7 +343,8 @@ func (v *Viewer) Rate() *uint64 {
 
 // Update changes the ceiling, keeping the same claim, as when a catalog enables
 // or disables a rendition. Errors with ErrOutOfRange, keeping the previous
-// ceiling, when the ceilings would sum above 2^53 - 1.
+// ceiling, when the ceilings would sum above 2^53 - 1, and with ErrCancelled
+// after Cancel.
 func (v *Viewer) Update(maxBps uint64) error {
 	return v.inner.Update(maxBps)
 }
@@ -340,6 +355,13 @@ func (v *Viewer) Update(maxBps uint64) error {
 // the viewer is unusable afterwards.
 func (v *Viewer) Close() {
 	v.inner.Destroy()
+}
+
+// Cancel stops watching the broadcast now, from any goroutine, returning its
+// slice of the receive estimate to the other viewers; Close still releases the
+// handle. Terminal.
+func (v *Viewer) Cancel() {
+	v.inner.Cancel()
 }
 
 // RatePolicy maps a reservation's grant onto a sender's bitrate: MaxBps caps it,
@@ -395,7 +417,7 @@ func (s *Session) Consume() *OriginConsumer {
 // (ErrClosed for code 0, a clean close).
 // moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
 // versions and IETF wait only for transport ACKs.
-// Finish or abort live tracks first; the drain times out after one second.
+// Finish or close live tracks first; the drain times out after one second.
 func (s *Session) Shutdown() {
 	s.inner.Shutdown()
 }

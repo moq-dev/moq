@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// `publish` and `subscribe`, spelled as [`Claims`] are.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Scope>", into = "crate::wire::Scope")]
+#[non_exhaustive]
 pub struct Scope {
 	/// The root for the publish/subscribe prefixes below.
 	pub root: String,
@@ -29,6 +30,15 @@ pub struct Scope {
 }
 
 impl Scope {
+	/// A scope granting `publish` and `subscribe` beneath `root`.
+	pub fn new(root: impl Into<String>, publish: impl Into<Prefixes>, subscribe: impl Into<Prefixes>) -> Self {
+		Self {
+			root: root.into(),
+			publish: publish.into(),
+			subscribe: subscribe.into(),
+		}
+	}
+
 	/// Returns an error when the scope permits nothing, making the key unusable, or names
 	/// a malformed root. [`Key::with_scope`](crate::Key::with_scope) also refuses a root
 	/// [`Key::sign`](crate::Key::sign) would.
@@ -71,6 +81,7 @@ impl Scope {
 /// everything beneath it. The reference server's policy holds its anonymous and mTLS
 /// rules as this pair too, authorized at `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Permissions {
 	/// Prefixes the holder may subscribe to, relative to the authorized path.
 	pub subscribe: Prefixes,
@@ -117,7 +128,7 @@ impl Permissions {
 /// the cap. The registered `iss` and `sub` claims are read and ignored; any other field
 /// fails verification, since it might narrow the grant, and a misspelled `root` would
 /// otherwise widen it.
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Claims>", into = "crate::wire::Claims")]
 #[non_exhaustive]
 pub struct Claims {
@@ -191,6 +202,14 @@ impl Claims {
 	/// Accepts an `Option` so a caller can pass one through without unwrapping it.
 	pub fn with_issued(mut self, at: impl Into<Option<kio::clock::Wall>>) -> Self {
 		self.issued = at.into();
+		self
+	}
+
+	/// Refuse the token before this time. Enforced by [`Key::verify`](crate::Key::verify).
+	///
+	/// Accepts an `Option` so a caller can pass one through without unwrapping it.
+	pub fn with_not_before(mut self, at: impl Into<Option<kio::clock::Wall>>) -> Self {
+		self.not_before = at.into();
 		self
 	}
 
@@ -290,6 +309,19 @@ mod tests {
 		};
 		let json = serde_json::to_value(&claims).unwrap();
 		assert_eq!((json["exp"].as_u64(), json["nbf"].as_u64()), (Some(1), Some(2)));
+	}
+
+	/// The builder sets what a literal does, and whole-second claims round-trip equal.
+	#[test]
+	fn builder_round_trips_equal() {
+		let at = kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(1_000);
+		let claims = Claims::default()
+			.with_publish(prefixes(&["room"]))
+			.with_not_before(at)
+			.with_expires(at + Duration::from_secs(60));
+		assert_eq!(claims.not_before, Some(at));
+		let json = serde_json::to_string(&claims).unwrap();
+		assert_eq!(serde_json::from_str::<Claims>(&json).unwrap(), claims);
 	}
 
 	fn create_test_claims() -> Claims {
@@ -494,8 +526,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_claims_validation_success() {
+	#[kio::test]
+	async fn test_claims_validation_success() {
 		let claims = create_test_claims();
 		assert!(claims.validate().is_ok());
 	}
@@ -539,8 +571,8 @@ mod tests {
 		assert!(claims.validate().is_ok());
 	}
 
-	#[test]
-	fn test_claims_serde() {
+	#[kio::test]
+	async fn test_claims_serde() {
 		let claims = create_test_claims();
 		let json = serde_json::to_string(&claims).unwrap();
 		let deserialized: Claims = serde_json::from_str(&json).unwrap();

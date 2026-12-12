@@ -1,7 +1,6 @@
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import {
 	type Computed,
@@ -17,7 +16,7 @@ import {
 import { rotateDimensions } from "@moq/video";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
 import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config.ts";
 import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
@@ -605,9 +604,13 @@ class Rendition {
 	timestamp = new Signal<Duration | undefined>(undefined);
 	frame = new Signal<VideoFrame | undefined>(undefined);
 
-	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
-	// Its subscription and its consumer take the same delay.
+	// A cold join starts the shared max delay behind the live edge, which is also how late it may fall:
+	// the playout delay when live, and the delay plus the lookahead when buffered, so a reply written in
+	// one burst ahead of its playback starts at its opening. Its subscription and its consumer take the
+	// same delay.
 	#delay: Getter<Container.Delay>;
+	// Oldest first while buffered; an update carries a toggle to the live subscription.
+	#order: Getter<Moq.Track.Order>;
 	#priority: Getter<number>;
 
 	// Network jitter + decode buffer.
@@ -665,7 +668,8 @@ class Rendition {
 		this.stats = props.stats;
 		this.tally = props.tally;
 		this.key = props.key;
-		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		this.#delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
+		this.#order = new Derived([this.sync.out.buffered], mediaOrder);
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
 
@@ -719,6 +723,7 @@ class Rendition {
 			track: this.name,
 			priority: this.#priority,
 			delay: this.#delay,
+			order: this.#order,
 		});
 		if (!sub) return;
 
@@ -824,7 +829,7 @@ class Rendition {
 		// Publish the arrival estimate for the "auto" target.
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
-		this.#description = this.config.description ? Util.Hex.toBytes(this.config.description) : undefined;
+		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
 		this.#configure(decoder);
 
 		let previous: Duration | undefined;
@@ -887,7 +892,7 @@ class Rendition {
 
 		const initSegment = base64ToBytes(container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
-		const description = this.config.description ? Util.Hex.toBytes(this.config.description) : init.description;
+		const description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : init.description;
 
 		const consumer = this.#consume(effect, sub, new Cmaf.Format(init));
 
@@ -979,7 +984,7 @@ class Rendition {
 		try {
 			// Wait on the first picture, which is due the moment startup releases, so decoding
 			// resumes with the whole floor still ahead instead of once it has played out.
-			await effect.race(refill, this.clock.wait(first, waiting.abort));
+			await effect.race([refill, this.clock.wait(first, waiting.abort)]);
 		} finally {
 			waiting.close();
 		}

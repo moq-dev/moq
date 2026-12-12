@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::Path;
-use crate::route::NodeId;
+use crate::route::NodeName;
 use crate::route::node::{self, Msg, Output, Stream};
 use crate::route::relay::{Change, Edit, Hop, Offer, Port, Role};
 
@@ -61,7 +61,7 @@ struct Held {
 	route: crate::origin::RouteInfo,
 }
 
-type ServedKey = (NodeId, Path, crate::Identity);
+type ServedKey = (NodeName, Path, crate::Identity);
 
 /// One upstream session and what it serves into the origin.
 struct Upstream {
@@ -87,6 +87,7 @@ fn release(claim: crate::origin::Claim, gone: node::Gone) {
 		node::Gone::Lost => claim.retire(false),
 		node::Gone::Ended => claim.retire(true),
 		node::Gone::Withdrawn => claim.withdrawn(),
+		_ => claim.retire(false),
 	}
 }
 
@@ -136,6 +137,8 @@ impl RouteMesh {
 				cost: 1,
 				priority: 0,
 				upstream: false,
+				local: false,
+				view_local: false,
 				role: Role::Routing(route_id(300 + j as u64)),
 			};
 			let tag = mesh.tag();
@@ -164,12 +167,12 @@ impl RouteMesh {
 	}
 
 	/// The forwarding node `r` behind the upstream neighbours.
-	fn relay(r: usize) -> NodeId {
+	fn relay(r: usize) -> NodeName {
 		route_id(1_000 + r as u64)
 	}
 
 	/// The upstream neighbour `i`.
-	fn upstream(i: usize) -> NodeId {
+	fn upstream(i: usize) -> NodeName {
 		route_id(100 + i as u64)
 	}
 
@@ -204,6 +207,8 @@ impl RouteMesh {
 			cost: 1 + i as u64,
 			priority: 0,
 			upstream: false,
+			local: false,
+			view_local: false,
 			role: Role::Routing(Self::upstream(i)),
 		};
 		let tag = self.tag();
@@ -319,7 +324,8 @@ impl RouteMesh {
 	pub fn own(&mut self, claims: usize) -> RouteTally {
 		for c in 1..=claims {
 			let broadcast = (Path::new(&format!("own/{c}")).unwrap(), self.identity.clone());
-			self.node.own(false, broadcast, Change::Live(route_claim(0, 0)));
+			self.node
+				.own(Default::default(), broadcast, Change::Live(route_claim(0, 0)));
 		}
 		self.collect()
 	}
@@ -329,7 +335,11 @@ impl RouteMesh {
 	pub fn remark(&mut self) -> RouteTally {
 		self.marked = !self.marked;
 		let broadcast = (Path::new("own/0").unwrap(), self.identity.clone());
-		self.node.own(self.marked, broadcast, Change::Live(route_claim(0, 0)));
+		let filing = crate::route::node::Filing {
+			marked: self.marked,
+			remote: false,
+		};
+		self.node.own(filing, broadcast, Change::Live(route_claim(0, 0)));
 		self.collect()
 	}
 
@@ -379,9 +389,11 @@ impl RouteMesh {
 				path,
 				identity,
 				served,
+				..
 			} => {
 				let lane = crate::origin::Lane {
 					primary: served.primary,
+					exported: served.exported,
 					priority: Some(served.priority),
 					above: u8::try_from(served.attr.above).unwrap_or(u8::MAX),
 					lifecycle: served.lifecycle,
@@ -413,11 +425,13 @@ impl RouteMesh {
 				path,
 				identity,
 				gone,
+				..
 			} => {
 				if let Some(held) = up.served.remove(&(node, path, identity)) {
 					release(held.claim, gone);
 				}
 			}
+			_ => {}
 		}
 	}
 }

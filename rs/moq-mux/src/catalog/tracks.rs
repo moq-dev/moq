@@ -17,15 +17,14 @@ use super::hang::{Catalog, CatalogExt};
 /// ```
 /// # use std::collections::BTreeMap;
 /// # use hang::catalog::{JsonConfig, Mode};
-/// # use moq_mux::catalog::{Estimate, RenditionConfig};
-/// # use moq_mux::catalog::hang::{Catalog, CatalogExt};
+/// # use moq_mux::catalog::{Estimate, Published, RenditionConfig};
+/// # use moq_mux::catalog::hang::Catalog;
 /// # use serde::{Deserialize, Serialize};
 /// #[derive(Serialize, Deserialize, Clone, Default)]
 /// struct Ext {
 ///     #[serde(rename = "com.example.mavlink", default)]
 ///     mavlink: BTreeMap<String, Mavlink>,
 /// }
-/// impl CatalogExt for Ext {}
 ///
 /// #[derive(Serialize, Deserialize, Clone)]
 /// struct Mavlink {
@@ -38,6 +37,8 @@ use super::hang::{Catalog, CatalogExt};
 ///         &mut self.config
 ///     }
 /// }
+///
+/// impl Published for Mavlink {}
 ///
 /// impl RenditionConfig<Ext> for Mavlink {
 ///     fn insert(self, catalog: &mut Catalog<Ext>, name: &str) {
@@ -89,7 +90,7 @@ use super::hang::{Catalog, CatalogExt};
 ///
 /// [`Reserved::track`] and [`Producer::track`](super::Producer::track) enroll the track in the
 /// broadcast timeline, measure it, and keep its estimate current automatically.
-pub trait RenditionConfig<E: CatalogExt>: Clone + Send + 'static {
+pub trait RenditionConfig<E: CatalogExt>: Published {
 	/// Whether container or data-track writes should update this config's estimate fields.
 	fn detects() -> bool {
 		false
@@ -112,6 +113,20 @@ pub trait RenditionConfig<E: CatalogExt>: Clone + Send + 'static {
 	/// Replace the config's [`Estimate`] fields. Defaults to discarding them.
 	fn set_estimate(&mut self, _estimate: Estimate) {}
 }
+
+/// A config type a catalog rendition publishes: the half of [`RenditionConfig`] that doesn't name
+/// the catalog extension.
+///
+/// It gates the [`container::Producer`](crate::container::Producer) methods that edit a published
+/// rendition, so a producer built without one (`Producer<C, ()>`) has none of them. Implement it
+/// (no methods) beside [`RenditionConfig`].
+pub trait Published: Clone + Send + 'static {}
+
+impl Published for hang::catalog::JsonConfig {}
+impl Published for hang::catalog::BinaryConfig {}
+impl Published for hang::catalog::VideoConfig {}
+impl Published for hang::catalog::AudioConfig {}
+impl Published for hang::catalog::TextConfig {}
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::JsonConfig {
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
@@ -403,8 +418,7 @@ fn write<E: CatalogExt, C: RenditionConfig<E>>(catalog: &mut Catalog<E>, name: &
 	Ok(())
 }
 
-/// Refuse an edit that redefines rendition `name`'s track identity in place: a publisher whose
-/// decoder identity changed publishes under a new name instead.
+/// Refuse an in-place change to the fields that determine the track identity of `name`.
 fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name: &str) -> crate::Result<()> {
 	if let (Some(previous), Some(next)) = (previous.video.renditions.get(name), next.video.renditions.get(name))
 		&& !previous.same_identity(next)
@@ -412,6 +426,11 @@ fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name:
 		return Err(crate::Error::IdentityChanged(name.to_string()));
 	}
 	if let (Some(previous), Some(next)) = (previous.audio.renditions.get(name), next.audio.renditions.get(name))
+		&& !previous.same_identity(next)
+	{
+		return Err(crate::Error::IdentityChanged(name.to_string()));
+	}
+	if let (Some(previous), Some(next)) = (previous.text.renditions.get(name), next.text.renditions.get(name))
 		&& !previous.same_identity(next)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));
@@ -817,6 +836,14 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		Ok(())
 	}
 
+	/// Write `config` into the catalog and publish it as a dropped catalog [`Guard`](super::Guard)
+	/// does: a failed publish drops the catalog tracks rather than returning. Errors only when
+	/// `config` is refused before it reaches the catalog.
+	pub(crate) fn replace_on_drop(&mut self, config: C) -> crate::Result<()> {
+		drop(self.stage(config)?);
+		Ok(())
+	}
+
 	/// Write `config` into the catalog, leaving the caller to choose how the guard publishes it.
 	fn stage(&mut self, config: C) -> crate::Result<super::Guard<'_, E>> {
 		if !self.present {
@@ -856,6 +883,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Drop for Rendition<E, C> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::catalog::Stream as _;
 
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
@@ -974,13 +1002,11 @@ mod tests {
 	#[test]
 	fn rejected_jitter_is_not_retained() {
 		let (_broadcast, catalog, mut rendition) = video_track();
-		for jitter in [Duration::ZERO, Duration::MAX] {
-			assert!(rendition.set(config(None, Some(jitter))).is_err());
-			assert!(catalog.snapshot().video.renditions.is_empty());
-		}
+		assert!(rendition.set(config(None, Some(Duration::MAX))).is_err());
+		assert!(catalog.snapshot().video.renditions.is_empty());
 		rendition.set(config(None, Some(Duration::from_millis(100)))).unwrap();
 		let mut invalid = rendition.config().unwrap();
-		invalid.jitter = Some(Duration::ZERO);
+		invalid.jitter = Some(Duration::MAX);
 		assert!(rendition.replace(invalid).is_err());
 		assert_eq!(
 			catalog.snapshot().video.renditions.values().next().unwrap().jitter,
@@ -1191,7 +1217,7 @@ mod tests {
 		}
 		.try_into()
 		.unwrap();
-		config.jitter = Some(Duration::ZERO);
+		config.jitter = Some(Duration::MAX);
 		assert!(crate::codec::aac::Import::new(track, reserved, config).is_err());
 		assert!(catalog.snapshot().audio.renditions.is_empty());
 	}
@@ -1466,8 +1492,6 @@ mod tests {
 			solo.serialize(serializer)
 		}
 
-		impl CatalogExt for TelemetryExt {}
-
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Telemetry {
 			schema: String,
@@ -1475,6 +1499,7 @@ mod tests {
 			bitrate: Option<u64>,
 		}
 
+		impl super::Published for Telemetry {}
 		impl RenditionConfig<TelemetryExt> for Telemetry {
 			fn detects() -> bool {
 				true
@@ -1521,6 +1546,7 @@ mod tests {
 			wrote: bool,
 		}
 
+		impl super::Published for Exploding {}
 		impl RenditionConfig<TelemetryExt> for Exploding {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				if self.wrote {
@@ -1567,6 +1593,7 @@ mod tests {
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Stubborn;
 
+		impl super::Published for Stubborn {}
 		impl RenditionConfig<TelemetryExt> for Stubborn {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.stubborn.insert(name.to_string(), self);
@@ -1624,6 +1651,7 @@ mod tests {
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Solo;
 
+		impl super::Published for Solo {}
 		impl RenditionConfig<TelemetryExt> for Solo {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.solo.insert(name.to_string(), self);

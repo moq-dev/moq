@@ -8,6 +8,7 @@
  * @module
  */
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import type * as broadcast from "./broadcast.ts";
 import type * as datagram from "./datagram.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
@@ -36,7 +37,8 @@ export interface Broadcast {
 	/** Create a datagram track, listed unless `listed` is false, as a session's track riding a stream track's subscription. */
 	createDatagrams(name: string, info: Partial<datagram.Info>, listed?: boolean): datagram.Producer | undefined;
 	requestedDatagrams(): Promise<datagram.Request | undefined>;
-	subscribe(name: string, options?: track.Subscription): track.Subscriber;
+	/** Subscribe `name`, counted in `audience` (a session's connection) while it lasts. */
+	subscribe(name: string, options?: track.Subscription, audience?: Audience): track.Subscriber;
 	/** The track's properties; `hold` keeps the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the answer abandons the lookup. */
 	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info>;
 	/**
@@ -44,7 +46,13 @@ export interface Broadcast {
 	 * none. With `timescale`, its `frame` is that frame's moq-timestamp Object ID at that scale.
 	 */
 	largest(name: string, timescale?: Timescale): track.Position | undefined;
-	/** Fetch one group; absent when the session's version has no FETCH, so callers never ask. */
+	/**
+	 * The copy of track `name` the source holds now, read without subscribing or requesting it:
+	 * what a standby compares its reports with. Undefined while nothing serves it, and absent where
+	 * no single copy stands behind the name.
+	 */
+	cached?(name: string): track.Producer | undefined;
+	/** Fetch one group; absent when the session's version cannot fetch, so callers never ask. */
 	fetchGroup?(name: string, key: bigint, options?: track.FetchGroupOptions): Promise<GroupConsumer>;
 	requested(): Promise<track.Request | undefined>;
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.

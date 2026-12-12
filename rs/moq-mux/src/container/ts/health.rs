@@ -174,8 +174,7 @@ impl Multiplex {
 		self.sync.routed(buf, at, &mut self.errors);
 	}
 
-	/// The parser is about to drain `buf` up to `off`: check the sync byte positions in the
-	/// rest of it, which no packet will be routed from, and carry the grid over.
+	/// Grade the sync positions before `off` and carry the grid into the retained bytes.
 	pub(super) fn drained(&mut self, buf: &[u8], off: usize) {
 		self.sync.drained(buf, off, &mut self.errors);
 	}
@@ -783,9 +782,8 @@ impl Sync {
 	}
 
 	fn drained(&mut self, buf: &[u8], off: usize, errors: &mut Errors) {
-		self.walk(buf, buf.len(), errors);
-		// Every position before the end of `buf` has been checked, so the next is at or past
-		// `off`.
+		// Held packets are graded when they route.
+		self.walk(buf, off, errors);
 		self.next = self.next.map(|next| next - off);
 	}
 
@@ -1136,7 +1134,7 @@ mod test {
 			let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 			let mut import = Import::new(broadcast, catalog.reserve());
 			for piece in self.out.chunks(chunk) {
-				import.decode(piece).unwrap();
+				import.decode_at(piece, None).unwrap();
 			}
 			import.stats()
 		}
@@ -1197,7 +1195,7 @@ mod test {
 				let mut import = Import::new(broadcast, catalog.reserve());
 				let mut feed = Feed::default();
 				feed.clean(0, 100);
-				import.decode(&std::mem::take(&mut feed.out)).unwrap();
+				import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 				for t in (100..=1_000).step_by(100) {
 					wait(100).await;
 					if continuing {
@@ -1210,7 +1208,7 @@ mod test {
 						feed.pcr(90 * MS, false);
 					}
 					feed.null();
-					import.decode(&std::mem::take(&mut feed.out)).unwrap();
+					import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 				}
 				let stats = import.stats();
 				assert_eq!(stats.pcr_repetition_error, 1, "{continuing} {repeated}: {stats:?}");
@@ -1280,20 +1278,20 @@ mod test {
 				// Long enough to measure the rate, then a packet at a time, with a long wait in
 				// front of packets that carry no PCR.
 				feed.clean(0, 3_000);
-				import.decode(&std::mem::take(&mut feed.out)).unwrap();
+				import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 				feed.clean(3_000, 5_000);
 				for (i, packet) in feed.out.chunks(188).enumerate() {
 					if i % 40 == 1 {
 						wait(400).await;
 					}
-					import.decode(packet).unwrap();
+					import.decode_at(packet, None).unwrap();
 				}
 			} else {
 				// Too short to measure: chunks of 20 packets, each carrying a PCR, 400 ms apart.
 				feed.clean(0, 1_500);
 				for chunk in feed.out.chunks(188 * 20) {
 					wait(400).await;
-					import.decode(chunk).unwrap();
+					import.decode_at(chunk, None).unwrap();
 				}
 			}
 			assert_eq!(import.stats().health(), [0; 9], "measured {measured}");
@@ -1310,10 +1308,10 @@ mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve());
 		let half = CLIP.len() / 2 / 188 * 188;
-		import.decode(&CLIP[..half]).unwrap();
+		import.decode_at(&CLIP[..half], None).unwrap();
 		wait(1_000).await;
 		for packet in CLIP[half..].chunks(188) {
-			import.decode(packet).unwrap();
+			import.decode_at(packet, None).unwrap();
 		}
 		let import = import.finish().unwrap();
 		assert_eq!(import.stats().health(), [0; 9]);
@@ -1382,14 +1380,14 @@ mod test {
 		let mut import = Import::new(broadcast, catalog.reserve());
 		let mut feed = Feed::default();
 		feed.run(0, 100, |t, _| t * MS, |_, part| part != Part::Pcr);
-		import.decode(&std::mem::take(&mut feed.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 		wait(100).await;
 		feed.null();
-		import.decode(&std::mem::take(&mut feed.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 		assert_eq!(import.stats().pcr_repetition_error, 0, "exactly 100 ms is on time");
 		wait(1).await;
 		feed.null();
-		import.decode(&std::mem::take(&mut feed.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 		assert_eq!(import.stats().pcr_repetition_error, 1);
 	}
 
@@ -1413,7 +1411,7 @@ mod test {
 			let mut import = Import::new(broadcast, catalog.reserve());
 			let mut feed = Feed::default();
 			feed.clean(0, 100);
-			import.decode(&std::mem::take(&mut feed.out)).unwrap();
+			import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 			wait(1_000).await;
 			assert_eq!(import.stats().health(), [0; 9], "no timer");
 			match resume {
@@ -1422,7 +1420,7 @@ mod test {
 				Resume::Stepped => feed.clean(1_000, 1_100),
 				Resume::Stalled => feed.run(100, 200, |t, _| t * MS, |_, part| part != Part::Pcr),
 			}
-			import.decode(&std::mem::take(&mut feed.out)).unwrap();
+			import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 			let import = import.finish().unwrap();
 			let stats = import.stats();
 			let (pat, pts, pcr) = match resume {
@@ -1453,11 +1451,11 @@ mod test {
 			let mut import = Import::new(broadcast, catalog.reserve());
 			let mut feed = Feed::default();
 			feed.clean(0, 200);
-			import.decode(&std::mem::take(&mut feed.out)).unwrap();
+			import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 			wait(50).await;
 			// The PCR alone steps back: held until a stream says whether the source stepped.
 			feed.pcr((190 * MS + PCR_WRAP - 5_000 * MS) % PCR_WRAP, false);
-			import.decode(&std::mem::take(&mut feed.out)).unwrap();
+			import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 			assert!(import.held() >= 188, "the step is held");
 			wait(200).await;
 			if eof {
@@ -1467,7 +1465,7 @@ mod test {
 				// is missing from when the held one arrived.
 				feed.pes(VIDEO, 200 * 90, false);
 				feed.pes(PEER, 200 * 90, false);
-				import.decode(&std::mem::take(&mut feed.out)).unwrap();
+				import.decode_at(&std::mem::take(&mut feed.out), None).unwrap();
 				assert!(import.held() < 188, "the step cleared");
 			}
 			let stats = import.stats();
@@ -1702,6 +1700,35 @@ mod test {
 		assert_eq!(stats.health().iter().sum::<u64>(), 2, "{stats:?}");
 	}
 
+	#[test]
+	fn a_held_packet_is_graded_only_when_consumed() {
+		let mut sync = super::Sync::default();
+		let mut errors = super::Errors::default();
+		let good = [0x47; 188];
+		for _ in 0..super::SYNC_ACQUIRED {
+			sync.routed(&good, 0, &mut errors);
+			sync.drained(&good, 188, &mut errors);
+		}
+		let bad = [0; 188];
+		sync.drained(&bad, 0, &mut errors);
+		assert_eq!(errors.sync_byte_error, 0);
+		sync.drained(&bad, 188, &mut errors);
+		assert_eq!(errors.sync_byte_error, 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_last_partial_packet_is_graded_at_eof() {
+		let mut feed = Feed::default();
+		feed.clean(0, 500);
+		feed.out.extend_from_slice(&[0; 100]);
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut import = Import::new(broadcast, catalog.reserve());
+		import.decode_at(&feed.out, None).unwrap();
+		assert_eq!(import.stats().sync_byte_error, 0);
+		assert_eq!(import.finish().unwrap().stats().sync_byte_error, 1);
+	}
+
 	/// One corrupt sync byte is an error without losing sync; two in a row lose it, and five
 	/// good ones acquire it again, so the next corrupt byte counts once more.
 	#[tokio::test(start_paused = true)]
@@ -1758,7 +1785,7 @@ mod test {
 		let mut null = vec![0x47, 0x1f, 0xff, 0x10];
 		null.resize(188, 0xff);
 		data.extend_from_slice(&null);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.stats().transport_error, 1);
 	}
 }

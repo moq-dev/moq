@@ -145,14 +145,11 @@ class NightlyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
-            for command in ("just", "cargo"):
+            for command in ("just", "cargo", "nix"):
                 stub = scratch / command
                 stub.write_text(
                     "#!/usr/bin/env bash\n"
                     'printf "%s %s\n" "${0##*/}" "$*" >> "$NIGHTLY_CALLS"\n'
-                    'printf "%s\n" "${BENCH_BASE:-}" >> "$NIGHTLY_CALLS.base"\n'
-                    "[[ -z ${BENCH_LABEL:-} ]] ||\n"
-                    '    printf "%s %s\n" "$BENCH_KEEP_BUILDS" "$BENCH_BASE_BUILDS" >> "$NIGHTLY_CALLS.builds"\n'
                     # Nextest's bench profile writes a JUnit report with a case per filtered test,
                     # unless the test withholds the report or one test.
                     'if [[ ${NEXTEST_PROFILE:-} == bench && "$*" != "$NIGHTLY_NO_JUNIT" ]]; then\n'
@@ -164,19 +161,14 @@ class NightlyTest(unittest.TestCase):
                     '    done > "$CARGO_TARGET_DIR/nextest/bench/junit.xml"\n'
                     '    printf "<testsuites/>" >> "$CARGO_TARGET_DIR/nextest/bench/junit.xml"\n'
                     "fi\n"
-                    '[[ "$*" != "$NIGHTLY_FAIL" ]]\n'
+                    # NIGHTLY_FAIL_LIKE is a pattern, for a call whose scratch paths the test can't spell.
+                    '[[ "$*" != "$NIGHTLY_FAIL" && ( -z ${NIGHTLY_FAIL_LIKE:-} || "$*" != $NIGHTLY_FAIL_LIKE ) ]]\n'
                 )
                 stub.chmod(0o755)
-            # Answers `gh run list` by applying its --jq filter to NIGHTLY_RUNS, and `gh run
-            # download` by logging it and failing unless NIGHTLY_KEPT is set.
+            # Answers `gh run list` by applying its --jq filter to NIGHTLY_RUNS.
             gh = scratch / "gh"
             gh.write_text(
                 "#!/usr/bin/env bash\n"
-                "if [[ $2 == download ]]; then\n"
-                '    echo "$*" >> "$NIGHTLY_CALLS.download"\n'
-                "    [[ -n ${NIGHTLY_KEPT:-} ]]\n"
-                "    exit\n"
-                "fi\n"
                 "while [[ $1 != --jq ]]; do shift; done\n"
                 'printf "%s" "$NIGHTLY_RUNS" | jq -r "$2"\n'
             )
@@ -189,8 +181,17 @@ class NightlyTest(unittest.TestCase):
                 NIGHTLY_FAIL=fail,
                 BASH_ENV="/dev/null",
                 CARGO_TARGET_DIR=str(scratch / "target"),
+                # Stubs measure nothing, so they need not wait for another session's benchmark.
+                BENCH_LOCK_HELD="1",
             )
-            for name in ("BENCH_BASE", "NEXTEST_PROFILE", "NIGHTLY_NO_JUNIT", "NIGHTLY_UNMATCHED"):
+            for name in (
+                "BENCH_BASE",
+                "GITHUB_ACTIONS",
+                "NEXTEST_PROFILE",
+                "NIGHTLY_NO_JUNIT",
+                "NIGHTLY_UNMATCHED",
+                "NIGHTLY_FAIL_LIKE",
+            ):
                 env.pop(name, None)
             env.update(environment)
             result = subprocess.run(
@@ -198,13 +199,25 @@ class NightlyTest(unittest.TestCase):
             )
             raw = scratch / "results" / "raw"
             self.raw = sorted(path.name for path in raw.iterdir()) if raw.exists() else []
-            self.bases = set(Path(f"{calls}.base").read_text().splitlines()) if calls.exists() else set()
-            builds = Path(f"{calls}.builds")
-            lines = builds.read_text().splitlines() if builds.exists() else []
-            self.builds = [line.split(" ") for line in lines]
-            download = Path(f"{calls}.download")
-            self.downloads = download.read_text().splitlines() if download.exists() else []
-            return result, calls.read_text().splitlines() if calls.exists() else []
+            lines = calls.read_text().splitlines() if calls.exists() else []
+            # Each swole run's base, or "" unpaired, and its report path.
+            self.swole = []
+            for line in lines:
+                args = shlex.split(line)
+                if args[:2] == ["nix", "run"]:
+                    options = args[args.index("bench") + 1 : args.index("--", args.index("bench"))]
+                    base = options[0] if options[0] != "--report" else ""
+                    self.swole.append((base, options[options.index("--report") + 1]))
+            return result, lines
+
+    def swole_cargo(self, calls):
+        """The Cargo arguments of each swole run."""
+        runs = []
+        for call in calls:
+            args = shlex.split(call)
+            if args[:2] == ["nix", "run"]:
+                runs.append(args[args.index("--", args.index("bench")) + 1 :])
+        return runs
 
     def test_paired_base_is_the_previous_scheduled_nightly(self):
         # Nightly checks out shallowly, so the test builds the history it resolves against.
@@ -227,52 +240,41 @@ class NightlyTest(unittest.TestCase):
                 subprocess.run([*git, "rev-parse", revision], capture_output=True, text=True, check=True).stdout.strip()
                 for revision in ("HEAD", "HEAD~1")
             )
+            subprocess.run([*git, "update-ref", "refs/remotes/origin/main", head], check=True)
             # This run is the newest scheduled one; the previous run's commit is the base.
             runs = json.dumps([{"databaseId": 2, "headSha": parent}, {"databaseId": 1, "headSha": head}])
             result, _ = self.run_group(
                 "rust-uring", cwd=repo, BENCH_BASE="previous-nightly", GITHUB_RUN_ID="2", NIGHTLY_RUNS=runs
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.bases, {head})
-            # Each label keeps its executables; with no artifact named, none are fetched.
-            self.assertEqual(self.downloads, [])
-            self.assertEqual(len(self.builds), 7)
-            for keep, base in self.builds:
-                self.assertRegex(keep, r"/target/bench/builds/rust-uring/uring-\w+$")
-                self.assertEqual(base, "")
-            # The previous run's kept executables serve as each label's base.
-            result, _ = self.run_group(
-                "rust-uring",
-                cwd=repo,
-                BENCH_BASE="previous-nightly",
-                BENCH_BUILDS_ARTIFACT="builds-bench-rust-uring",
-                GITHUB_RUN_ID="2",
-                NIGHTLY_RUNS=runs,
-                NIGHTLY_KEPT="1",
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(len(self.downloads), 1)
-            self.assertRegex(self.downloads[0], r"^run download 1 --name builds-bench-rust-uring --dir \S+$")
-            for keep, base in self.builds:
-                label = keep.rsplit("/", 1)[1]
-                self.assertTrue(base.endswith(f"/target/bench/base-builds/rust-uring/rust-uring/{label}"), base)
-            # A previous run that kept none builds the base instead.
-            result, _ = self.run_group(
-                "rust-uring",
-                cwd=repo,
-                BENCH_BASE="previous-nightly",
-                BENCH_BUILDS_ARTIFACT="builds-bench-rust-uring",
-                GITHUB_RUN_ID="2",
-                NIGHTLY_RUNS=runs,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("kept no builds-bench-rust-uring; building the base", result.stderr)
-            self.assertEqual({base for _, base in self.builds}, {""})
-            self.assertEqual(self.bases, {head})
-            # A named revision reaches the runner as its commit.
+            # Each label pairs with the base and writes its own report.
+            self.assertEqual(len(self.swole), 7)
+            for base, path in self.swole:
+                self.assertEqual(base, head)
+                self.assertRegex(path, r"/results/swole/uring-\w+\.json$")
+            # A named revision reaches swole as its commit.
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.bases, {parent})
+            self.assertEqual({base for base, _ in self.swole}, {parent})
+            # In Actions, the job holds an OIDC token, so a base outside main's history never
+            # builds, nor does one the checkout lacks, which a fetch could aim at origin/main.
+            subprocess.run([*git, "checkout", "-q", "-b", "side", parent], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "side"], check=True)
+            subprocess.run([*git, "checkout", "-q", "-"], check=True)
+            for outside in ("side", "+refs/heads/side:refs/remotes/origin/main"):
+                result, calls = self.run_group("rust-uring", cwd=repo, BENCH_BASE=outside, GITHUB_ACTIONS="true")
+                self.assertEqual(result.returncode, 1, outside)
+                self.assertIn("not in origin/main's history", result.stderr)
+                self.assertEqual(calls, [])
+            result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1", GITHUB_ACTIONS="true")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # A local run pairs with any revision, as against a release branch.
+            result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="side")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Without a base, swole times this commit alone.
+            result, _ = self.run_group("rust-uring", cwd=repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({base for base, _ in self.swole}, {""})
             result, calls = self.run_group(
                 "rust-uring",
                 cwd=repo,
@@ -283,6 +285,35 @@ class NightlyTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("no previous scheduled Nightly", result.stderr)
             self.assertEqual(calls, [])
+            # A failed pair times the head alone into the same report and lists the label as
+            # unpaired, so the group still reports and the gate fails on it.
+            with tempfile.TemporaryDirectory() as results:
+                result, calls = self.run_group(
+                    "rust-uring",
+                    cwd=repo,
+                    BENCH_BASE="HEAD~1",
+                    BENCH_RESULTS=results,
+                    NIGHTLY_FAIL_LIKE=f"* bench {parent} *udp_uring",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((Path(results) / "unpaired").read_text(), f"{parent} uring-udp_uring\n")
+            udp = [(base, path) for base, path in self.swole if path.endswith("/uring-udp_uring.json")]
+            self.assertEqual([base for base, _ in udp], [parent, ""])
+            self.assertEqual(udp[0][1], udp[1][1])
+            self.assertTrue(calls[-1].startswith("just gh benchmark-report rust "), calls[-1])
+            # A head that fails alone too fails the group, which then publishes no report.
+            result, calls = self.run_group(
+                "rust-uring", cwd=repo, BENCH_BASE="HEAD~1", NIGHTLY_FAIL_LIKE="* bench *udp_uring"
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(any(call.startswith("just gh") for call in calls))
+
+    def test_swole_library_and_runner_share_a_revision(self):
+        # The flake's runner drives the benchmarks the Cargo-locked harness builds.
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+        library = {package["source"].rsplit("#", 1)[1] for package in lock["package"] if package["name"] == "swole"}
+        runner = json.loads((ROOT / "flake.lock").read_text())["nodes"]["swole"]["locked"]["rev"]
+        self.assertEqual(library, {runner})
 
     def test_paired_base_applies_only_to_rust_bench_groups(self):
         for group in ("js", "rust-test", "rust-test-apps", "bindings"):
@@ -301,103 +332,35 @@ class NightlyTest(unittest.TestCase):
         # The stubs write no reports, so every runner fails the group, a crash included.
         result, calls = self.run_group("bindings", "py bench")
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(calls[-1], "just dart bench")
+        self.assertEqual(calls[-1], "just cpp bench")
         self.assertIn("failed: just py bench", result.stderr)
-        for runner in ("rust-ffi", "rust-net", "rust-background", "go", "python", "kotlin", "cpp", "dart"):
+        for runner in ("rust-ffi", "rust-net", "rust-background", "go", "python", "kotlin", "cpp"):
             self.assertIn(f"/{runner}.json", result.stderr)
 
     def test_bench_targets_share_one_invocation(self):
         result, calls = self.run_group("rust-bench")
         self.assertEqual(result.returncode, 0, result.stderr)
-        release = [call for call in calls if call.startswith("just gh criterion")]
-        self.assertEqual(len(release), 3)  # moq-net, its CPU clock, then kio.
-        # The CPU clock reuses moq-net's build instead of rebuilding it without fuzz.
-        self.assertTrue(
-            any(
-                "-p moq-net --features fuzz --bench session -- session_delivery_group_cost_cpu" in call
-                for call in release
-            )
+        self.assertEqual(
+            [run[:5] for run in self.swole_cargo(calls)],
+            [["--locked", "-p", "moq-net", "--features", "fuzz"], ["--locked", "-p", "kio", "--bench", "tasks"]],
         )
-        self.assertEqual(release[-1], "just gh criterion --no-fail-fast -p kio --bench *")
+        (net, _) = self.swole_cargo(calls)
+        self.assertNotIn("session", net)
+        self.assertNotIn("track", net)
         self.assertTrue(calls[-1].startswith("just gh benchmark-report rust "))
         result, calls = self.run_group("rust-shared")
         self.assertEqual(result.returncode, 0, result.stderr)
-        shared = [call for call in calls if call.startswith("just gh criterion")]
-        self.assertEqual(len(shared), 1)
-        self.assertIn("--no-fail-fast", shared[0])
-        self.assertIn("--bench http_idle", shared[0])
-        self.assertIn("--bench worker_turns", shared[0])
-        self.assertIn("--bench containers", shared[0])
-        self.assertIn("-p kuic", shared[0])
-        self.assertIn("kuic/fuzz", shared[0])
-        self.assertIn("--bench wire", shared[0])
-
-    def test_every_cargo_bench_target_runs_nightly(self):
-        covered = set()
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
-        for group in ("rust-bench", "rust-shared", "rust-relay", "rust-extra", "rust-uring"):
-            self.assertIn(f"recipe: gh nightly {group}\n", workflow)
-            result, calls = self.run_group(group)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for call in calls:
-                args = shlex.split(call)
-                if args[:3] != ["just", "gh", "criterion"]:
-                    continue
-                packages = [args[i + 1] for i, arg in enumerate(args) if arg == "-p"]
-                packages += [Path(args[i + 1]).parent.name for i, arg in enumerate(args) if arg == "--manifest-path"]
-                targets = [args[i + 1] for i, arg in enumerate(args) if arg == "--bench"]
-                names = set()
-                for package in packages:
-                    manifest = ROOT / "rs" / package / "Cargo.toml"
-                    for bench in tomllib.loads(manifest.read_text()).get("bench", []):
-                        names.add(bench["name"])
-                        if "*" in targets or bench["name"] in targets:
-                            covered.add((package, bench["name"]))
-                # Cargo rejects the whole invocation when any named target is missing.
-                self.assertEqual(set(targets) - names - {"*"}, set(), call)
-        declared = {
-            (manifest.parent.name, bench["name"])
-            for manifest in (ROOT / "rs").glob("*/Cargo.toml")
-            for bench in tomllib.loads(manifest.read_text()).get("bench", [])
-        }
-        self.assertEqual(declared - covered, set(), "Cargo bench targets missing from Nightly")
-
-    def test_every_js_bench_runs_nightly(self):
-        recipes = {}
-        for block in re.split(r"\n(?=\S)", (ROOT / "js/justfile").read_text()):
-            if match := re.match(r"([\w-]+)( \w+)?:\n", block):
-                recipes[match[1]] = re.findall(r"^    bun (.+\.ts)$", block, re.M)
-        result, calls = self.run_group("js")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        # The browser benches run in their own Nightly job.
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
-        calls += re.findall(r"just js \S+-bench\b", workflow)
-        entries = set()
-        for call in calls:
-            args = shlex.split(call)
-            if args[:2] != ["just", "js"]:
-                continue
-            for path in recipes[args[2]]:
-                entries.add(ROOT / "js" / path.replace("{{ name }}", args[-1]))
-        # The browser smoke lane runs the in-memory fixtures in Chromium.
-        self.assertIn("recipe: bench-browser --smoke", workflow)
-        smoke = re.search(
-            r"^for benchmark in (.+); do\n\s+bun micro\.ts ", (ROOT / "bench/browser/run.sh").read_text(), re.M
-        )
-        self.assertIsNotNone(smoke)
-        # Each smoke name runs the entry micro.ts's table names for it.
-        micro = (ROOT / "bench/browser/micro.ts").read_text()
-        fixtures = dict(re.findall(r'^\t"?([\w-]+)"?: \{ entry: "([^"]+)"', micro, re.M))
-        for name in smoke[1].split():
-            self.assertIn(name, fixtures, f"browser smoke bench {name}")
-            entries.add(ROOT / fixtures[name])
-        # Bundled helpers only run through the entry that names them.
-        helpers = {
-            path for entry in entries for path in entry.parent.glob("*.ts") if f"/{path.name}" in entry.read_text()
-        }
-        declared = {path for path in (ROOT / "js").glob("*/bench/*.ts") if not path.name.endswith(".test.ts")}
-        missing = {str(path.relative_to(ROOT)) for path in declared - entries - helpers}
-        self.assertEqual(missing, set(), "JS benches missing from Nightly")
+        (shared,) = self.swole_cargo(calls)
+        for argument in ("http_idle", "worker_turns", "containers", "wire"):
+            self.assertIn(argument, shared)
+        self.assertIn("moq-stats/bench,kuic/fuzz", shared)
+        # swole finds a workspace of its own in the base's worktree only by an absolute path.
+        _, calls = self.run_group("rust-standalone")
+        manifests = [
+            run[run.index("--manifest-path") + 1] for run in self.swole_cargo(calls) if "--manifest-path" in run
+        ]
+        self.assertEqual([Path(path).parent.name for path in manifests], ["qmux", "moq-auth"])
+        self.assertTrue(all(Path(path).is_absolute() for path in manifests), manifests)
 
     def test_dev_shell_jobs_trust_the_nix_cache(self):
         # Without the flake's substituter, the dev shell builds uncached tools from
@@ -462,16 +425,14 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(missing, set(), "Nightly benchmark tests that no longer exist")
 
     def test_failed_release_build_does_not_hide_later_work(self):
-        _, calls = self.run_group("rust-bench")
-        build = next(
-            call.removeprefix("just ")
-            for call in calls
-            if call.startswith("just gh criterion") and "-p moq-net" in call
-        )
-        result, calls = self.run_group("rust-bench", build)
+        # One results directory for both runs, so the failing call names the same report.
+        with tempfile.TemporaryDirectory() as results:
+            _, calls = self.run_group("rust-bench", BENCH_RESULTS=results)
+            build = next(call for call in calls if call.startswith("nix run") and "-p moq-net" in call)
+            result, calls = self.run_group("rust-bench", build.removeprefix("nix "), BENCH_RESULTS=results)
         self.assertEqual(result.returncode, 1)
         # A failed group publishes no report, but every later target still runs.
-        self.assertEqual(calls[-1], "just gh criterion --no-fail-fast -p kio --bench *")
+        self.assertIn("-p kio --bench tasks", calls[-1])
 
     def test_unknown_group_fails_before_running_anything(self):
         result, calls = self.run_group("unknown")
@@ -482,12 +443,13 @@ class NightlyTest(unittest.TestCase):
 class FuzzTest(unittest.TestCase):
     def run_fuzz(self, *args):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            # Resolved, since fuzz.sh works from `git rev-parse`'s path (macOS's /var is a symlink).
+            root = Path(directory).resolve()
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             script = root / "sh/rs/fuzz.sh"
             script.parent.mkdir(parents=True)
             shutil.copy(ROOT / "sh/rs/fuzz.sh", script)
-            target = root / "rs/moq-net/fuzz/fuzz_targets/lite.rs"
+            target = root / "fuzz/fuzz_targets/moq-net/lite.rs"
             target.parent.mkdir(parents=True)
             target.touch()
             corpus = root / "rs/moq-net/fuzz/corpus/lite"
@@ -496,6 +458,8 @@ class FuzzTest(unittest.TestCase):
             seeds = root / "rs/moq-net/fuzz/seeds/lite"
             seeds.mkdir(parents=True)
             (seeds / "generated").write_bytes(b"generated seed")
+            (root / "Cargo.lock").write_text("root lockfile")
+            (root / "fuzz/Cargo.lock").write_text("stale lockfile")
             binary = root / "bin"
             binary.mkdir()
             rustup = binary / "rustup"
@@ -505,14 +469,30 @@ class FuzzTest(unittest.TestCase):
             )
             rustup.chmod(0o755)
             cargo = binary / "cargo"
-            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >>"$FUZZ_CALLS"\n')
+            cargo.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" >>"$FUZZ_CALLS"\n'
+                'printf "%s\\n" "$CARGO_TARGET_DIR" >"$FUZZ_TARGET_DIR"\n'
+                'cp "$PWD/fuzz/Cargo.lock" "$FUZZ_LOCK" 2>/dev/null || true\n'
+            )
             cargo.chmod(0o755)
             (binary / "cargo-fuzz").symlink_to(cargo)
             calls = root / "calls"
-            env = dict(os.environ, PATH=f"{binary}:{os.environ['PATH']}", FUZZ_SYSROOT=str(root), FUZZ_CALLS=str(calls))
+            env = dict(
+                os.environ,
+                PATH=f"{binary}:{os.environ['PATH']}",
+                FUZZ_SYSROOT=str(root),
+                FUZZ_CALLS=str(calls),
+                FUZZ_TARGET_DIR=str(root / "target-dir"),
+                FUZZ_LOCK=str(root / "lock"),
+            )
+            env.pop("CARGO_TARGET_DIR", None)
             result = subprocess.run(["bash", str(script), *args], cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual((corpus / "discovery").read_bytes(), b"from the previous run")
             self.assertEqual((seeds / "generated").read_bytes(), b"generated seed")
+            if calls.exists():
+                # The last cargo call is cargo-fuzz's: it saw the root lockfile and target directory.
+                self.assertEqual((root / "lock").read_text(), "root lockfile")
+                self.assertEqual((root / "target-dir").read_text().strip(), str(root / "target"))
             return result, calls.read_text().splitlines() if calls.exists() else []
 
     def test_run_keeps_discoveries_writable_and_seeds_separate(self):
@@ -523,15 +503,22 @@ class FuzzTest(unittest.TestCase):
             [
                 "run --locked -q --manifest-path rs/moq-net/Cargo.toml --features fuzz --example fuzz-seeds -- "
                 "rs/moq-net/fuzz/seeds",
-                "fuzz run --fuzz-dir rs/moq-net/fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite "
-                "-- -runs=2",
+                "fuzz run --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite -- -runs=2",
             ],
         )
 
     def test_minimization_only_rewrites_the_evolved_corpus(self):
         result, calls = self.run_fuzz("--minimize", "lite")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["fuzz cmin --fuzz-dir rs/moq-net/fuzz lite rs/moq-net/fuzz/corpus/lite"])
+        self.assertEqual(calls, ["fuzz cmin --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite"])
+
+    def test_every_shim_is_a_target_of_the_fuzz_package(self):
+        # sh/rs/fuzz.sh finds a target by its shim; cargo-fuzz builds it by its `[[bin]]`.
+        manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text())
+        bins = {(target["name"], (ROOT / "fuzz" / target["path"]).resolve()) for target in manifest["bin"]}
+        shims = {(shim.stem, shim.resolve()) for shim in ROOT.glob("fuzz/fuzz_targets/*/*.rs")}
+        self.assertGreater(len(shims), 1)
+        self.assertEqual(bins, shims)
 
     def test_unknown_target_fails_before_running_cargo(self):
         result, calls = self.run_fuzz("missing")

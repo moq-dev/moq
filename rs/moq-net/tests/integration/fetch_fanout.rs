@@ -20,15 +20,18 @@ fn origin(hop: u64) -> origin::Producer {
 
 #[kio::test]
 async fn sequential_viewers_share_the_relays_fetched_groups() {
-	for version in ["moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
 		let track = broadcast
 			.broadcast()
+			// A max age past the test's end: the relay serves each group it fetched until then.
 			.create_track(
 				"video",
-				track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+				track::Info::default()
+					.with_timescale(moq_net::Timescale::MILLI)
+					.with_max_age(Duration::from_secs(10)),
 			)
 			.unwrap();
 		let relay = origin(2);
@@ -66,14 +69,12 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 				let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
 				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"payload");
 				assert!(group.read_frame().await.unwrap().is_none());
-				// FETCH's lite stream type is 3 on lite-05/06; lite-07 uses one-shot SUBSCRIBE (2).
-				let lite07 = version == "moq-lite-07-wip".parse::<Version>().unwrap();
-				let fetch_kind = if lite07 { 2 } else { 3 };
+				// Lite-07 fetches with a one-shot SUBSCRIBE (2).
 				let fetches = upstream
 					.client_transport
 					.bidi_types()
 					.into_iter()
-					.filter(|kind| *kind == fetch_kind)
+					.filter(|kind| *kind == 2)
 					.count();
 				assert_eq!(fetches, round as usize + 1, "{version}: viewer {i}, group {key}");
 			}
@@ -85,12 +86,7 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 			1,
 			"metadata is learned once"
 		);
-		let lite07 = version == "moq-lite-07-wip".parse::<Version>().unwrap();
-		if lite07 {
-			assert!(!types.contains(&3), "lite-07 must never send FETCH");
-		} else {
-			assert!(!types.contains(&2), "a fetch-only relay must never subscribe");
-		}
+		assert!(!types.contains(&3), "lite-07 must never send FETCH");
 		assert!(track.subscription().is_none());
 	}
 }
@@ -99,8 +95,8 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 /// past what the relay's copy knows: the request the read makes, never a fill beside it.
 #[kio::test]
 async fn a_group_fetched_as_written_is_asked_upstream_once() {
-	// Lite-07 asks with a bounded SUBSCRIBE (2). A copy received over lite-05/06 answers no fetch.
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	// Lite-07 asks with a bounded SUBSCRIBE (2).
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let kind = 2;
 	let publisher = origin(1);
 	let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
@@ -249,7 +245,7 @@ async fn read_groups(reader: &mut track::Subscriber, keys: std::ops::Range<u64>,
 /// of a group it leaves out, which that subscription never delivers.
 #[kio::test]
 async fn a_fetch_outside_the_relays_subscription_is_filled() {
-	let up = "moq-lite-07-wip";
+	let up = "moq-lite-07";
 	let fanned = fanned(up, up, 3, 2).await;
 	// Group 0 alone, by time, so the relay subscribes upstream for it and learns of group 2.
 	let mut reader = fanned.viewers[0]
@@ -267,7 +263,7 @@ async fn a_fetch_outside_the_relays_subscription_is_filled() {
 /// lite-07 viewer's fetch of a group it holds.
 #[kio::test]
 async fn an_idle_relay_copy_answers_a_fetch() {
-	let up = "moq-lite-07-wip";
+	let up = "moq-lite-07";
 	let fanned = fanned(up, up, 4, 2).await;
 	// Asked of nothing that answers, so the relay's fetch of a later group holds its copy.
 	let _requests = fanned.track.requests();
@@ -297,7 +293,7 @@ async fn an_idle_relay_copy_answers_a_fetch() {
 /// once the copy learns the group is history, however long its publisher takes to fill it.
 #[kio::test]
 async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
-	let fanned = fanned("moq-lite-07-wip", "moq-lite-07-wip", 0, 1).await;
+	let fanned = fanned("moq-lite-07", "moq-lite-07", 0, 1).await;
 	// Created through the handler, which still produces the groups below them.
 	let requests = fanned.track.requests();
 	for key in 4..10 {
@@ -312,7 +308,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 	let fills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 	let counted = fills.clone();
 	let filling = kio::clock::sim::spawn(async move {
-		while let Ok(fill) = requests.requested_fill().await {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
 			counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			kio::clock::sleep(Duration::from_millis(500)).await;
 			if let Ok(Some(mut group)) = fill.accept(3, None) {
@@ -344,7 +340,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 /// before its session subscribes only under a non-FIFO schedule (`KIO_SIM_SCHEDULE=random`).
 #[kio::test]
 async fn a_cold_relay_asks_upstream_once_for_the_newest_group() {
-	let fanned = fanned("moq-lite-07-wip", "moq-lite-07-wip", 0, 1).await;
+	let fanned = fanned("moq-lite-07", "moq-lite-07", 0, 1).await;
 	// Accepted ahead of the first group, so the relay's copy is idle and unfed.
 	let held = followed(&fanned.relay).await.track("video").unwrap();
 	held.info().await.unwrap();
@@ -375,7 +371,7 @@ fn write_group(track: &track::Producer, key: u64) {
 /// that subscription stops covering it, rather than wait on a feed that no longer brings it.
 #[kio::test]
 async fn a_waiting_fetch_is_asked_once_the_feed_drops_its_group() {
-	let fanned = fanned("moq-lite-07-wip", "moq-lite-07-wip", 0, 2).await;
+	let fanned = fanned("moq-lite-07", "moq-lite-07", 0, 2).await;
 	// Held, so group 1 may still be created below group 2.
 	let writer = fanned.track.requests();
 	let write_group = |_: &track::Producer, key: u64| {
@@ -421,7 +417,7 @@ async fn a_waiting_fetch_is_asked_once_the_feed_drops_its_group() {
 /// filled rather than held until the later group is produced.
 #[kio::test]
 async fn a_history_fetch_beside_a_waiting_past_edge_fetch_is_filled() {
-	let up = "moq-lite-07-wip";
+	let up = "moq-lite-07";
 	let fanned = fanned(up, up, 20, 3).await;
 	// The relay learns the live edge, group 19, by fetching it.
 	fetch_whole(&fanned.viewers[0], 19, up).await;

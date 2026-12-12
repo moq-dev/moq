@@ -391,9 +391,11 @@ pub struct VideoConfig {
 	/// over the life of a stream.
 	///
 	/// Serialized as a whole number of milliseconds, rounded up, so an upper bound never
-	/// rounds down into a promise the publisher can't keep.
+	/// rounds down into a promise the publisher can't keep. A publisher that knows it adds none
+	/// states `Some(Duration::ZERO)`, which is never measured and is omitted on the wire like
+	/// [`delay`](Self::delay)'s.
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub jitter: Option<std::time::Duration>,
 
 	/// How far this rendition's frames reach the transport behind the broadcast's other
@@ -414,7 +416,7 @@ pub struct VideoConfig {
 	/// share an origin. It only ever grows over the life of a stream, and is serialized like
 	/// [`jitter`](Self::jitter).
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default, skip_serializing_if = "crate::catalog::millis::no_delay")]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub delay: Option<std::time::Duration>,
 }
 
@@ -480,6 +482,9 @@ impl crate::catalog::Entry for VideoConfig {
 			if value == Some(0) {
 				return Err(crate::Error::Zero(field));
 			}
+		}
+		if self.framerate.is_some_and(|framerate| !framerate.is_finite()) {
+			return Err(crate::Error::NotFinite("framerate"));
 		}
 		if let Some(projection) = &self.projection {
 			projection.check()?;
@@ -617,7 +622,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.display_aspect_width = Some(4);
 		config.display_aspect_height = Some(3);
@@ -767,7 +772,7 @@ mod test {
 					profile: 0x64,
 					constraints: 0,
 					level: 0x1f,
-					inline: false,
+					in_band: false,
 				}),
 			)
 			.unwrap();

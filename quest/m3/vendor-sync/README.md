@@ -11,7 +11,7 @@ since the last run gets its own child.
 ## Plan
 
 Narrowed 2026-11-29 (maintainer, /quest-plan): the media crates useful
-without MoQ move to moq-dev/kodecs ([kodecs](/quest/m2/kodecs/README.md)),
+without MoQ move to moq-dev/kodecs ([kodecs](https://github.com/moq-dev/moq/blob/326b407b560d8cbdfafae1b7416aadc0ddf24f41/quest/m2/kodecs/README.md)),
 and each one's child here moves with it; the rule below still holds for the
 rest. rml moved first (2026-11-30): its last-checked head and the
 recurring check are in moq-dev/kodecs's `quest/m1/kodecs-rtmp-upstream.md` and
@@ -48,8 +48,8 @@ This README's own work, once every child has merged:
    gets no child.
 2. Re-create the questline at `/quest/m4/vendor-sync/`. Every child keeps its Goal and carries
    forward its last checked commit and what this run learned (what to check
-   first, what was ruled out). Each child requires the cycle's wire cut
-   (`/quest/m4/wire-cut.md`, which [the release cut](/quest/m3/release/cut.md)
+   first, what was ruled out). Each child requires the cycle cut
+   (`/quest/m4/cycle-cut.md`, which [the release cut](/quest/m3/release/cut.md)
    re-creates), which removes itself from every `Required` and moves the
    questline under the re-created cut gate (`/quest/m3/cut-gate/`) in m3, so
    the next run becomes ready there, once per release cycle (rule replaced

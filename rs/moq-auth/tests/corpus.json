@@ -698,6 +698,43 @@
 	"grants": [
 		{ "name": "bounded", "grant": { "publish": [""], "expires": 4102444800, "revalidate": 60 }, "valid": true },
 		{ "name": "unbounded", "grant": { "subscribe": [""] }, "valid": true },
+		{
+			"name": "exclude_hidden",
+			"grant": { "publish": { "path": [""], "exclude_hidden": ["robot/d"] } },
+			"valid": true
+		},
+		{
+			"name": "exclude_hidden_capped",
+			"grant": { "publish": { "path": [""], "rate": 8000, "exclude_hidden": ["robot/d"] } },
+			"valid": true
+		},
+		{ "name": "publish_object_names_neither", "grant": { "publish": { "path": [""] } }, "valid": false },
+		{ "name": "null_publish_rate", "grant": { "publish": { "path": [""], "rate": null } }, "valid": false },
+		{
+			"name": "null_exclude_hidden",
+			"grant": { "publish": { "path": [""], "exclude_hidden": null } },
+			"valid": false
+		},
+		{
+			"name": "exclude_hidden_subtree_pattern",
+			"grant": { "publish": { "path": ["**"], "exclude_hidden": ["robot/d/**", "**"] } },
+			"valid": true
+		},
+		{
+			"name": "exclude_hidden_wildcard",
+			"grant": { "publish": { "path": [""], "exclude_hidden": ["robot/*/d"] } },
+			"valid": false
+		},
+		{
+			"name": "exclude_hidden_top_level",
+			"grant": { "publish": [""], "exclude_hidden": ["robot/d"] },
+			"valid": false
+		},
+		{
+			"name": "exclude_hidden_on_subscribe",
+			"grant": { "subscribe": { "path": [""], "exclude_hidden": ["robot/d"] } },
+			"valid": false
+		},
 		{ "name": "null_expires", "grant": { "publish": [""], "expires": null }, "valid": false },
 		{ "name": "negative_expires", "grant": { "publish": [""], "expires": -1 }, "valid": false },
 		{ "name": "fractional_expires", "grant": { "publish": [""], "expires": 4102444800.5 }, "valid": false },
@@ -768,5 +805,12 @@
 		{ "root": "a\\//b", "signable": false },
 		{ "root": "a\\\\\\//b", "signable": false },
 		{ "root": "\\//a", "signable": false }
-	]
+	],
+	"fields": {
+		"scope": ["get", "publish", "put", "root", "subscribe"],
+		"claims": ["exp", "get", "iat", "iss", "jti", "nbf", "publish", "put", "root", "sub", "subscribe"],
+		"grant": ["expires", "label", "link", "mounts", "peer", "publish", "revalidate", "root", "subscribe", "tier"],
+		"publish": ["exclude_hidden", "path", "rate"],
+		"access": ["path", "rate"]
+	}
 }

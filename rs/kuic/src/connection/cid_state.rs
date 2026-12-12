@@ -4,7 +4,32 @@ use std::collections::VecDeque;
 use rustc_hash::FxHashSet;
 use tracing::{debug, trace};
 
-use crate::{Duration, Instant, TransportError, shared::IssuedCid};
+use crate::{Duration, Instant, TransportError, cid_queue::CidQueue, shared::IssuedCid};
+
+/// One path's connection IDs, both ends'
+pub(super) struct Cids {
+	/// This end's, which the peer sends to
+	pub(super) local: CidState,
+	/// The peer's, once it issued one for this path
+	pub(super) remote: Option<CidQueue>,
+}
+
+impl Cids {
+	/// Path 0's queue of the peer's connection IDs, which starts with the one the peer chose during
+	/// the handshake
+	pub(super) fn remote(&self) -> &CidQueue {
+		self.remote
+			.as_ref()
+			.expect("path 0 starts with the peer's handshake CID")
+	}
+
+	/// [`Self::remote`] to change
+	pub(super) fn remote_mut(&mut self) -> &mut CidQueue {
+		self.remote
+			.as_mut()
+			.expect("path 0 starts with the peer's handshake CID")
+	}
+}
 
 /// Local connection ID management
 pub(super) struct CidState {
@@ -18,13 +43,24 @@ pub(super) struct CidState {
 	prev_retire_seq: u64,
 	/// Sequence number to set in retire_prior_to field in NEW_CONNECTION_ID frame
 	retire_seq: u64,
-	/// cid length used to decode short packet
-	cid_len: usize,
+	/// Connection IDs asked of the endpoint and not issued yet, which take room under the peer's
+	/// limit as issued ones do, so a retirement heard meanwhile asks for no more than is left
+	///
+	/// A `u32` beside the one-byte length, so both fit the eight bytes the length took alone and a
+	/// connection stays its size
+	requested: u32,
+	/// cid length used to decode short packet, at most `MAX_CID_SIZE`
+	cid_len: u8,
 	//// cid lifetime
 	cid_lifetime: Option<Duration>,
 }
 
 impl CidState {
+	/// How long each connection ID it issues lives, if it retires them
+	pub(crate) fn lifetime(&self) -> Option<Duration> {
+		self.cid_lifetime
+	}
+
 	pub(crate) fn new(cid_len: usize, cid_lifetime: Option<Duration>, now: Instant, issued: u64) -> Self {
 		let mut active_seq = FxHashSet::default();
 		// Add sequence number of CIDs used in handshaking into tracking set
@@ -37,7 +73,8 @@ impl CidState {
 			active_seq,
 			prev_retire_seq: 0,
 			retire_seq: 0,
-			cid_len,
+			requested: 0,
+			cid_len: u8::try_from(cid_len).expect("a connection ID is at most 20 bytes"),
 			cid_lifetime,
 		};
 		// Track lifetime of CIDs used in handshaking
@@ -154,8 +191,20 @@ impl CidState {
 		self.active_seq.iter().any(|seq| range.contains(seq))
 	}
 
-	/// Update cid state when `NewIdentifiers` event is received
-	pub(crate) fn new_cids(&mut self, ids: &[IssuedCid], now: Instant) {
+	/// Note `n` more connection IDs asked of the endpoint
+	pub(crate) fn request(&mut self, n: u64) {
+		self.requested = self.requested.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+	}
+
+	/// How many more connection IDs the peer's `limit` leaves room for, counting those asked for
+	pub(crate) fn room(&self, limit: u64) -> u64 {
+		limit.saturating_sub((self.active_seq.len() as u64).saturating_add(self.requested.into()))
+	}
+
+	/// Update cid state when `NewIdentifiers` event is received, answering `asked` of those
+	/// requested
+	pub(crate) fn new_cids(&mut self, asked: u64, ids: &[IssuedCid], now: Instant) {
+		self.requested = self.requested.saturating_sub(u32::try_from(asked).unwrap_or(u32::MAX));
 		// `ids` could be `None` once active_connection_id_limit is set to 1 by peer
 		let Some(last_cid) = ids.last() else {
 			return;
@@ -171,7 +220,7 @@ impl CidState {
 
 	/// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
 	///
-	/// Returns whether a new CID can be issued, or an error if the frame was illegal.
+	/// Returns whether a new CID can be issued in its place, or an error if the frame was illegal.
 	pub(crate) fn on_cid_retirement(&mut self, sequence: u64, limit: u64) -> Result<bool, TransportError> {
 		if self.cid_len == 0 {
 			return Err(TransportError::PROTOCOL_VIOLATION(
@@ -186,19 +235,30 @@ impl CidState {
 				"RETIRE_CONNECTION_ID for unissued sequence number",
 			));
 		}
-		self.active_seq.remove(&sequence);
+		let retired = self.active_seq.remove(&sequence);
 		self.forget_retired(sequence);
 		// Consider a scenario where peer A has active remote cid 0,1,2.
 		// Peer B first send a NEW_CONNECTION_ID with cid 3 and retire_prior_to set to 1.
 		// Peer A processes this NEW_CONNECTION_ID frame; update remote cid to 1,2,3
 		// and meanwhile send a RETIRE_CONNECTION_ID to retire cid 0 to peer B.
 		// If peer B doesn't check the cid limit here and send a new cid again, peer A will then face CONNECTION_ID_LIMIT_ERROR
-		Ok(limit > self.active_seq.len() as u64)
+		Ok(retired && self.room(limit) > 0)
+	}
+
+	/// How many connection IDs it issued, which is the sequence number of the next
+	pub(crate) fn issued(&self) -> u64 {
+		self.issued
+	}
+
+	/// How many of the connection IDs it issued the peer has not retired
+	#[cfg(test)]
+	pub(crate) fn active(&self) -> u64 {
+		self.active_seq.len() as u64
 	}
 
 	/// Length of local Connection IDs
 	pub(crate) fn cid_len(&self) -> usize {
-		self.cid_len
+		self.cid_len.into()
 	}
 
 	/// The value for `retire_prior_to` field in `NEW_CONNECTION_ID` frame
@@ -258,11 +318,12 @@ mod tests {
 		let start = Instant::now();
 		let mut state = CidState::new(8, Some(lifetime), start, 2);
 		let cid = |sequence| IssuedCid {
+			path: crate::path::Id::ZERO,
 			sequence,
 			id: ConnectionId::new(&[sequence as u8]),
 			reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
 		};
-		state.new_cids(&[cid(2)], start.saturating_add(Duration::from_secs(5)));
+		state.new_cids(1, &[cid(2)], start.saturating_add(Duration::from_secs(5)));
 
 		assert_eq!(state.next_timeout(), Some(start.saturating_add(lifetime)));
 		assert!(state.on_cid_timeout());
@@ -296,7 +357,9 @@ mod tests {
 		for sequence in 2..100 {
 			let now = start.saturating_add(Duration::from_secs(sequence));
 			state.new_cids(
+				1,
 				&[IssuedCid {
+					path: crate::path::Id::ZERO,
 					sequence,
 					id: ConnectionId::new(&[sequence as u8]),
 					reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
@@ -334,7 +397,9 @@ mod tests {
 		assert_eq!(state.on_cid_retirement(2, LIMIT), Err(unissued.clone()));
 
 		state.new_cids(
+			1,
 			&[IssuedCid {
+				path: crate::path::Id::ZERO,
 				sequence: 1,
 				id: ConnectionId::new(&[1]),
 				reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),

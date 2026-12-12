@@ -15,6 +15,7 @@
  * @module
  */
 
+import type { Instant } from "@moq/clock";
 import type * as frame from "./frame.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import { hooks } from "./internal.ts";
@@ -23,6 +24,7 @@ import type * as track from "./track.ts";
 
 let makeConsumer: (track: track.Consumer) => Consumer;
 let makeSubscriber: (inner: track.Subscriber) => Subscriber;
+let makeOrdered: (inner: track.Ordered) => Ordered;
 let makeGroup: (inner: GroupConsumer) => Group;
 
 /** A metadata handle to `track`, which must resolve the copy a metadata reader takes. @internal */
@@ -97,6 +99,50 @@ export class Subscriber {
 		this.#inner.update(options);
 	}
 
+	/**
+	 * Read this track's groups in key order instead of arrival order, as `Track.Subscriber.ordered`
+	 * does, handing the subscription to the returned {@link Ordered}.
+	 */
+	ordered(): Ordered {
+		return makeOrdered(this.#inner.ordered());
+	}
+
+	/** Close the subscription (optionally with an error). Idempotent. */
+	close(abort?: Error): void {
+		this.#inner.close(abort);
+	}
+}
+
+/** What {@link Ordered.nextItem} returns next, as `Track.Item` does. Mirrors the Rust `meta::Item`. */
+export type Item =
+	/** A group, with a higher key than any group or gap returned before. */
+	| { kind: "group"; group: Group }
+	/** Groups `[start, end)` this reader gave up on; see `Track.Item`. */
+	| { kind: "gap"; start: bigint; end: bigint; error: Error; landed?: Instant; group?: never };
+
+/**
+ * A metadata subscription read in key order: a `Track.Ordered` whose groups hold headers alone.
+ *
+ * @public
+ */
+export class Ordered {
+	#inner: track.Ordered;
+
+	private constructor(inner: track.Ordered) {
+		this.#inner = inner;
+	}
+
+	static {
+		makeOrdered = (inner) => new Ordered(inner);
+	}
+
+	/** The next group in key order, or a gap this reader gave up on, as `Track.Ordered.nextItem` does. */
+	async nextItem(): Promise<Item | undefined> {
+		const item = await this.#inner.nextItem();
+		if (item?.kind !== "group") return item;
+		return { kind: "group", group: makeGroup(item.group) };
+	}
+
 	/** Close the subscription (optionally with an error). Idempotent. */
 	close(abort?: Error): void {
 		this.#inner.close(abort);
@@ -113,11 +159,13 @@ export class Group {
 	readonly start: bigint;
 
 	#inner: GroupConsumer;
-	#index = 0;
+	// Starts at the copy's first frame, which a group joined mid-way places past 0.
+	#index: number;
 
 	private constructor(inner: GroupConsumer) {
 		this.start = inner.start;
 		this.#inner = inner;
+		this.#index = hooks.groupIndex(inner);
 	}
 
 	static {
@@ -127,6 +175,11 @@ export class Group {
 	/** The index of the next frame this reader returns. */
 	get index(): number {
 		return this.#index;
+	}
+
+	/** The group's declared end in its track's timescale, or undefined until it finishes with one. */
+	get end(): bigint | undefined {
+		return this.#inner.end;
 	}
 
 	/**

@@ -619,11 +619,11 @@ export interface Holdings {
 	/**
 	 * Where a live join holding a nonzero `min` behind the live edge, ending at `end`, starts for a
 	 * range whose groups go stale past `budget` (see {@link containing}). Only an upstream's answer
-	 * recorded after tick `since`, under a budget at least as wide, counts: its publisher starts a
-	 * join past the groups its max expired, which a wider reader still wants. Undefined while it
-	 * can't tell yet: nothing held
-	 * measures the live edge, or a relay copy waits on upstream to answer for it. Absent where the
-	 * hop leaves its ranges to the copies it follows. Mirrors the Rust `Holdings::join`.
+	 * recorded after tick `since`, under a budget at least as wide, counts: a relay answering it
+	 * starts no lower than the groups its own copy's max age bound expired, which a wider reader still
+	 * wants. Undefined while it can't tell yet: nothing held measures the live edge, or a relay copy
+	 * waits on upstream to answer for it. Absent where the hop leaves its ranges to the copies it
+	 * follows. Mirrors the Rust `Holdings::join`.
 	 */
 	join?(min: Duration | null, end: bigint | undefined, budget: number, since: number): Join | undefined;
 	/**
@@ -1191,6 +1191,22 @@ export class Window {
 		return this.#groups.contains(key);
 	}
 
+	/**
+	 * Whether group `key` is read through ranges that end alone: the window ends, or every placed
+	 * span reading it does. A range not placed yet reads nothing until it is, so it neither counts
+	 * nor exempts. Mirrors the Rust `Window::reads_bounded`.
+	 */
+	readsBounded(key: bigint): boolean {
+		if (this.end() !== undefined) return true;
+		let covered = false;
+		for (const span of this.#spans.values()) {
+			if (!span.reads || key < span.reads.start || key >= span.reads.end) continue;
+			if (span.end === UNBOUNDED) return false;
+			covered = true;
+		}
+		return covered;
+	}
+
 	/** The lowest group in range at or above `from`, undefined when none is. `from` itself while a live join waits on a first group. */
 	next(from: bigint): bigint | undefined {
 		return this.pending ? from : this.#groups.next(from);
@@ -1218,6 +1234,11 @@ export class Window {
 	start(): bigint | undefined {
 		if (this.pending || this.#reaching.size > 0 || this.#unnamed > 0) return undefined;
 		return this.#named.first();
+	}
+
+	/** Where the run in range reaching past every group starts, undefined when none does. A live join that waits runs from 0. */
+	openFrom(): bigint | undefined {
+		return this.pending ? 0n : this.#groups.openFrom();
 	}
 
 	/** The exclusive end past every group in range, undefined when one stays open or a start waits. Nothing in range ends at 0. */

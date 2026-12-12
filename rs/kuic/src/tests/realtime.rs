@@ -115,6 +115,14 @@ const BBR3: Candidate = Candidate {
 	transport: transport::Config::default,
 };
 
+const KBR: Candidate = Candidate {
+	name: "KBR",
+	transport: || transport::Config {
+		congestion: Arc::new(bbr3::Config::kbr()),
+		..transport::Config::default()
+	},
+};
+
 const DELAY_BOUND: Candidate = Candidate {
 	name: "BBR3 delay bound",
 	transport: || {
@@ -123,6 +131,8 @@ const DELAY_BOUND: Candidate = Candidate {
 		transport::Config {
 			congestion: Arc::new(bbr),
 			receive_timestamps: NonZeroU32::new(TIMESTAMPS),
+			// Multipath refuses a client's receive timestamps until per-path ones land
+			max_paths: None,
 			..transport::Config::default()
 		}
 	},
@@ -226,11 +236,10 @@ fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool) -> Ou
 				flow.read.resize(bin + 1, 0);
 			}
 			let mut stream = pair.server_recv(flow.server, id);
-			let mut chunks = stream.read().unwrap();
+			let mut chunks = stream.test_reader();
 			while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-				flow.read[bin] += chunk.bytes.len() as u64;
+				flow.read[bin] += chunk.len() as u64;
 			}
-			chunks.finalize();
 		}
 
 		if now >= start.saturating_add(END) {
@@ -333,6 +342,17 @@ fn delay_bound_keeps_a_shorter_queue() {
 	);
 }
 
+/// On the gate's seed, KBR steps down and drains the queue faster than BBR3 over
+/// cellular-step, without needing receive timestamps
+#[test]
+fn kbr_keeps_a_shorter_queue() {
+	let _guard = subscribe();
+	let bbr3 = run(&STEP, &BBR3, 1, false);
+	let kbr = run(&STEP, &KBR, 1, false);
+	let (bbr3, kbr) = (bbr3.queue(WARMUP..END, 0.95), kbr.queue(WARMUP..END, 0.95));
+	assert!(kbr < bbr3, "p95 queue {kbr:?} with KBR, {bbr3:?} with BBR3");
+}
+
 /// The comparison's table, over every preset, candidate, and [`SEEDS`], alone and beside CUBIC
 #[test]
 #[ignore = "the realtime comparison, run nightly by `just rs quic-sim`"]
@@ -343,7 +363,7 @@ fn compare() {
 	);
 	println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
 	for preset in [STEP, BURSTY, DEEP] {
-		for candidate in [BBR3, DELAY_BOUND] {
+		for candidate in [BBR3, KBR, DELAY_BOUND] {
 			let alone: Vec<Outcome> = SEEDS.map(|seed| run(&preset, &candidate, seed, false)).collect();
 			let shared: Vec<Outcome> = SEEDS.map(|seed| run(&preset, &candidate, seed, true)).collect();
 			let ms = |f: &dyn Fn(&Outcome) -> Duration| avg(alone.iter().map(|o| f(o).as_secs_f64() * 1e3));

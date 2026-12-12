@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::Access;
+use crate::{Access, Rate};
 
 /// The shortest revalidate cadence: the wire writes whole seconds, so anything finer
 /// could round to the zero a relay would spin on.
@@ -23,12 +23,13 @@ pub(crate) const MIN_REVALIDATE: Duration = Duration::from_secs(1);
 ///
 /// Each prefix is written as the subtree pattern a relay before 0.22 reads (`alice/**`,
 /// `**`), and read back alike, as [`Claims`](crate::Claims) are.
+// Do not add routing cost, transport keep-alive or liveness tuning, or other non-auth controls to `Grant`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Grant>", into = "crate::wire::Grant")]
 #[non_exhaustive]
 pub struct Grant {
 	/// What the session may publish, relative to the root.
-	pub publish: Access,
+	pub publish: Publish,
 
 	/// What the session may subscribe to, relative to the root. A cap bounds what it
 	/// receives from its subscriptions.
@@ -63,6 +64,70 @@ pub struct Grant {
 	/// even for an upstream: refuse a request with no [`Request::relay`](crate::Request::relay)
 	/// when that matters. A grant that names a link while its `peer` is false is refused.
 	pub link: Option<Link>,
+}
+
+/// What a grant lets a session publish: an [`Access`] that may also withhold hidden paths.
+///
+/// Grant-only: a token's claims stay an [`Access`], since a relay applies no hidden
+/// exclusion on the token path.
+///
+/// On the wire it is the list of prefixes, or `{"path": [...], "rate": bps, "exclude_hidden": [...]}`
+/// when capped or excluding, each of `rate` and `exclude_hidden` present only when set. A
+/// relay before 0.22 reads only the list and refuses the object, so a server sends a cap or
+/// exclusions only to a relay whose [`Request::relay`](crate::Request::relay) says it reads them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Publish {
+	/// Prefixes the session may publish, relative to the root.
+	pub path: Prefixes,
+
+	/// The most the session may publish, or no cap when absent.
+	pub rate: Option<Rate>,
+
+	/// Prefixes, relative to the root, beneath which the session publishes no hidden
+	/// path: none with a segment below the prefix that starts with `.`, even through a
+	/// prefix in `path` covering it. A publisher holding its own subtree so leaves the
+	/// sockets and other plumbing named there to whoever else publishes it.
+	pub exclude_hidden: Prefixes,
+}
+
+impl Publish {
+	/// Publishing these prefixes, uncapped, with no hidden exclusions.
+	pub fn new(path: impl Into<Prefixes>) -> Self {
+		Self {
+			path: path.into(),
+			..Default::default()
+		}
+	}
+
+	/// Cap publishing in bits per second; `None` lifts the cap.
+	pub fn with_rate(mut self, rate: impl Into<Option<Rate>>) -> Self {
+		self.rate = rate.into();
+		self
+	}
+
+	/// Publish no hidden path beneath these prefixes.
+	pub fn with_exclude_hidden(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.exclude_hidden = prefixes.into();
+		self
+	}
+
+	/// The prefixes and cap, without the exclusions.
+	pub fn access(&self) -> Access {
+		Access::new(self.path.clone()).with_rate(self.rate)
+	}
+}
+
+impl From<Access> for Publish {
+	fn from(access: Access) -> Self {
+		Self::new(access.path).with_rate(access.rate)
+	}
+}
+
+impl From<Prefixes> for Publish {
+	fn from(path: Prefixes) -> Self {
+		Self::new(path)
+	}
 }
 
 /// How a cluster peer (another relay) links to this one.
@@ -123,7 +188,7 @@ impl Grant {
 	/// A grant of these patterns, uncapped, with no other restrictions.
 	pub fn new(publish: impl Into<Prefixes>, subscribe: impl Into<Prefixes>) -> Self {
 		Self {
-			publish: Access::new(publish),
+			publish: Publish::new(publish),
 			subscribe: Access::new(subscribe),
 			..Default::default()
 		}
@@ -134,14 +199,16 @@ impl Grant {
 	pub fn deadline(&self) -> Option<kio::clock::Instant> {
 		// Read the instant first, so a pause between the two reads shortens the grant
 		// instead of extending it.
+		let expires = self.expires?;
 		let start = kio::clock::now();
 		let now = kio::clock::wall();
-		let remaining = self.expires?.checked_duration_since(now).unwrap_or_default();
+		let remaining = expires.checked_duration_since(now).unwrap_or_default();
 		start.checked_add(remaining)
 	}
 
 	/// Refuse a grant that admits nothing, asks to be revalidated without a bound or at
-	/// no interval, names an invalid stats tier or label, or has already expired.
+	/// no interval, names an invalid stats tier or label, names a root or mount a relay
+	/// cannot resolve, or has already expired.
 	pub fn validate(&self) -> crate::Result<()> {
 		if self.publish.path.is_empty() && self.subscribe.path.is_empty() {
 			return Err(crate::Error::UselessGrant);
@@ -157,6 +224,19 @@ impl Grant {
 		}
 		if let Some(label) = &self.label {
 			label.parse::<moq_net::Prefix>().map_err(crate::Error::InvalidLabel)?;
+		}
+		// The paths a relay resolves the session at, refused here as the relay would.
+		let path = |what: &str, path: &str| {
+			moq_net::Path::new(path)
+				.map(drop)
+				.map_err(|err| crate::Error::InvalidGrant(format!("{what} {path:?}: {err}")))
+		};
+		if let Some(root) = &self.root {
+			path("root", root)?;
+		}
+		for (at, target) in &self.mounts {
+			path("mount", at)?;
+			path("mount target", target)?;
 		}
 		if self.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
 			return Err(crate::Error::GrantExpired);
@@ -175,7 +255,9 @@ mod tests {
 
 	fn full() -> Grant {
 		Grant {
-			publish: Access::new(prefixes(&["alice"])).with_rate(crate::Rate::from_bps(8_000_000).unwrap()),
+			publish: Publish::new(prefixes(&["alice"]))
+				.with_rate(crate::Rate::from_bps(8_000_000).unwrap())
+				.with_exclude_hidden(prefixes(&["alice/robot"])),
 			subscribe: Access::new(prefixes(&[""])),
 			root: Some("pid/room".into()),
 			mounts: BTreeMap::new(),
@@ -189,8 +271,8 @@ mod tests {
 
 	/// A cadence under a second is refused, so none writes as the zero the wire can't carry,
 	/// and a whole-second cadence round-trips exactly.
-	#[test]
-	fn a_subsecond_revalidate_is_refused() {
+	#[kio::test]
+	async fn a_subsecond_revalidate_is_refused() {
 		let mut grant = full();
 		for cadence in [0, 1, 400, 499, 500, 750, 999] {
 			grant.revalidate = Some(Duration::from_millis(cadence));
@@ -214,7 +296,7 @@ mod tests {
 		assert_eq!(json["revalidate"], 60);
 		assert_eq!(
 			json["publish"],
-			serde_json::json!({"path": ["alice/**"], "rate": 8_000_000})
+			serde_json::json!({"path": ["alice/**"], "rate": 8_000_000, "exclude_hidden": ["alice/robot/**"]})
 		);
 		assert_eq!(json["subscribe"], serde_json::json!(["**"]));
 		assert_eq!(json["link"], "upstream");
@@ -227,7 +309,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice/**"],"rate":8000000},"subscribe":["**"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","link":"upstream","peer":true}"#
+			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","link":"upstream","peer":true}"#
 		);
 	}
 
@@ -266,6 +348,51 @@ mod tests {
 			serde_json::to_string(&grant).unwrap(),
 			r#"{"publish":["**"],"link":"peer","peer":true}"#
 		);
+	}
+
+	/// The publish role stays the list a relay before 0.22 reads unless it is capped or
+	/// excludes hidden paths, and each of those is written only when set.
+	#[test]
+	fn publish_is_an_object_only_when_capped_or_excluding() {
+		let write = |publish: Publish| {
+			serde_json::to_value(Grant {
+				publish,
+				..Default::default()
+			})
+			.unwrap()["publish"]
+				.clone()
+		};
+		let all = || Publish::new(prefixes(&[""]));
+		assert_eq!(write(all()), serde_json::json!(["**"]));
+		assert_eq!(
+			write(all().with_exclude_hidden(prefixes(&["robot/d"]))),
+			serde_json::json!({"path": ["**"], "exclude_hidden": ["robot/d/**"]})
+		);
+		assert_eq!(
+			write(all().with_rate(crate::Rate::from_bps(8000).unwrap())),
+			serde_json::json!({"path": ["**"], "rate": 8000})
+		);
+
+		// A bare prefix and its subtree pattern read alike, as built in process.
+		let read = |json: &str| serde_json::from_str::<Grant>(json).map(|grant| grant.publish);
+		let excluding = all().with_exclude_hidden(prefixes(&["robot/d"]));
+		for json in [
+			r#"{"publish":{"path":[""],"exclude_hidden":["robot/d"]}}"#,
+			r#"{"publish":{"path":["**"],"exclude_hidden":["robot/d/**"]}}"#,
+		] {
+			assert_eq!(read(json).unwrap(), excluding, "{json}");
+		}
+		assert_eq!(read(r#"{"publish":{"path":[""],"exclude_hidden":[]}}"#).unwrap(), all());
+		for json in [
+			r#"{"publish":{"path":[""]}}"#,
+			r#"{"publish":[""],"exclude_hidden":["robot/d"]}"#,
+			r#"{"publish":{"path":[""],"exclude_hidden":null}}"#,
+			r#"{"publish":{"path":[""],"rate":null}}"#,
+			r#"{"publish":{"path":[""],"exclude_hidden":["robot/*"]}}"#,
+			r#"{"subscribe":{"path":[""],"exclude_hidden":["robot/d"]}}"#,
+		] {
+			assert!(read(json).is_err(), "{json}");
+		}
 	}
 
 	#[test]
@@ -330,6 +457,29 @@ mod tests {
 		grant.expires = Some(now + Duration::from_secs(120));
 		grant.revalidate = Some(Duration::ZERO);
 		assert!(matches!(grant.validate(), Err(crate::Error::ShortRevalidate)));
+	}
+
+	/// A root or mount no relay can resolve is a final refusal, as the relay would answer it.
+	#[test]
+	fn validate_refuses_unresolvable_root_and_mounts() {
+		let mut grant = full();
+		grant.expires = None;
+		grant.revalidate = None;
+		grant.mounts.insert(".svc".into(), ".svc/pid".into());
+		grant.validate().unwrap();
+
+		for root in ["/room", "room/", "a//b"] {
+			let mut bad = grant.clone();
+			bad.root = Some(root.into());
+			let err = bad.validate().unwrap_err();
+			assert!(err.is_final_grant(), "{root:?}: {err}");
+		}
+		for (at, target) in [("a//b", "c"), ("c", "/d")] {
+			let mut bad = grant.clone();
+			bad.mounts.insert(at.into(), target.into());
+			let err = bad.validate().unwrap_err();
+			assert!(err.is_final_grant(), "{at:?} -> {target:?}: {err}");
+		}
 	}
 
 	#[test]

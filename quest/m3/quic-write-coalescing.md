@@ -39,6 +39,4 @@ Public API: additive (`moq_net::transport::poll::SendStream::poll_write_buf_fin`
 
 ## Related
 
-- [Finalize kuic 0.1 public API for MoQ](/quest/m2/kuic-api/README.md) - sibling `kuic` 0.1 API cleanup epic in `m2`
-- [QUIC connection lock and packet dispatch profile](/quest/m4/perf/quic-lock-contention.md) - profiles `moq-tokio`'s connection `Mutex` contention
 - [A runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) - future shared driver core under `moq-tokio` and `moq-uring`

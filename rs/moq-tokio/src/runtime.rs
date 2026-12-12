@@ -5,10 +5,15 @@
 //! drive the sockets, timers, and tasks the entry points create, and wake whatever
 //! executor polls the futures. A caller inside tokio never starts it.
 
-use std::sync::OnceLock;
+use std::{pin::Pin, sync::OnceLock};
 
-/// Enter the fallback runtime until the guard drops, unless the caller is already in one.
+/// Enter the fallback runtime until the guard drops, unless the caller is already in one
+/// or in the `kio::clock` simulator, which runs what the guard would hand the fallback.
 pub(crate) fn enter() -> Option<tokio::runtime::EnterGuard<'static>> {
+	#[cfg(feature = "test-support")]
+	if kio::clock::sim::is_running() {
+		return None;
+	}
 	match tokio::runtime::Handle::try_current() {
 		Ok(_) => None,
 		Err(_) => Some(fallback().enter()),
@@ -41,10 +46,11 @@ impl Spawner {
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
+		let task = boxed(async move { drop(future.await) });
 		match self {
-			Self::Tokio(handle) => drop(handle.spawn(future)),
+			Self::Tokio(handle) => drop(handle.spawn(task)),
 			#[cfg(feature = "test-support")]
-			Self::Sim => drop(kio::clock::sim::spawn(future)),
+			Self::Sim => drop(kio::clock::sim::spawn(task)),
 		}
 	}
 }
@@ -59,6 +65,12 @@ where
 }
 
 fn fallback() -> &'static tokio::runtime::Runtime {
+	// Its workers would wake the simulator's tasks at moments no seed replays.
+	#[cfg(feature = "test-support")]
+	assert!(
+		!kio::clock::sim::is_running(),
+		"moq-tokio's fallback runtime started inside kio's simulator; give the simulated client a `sim` host or `network`"
+	);
 	static FALLBACK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 	FALLBACK.get_or_init(|| {
 		tokio::runtime::Builder::new_multi_thread()
@@ -86,5 +98,14 @@ where
 	F::Output: Send + 'static,
 {
 	let _runtime = enter();
-	tokio::spawn(future)
+	tokio::spawn(boxed(future))
+}
+
+/// Box `future` before spawning it, so tokio's task machinery (vtable, harness, panic
+/// catching) compiles once per output type instead of once per future type.
+pub(crate) fn boxed<F>(future: F) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'static>>
+where
+	F: Future + Send + 'static,
+{
+	Box::pin(future)
 }

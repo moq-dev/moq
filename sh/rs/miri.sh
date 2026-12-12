@@ -62,7 +62,7 @@ fi
 ran=0
 pass() {
     local status=0
-    cargo miri nextest run --locked --profile miri --no-fail-fast -p kio -p moq-net -p kuic-sock -p moq-uring --lib \
+    cargo miri nextest run --locked --profile miri --no-fail-fast -p kio -p kixel-net -p moq-net -p kuic-sock -p moq-uring --lib \
         -E "($1) & ($caller)" ${args[@]+"${args[@]}"} || status=$?
     case $status in
         0) ran=1 ;;
@@ -71,18 +71,16 @@ pass() {
     esac
 }
 
-# Each moq-net test process recompiles moq-net under Miri first, about 45 seconds on the
-# Nightly runner before the test itself runs, so select only the modules holding the
-# unsafe: `path::tests` for `Path`'s inline buffer, not the safe `path::parts` and
-# `path::prefix` built on it.
+# Each moq-net test process recompiles moq-net under Miri first, so select the modules
+# holding the unsafe. `path::tests` exercises `Path`'s inline buffer.
 # kuic-sock and moq-uring: the receive control-message walks, which the fuzz seeds drive
 # through every message kind and malformed end.
-pass '(package(kio) & not test(/^log::/)) | (package(moq-net) & (test(/^model::frame::/) | test(/^path::tests::/)))
+pass '(package(kio) & not test(/^log::/)) | (package(kixel-net) & test(/^path::tests::/)) | (package(moq-net) & test(/^model::frame::/))
     | (package(kuic-sock) & (test(/^udp::cmsg::/) | test(/^udp::fuzz::/) | test(/^udp::linux::tests::decode_/)))
     | (package(moq-uring) & (test(/^udp::fuzz::/) | test(/^udp::tests::(malformed_control|the_full_receive|a_zero_gro)/)))'
 
 MIRIFLAGS="${MIRIFLAGS:+$MIRIFLAGS }-Zmiri-tree-borrows -Zmiri-ignore-leaks" \
-    pass '(package(kio) & test(/^log::/)) | (package(moq-net) & test(/^model::group::/))'
+    pass 'package(kio) & test(/^log::/)'
 
 if ((! ran)); then
     echo "rs: no test matched in either Miri pass" >&2

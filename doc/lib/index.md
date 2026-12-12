@@ -1,11 +1,11 @@
 ---
 title: Libraries
-description: MoQ libraries for Rust, TypeScript, C++, C, Python, Kotlin, Swift, Go, and Dart
+description: MoQ libraries for Rust, TypeScript, C++, C, Python, Kotlin, Swift, and Go
 ---
 
 # Libraries
 
-Two primary implementations and seven bindings, all speaking the same wire
+Two primary implementations and six bindings, all speaking the same wire
 protocol. A publisher in Python is consumable by a subscriber in Swift.
 
 | Language | Package | Best for |
@@ -16,7 +16,6 @@ protocol. A publisher in Python is consumable by a subscriber in Swift.
 | <img class="language-icon" src="/icons/languages/kotlin.svg" alt="" /> [Kotlin](/lib/kt/) | `dev.moq:moq` on maven.moq.dev | Android and the JVM. |
 | <img class="language-icon" src="/icons/languages/python.svg" alt="" /> [Python](/lib/py/) | `moq-rs` on PyPI | Scripts, ML pipelines, voice agents. |
 | <img class="language-icon" src="/icons/languages/go.svg" alt="" /> [Go](/lib/go/) | `moq.dev/moq` | Go services and tooling. |
-| <img class="language-icon" src="/icons/languages/dart.svg" alt="" /> [Dart](/lib/dart/) | `moq` on pub.dev | Flutter apps (experimental). |
 | [C++](/lib/cpp/) | `moq-cpp` via CMake or pkg-config | C++ apps, engines, and plugins. |
 | <img class="language-icon" src="/icons/languages/c.svg" alt="" /> [C](/lib/c/) | `libmoq` | The plain-C ABI, for C and any language with a C FFI; C++ should use the package above. |
 
@@ -37,8 +36,8 @@ maps the native binding namespaces; the language pages link API references.
 ## How they relate
 
 Rust is the reference implementation; every server-side tool is built on it.
-TypeScript is a from-scratch browser implementation. The other seven wrap the
-Rust core: Python, Kotlin, Swift, Go, Dart, and C++ are generated from one
+TypeScript is a from-scratch browser implementation. The other six wrap the
+Rust core: Python, Kotlin, Swift, Go, and C++ are generated from one
 [UniFFI](https://mozilla.github.io/uniffi-rs/) crate (`moq-ffi`) and then
 wrapped in an idiomatic layer, while C gets a hand-written API (`libmoq`).
 A feature added to the core lands in all of them together, except `libmoq`:
@@ -69,14 +68,14 @@ how it looks in that language:
 - **Connect** to a relay with TLS options and a JWT in the URL, or **serve** sessions yourself and accept or reject each request by path.
 - **Reconnect** automatically with backoff when the transport drops. Until the peer has accepted a session's credential or drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed up 1s) it fails fast instead: a relay that never answered with a session, or closed it, as one refusing a credential does, ends the connection with its error, for the app to retry. A connection that asks the app for each dial's tokens (`Dials`, in Rust and JS) fails fast the same way; once established, each redial tells the app why the last one failed, until the app fails one. In Rust and the bindings, `connect` resolves once the first session is established, returning that error instead. A session reads as connected only once the peer accepts its credential (or, on moq-lite 03/04, which never answer it, once it stays up 1s), so a refused one never does. The backoff's `max` and `timeout` read the same everywhere: unset takes the default (5s, and never give up), zero means zero (retry at once, or give up at the first failure), and a separate off spelling lifts the bound (`none` in moq-tokio's flags and config, `null` in JS, `max_unlimited` or a null `timeout` in the bindings).
 - **Discover** broadcasts by prefix, wait for a specific one, or request one by path. Advertise an exact path (a created broadcast is invisible until announced), or claim a prefix and serve requests beneath it on demand.
-- **Publish and subscribe to media** with the hang catalog filled in from the bitstream, or hand over raw pixels and PCM and let the binding encode and decode (Opus for audio; VideoToolbox, Media Foundation, MediaCodec, NVENC, or VAAPI for video, with openh264 as the software fallback for H.264). The built-in video encoder can follow the connection's send estimate. The audio decoder reports the playout delay to buffer ahead of the playhead, fixed or estimated from arrivals, so read each frame as soon as the last is handled rather than pacing reads to the speaker.
+- **Publish and subscribe to media** with the hang catalog filled in from the bitstream, or hand over raw pixels and PCM and let the binding encode and decode. Video can use VideoToolbox, Media Foundation, MediaCodec, NVIDIA codecs, VAAPI, or V4L2. For H.264, select the software decoder to use OpenH264. The video encoder can follow the connection's send estimate. The Opus decoder reports the playout delay, fixed or estimated from arrivals, so read each frame as soon as the last is handled rather than pacing reads to the speaker.
 - **Raw stream tracks** of arbitrary bytes, with per-subscriber priority and max delay, and separate live datagram tracks without groups or caching.
 - **JSON tracks** as a latest value with merge-patch deltas, an append log, or a sliding window of records. Each value reads back with its frame timestamp, and a snapshot reader either replays every state or skips to the newest.
 - **Fetch** a single cached group by start.
 - **Catalog extensions**: write your own section next to `video` and `audio`, and read others' back.
 - **Routes**: see which relays a broadcast came through, and advertise a cost as a standby publisher.
 - **Connection stats** and **errors** that tell an auth rejection (don't retry) from a shutdown or a transport failure.
-- **Authorization in band**: read the grant the relay sent back (the path prefixes this side may publish and subscribe to, and when it lapses), and present a fresh token before the current one expires, without reconnecting. It needs `moq-lite-07-wip`, which is opt-in.
+- **Authorization in band**: read the grant the relay sent back (the path prefixes this side may publish and subscribe to, and when it lapses), and present a fresh token before the current one expires, without reconnecting. It needs `moq-lite-07`, the default.
 
 C cannot fetch a single group by start.
 

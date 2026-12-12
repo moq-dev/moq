@@ -9,10 +9,10 @@ Delete this quest once every crate has one.
 
 Corrected 2026-11-12 (/quest-audit): moq-bench leaves the list, since it
 sets `publish = false`; seven crates remain. Corrected 2026-11-16
-(/quest-plan of the pre-cut audit): moq-c leaves it too, since the
+(during the pre-cut audit): moq-c leaves it too, since the
 hand-written C API ships as `libmoq`, which has a trusted publisher, and
 `moq-c` stays unpublished for the generated API; six remain. Corrected
-2026-11-21 (/quest-plan of the pre-cut full-codebase audit): `moq-vaapi`
+2026-11-21 (during the pre-cut full-codebase audit): `moq-vaapi`
 (vendored in [moq-dev/moq#8235](https://github.com/moq-dev/moq/pull/8235),
 publishable and depended on by `moq-video`) joins the list; seven crates
 remain. Corrected 2026-11-25 ([moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578)):
@@ -30,12 +30,15 @@ Updated 2026-11-30 ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/1006
 to `kuic-sock`, a first publish by token, so eight crates remain; `moq-sock`'s
 existing trusted publisher stays for its pointer release. Corrected
 2026-11-30: `kopus` moved to moq-dev/kodecs (as `kodecs-opus`), which owns its trusted
-publisher; seven crates remain.
+publisher; seven crates remain. Corrected 2026-12-02
+([moq-dev/moq#10406](https://github.com/moq-dev/moq/pull/10406)): `moq-vaapi`
+moved to moq-dev/kodecs as `kodecs-vaapi`, which owns its trusted publisher;
+six crates remain.
 
 ## Waiting
 
 - Maintainer: after [the cut](/quest/m3/release/cut.md) publishes
-  kongest, moq-crypto, kuic, kuic-sock, moq-rtsp, moq-vaapi, and moq-webrtc by
+  kongest, moq-crypto, kuic, kuic-sock, moq-rtsp, and moq-webrtc by
   token, add their trusted publishers the same way. Settings pages need a
   crates.io login, so check with a `release-rs.yml` run that publishes through
   OIDC.
@@ -85,7 +88,7 @@ workspace instead. Reversed 2026-11-16 (maintainer, /quest-plan of the
 pre-cut audit): moq-e2ee is a crate again, unpublished at the cut
 ([the crate move](https://github.com/moq-dev/moq/pull/8947)), and gets its trusted publisher
 once its finished format lands ([#10184](https://github.com/moq-dev/moq/pull/10184)),
-which [moq-e2ee reaches crates.io](/quest/m3/e2ee-format.md) tracks.
+which `e2ee-format.md` tracked (superseded 2026-12-10: `moq-e2ee` is being deleted in [delete-e2ee](/quest/0.23/delete-e2ee.md), so it needs no trusted publisher).
 
 ## Required
 

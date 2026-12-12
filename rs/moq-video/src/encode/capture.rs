@@ -446,23 +446,6 @@ impl Owned {
 			tracing::debug!(error = %err, "video track finish after capture ended");
 		}
 	}
-
-	/// End the tracks with `err`. A track that already ended has nobody left to tell.
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Tracks(tracks) => {
-				for track in tracks {
-					let _ = track.abort(err.clone());
-				}
-			}
-			Self::Producers(producers) => {
-				for producer in producers {
-					producer.abort(err.clone());
-				}
-			}
-			Self::Done => {}
-		}
-	}
 }
 
 impl<E: CatalogExt> std::fmt::Debug for Driver<E> {
@@ -473,8 +456,8 @@ impl<E: CatalogExt> std::fmt::Debug for Driver<E> {
 
 impl<E: CatalogExt> Drop for Driver<E> {
 	fn drop(&mut self) {
-		// Dropped before `run` finished: say so rather than `Dropped`.
-		std::mem::replace(&mut self.owned, Owned::Done).abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		// Dropped before `run` finished: the tracks drop unfinished before the status says so.
+		drop(std::mem::replace(&mut self.owned, Owned::Done));
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_status(&self.state, Status::Cancelled);
 	}
@@ -500,8 +483,8 @@ impl<E: CatalogExt> Driver<E> {
 		let owned = std::mem::replace(&mut self.owned, Owned::Done);
 		match &result {
 			Ok(()) => owned.finish().await,
-			// Abort with the real cause so subscribers see it.
-			Err(err) => owned.abort(moq_net::Error::Transport(err.to_string())),
+			// A failure drops the tracks unfinished.
+			Err(_) => drop(owned),
 		}
 		publish_status(
 			&self.state,
@@ -516,11 +499,10 @@ impl<E: CatalogExt> Driver<E> {
 
 	/// Probe `source`, wrap each track in a producer for its rendition, then run the capture loop.
 	async fn capture<S: CaptureSource>(&mut self, mut source: S) -> Result<(), Error> {
-		let clock = self.catalog.clock();
 		let options = &self.options;
 
 		// Open the camera to find out what it actually negotiated, since a requested size is only a
-		// hint (macOS ignores it outright) and the encoders are built from the mode, not the request.
+		// hint (an iPhone picks the nearest preset, a screen keeps its own) and the encoders are built from the mode, not the request.
 		// This buys renditions that say exactly what the streams will carry, rather than ones every
 		// consumer has to treat as provisional, and lets a consumer size itself against them without
 		// waiting for an encoder that may not run yet.
@@ -544,7 +526,7 @@ impl<E: CatalogExt> Driver<E> {
 		.await?;
 
 		// Each producer takes a clone, so a setup failure leaves the registered tracks for `run`
-		// to abort, and success drops ours so they never outlive the producers'.
+		// to drop, and success drops ours so they never outlive the producers'.
 		let Owned::Tracks(tracks) = &self.owned else {
 			unreachable!("a driver runs once")
 		};
@@ -571,7 +553,7 @@ impl<E: CatalogExt> Driver<E> {
 			stream: (!options.on_demand).then_some(camera),
 			source,
 		};
-		capture_loop(producers, &mut source, options, &clock, &self.state).await
+		capture_loop(producers, &mut source, options, &mut self.catalog, &self.state).await
 	}
 }
 
@@ -599,16 +581,8 @@ fn capture_tracks<E: CatalogExt>(
 			Some(name) => broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate),
 			None => Ok(broadcast.unique_track(suffix(options.codec), info)),
 		};
-		match created {
-			Ok(track) => tracks.push(track),
-			Err(err) => {
-				// Nobody can have subscribed yet, but say why rather than drop them unfinished.
-				for track in tracks {
-					let _ = track.abort(err.clone());
-				}
-				return Err(err.into());
-			}
-		}
+		// Nobody can have subscribed yet, so a failure drops the tracks made so far unfinished.
+		tracks.push(created?);
 		priority = priority.saturating_sub(1);
 	}
 	Ok(tracks)
@@ -617,8 +591,8 @@ fn capture_tracks<E: CatalogExt>(
 /// Off macOS and iOS, [`Driver::run`]'s future must stay `Send` so a server can
 /// `tokio::spawn` it: the encoder runs on its own thread and the capture guard
 /// is `Send` there. This is never called; it exists only to fail compilation if
-/// the future ever regains a `!Send` component. Apple platforms are exempt (the inline encoder and objc
-/// capture session are `!Send`).
+/// the future ever regains a `!Send` component. Apple platforms are exempt (the
+/// objc capture session is `!Send`).
 #[cfg(not(apple))]
 #[allow(dead_code, reason = "a compile-time `Send` assertion, never called")]
 fn assert_driver_send(driver: Driver) {
@@ -656,12 +630,12 @@ impl CaptureSource for DeviceSource {
 }
 
 /// An application dropping or closing its producer ends publishing normally;
-/// a specific abort (such as a transport reset) stays visible in diagnostics.
+/// any other failure (such as a transport reset) stays visible in diagnostics.
 fn log_track_ended(err: moq_net::Error) {
 	if matches!(err, moq_net::Error::Dropped | moq_net::Error::Closed) {
 		tracing::debug!("video track no longer announced; stopping capture");
 	} else {
-		tracing::warn!(error = %err, "video track aborted; stopping capture");
+		tracing::warn!(error = %err, "video track failed; stopping capture");
 	}
 }
 
@@ -899,14 +873,16 @@ enum Stopping {
 /// once the producers go. Both the capture and encode threads sit idle between
 /// frames, so their joins return promptly unless the underlying device or encoder
 /// is itself wedged.
-async fn capture_loop<S: CaptureSource>(
+async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	producers: &mut [Producer],
 	source: &mut S,
 	options: &Capture,
-	clock: &moq_mux::Clock,
+	catalog: &mut moq_mux::catalog::Producer<E>,
 	state: &kio::Producer<Published>,
 ) -> Result<(), Error> {
+	let clock = &catalog.clock();
 	let capture = &options.capture;
+	let mut turn = Turn::new(catalog.clone());
 	let on_demand = options.on_demand;
 	// Off demand the captured rendition encodes unwatched, so a late viewer finds the recent past.
 	let retained = (!on_demand).then(|| producers.len() - 1);
@@ -1072,6 +1048,11 @@ async fn capture_loop<S: CaptureSource>(
 							last = Some(mapped);
 							frame.timestamp = mapped;
 							latest = Some((seq, std::sync::Arc::new(frame)));
+							// A phone that turned shows its pictures upright once the catalog says
+							// so, written before the frame that first shows the turn is encoded.
+							if let Some(degrees) = camera.rotation() {
+								turn.set(degrees);
+							}
 						}
 					},
 				}
@@ -1107,6 +1088,59 @@ async fn capture_loop<S: CaptureSource>(
 		});
 		join_all(stops).await?;
 		tracing::info!("capture stopped; released source");
+	}
+}
+
+/// A capture's clockwise turn in the catalog, as the video's shared
+/// [`rotation`](hang::catalog::Video::rotation), left out when upright. Only a
+/// source that reports a turn writes one. Once the capture ends, the catalog
+/// gets back the rotation it had before, unless something else changed it
+/// since, so a later source on the same catalog does not inherit the turn.
+///
+/// Best effort: the catalog may be gone while the track runs on, as it is once
+/// the broadcast closes, and the pictures still encode.
+struct Turn<E: CatalogExt> {
+	catalog: moq_mux::catalog::Producer<E>,
+	/// The rotation before the first write, and the last one written.
+	written: Option<(Option<f64>, Option<f64>)>,
+}
+
+impl<E: CatalogExt> Turn<E> {
+	fn new(catalog: moq_mux::catalog::Producer<E>) -> Self {
+		Self { catalog, written: None }
+	}
+
+	/// Write `degrees`, if it is not already the turn written.
+	fn set(&mut self, degrees: u16) {
+		let rotation = (degrees != 0).then_some(f64::from(degrees));
+		if self.written.is_some_and(|(_, last)| last == rotation) {
+			return;
+		}
+		let before = self.catalog.snapshot().video.rotation;
+		match self.write(rotation) {
+			Ok(()) => {
+				tracing::debug!(degrees, "capture rotation");
+				self.written = Some((self.written.map_or(before, |(before, _)| before), rotation));
+			}
+			Err(err) => tracing::warn!(error = %err, degrees, "capture rotation not written to the catalog"),
+		}
+	}
+
+	fn write(&mut self, rotation: Option<f64>) -> Result<(), moq_mux::Error> {
+		let mut guard = self.catalog.modify(None)?;
+		guard.video.rotation = rotation;
+		guard.commit()
+	}
+}
+
+impl<E: CatalogExt> Drop for Turn<E> {
+	fn drop(&mut self) {
+		if let Some((before, last)) = self.written
+			&& self.catalog.snapshot().video.rotation == last
+			&& let Err(err) = self.write(before)
+		{
+			tracing::debug!(error = %err, "capture rotation not restored");
+		}
 	}
 }
 
@@ -1346,7 +1380,7 @@ mod tests {
 				let (opens, rx) = tokio::sync::mpsc::unbounded_channel();
 				let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
 				// Local: a capture stream is `!Send` on macOS, so each test runs on a `LocalSet`.
-				let capturing = clock.clone();
+				let mut capturing = catalog.clone();
 				let task = tokio::task::spawn_local(async move {
 					let mut source = Opens(rx);
 					// Each subscription opens the camera, so a fixture can idle and restart it.
@@ -1357,7 +1391,7 @@ mod tests {
 					};
 					let state = starting();
 					tokio::select! {
-						res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &capturing, &state) => res?,
+						res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state) => res?,
 						_ = stopped => {}
 					}
 					producer.finish().await.map(drop)
@@ -1401,6 +1435,14 @@ mod tests {
 			/// Plug in the camera the loop opens next.
 			fn camera(&self) -> Synthetic {
 				self.camera_sized(320, 240)
+			}
+
+			/// Plug in a camera that reports its turn, as an iPhone's does, for the loop to open next.
+			fn camera_turning(&self) -> Synthetic {
+				let (camera, stream) =
+					Synthetic::open_turning(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap());
+				self.opens.send(stream).unwrap();
+				camera
 			}
 
 			/// Plug in a camera of another mode for the loop to open next.
@@ -1662,7 +1704,13 @@ mod tests {
 		/// A frame that only the drain at a source end returns can still move the rendition to a
 		/// new track, and capture follows it there rather than watching the ended one.
 		#[tokio::test]
+		#[expect(
+			clippy::await_holding_lock,
+			reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
+		)]
 		async fn a_drained_frame_that_moves_the_track_is_followed() {
+			// A failed drain another test asks for would otherwise land on this test's flush.
+			let _probe = crate::encode::backend::probe::exclusive();
 			tokio::task::LocalSet::new()
 				.run_until(async {
 					let kind = encoder::Backend::Named(crate::encode::backend::probe::PIPELINED.into());
@@ -1748,6 +1796,99 @@ mod tests {
 					let first = read(&mut moved).await;
 					let second = read_new(&mut moved, &[first]).await;
 					assert!(second > first, "the new track carries the reopened camera");
+					fixture.finish().await;
+				})
+				.await
+		}
+
+		/// A phone that turns writes the turn to the catalog before the frame that first shows it,
+		/// and an upright phone leaves it out, as browser capture does.
+		#[tokio::test]
+		async fn a_turning_camera_writes_its_rotation_to_the_catalog() {
+			tokio::task::LocalSet::new()
+				.run_until(async {
+					let fixture = Fixture::start(Duration::from_secs(1), kio::clock::wall()).await;
+					let mut track = fixture.subscribe().await;
+					let camera = fixture.camera_turning();
+					assert_eq!(fixture.catalog.snapshot().video.rotation, None);
+
+					camera.turn(90.0);
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, Some(90.0));
+
+					camera.turn(270.0);
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, Some(270.0));
+
+					camera.turn(0.0);
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, None);
+					fixture.finish().await;
+				})
+				.await
+		}
+
+		/// Turn a camera to 90 over a catalog rotated 270, let the application write `edited`
+		/// over it if any, end the capture, and return the rotation left behind.
+		async fn rotation_after_capture(edited: Option<f64>) -> Option<f64> {
+			let mut fixture = Fixture::start(Duration::from_secs(1), kio::clock::wall()).await;
+			let mut set = fixture.catalog.modify(None).unwrap();
+			set.video.rotation = Some(270.0);
+			set.commit().unwrap();
+
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera_turning();
+			camera.turn(90.0);
+			camera.push_at(surface(), Instant::now());
+			read(&mut track).await;
+			assert_eq!(fixture.catalog.snapshot().video.rotation, Some(90.0));
+			if let Some(edited) = edited {
+				let mut set = fixture.catalog.modify(None).unwrap();
+				set.video.rotation = Some(edited);
+				set.commit().unwrap();
+			}
+			let (catalog, _) = fixture.finish().await;
+			catalog.snapshot().video.rotation
+		}
+
+		/// A turn a capture wrote leaves with it, so a screen share published next on the same
+		/// catalog does not play sideways.
+		#[tokio::test]
+		async fn an_ended_capture_restores_the_rotation_it_replaced() {
+			let left = tokio::task::LocalSet::new()
+				.run_until(rotation_after_capture(None))
+				.await;
+			assert_eq!(left, Some(270.0));
+		}
+
+		/// A rotation the application wrote after the capture's stays when the capture ends.
+		#[tokio::test]
+		async fn an_ended_capture_keeps_a_later_rotation() {
+			let left = tokio::task::LocalSet::new()
+				.run_until(rotation_after_capture(Some(180.0)))
+				.await;
+			assert_eq!(left, Some(180.0));
+		}
+
+		/// A camera that reports no turn, as every one off iOS does, leaves the catalog's rotation
+		/// to the application.
+		#[tokio::test]
+		async fn a_camera_without_a_turn_leaves_the_rotation_alone() {
+			tokio::task::LocalSet::new()
+				.run_until(async {
+					let mut fixture = Fixture::start(Duration::from_secs(1), kio::clock::wall()).await;
+					let mut set = fixture.catalog.modify(None).unwrap();
+					set.video.rotation = Some(180.0);
+					set.commit().unwrap();
+
+					let mut track = fixture.subscribe().await;
+					let camera = fixture.camera();
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, Some(180.0));
 					fixture.finish().await;
 				})
 				.await
@@ -2146,7 +2287,8 @@ mod tests {
 				let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
 				run.abort();
 				assert!(run.await.unwrap_err().is_cancelled());
-				// Dropping the driver's future cancels the publication and its track.
+				// Dropping the driver's future cancels the publication and drops its track unfinished,
+				// though the driver and its producer each held a clone.
 				let error = loop {
 					match subscriber.recv_group().await {
 						Ok(Some(_)) => {}
@@ -2154,13 +2296,57 @@ mod tests {
 						Err(error) => break error,
 					}
 				};
-				assert!(format!("{error:?}").contains("Cancel"), "{error:?}");
+				assert!(matches!(error, moq_net::Error::Dropped), "{error:?}");
 				let mut last = None;
 				while let Some(state) = publication.changed().await {
 					last = Some(state);
 				}
 				assert!(matches!(last.as_ref().map(State::status), Some(Status::Cancelled)));
 				assert!(publication.is_finished());
+			})
+			.await
+		}
+
+		/// A capture whose camera fails to reopen drops its track unfinished, though the driver and
+		/// its producer each held a clone, so a waiting viewer learns the publish is over.
+		#[tokio::test(start_paused = true)]
+		async fn a_failed_source_drops_the_track() {
+			struct Failing(Option<capture::Stream>);
+			impl CaptureSource for Failing {
+				async fn open(&mut self, _config: &capture::Config) -> Result<capture::Stream, Error> {
+					self.0
+						.take()
+						.ok_or_else(|| Error::SourceUnavailable("unplugged".into()))
+				}
+			}
+
+			local(async {
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let consumer = broadcast.consume();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+				let options = Capture {
+					backend: encoder::Backend::Software,
+					on_demand: true,
+					..Capture::default()
+				};
+				let (_probed, probe) = camera();
+				let (publication, driver) = publish_capture(broadcast.clone(), catalog, options).unwrap();
+				let run = tokio::task::spawn_local(driver.run_from(Failing(Some(probe))));
+
+				let name = rendition_name(&consumer).await;
+				// The viewer asks for the camera again, which fails.
+				let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+				assert!(matches!(run.await.unwrap(), Err(Error::SourceUnavailable(_))));
+				let error = loop {
+					match subscriber.recv_group().await {
+						Ok(Some(_)) => {}
+						Ok(None) => panic!("the failed track ended cleanly"),
+						Err(error) => break error,
+					}
+				};
+				assert!(matches!(error, moq_net::Error::Dropped), "{error:?}");
+				drop(publication);
 			})
 			.await
 		}
@@ -2222,13 +2408,13 @@ mod tests {
 				bandwidth,
 				..Capture::default()
 			};
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
 			let mut run = std::pin::pin!(capture_loop(
 				std::slice::from_mut(&mut producer),
 				&mut source,
 				&options,
-				&clock,
+				&mut capturing,
 				&state
 			));
 			let mut micros = 0;
@@ -2415,7 +2601,6 @@ mod tests {
 
 		/// A rendition whose encoder is slow to open, as a hardware one can be, misses frames
 		/// itself rather than holding back the rendition already encoding.
-		#[cfg(not(apple))]
 		#[tokio::test(start_paused = true)]
 		#[expect(
 			clippy::await_holding_lock,
@@ -2485,18 +2670,33 @@ mod tests {
 					run.await
 				);
 
+				// The drain runs on the codec thread, which nothing above waits for: the rendition
+				// takes the newest frame only once it finishes, so wait for it to open its fresh
+				// encoder before pushing the frame after, which it would otherwise take instead,
+				// leaving the encoder nothing to publish its first frame with. Finishing after this
+				// viewer subscribed, it opens on 10 s, then watched, rather than on 12 s.
+				let opens = probe::pipelined_opens();
 				let mut viewer = watch(&consumer, "video/sd").await;
 				push(&camera, &run, 12_000_000).await;
+				until(|| {
+					assert!(!run.is_finished(), "the capture ended");
+					probe::pipelined_opens() > opens
+				})
+				.await;
 				camera.push_native(surface(), us(14_000_000));
-				let mut starts = Vec::new();
-				while starts.last() != Some(&(first + 12_000_000)) {
-					starts.push(viewer.recv_group().await.unwrap().expect("a group").start);
-				}
+				// The live backlog replays the group written before the drain; the first after it
+				// must be the fresh encoder's, neither the lost frame nor the unwatched 8 s one.
+				let mut before = Vec::new();
+				let start = loop {
+					let start = viewer.recv_group().await.unwrap().expect("a group").start;
+					if start >= first + 6_000_000 {
+						break start;
+					}
+					before.push(start);
+				};
 				assert!(
-					starts
-						.iter()
-						.all(|start| !(first + 6_000_000..first + 12_000_000).contains(start)),
-					"the lost frame or an unwatched one was published: {starts:?}"
+					(first + 10_000_000..=first + 12_000_000).contains(&start),
+					"group {start} after the backlog {before:?}"
 				);
 
 				assert!(!run.is_finished(), "the capture ended early: {:?}", run.await);
@@ -2598,9 +2798,15 @@ mod tests {
 
 			let (camera, stream) = camera();
 			let mut source = Streams::new([stream]);
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
-			let mut run = std::pin::pin!(capture_loop(&mut producers, &mut source, &options, &clock, &state));
+			let mut run = std::pin::pin!(capture_loop(
+				&mut producers,
+				&mut source,
+				&options,
+				&mut capturing,
+				&state
+			));
 			let mut micros = 0;
 			let mut accepted = Vec::new();
 			let mut until_accepted = async |want: u64| {
@@ -2661,13 +2867,13 @@ mod tests {
 				backend: encoder::Backend::Named(probe::NO_CUT.into()),
 				..Capture::default()
 			};
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
 			let mut run = std::pin::pin!(capture_loop(
 				std::slice::from_mut(&mut producer),
 				&mut source,
 				&options,
-				&clock,
+				&mut capturing,
 				&state
 			));
 
@@ -2682,7 +2888,13 @@ mod tests {
 		/// A camera that ends drains the encoder into the track before dropping it, so the
 		/// frame a pipelining backend still holds is published rather than lost.
 		#[tokio::test]
+		#[expect(
+			clippy::await_holding_lock,
+			reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
+		)]
 		async fn a_source_end_publishes_the_frames_the_encoder_holds() {
+			// A failed drain another test asks for would otherwise land on this test's flush.
+			let _probe = probe::exclusive();
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let track = broadcast
@@ -2716,13 +2928,13 @@ mod tests {
 				backend: encoder::Backend::Named(probe::PIPELINED.into()),
 				..Capture::default()
 			};
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
 			let run = capture_loop(
 				std::slice::from_mut(&mut producer),
 				&mut source,
 				&options,
-				&clock,
+				&mut capturing,
 				&state,
 			);
 

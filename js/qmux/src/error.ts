@@ -9,7 +9,7 @@
  *  and this polyfill alike; `cause` carries the underlying failure (idle timeout,
  *  socket error, decode failure, ...).
  */
-export class SessionError extends Error implements Pick<WebTransportError, "source" | "streamErrorCode"> {
+export class SessionError extends Error {
 	/** Always `"session"`: the whole session failed, not one stream. */
 	readonly source = "session" as const;
 	/** Always `null`: a session failure carries no stream error code. */
@@ -29,7 +29,7 @@ export class SessionError extends Error implements Pick<WebTransportError, "sour
  *  the constructor and goes in `streamErrorCode` where a consumer already looks for it, rather
  *  than being formatted into the message and lost.
  */
-export class StreamError extends Error implements Pick<WebTransportError, "source" | "streamErrorCode"> {
+export class StreamError extends Error {
 	/** Always `"stream"`: one stream was reset, not the whole session. */
 	readonly source = "stream" as const;
 	/** The application error code the reset carried. */

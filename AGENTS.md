@@ -6,8 +6,8 @@ Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features
 
 # Required
 
-- The same identity (broadcast+track+group+frame) always has the same content; use a new identity for new content. A publisher breaking this hurts only its own broadcast: spend no cycles detecting it, only guarantee it never panics, costs unbounded work, or affects other broadcasts.
-- A cache only makes things faster: what a subscription delivers never depends on what a copy happens to hold. Answer from cache only what you can prove upstream would answer (e.g. a time between held groups linked by Previous Start); otherwise update the upstream subscription and wait.
+- Reusing an identity (broadcast, track, group, or frame) must keep already-published content, immutable track metadata, and any declared final end identical (unfinished streams may append under new group or frame keys); differing content on a reused identity is a protocol violation, so use a new identity for new content. A publisher breaking this hurts only its own broadcast: spend no cycles detecting or healing it, only guarantee it never panics, costs unbounded work, or affects other broadcasts.
+- A cache exists to serve hits and avoid upstream round-trips: trust the publisher's declared `max_age` to serve held content directly, and prefer filling and reusing the cache over repeatedly asking upstream. Caching must still never break stream correctness: never invent content, skips, or track ends, never serve a partial group as whole, and resolve timeline anchors (`Time`, `Oldest`, `Live`) locally only when held state proves the boundary (inside a finished group's `GROUP_END` span, across `SUBSCRIBE_SKIP`, or from an upstream `SUBSCRIBE_START`); otherwise ask upstream and wait.
 - Never match on errors.
 - Learn of state changes (broadcast live, peer status) through MoQ: a track, announcement, or session auth verdict. Ask before polling an endpoint or adding a timer loop; add what MoQ lacks.
 - `moq-lite` and `moq-net` take priority over `moq-transport` and other IETF drafts (a low-effort compatibility layer). Ignore IETF requirements (even MUSTs) that add cost without clear behavioral benefit, and never add public API for IETF-only features.
@@ -18,11 +18,11 @@ Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features
 
 The API is the most important thing to get right: a bad shape costs a breaking change in every language.
 
-- A breaking PR puts its migration note in its Impact section; the release cut writes it into `MIGRATE.md`.
+- Design for the best long-term API rather than settling for an awkward additive shape: during `phase = "additive"`, introduce the target API additively and deprecate the superseded API when both can coexist under their intended names (removing it in `phase = "breaking"`), and defer in-place replacements to `phase = "breaking"`.
 - Nest related API, config, and output fields under their shared role; mirror API names across Rust, JS, and bindings.
 - Code outside `moq-net` may report the negotiated protocol version but never branches on it: hide version differences behind `moq-net`'s API.
 - Keep package boundaries modular; prefer a module in an existing package over a one-off package.
-- Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery.
+- Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery and from grants that exclude hidden paths.
 - Enforce policy where the object is created, not checked (signer bounds token lifetime; verifier accepts valid tokens). Don't add `allow-*` opt-out flags; generalize the rule.
 
 # Development
@@ -35,8 +35,14 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 # Cross-Package Sync
 
 - `moq-ffi` powers every SDK except Rust and JS; when a binding user needs a feature, update every language and wrapper together.
+- In `/py`, `moq-ffi/` (`import moq_ffi`) is the generated UniFFI layer (re-exports only); `moq-rs/` (`import moq`) is the ergonomic wrapper. Each layer above `moq-net` is a submodule (`moq.json`) with its own `__all__`, mirroring the Rust crate name. See `rs/moq-ffi/AGENTS.md` and `quest context uniffi`.
 - Wire or API changes with a counterpart across Rust and JS (`moq-net`/`js/net`, `hang`/`js/hang`, `moq-auth`/`js/auth`) update both sides in the same PR, whichever side starts the change. Wire changes update their matching draft in the same PR.
 - Wire, `moq-ffi`, or gateway changes also run `just test interop --all` (plain `interop` is Rust-only).
+
+# Upstreams & Downstreams
+
+- **Upstreams**: `moq-dev/web-transport`, `moq-dev/kodecs`, `kixel-ai/rind`, `kixel-ai/swole`, `kixel-ai/kla`, `kixelated/mp4-atom`, and `kixel-ai/quest`.
+- **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet & dashboard), `moq-dev/obs` (OBS plugin, `@moq/obs`, and `moq-ingest`), `moq-dev/studio`, `moq-dev/moq.dev`, `moq-dev/hang.live`, `kixel-ai/kixel.ai` (private), `kixel-ai/code` (private), and `kixel-ai/rust2` (`moq-net` consumer).
 
 Quests: before any work, run `quest context` and follow it, unless this session already holds its rules.
 The `quest` binary and its skills come from the kixel-ai/quest flake input; change them upstream and bump the input.

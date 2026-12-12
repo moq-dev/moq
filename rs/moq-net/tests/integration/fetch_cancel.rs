@@ -17,9 +17,12 @@ use bytes::Bytes;
 use moq_net::{Version, origin};
 use support::harness::peer;
 
-/// A millisecond track: the frames written here carry timestamps.
+/// A millisecond track: the frames written here carry timestamps. No max age, so a relay
+/// serves the group it cached whole however long ago it arrived.
 fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+	moq_net::track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(None)
 }
 
 fn produce_origin(hop: u64) -> origin::Producer {
@@ -76,7 +79,9 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 	let groups = request.requests();
 	let _track = request.accept(timed());
 	let mut request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
-		futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
+		futures::future::Either::Left((request, _)) => {
+			request.expect("the fetch reaches the publisher").expect("a live track")
+		}
 		futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
 	};
 
@@ -176,7 +181,7 @@ async fn abandoned_fetches_reach_the_publisher(version: &str) {
 
 #[kio::test]
 async fn abandoned_fetch_reaches_the_publisher_lite07() {
-	abandoned_fetches_reach_the_publisher("moq-lite-07-wip").await;
+	abandoned_fetches_reach_the_publisher("moq-lite-07").await;
 }
 
 /// A group fetched through a relay is still there for the next fetch shortly after the
@@ -204,7 +209,9 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 	let groups = request.requests();
 	let _track = request.accept(timed());
 	let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
-		futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
+		futures::future::Either::Left((request, _)) => {
+			request.expect("the fetch reaches the publisher").expect("a live track")
+		}
 		futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
 	};
 	let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
@@ -239,7 +246,7 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 
 #[kio::test]
 async fn a_refetch_within_the_linger_stays_on_the_relay_lite07() {
-	a_refetch_within_the_linger_stays_on_the_relay("moq-lite-07-wip").await;
+	a_refetch_within_the_linger_stays_on_the_relay("moq-lite-07").await;
 }
 
 #[kio::test]

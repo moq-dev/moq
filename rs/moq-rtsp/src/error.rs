@@ -34,6 +34,16 @@ pub enum Error {
 	NoSupportedStream(String),
 }
 
+impl Error {
+	/// Whether redialing with the same URL cannot recover from this failure.
+	pub fn is_final(&self) -> bool {
+		match self {
+			Self::InvalidUrl(_) | Self::Unauthorized(_) | Self::NoSupportedStream(_) => true,
+			Self::Moq(_) | Self::Mux(_) | Self::Rtsp(_) | Self::Stalled(_) => false,
+		}
+	}
+}
+
 impl From<retina::Error> for Error {
 	fn from(err: retina::Error) -> Self {
 		match err.status_code() {
@@ -45,3 +55,19 @@ impl From<retina::Error> for Error {
 
 /// Result alias for the RTSP ingest.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use super::Error;
+
+	#[test]
+	fn session_failure_finality() {
+		assert!(Error::InvalidUrl("expected the rtsp scheme".into()).is_final());
+		assert!(Error::Unauthorized("401".into()).is_final());
+		assert!(Error::NoSupportedStream("audio/pcmu".into()).is_final());
+		assert!(!Error::Rtsp("connection reset".into()).is_final());
+		assert!(!Error::Stalled(Duration::from_secs(10)).is_final());
+	}
+}

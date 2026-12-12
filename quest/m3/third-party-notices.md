@@ -2,9 +2,9 @@
 
 ## Goal
 
-Every binary artifact we publish (moq-ffi's Go, Swift, Python, Kotlin, Dart, C, and C++
+Every binary artifact we publish (moq-ffi's Go, Swift, Python, Kotlin, C, and C++
 packages and native archives, libmoq, the moq-gst tarballs, Nix outputs, and deb/rpm packages,
-the OBS plugin, and the `moq`/`moq-relay` CLI archives and images) carries one
+and the `moq`/`moq-relay` CLI archives and images) carries one
 generated notices file with the license text of every crate and vendored source it links, so
 redistribution meets MIT's and BSD's notice terms without a hand-kept list.
 
@@ -13,8 +13,8 @@ redistribution meets MIT's and BSD's notice terms without a hand-kept list.
 Found 2026-11-29 while shipping `rs/kopus/LICENSE` as `LICENSE-OPUS`
 ([moq-opus-release-config](https://github.com/moq-dev/moq/pull/9974)): moq-ffi also links
 vendored code with its own notices that no artifact ships, namely `rs/kongest/src/gcc/LICENSE`
-(WebRTC, BSD), kodecs-nvenc's `LICENSE` (NVENC, MIT, now a crates.io dependency from moq-dev/kodecs), and `rs/moq-vaapi/LICENSE{,.cros-codecs,.libva}`
-(ChromiumOS BSD, libva MIT), plus every crates.io dependency under MIT or BSD, whose notices
+(WebRTC, BSD), kodecs-nvenc's `LICENSE` (NVENC, MIT, now a crates.io dependency from moq-dev/kodecs), and kodecs-vaapi's `LICENSE{,.cros-codecs,.libva}`
+(ChromiumOS BSD, libva MIT, now a crates.io dependency from moq-dev/kodecs), plus every crates.io dependency under MIT or BSD, whose notices
 binary redistributions must carry too.
 
 - Generate one `THIRD-PARTY-NOTICES` per artifact from `cargo metadata` for the exact

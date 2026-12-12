@@ -139,25 +139,19 @@ impl Workers {
 	) -> anyhow::Result<Self> {
 		// Before any TLS loads or socket binds, so a bad `[quic]` has no side effects.
 		server.quic.validate()?;
-		// Every setting by name, so one added to `listen` fails to compile here until
-		// these workers honor or refuse it.
+		// A setting added to `listen` must be honored or refused here too. The
+		// implementation is mapped onto the moq handshake by `listen.server()`, and the
+		// load balancer's nonce and forwarding need an id, refused below.
 		let moq_tokio::listen::Resolved {
 			bind,
 			versions,
-			// With the versions and timeout, mapped onto the moq handshake by `listen.server()`.
-			implementation: _,
 			timeout,
 			tls: listen_tls,
 			preferred_v4,
 			preferred_v6,
-			lb:
-				moq_tokio::listen::LoadBalancer {
-					id: lb_id,
-					nonce: _,
-					// Needs an id, refused below.
-					forward: _,
-				},
+			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
 			reset_secret,
+			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
 		let moq = server.listen.server()?;
@@ -181,11 +175,7 @@ impl Workers {
 			Some(tls) => {
 				// A second configured source must not be silently ignored.
 				anyhow::ensure!(
-					listen_tls.cert.is_empty()
-						&& listen_tls.key.is_empty()
-						&& listen_tls.generate.is_empty()
-						&& listen_tls.root.is_empty()
-						&& listen_tls.identity.is_none(),
+					!listen_tls.configured(),
 					"a shared TLS policy cannot be combined with listen.tls settings"
 				);
 				tls
@@ -501,7 +491,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 	transport.limits.receive_window = NonZeroU64::new(quic.receive_window);
 	transport.limits.stream_receive_window = NonZeroU64::new(quic.stream_receive_window);
 	transport.limits.send_window = NonZeroU64::new(quic.send_window);
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	Ok(transport)
 }
 
@@ -693,13 +683,14 @@ async fn accept(
 			let request = within(deadline, moq_uring::quic::web::Request::accept(conn))
 				.await
 				.context("WebTransport handshake failed")?;
-			let url = request.url.clone();
+			let url = request.request().url.clone();
 			let protocol = request
+				.request()
 				.protocols
 				.iter()
 				.find(|offered| serve.alpns.iter().any(|alpn| alpn == *offered))
 				.cloned();
-			let mut response = web_transport_proto::ConnectResponse::new(axum::http::StatusCode::OK);
+			let mut response = moq_uring::quic::web::ConnectResponse::new(axum::http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}
@@ -849,8 +840,8 @@ impl crate::incoming::Incoming for Request {
 		self.handshake.role()
 	}
 
-	fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
@@ -870,6 +861,16 @@ impl crate::incoming::Incoming for Request {
 
 	fn with_subscriber(mut self, subscribe: moq_net::origin::Producer) -> Self {
 		self.handshake = self.handshake.with_subscriber(subscribe);
+		self
+	}
+
+	fn without_publisher(mut self) -> Self {
+		self.handshake = self.handshake.without_publisher();
+		self
+	}
+
+	fn without_subscriber(mut self) -> Self {
+		self.handshake = self.handshake.without_subscriber();
 		self
 	}
 
@@ -968,7 +969,7 @@ mod tests {
 				set(&mut server.listen);
 				let err = Workers::bind(
 					server,
-					moq_tokio::worker::Config::new(1),
+					moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 					&mut crate::handoff::Sockets::disabled(),
 				)
 				.expect_err("the workers cannot advertise a preferred address");
@@ -987,7 +988,7 @@ mod tests {
 		server.listen.lb.nonce = Some(8);
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("a QUIC-LB nonce without an id is refused");
@@ -1084,7 +1085,7 @@ mod tests {
 		server.quic.keylog = Some(std::path::PathBuf::new());
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("an empty keylog path must be refused");
@@ -1111,7 +1112,7 @@ mod tests {
 		server.listen.tls.generate = vec!["localhost".into()];
 		let workers = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(2),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(2).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.unwrap();
@@ -1170,7 +1171,7 @@ mod tests {
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		ready.wait().await.expect("relay ready");
 
 		let mut client = moq_tokio::connect::Config::default();
@@ -1179,7 +1180,9 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/drain").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
+		let connecting = tokio::spawn(crate::task::boxed(async move {
+			client.with_reconnect(false).connect(url).await
+		}));
 		let mut admission = admissions.next().await.unwrap();
 
 		// Only timers decide what follows; the embedded admission's own timeout
@@ -1238,7 +1241,7 @@ mod tests {
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		ready.wait().await.expect("relay ready");
 
 		let mut client = moq_tokio::connect::Config::default();
@@ -1247,7 +1250,9 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/deadline").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
+		let connecting = tokio::spawn(crate::task::boxed(async move {
+			client.with_reconnect(false).connect(url).await
+		}));
 		let mut admission = admissions.next().await.unwrap();
 
 		// The handshake deadline is an io_uring timer, which a paused tokio clock cannot

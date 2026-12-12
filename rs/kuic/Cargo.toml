@@ -26,10 +26,16 @@ lab = ["kongest/lab"]
 # keeps it out of the API diff, and any release may remove it with that workaround.
 _quiesce = []
 
+# Exposes `fuzz::set_max_paths` and `fuzz::max_paths`, with which kuic's benches count connections
+# that negotiate RFC 10069 multipath while the path limit is crate-private. Private: the leading
+# `_` keeps it out of the API diff, and the public path API replaces it. Needs `fuzz`.
+_multipath = []
+
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection
 # target and the benches run on, through the `fuzz` module. Plaintext has no rustls
-# provider, so its token secrets run on rind. Off by default.
-fuzz = ["dep:arbitrary", "sim"]
+# provider, so its token secrets run on rind, and `sim::Clock`, the wall clock its harness and
+# the tests stamp tokens on. Off by default.
+fuzz = ["dep:arbitrary", "dep:tokio", "kio/manual", "sim", "_quiesce"]
 
 [dependencies]
 arbitrary = { version = "1.5", features = ["derive"], optional = true }
@@ -48,30 +54,37 @@ rand = { workspace = true }
 # The Retry integrity tag, which rustls offers no other provider's AES-128 for.
 rind = { workspace = true }
 rustc-hash = { workspace = true }
-rustls = { version = "0.23.5", default-features = false, features = ["std"] }
+# 0.23.47 added `read_hs_in_space`, which refuses a handshake message split across spaces
+# (0.23.33 added the per-path packet key methods RFC 10069 multipath seals with).
+rustls = { version = "0.23.47", default-features = false, features = ["std"] }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
+# Carries `sim::Clock`'s installed manual clock.
+tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { version = "0.1.10", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 arbitrary = { version = "1.5", features = ["derive"] }
 assert_matches = "1.1"
 cpu-time = "1.0.0"
-criterion = { package = "bench-harness", path = "../bench-harness" }
 hex-literal = "1"
-# The tests and benches read time through the runtime, as the drivers do.
-kio = { path = "../kio", features = ["runtime", "sim"] }
+# The tests and benches read time through the runtime, as the drivers do, and the pair harness
+# installs a manual wall clock.
+kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run.
 kongest = { path = "../kongest", features = ["lab"] }
-# The probe hooks GoogCC overrides, so the comparisons run it as it probes, and the
-# quiesce the tests drive.
-kuic = { path = ".", features = ["lab", "_quiesce"] }
+# The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
+# tests drive, and the path limit the benches set.
+kuic = { path = ".", features = ["lab", "_quiesce", "_multipath"] }
 proptest = { workspace = true }
 rand_pcg = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }
+swole = { workspace = true }
+# Carries `sim::Clock`'s installed manual clock in the tests.
+tokio = { workspace = true, features = ["rt"] }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
 workspace-hack = { path = "../workspace-hack" }
 
@@ -82,7 +95,9 @@ name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
 
-# The benches run on the `fuzz` module's plaintext crypto.
+# The benches run on the `fuzz` module's plaintext crypto, all but the `endpoint` bench's
+# `endpoint_tls` group, which runs the process's rustls provider, and the `crypto` and `dos`
+# benches, which run rind's.
 [[bench]]
 name = "streams"
 harness = false
@@ -110,6 +125,26 @@ required-features = ["fuzz"]
 
 [[bench]]
 name = "sent_packets"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "crypto"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "frames"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "mux"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "dos"
 harness = false
 required-features = ["fuzz"]
 

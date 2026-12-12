@@ -15,7 +15,7 @@ mod sps;
 pub use export::*;
 pub use import::*;
 pub use split::*;
-pub use sps::{Sps, VideoSignal};
+pub(crate) use sps::Sps;
 
 use bytes::{Buf, Bytes, BytesMut};
 
@@ -286,31 +286,31 @@ pub(crate) fn apply_hvcc_sps(hvcc: &mp4_atom::Hvcc, config: &mut hang::catalog::
 /// Resolve either sample framing from the same SPS dimensions and VUI metadata.
 pub(crate) fn config_from_sps(sps_nal: &[u8], in_band: bool) -> Result<hang::catalog::VideoConfig> {
 	let sps = Sps::parse_or_head(sps_nal)?;
-	let color = sps.color();
-	let Sps { head, tail } = sps;
+	let ptl = &sps.sps.profile_tier_level;
 	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H265 {
 		in_band,
-		profile_space: head.profile_space,
-		profile_idc: head.profile_idc,
-		profile_compatibility_flags: head.profile_compatibility_flags,
-		tier_flag: head.tier_flag,
-		level_idc: head.level_idc,
-		constraint_flags: head.constraint_flags,
+		profile_space: ptl.general.profile_space,
+		profile_idc: ptl.general.profile_idc,
+		profile_compatibility_flags: sps.profile_compatibility_flags(),
+		tier: match ptl.general.tier_flag {
+			true => hang::catalog::Tier::High,
+			false => hang::catalog::Tier::Main,
+		},
+		level_idc: ptl.general_level_idc,
+		constraint_flags: sps.constraint_flags(),
 	});
-	config.coded_width = Some(head.width);
-	config.coded_height = Some(head.height);
-	let vui = tail.as_ref().map(|tail| &tail.vui);
-	config.framerate = vui
-		.and_then(sps::Vui::period)
-		.map(|(units, scale)| scale as f64 / units as f64);
-	let display_aspect = vui
-		.and_then(|vui| vui.sample_aspect)
-		.and_then(|sample| crate::codec::video::display_aspect(head.width, head.height, sample));
+	let (width, height) = sps.size();
+	config.coded_width = Some(width);
+	config.coded_height = Some(height);
+	config.framerate = sps.period().map(|(units, scale)| scale as f64 / units as f64);
+	let display_aspect = sps
+		.sample_aspect()
+		.and_then(|sample| crate::codec::video::display_aspect(width, height, sample));
 	config.display_aspect_width = display_aspect.map(|(width, _)| width);
 	config.display_aspect_height = display_aspect.map(|(_, height)| height);
-	config.color = color;
-	config.reorder = tail
-		.and_then(|tail| u8::try_from(tail.max_num_reorder_pics).ok())
+	config.color = sps.color();
+	config.reorder = u8::try_from(sps.reorder_depth())
+		.ok()
 		.filter(|depth| u32::from(*depth) <= crate::codec::video::max_reorder(&config));
 	Ok(config)
 }
@@ -318,8 +318,7 @@ pub(crate) fn config_from_sps(sps_nal: &[u8], in_band: bool) -> Result<hang::cat
 /// The picture size an SPS NAL (header included) declares, inside its conformance window. `None`
 /// when it fails to parse.
 pub(crate) fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
-	let head = Sps::parse_or_head(nal).ok()?.head;
-	Some((head.width, head.height))
+	Some(Sps::parse_or_head(nal).ok()?.size())
 }
 
 /// The reordering an SPS NAL unit declares for its highest sub-layer: `sps_max_num_reorder_pics`,
@@ -328,17 +327,17 @@ pub(crate) fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
 ///
 /// `None` when the SPS fails to parse.
 pub(crate) fn sps_reorder(nal: &[u8]) -> Option<crate::codec::video::Reorder> {
-	let tail = Sps::parse(nal).ok()?.tail?;
+	let sps = Sps::parse(nal).ok()?;
 	Some(crate::codec::video::Reorder {
-		depth: tail.max_num_reorder_pics,
-		period: tail.vui.period(),
+		depth: sps.reorder_depth(),
+		period: sps.period(),
 	})
 }
 
 /// The HRD an SPS NAL unit's VUI declares at its highest sub-layer, when it carries one: the
 /// NAL HRD's last schedule, or the VCL HRD's when that is all there is.
 pub(crate) fn sps_hrd(nal: &[u8]) -> Option<crate::codec::video::Hrd> {
-	Sps::parse(nal).ok()?.tail?.vui.timing?.hrd?.schedule
+	Sps::parse(nal).ok()?.hrd()
 }
 
 /// Annex-B → length-prefixed transmuxer; the H.265 analogue of
@@ -424,9 +423,7 @@ impl Hvc1 {
 			(&mut self.sps, frame_sps),
 			(&mut self.pps, frame_pps),
 		] {
-			let before = active.clone();
-			crate::codec::annexb::adopt_parameter_sets(active, frame);
-			changed |= *active != before;
+			changed |= crate::codec::annexb::adopt_parameter_sets(active, frame);
 		}
 		if changed {
 			self.rebuild_hvcc()?;
@@ -503,7 +500,8 @@ pub(crate) fn build_hvcc(vps_nals: &[Bytes], sps_nals: &[Bytes], pps_nals: &[Byt
 		}
 	}
 
-	let sps = Sps::parse_or_head(first_sps)?.head;
+	let parsed = Sps::parse_or_head(first_sps)?;
+	let sps = &parsed.sps;
 	let arrays = [
 		(NalType::VPS, vps_nals),
 		(NalType::SPS, sps_nals),
@@ -519,12 +517,12 @@ pub(crate) fn build_hvcc(vps_nals: &[Bytes], sps_nals: &[Bytes], pps_nals: &[Byt
 
 	Ok(encode_hvcc(&mp4_atom::Hvcc {
 		configuration_version: 1,
-		general_profile_space: sps.profile_space,
-		general_tier_flag: sps.tier_flag,
-		general_profile_idc: sps.profile_idc,
-		general_profile_compatibility_flags: sps.profile_compatibility_flags,
-		general_constraint_indicator_flags: sps.constraint_flags,
-		general_level_idc: sps.level_idc,
+		general_profile_space: sps.profile_tier_level.general.profile_space,
+		general_tier_flag: sps.profile_tier_level.general.tier_flag,
+		general_profile_idc: sps.profile_tier_level.general.profile_idc,
+		general_profile_compatibility_flags: parsed.profile_compatibility_flags(),
+		general_constraint_indicator_flags: parsed.constraint_flags(),
+		general_level_idc: sps.profile_tier_level.general_level_idc,
 		min_spatial_segmentation_idc: 0, // unknown
 		parallelism_type: 0,             // mixed
 		chroma_format_idc: sps.chroma_format_idc,
@@ -552,7 +550,7 @@ pub(crate) fn catalog_hvcc(h265: &hang::catalog::H265) -> Option<Bytes> {
 	Some(encode_hvcc(&mp4_atom::Hvcc {
 		configuration_version: 1,
 		general_profile_space: h265.profile_space,
-		general_tier_flag: h265.tier_flag,
+		general_tier_flag: h265.tier == hang::catalog::Tier::High,
 		general_profile_idc: h265.profile_idc,
 		general_profile_compatibility_flags: h265.profile_compatibility_flags,
 		general_constraint_indicator_flags: h265.constraint_flags,
@@ -915,7 +913,7 @@ mod tests {
 			profile_space,
 			profile_idc,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		}

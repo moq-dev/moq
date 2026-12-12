@@ -16,8 +16,21 @@ import { normalizeSource, type Source } from "./types.ts";
 const DEFAULT_JOIN = Duration.secs(2);
 
 /**
+ * The effective keyframe interval: the requested join, capped by the broadcast's declared one.
+ * The catalog's declared join interval is the longest GOP, fixed for the network broadcast, so a
+ * live raise past it stops there.
+ */
+export function keyframeInterval(requested: Duration | undefined, declared: Duration | undefined): Duration {
+	const interval = requested ?? DEFAULT_JOIN;
+	return declared === undefined ? interval : interval.min(declared);
+}
+
+type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
+
+/**
  * Cumulative encoder output totals, measured from the chunks the encoder produces: the counters
- * it keeps, always present, plus the bitrate it targets, absent while none is resolved.
+ * it keeps, always present, plus the bitrate it targets, absent while none is resolved. In constant
+ * mode that is the applied bitrate, which can lag a grant drop by up to one GOP.
  */
 export type Stats = Required<Pick<Report.RenditionInput, "frames" | "bytes" | "keyframes" | "skipped">> & {
 	bitrate?: NonNullable<Report.RenditionInput["bitrate"]>;
@@ -69,7 +82,8 @@ export interface Config {
 
 	/**
 	 * Cap the encoded frame rate. If set below the captured rate, frames are dropped to hit this target.
-	 * Also feeds the bitrate calculation and the encoder config. If unset, the captured track's rate is used.
+	 * Also feeds the bitrate calculation and the encoder config. Defaults to the source's nominal rate,
+	 * or 30 fps when the source reports no usable rate.
 	 */
 	frameRate?: number;
 }
@@ -108,7 +122,9 @@ export type EncoderOutput = {
 	catalog: Getter<Catalog.VideoConfig | undefined>;
 	// The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
 	// Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
-	// `bitrateMode: "quantizer"` the encoder picks each frame's QP to keep its output under `bitrate`.
+	// constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
+	// can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
+	// frame's QP to keep its output under `bitrate`, which follows the grant immediately.
 	resolved: Getter<VideoEncoderConfig | undefined>;
 	// True while encoding: enabled and the rendition has a track, which with the broadcast's
 	// `onDemand: "all"` also takes a subscriber.
@@ -174,15 +190,17 @@ export class Encoder {
 	// Kept through a re-probe, so the rendition stays in the catalog until the new probe replaces it.
 	#codec = new Signal<Detected | undefined>(undefined);
 
-	// The live config (current size, capped by the bandwidth grant) and the probe it runs under. One
-	// signal, so the catalog never pairs a new probe with the previous config.
-	#live = new Signal<{ config: VideoEncoderConfig; detected: Detected } | undefined>(undefined);
+	// The config at the current size, its bandwidth budget, and the probe it runs under.
+	#live = new Signal<{ config: VideoEncoderConfig; rate: number; detected: Detected } | undefined>(undefined);
+
+	// The configured bitrate once a constant-bitrate encoder starts its first GOP.
+	#applied = new Signal<number | undefined>(undefined);
 
 	// Uncapped target bitrate (pixels, maxBitrate), the reservation's ceiling.
 	#ceiling = new Signal<number | undefined>(undefined);
 
 	// This rendition's claim on the connection, held while a track is live.
-	#reservation = new Signal<Moq.Bandwidth.Reservation | undefined>(undefined);
+	#reservation = new Signal<Claim | undefined>(undefined);
 
 	// Only the knobs the probe encodes with, narrowed out of `config` and the source so tuning any
 	// other knob, or a bandwidth grant, doesn't re-probe the hardware.
@@ -278,7 +296,10 @@ export class Encoder {
 		this.#signals.run(this.#runCaptureRecovery.bind(this));
 		this.#signals.run(this.#runRegister.bind(this));
 		this.#signals.run((effect) => {
-			const bitrate = effect.get(this.#out.resolved)?.bitrate;
+			const live = effect.get(this.#live);
+			let bitrate = live?.rate;
+			if (bitrate && !live?.detected.scale) bitrate = effect.get(this.#applied) ?? bitrate;
+			effect.set(this.#out.resolved, live && { ...live.config, bitrate });
 			this.#out.stats.update((stats) => ({ ...stats, bitrate }));
 		});
 	}
@@ -378,19 +399,15 @@ export class Encoder {
 			effect.run((effect) => {
 				if (!effect.get(demanded)) return;
 
-				let reservation: Moq.Bandwidth.Reservation | undefined;
-				effect.subscribe(this.#ceiling, (ceiling) => {
-					if (ceiling === undefined) return;
-					if (!reservation) {
-						reservation = allocator.reserve(track.demand(), ceiling);
-						this.#reservation.set(reservation);
-					} else {
-						reservation.update(ceiling);
-					}
+				let claim: Claim | undefined;
+				effect.watch(this.#ceiling, (ceiling) => {
+					if (ceiling === undefined || claim) return;
+					claim = { reservation: allocator.reserve(track.demand(), ceiling), ceiling };
+					this.#reservation.set(claim);
 				});
 				effect.cleanup(() => {
-					reservation?.close();
-					if (this.#reservation.peek() === reservation) this.#reservation.set(undefined);
+					claim?.reservation.close();
+					if (this.#reservation.peek() === claim) this.#reservation.set(undefined);
 				});
 			});
 		});
@@ -410,6 +427,7 @@ export class Encoder {
 
 		const producer = new Container.Legacy.Producer(track, new Container.Legacy.Format("video"));
 		const demand = track.demand();
+		effect.cleanup(() => this.#applied.set(undefined));
 
 		// Microseconds, as VideoFrame timestamps are.
 		let lastKeyframe: number | undefined;
@@ -434,24 +452,20 @@ export class Encoder {
 		};
 		let tearingDown = false;
 
-		// The per-frame QP control while the encoder runs in quantizer mode, and the budget it holds the
-		// output under: the resolved bitrate, the cap or a smaller grant. Kept through a disable, which
-		// clears the resolved config before the black keyframe.
+		// Keep the budget through a disable, which clears the live config before the black keyframe.
 		let quantizer: { scale: Scale; control: Quantizer } | undefined;
 		let budget = 0;
-		effect.subscribe(this.out.resolved, (config) => {
-			// Including a zero grant, which holds every frame back.
-			if (config?.bitrate !== undefined) budget = config.bitrate;
+		effect.watch(this.#live, (live) => {
+			if (live) budget = live.rate;
 		});
 
-		// What the encoder is configured with. Quantizer mode reads the budget per frame instead, so a
-		// new grant doesn't reconfigure it.
+		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
+		// its budget per frame. Neither mode reconfigures for each bandwidth grant.
 		const settings = effect.computed((effect) => {
 			const live = effect.get(this.#live);
 			if (!live) return;
-			const { config, detected } = live;
-			if (!detected.scale) return { config, scale: undefined };
-			return { config: { ...config, bitrate: undefined }, scale: detected.scale };
+			const scale = live.detected.scale;
+			return { config: scale ? { ...live.config, bitrate: undefined } : live.config, scale };
 		});
 
 		effect.spawn(async () => {
@@ -499,23 +513,27 @@ export class Encoder {
 			let configured: VideoEncoderConfig | undefined;
 			// Set when the size changed, so the next frame opens a group whose keyframe carries it.
 			let resized = false;
-			// Set while a zero grant holds a constant bitrate encoder's frames back.
-			let held = false;
+			const configure = (config: VideoEncoderConfig) => {
+				encoder.configure(config);
+				if (configured && (configured.width !== config.width || configured.height !== config.height)) {
+					resized = true;
+				}
+				configured = config;
+				if (lastKeyframe !== undefined) this.#applied.set(config.bitrate);
+			};
 			effect.run((effect) => {
 				const current = effect.get(settings);
 				if (!current) return;
 				const { config, scale } = current;
 
-				// A constant bitrate can't be configured at zero, which the allocator grants once higher
-				// priorities take the estimate, so hold every frame back until the grant rises again.
-				held = !scale && config.bitrate === 0;
-				if (held) return;
-				if (configured && (configured.width !== config.width || configured.height !== config.height)) {
-					resized = true;
+				const bitrate = this.#live.peek()?.rate;
+				if (!scale && (bitrate === undefined || bitrate === 0)) {
+					// Wait for a positive grant when we can't apply new settings yet.
+					effect.get(this.#live);
+					return;
 				}
 				try {
-					encoder.configure(config);
-					configured = config;
+					configure(scale ? config : { ...config, bitrate });
 				} catch (error) {
 					this.#abort(error, track);
 					return;
@@ -528,10 +546,10 @@ export class Encoder {
 			});
 
 			// Encode `frame`, at the controlled QP in quantizer mode.
-			const encode = (frame: VideoFrame, keyFrame: boolean) => {
+			const encode = (frame: VideoFrame, keyFrame: boolean, bitrate = budget) => {
 				const options: EncodeOptions = { keyFrame };
 				if (quantizer) {
-					const qp = quantizer.control.next(frame.timestamp, keyFrame, budget);
+					const qp = quantizer.control.next(frame.timestamp, keyFrame, bitrate);
 					options[quantizer.scale.codec] = { quantizer: qp };
 				}
 				encoder.encode(frame, options);
@@ -557,6 +575,8 @@ export class Encoder {
 						// Ours now: every path below has to close it.
 						try {
 							if (effect.abort.aborted) break;
+							const bitrate = this.#live.peek()?.rate ?? budget;
+							const held = !quantizer && bitrate === 0;
 							if (!held && encoder.state !== "configured") continue;
 							// A pending input means the codec is saturated. Keep capture live instead of
 							// growing a stale encode queue whose lateness becomes permanent catalog delay.
@@ -566,7 +586,7 @@ export class Encoder {
 							if (
 								held ||
 								encoder.encodeQueueSize > 0 ||
-								quantizer?.control.admit(frame.timestamp, budget) === false
+								quantizer?.control.admit(frame.timestamp, bitrate) === false
 							) {
 								this.#out.stats.update((stats) => ({ ...stats, skipped: stats.skipped + 1 }));
 								continue;
@@ -588,14 +608,10 @@ export class Encoder {
 							}
 							lastEncoded = frame.timestamp;
 
-							// The catalog's declared join interval is the longest GOP, fixed for the network
-							// broadcast, so a live raise past it stops there.
-							const requested = config?.join ?? DEFAULT_JOIN;
 							// Refused with the config (see #runDimensions), so an encoder already running stops
 							// rather than keyframing every frame.
-							if (requested.isZero()) continue;
-							const declared = join.peek();
-							const interval = (declared === undefined ? requested : requested.min(declared)).asMicros();
+							if (config?.join?.isZero()) continue;
+							const interval = keyframeInterval(config?.join, join.peek()).asMicros();
 
 							// Force a keyframe if this is the first frame (no group yet), the GOP elapsed, the
 							// caller asked for one, or a join wants a group past the largest. No spacing: the
@@ -609,6 +625,11 @@ export class Encoder {
 								this.#cut ||
 								(wanted !== undefined && wanted > covered());
 							if (keyFrame) {
+								// Firefox emits a keyframe when the bitrate changes. Retune here to avoid
+								// creating one for every bandwidth grant.
+								if (!quantizer && configured && configured.bitrate !== bitrate) {
+									configure({ ...configured, bitrate });
+								}
 								lastKeyframe = frame.timestamp;
 								resized = false;
 								// Any keyframe serves an outstanding request and every join before it.
@@ -616,7 +637,8 @@ export class Encoder {
 								answer();
 							}
 
-							encode(frame, keyFrame);
+							encode(frame, keyFrame, bitrate);
+							if (since === undefined) this.#applied.set(configured?.bitrate);
 						} catch (error) {
 							this.#abort(error, track);
 							return;
@@ -673,7 +695,7 @@ export class Encoder {
 				if (encoder.state !== "closed") encoder.close();
 				// The broadcast owns this static track across gaps (a disable, or with `onDemand: "all"` a demand
 				// gap). Close the current group, marking the break so a later subscriber resumes on the same
-				// track without the pre-gap group reading as live. A fatal encoder error aborts the track instead.
+				// track without the pre-gap group reading as live. A fatal encoder error closes the track instead.
 				if (track.closed.peek() === undefined) producer.discontinuity();
 			}
 		});
@@ -684,7 +706,7 @@ export class Encoder {
 		if (failure.peek()) return;
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
-		track.abort(cause);
+		track.close();
 	}
 
 	// Publishes the catalog for the probe: its codec string, the coded-size ceiling, and the bitrate and
@@ -790,10 +812,12 @@ export class Encoder {
 		});
 	}
 
-	// Size the probed config to the current dimensions and cap its bitrate by the bandwidth grant.
-	// Synchronous, so a new bandwidth estimate updates the config within the same microtask instead of
-	// leaving it blank while something re-derives it. The codec comes from the probe as-is, and the size
-	// never exceeds the probe's, so the resolved config is always one the hardware accepted or smaller.
+	// Size the probed config to the current dimensions and derive the grant-capped target rate. The
+	// config keeps the ceiling as its bitrate; the encoder applies the target rate at its next keyframe
+	// in constant mode, so `resolved` reports the applied rate rather than the grant. Synchronous, so a
+	// new bandwidth estimate updates the target within the same microtask. The codec comes from the
+	// probe as-is, and the size never exceeds the probe's, so the config is always one the hardware
+	// accepted or smaller.
 	#runResolved(effect: Effect): void {
 		if (!effect.get(this.in.enabled)) return;
 
@@ -811,19 +835,24 @@ export class Encoder {
 		// The reservation's ceiling is what we can ever send at this size, not the grant: a grant that
 		// followed our own output would hand the room away on a still picture and not have it back when
 		// the picture moved. It never exceeds the probe's, which a raised knob outruns until it re-probes.
-		let bitrate = Math.min(ceiling(detected.config.codec, { width, height }, target), detected.config.bitrate);
+		const bitrate = Math.min(ceiling(detected.config.codec, { width, height }, target), detected.config.bitrate);
 		effect.set(this.#ceiling, bitrate);
 
-		const reservation = effect.get(this.#reservation);
-		if (reservation) {
-			const grant = reservation.peek();
-			effect.get(reservation.rate);
-			if (grant != null) bitrate = Math.min(bitrate, grant);
+		const claim = effect.get(this.#reservation);
+		let rate = bitrate;
+		if (claim) {
+			// Derive the new rate from the claim at the new ceiling, including a cap increase.
+			if (claim.ceiling !== bitrate) {
+				claim.reservation.update(bitrate);
+				claim.ceiling = bitrate;
+			}
+			const grant = claim.reservation.peek();
+			effect.get(claim.reservation.rate);
+			if (grant != null) rate = Math.min(bitrate, grant);
 		}
 
 		const config = { ...detected.config, width, height, bitrate };
-		effect.set(this.#out.resolved, config);
-		effect.set(this.#live, { config, detected });
+		effect.set(this.#live, { config, rate, detected });
 	}
 
 	#runDimensions(effect: Effect): void {
@@ -972,7 +1001,7 @@ export class Encoder {
 				hevc: codec.startsWith("hev1") ? { format: "annexb" } : undefined,
 			};
 
-			const support = await effect.race(VideoEncoder.isConfigSupported(config));
+			const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
 			if (!support) return;
 			if (!support.supported) continue;
 
@@ -1011,9 +1040,10 @@ export class Encoder {
 }
 
 // The source's nominal frame rate: what the capture device settled on, or what a frame stream
-// declared. Undefined when nothing reports one.
+// declared. A manually driven canvas can report zero when it has no nominal rate.
 function sourceFrameRate(source: Source): number | undefined {
-	return "frames" in source ? source.frameRate : normalizeSource(source).track.getSettings().frameRate;
+	const rate = "frames" in source ? source.frameRate : normalizeSource(source).track.getSettings().frameRate;
+	return rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : undefined;
 }
 
 // The knobs a probe encodes with, besides the dimensions.
@@ -1047,6 +1077,9 @@ type Detected = Probe & { slot: Slot<Catalog.VideoConfig> };
 // which levels off toward 10 Mbps (720p30 = 4.0, 1080p30 = 6.0, 4K30 = 8.5 Mbps), then the frame rate
 // and the codec's scale. Change them together.
 function ceiling(codec: string, dimensions: { width: number; height: number }, target: Target): number {
+	if (!Number.isFinite(target.framerate) || target.framerate <= 0)
+		throw new Error(`frameRate must be a finite number greater than 0: ${target.framerate}`);
+
 	// NOTE: dimensions already factors in user provided maxPixels.
 	const megapixels = (target.maxPixels ?? dimensions.width * dimensions.height) / 1e6;
 
@@ -1152,7 +1185,7 @@ async function probeEncoder(
 			}
 		}
 
-		await effect.race(encoder.flush());
+		await effect.race([encoder.flush()]);
 		if (effect.abort.aborted) return;
 	} finally {
 		close();
@@ -1186,7 +1219,7 @@ async function probeQuantizer(config: VideoEncoderConfig, effect: Effect): Promi
 	const supported = VideoEncoder.isConfigSupported({ ...config, bitrateMode: "quantizer" }).catch(() => ({
 		supported: false,
 	}));
-	const support = await effect.race(supported);
+	const support = await effect.race([supported]);
 	if (!support) return;
 	if (!support.supported) return {};
 	return probeScale(config, codec, effect);

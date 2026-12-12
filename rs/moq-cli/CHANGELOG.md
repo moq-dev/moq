@@ -7,9 +7,138 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
+- Bare `--display` (Wayland) and bare `--window` keep the system portal's restore token in `$XDG_STATE_HOME/moq/portal/`, so a source picked in an earlier run reopens without the picker on a compositor that keeps grants.
+- `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
+- `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
+
+### Fixed
+
+- `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.20...moq-cli-v0.22.0) - 2026-12-06
+
 ### Changed
 
 - `moq --listen` bounds auth admission by the listener's `--listen-timeout` handshake deadline instead of a fixed ten seconds.
+
+### Fixed
+
+- A debug build of `moq` no longer overflows Windows's 1 MiB main-thread stack running `import capture` or a listening stdin import.
+
+## [0.14.20](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.19...moq-cli-v0.14.20) - 2026-12-02
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.14.19](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.18...moq-cli-v0.14.19) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-video, moq-transcode
+
+## [0.14.18](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.17...moq-cli-v0.14.18) - 2026-11-23
+
+### Fixed
+
+- *(cli)* install the shutdown signal handlers before serving
+
+### Other
+
+- *(cli)* the signal handlers precede the stage listeners, not every bind
+
+## [0.14.17](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.16...moq-cli-v0.14.17) - 2026-11-15
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.14.16](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.15...moq-cli-v0.14.16) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-tokio, hang, moq-mux, moq-audio, moq-video, moq-hls, moq-relay, moq-rtc, moq-rtmp, moq-srt, moq-transcode
+
+## [0.14.15](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.14...moq-cli-v0.14.15) - 2026-11-08
+
+### Other
+
+- updated the following local packages: hang, moq-mux, moq-tokio, moq-audio, moq-video, moq-hls, moq-relay, moq-rtc, moq-rtmp, moq-srt, moq-transcode
+
+## [0.14.14](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.13...moq-cli-v0.14.14) - 2026-11-06
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.14.13](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.12...moq-cli-v0.14.13) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-relay, hang, moq-mux, moq-tokio, moq-audio, moq-video, moq-hls, moq-rtc, moq-rtmp, moq-srt, moq-transcode
+
+## [0.14.12](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.11...moq-cli-v0.14.12) - 2026-11-03
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.14.11](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.10...moq-cli-v0.14.11) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-mux, moq-tokio, moq-auth, moq-relay, moq-rtmp, hang, moq-audio, moq-video, moq-hls, moq-rtc, moq-srt, moq-transcode
+
+## [0.14.10](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.9...moq-cli-v0.14.10) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-mux, moq-tokio, moq-relay, hang, moq-audio, moq-video, moq-hls, moq-rtc, moq-rtmp, moq-srt, moq-transcode
+
+## [0.14.9](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.8...moq-cli-v0.14.9) - 2026-10-28
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.14.8](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.7...moq-cli-v0.14.8) - 2026-10-22
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.14.7](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.6...moq-cli-v0.14.7) - 2026-10-16
+
+### Other
+
+- updated the following local packages: hang, moq-mux, moq-tokio, moq-audio, moq-video, moq-hls, moq-relay, moq-rtc, moq-rtmp, moq-srt, moq-transcode
+
+## [0.14.6](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.5...moq-cli-v0.14.6) - 2026-10-16
+
+### Fixed
+
+- *(cli)* exit after shutdown with an open stdin writer
+
+## [0.14.5](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.4...moq-cli-v0.14.5) - 2026-10-14
+
+### Other
+
+- updated the following local packages: hang, moq-mux, moq-tokio, moq-audio, moq-video, moq-hls, moq-relay, moq-rtc, moq-rtmp, moq-srt, moq-transcode
+
+## [0.14.4](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.3...moq-cli-v0.14.4) - 2026-10-13
+
+### Other
+
+- updated the following local packages: hang, moq-mux, moq-tokio, moq-audio, moq-video, moq-hls, moq-relay, moq-rtc, moq-rtmp, moq-srt, moq-transcode
+
+## [0.14.3](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.2...moq-cli-v0.14.3) - 2026-10-11
+
+### Other
+
+- update Cargo.lock dependencies
 
 ## [0.14.2](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.1...moq-cli-v0.14.2) - 2026-10-06
 

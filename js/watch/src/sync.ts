@@ -42,7 +42,9 @@ export type SyncInput = {
 	 * finite, so worst case the audio ring drops its oldest samples rather than exhausting memory.
 	 * With a nonzero lookahead, the first video
 	 * frame is a poster until every enabled media track holds the resolved delay; `lookahead` is
-	 * the most held ahead, not the amount required to start.
+	 * the most held ahead, not the amount required to start. Media subscriptions then join
+	 * `delay + lookahead` behind the newest frame and ask for their groups oldest first, where live
+	 * playback joins `delay` behind it and asks newest first to skip a backlog after a stall.
 	 */
 	lookahead: Getter<Duration>;
 
@@ -91,11 +93,13 @@ export type SyncOutput = {
 
 	// Derived: true when a lookahead is configured. Buffered playback lets the reference stay
 	// anchored so future-dated frames build up, re-anchoring (skipping ahead) only once they
-	// would sit further than `maxDelay` ahead of the playhead. See `reset()`.
+	// would sit further than `maxDelay` ahead of the playhead, and subscribes oldest group first.
+	// See `reset()`.
 	buffered: Getter<boolean>;
 
 	// Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead. Feeds the
-	// transport subscription and the container consumer, which bound the same span. Always finite.
+	// transport subscription and the container consumer, which bound the same span and join this far
+	// behind the live edge. Always finite.
 	maxDelay: Getter<Duration>;
 };
 
@@ -174,7 +178,6 @@ export class Clock {
 	owner?: Part;
 
 	constructor(props?: SyncProps) {
-		if (props && "buffer" in props) throw new Error("Watch.Sync: `buffer` was renamed to `lookahead`");
 		this.in = {
 			delay: getter(props?.delay ?? ("auto" as Delay)),
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
@@ -182,15 +185,16 @@ export class Clock {
 		};
 	}
 
-	// Fold an arrival into a reference: keep it while the frame adds lookahead within `maxDelay`, and
-	// lower it (skip ahead) only as far as that budget requires.
+	// Fold an arrival into a reference: keep it while the frame sits at most the lookahead ahead, and
+	// lower it (skip ahead) only as far as that requires. The delay cancels out of that budget, so
+	// the fold reads none: a delay written mid-turn can't skew it.
 	fold(current: number | undefined, ref: number): number {
 		if (current === undefined || ref >= current) return current ?? ref;
-		const delay = this.out.delay.peek().asMillis();
-		const sleep = current - ref + delay;
-		const cap = this.out.maxDelay.peek().asMillis();
-		if (sleep <= cap) return current;
-		return ref + cap - delay;
+		// "instant" holds nothing, so a configured lookahead doesn't apply. Peeked from the inputs, as
+		// `wait()` does, since the derived outputs lag a same-turn change until effects flush.
+		const lookahead = this.in.delay.peek() === "instant" ? 0 : this.in.lookahead.peek().asMillis();
+		if (current - ref <= lookahead) return current;
+		return ref + lookahead;
 	}
 
 	// Move a track's anchor later once a whole window of its arrivals trailed it by more than half the

@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use moq_e2ee::credential::Config;
+use moq_e2ee::credential::{Config, Key};
 use moq_e2ee::datagram::Datagram;
 use moq_e2ee::group::Frame;
 use moq_e2ee::{Credential, Profile};
@@ -41,8 +41,10 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 	let cred = Credential::new(Config::new(
 		Profile::E2ee01,
 		format!("transport-{version}-{label}"),
-		7,
-		*b"moq-e2ee-01 test secret!!!!!!!!!",
+		Key {
+			kid: 7,
+			secret: *b"moq-e2ee-01 test secret!!!!!!!!!",
+		},
 	))
 	.unwrap();
 	let generation = cred.produce("meeting.hang", None).unwrap();
@@ -135,7 +137,7 @@ async fn grouped_roundtrip(version: &str, payload: &'static [u8]) {
 
 #[tokio::test]
 async fn grouped_over_lite() {
-	grouped_roundtrip("moq-lite-07-wip", b"lite-frame").await;
+	grouped_roundtrip("moq-lite-07", b"lite-frame").await;
 }
 
 #[tokio::test]
@@ -182,7 +184,7 @@ async fn datagrams_over_lite_05() {
 /// The largest plaintext still fits lite-07's datagram body at its widest header.
 #[tokio::test]
 async fn max_datagram_over_lite_07() {
-	datagram_roundtrip("moq-lite-07-wip", &[7; moq_e2ee::MAX_DATAGRAM_PLAINTEXT]).await;
+	datagram_roundtrip("moq-lite-07", &[7; moq_e2ee::MAX_DATAGRAM_PLAINTEXT]).await;
 }
 
 #[tokio::test]

@@ -28,6 +28,7 @@ test("a connect request parses with every field", () => {
 			issuer: "CN=cluster",
 		},
 	});
+	expect(RequestSchema.safeParse({ ...request, tls: { ...request.tls, expires: -1 } }).success).toBe(false);
 	expect(request.event).toBe("connect");
 	expect(request.tls?.name).toBe("edge0");
 	expect(request.tls?.chain?.[1]).toBe("cd".repeat(32));
@@ -51,6 +52,7 @@ test("an end request carries its facts beside the rest", () => {
 		bytes: { sent: 10, received: 20 },
 	});
 	if (request.event !== "end") throw new Error("expected an end");
+	expect(RequestSchema.safeParse({ ...request, duration: -0.1 }).success).toBe(false);
 	expect(request.reason).toBe("disconnected");
 	expect(request.bytes.received).toBe(20);
 
@@ -124,6 +126,22 @@ test("a SETUP token parses as the Rust vector", () => {
 	}
 });
 
+test("an embedded session parses as the Rust vector, with its verified identity", () => {
+	// What `moq_auth::Request` serializes an embedder's session to. The union lacks `embedded`
+	// until the next API-breaking release, so it reads as `unknown`, and `identity` survives.
+	const request = RequestSchema.parse(
+		JSON.parse(
+			'{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}',
+		),
+	);
+	expect(request.transport).toBe("unknown");
+	expect(request.identity).toBe("ed25519:9c41");
+
+	// A relay that predates the field sends none.
+	const older = RequestSchema.parse({ id: "1", event: "connect", node: "n", transport: "quic", path: "/" });
+	expect(older.identity).toBeUndefined();
+});
+
 test("a connect must not carry end facts", () => {
 	expect(() => RequestSchema.parse({ id: "1", event: "end", node: "n", transport: "quic", path: "/" })).toThrow();
 });
@@ -181,6 +199,30 @@ test("a capped grant is typed as the relay reads it", () => {
 	expect(() => GrantSchema.parse({ publish: { path: [], rate: 8000 } })).toThrow(/name something/);
 });
 
+test("hidden exclusions nest under publish, written as the Rust crate writes them", () => {
+	const parse = (publish: unknown) => GrantSchema.parse({ publish }).publish;
+	expect(parse({ path: [""], exclude_hidden: ["robot/d"] })).toEqual({
+		path: ["**"],
+		exclude_hidden: ["robot/d/**"],
+	});
+	expect(parse({ path: [""], exclude_hidden: ["robot/d/**"], rate: 8000 })).toEqual({
+		path: ["**"],
+		rate: 8000,
+		exclude_hidden: ["robot/d/**"],
+	});
+	// Neither capped nor excluding: the list a relay before 0.22 reads.
+	expect(parse({ path: [""], exclude_hidden: [] })).toEqual(["**"]);
+	for (const grant of [
+		{ publish: { path: [""] } },
+		{ publish: [""], exclude_hidden: ["robot/d"] },
+		{ publish: { path: [""], exclude_hidden: null } },
+		{ publish: { path: [""], exclude_hidden: ["robot/*"] } },
+		{ subscribe: { path: [""], exclude_hidden: ["robot/d"] } },
+	]) {
+		expect(GrantSchema.safeParse(grant).success, JSON.stringify(grant)).toBe(false);
+	}
+});
+
 test("a grant with a field the relay does not know is refused", () => {
 	for (const extra of [{ publish_rate: 8000 }, { upstream: true }, { future: {} }, { link: "downstream" }]) {
 		expect(GrantSchema.safeParse({ publish: [""], ...extra }).success).toBe(false);
@@ -225,4 +267,12 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 	}
 	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
+});
+
+test("a refusal root reads normalized, and as absent when no path can spell it", () => {
+	expect(RefusalSchema.parse({ reason: "expired", root: "/rooms/123/" }).root).toBe("rooms/123");
+	expect(RefusalSchema.parse({ reason: "expired", root: "rooms/*" }).root).toBe("rooms/*");
+	const unspellable = RefusalSchema.parse({ reason: "expired", root: "a".repeat(4097), tier: "edge" });
+	expect(unspellable).toEqual({ reason: "expired", tier: "edge" });
+	expect(unspellable.root).toBeUndefined();
 });

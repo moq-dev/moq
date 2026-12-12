@@ -7,10 +7,47 @@ use std::time::Duration;
 use moq_net::stats;
 use moq_relay::sim;
 
-use crate::memory::{self, connect, newest};
+use crate::memory::{self, connect, connect_as, newest};
 
 /// Long enough that only a hang reaches it; simulated time skips straight there.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A session an embedder hands to `Connection::accepted` reaches the decider with the
+/// transport and the peer identity the embedder's handshake verified.
+#[kio::test]
+async fn an_accepted_sessions_identity_reaches_the_decider() {
+	let (auth, mut admissions) = moq_relay::auth::Auth::embedded("test");
+	let cluster = memory::cluster();
+	let decided = kio::clock::sim::spawn(async move {
+		let admission = admissions.next().await.expect("an admission");
+		let request = admission.request.clone();
+		admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(
+			moq_auth::Prefix::all(),
+			moq_auth::Prefix::all(),
+		)));
+		request
+	});
+	let _session = kio::clock::timeout(
+		TIMEOUT,
+		connect_as(
+			moq_net::Client::new(),
+			newest(),
+			&cluster,
+			&auth,
+			moq_auth::Transport::Embedded,
+			Some("ed25519:9c41".into()),
+		),
+	)
+	.await
+	.expect("connected in time")
+	.expect("admitted");
+	let request = kio::clock::timeout(TIMEOUT, decided)
+		.await
+		.expect("decided in time")
+		.expect("the decider task");
+	assert_eq!(request.transport, moq_auth::Transport::Embedded);
+	assert_eq!(request.identity.as_deref(), Some("ed25519:9c41"));
+}
 
 /// The relay preserves every legal QUIC-varint sequence, including values beyond
 /// JavaScript's exact number range, on each flavour used by the browser bindings.
@@ -155,11 +192,11 @@ async fn assert_refused(result: Result<moq_net::Session, moq_net::Error>) {
 /// the relay that dials itself as a peer.
 #[kio::test]
 async fn a_session_declaring_the_relays_own_hop_is_refused() {
-	for alpn in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for alpn in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let version: moq_net::Version = alpn.parse().unwrap();
 		let auth = memory::public(&[""], &[], &[]);
 		let cluster = memory::cluster();
-		if alpn != "moq-lite-07-wip" {
+		if alpn != "moq-lite-07" {
 			let client = moq_net::Client::new().with_publisher(cluster.origin.consume());
 			let err = match connect(client, version, &cluster, &auth).await {
 				Ok(session) => kio::clock::timeout(TIMEOUT, session.closed())
@@ -202,7 +239,7 @@ async fn a_relay_dialing_itself_on_lite07_is_refused_inner() {
 	let (_trigger, shutdown) = moq_relay::shutdown::Observer::new(TIMEOUT);
 	let mut accepts = net.relay("self", &cluster, &auth, &shutdown);
 	let mut connect = moq_tokio::connect::Config::default();
-	connect.version = vec!["moq-lite-07-wip".parse().unwrap()];
+	connect.version = vec!["moq-lite-07".parse().unwrap()];
 	memory::start(cluster, connect).await;
 
 	for attempt in ["dial", "redial after the refusal"] {

@@ -9,7 +9,7 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
-import { Derived, Effect, Signal } from "@moq/signals";
+import { Derived, Effect, type Getter, Signal } from "@moq/signals";
 import type * as Audio from "./audio/index.ts";
 import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast.ts";
 import { formatDuration, parseDuration } from "./duration.ts";
@@ -62,10 +62,6 @@ const OBSERVED = [
 	"video-priority",
 	"audio-priority",
 	"follow",
-	// Renamed to `follow`, observed only to refuse it.
-	"announced",
-	// Renamed to `lookahead`, observed only to refuse it.
-	"buffer",
 	"delay",
 	"lookahead",
 	"stretch",
@@ -281,15 +277,17 @@ export default class MoqWatch extends HTMLElement {
 	#invalid = new Signal<ReadonlySet<string>>(new Set());
 	// Whether to connect and play: `#update` gates it on the element's state, and the page may turn it off.
 	#enabled = new Enabled();
-	#reflecting = false;
 
 	/**
-	 * Effects owned by this element; media resources are suspended while disconnected.
-	 *
-	 * Public because the element is the top of the tree: it's where an application hangs its own
-	 * reactivity. The components underneath keep theirs private, so `close()` is the only handle.
+	 * Use this effect for subscriptions that should survive removing and reattaching the element.
+	 * The connection and media handles keep their identity across mounts. When discarding the
+	 * element permanently, call {@link close} to release its resources.
 	 */
 	readonly signals = new Effect();
+	#unmount?: () => void;
+	#closed = false;
+	// Each mirrored attribute's value as the property currently formats it.
+	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
 
 	constructor() {
 		super();
@@ -333,6 +331,7 @@ export default class MoqWatch extends HTMLElement {
 			enabled: this.#enabled,
 			name: this.#echo,
 			probe: this.connection.probe,
+			sample: this.connection.sample,
 			sources: [this.#player.video, this.#player.audio],
 		});
 		this.signals.cleanup(() => echo.close());
@@ -344,6 +343,29 @@ export default class MoqWatch extends HTMLElement {
 		this.text = this.#player.text;
 		this.textRenderer = this.#player.textRenderer;
 		this.sync = this.#player.sync;
+
+		this.signals.cleanup(() => this.#mirrors.clear());
+		this.#mirror("url", this.connection.url, (value) => value?.toString());
+		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
+		this.#mirror("name", this.#name, (value) => value.toString());
+		this.#mirror("muted", this.controls.audio.muted, (value) => (value ? "" : undefined));
+		this.#mirror("paused", this.controls.paused, (value) => (value ? "" : undefined));
+		this.#mirror("volume", this.controls.audio.volume, (value) => value.toString());
+		this.#mirror("visible", this.controls.video.visible, (value) => value);
+		this.#mirror("backend", this.controls.video.backend, (value) => value);
+		this.#mirror("video-priority", this.controls.video.priority, (value) => value.toString());
+		this.#mirror("audio-priority", this.controls.audio.priority, (value) => value.toString());
+		this.#mirror("follow", this.#follow, (value) => (value ? "" : "false"));
+		this.#mirror("catalog-format", this.#catalogFormat, (value) => value);
+		this.#mirror("captions", this.controls.text.target, (value) => value);
+		this.#mirror("echo", this.#echo, (value) => value);
+		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
+		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
+		this.#mirror("stretch", this.controls.stretch, (value) => formatDuration(value));
+	}
+
+	#mount(scope: Effect) {
+		for (const name of this.#mirrors.keys()) this.#reconcile(name);
 
 		// Watch to see if the canvas element is added or removed.
 		const setCanvas = () => {
@@ -360,55 +382,18 @@ export default class MoqWatch extends HTMLElement {
 
 		const observer = new MutationObserver(setCanvas);
 		observer.observe(this, { childList: true, subtree: true });
-		this.signals.cleanup(() => observer.disconnect());
+		scope.cleanup(() => observer.disconnect());
 		setCanvas();
+		scope.cleanup(() => this.#canvas.set(undefined));
 
 		// A canvas that lost its GPU never hands out another context, so swap in a fresh copy. The
 		// observer above picks it up, which clears the error and selects a renderer again.
-		this.signals.run((effect) => {
+		scope.run((effect) => {
 			if (effect.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
 			// Peek: rerunning on the swap itself would replace the fresh canvas before the error clears.
 			const canvas = this.#canvas.peek();
 			canvas?.replaceWith(canvas.cloneNode());
 		});
-
-		// Reflect state without replaying its setters through attributeChangedCallback.
-		this.signals.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "muted", effect.get(this.controls.audio.muted) ? "" : undefined),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "paused", effect.get(this.controls.paused) ? "" : undefined),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "volume", effect.get(this.controls.audio.volume).toString()),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "visible", effect.get(this.controls.video.visible)));
-		this.signals.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.video.backend)));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "video-priority", effect.get(this.controls.video.priority).toString()),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "audio-priority", effect.get(this.controls.audio.priority).toString()),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "follow", effect.get(this.#follow) ? "" : "false"));
-		this.signals.run((effect) => this.#reflect(effect, "catalog-format", effect.get(this.#catalogFormat)));
-		this.signals.run((effect) => this.#reflect(effect, "captions", effect.get(this.controls.text.target)));
-		this.signals.run((effect) => this.#reflect(effect, "echo", effect.get(this.#echo)));
-		this.signals.run((effect) => {
-			const delay = effect.get(this.controls.delay);
-			this.#reflect(effect, "delay", Duration.is(delay) ? formatDuration(delay) : delay);
-		});
-		this.signals.run((effect) =>
-			this.#reflect(effect, "lookahead", formatDuration(effect.get(this.controls.lookahead))),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "stretch", formatDuration(effect.get(this.controls.stretch))),
-		);
 
 		// Track the element's rendered size and feed it into the rendition picker,
 		// scaled by devicePixelRatio so high-DPI screens still get sharp renditions.
@@ -428,7 +413,7 @@ export default class MoqWatch extends HTMLElement {
 			updateDimensions(entry.contentRect.width, entry.contentRect.height);
 		});
 		resizeObserver.observe(this);
-		this.signals.cleanup(() => resizeObserver.disconnect());
+		scope.cleanup(() => resizeObserver.disconnect());
 
 		// Seed with the current size in case the observer doesn't fire immediately
 		// (e.g. the element is still 0x0 when we attach).
@@ -440,6 +425,9 @@ export default class MoqWatch extends HTMLElement {
 	// This wouldn't be so bad if there was a destructor for web components to clean up our effects.
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		// A closed element has nothing left to mount.
+		if (this.#closed) return;
+		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
 		this.style.display = "block";
@@ -461,14 +449,23 @@ export default class MoqWatch extends HTMLElement {
 
 	/** Called by the browser when the element leaves its document. */
 	disconnectedCallback() {
-		// Stop everything but don't actually cleanup just in case we get added back to the DOM.
+		this.#unmount?.();
+		this.#unmount = undefined;
 		this.#connected = false;
 		this.#update();
 	}
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (this.#reflecting || oldValue === newValue) return;
+		if (oldValue === newValue) return;
+		// Our own reflection, or a value the property already holds. Reflecting drains the element's
+		// queued callbacks (such as other attributes during upgrade), so this compares values rather
+		// than skipping every callback while a reflection runs.
+		const current = this.#mirrors.get(name);
+		if (current && (current() ?? null) === newValue) {
+			this.#accept(name);
+			return;
+		}
 		try {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
@@ -481,12 +478,6 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "video-priority") this.videoPriority = parsePriority("video", newValue);
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
-			else if (name === "announced" && newValue !== null)
-				throw new Error("moq-watch: `announced` was renamed to `follow`");
-			else if (name === "announced") this.#accept("announced");
-			else if (name === "buffer" && newValue !== null)
-				throw new Error("moq-watch: `buffer` was renamed to `lookahead`");
-			else if (name === "buffer") this.#accept("buffer");
 			else if (name === "delay") this.delay = parseDelay(newValue);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
@@ -504,31 +495,39 @@ export default class MoqWatch extends HTMLElement {
 		}
 	}
 
-	#accept(name: string) {
-		if (!this.#invalid.peek().has(name)) return;
-		this.#invalid.update((previous) => {
-			const next = new Set(previous);
-			next.delete(name);
-			return next;
-		});
-		this.#update();
+	#accept(name: (typeof OBSERVED)[number]) {
+		if (this.#invalid.peek().has(name)) {
+			this.#invalid.update((previous) => {
+				const next = new Set(previous);
+				next.delete(name);
+				return next;
+			});
+			this.#update();
+		}
+		this.#reconcile(name);
+		// A later write in this task can cancel the change, and the signal then notifies nobody.
+		queueMicrotask(() => this.#reconcile(name));
+	}
+
+	#reconcile(name: (typeof OBSERVED)[number]) {
+		const current = this.#mirrors.get(name);
+		if (current) this.#reflect(name, current());
 	}
 
 	#update() {
 		this.#enabled.run(this.#connected && this.#invalid.peek().size === 0);
 	}
 
-	#reflect(effect: Effect, name: (typeof OBSERVED)[number], value: string | undefined) {
-		// Keep refused markup observable until corrected. An echo must never reconfigure a File
-		// source or another control whose serialized value omits some of its state.
-		if (effect.get(this.#invalid).size) return;
-		this.#reflecting = true;
-		try {
-			if (value === undefined) this.removeAttribute(name);
-			else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
-		} finally {
-			this.#reflecting = false;
-		}
+	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
+		// Subscribe only to changes. Writing defaults here would mutate a custom element during construction.
+		this.#mirrors.set(name, () => format(signal.peek()));
+		this.signals.cleanup(signal.subscribe(() => this.#reconcile(name)));
+	}
+
+	#reflect(name: (typeof OBSERVED)[number], value: string | undefined) {
+		if (this.#invalid.peek().has(name)) return;
+		if (value === undefined) this.removeAttribute(name);
+		else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
 	}
 
 	/** The relay URL, mirrored by the `url` attribute. */
@@ -666,7 +665,7 @@ export default class MoqWatch extends HTMLElement {
 	set delay(value: Delay) {
 		if (!Duration.is(value) && value !== "auto" && value !== "instant")
 			throw invalidAttribute("delay", value, '"auto", "instant", or a Duration');
-		this.controls.delay.set(parseDelay(Duration.is(value) ? formatDuration(value) : value));
+		this.controls.delay.set(value);
 		this.#accept("delay");
 	}
 
@@ -678,7 +677,10 @@ export default class MoqWatch extends HTMLElement {
 	 * once they would sit further than `delay + lookahead` past the playhead. Audio that falls
 	 * behind, as after a stall, catches up by playing faster, and skips onto the clock only past
 	 * the larger of the lookahead and the {@link stretch}. Call `reset()` at each utterance boundary. Not a jitter buffer: live
-	 * streams leave it at zero and tune `delay`.
+	 * streams leave it at zero and tune `delay`. A nonzero lookahead joins audio and video
+	 * `delay + lookahead` behind the newest frame, so a reply written in one burst plays from its
+	 * opening, and asks for them oldest group first, so the opening never arrives after its live edge;
+	 * a relay also serving live viewers at the same priority forwards newest first.
 	 */
 	get lookahead(): Duration {
 		return this.controls.lookahead.peek();
@@ -686,7 +688,7 @@ export default class MoqWatch extends HTMLElement {
 
 	set lookahead(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("lookahead", value, "a Duration");
-		this.controls.lookahead.set(parseLookahead(formatDuration(value)));
+		this.controls.lookahead.set(value);
 		this.#accept("lookahead");
 	}
 
@@ -704,7 +706,7 @@ export default class MoqWatch extends HTMLElement {
 
 	set stretch(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("stretch", value, "a Duration");
-		this.controls.stretch.set(parseStretch(formatDuration(value)));
+		this.controls.stretch.set(value);
 		this.#accept("stretch");
 	}
 
@@ -768,6 +770,12 @@ export default class MoqWatch extends HTMLElement {
 	set echo(value: string | undefined) {
 		this.#echo.set(parseEcho(value ?? null));
 		this.#accept("echo");
+	}
+
+	/** Release the connection, decoders, and feedback for good; the element plays nothing afterward. */
+	close(): void {
+		this.#closed = true;
+		this.signals.close();
 	}
 }
 

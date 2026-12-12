@@ -30,9 +30,8 @@ import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import type { Producer } from "../track.ts";
-import { SEGMENT_BYTES } from "../util/limits.ts";
+import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
-import * as Varint from "../varint.ts";
 import {
 	type Add,
 	type AnnounceBroadcast,
@@ -155,7 +154,7 @@ test("closing the subscriber suppresses probe stream warnings", async () => {
 // Drives a Subscriber's announce stream directly: the harness plays the peer, writing
 // forged announce messages into the stream the subscriber opens. On lite-07 they are the
 // peer's Announce Stream instead, delivered in order as the session does.
-function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>) {
+function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>, limits: Limits = LIMITS) {
 	const routed = version === Version.DRAFT_07;
 	const reading = Promise.withResolvers<void>();
 	let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -192,7 +191,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | u
 		},
 	} as unknown as WebTransport;
 
-	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant);
+	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant, limits);
 
 	const send = async (f: (w: Writer) => Promise<void>) => {
 		const written: Uint8Array[] = [];
@@ -673,6 +672,41 @@ test("a lite-07 unresolved claim outlives another prefix's removal", async () =>
 	// That retired the id, so naming it again is the violation.
 	await end();
 	expect((await sessionEnded())?.closeCode).toBe(SessionCode.ProtocolViolation);
+
+	a.close();
+	subscriber.close();
+});
+
+// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes naming
+// a base past the session's byte budget close the session, and an ended claim gives its bytes back.
+test("a lite-07 claim is charged the bytes of its resolved path", async () => {
+	const v = Version.DRAFT_07;
+	const { subscriber, send, ok, settle, sessionEnded } = announceHarness(v, 1n, undefined, {
+		...LIMITS,
+		announceBytes: 100,
+	});
+	const a = subscriber.routes(Path.from("a"));
+	await settle();
+	await ok();
+
+	const long = Path.from(`a/${"x".repeat(60)}`);
+	const start = (suffix: Path.Valid, pathBase?: { distance: bigint; keep: number }) =>
+		send((w) =>
+			encodeAnnounceBroadcast(
+				w,
+				{ status: "start", suffix, pathBase, identity: Identity.random(), claim: ownClaim(0n) },
+				v,
+			),
+		);
+	const end = (id: bigint) => send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id, lost: false }, v));
+	for (const id of [0n, 1n, 2n]) {
+		await start(long);
+		await end(id);
+	}
+	await start(long);
+	// Keeps both segments of the claim before it and adds one: three bytes on the wire for 64.
+	await expect(start(Path.from("y"), { distance: 1n, keep: 2 })).rejects.toThrow("too many announced path bytes");
+	expect((await sessionEnded())?.closeCode).toBe(SessionCode.TooManyRequests);
 
 	a.close();
 	subscriber.close();
@@ -1311,17 +1345,17 @@ function expectCut(err: unknown, cause: Error | undefined) {
 	}
 }
 
-// Lite has no FETCH_OK, so a publisher that never answers holds each setup stage until the
-// subscriber closes. The stream that stage opened is reset; one still waiting to open leaves
-// the line, so the stream admitted for it later goes unused to the next open.
+// A publisher that never answers holds each setup stage of a fetch until the subscriber closes. The
+// stream that stage opened is reset; one still waiting to open leaves the line, so the stream
+// admitted for it later goes unused to the next open.
 test.each([
 	["the TRACK_INFO", "track", undefined],
-	["the FETCH", "fetch", undefined],
-	["the FETCH, on a session error", "fetch", new Error("session died")],
-	["a stream slot for the FETCH", "open", undefined],
+	["the SUBSCRIBE", "fetch", undefined],
+	["the SUBSCRIBE, on a session error", "fetch", new Error("session died")],
+	["a stream slot for the SUBSCRIBE", "open", undefined],
 ] as const)("closing the subscriber rejects a fetch waiting on %s", async (_, stage, cause) => {
 	const { quic, streams, opened } = fakeSession(stage === "open" ? [1] : []);
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 
 	let settled = false;
 	const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n).then(
@@ -1339,7 +1373,7 @@ test.each([
 	if (stage === "track") {
 		await streams[0].reading;
 	} else {
-		await answerTrackInfo(streams[0]);
+		await answerTrackInfo(streams[0], Version.DRAFT_07);
 		await opened(1);
 		if (stage === "fetch") await streams[1].reading;
 	}
@@ -1355,7 +1389,8 @@ test.each([
 		expect(stuck.written).toEqual([]);
 		return;
 	}
-	await stuck.aborted;
+	// The TRACK stream is reset; the SUBSCRIBE, already finished, is stopped.
+	await (stage === "track" ? stuck.aborted : stuck.cancelled);
 });
 
 // An unanswered setup waits as long as it is wanted. Once its last subscriber leaves it is over: its
@@ -1708,6 +1743,30 @@ function handStream(version: Version) {
 	};
 }
 
+// Answers a lite-07 one-shot fetch's SUBSCRIBE `id` on `request` at group `key`, and opens the Group
+// Stream carrying it, which the test feeds by hand. `stopped` settles with what the subscriber stops it
+// with.
+async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key = 0n) {
+	const version = Version.DRAFT_07;
+	await respond(request, version, [{ start: answer(version, key) }]);
+	let controller!: ReadableStreamDefaultController<Uint8Array>;
+	const stopped = Promise.withResolvers<Error>();
+	const readable = new ReadableStream<Uint8Array>({
+		start: (c) => {
+			controller = c;
+		},
+		cancel: (reason) => stopped.resolve(fromTransport(reason)),
+	});
+	const running = subscriber.runGroup(new Group({ subscribe: id, key }), new Reader(readable, undefined, version));
+	return {
+		frame: async (payload: Uint8Array, sent?: number) => controller.enqueue(await liteFrame(payload, sent)),
+		write: (chunk: Uint8Array) => controller.enqueue(chunk),
+		finish: () => controller.close(),
+		stopped: stopped.promise,
+		running,
+	};
+}
+
 // A Group Stream the publisher reset to make room for a higher-priority one is a final drop on every
 // version: the group ends with TOO_FAR_BEHIND, keeping what arrived, and the drop that follows the
 // reset changes nothing. Mirrors the Rust `a_group_reset_to_make_room_ends`.
@@ -1840,17 +1899,67 @@ test("lite-06: a group stream silent for the grace after the end is ended with a
 		expect(err).toMatchObject({ code: StreamCode.DeliveryTimeout });
 		expect(await track.recvGroup()).toBeUndefined();
 
-		// The reader that still wants the group asks upstream again, and gets it whole.
+		// The reader that still wants the group asks upstream again, on a new copy whose fill asks
+		// the group on a SUBSCRIBE of its own, and gets it whole.
 		const fetch = consumer.fetchGroup(0n);
 		await opened(2);
 		await answerTrackInfo(streams[2], version, 1000);
-		const request = await opened(3);
-		await request.reading;
-		request.inbound.enqueue(new Uint8Array([0, 1, 1]));
-		request.inbound.close();
+		await opened(3);
+		const recovery = await opened(4);
+		const sent = new Reader(recovery.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const asked = await Subscribe.decode(sent, version);
+		await respond(recovery, version, [{ start: answer(version, 0n) }]);
+		const refetched = handStream(version);
+		refetched.write(
+			await Writer.collect(version, async (w) => {
+				await w.u62(0n);
+				await w.u53(1);
+				await w.write(new Uint8Array([1]));
+			}),
+		);
+		refetched.finish();
+		await subscriber.runGroup(new Group({ subscribe: asked.id, key: 0n }), refetched.reader);
 		expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
 	} finally {
 		track.close();
+		subscriber.close();
+		installed.close();
+	}
+});
+
+// Lite-05 specified an inclusive SUBSCRIBE_END, which @moq/net 0.1.3 to 0.1.9 sent, so a recovery there
+// keeps owing its end group, which may still be in flight.
+test("lite-05: a recovery keeps owing its inclusive end group", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const version = Version.DRAFT_05;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const consumer = subscriber.consume(Path.from("room")).track("video");
+	try {
+		const fetch = consumer.fetchGroup(0n);
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		await opened(1);
+		const recovery = await opened(2);
+		const sent = new Reader(recovery.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const asked = await Subscribe.decode(sent, version);
+		await respond(recovery, version, [{ start: answer(version, 0n) }, { end: new SubscribeEnd(0n) }]);
+		await drainReactions();
+		const stream = handStream(version);
+		stream.write(
+			await Writer.collect(version, async (w) => {
+				await w.u62(0n);
+				await w.u53(1);
+				await w.write(new Uint8Array([1]));
+			}),
+		);
+		stream.finish();
+		await subscriber.runGroup(new Group({ subscribe: asked.id, key: 0n }), stream.reader);
+		expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
+	} finally {
 		subscriber.close();
 		installed.close();
 	}
@@ -1988,8 +2097,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
 // no longer, before or after its header: the end waits out no timer. A scoped drop gives the group
-// up for now through the track at once; a stale one leaves it arriving, as the track's contract says, until
-// the stream's own end or the track's release.
+// up for now through the track at once; a stale one leaves it arriving until the stream's own
+// end or the original feed closes.
 test.each([
 	["stale", "before"],
 	["stale", "after"],
@@ -2019,7 +2128,10 @@ test.each([
 		}
 		const lost = handStream(version);
 		lost.write(await liteFrame(new Uint8Array([1])));
-		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
+		let ended = false;
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader).then(() => {
+			ended = true;
+		});
 		let group: GroupConsumer | undefined;
 		if (order === "after") {
 			group = await track.recvGroup();
@@ -2038,9 +2150,11 @@ test.each([
 		await drainReactions();
 		expect(fin).toBe(true);
 
-		// The publisher's FIN in reply releases the track, which cuts a group the stale drop left
-		// arriving, and with it the read of a stream that never ends.
+		// The publisher's FIN ends the original streams while this reader can still recover a
+		// scoped drop from the copy.
 		request.inbound.close();
+		await drainReactions();
+		expect(ended).toBe(true);
 		await running;
 		if (kind === "stale" && order === "after")
 			expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
@@ -2076,7 +2190,10 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 		const lost = handStream(version);
 		lost.write(await liteFrame(new Uint8Array([1])));
-		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
+		let ended = false;
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader).then(() => {
+			ended = true;
+		});
 		await drainReactions();
 
 		let fin = false;
@@ -2089,64 +2206,14 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 		]);
 		await drainReactions();
 		expect(fin).toBe(true);
+		request.inbound.close();
+		await drainReactions();
+		expect(ended).toBe(true);
+		await running;
 	} finally {
 		track.close();
 		subscriber.close();
 		installed.close();
-	}
-});
-
-// Lite-07: a stream a drop overtook holds no end, even once it takes the group from another
-// subscription's copy that failed while it waited: the drop already named this stream's group on
-// the wire, so its reset, which a browser can lose, may be all that is left of it.
-test("a stream a drop overtook holds no end after it takes a failed copy's group", async () => {
-	const version = Version.DRAFT_07;
-	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, version, toHop(1n));
-	type Entry = { track: Producer; tail: { reading: boolean } };
-	let entry: Entry | undefined;
-	const internal = subscriber as unknown as {
-		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
-	};
-	const runResponses = internal.runResponses.bind(internal);
-	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
-		entry = captured;
-		return runResponses(stream, captured);
-	});
-	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
-	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], version, 1000);
-		const request = await opened(1);
-		await request.reading;
-		await respond(request, version, [{ start: answer(version, 0n) }]);
-		if (!entry) throw new Error("no subscription");
-
-		// Another subscription's copy of group 0, still arriving, then a stale drop, then this
-		// subscription's stream of the group, which the drop overtook and which waits on that copy.
-		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
-		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }]);
-		await drainReactions();
-		const lost = handStream(version);
-		lost.write(await liteFrame(new Uint8Array([1])));
-		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
-		await drainReactions();
-
-		// That copy fails, so this stream takes the group, and still holds no end.
-		hooks.abortGroup(other, new StreamError(StreamCode.Cancel));
-		await drainReactions();
-		expect(entry.tail.reading).toBe(false);
-		let fin = false;
-		void request.finished.then(() => {
-			fin = true;
-		});
-		await respond(request, version, [{ end: new SubscribeEnd(1n) }]);
-		await drainReactions();
-		expect(fin).toBe(true);
-	} finally {
-		responses.mockRestore();
-		track.close();
-		subscriber.close();
 	}
 });
 
@@ -2179,6 +2246,34 @@ test("a duplicate wait does not hold the end", async () => {
 
 		// A copy of group 0 this subscription's tail does not count, still arriving.
 		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
+		// A reset can arrive while the first copy is still live and the duplicate holds
+		// unread reliable bytes. Its reader must cancel without pulling those bytes.
+		const reset = new AbortController();
+		let cancelled = false;
+		const parked = Object.assign(
+			new ReadableStream<Uint8Array>(
+				{
+					pull() {
+						throw new Error("parked duplicate read its prefix");
+					},
+					cancel() {
+						cancelled = true;
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			{ resetSignal: reset.signal },
+		);
+		const parkedGroup = subscriber.runGroup(
+			new Group({ subscribe: 0n, key: 0n }),
+			new Reader(parked, undefined, version),
+		);
+		await drainReactions();
+		expect(cancelled).toBe(false);
+		reset.abort(toTransport(StreamCode.Cancel, "peer reset"));
+		await parkedGroup;
+		expect(cancelled).toBe(true);
+
 		const duplicate = handStream(version);
 		duplicate.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), duplicate.reader);
@@ -2357,7 +2452,7 @@ test("a reset track rejects the subscription and resets its subscribe", async ()
 
 test("a fetch started after the subscriber closes rejects without opening a stream", async () => {
 	const { quic, streams } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 	subscriber.close();
 
 	const err = await subscriber.fetchGroup(Path.from("room"), "video", 0n).catch((err: unknown) => err);
@@ -2395,7 +2490,7 @@ test("a grant that shrinks while the subscription sets up refuses it", async () 
 
 test("an already-aborted fetch rejects without opening a stream", async () => {
 	const { quic, streams } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 	const cause = new Error("gone");
 
 	const err = await subscriber
@@ -2405,11 +2500,11 @@ test("an already-aborted fetch rejects without opening a stream", async () => {
 	expect(streams.length).toBe(0);
 });
 
-// A fetch-only reader's FETCH goes out alongside the TRACK stream, not a round trip after it,
-// and its response is read only once TRACK_INFO says the timescale.
-test("the first FETCH goes out before TRACK_INFO answers", async () => {
+// A fetch's SUBSCRIBE goes out alongside the TRACK stream, not a round trip after it, and its
+// group is read only once TRACK_INFO says the timescale.
+test("a fetch's SUBSCRIBE goes out before TRACK_INFO answers", async () => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 
 	let fetched: GroupConsumer | undefined;
 	const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n).then((group) => {
@@ -2418,47 +2513,49 @@ test("the first FETCH goes out before TRACK_INFO answers", async () => {
 	});
 	await opened(0);
 	await opened(1);
-	await streams[1].reading;
+	await streams[1].finished;
 
-	// An empty-group FIN accepts the fetch, but nothing is handed out before the info.
-	streams[1].inbound.close();
+	// The group arrives, but nothing is handed out before the info.
+	const group = await deliver(subscriber, streams[1]);
+	await group.frame(new Uint8Array([1]));
+	group.finish();
 	for (let i = 0; i < 64; i++) await Promise.resolve();
 	expect(fetched).toBeUndefined();
 
-	await answerTrackInfo(streams[0]);
-	expect(await (await fetch).readFrame()).toBeUndefined();
+	await answerTrackInfo(streams[0], Version.DRAFT_07);
+	expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
 
 	subscriber.close();
 });
 
-test("a failed TRACK_INFO fails the FETCH sent alongside it", async () => {
+test("a failed TRACK_INFO fails the SUBSCRIBE sent alongside it", async () => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 
 	const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n).catch((err: unknown) => err);
 	await opened(0);
 	await opened(1);
-	await streams[1].reading;
+	await streams[1].finished;
 
 	streams[0].inbound.error(new StreamError(StreamCode.NotFound, { message: "no such track" }));
 	expect(await fetch).toBeInstanceOf(Error);
-	await streams[1].aborted;
+	await streams[1].cancelled;
 
 	subscriber.close();
 });
 
-// Coalesced fetches share one FETCH stream. An abort releases only that caller's share; the
-// stream is cancelled once the last sharer leaves, before its FETCH is sent if it can be.
+// Coalesced fetches share one SUBSCRIBE. An abort releases only that caller's share; the stream is
+// cancelled once the last sharer leaves, before its SUBSCRIBE is sent if it can be.
 test("one of two fetch sharers aborting leaves the other's fetch", async () => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 
 	const controller = new AbortController();
 	const a = subscriber.fetchGroup(Path.from("room"), "video", 0n, { signal: controller.signal });
 	const b = subscriber.fetchGroup(Path.from("room"), "video", 0n);
 
 	await opened(0);
-	await answerTrackInfo(streams[0]);
+	await answerTrackInfo(streams[0], Version.DRAFT_07);
 	await opened(1);
 	await streams[1].reading;
 
@@ -2470,10 +2567,11 @@ test("one of two fetch sharers aborting leaves the other's fetch", async () => {
 	void streams[1].aborted.then(() => {
 		aborted = true;
 	});
-	// An empty-group FIN accepts the fetch.
-	streams[1].inbound.close();
+	const delivered = await deliver(subscriber, streams[1]);
+	await delivered.frame(new Uint8Array([1]));
+	delivered.finish();
 	const group = await b;
-	expect(await group.readFrame()).toBeUndefined();
+	expect((await group.readFrame())?.payload).toEqual(new Uint8Array([1]));
 	expect(aborted).toBe(false);
 
 	subscriber.close();
@@ -2481,10 +2579,10 @@ test("one of two fetch sharers aborting leaves the other's fetch", async () => {
 
 test.each([
 	["the TRACK_INFO", "track"],
-	["the FETCH", "fetch"],
+	["the SUBSCRIBE", "fetch"],
 ] as const)("the last fetch sharer aborting during %s cancels it", async (_, stage) => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 
 	const first = new AbortController();
 	const second = new AbortController();
@@ -2494,7 +2592,7 @@ test.each([
 	await opened(0);
 	await streams[0].reading;
 	if (stage === "fetch") {
-		await answerTrackInfo(streams[0]);
+		await answerTrackInfo(streams[0], Version.DRAFT_07);
 		await opened(1);
 		await streams[1].reading;
 	}
@@ -2505,15 +2603,12 @@ test.each([
 	expect(((await b.catch((err: unknown) => err)) as Error).message).toBe("second");
 
 	if (stage === "track") {
-		// The abandoned TRACK exchange is reset promptly, with the FETCH sent alongside it.
-		for (const stream of streams) {
-			const err = fromTransport(await stream.aborted) as StreamError;
-			expect(err.code).toBe(StreamCode.Cancel);
-		}
+		// The abandoned TRACK exchange is reset promptly, with the SUBSCRIBE sent alongside it.
+		expect((fromTransport(await streams[0].aborted) as StreamError).code).toBe(StreamCode.Cancel);
+		expect((fromTransport(await streams[1].cancelled) as StreamError).code).toBe(StreamCode.Cancel);
 		expect(streams.length).toBe(2);
 	} else {
-		const err = fromTransport(await streams[1].aborted) as StreamError;
-		expect(err.code).toBe(StreamCode.Cancel);
+		expect((fromTransport(await streams[1].cancelled) as StreamError).code).toBe(StreamCode.Cancel);
 	}
 
 	subscriber.close();
@@ -2524,13 +2619,13 @@ test.each([
 test("a fetch after the last sharer left is never failed with the cancelled one", async () => {
 	for (let depth = 0; depth < 32; depth++) {
 		const { quic, streams, opened } = fakeSession();
-		const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+		const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 
 		const controller = new AbortController();
 		const a = subscriber.fetchGroup(Path.from("room"), "video", 0n, { signal: controller.signal });
 		void a.catch(() => undefined);
 		await opened(0);
-		await answerTrackInfo(streams[0]);
+		await answerTrackInfo(streams[0], Version.DRAFT_07);
 		await opened(1);
 		await streams[1].reading;
 
@@ -2539,16 +2634,20 @@ test("a fetch after the last sharer left is never failed with the cancelled one"
 		const b = subscriber.fetchGroup(Path.from("room"), "video", 0n).catch((err: unknown) => err);
 		for (let i = 0; i < 64; i++) await Promise.resolve();
 
-		// An empty-group FIN accepts whichever FETCH the late caller is waiting on.
+		// The group answers whichever SUBSCRIBE the late caller is waiting on.
 		if (streams.length > 2) {
-			await answerTrackInfo(streams[2]);
+			await answerTrackInfo(streams[2], Version.DRAFT_07);
 			await opened(3);
 			await streams[3].reading;
-			streams[3].inbound.close();
+			const delivered = await deliver(subscriber, streams[3], 1n);
+			await delivered.frame(new Uint8Array([1]));
+			delivered.finish();
 		} else {
 			// Only open if the late caller revived it.
 			try {
-				streams[1].inbound.close();
+				const delivered = await deliver(subscriber, streams[1]);
+				await delivered.frame(new Uint8Array([1]));
+				delivered.finish();
 			} catch {}
 		}
 		const res = await b;
@@ -2559,20 +2658,20 @@ test("a fetch after the last sharer left is never failed with the cancelled one"
 });
 
 // A fetch belongs to the consume that opened it. Once that consume is gone (a replaced
-// identity's is evicted), a fresh one for the path opens its own FETCH rather than reading the
-// old one's, even while the old FETCH is still open.
+// identity's is evicted), a fresh one for the path opens its own SUBSCRIBE rather than reading the
+// old one's, even while the old one is still open.
 test("a fresh consume never joins a fetch an earlier one opened", async () => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 	const room = Path.from("room");
 
 	const old = subscriber.consume(room);
 	const fetch = old.track("video").fetchGroup(0n);
 	await opened(0);
-	await answerTrackInfo(streams[0]);
+	await answerTrackInfo(streams[0], Version.DRAFT_07);
 	await opened(1);
 	await streams[1].reading;
-	streams[1].inbound.enqueue(new Uint8Array([0, 4, ...new TextEncoder().encode("head")]));
+	await (await deliver(subscriber, streams[1])).frame(new TextEncoder().encode("head"));
 	const group = await fetch;
 	old.close();
 
@@ -2589,26 +2688,25 @@ test("a fresh consume never joins a fetch an earlier one opened", async () => {
 	subscriber.close();
 });
 
-// A reader leaving partway through a fetched group cancels the FETCH: the truncated group
+// A reader leaving partway through a fetched group cancels its Group Stream: the truncated group
 // must not end clean, as a FIN would make it read whole.
 test("the last reader leaving mid-response cancels the fetch", async () => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 
 	const fetch = subscriber.fetchGroup(Path.from("room"), "video", 0n);
 	await opened(0);
-	await answerTrackInfo(streams[0]);
+	await answerTrackInfo(streams[0], Version.DRAFT_07);
 	await opened(1);
 	await streams[1].reading;
 
-	// One frame of the group: a zero timestamp delta, then the sized payload.
-	streams[1].inbound.enqueue(new Uint8Array([0, 4, ...new TextEncoder().encode("head")]));
+	const delivered = await deliver(subscriber, streams[1]);
+	await delivered.frame(new TextEncoder().encode("head"));
 	const group = await fetch;
 	expect(new TextDecoder().decode((await group.readFrame())?.payload)).toBe("head");
 	group.close();
 
-	const err = fromTransport(await streams[1].aborted) as StreamError;
-	expect(err.code).toBe(StreamCode.Cancel);
+	expect(((await delivered.stopped) as StreamError).code).toBe(StreamCode.Cancel);
 
 	subscriber.close();
 });
@@ -2622,8 +2720,9 @@ test.each(["initial", "track", "fetch", "body"] as const)(
 			subscribe: new Path.Prefixes([Path.Prefix.parse(prefix)]),
 		});
 		const grant = new Signal<Grant | undefined>(scoped(stage === "initial" ? "other" : "room"));
-		const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n), undefined, undefined, undefined, grant);
+		const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n), undefined, undefined, undefined, grant);
 		let result: unknown;
+		let delivered: Awaited<ReturnType<typeof deliver>> | undefined;
 		const pending = subscriber.fetchGroup(Path.from("room/cam"), "video", 0n).then(
 			(group) => {
 				result = group;
@@ -2639,12 +2738,13 @@ test.each(["initial", "track", "fetch", "body"] as const)(
 				await opened(0);
 				await streams[0].reading;
 				if (stage !== "track") {
-					await answerTrackInfo(streams[0]);
+					await answerTrackInfo(streams[0], Version.DRAFT_07);
 					await opened(1);
 					await streams[1].reading;
 				}
 				if (stage === "body") {
-					streams[1].inbound.enqueue(new Uint8Array([0, 4, ...new TextEncoder().encode("head")]));
+					delivered = await deliver(subscriber, streams[1]);
+					await delivered.frame(new TextEncoder().encode("head"));
 					await pending;
 				}
 				grant.set(scoped("other"));
@@ -2654,8 +2754,8 @@ test.each(["initial", "track", "fetch", "body"] as const)(
 				await group.closed;
 				expect(group.closed.peek()).toBeInstanceOf(StreamError);
 				expect((group.closed.peek() as StreamError).code).toBe(StreamCode.Unauthorized);
-				const reset = fromTransport(await streams[1].aborted) as StreamError;
-				expect(reset.code).toBe(StreamCode.Unauthorized);
+				if (!delivered) throw new Error("no group stream");
+				expect(((await delivered.stopped) as StreamError).code).toBe(StreamCode.Unauthorized);
 				group.close();
 			} else {
 				await pending;
@@ -2902,7 +3002,7 @@ test.each(["track", "fetch", "open"] as const)(
 	"retirement settles coalesced fetches during %s setup",
 	async (stage) => {
 		const { quic, streams, opened } = fakeSession(stage === "open" ? [1] : []);
-		const subscriber = new Subscriber(quic, Version.DRAFT_06, toHop(1n));
+		const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 		const retired = new AbortController();
 		const consumed = { id: 1, valid: retired.signal };
 		const path = Path.from("room");
@@ -2910,7 +3010,7 @@ test.each(["track", "fetch", "open"] as const)(
 		const second = subscriber.fetchGroup(path, "video", 0n, {}, consumed).catch((err: unknown) => err);
 		await opened(0);
 		if (stage !== "track") {
-			await answerTrackInfo(streams[0], Version.DRAFT_06);
+			await answerTrackInfo(streams[0], Version.DRAFT_07);
 			await opened(1);
 		}
 		const cause = new Error("broadcast identity retired");
@@ -2918,7 +3018,7 @@ test.each(["track", "fetch", "open"] as const)(
 		expect(await first).toBe(cause);
 		expect(await second).toBe(cause);
 		if (stage === "open") {
-			// The FETCH open left the line: the next open takes its stream rather than resetting it.
+			// The SUBSCRIBE open left the line: the next open takes its stream rather than resetting it.
 			streams[1].release();
 			await drainReactions();
 			const next = subscriber.fetchGroup(path, "video", 1n).catch((err: unknown) => err);
@@ -2935,16 +3035,16 @@ test.each(["track", "fetch", "open"] as const)(
 
 test("retirement preserves an accepted fetch and its coalesced reads", async () => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_06, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 	const retired = new AbortController();
 	const consumed = { id: 1, valid: retired.signal };
 	const path = Path.from("room");
 	const fetch = subscriber.fetchGroup(path, "video", 0n, {}, consumed);
 	await opened(0);
-	await answerTrackInfo(streams[0], Version.DRAFT_06);
+	await answerTrackInfo(streams[0], Version.DRAFT_07);
 	await opened(1);
 	await streams[1].reading;
-	streams[1].inbound.enqueue(new Uint8Array([0, 4, ...new TextEncoder().encode("old!")]));
+	await (await deliver(subscriber, streams[1])).frame(new TextEncoder().encode("old!"));
 	const first = await fetch;
 	retired.abort(new Error("broadcast identity retired"));
 	const cached = await subscriber.fetchGroup(path, "video", 0n, {}, consumed);
@@ -3575,7 +3675,7 @@ test("a lite-07 range answered empty is reported only for a range reaching its t
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
-	const reported: (readonly [bigint, bigint | undefined])[][] = [];
+	const reported: (readonly [bigint, bigint | Error | undefined])[][] = [];
 	const timeStarts = hooks.timeStarts;
 	hooks.timeStarts = (producer, starts) => {
 		reported.push([...starts]);
@@ -3698,7 +3798,7 @@ for (const [max, retuned] of [
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
 		const broadcast = subscriber.consume(Path.from("room"));
-		const reported: (readonly [bigint, bigint | undefined])[][] = [];
+		const reported: (readonly [bigint, bigint | Error | undefined])[][] = [];
 		const timeStarts = hooks.timeStarts;
 		hooks.timeStarts = (producer, starts) => {
 			reported.push([...starts]);
@@ -4844,28 +4944,28 @@ test("an interleaved replacement mints a fresh identity", () => {
 });
 
 // Reader demand applies inside a frame too, including when its peer never sends another byte.
-test("a FETCH stops a stalled frame only after its last coalesced reader leaves", async () => {
+test("a fetch stops a stalled frame only after its last coalesced reader leaves", async () => {
 	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 	try {
 		const a = subscriber.fetchGroup(Path.from("room"), "video", 0n);
 		const b = subscriber.fetchGroup(Path.from("room"), "video", 0n);
 		await opened(0);
-		await answerTrackInfo(streams[0]);
+		await answerTrackInfo(streams[0], Version.DRAFT_07);
 		await opened(1);
 		await streams[1].reading;
-		streams[1].inbound.enqueue(new Uint8Array([0, ...Varint.encode(SEGMENT_BYTES * 2)]));
+		const delivered = await deliver(subscriber, streams[1]);
+		await delivered.frame(new Uint8Array(SEGMENT_BYTES * 2), 0);
 		const first = await a;
 		const last = await b;
 		const firstFrame = await first.nextFrame();
 		const lastFrame = await last.nextFrame();
 		if (!firstFrame || !lastFrame) throw new Error("missing frame header");
 		first.close();
-		streams[1].inbound.enqueue(Uint8Array.of(7));
+		delivered.write(Uint8Array.of(7));
 		expect(await lastFrame.readChunk()).toEqual(Uint8Array.of(7));
 		last.close();
-		const err = fromTransport(await streams[1].aborted) as StreamError;
-		expect(err.code).toBe(StreamCode.Cancel);
+		expect(((await delivered.stopped) as StreamError).code).toBe(StreamCode.Cancel);
 	} finally {
 		subscriber.close();
 	}
@@ -5041,25 +5141,14 @@ test("a lite-07 claim at the root updates and ends", async () => {
 	subscriber.close();
 });
 
-// The peer only lost its way to a claim it ends as lost, which its publisher never withdrew.
-test("a lite-07 claim the peer lost goes offline", async () => {
+// Losing a route or its stream leaves the publisher's claim offline.
+test.each(["lost route", "stream FIN"] as const)("a lite-07 claim goes offline after %s", async (cause) => {
 	const { subscriber, announced, send } = await routedStream();
 	const room = Path.from("room");
 	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	await send({ status: "endedId", id: 0n, lost: true });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
-	announced.close();
-	subscriber.close();
-});
-
-// The peer finishing its stream is leaving: what it claimed was never withdrawn.
-test("a lite-07 peer finishing its stream takes its claims offline", async () => {
-	const { subscriber, announced, send } = await routedStream();
-	const room = Path.from("room");
-	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	subscriber.announceFinished();
+	if (cause === "lost route") await send({ status: "endedId", id: 0n, lost: true });
+	else subscriber.announceFinished();
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
 	announced.close();
 	subscriber.close();

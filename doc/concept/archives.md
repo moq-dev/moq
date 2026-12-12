@@ -33,15 +33,13 @@ the media catalog or follow its references into other broadcasts: the host
 must record those broadcasts separately too.
 
 Across our publishers and relays, track discovery needs **moq-lite 07
-(`moq-lite-07-wip`, opt-in) on every hop**. Older moq-lite versions cannot list
+(`moq-lite-07`) on every hop**. Older moq-lite versions cannot list
 tracks, and our moq-transport publishers refuse SUBSCRIBE\_TRACKS. Rust can list
 a third-party moq-transport publisher that supports that request, but that
 does not make a moq-transport hop through our publishers support recording.
-No default version set includes it, so both ends of each hop must opt in: the
-publishing and recording clients with `--connect-version moq-lite-07-wip`, and
-each relay by listing it in [`listen.version`](/bin/relay/config#listen), plus
-`connect.version` for its cluster links. A relay left at its default versions
-cannot negotiate moq-lite 07.
+Every default version set prefers moq-lite 07, so a hop falls back only where
+one end predates it or a [`listen.version`](/bin/relay/config#listen) or
+`connect.version` list leaves it out.
 
 Recording asks for history: everything the publisher still caches, delivered in
 full and bounded only by the publisher's max age. Groups are stored in start
@@ -68,8 +66,10 @@ segment. Within one broadcast prefix:
 - Data objects are keyed by their first group's start and frame index. On a
   timed track a group's start is its time, so the sorted key listing is the
   index, with no manifest or timeline object.
-- Each track's `end` records its final position or stream error. The broadcast's
-  `.end` marks the recording complete, after its track markers are written.
+- Each track's `end` records the final position of a clean end. A track that
+  stopped without finishing has none, and replay ends it cleanly after its
+  newest stored group, so everything recorded stays playable. The broadcast's
+  `.end` marks the recording complete.
 
 Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
@@ -88,12 +88,23 @@ instead of reporting it missing works too.
 With DVR pruning enabled, old superseded objects are deleted after the retention
 window and grace. Each track keeps its newest media object and any group-end
 record that follows it. Pruning runs while the recorder runs. Once it stops,
-objects stay until something else deletes them, such as a store lifecycle rule.
+objects stay until something else deletes them, such as a store lifecycle rule,
+which expires each object by its own age. A track's `.info` is written once, so
+a Rust host using such a rule sets `producer::Config::info_refresh` to have the
+recorder rewrite it while the track stores objects and before its end. `.info`
+can still become eligible to expire up to one interval, plus the upload time of
+the object that follows it, before the track's newest object, and a rule
+deletes in batches with no promised order. A server skips a track whose `.info`
+is gone and serves the rest. A restarted recorder skips one too, but fails if
+the broadcast still lists that track while its objects remain.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
-during a pause after the last frame has been stored. Use an older reader for a
-version 1 recording. See the [moq-archive rustdoc](https://docs.rs/moq-archive)
-for the storage format supported by your installed version.
+during a pause after the last frame has been stored. Readers also decode version
+3 objects and ignore sibling `.skips/` directories until replay surfaces
+persisted skip verdicts, while producers continue writing version 2 by default
+until version 3 rolls out. Use an older reader for a version 1 recording. See the
+[moq-archive rustdoc](https://docs.rs/moq-archive) for the storage format
+supported by your installed version.
 
 ## Serve from a host
 

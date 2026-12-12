@@ -50,11 +50,9 @@ WRAPPERS = {
     "python": ("moq-rs", "py/moq-rs/pyproject.toml", r'(?s:\[project\]\n(?:(?!\n\[).)*?\nversion = ")([^"\n]+)'),
     "swift": ("moq", "swift/VERSION", r"^([^\n]+)$"),
     "kotlin": ("moq", "kt/gradle.properties", r"^moq\.version=([^\n]+)$"),
-    "dart": ("moq", "dart/moq/pubspec.yaml", r"^version: ([^\n]+)$"),
     "go": ("moq", "go/wrapper/VERSION", r"^([^\n]+)$"),
     "c": ("moq", "c/moq/VERSION", r"^([^\n]+)$"),
     "cpp": ("moq", "cpp/moq/VERSION", r"^([^\n]+)$"),
-    "obs": ("moq", "cpp/obs/VERSION", r"^([^\n]+)$"),
 }
 
 
@@ -62,7 +60,6 @@ WRAPPERS = {
 # workspace/path substitutions would otherwise hide a stale registry constraint.
 FFI_REQUIREMENTS = (
     ("py/moq-rs/pyproject.toml", r'"moq-ffi ([^"\n]+)"', "~= {version}"),
-    ("dart/moq/pubspec.yaml", r"^  moq_ffi: ([^\n]+)$", "^{version}"),
     ("kt/moq/build.gradle.kts", r'^val MOQ_FFI_RANGE = "([^"\n]+)"$', "[{version},0.{next_minor})"),
 )
 
@@ -197,7 +194,7 @@ def check_groups(config, metadata):
 
 
 # The release cycle's phase, which the API diff reads: `additive` denies breaks.
-PHASES = (None, "additive", "api", "wire")
+PHASES = (None, "additive", "breaking")
 
 
 def check(root, config):
@@ -229,6 +226,23 @@ def check(root, config):
     if errors:
         raise ValueError("\n".join(errors))
     print(f"shared version: {len(selected)} packages on {minor}.x (patches independent)")
+
+
+def standalone_locks(root):
+    """Tracked lockfiles of Cargo projects outside the workspace, such as demos and benches."""
+    tracked = run(root, "git", "ls-files", "*Cargo.lock").split()
+    return [root / path for path in tracked if path != "Cargo.lock" and (root / path).with_name("Cargo.toml").exists()]
+
+
+def format_json(value):
+    """JSON as biome formats it: tab indents, with an array of scalars on one line."""
+    text = json.dumps(value, indent="\t")
+
+    def inline(match):
+        line = "[" + re.sub(r",\n\s*", ", ", match.group(1)) + "]"
+        return line if len(line) <= 100 else match.group(0)
+
+    return re.sub(r"\[\n\s*([^\[\]{}]*?)\n\s*\]", inline, text) + "\n"
 
 
 def bump(root, config, target):
@@ -268,7 +282,7 @@ def bump(root, config, target):
         config = {**config, "minor": f"{major}.{minor}"}
         check(root, config)
         # Activate enforcement only after every ecosystem passed validation.
-        (root / "version.json").write_text(json.dumps(config, indent="\t") + "\n")
+        (root / "version.json").write_text(format_json(config))
 
 
 def bump_group(root, config, group, target):
@@ -290,7 +304,7 @@ def bump_group(root, config, group, target):
 @contextlib.contextmanager
 def restoring(root, metadata, edits):
     """Restore every file a version change can touch if it fails partway."""
-    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits}
+    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits, *standalone_locks(root)}
     paths.update(Path(p["manifest_path"]) for p in metadata["packages"] if p["id"] in metadata["workspace_members"])
     originals = {path: path.read_bytes() if path.exists() else None for path in paths}
     try:
@@ -320,6 +334,16 @@ def set_rust(root, names, target):
         config_path = Path(temporary) / "release-plz.toml"
         config_path.write_text("[workspace]\nchangelog_update = false\n")
         run(root, "release-plz", "set-version", "--config", str(config_path), *[f"{n}@{target}" for n in names])
+    # Path dependents outside the workspace lock its versions too. Edit only those
+    # entries, as a resolve would need every dependency of those projects cached.
+    for lock in standalone_locks(root):
+        text = original = lock.read_text()
+        for name in names:
+            pattern = rf'^\[\[package\]\]\nname = "{re.escape(name)}"\nversion = "([^"\n]+)"\n(?!source = )'
+            if re.search(pattern, text, re.MULTILINE):
+                text = replace(text, pattern, target)
+        if text != original:
+            lock.write_text(text)
 
 
 def main():

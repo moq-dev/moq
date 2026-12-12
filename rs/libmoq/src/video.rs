@@ -3,7 +3,7 @@
 //! The video counterpart to [`audio`](crate::audio): publish raw pictures as an
 //! encoded video track, and subscribe to one and hand back decoded raw frames,
 //! with the codec running inside the FFI boundary (VideoToolbox on macOS, Media
-//! Foundation on Windows, NVENC/NVDEC on Linux, openh264 as the software
+//! Foundation on Windows, NVENC/NVDEC, VAAPI, and V4L2 on Linux, OpenH264 as the software
 //! fallback; no ffmpeg). Siblings to `moq_publish_media_*` /
 //! `moq_consume_video`, which carry already-encoded frames for a caller that
 //! brings its own codec.
@@ -111,7 +111,7 @@ pub struct moq_video_encoder_output {
 	/// this often, rounded to whole frames, so a subscriber joining mid-stream
 	/// waits at most this long before it can decode. 0 uses 2 seconds.
 	pub join_us: u64,
-	/// `moq_video_encoder_backend` discriminant.
+	/// `moq_video_encoder_backend` discriminant. Zero selects automatically.
 	pub backend: u32,
 	/// Backend name, UTF-8, e.g. `"videotoolbox"`, `"nvenc"`, `"mediafoundation"`,
 	/// `"openh264"`. Read only when `backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
@@ -157,6 +157,21 @@ pub struct moq_video_encoder_frame {
 	pub data_size: usize,
 }
 
+/// Which decoder implementation [`moq_decode_video`] should use.
+#[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+#[derive(Clone, Copy, Debug)]
+pub enum moq_video_decoder_backend {
+	/// Prefer a platform hardware decoder, falling back to software.
+	MOQ_VIDEO_DECODER_BACKEND_AUTO = 0,
+	/// Require a hardware decoder.
+	MOQ_VIDEO_DECODER_BACKEND_HARDWARE = 1,
+	/// Require a software decoder, such as OpenH264 for H.264.
+	MOQ_VIDEO_DECODER_BACKEND_SOFTWARE = 2,
+	/// Require the backend named by [`moq_video_decoder_output::decoder`].
+	MOQ_VIDEO_DECODER_BACKEND_NAMED = 3,
+}
+
 /// Decode-side configuration the caller passes to [`moq_decode_video`].
 ///
 /// `format` selects the CPU pixel layout of each [`moq_video_frame`] (`I420`
@@ -168,6 +183,7 @@ pub struct moq_video_encoder_frame {
 /// field changes its layout, so rebuild callers against the `moq.h` that ships
 /// with the `libmoq.a` they link.
 #[repr(C)]
+#[derive(Default)]
 pub struct moq_video_decoder_output {
 	/// How far behind the live edge to play: where a cold join starts and when
 	/// a stalled group is skipped. Same knob as `moq_consume_video`'s `delay`.
@@ -192,6 +208,15 @@ pub struct moq_video_decoder_output {
 	/// `CVPixelBufferRef` from VideoToolbox, with no software fallback; elsewhere
 	/// [`moq_decode_video`] fails with `MOQ_ERROR_UNSUPPORTED`.
 	pub surface: bool,
+	/// `moq_video_decoder_backend` discriminant. Zero selects automatically and may
+	/// pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Select SOFTWARE
+	/// to use OpenH264 for H.264. For surface output, AUTO and HARDWARE select
+	/// VideoToolbox exclusively.
+	pub backend: u32,
+	/// UTF-8 backend name, read only for `MOQ_VIDEO_DECODER_BACKEND_NAMED`.
+	pub decoder: *const c_char,
+	/// The length in bytes of `decoder`.
+	pub decoder_len: usize,
 }
 
 /// One decoded video frame from [`moq_decode_video`]: pixels plus a
@@ -286,15 +311,6 @@ pub(crate) struct VideoEncoder {
 	children: crate::publish::Children,
 }
 
-impl crate::publish::Abort for Shared<VideoEncoder> {
-	fn abort(self, err: moq_net::Error) {
-		// The encoder and the bandwidth claim close with the producer.
-		if let Some(encoder) = self.take() {
-			encoder.producer.abort(err);
-		}
-	}
-}
-
 /// A delivered frame: the decoded picture, retained until its id is freed, and
 /// the packed pixels [`moq_decode_video_read`] produces from it on first use.
 ///
@@ -366,7 +382,7 @@ const HAS_SURFACE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn surface(frame: &moq_video::Frame) -> *const c_void {
 	match &frame.surface {
-		moq_video::Surface::PixelBuffer(pixels) => std::ptr::from_ref(pixels.buffer()).cast(),
+		moq_video::Surface::PixelBuffer(pixels) => pixels.buffer().as_ptr().cast_const(),
 		_ => std::ptr::null(),
 	}
 }
@@ -403,8 +419,8 @@ impl VideoEncoder {
 
 	/// Drain and finish the encoder behind handle `id`.
 	///
-	/// A drain that fails ends the track with an error instead, since a clean finish promises
-	/// the subscriber everything the publisher produced.
+	/// A drain that fails drops the track unfinished instead, so subscribers see it end with
+	/// `Dropped`, since a clean finish promises everything the publisher produced.
 	fn publish_finish(self, id: Id) -> Result<(), Error> {
 		let child = crate::publish::Child::Video(id);
 		match block_on(self.producer.finish()) {
@@ -512,8 +528,8 @@ impl Video {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
-							let broadcast = crate::consume::Rendition::resolve(broadcast, origin, &catalog).await?;
-							Ok(moq_video::decode::Consumer::new(&broadcast, &catalog, name, options).await?)
+							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
+							Ok(moq_video::decode::Consumer::from_binding(&binding, &catalog, name, options).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -612,6 +628,32 @@ fn decoder_size(width: u32, height: u32) -> Result<Option<moq_video::Size>, Erro
 	Ok(Some(size))
 }
 
+/// # Safety
+/// - `output.decoder` must point to `output.decoder_len` bytes for a named backend.
+unsafe fn decoder_backend(output: &moq_video_decoder_output) -> Result<moq_video::decode::Backend, Error> {
+	use moq_video::decode::Backend;
+	let backend = match output.backend {
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_AUTO as u32 => Backend::Auto,
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_HARDWARE as u32 => Backend::Hardware,
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_SOFTWARE as u32 => Backend::Software,
+		v if v == moq_video_decoder_backend::MOQ_VIDEO_DECODER_BACKEND_NAMED as u32 => {
+			// SAFETY: The caller supplies this byte range for a named backend.
+			Backend::Named(unsafe { ffi::parse_str(output.decoder, output.decoder_len)? }.to_string())
+		}
+		_ => return Err(Error::InvalidCode),
+	};
+	if !output.surface {
+		return Ok(backend);
+	}
+
+	// Only VideoToolbox produces the CVPixelBuffer returned by a surface decode.
+	match backend {
+		Backend::Auto | Backend::Hardware => Ok(Backend::Named("videotoolbox".into())),
+		Backend::Named(ref name) if name == "videotoolbox" => Ok(backend),
+		_ => Err(Error::Unsupported("surface decode requires VideoToolbox".into())),
+	}
+}
+
 fn codec_from_u32(value: u32) -> Result<moq_video::encode::Codec, Error> {
 	use moq_video::encode::Codec;
 	Ok(match value {
@@ -663,14 +705,15 @@ pub(crate) unsafe fn encoder_config(
 /// Open a video track on a broadcast, encoding the raw frames you publish to it.
 ///
 /// The encoder is opened here, so an unsupported codec, resolution, or backend
-/// fails now rather than on the first frame. The track is named after the codec
-/// (`.avc3` / `.hev1`) and its catalog rendition is published immediately, read
-/// out of the encoder rather than guessed, so a subscriber can find the track
+/// fails now rather than on the first frame. A NULL or empty `name` names the track
+/// after the codec (`.avc3` / `.hev1`). Its catalog rendition is published immediately,
+/// read out of the encoder rather than guessed, so a subscriber can find the track
 /// before a frame is written to it.
 ///
 /// Returns a non-zero handle on success or a negative error code.
 ///
 /// # Safety
+/// - `name` must be NULL or point to `name_len` bytes of UTF-8.
 /// - `input` / `output` must point to fully populated structs.
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
 ///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
@@ -678,26 +721,25 @@ pub(crate) unsafe fn encoder_config(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_video(
 	broadcast: u32,
+	name: *const c_char,
+	name_len: usize,
 	input: *const moq_video_encoder_input,
 	output: *const moq_video_encoder_output,
 	options: *const moq_video_encode_options,
 ) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
-		let encode = unsafe { Encode::parse(input, output, options)? };
+		let name = unsafe { ffi::parse_str_optional(name, name_len)? }.map(str::to_string);
+		let mut encode = unsafe { Encode::parse(input, output, options)? };
+		encode.options.track = name;
 
-		// Everything the producer needs from the global state, taken out of it: bringing up a
-		// hardware encoder is slow enough that every other call would wait behind it.
-		let (encode, producer, catalog, children) = {
+		// The encoder opens with the global lock released: bringing up a hardware encoder is slow
+		// enough that every other call would wait behind it. The broadcast is looked up first so a
+		// stale handle opens nothing.
+		let encode = {
 			let mut state = State::lock();
-			let encode = encode.resolve(&mut state)?;
-			let target = state.publish.target(broadcast)?;
-			(
-				encode,
-				target.producer.clone(),
-				target.catalog.clone(),
-				target.children.clone(),
-			)
+			state.publish.target(broadcast)?;
+			encode.resolve(&mut state)?
 		};
 		let Encode {
 			format,
@@ -706,8 +748,17 @@ pub unsafe extern "C" fn moq_encode_video(
 			reserved,
 			..
 		} = encode;
-		let encoder = block_on(moq_video::encode::Producer::new(&producer, catalog, options))?;
-		State::lock().video.insert(&children, encoder, format, size, reserved)
+		let opened = block_on(moq_video::encode::Opened::new(options))?;
+
+		// Published and registered under one lock, so a racing close either finds the track among
+		// the broadcast's children or comes first and leaves no track to publish on. A broadcast
+		// gone by now drops the encoder after the guard, unlocked; a publish that fails closes it
+		// under the lock.
+		let mut state = State::lock();
+		let State { publish, video, .. } = &mut *state;
+		let target = publish.target(broadcast)?;
+		let encoder = opened.publish(target.producer, target.catalog.clone())?;
+		video.insert(target.children, encoder, format, size, reserved)
 	})
 }
 
@@ -735,11 +786,13 @@ pub unsafe extern "C" fn moq_track_request_encode_video(
 		let request = ffi::parse_id(request)?;
 		let encode = unsafe { Encode::parse(input, output, options)? };
 
-		// Out of the global state, as moq_encode_video opens its encoder.
-		let (encode, requested) = {
+		// Opened with the global lock released, as moq_encode_video does, and before the request is
+		// taken, so a racing close finds it still pending. A request that can't be served is
+		// refused first, so it opens nothing.
+		let encode = {
 			let mut state = State::lock();
-			let encode = encode.resolve(&mut state)?;
-			(encode, state.publish.track_request_take(request)?)
+			state.publish.track_request_check(request)?;
+			encode.resolve(&mut state)?
 		};
 		let Encode {
 			format,
@@ -748,13 +801,25 @@ pub unsafe extern "C" fn moq_track_request_encode_video(
 			reserved,
 			..
 		} = encode;
+		let opened = block_on(moq_video::encode::Opened::new(options));
+
+		// Taken, accepted, and registered under one lock: a close that came first rejects the
+		// request as `Unroutable`, and one that comes after finds the track among its children.
+		let mut state = State::lock();
 		let crate::publish::Requested {
 			request,
 			catalog,
 			children,
-		} = requested;
-		let encoder = block_on(moq_video::encode::Producer::requested(request, catalog, options))?;
-		State::lock().video.insert(&children, encoder, format, size, reserved)
+		} = state.publish.track_request_take(request)?;
+		let encoder = match opened {
+			Ok(opened) => opened.requested(request, catalog)?,
+			Err(err) => {
+				// A configuration this machine can't encode won't be served.
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				return Err(err.into());
+			}
+		};
+		state.video.insert(&children, encoder, format, size, reserved)
 	})
 }
 
@@ -988,7 +1053,7 @@ pub extern "C" fn moq_encode_video_free(producer: u32) -> i32 {
 /// [`MOQ_ERROR_UNSUPPORTED_CONFIG`](crate::MOQ_ERROR_UNSUPPORTED_CONFIG) on the terminal
 /// callback, before any decoded reads.
 ///
-/// An unknown `output->format` or an invalid `output->width`/`height` fails
+/// An unknown `output->format` or `output->backend`, or an invalid size, fails
 /// here, before subscribing. Each frame is produced in the requested layout by
 /// [`moq_decode_video_read`], which fails for that frame rather than deliver
 /// another layout.
@@ -1006,6 +1071,7 @@ pub extern "C" fn moq_encode_video_free(producer: u32) -> i32 {
 ///
 /// # Safety
 /// - `output` must point to a valid [`moq_video_decoder_output`].
+/// - The name of a named decoder must be readable for this call.
 /// - `user_data` must stay valid until the terminal (`<= 0`) `on_read` callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_decode_video(
@@ -1033,6 +1099,8 @@ pub unsafe extern "C" fn moq_decode_video(
 			moq_decode_start::MOQ_DECODE_START_OLDEST => moq_video::decode::Start::Oldest,
 			moq_decode_start::MOQ_DECODE_START_LATEST => moq_video::decode::Start::Latest,
 		};
+		// SAFETY: The caller supplies the name's byte range when selecting a named backend.
+		let backend = unsafe { decoder_backend(raw)? };
 		let catalog = ffi::parse_id(catalog)?;
 
 		let mut options = moq_video::decode::Options::new();
@@ -1044,11 +1112,7 @@ pub unsafe extern "C" fn moq_decode_video(
 			false => moq_video::Output::Cpu,
 			true => moq_video::Output::Native,
 		};
-		// Only VideoToolbox decodes into a `CVPixelBuffer`: a software fallback would hand out
-		// CPU pixels with neither `data` nor `surface` to read them by, so fail instead.
-		if raw.surface {
-			options.decoder.backend = moq_video::decode::Backend::Named("videotoolbox".into());
-		}
+		options.decoder.backend = backend;
 		// A backend with a hardware scaler (NVDEC) honors this for free; the
 		// delivery loop still enforces it, since other backends ignore it.
 		options.decoder.scale_hint = size;

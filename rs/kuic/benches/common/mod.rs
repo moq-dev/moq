@@ -2,15 +2,15 @@
 //! compiles on both sides of a rewrite.
 //!
 //! Both sides run the `fuzz` module's plaintext crypto, which skips TLS and leaves packets
-//! unprotected, and the congestion window is unlimited, so a benchmark measures protocol CPU
-//! rather than AES or a controller's model. Time is virtual: it only advances to
-//! the next timer once no datagram is in flight. Cases are timed in thread CPU time, so a busy
-//! host descheduling the benchmark does not inflate them.
+//! unprotected, unless a benchmark asks for TLS ([`Setup::tls`]), and the congestion window is
+//! unlimited, so a benchmark measures protocol CPU rather than AES or a controller's model. Time
+//! is virtual: it only advances to the next timer once no datagram is in flight. A case that times one side of an exchange reads
+//! that side's thread CPU time, so a busy host descheduling the benchmark does not inflate it.
 
 use std::{
 	collections::{HashMap, VecDeque},
 	net::{Ipv6Addr, SocketAddr},
-	num::NonZeroU64,
+	num::{NonZeroU8, NonZeroU64},
 	sync::{Arc, Mutex},
 	task::{Poll, Waker},
 	time::Duration,
@@ -18,12 +18,8 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cpu_time::ThreadTime;
-use criterion::{
-	Criterion,
-	measurement::{Measurement, ValueFormatter, WallTime},
-};
 use kio::clock::Instant;
-use kongest::{Ack, Ce, Controller, Factory, Init, Loss, Metrics, Packet, Sent};
+use kongest::{Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, Sent};
 use kuic::{
 	ConnectionId, ConnectionIdGenerator, RandomConnectionIdGenerator, VarInt, client,
 	connection::Connection,
@@ -89,19 +85,66 @@ pub(crate) struct Setup {
 	/// The rate the client probes up to, in bytes per second, under a controller that always
 	/// lets it; zero never probes.
 	pub(crate) client_probe_target: u64,
+	/// Run TLS 1.3 on the process's rustls provider rather than plaintext crypto, to count the
+	/// handshake's and the packet protection's real cost.
+	pub(crate) tls: bool,
+	/// The server's path limit, which a client that sets one too negotiates multipath with.
+	pub(crate) server_paths: Option<NonZeroU8>,
+	/// The client's path limit.
+	pub(crate) client_paths: Option<NonZeroU8>,
+}
+
+impl Setup {
+	/// Both ends negotiating multipath at a limit of `paths` paths, which runs the many-path route
+	/// on path 0: a `*_negotiated` row's setup at a limit of one path, a `*_negotiated4` row's at
+	/// four, each judged against the one-path row of its workload.
+	pub(crate) fn negotiated(paths: u8) -> Self {
+		let paths = NonZeroU8::new(paths);
+		Self {
+			server_paths: paths,
+			client_paths: paths,
+			..Self::default()
+		}
+	}
 }
 
 impl Default for Setup {
 	fn default() -> Self {
+		let (server_paths, client_paths) = *PATHS;
 		Self {
 			clients: 1,
 			client_cid_len: 8,
 			server_receive_window: VarInt::MAX,
 			client_send_window: SEND_WINDOW,
 			client_probe_target: 0,
+			tls: false,
+			server_paths,
+			client_paths,
 		}
 	}
 }
+
+/// The path limits every row's [`Setup`] starts from, server's then client's, to count a whole
+/// suite with multipath advertised by one end, on the same route: `KUIC_BENCH_MAX_PATHS=server:1`
+/// sets the server's alone, `client:1` the client's, and `1` both ends', which negotiates it.
+/// Unset, both refuse it, as by default. Read once, so a row that builds connections times none
+/// of it after its first.
+static PATHS: std::sync::LazyLock<(Option<NonZeroU8>, Option<NonZeroU8>)> = std::sync::LazyLock::new(|| {
+	let paths = std::env::var("KUIC_BENCH_MAX_PATHS").unwrap_or_default();
+	let parse = |paths: &str| -> Option<NonZeroU8> {
+		Some(
+			paths
+				.parse()
+				.expect("KUIC_BENCH_MAX_PATHS is a path count, after `server:` or `client:` for one end"),
+		)
+	};
+	match paths.split_once(':') {
+		_ if paths.is_empty() => (None, None),
+		Some(("server", paths)) => (parse(paths), None),
+		Some(("client", paths)) => (None, parse(paths)),
+		_ => (parse(&paths), parse(&paths)),
+	}
+});
 
 /// What one of the application's waiters waits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -183,7 +226,7 @@ pub(crate) struct Peer {
 	pub(crate) conns: HashMap<ConnectionHandle, Connection>,
 	pub(crate) sink: Sink,
 	pub(crate) received: Received,
-	/// Wall time spent in [`Peer::process`], to time one side of an exchange.
+	/// Thread CPU time spent in [`Peer::process`], to time one side of an exchange.
 	pub(crate) busy: Duration,
 	tasks: Tasks,
 	inbound: VecDeque<(SocketAddr, BytesMut)>,
@@ -270,12 +313,12 @@ impl Peer {
 			}
 			if self.sink != Sink::Ignore {
 				for dir in [Dir::Uni, Dir::Bi] {
-					while let Some(id) = conn.streams().accept(dir) {
+					while let Some(id) = conn.streams().accept_now(dir) {
 						self.tasks.start(Task::Read(ch, id));
 					}
 				}
 			}
-			while conn.datagrams().recv().is_some() {
+			while conn.datagrams().recv_now().is_some() {
 				self.received.datagrams += 1;
 			}
 			// Runs what woke, then what those runs woke in turn.
@@ -323,6 +366,58 @@ impl WriteNow for send::Stream<'_> {
 	}
 }
 
+/// Opening and accepting streams without waiting
+pub(crate) trait StreamsNow {
+	/// Open a stream scheduled by `options`.
+	///
+	/// # Panics
+	/// - when the peer's limit allows no other stream, or the connection was lost
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId;
+
+	/// A stream the peer opened, or `None` while it opened none.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId>;
+}
+
+impl StreamsNow for kuic::connection::Streams<'_> {
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId {
+		match self.poll_open(&kio::Waiter::noop(), dir, options) {
+			Poll::Ready(Ok(id)) => id,
+			Poll::Ready(Err(err)) => panic!("open failed: {err}"),
+			Poll::Pending => panic!("stream limit"),
+		}
+	}
+
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId> {
+		match self.poll_accept(&kio::Waiter::noop(), dir) {
+			Poll::Ready(Ok(id)) => Some(id),
+			Poll::Ready(Err(err)) => panic!("accept failed: {err}"),
+			Poll::Pending => None,
+		}
+	}
+}
+
+/// Receiving datagrams without waiting
+pub(crate) trait DatagramsNow {
+	/// A datagram that arrived, or `None` while none did.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn recv_now(&mut self) -> Option<Bytes>;
+}
+
+impl DatagramsNow for kuic::connection::Datagrams<'_> {
+	fn recv_now(&mut self) -> Option<Bytes> {
+		match self.poll_recv(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(datagram)) => Some(datagram),
+			Poll::Ready(Err(err)) => panic!("receive failed: {err}"),
+			Poll::Pending => None,
+		}
+	}
+}
+
 /// Runs one woken task, forgetting it once it will not wait again.
 fn run(conn: &mut Connection, task: Task, sink: Sink, received: &mut Received, tasks: &mut Tasks) {
 	let done = match task {
@@ -358,37 +453,29 @@ fn drain(conn: &mut Connection, id: StreamId, sink: Sink, received: &mut Receive
 		}
 		return true;
 	}
-	// A stream already stopped, finished, or reset is gone.
-	let Ok(mut chunks) = stream.read() else {
-		return true;
-	};
-	let mut reset = false;
-	let done = loop {
-		match chunks.poll_next(waiter, usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => received.bytes += chunk.bytes.len() as u64,
-			Poll::Ready(Ok(None)) => {
-				received.finished += 1;
-				break true;
+	loop {
+		match stream.poll_lease(waiter, 1) {
+			Poll::Ready(Ok(mut lease)) => {
+				let len = lease.remaining();
+				let finished = lease.is_fin();
+				received.bytes += len as u64;
+				lease.advance(len);
+				stream.release(lease);
+				if finished {
+					received.finished += 1;
+					return true;
+				}
 			}
-			Poll::Pending => break false,
-			Poll::Ready(Err(recv::Error::Reset)) => {
+			Poll::Pending => return false,
+			Poll::Ready(Err(recv::Error::Closed)) => return true,
+			// A read that reaches the reset frees the stream.
+			Poll::Ready(Err(recv::Error::Reset(_))) => {
 				received.reset += 1;
-				reset = true;
-				break true;
+				return true;
 			}
-			#[allow(
-				unreachable_patterns,
-				reason = "unreachable today, but keeps the suite compiling against a rewrite's new variants"
-			)]
-			Poll::Ready(Err(err)) => panic!("read failed: {err}"),
+			Poll::Ready(Err(err)) => panic!("lease failed: {err}"),
 		}
-	};
-	chunks.finalize();
-	// Asking for the reset's code frees the stream.
-	if reset {
-		let _ = stream.received_reset();
 	}
-	done
 }
 
 /// Leases one stream until it waits, releasing whatever it leased, and returns whether it is done
@@ -405,7 +492,7 @@ fn lease(conn: &mut Connection, id: StreamId, want: usize, received: &mut Receiv
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
 			Poll::Ready(Err(err)) => {
 				match err {
-					recv::Error::Reset => received.reset += 1,
+					recv::Error::Reset(_) => received.reset += 1,
 					recv::Error::Evicted => received.evicted += 1,
 					err => panic!("lease failed: {err}"),
 				}
@@ -467,7 +554,9 @@ impl Pair {
 				log: log.clone(),
 			})
 		}));
-		server_endpoint.server = Some(server_config(setup.server_receive_window));
+		let mut server_config = server_config(setup.server_receive_window, setup.tls);
+		kuic::fuzz::set_max_paths(&mut server_config.transport, setup.server_paths);
+		server_endpoint.server = Some(server_config);
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
 
@@ -481,7 +570,11 @@ impl Pair {
 			by_addr: HashMap::new(),
 		};
 
-		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0);
+		let mut client_config = client_config(setup.client_send_window, setup.client_probe_target > 0, setup.tls);
+		// Multipath needs non-empty connection IDs (RFC 10069 section 2.1), so a client issuing
+		// empty ones keeps one path whatever its setup asks
+		let client_paths = setup.client_paths.filter(|_| setup.client_cid_len != 0);
+		kuic::fuzz::set_max_paths(&mut client_config.transport, client_paths);
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -520,6 +613,17 @@ impl Pair {
 					.all(|c| !kuic::fuzz::is_handshaking(c))
 		});
 		pair.settle();
+		// A row that asks for multipath counts connections that negotiated it
+		if setup.server_paths.is_some() && client_paths.is_some() {
+			assert!(
+				pair.server
+					.conns
+					.values()
+					.chain(pair.clients.iter().flat_map(|c| c.conns.values()))
+					.all(|c| kuic::fuzz::max_paths(c).is_some()),
+				"a negotiated row's connection is not on the many-path route"
+			);
+		}
 		pair
 	}
 
@@ -535,7 +639,7 @@ impl Pair {
 		assert_eq!(self.clients.len(), 1, "pair has more than one client");
 		let client = &mut self.clients[0];
 		let (&ch, conn) = client.conns.iter_mut().next().expect("client has a connection");
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), data.len());
 		client.tasks.start(Task::End(ch, id));
 		id
@@ -782,16 +886,46 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 	transport
 }
 
-fn server_config(receive_window: VarInt) -> server::Config {
-	let mut config = Plaintext::server();
+fn server_config(receive_window: VarInt, tls: bool) -> server::Config {
+	let mut config = if tls { tls::server() } else { Plaintext::server() };
 	config.transport = transport(receive_window, SEND_WINDOW, false);
 	config
 }
 
-fn client_config(send_window: u64, probe: bool) -> client::Config {
-	let mut config = Plaintext::client();
+fn client_config(send_window: u64, probe: bool, tls: bool) -> client::Config {
+	let mut config = if tls { tls::client() } else { Plaintext::client() };
 	config.transport = transport(VarInt::MAX, send_window, probe);
 	config
+}
+
+/// TLS 1.3 on the process's rustls provider, `moq_crypto::provider::provider()`, which kuic's
+/// config builders read, with a certificate made once for the benches.
+mod tls {
+	use std::sync::{Arc, LazyLock};
+
+	use kuic::{client, server};
+	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+	/// A self-signed certificate for `localhost`, the server name every client dials, and its key.
+	static IDENTITY: LazyLock<(CertificateDer<'static>, Vec<u8>)> = LazyLock::new(|| {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).expect("certificate");
+		(cert.der().clone(), key.serialize_der())
+	});
+
+	pub(super) fn server() -> server::Config {
+		let (cert, key) = &*IDENTITY;
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
+		server::Config::with_single_cert(vec![cert.clone()], key).expect("server TLS")
+	}
+
+	pub(super) fn client() -> client::Config {
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(IDENTITY.0.clone()).expect("root");
+		client::Config::with_root_certificates(Arc::new(roots)).expect("client TLS")
+	}
 }
 
 /// A server connection ID generator that records every ID, so benchmarks can address them.
@@ -825,13 +959,11 @@ struct Unlimited {
 }
 
 impl Controller for Unlimited {
-	fn on_sent(&mut self, _sent: Sent) -> Packet {
-		Packet::default()
-	}
+	fn on_sent(&mut self, _sent: Sent, _packet: &mut Packet) {}
 
-	fn on_ack(&mut self, _ack: Ack<'_>) {}
+	fn on_ack(&mut self, _ack: Ack<'_>, _delivery: &mut Delivery) {}
 
-	fn on_loss(&mut self, _loss: Loss<'_>) {}
+	fn on_loss(&mut self, _loss: Loss<'_>, _delivery: &Delivery) {}
 
 	fn on_ce(&mut self, _ce: Ce) {}
 
@@ -846,11 +978,9 @@ impl Controller for Unlimited {
 	}
 
 	fn metrics(&self) -> Metrics {
-		Metrics {
-			congestion_window: WINDOW,
-			probe_inflight: self.probe.then_some(WINDOW),
-			..Default::default()
-		}
+		let mut metrics = Metrics::new(WINDOW);
+		metrics.probe_inflight = self.probe.then_some(WINDOW);
+		metrics
 	}
 
 	fn probes(&self) -> bool {
@@ -865,48 +995,6 @@ impl Controller for Unlimited {
 impl Factory for Unlimited {
 	fn build(self: Arc<Self>, _init: Init) -> Box<dyn Controller> {
 		Box::new(*self)
-	}
-}
-
-/// The Criterion config every target runs with: thread CPU time, not elapsed time.
-///
-/// The suite is single-threaded, so this thread's CPU time is the protocol's, and a loaded host
-/// preempting the benchmark does not count toward it.
-pub(crate) fn config() -> Criterion<ThreadCpu> {
-	Criterion::default().with_measurement(ThreadCpu)
-}
-
-/// Measures this thread's CPU time.
-pub(crate) struct ThreadCpu;
-
-impl Measurement for ThreadCpu {
-	type Intermediate = ThreadTime;
-	type Value = Duration;
-
-	fn start(&self) -> ThreadTime {
-		ThreadTime::now()
-	}
-
-	fn end(&self, start: ThreadTime) -> Duration {
-		start.elapsed()
-	}
-
-	fn add(&self, a: &Duration, b: &Duration) -> Duration {
-		*a + *b
-	}
-
-	fn zero(&self) -> Duration {
-		Duration::ZERO
-	}
-
-	fn to_f64(&self, value: &Duration) -> f64 {
-		value.as_nanos() as f64
-	}
-
-	fn formatter(&self) -> &dyn ValueFormatter {
-		// Durations, so they format the way elapsed time does.
-		static WALL: WallTime = WallTime;
-		WALL.formatter()
 	}
 }
 

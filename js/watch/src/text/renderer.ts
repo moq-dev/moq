@@ -1,12 +1,16 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
+import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
-import { subscribeMedia } from "../media.ts";
+import { mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import type { Source } from "./source.ts";
+import * as Cea608 from "./cea608/index.ts";
+import * as Grid from "./grid.ts";
+import { renderable, type Source } from "./source.ts";
+import { TranscriptOverlay } from "./transcript.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -210,12 +214,16 @@ export type RendererProps = Inputs<RendererInput> & {
 };
 
 /**
- * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element
- * via [media-captions](https://github.com/vidstack/captions).
+ * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element.
+ * WebVTT and UTF-8 cues render via [media-captions](https://github.com/vidstack/captions); transcript
+ * revisions render as plain DOM text via `TranscriptOverlay`.
  *
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
  * against the shared {@link Sync} clock (not wall time) so they line up with the audio/video frames.
  * A caption-only broadcast (no audio/video to anchor the clock) shows nothing until media arrives.
+ *
+ * A `cea608` track is decoded byte pair by byte pair instead, and drawn on its own 15 x 32 grid of DOM
+ * text nodes.
  */
 export class Renderer {
 	/** The source picking the caption track. */
@@ -230,6 +238,10 @@ export class Renderer {
 	// The captions' hold on the clock: the selected rendition's catalog delay, so cues from a
 	// rendition that trails the others still line up with them.
 	readonly #clock: Track;
+	readonly #selection: Getter<
+		| (Pick<Catalog.TextConfig, "broadcast" | "track" | "format" | "container"> & { channel?: Cea608.Channel })
+		| undefined
+	>;
 
 	// Whether the clock-skew warning has already fired for the current track, so a misconfigured
 	// publisher costs one line instead of one per cue.
@@ -252,6 +264,15 @@ export class Renderer {
 		this.#clock = this.sync.track({ target });
 		this.#signals.cleanup(() => this.#clock.close());
 
+		// Catalog updates to language or delay keep the subscription and its original arrival times.
+		this.#selection = this.#signals.computed((effect) => {
+			const config = effect.get(this.source.out.config);
+			if (!config || !renderable(config)) return undefined;
+			const { broadcast, track, format, container } = config;
+			// A `cea608` track decodes the channel it names, which a catalog update may change.
+			const channel = format === "cea608" ? Cea608.rendition(config) : undefined;
+			return { broadcast, track, format, container, channel };
+		});
 		this.#signals.run(this.#run.bind(this));
 	}
 
@@ -260,7 +281,7 @@ export class Renderer {
 			this.in.enabled,
 			this.in.container,
 			this.source.out.track,
-			this.source.out.config,
+			this.#selection,
 			this.source.in.broadcast,
 		]);
 		if (!values) return;
@@ -289,21 +310,17 @@ export class Renderer {
 			return;
 		}
 
+		if (config.format === "cea608") {
+			this.#runCea608(effect, container, Catalog.track(config, track), config.channel, active, format);
+			return;
+		}
+
 		// Each track warns of a decode failure once, not once per group.
 		let decodeWarned = false;
+		let revisionWarned = false;
 
 		const abort = effect.abort;
 		effect.spawn(async () => {
-			const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
-			if (abort.aborted) return;
-			// The media-captions stylesheet, mounted as a sibling of the overlay (its `[part]` selectors are
-			// global). It can't live inside the overlay: the renderer clears `overlay.textContent` on every
-			// track change, which would wipe it.
-			const style = document.createElement("style");
-			style.textContent = OVERLAY_CSS;
-			container.appendChild(style);
-			effect.cleanup(() => style.remove());
-
 			// A fresh overlay per selection, so cleanup is just removing it.
 			const overlay = document.createElement("div");
 			overlay.style.position = "absolute";
@@ -312,27 +329,47 @@ export class Renderer {
 			container.appendChild(overlay);
 			effect.cleanup(() => overlay.remove());
 
-			const renderer = new CaptionsRenderer(overlay);
-			// The renderer installs a ResizeObserver; destroy() disconnects it (removing the overlay alone
-			// does not), so a track switch or reconnect doesn't leak an observer.
-			effect.cleanup(() => renderer.destroy());
+			let transcript: TranscriptOverlay | undefined;
+			let renderer: import("media-captions").CaptionsRenderer | undefined;
+			if (config.format === "transcript") {
+				overlay.style.cssText +=
+					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
+				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
+			} else {
+				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
+				if (abort.aborted) return;
+				const style = document.createElement("style");
+				style.textContent = OVERLAY_CSS;
+				container.appendChild(style);
+				effect.cleanup(() => style.remove());
+				renderer = new CaptionsRenderer(overlay);
+				effect.cleanup(() => renderer?.destroy());
+			}
 
 			const sub = subscribeMedia(effect, {
 				broadcast: active,
 				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
-				delay: new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max })),
+				// Joins as audio and video do, the shared max delay back and oldest first while buffered, so
+				// a buffered player shows the cues of a reply written in one burst from its opening.
+				delay: new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max })),
+				order: new Derived([this.sync.out.buffered], mediaOrder),
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };
-			const commit = () => renderer.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			// A group task can finish after teardown destroyed the renderer, so it must not touch it then.
+			const commit = () => {
+				if (abort.aborted) return;
+				renderer?.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			};
 
 			// Drive the caption clock off the shared media clock so cues line up with audio/video, and
 			// prune cues that have scrolled well past the playhead. Reschedules itself each frame.
 			const tick = () => {
 				const now = this.sync.now();
 				if (now !== undefined) {
-					renderer.currentTime = now.asSecs();
+					if (renderer) renderer.currentTime = now.asSecs();
+					transcript?.render(now.asSecs());
 
 					if (pruneCues(store, now.asSecs() - PRUNE_BEHIND.asSecs())) commit();
 				}
@@ -370,7 +407,25 @@ export class Renderer {
 									decodeWarned = true;
 									break;
 								}
-								for (const sample of samples) await this.#ingest(config.format, sample, store);
+								for (const sample of samples) {
+									if (!transcript) {
+										await this.#ingest(config.format, sample, store);
+										continue;
+									}
+									try {
+										transcript.ingest(
+											group.start,
+											sample.payload,
+											sample.timestamp.asSecs(),
+											this.sync.now()?.asSecs(),
+											this.source.out.config.peek()?.delay,
+										);
+									} catch (err) {
+										if (!revisionWarned)
+											console.warn(`captions: invalid transcript on ${track}`, err);
+										revisionWarned = true;
+									}
+								}
 							}
 						} finally {
 							group.close();
@@ -380,6 +435,79 @@ export class Renderer {
 					});
 				}
 			});
+		});
+	}
+
+	// Decode a `cea608` track. Its pairs are stateful across frames and groups, so groups are read one
+	// at a time in sequence order, and the decoder starts over wherever the stream may have lost some:
+	// a gap, which includes a group that ended in error, or a declared end.
+	#runCea608(
+		effect: Effect,
+		container: HTMLElement,
+		track: string,
+		channel: Cea608.Channel | undefined,
+		broadcast: Moq.Broadcast.Consumer,
+		format: Container.Format,
+	): void {
+		// Joins as the other captions do, the shared max delay back and oldest first while buffered.
+		const delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
+		const order = new Derived([this.sync.out.buffered], mediaOrder);
+		const sub = subscribeMedia(effect, { broadcast, track, priority: Catalog.PRIORITY.text, delay, order });
+		if (!sub) return;
+
+		const grid = Grid.create();
+		container.appendChild(grid);
+		effect.cleanup(() => grid.remove());
+
+		const feed = new Cea608.Feed(channel);
+
+		let shown: Cea608.Caption | undefined;
+		const tick = () => {
+			const at = this.sync.now();
+			if (at !== undefined) {
+				const caption = feed.timeline.at(at.asSecs());
+				if (caption !== shown) Grid.fill(grid, caption);
+				shown = caption;
+			}
+			effect.animate(tick);
+		};
+		effect.animate(tick);
+
+		// The container consumer reads the groups in sequence order and reports what it gave up as a gap.
+		const consumer = new Container.Consumer(sub, { format, delay });
+		effect.cleanup(() => consumer.close());
+		effect.spawn(async () => {
+			let finished = false;
+			try {
+				for (;;) {
+					const next = await nextMedia(consumer, effect.abort);
+					if (!next) break;
+					if (next.kind === "finish") {
+						finished = true;
+						break;
+					}
+					// A gap, or the publisher declaring its media stopped: what follows starts from no state.
+					// The screen clears where the next frame lands, so what was decoded before still shows
+					// until then.
+					if (next.kind === "gap" || next.kind === "end") feed.break();
+					else feed.frame(next.frame.timestamp.asSecs(), next.frame.payload);
+				}
+			} finally {
+				if (!effect.abort.aborted) {
+					// The publisher finished the track where the other media had reached when the finish
+					// arrived, which can be behind the captions queued ahead of it (the text track has the
+					// highest priority), so those still show. A subscription that ended or failed takes the
+					// caption down at once.
+					if (finished) {
+						feed.finish(this.sync.out.timestamp.peek()?.asSecs() ?? 0);
+					} else {
+						feed.end(this.sync.now()?.asSecs() ?? 0);
+						// Even while the clock is unanchored (paused or reset), when `tick` paints nothing.
+						shown = { rows: [] };
+						Grid.fill(grid, shown);
+					}
+				}
+			}
 		});
 	}
 

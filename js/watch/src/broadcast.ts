@@ -319,6 +319,9 @@ export class Broadcast {
 			users: number;
 		}
 	>();
+	readonly #refusals = new Signal<
+		{ origin: Moq.Origin.Reader; follow: boolean; paths: ReadonlySet<Moq.Path.Valid> } | undefined
+	>(undefined);
 
 	// The catalog as published, before renditions this consumer cannot use are dropped. Kept
 	// separate so the effective catalog can be re-derived when a reference becomes reachable.
@@ -343,9 +346,6 @@ export class Broadcast {
 	#signals: Effect;
 
 	constructor(props?: BroadcastProps) {
-		for (const renamed of ["reload", "announced"]) {
-			if (props && renamed in props) throw new Error(`Watch.Broadcast: \`${renamed}\` was renamed to \`follow\``);
-		}
 		this.#signals = new Effect();
 		this.in = {
 			origin: getter(props?.origin),
@@ -396,12 +396,15 @@ export class Broadcast {
 		this.#out.status.set(connecting ? "connecting" : "offline");
 	}
 
-	// Publish the catalog minus every rendition naming a broadcast that isn't announced to us.
-	// Selecting one would render nothing, since `relativeBroadcast` resolves it to no broadcast at
-	// all. Reruns as announcements arrive, so a rendition appears once its broadcast does.
+	// Omit unreachable renditions. Announcements can restore a rendition, and a new origin or
+	// request mode can make a previously refused reference usable again.
 	#runFiltered(effect: Effect): void {
 		const raw = effect.get(this.#raw);
-		if (!raw) return;
+		const refusals = effect.get(this.#refusals);
+		if (!raw) {
+			this.#refusals.set(undefined);
+			return;
+		}
 
 		const included: Included[] = [];
 		for (const [id, child] of effect.get(this.#included)) {
@@ -410,11 +413,26 @@ export class Broadcast {
 			if (listed && catalog) included.push({ id, path: effect.get(child.in.name), catalog });
 		}
 
-		const usable: Usable = (rel) => this.#relativeTarget(effect, rel) !== undefined;
+		const applicable =
+			refusals && refusals.origin === effect.get(this.in.origin) && refusals.follow === effect.get(this.in.follow)
+				? refusals
+				: undefined;
+		const retained = new Set<Moq.Path.Valid>();
+		const usable: Usable = (rel) => {
+			const target = this.#relativeTarget(effect, rel);
+			if (!target) return false;
+			if (target.local || !applicable?.paths.has(target.path)) return true;
+			retained.add(target.path);
+			return false;
+		};
 		effect.set(
 			this.#out.catalog,
 			withIncludes(raw, filterCatalog(raw, usable), effect.get(this.in.name), included, usable),
 		);
+		// Only remember refusals for references the current catalog still lists.
+		if (applicable !== refusals || (applicable && retained.size !== applicable.paths.size)) {
+			this.#refusals.set(applicable && retained.size ? { ...applicable, paths: retained } : undefined);
+		}
 	}
 
 	// Select every include the catalog lists, opening each one's catalog but none of its media. An
@@ -466,17 +484,35 @@ export class Broadcast {
 		return held;
 	}
 
-	// Share one origin request across callers reading the same referenced broadcast.
 	#requestBroadcast(
+		origin: Moq.Origin.Reader,
+		path: Moq.Path.Valid,
+		follow: boolean,
+		refused: (error: Error) => void,
+	): Moq.Origin.Requesting | Moq.Origin.Following | undefined {
+		try {
+			return follow ? origin.follow(path) : origin.request(path);
+		} catch (error) {
+			refused(error instanceof Error ? error : new Error(String(error)));
+			return undefined;
+		}
+	}
+
+	// Share one origin request across callers reading the same referenced broadcast.
+	#requestReference(
 		effect: Effect,
 		origin: Moq.Origin.Reader,
 		path: Moq.Path.Valid,
+		refused: (error: Error) => void,
 	): Moq.Broadcast.Consumer | undefined {
 		const follow = effect.get(this.in.follow);
 		let entry = this.#references.get(path);
 		if (!entry || entry.origin !== origin || entry.follow !== follow) {
 			entry?.request.close();
-			entry = { origin, follow, request: follow ? origin.follow(path) : origin.request(path), users: 0 };
+			this.#references.delete(path);
+			const request = this.#requestBroadcast(origin, path, follow, refused);
+			if (!request) return undefined;
+			entry = { origin, follow, request, users: 0 };
 			this.#references.set(path, entry);
 		}
 
@@ -501,15 +537,7 @@ export class Broadcast {
 
 		const resolve = effect.get(this.#resolve);
 		if (resolve) {
-			// Like the origin request below, a path outside the origin's scope throws.
-			let active: Moq.Broadcast.Consumer | undefined;
-			try {
-				active = resolve(effect);
-			} catch (err) {
-				effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
-				return;
-			}
-			effect.set(this.#out.active, active, undefined);
+			effect.set(this.#out.active, resolve(effect), undefined);
 			return;
 		}
 
@@ -519,13 +547,10 @@ export class Broadcast {
 		const name = effect.get(this.in.name);
 		const follow = effect.get(this.in.follow);
 
-		let request: Moq.Origin.Requesting | Moq.Origin.Following;
-		try {
-			request = follow ? origin.follow(name) : origin.request(name);
-		} catch (err) {
-			effect.set(this.#out.error, err instanceof Error ? err : new Error(String(err)), undefined);
-			return;
-		}
+		const request = this.#requestBroadcast(origin, name, follow, (error) =>
+			effect.set(this.#out.error, error, undefined),
+		);
+		if (!request) return;
 		effect.cleanup(() => request.close());
 		let resolved = false;
 		effect.run((nested) => {
@@ -632,7 +657,7 @@ export class Broadcast {
 			let finished = false;
 			try {
 				for (;;) {
-					const update = await effect.race(fetchNext());
+					const update = await effect.race([fetchNext()]);
 					// A finished catalog means the publisher ended the broadcast. It keeps serving its tail
 					// until it closes or is withdrawn, which reruns this, so keep playing it, and read
 					// offline once `tail` has nothing left. One that ended empty has nothing to play.
@@ -719,6 +744,14 @@ export class Broadcast {
 	 * @internal
 	 */
 	relativeBroadcast(effect: Effect, rel: Path.Relative | undefined): Moq.Broadcast.Consumer | undefined {
+		return this.#relativeBroadcast(effect, rel);
+	}
+
+	#relativeBroadcast(
+		effect: Effect,
+		rel: Path.Relative | undefined,
+		refused?: (error: Error) => void,
+	): Moq.Broadcast.Consumer | undefined {
 		const target = this.#relativeTarget(effect, rel);
 		if (!target) return undefined;
 		if (target.local) return effect.get(this.out.active);
@@ -728,7 +761,21 @@ export class Broadcast {
 		const origin = effect.get(this.in.origin);
 		if (!origin) return undefined;
 
-		return this.#requestBroadcast(effect, origin, target.path);
+		return this.#requestReference(
+			effect,
+			origin,
+			target.path,
+			refused ??
+				((error) => {
+					const follow = this.in.follow.peek();
+					const previous = this.#refusals.peek();
+					const paths =
+						previous?.origin === origin && previous.follow === follow ? previous.paths : undefined;
+					if (paths?.has(target.path)) return;
+					this.#refusals.set({ origin, follow, paths: new Set([...(paths ?? []), target.path]) });
+					console.warn("broadcast reference refused", target.path, error);
+				}),
+		);
 	}
 
 	/**
@@ -773,7 +820,10 @@ export class Broadcast {
 		});
 		child.#resolve.set((run) => {
 			const selected = run.get(entry);
-			return selected && this.relativeBroadcast(run, selected.broadcast);
+			return (
+				selected &&
+				this.#relativeBroadcast(run, selected.broadcast, (error) => run.set(child.#out.error, error, undefined))
+			);
 		});
 		effect.cleanup(() => child.close());
 		return child;

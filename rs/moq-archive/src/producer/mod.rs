@@ -10,6 +10,13 @@
 //!
 //! A producer resumes each track after its last stored frame or declared group end. A prefix
 //! holding `.end` is already complete. The producer lists the prefix and reads only listed keys.
+//! A track directory without `.info` expired, as under a store lifecycle rule, and is skipped,
+//! unless this run lists that track while its directory still holds objects: a fresh `.info`
+//! cannot vouch for them, so the run fails with [`Error::NotFound`].
+//!
+//! A [`Finisher`] taken before [`Producer::run`] stops recording on request, such as when a host
+//! stops recording a broadcast that stays live, and leaves the prefix exactly as one whose
+//! broadcast ended.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_archive::Result<()> {
@@ -37,8 +44,9 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
+use moq_net::broadcast;
 use moq_net::broadcast::{Listed, TracksEvent};
-use moq_net::{StreamError, broadcast};
+use moq_net::track::Position;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 
 use crate::layout::{self, End};
@@ -69,6 +77,26 @@ pub struct Config {
 	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
 	/// default.
 	pub exclusive: bool,
+	/// Rewrite each track's `.info` at this interval while it stores objects, so a store
+	/// lifecycle rule that expires every object by its own age keeps `.info` as long as the
+	/// track's media, or `None` to write it once. Off by default.
+	///
+	/// A recorder about to store an object rewrites `.info` first once its last write is older
+	/// than the interval. A resumed `.info`'s age is unknown, so a resumed track rewrites it
+	/// before its first object. Before a track's clean end, and before a [`Finisher`] marks it,
+	/// `.info` is rewritten if an object was stored since its last write. An idle track writes
+	/// nothing. While recording, or after a crash, `.info` can become eligible to expire up to
+	/// one interval, plus that object's upload time, before the track's newest object, and a
+	/// track that goes idle just before its next rewrite keeps that gap until the run ends.
+	/// Lifecycle rules expire in batches with no promised order, so `.info` can still vanish
+	/// shortly before objects of its own batch. A [`Consumer`](crate::Consumer) skips a track
+	/// whose `.info` is gone.
+	///
+	/// The rewrite PUTs the exact stored bytes with a plain overwrite, even when objects are
+	/// created create-only: `.info` never changes for a track, so it replaces nothing.
+	pub info_refresh: Option<Duration>,
+	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
+	version: u64,
 }
 
 impl Default for Config {
@@ -78,6 +106,8 @@ impl Default for Config {
 			flush: Duration::from_secs(4),
 			dvr: None,
 			exclusive: false,
+			info_refresh: None,
+			version: layout::WRITE_VERSION,
 		}
 	}
 }
@@ -107,6 +137,19 @@ impl Config {
 		self
 	}
 
+	/// Set [`info_refresh`](Self::info_refresh).
+	pub fn with_info_refresh(mut self, interval: impl Into<Option<Duration>>) -> Self {
+		self.info_refresh = interval.into();
+		self
+	}
+
+	/// Override the binary object version this producer writes (test-only until v3 becomes default).
+	#[cfg(test)]
+	pub(crate) fn with_version(mut self, version: u64) -> Self {
+		self.version = version;
+		self
+	}
+
 	/// How `.info` and objects are written.
 	fn put_mode(&self) -> PutMode {
 		match self.exclusive {
@@ -133,19 +176,70 @@ impl Dvr {
 	}
 }
 
-/// Records every track of one broadcast until the broadcast ends.
+/// Records every track of one broadcast until the broadcast ends, or a [`Finisher`] asks.
 pub struct Producer<S> {
 	shared: Arc<Shared<S>>,
+}
+
+/// Asks a [`Producer`]'s [`run`](Producer::run) to stop and mark its archive complete.
+///
+/// Dropping it without calling [`finish`](Self::finish) requests nothing.
+pub struct Finisher {
+	finish: kio::Producer<bool>,
+}
+
+impl Finisher {
+	/// Stop recording: store every frame read so far, end each stored track at the position
+	/// just past its last stored frame or group end, keeping an `end` it already has, and write
+	/// the broadcast's `.end`, as when the broadcast ends. An empty prefix gets nothing. Returns
+	/// at once; `run` returns once the markers are written. A finish asked after the broadcast
+	/// ended and `run` began writing its markers is too late to seal tracks the run never listed.
+	pub fn finish(self) {
+		// Only fails once closed, which this handle prevents.
+		if let Ok(mut finish) = self.finish.write() {
+			*finish = true;
+		}
+	}
 }
 
 struct Shared<S> {
 	store: Store<S>,
 	broadcast: broadcast::Consumer,
 	config: Config,
+	/// Whether a [`Finisher`] asked to finish. Held here, so the channel never closes.
+	finish: kio::Producer<bool>,
 }
 
-/// What one track's recorder reports once the broadcast's listing ended and it stored everything.
-type Recorded = Result<(String, Option<End>)>;
+impl<S> Shared<S> {
+	/// Ready once a [`Finisher`] asked to finish.
+	fn poll_finish(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.finish
+			.poll_ref(waiter, |finish| match **finish {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			})
+			.map(drop)
+	}
+
+	fn finishing(&self) -> bool {
+		*self.finish.read()
+	}
+}
+
+/// What one track's recorder reports once it stopped and stored everything.
+struct Recorded {
+	name: String,
+	/// The track as stored, or `None` when the prefix holds nothing of it.
+	held: Option<Held>,
+}
+
+/// A stored track as its last run left it.
+struct Held {
+	/// Its clean end, if it has one.
+	end: Option<End>,
+	/// Just past its last stored frame or group end, which a finish ends it at.
+	reached: Position,
+}
 
 impl<S: ObjectStore> Producer<S> {
 	/// Record `broadcast` under `store`'s prefix.
@@ -155,35 +249,55 @@ impl<S: ObjectStore> Producer<S> {
 				store,
 				broadcast,
 				config,
+				finish: kio::Producer::new(false),
 			}),
 		}
 	}
 
-	/// Record until the broadcast ends, then write each track's `end` and the broadcast's `.end`.
+	/// A handle that asks [`run`](Self::run) to finish, usable from any task or sync code.
+	pub fn finisher(&self) -> Finisher {
+		Finisher {
+			finish: self.shared.finish.clone(),
+		}
+	}
+
+	/// Record until the broadcast ends, or a [`Finisher`] asks, then write each track `end` and
+	/// the broadcast's `.end`.
 	///
-	/// Returns at once, recording nothing, when the prefix already holds `.end`, or when TRACKS
-	/// is refused with not found, since the path names no broadcast. Any other refusal, a store
-	/// failure, or a track whose properties differ from the stored ones fails. Dropping the
-	/// future stops recording without markers, so the archive reads as still growing.
+	/// Returns at once, recording nothing, when the prefix already holds `.end`. A refused TRACKS
+	/// listing (including not found) fails the recording unless a finish was requested first,
+	/// in which case the producer seals the stored tracks. Store failures and changes to stored
+	/// track properties also fail the recording. Dropping the future stops recording without
+	/// markers, so the archive reads as still growing.
 	pub async fn run(self) -> Result<()> {
 		let shared = self.shared;
-		let Some(mut stored) = resume::load(&shared.store).await? else {
+		let Some(mut stored) = resume::load(&shared.store, shared.config.dvr.is_some()).await? else {
 			return Ok(());
 		};
 
-		let mut listing = Some(shared.broadcast.tracks().map_err(source)?);
+		// A finish asked already seals what is stored, even once the broadcast is gone.
+		let mut listing = match shared.broadcast.tracks() {
+			Ok(listing) => Some(listing),
+			Err(_) if shared.finishing() => None,
+			Err(err) => return Err(source(err)),
+		};
 		let mut queues: HashMap<String, kio::Queue<moq_net::track::Info>> = HashMap::new();
-		let mut recorders: FuturesUnordered<BoxFuture<'static, Recorded>> = FuturesUnordered::new();
-		let mut ends: HashMap<String, Option<End>> = HashMap::new();
+		let mut recorders: FuturesUnordered<BoxFuture<'static, Result<Recorded>>> = FuturesUnordered::new();
+		let mut held: Vec<(String, Held)> = Vec::new();
+		let mut finishing = false;
 
 		enum Event {
+			Finish,
 			Listed(moq_net::Result<Option<TracksEvent>>),
-			Recorded(Recorded),
+			Recorded(Result<Recorded>),
 			Done,
 		}
 
 		loop {
 			let event = kio::wait(|waiter| {
+				if !finishing && shared.poll_finish(waiter).is_ready() {
+					return Poll::Ready(Event::Finish);
+				}
 				if let Poll::Ready(Some(recorded)) = recorders.poll_next_unpin(&mut waiter.context()) {
 					return Poll::Ready(Event::Recorded(recorded));
 				}
@@ -196,6 +310,14 @@ impl<S: ObjectStore> Producer<S> {
 			.await;
 
 			match event {
+				// No track is added from here on, and each recorder stops on its own.
+				Event::Finish => {
+					finishing = true;
+					listing = None;
+					for queue in queues.values() {
+						queue.close();
+					}
+				}
 				Event::Listed(Ok(Some(TracksEvent::Added {
 					name,
 					info: Listed::Track(info),
@@ -227,28 +349,62 @@ impl<S: ObjectStore> Producer<S> {
 						queue.close();
 					}
 				}
-				Event::Listed(Err(err)) if queues.is_empty() && StreamError::from(&err) == StreamError::NotFound => {
-					tracing::debug!(broadcast = %shared.broadcast.info().path, "not a broadcast");
-					return Ok(());
-				}
 				Event::Listed(Err(err)) => return Err(source(err)),
 				Event::Recorded(recorded) => {
-					let (name, end) = recorded?;
-					ends.insert(name, end);
+					let recorded = recorded?;
+					if let Some(track) = recorded.held {
+						held.push((recorded.name, track));
+					}
 				}
 				Event::Done => break,
 			}
 		}
 
+		// A finish asked after the listing ended still seals what is stored.
+		let finished = finishing || shared.finishing();
 		let store = &shared.store;
-		for (name, end) in &ends {
+		let mut complete = true;
+		// Whether the prefix holds any track, so a finish has something to seal.
+		let mut holds = !held.is_empty();
+		for (name, resumed) in stored {
+			let resume::Resumed::Held(track) = resumed else {
+				// An expired track holds nothing a reader serves, so it neither gets an end nor
+				// holds back `.end`.
+				continue;
+			};
+			holds = true;
+			match (finished, track.end.is_some()) {
+				// An end an earlier run stored stays as it is.
+				(_, true) => {}
+				// The host declared the archive done, so a track that may have dropped mid-run ends
+				// where it stopped, as a recorder that never ran leaves it.
+				(true, false) => {
+					let queue = kio::Queue::new();
+					queue.close();
+					let recorded =
+						track::record(shared.clone(), name, queue, Some(resume::Resumed::Held(track))).await?;
+					held.extend(recorded.held.map(|track| (recorded.name, track)));
+				}
+				// A stored track never listed again may still grow: without an `end`, it may have
+				// dropped or its recorder may have stopped mid-run.
+				(false, false) => complete = false,
+			}
+		}
+
+		if finished && !holds {
+			// An empty prefix stays empty: a reader refuses one anyway.
+			return Ok(());
+		}
+		for (name, track) in &held {
+			let end = match finished {
+				true => Some(track.end.unwrap_or(End::Finish(track.reached.into()))),
+				false => track.end,
+			};
 			if let Some(end) = end {
 				let path = push(&layout::track_dir(store.prefix(), name)?, layout::TRACK_END)?;
 				store.inner().put(&path, PutPayload::from(end.encode()?)).await?;
 			}
 		}
-		// A stored track that ended unseen, or was never listed again, may still grow.
-		let complete = ends.values().all(Option::is_some) && stored.values().all(|track| track.end.is_some());
 		if complete {
 			let path = push(store.prefix(), layout::BROADCAST_END)?;
 			store.inner().put(&path, PutPayload::new()).await?;

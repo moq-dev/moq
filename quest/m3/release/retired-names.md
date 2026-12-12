@@ -16,7 +16,7 @@ doing nothing).
   [moq-dev/moq#8122](https://github.com/moq-dev/moq/pull/8122)).
 - Pointer patches for `moq-vaapi`, `moq-nvenc`, and `moq-v4l`, which move to
   moq-dev/kodecs as `kodecs-vaapi`, `kodecs-nvenc`, and `kodecs-v4l` before the cut
-  ([kodecs](/quest/m2/kodecs/README.md)). Each move quest publishes its own,
+  ([kodecs](https://github.com/moq-dev/moq/blob/326b407b560d8cbdfafae1b7416aadc0ddf24f41/quest/m2/kodecs/README.md)). Each move quest published its own,
   keeping the last working code so released `moq-video` versions still
   build; confirm all three are on crates.io here.
 - Pointer patch for `moq-sock`, renamed in place to `kuic-sock` before the
@@ -26,10 +26,9 @@ doing nothing).
   released `moq-tokio` still finds the API it calls.
 - Not retired (decided 2026-11-16, maintainer, /quest-plan of the pre-cut
   audit, replacing the pointer this list planned for both):
-  - `moq-e2ee` is a crate again and stays unpublished until
-    [its finished format](/quest/m3/e2ee-format.md) publishes it, so it gets
-    no pointer. crates.io keeps the full 0.0.25 (2026-11-11) as its newest
-    until then; don't publish a stub over it.
+  - `moq-e2ee` is scheduled for deletion in
+    [delete-e2ee](/quest/0.23/delete-e2ee.md) (decided 2026-12-10, superseding
+    the deleted `e2ee-format.md`); don't publish a stub over it.
   - `libmoq` is the name the hand-written C API ships under at 0.22, so it
     gets no pointer at this cut. Its pointer at `moq-c` comes when the generated package
     publishes ([c-retire](/quest/m3/release/c-retire.md)).
@@ -50,6 +49,16 @@ doing nothing).
     compression is `track::Info::compression` in `moq-net` and `@moq/net`.
   - `@moq/binary` (the npm half of `moq-binary` above): opaque byte streams
     are raw `@moq/net` tracks with optional compression.
+- Deprecate with a message (added 2026-12-04, maintainer, `/quest-plan` of the
+  final pre-`0.22.0` API cut, landed by [moq-dev/moq#10683](https://github.com/moq-dev/moq/pull/10683)):
+  - `moq-loc` (crates.io pointer patch starting from the latest published tag
+    verified at retirement time, `0.2.33` on `origin/release` -> `0.2.34`):
+    folded into `moq-mux` (`moq_mux::container::loc`).
+  - `@moq/loc` (npm deprecation, published at `0.2.4`): folded into `@moq/hang`
+    (`@moq/hang/container`'s `Loc`).
+  - `@moq/video` and `@moq/stats` (remove their unused `0.0.0` npm trusted
+    publishers / deprecate placeholders if visible): marked private before
+    `0.22.0`.
 - First confirm the list against the registries: compare the crates and
   packages `release` publishes with what the cut's `main` publishes, and add
   any name this list misses.

@@ -32,10 +32,6 @@ impl codec::Bridge for Bridge {
 	fn finish(self: Box<Self>) -> Result<codec::Finished> {
 		self.import.finish()
 	}
-
-	fn abort(self: Box<Self>, err: moq_net::Error) {
-		self.import.abort(err);
-	}
 }
 
 #[cfg(test)]

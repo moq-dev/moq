@@ -17,11 +17,12 @@ from moq_ffi import (
     MoqAudioProducer,
     MoqAudioProducerOptions,
     MoqAudioRead,
+    MoqAudioTrackConfig,
 )
 from moq_ffi import MoqAudioEncoderInput as EncoderInput
 from moq_ffi import MoqAudioSampleFormat as SampleFormat
 
-from ._read import End, Gap, _end, _gap
+from ._read import End, Gap, Unknown, _end, _gap
 from ._records import Delay, Timestamp
 from ._stream import _Stream
 from .media import Audio, AudioInit, CatalogProducer, DecodeStart
@@ -51,8 +52,9 @@ class Frame:
         return Frame(timestamp=Timestamp._from_ffi(value.timestamp), data=value.data)
 
 
-Read = Frame | Gap | End
-"""One item a :class:`Consumer` reads, in delivery order: decoded PCM, or a break in it."""
+Read = Frame | Gap | End | Unknown
+"""One item a :class:`Consumer` reads, in delivery order: decoded PCM, a break in it, or a read kind
+this version cannot name."""
 
 
 @dataclass(frozen=True)
@@ -87,10 +89,13 @@ class DecoderOutput:
     cold join starts; with ``estimate`` (the default) it floors the delay measured
     from arrival timing instead. ``delay.max`` only bounds how stale a group may
     get before it is skipped, and adds no buffering. ``min`` defaults to unstated, which the
-    decoder starts as zero, and ``max`` to zero.
+    decoder starts as zero, or with ``estimate`` at the estimator's cold start, and ``max``
+    to zero.
     ``start`` picks where to begin on a track that already holds groups, ``None``
-    for the oldest: a live player passes ``DecodeStart.LATEST`` so a reopened
-    decoder skips the cached backlog.
+    for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    cached backlog but reaches back by the playout delay plus the warmup, as far as the
+    max delay and the track's max age keep groups, so a player switching renditions trims
+    at the last media it played.
     """
 
     format: SampleFormat
@@ -206,7 +211,8 @@ class Consumer(_Stream[Read]):
         cls, broadcast: BroadcastConsumer, id: str, rendition: Audio, output: DecoderOutput
     ) -> Consumer:
         """Subscribe to the catalog audio rendition ``id`` and decode it."""
-        return cls(await MoqAudioConsumer.subscribe(broadcast._inner, id, rendition, output._ffi()))
+        config = MoqAudioTrackConfig(id=id, rendition=rendition, output=output._ffi())
+        return cls(await MoqAudioConsumer.subscribe(broadcast._inner, config))
 
     def __init__(self, inner: MoqAudioConsumer) -> None:
         self._inner = inner
@@ -221,6 +227,8 @@ class Consumer(_Stream[Read]):
             return _gap(value.timestamp, value.duration)
         if isinstance(value, MoqAudioRead.END):
             return _end(value.end)
+        if isinstance(value, MoqAudioRead.UNKNOWN):
+            return Unknown()
         raise TypeError(f"unknown audio read: {value!r}")
 
     @property
@@ -238,10 +246,26 @@ class Consumer(_Stream[Read]):
 
 
 class Encoder:
-    """Encode codec-sized interleaved f32 PCM without publishing it."""
+    """Encode codec-sized interleaved f32 PCM without publishing it. Construct it with :meth:`open`.
 
-    def __init__(self, output: EncoderOutput) -> None:
-        self._inner = MoqAudioEncoder(output._ffi())
+    Submit PCM with :meth:`encode` and pop packets with :meth:`receive` until it returns ``None``.
+    At the end of input, :meth:`finish` drains the rest and closes it.
+
+    AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot
+    declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation
+    (Windows). Stamp packet ``n`` at ``origin + n * 1024 - priming`` samples, as
+    :class:`Producer` does, or the audio decodes that much late. :class:`Producer` picks an
+    origin at least the priming past zero and past the previous stream's end, so no packet
+    stamps negative or overlaps it.
+    """
+
+    def __init__(self, inner: MoqAudioEncoder) -> None:
+        self._inner = inner
+
+    @classmethod
+    async def open(cls, output: EncoderOutput) -> Encoder:
+        """Open an encoder for PCM encoded per ``output``."""
+        return cls(await MoqAudioEncoder.open(output._ffi()))
 
     @property
     def frame_size(self) -> int:
@@ -252,25 +276,31 @@ class Encoder:
         """The OpusHead or AudioSpecificConfig that publishes these packets via :meth:`TrackProducer.audio`."""
         return self._inner.track_init()
 
-    def set_bitrate(self, bitrate: int) -> None:
+    async def set_bitrate(self, bitrate: int) -> None:
         """Retune the live encoder in bits per second."""
-        self._inner.set_bitrate(bitrate)
+        await self._inner.set_bitrate(bitrate)
 
-    def encode(self, pcm: list[float]) -> None:
+    async def encode(self, pcm: list[float]) -> None:
         """Submit one full PCM frame, whose packet ``receive`` returns."""
-        self._inner.encode(pcm)
+        await self._inner.encode(pcm)
 
     def receive(self) -> Packet | None:
         """Pop the oldest ready packet, or ``None`` while the codec holds the rest; call until ``None``."""
         return self._inner.receive()
 
-    def flush(self) -> None:
-        """Mark the end of input, so ``receive`` returns every packet the codec still holds."""
-        self._inner.flush()
+    async def flush(self) -> None:
+        """Mark the end of input, so ``receive`` returns every packet the codec still holds.
 
-    def finish(self, pcm: list[float] | None = None) -> EncoderFinish:
-        """Pad an optional partial frame and drain the codec."""
-        return self._inner.finish(pcm or [])
+        Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC
+        on AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from the
+        next frame. Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with
+        :meth:`finish` instead.
+        """
+        await self._inner.flush()
+
+    async def finish(self, pcm: list[float] | None = None) -> EncoderFinish:
+        """Pad an optional partial frame and drain the codec, closing the encoder."""
+        return await self._inner.finish(pcm or [])
 
 
 __all__ = [
@@ -288,4 +318,5 @@ __all__ = [
     "Producer",
     "Read",
     "SampleFormat",
+    "Unknown",
 ]

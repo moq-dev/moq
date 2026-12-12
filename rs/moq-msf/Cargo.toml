@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.5.1"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -18,7 +18,7 @@ serde_json = { workspace = true }
 serde_with = { workspace = true }
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
+swole = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [[bench]]

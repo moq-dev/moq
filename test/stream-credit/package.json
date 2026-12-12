@@ -10,8 +10,7 @@
 	},
 	"devDependencies": {
 		"@types/bun": "^1.4.5",
-		"@typescript/lib-dom": "npm:@types/web@^0.0.358",
-		"typescript": "7.0.2",
-		"vite": "^8.3.8"
+		"typescript": "7.1.1-rc",
+		"vite": "^8.4.1"
 	}
 }

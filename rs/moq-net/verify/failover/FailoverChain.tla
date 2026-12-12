@@ -32,6 +32,23 @@
 (* subscription, or by fetching the rest from the serving route, which     *)
 (* asks its own upstream in turn.                                          *)
 (*                                                                         *)
+(* It also adds route health. A hop may stall (`Stall`): its session       *)
+(* stays up and its route routable, but nothing new crosses it toward the  *)
+(* downstream relay, so nothing fails and no front moves on its own. With  *)
+(* `Standby`, a relay reading a track over one route holds a metadata-only *)
+(* standby on another and moves the track there once a frame the standby   *)
+(* reported is still missing from the serving copy after the reader's      *)
+(* budget (`Lag`): the split a `Switch` makes, asking the new route from   *)
+(* the relay's first missing frame, never from what the standby reported.  *)
+(* The standby is a separate subscription and never payload demand, so it  *)
+(* is abstracted as `Lag`'s enabling condition: the route is routable, its *)
+(* hop not stalled, the track open, and the origin wrote a frame the       *)
+(* serving copy still waits for, as `owed_from` judges it. The budget is   *)
+(* abstract, so a lag may fire while that frame is merely in flight. The   *)
+(* route a lag leaves is demoted: a `Switch` returns to it only once the   *)
+(* route serving stops being routable, and a `Lag` only on its evidence.   *)
+(* A read whose every route crosses a stalled hop waits (`Stuck`).         *)
+(*                                                                         *)
 (* Scope: the origin O never fails, writes each group whole, and E never   *)
 (* dies, so the client always has its one hop; a dead relay never returns; *)
 (* every hop subscribes before the first group, and a copy's range is      *)
@@ -39,6 +56,8 @@
 (* groups its copy owes. A fetch reaches the serving route while that      *)
 (* route lives, and a relay whose track ended still moves to another route *)
 (* for the reads that hold it, forgetting the track only once none does.   *)
+(* A stall never clears, and the standby's report is what the origin       *)
+(* wrote, which over the chain without Mesh is what w's standby relays.    *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -48,7 +67,10 @@ CONSTANTS
     MaxDeaths,    \* relays among A and B that may die
     MaxSwitches,  \* route changes, per relay, away from a live route
     Mesh,         \* whether B may route through A
-    Leave         \* whether the client may unsubscribe
+    Leave,        \* whether the client may unsubscribe
+    MaxStalls,    \* hops from A or B whose payload may stall while their session stays up
+    Standby,      \* whether a relay holds a standby and moves a lagging track (`Lag`)
+    MaxMoves      \* lags, per relay, away from a route whose hop is not stalled (early)
 
 Groups == 0 .. G - 1
 Relays == {"E", "A", "B"}
@@ -76,10 +98,13 @@ VARIABLES
     deaths,  \* relays that died
     cp,      \* cp[e]: the copy at e[1] of the track e[2] serves, and e[2]'s reader for it
     front,   \* front[r]: the route r serves from, how its track ended, the route it
-             \* ended on, switches made
-    left     \* the client unsubscribed
+             \* ended on, switches made, lags made off a route that was not stalled
+    left,    \* the client unsubscribed
+    stalled, \* hops whose payload stalled: nothing new crosses them toward their downstream
+    demoted  \* demoted[r]: routes a lag at r left, which no move returns to while r's
+             \* serving route delivers
 
-vars == <<org, alive, deaths, cp, front, left>>
+vars == <<org, alive, deaths, cp, front, left, stalled, demoted>>
 
 (***************************************************************************)
 (* A copy, and the reader at its upstream that feeds it.                   *)
@@ -110,11 +135,26 @@ Gone ==
 
 Live(e) == cp[e].st = "live"
 Held(e) == cp[e].st # "none"
+\* Something new can cross the hop toward e[1]: its payload has not stalled.
+Flows(e) == e \notin stalled
 
 \* A group the reader still owes its copy: asked or fetched, and not handed out.
 Lacks(e, g) == Live(e) /\ g \in cp[e].ask \cup cp[e].fetch /\ cp[e].fr[g] = -1
 \* A group handed out and still short of its last frame.
 Short(e, g) == Live(e) /\ cp[e].fr[g] \in 0 .. F - 1 /\ g \notin cp[e].bad
+\* The copy at e still waits for a frame of g the origin wrote, as a standby
+\* judges it (`Consumer::owed_from`), after its subscription ended too: it holds
+\* g unfinished, even below its start (an older stream's group still draining),
+\* or it asks or fetched g and was never handed it (a serving copy asks every
+\* group from its start, so a group fetched outside that is below it, owed only
+\* while the fetch waits, `FillState::awaits`). A group aborted or closed at its
+\* stop is owed no more.
+OwedFrom(e, g) ==
+    /\ Live(e)
+    /\ cp[e].fr[g] >= 0 \/ g \in cp[e].ask \cup cp[e].fetch
+    /\ g \notin cp[e].bad
+    /\ ~(cp[e].fr[g] = cp[e].stop[g] /\ cp[e].stop[g] < F)
+    /\ org.fr[g] > cp[e].fr[g]
 
 \* The copies a relay's readers read: the origin's own track, or every copy the
 \* relay still holds (the serving one and the replaced ones it keeps).
@@ -304,8 +344,10 @@ Init ==
                 IF e \in {CE, <<"E", "A">>, <<"A", "O">>} THEN Fresh(Groups) ELSE Gone]
     /\ front = [r \in Relays |->
                     [cur |-> IF r = "E" THEN "A" ELSE "O", end |-> "open", last |-> None,
-                     sw |-> 0]]
+                     sw |-> 0, mv |-> 0]]
     /\ left = FALSE
+    /\ stalled = {}
+    /\ demoted = [r \in Relays |-> {}]
 
 \* The origin writes a group whole, in order. Frames split only at the hops.
 Write(g) ==
@@ -313,40 +355,45 @@ Write(g) ==
     /\ org.fr[g] < 0
     /\ IF g = 0 THEN TRUE ELSE org.fr[g - 1] >= 0
     /\ org' = [org EXCEPT !.fr[g] = F]
-    /\ UNCHANGED <<alive, deaths, cp, front, left>>
+    /\ UNCHANGED <<alive, deaths, cp, front, left, stalled, demoted>>
 
 \* The origin ends the track after its last frame.
 OriginEnd ==
     /\ ~org.fin
     /\ \A g \in Groups : org.fr[g] = F
     /\ org' = [org EXCEPT !.fin = TRUE]
-    /\ UNCHANGED <<alive, deaths, cp, front, left>>
+    /\ UNCHANGED <<alive, deaths, cp, front, left, stalled, demoted>>
 
 \* The reader at e[2] hands out a group from a copy that holds it, opening its
-\* stream to e[1] (`Reader::take`). A fetch is served after the end too.
+\* stream to e[1] (`Reader::take`). A fetch is served after the end too. Over a
+\* stalled hop nothing opens, so a fetch sent there is never answered.
 HandOut(e, g, s) ==
+    /\ Flows(e)
     /\ Lacks(e, g)
     /\ ~cp[e].fin \/ g \in cp[e].fetch
     /\ s \in Srcs(e[2])
     /\ SrcFr(e[2], s, g) >= 0
     /\ cp' = [cp EXCEPT ![e].fr[g] = cp[e].lent[g], ![e].src[g] = s]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
 \* The next frame of a group crosses the hop, up to where the subscription stops it; a
 \* fetch asks for the rest.
 Frame(e, g) ==
+    /\ Flows(e)
     /\ Short(e, g)
     /\ SrcFr(e[2], cp[e].src[g], g) > cp[e].fr[g]
     /\ g \in cp[e].fetch \/ cp[e].fr[g] < cp[e].stop[g]
     /\ cp' = [cp EXCEPT ![e].fr[g] = @ + 1]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
 \* A short group whose copy failed continues on any other copy holding it, and
 \* one whose copy stalls while a newer route serves continues on the serving
-\* copy, both at the same frame (`Recover::poll`).
+\* copy, both at the same frame (`Recover::poll`). Nothing continues across a
+\* stalled hop.
 Recover(e, g, s) ==
     LET u == e[2] IN
     /\ u # "O"
+    /\ Flows(e)
     /\ Short(e, g)
     /\ Exhausted(e, g)
     /\ front[u].end # "err"
@@ -355,7 +402,7 @@ Recover(e, g, s) ==
        \/ SrcStopped(u, cp[e].src[g], g)
        \/ cp[e].src[g] # front[u].cur /\ s = front[u].cur
     /\ cp' = [cp EXCEPT ![e].src[g] = s]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
 \* A relay asks upstream for a group a reader needs that no copy it holds has or
 \* may still land: a backfill for a widened or fetched range, sent where its reads
@@ -384,7 +431,7 @@ Ask(u, g) ==
               /\ ((cp[e0].fr[g] = -1 /\ g \notin cp[e0].ask) \/ (cp[e0].fr[g] = cp[e0].stop[g] /\ cp[e0].stop[g] < F))
         /\ Live(e0)
         /\ cp' = [cp EXCEPT ![e0].fetch = @ \cup {g}]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
 \* A short group nothing can continue fails (`Recover::poll` gives up): its
 \* source failed, no other copy holds it, and no fetch can reach the rest,
@@ -402,7 +449,7 @@ Abort(e, g) ==
        \/ front[u].end = "ok" /\ ~Live(Serving(u)) /\ \A w \in Up(u) : ~Shows(w)
        \/ cp[e].src[g] = front[u].cur /\ Live(Serving(u))
     /\ cp' = [cp EXCEPT ![e].bad = @ \cup {g}]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
 \* A relay with readers subscribes its serving route.
 Subscribe(u) ==
@@ -412,23 +459,50 @@ Subscribe(u) ==
     /\ Routable(front[u].cur)
     /\ ~Held(Serving(u))
     /\ cp' = [cp EXCEPT ![Serving(u)] = Fresh(Demand(u))]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
-\* The front moves to another route: forced off a dead one, or at will while
-\* the switches last (`Producer::splice`). A copy it still holds of that route
-\* is asked again from the boundary, as is one whose subscription ended under
-\* a cap short of the end (a new subscription, `Action::Query`); otherwise a
-\* new one is. Every other copy it holds is capped at the boundary at once, its group
-\* stopped where the new copy resumes it, so it sends nothing newer; while nothing is held nor handed out, they are dropped. A
-\* track that ended moves too, for the group reads and fetches still holding
-\* it (`Action::Reroute`): its readers stay on the copy it ended on, so a
-\* copy asked for them subscribes nothing, and one still held is left as is.
-Switch(u, w) ==
-    LET usable == Live(Serving(u)) /\ Routable(front[u].cur)
-        e1 == <<u, w>>
+\* The copies after u's front moves to w (`Action::Query`, `Action::Splice`). A
+\* copy it still holds of that route is asked again from the boundary, as is one
+\* whose subscription ended under a cap short of the end (a new subscription);
+\* otherwise a new one is. Every other copy it holds is capped at the boundary
+\* at once, its group stopped where the new copy resumes it, so it sends nothing
+\* newer; while nothing is held nor handed out, they are dropped. A track that
+\* ended moves too, for the group reads and fetches still holding it
+\* (`Action::Reroute`): its readers stay on the copy it ended on, so a copy
+\* asked for them subscribes nothing, and one still held is left as is.
+Moved(u, w) ==
+    LET e1 == <<u, w>>
         open == front[u].end = "open"
         cap == CapAt(u)
         stop == StopAt(u)
+    IN
+    [e \in Edges |->
+        IF e = e1 THEN
+            IF Live(e1) /\ ~cp[e1].fin /\ open
+                THEN Lend(u, Unstopped([cp[e1] EXCEPT !.ask = Demand(u)]))
+            ELSE IF Live(e1) /\ ~Whole(e1) /\ open
+                THEN Lend(u, Unstopped([cp[e1] EXCEPT !.ask = Demand(u), !.fin = FALSE]))
+            ELSE IF Live(e1) THEN Unstopped(cp[e1])
+            ELSE IF open THEN Lend(u, Fresh(Demand(u)))
+            ELSE Fresh({})
+        ELSE IF open /\ e[1] = u /\ Live(e) /\ ~cp[e].fin
+            THEN IF cap < 0 /\ HeldAt(u) = {} THEN Gone
+                 ELSE Stopped([cp[e] EXCEPT !.ask = {g \in @ : g <= cap}], stop)
+        ELSE cp[e]]
+
+\* A switch takes u's track back to a route a lag demoted only once the route
+\* serving stops being routable (`Front::lagged`'s demotion, per track). A lag
+\* needs no such leave: its evidence shows the serving route behind, and refusing
+\* it strands the track on a route that stalled after the lag, beside a working
+\* demoted one.
+Returns(u, w) == w \in demoted[u] => ~Routable(front[u].cur)
+
+\* The front moves to another route: forced off a dead one, or at will while
+\* the switches last (`Producer::splice`), never back to a demoted route while
+\* the one serving still delivers. A demoted route it does return to is
+\* demoted no longer.
+Switch(u, w) ==
+    LET usable == Live(Serving(u)) /\ Routable(front[u].cur)
     IN
     /\ u \in Relays
     /\ front[u].end # "err"
@@ -436,21 +510,41 @@ Switch(u, w) ==
     /\ w \in Up(u) /\ w # front[u].cur
     /\ Routable(w)
     /\ usable => front[u].sw < MaxSwitches
+    /\ Returns(u, w)
     /\ front' = [front EXCEPT ![u].cur = w, ![u].sw = @ + (IF usable THEN 1 ELSE 0)]
-    /\ cp' = [e \in Edges |->
-                IF e = e1 THEN
-                    IF Live(e1) /\ ~cp[e1].fin /\ open
-                        THEN Lend(u, Unstopped([cp[e1] EXCEPT !.ask = Demand(u)]))
-                    ELSE IF Live(e1) /\ ~Whole(e1) /\ open
-                        THEN Lend(u, Unstopped([cp[e1] EXCEPT !.ask = Demand(u), !.fin = FALSE]))
-                    ELSE IF Live(e1) THEN Unstopped(cp[e1])
-                    ELSE IF open THEN Lend(u, Fresh(Demand(u)))
-                    ELSE Fresh({})
-                ELSE IF open /\ e[1] = u /\ Live(e) /\ ~cp[e].fin
-                    THEN IF cap < 0 /\ HeldAt(u) = {} THEN Gone
-                         ELSE Stopped([cp[e] EXCEPT !.ask = {g \in @ : g <= cap}], stop)
-                ELSE cp[e]]
-    /\ UNCHANGED <<org, alive, deaths, left>>
+    /\ cp' = Moved(u, w)
+    /\ demoted' = [demoted EXCEPT ![u] = @ \ {w}]
+    /\ UNCHANGED <<org, alive, deaths, left, stalled>>
+
+\* The standby on w reported a frame the origin wrote that the serving copy
+\* still waits for, and the reader's budget ran out (`Standby::poll` reporting
+\* `Verdict::Lagged`), so the front moves the open track to w
+\* (`Front::lagged`): the split a `Switch` makes, asking w from the boundary
+\* whatever the standby reported, and demoting the route it left. The evidence
+\* is the serving copy's own (`OwedFrom`), and a track that ended has no
+\* standby (`Front::standby_route`). The standby rides its own subscription,
+\* so a stalled hop to w reports nothing, and it is never payload demand at w:
+\* w's copy subscribes only once the move asks it. The budget is abstract, so
+\* a lag may fire while the frame is still in flight; such a lag, off a route
+\* whose hop did not stall, counts against `MaxMoves`. A lag may return to a
+\* demoted route, which is then demoted no longer (`Returns`).
+Lag(u, w) ==
+    LET s == Serving(u)
+        early == Flows(s)
+    IN
+    /\ Standby
+    /\ u \in Relays
+    /\ front[u].end = "open"
+    /\ Wanted(u)
+    /\ w \in Up(u) /\ w # front[u].cur
+    /\ Routable(w)
+    /\ Flows(<<u, w>>)
+    /\ \E g \in Groups : OwedFrom(s, g)
+    /\ early => front[u].mv < MaxMoves
+    /\ front' = [front EXCEPT ![u].cur = w, ![u].mv = @ + (IF early THEN 1 ELSE 0)]
+    /\ cp' = Moved(u, w)
+    /\ demoted' = [demoted EXCEPT ![u] = (@ \ {w}) \cup {front[u].cur}]
+    /\ UNCHANGED <<org, alive, deaths, left, stalled>>
 
 \* The serving copy completed: the front ends the track (`Action::Finish`).
 FrontFinish(u) ==
@@ -459,7 +553,7 @@ FrontFinish(u) ==
     /\ Live(Serving(u))
     /\ Whole(Serving(u))
     /\ front' = [front EXCEPT ![u].end = "ok", ![u].last = front[u].cur]
-    /\ UNCHANGED <<org, alive, deaths, cp, left>>
+    /\ UNCHANGED <<org, alive, deaths, cp, left, stalled, demoted>>
 
 \* No route is left, not even one still shown: the front fails the track, and every
 \* reader with it.
@@ -471,7 +565,7 @@ FrontFail(u) ==
     /\ front' = [front EXCEPT ![u].end = "err"]
     /\ cp' = [e \in Edges |->
                 IF e[2] = u /\ Live(e) THEN [cp[e] EXCEPT !.st = "failed"] ELSE cp[e]]
-    /\ UNCHANGED <<org, alive, deaths, left>>
+    /\ UNCHANGED <<org, alive, deaths, left, stalled, demoted>>
 
 \* A reader ends its subscription cleanly: its track ended at the origin or
 \* the relay's front finished, and it handed out all it can.
@@ -482,7 +576,7 @@ EndOk(e) ==
     /\ IF u = "O" THEN org.fin ELSE front[u].end = "ok"
     /\ Drained(e)
     /\ cp' = [cp EXCEPT ![e].fin = TRUE]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
 \* A relay lets go of a replaced copy nothing needs: no short group reads from
 \* it or could continue on it, and it holds or may land no group a reader
@@ -499,11 +593,11 @@ LetGo(u, s) ==
         /\ Short(e, g) => cp[e].src[g] # s /\ cp[e1].fr[g] < 0 /\ ~MayLand(u, g)
         /\ Lacks(e, g) => cp[e1].fr[g] < 0 /\ ~(Live(e1) /\ g \in cp[e1].ask)
     /\ cp' = [cp EXCEPT ![e1] = Gone]
-    /\ UNCHANGED <<org, alive, deaths, front, left>>
+    /\ UNCHANGED <<org, alive, deaths, front, left, stalled, demoted>>
 
 \* A relay nobody reads parks its track, letting go of every copy (`park`). A
-\* track that ended is forgotten, so the next reader gets a fresh front: the
-\* cache is only an optimization, so the model keeps none.
+\* track that ended is forgotten, so the next reader gets a fresh front, with
+\* no route demoted: the cache is only an optimization, so the model keeps none.
 Park(u) ==
     /\ u \in Relays
     /\ ~Wanted(u)
@@ -511,7 +605,8 @@ Park(u) ==
     /\ cp' = [e \in Edges |-> IF e[1] = u THEN Gone ELSE cp[e]]
     /\ front' = [front EXCEPT ![u].end = IF @ = "ok" THEN "open" ELSE @,
                               ![u].last = None]
-    /\ UNCHANGED <<org, alive, deaths, left>>
+    /\ demoted' = [demoted EXCEPT ![u] = IF front[u].end = "ok" THEN {} ELSE @]
+    /\ UNCHANGED <<org, alive, deaths, left, stalled>>
 
 \* The linger runs out on a relay whose track ended and that nothing reads any
 \* more (`Action::Forget`): it is forgotten, so the next reader gets a fresh front.
@@ -523,7 +618,8 @@ Forget(u) ==
     /\ ~\E e \in Downs(u) : Reads(e)
     /\ front' = [front EXCEPT ![u].end = "open", ![u].last = None]
     /\ cp' = [e \in Edges |-> IF e[1] = u THEN Gone ELSE cp[e]]
-    /\ UNCHANGED <<org, alive, deaths, left>>
+    /\ demoted' = [demoted EXCEPT ![u] = {}]
+    /\ UNCHANGED <<org, alive, deaths, left, stalled>>
 
 \* A relay dies: copies downstream of it fail, and its own vanish. Its route still
 \* shows until `Withdraw`.
@@ -537,13 +633,25 @@ Die(r) ==
                 IF e[1] = r THEN Gone
                 ELSE IF e[2] = r /\ Live(e) THEN [cp[e] EXCEPT !.st = "failed"]
                 ELSE cp[e]]
-    /\ UNCHANGED <<org, front, left>>
+    /\ UNCHANGED <<org, front, left, stalled, demoted>>
+
+\* A hop's payload stalls while its session stays up, as `route_health.rs`
+\* stalls it: nothing new crosses toward its downstream relay, a fetch sent
+\* over it goes unanswered, and nothing fails, so its route stays routable and
+\* its subscription still ends (control flows). It never clears.
+Stall(e) ==
+    /\ e[2] \in Mortal
+    /\ alive[e[2]] = "up"
+    /\ Flows(e)
+    /\ Cardinality(stalled) < MaxStalls
+    /\ stalled' = stalled \cup {e}
+    /\ UNCHANGED <<org, alive, deaths, cp, front, left, demoted>>
 
 \* A dead relay's route leaves the table.
 Withdraw(r) ==
     /\ alive[r] = "shown"
     /\ alive' = [alive EXCEPT ![r] = "down"]
-    /\ UNCHANGED <<org, deaths, cp, front, left>>
+    /\ UNCHANGED <<org, deaths, cp, front, left, stalled, demoted>>
 
 \* The client unsubscribes.
 Unsubscribe ==
@@ -551,7 +659,7 @@ Unsubscribe ==
     /\ ~left
     /\ left' = TRUE
     /\ cp' = [cp EXCEPT ![CE] = Gone]
-    /\ UNCHANGED <<org, alive, deaths, front>>
+    /\ UNCHANGED <<org, alive, deaths, front, stalled, demoted>>
 
 \* The read is over, or the client left and every relay let go.
 Finished ==
@@ -560,8 +668,16 @@ Finished ==
           \/ Whole(CE) /\ \A g \in Groups : cp[CE].fr[g] >= 0
     \/ left /\ \A e \in Edges : ~Held(e)
 
+\* Every route of E's still in the table crosses a stalled hop, so the read waits
+\* with nothing failed, as a front holds its track while a route shows: a fault
+\* on every route, which no standby recovers.
+Stuck ==
+    /\ ~left
+    /\ \E w \in Up("E") : Shows(w)
+    /\ \A w \in Up("E") : Shows(w) => ~Flows(<<"E", w>>)
+
 Done ==
-    /\ Finished
+    /\ Finished \/ Stuck
     /\ UNCHANGED vars
 
 Next ==
@@ -572,9 +688,9 @@ Next ==
         \/ Frame(e, g) \/ Abort(e, g)
     \/ \E u \in Relays :
         \/ Subscribe(u) \/ FrontFinish(u) \/ FrontFail(u) \/ Park(u) \/ Forget(u)
-        \/ \E w \in Up(u) : Switch(u, w) \/ LetGo(u, w)
+        \/ \E w \in Up(u) : Switch(u, w) \/ Lag(u, w) \/ LetGo(u, w)
         \/ \E g \in Groups : Ask(u, g)
-    \/ \E e \in Edges : EndOk(e)
+    \/ \E e \in Edges : EndOk(e) \/ Stall(e)
     \/ \E r \in Mortal : Die(r) \/ Withdraw(r)
     \/ Unsubscribe
     \/ Done
@@ -600,6 +716,9 @@ SettledIsWhole ==
     (Finished /\ ~left /\ cp[CE].st = "live" /\ \E w \in Up("E") : Shows(w)) =>
         \A g \in Groups : cp[CE].fr[g] = F
 
+\* A relay never serves from a route it demoted.
+NoReturn == \A r \in Relays : front[r].cur \notin demoted[r]
+
 TypeOK ==
     /\ \A e \in Edges :
         /\ cp[e].st \in {"none", "live", "failed"}
@@ -608,5 +727,7 @@ TypeOK ==
             cp[e].fr[g] \in -1 .. F /\ cp[e].lent[g] \in 0 .. F /\ cp[e].stop[g] \in 1 .. F
     /\ \A r \in Relays : front[r].end \in {"open", "ok", "err"}
     /\ \A r \in Relays : alive[r] \in {"up", "shown", "down"}
+    /\ stalled \subseteq Edges
+    /\ \A r \in Relays : demoted[r] \subseteq Up(r)
 
 =============================================================================

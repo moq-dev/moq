@@ -68,14 +68,12 @@ fn write_flat_out(send: &mut send::Stream<'_>) {
 
 /// Read everything that arrived on `stream`, returning how many bytes
 fn read_all(mut recv: recv::Stream<'_>) -> u64 {
-	let Ok(mut chunks) = recv.read() else {
-		return 0;
-	};
+	let mut chunks = recv.test_reader();
 	let mut read = 0;
 	while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-		read += chunk.bytes.len() as u64;
+		read += chunk.len() as u64;
 	}
-	chunks.finalize();
+
 	read
 }
 
@@ -160,6 +158,37 @@ fn a_datagram_flood_is_held_to_the_cap() {
 		"received {received} past the cap"
 	);
 	assert!(received >= RATE * duration.as_secs() * 9 / 10, "received {received}");
+}
+
+/// A DATAGRAM frame from a peer this end never offered to take them from breaks the protocol
+/// (RFC 9221 section 3), even once the receive rate cap is spent: the cap does not drop it as if
+/// lost first.
+#[test]
+fn an_unoffered_datagram_past_the_cap_is_refused() {
+	let mut server = server_config();
+	server.transport.datagram.receive_buffer = None;
+	let mut pair = Pair::new(Default::default(), server);
+	pair.latency = LATENCY;
+	let (client_ch, server_ch) = pair.connect();
+	// A burst smaller than the datagram, so the cap would refuse it
+	let rate = DATAGRAM as u64 / 2;
+	pair.server_conn_mut(server_ch).set_limits(cap_receive(rate)).unwrap();
+
+	let mut frame: Vec<u8> = vec![0x31];
+	crate::coding::BufMutExt::write_var(&mut frame, DATAGRAM as u64);
+	frame.extend_from_slice(&[0; DATAGRAM]);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+
+	// A transport error compares by its code
+	assert_eq!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(&ConnectionError::TransportError(TransportError::PROTOCOL_VIOLATION(
+			"unexpected DATAGRAM frame"
+		)))
+	);
 }
 
 /// Stream data and datagrams under the cap together lose nothing, though unspent stream

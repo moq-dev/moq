@@ -3,7 +3,8 @@
 //!
 //! The input's first byte picks the version, from those of the target's protocol a relay
 //! accepts. The rest is a script of [`Action`]s the peer plays over the in-memory transport,
-//! on the simulated clock with a fixed seed, so a failing input replays exactly.
+//! on the simulated clock with a fixed seed, so a failing input replays the same
+//! simulated choices (std hash order may still differ between processes).
 //!
 //! The relay is one origin serving three sessions: the peer, a bystander publishing a
 //! broadcast, and a bystander subscribing to it. Beyond "does not panic", each run asserts:
@@ -142,12 +143,11 @@ fn session(lite: bool, data: &[u8]) -> bool {
 
 /// The transport between a relay and one of its peers at `version`.
 fn transport(version: Version) -> memory::Config {
-	memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		max_concurrent_uni_streams: Some(STREAMS),
-		max_concurrent_bi_streams: Some(STREAMS),
-		..Default::default()
-	}
+	let mut config = memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	config.max_concurrent_uni_streams = Some(STREAMS);
+	config.max_concurrent_bi_streams = Some(STREAMS);
+	config
 }
 
 /// One thing the peer does.
@@ -1072,14 +1072,4 @@ impl poll::RecvStream for Recorded<memory::RecvStream> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A run is decided by its input alone, so a transcript recorded twice is the same bytes,
-	/// and a failing input replays exactly.
-	#[test]
-	fn recording_replays() {
-		let record = || seeds().into_iter().map(|seed| seed.data).collect::<Vec<_>>();
-		assert_eq!(record(), record());
-	}
-}
+mod tests;

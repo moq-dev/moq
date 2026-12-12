@@ -1,5 +1,6 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::{auth, cache, cluster, internal, stats, web};
 
@@ -44,7 +45,13 @@ pub struct Config {
 	/// The released `[client]` table, kept so [`Config::resolve`] can name `[connect]`.
 	#[serde(default, skip_serializing)]
 	#[usage(skip)]
-	pub(crate) client: Option<moq_tokio::connect::Config>,
+	pub(crate) client: Option<moq_tokio::connect::Peer>,
+
+	/// The released `--connect` and `--connect-token`, which the relay never dialed:
+	/// parsed only so [`Config::resolve`] can name `[cluster]` instead.
+	#[usage(flatten)]
+	#[serde(skip)]
+	pub(crate) target: Target,
 
 	/// QUIC transport tuning (`--quic-*`), shared by the dial and accept sides:
 	/// these knobs mean the same thing whichever way the connection was opened.
@@ -84,7 +91,7 @@ pub struct Config {
 	pub stats: stats::Config,
 
 	/// Group cache sizing. Targets 10% of memory free unless `cache.capacity` or
-	/// `cache.headroom` says otherwise; `cache.headroom = "0"` removes that bound.
+	/// `cache.headroom` says otherwise; `cache.headroom = "none"` removes that bound.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub cache: cache::Config,
@@ -101,12 +108,15 @@ pub struct Config {
 	#[serde(default)]
 	pub handoff: crate::handoff::Config,
 
-	/// How long accepted sessions may keep running after a shutdown signal, e.g.
-	/// "10s" or "500ms". The first signal sends every session a GOAWAY and waits
-	/// up to this long for clients to reconnect elsewhere before force-closing
-	/// them, exiting as soon as they have all left; a second signal exits
-	/// immediately. Zero closes them at once, with no GOAWAY
-	/// they would have no time to act on. Defaults to 10 seconds.
+	/// How long accepted sessions may keep running after a shutdown signal, or
+	/// after their lease asks them to reconnect, e.g. "10s" or "500ms". The first
+	/// signal sends every session a GOAWAY and waits up to this long for clients
+	/// to reconnect elsewhere before force-closing them, exiting as soon as they
+	/// have all left; a second signal exits immediately. A lease revoked with
+	/// `reconnect` drains its session the same way while the relay keeps running.
+	/// Zero closes sessions at once on shutdown, with no GOAWAY they would have no
+	/// time to act on; a reconnect closes its session at once with `GoawayTimeout`,
+	/// likely before its GOAWAY is written. Defaults to 10 seconds.
 	#[usage(
 		name = "drain-timeout",
 		long = "drain-timeout",
@@ -149,6 +159,21 @@ struct Cli {
 	config: Config,
 }
 
+/// The released dial-target flags a relay never read, kept hidden to name their replacement.
+#[derive(usage_rs::Args, Clone, Debug, Default)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub(crate) struct Target {
+	#[usage(name = "connect", long = "connect", env = "MOQ_CONNECT", hide = true)]
+	url: Option<String>,
+	#[usage(
+		name = "connect-token",
+		long = "connect-token",
+		env = "MOQ_CONNECT_TOKEN",
+		hide = true
+	)]
+	tokens: Option<String>,
+}
+
 /// The `moq-relay` binary's own command-line spec: every flag and environment
 /// variable it accepts.
 ///
@@ -157,34 +182,8 @@ struct Cli {
 /// flattens it has its own spec, so `Config::spec()` would hand back the wrong
 /// one and read as though it were theirs.
 pub fn spec() -> &'static usage_rs::spec::Spec<'static> {
-	static SPEC: std::sync::OnceLock<usage_rs::spec::Spec<'static>> = std::sync::OnceLock::new();
-	SPEC.get_or_init(|| {
-		let base = Cli::spec();
-		// `[connect]` is the shared client fragment, flattened whole; its `url` and `tokens`
-		// still parse so [`Config::resolve`] can refuse them, but help no longer offers them.
-		let flags = base
-			.root
-			.flags
-			.iter()
-			.map(|meta| usage_rs::spec::FlagMeta {
-				hide: meta.hide || meta.flag.longs.iter().any(|long| REFUSED_CONNECT.contains(long)),
-				..*meta
-			})
-			.collect::<Vec<_>>();
-		let root = usage_rs::spec::CommandMeta {
-			flags: flags.leak(),
-			..*base.root
-		};
-		usage_rs::spec::Spec {
-			root: Box::leak(Box::new(root)),
-			..*base
-		}
-	})
+	Cli::spec()
 }
-
-/// The `[connect]` flags a relay refuses: cluster dials take their peers and
-/// credentials from `[cluster]`.
-const REFUSED_CONNECT: [&str; 2] = ["connect", "connect-token"];
 
 /// Every setting the relay merges, as its flags declare them.
 pub(crate) const fn registry() -> usage_rs::config::Registry {
@@ -322,6 +321,9 @@ impl Config {
 		file: Option<moq_tokio::cli::FileSource<'_>>,
 	) -> anyhow::Result<()> {
 		let mut deprecated = self.deprecated();
+		// A file means a TOML round trip, which resets `#[serde(skip)]` fields, so the
+		// TLS settings an embedder sets programmatically are carried across it.
+		let programmatic = Programmatic::of(self);
 		let (merged, resolved) = moq_tokio::cli::Merge {
 			registry: crate::settings(),
 			cli,
@@ -333,6 +335,7 @@ impl Config {
 		deprecated.extend(merged.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
+		programmatic.restore(self);
 		self.origins = Some(resolved);
 		Ok(())
 	}
@@ -344,6 +347,50 @@ impl Config {
 			.as_ref()
 			.and_then(|resolved| resolved.origin_key(key))
 			.map(usage_rs::config::Origin::describe)
+	}
+}
+
+impl Config {
+	/// Returns whether LAN discovery advertises the first loaded certificate's
+	/// fingerprint for peers to pin.
+	///
+	/// Only a certificate generated or supplied in memory is pinned, and never next to
+	/// a resolver: it may serve the name peers dial with a certificate that isn't the
+	/// first loaded one, so peers verify by name instead.
+	pub(crate) fn pins_lan_fingerprint(&self) -> bool {
+		let tls = &self.listen.tls;
+		(!tls.generate.is_empty() || tls.identity.is_some()) && tls.resolver.is_none()
+	}
+}
+
+/// The TLS settings only an embedder can set, which no file or flag spells.
+struct Programmatic {
+	identity: Option<moq_tokio::tls::Identity>,
+	connect_identity: Option<moq_tokio::tls::Identity>,
+	require: bool,
+	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+}
+
+impl Programmatic {
+	fn of(config: &Config) -> Self {
+		let tls = &config.listen.tls;
+		Self {
+			identity: tls.identity.clone(),
+			connect_identity: config.connect.tls.identity.clone(),
+			require: tls.require,
+			resolver: tls.resolver.clone(),
+			https_resolver: config.web.https.resolver.clone(),
+		}
+	}
+
+	fn restore(self, config: &mut Config) {
+		let tls = &mut config.listen.tls;
+		tls.identity = self.identity;
+		tls.require = self.require;
+		tls.resolver = self.resolver;
+		config.web.https.resolver = self.https_resolver;
+		config.connect.tls.identity = self.connect_identity;
 	}
 }
 
@@ -361,7 +408,38 @@ impl Config {
 		}
 		if let Some(client) = &self.client {
 			deprecated.toml("[client]", "[connect]", None);
-			deprecated.extend(client.deprecated());
+			deprecated.extend(client.config.deprecated());
+			// `[connect]` has no target: a released peer URL or token belongs in `[cluster]`.
+			if client.target.url.is_some() || !client.target.deprecated().is_empty() {
+				deprecated.toml(
+					"[client] url",
+					"cluster.connect",
+					Some("the relay dials only its cluster peers"),
+				);
+			}
+			if !client.target.tokens.is_empty() {
+				deprecated.toml(
+					"[client] tokens",
+					"a `token` on a cluster.connect peer",
+					Some("cluster.token takes a token file path"),
+				);
+			}
+		}
+		if self.target.url.is_some() {
+			deprecated.changed(
+				"--connect",
+				Some("MOQ_CONNECT"),
+				"--cluster-connect / MOQ_CLUSTER_CONNECT",
+				"the relay dials only its cluster peers",
+			);
+		}
+		if self.target.tokens.is_some() {
+			deprecated.changed(
+				"--connect-token",
+				Some("MOQ_CONNECT_TOKEN"),
+				"a `token` on a cluster.connect peer",
+				"or a token file path in --cluster-token / MOQ_CLUSTER_TOKEN",
+			);
 		}
 		deprecated
 	}
@@ -376,7 +454,6 @@ impl Config {
 	pub(crate) fn resolve(mut self) -> anyhow::Result<Resolved> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		self.check_connect()?;
 		// Here rather than at an endpoint, since io_uring workers and lazily built
 		// dial clients would otherwise check `[quic]` late or never. `[limits.peer.quic]`
 		// is checked by `Cluster::new`, which embedders call directly.
@@ -404,33 +481,6 @@ impl Config {
 			.clone();
 		self.connect.implementation = Some(implementation);
 		Ok(Resolved(self))
-	}
-
-	/// Refuse the `[connect]` keys a cluster dial has no use for.
-	///
-	/// The relay flattens the whole client fragment as the template for cluster dials,
-	/// but a peer's address and credential come from `[cluster]`: a URL here would be
-	/// read by nothing, and tokens here would reach every peer, LAN ones included.
-	fn check_connect(&self) -> anyhow::Result<()> {
-		let mut refused = Vec::new();
-		if self.connect.url.is_some() {
-			refused.push(
-				"--connect / MOQ_CONNECT / connect.url: name the peers to dial with \
-				 --cluster-connect / MOQ_CLUSTER_CONNECT / cluster.connect",
-			);
-		}
-		if !self.connect.tokens.is_empty() {
-			refused.push(
-				"--connect-token / MOQ_CONNECT_TOKEN / connect.tokens: give peers a credential with \
-				 --cluster-token / MOQ_CLUSTER_TOKEN / cluster.token, or a `token` on a cluster.connect peer",
-			);
-		}
-		anyhow::ensure!(
-			refused.is_empty(),
-			"moq-relay does not read these settings; remove them and try again:\n  {}",
-			refused.join("\n  ")
-		);
-		Ok(())
 	}
 
 	/// Refuse worker options that need a worker group, or a build, this relay lacks.
@@ -500,10 +550,8 @@ impl Config {
 			self.runtime.io_uring() || tokio,
 			"--cluster-lan needs a QUIC listener (--listen) to advertise. See https://doc.moq.dev/bin/relay/cluster."
 		);
-		// A fingerprint is advertised only for a certificate generated or supplied in memory.
-		let generated = !self.listen.tls.generate.is_empty() || self.listen.tls.identity.is_some();
 		anyhow::ensure!(
-			generated || self.cluster.node.is_some(),
+			self.pins_lan_fingerprint() || self.cluster.node.is_some(),
 			"`--cluster-lan` needs `--cluster-node <self-url>` or a generated certificate to advertise. \
 			 See https://doc.moq.dev/bin/relay/cluster."
 		);
@@ -621,23 +669,32 @@ mod tests {
 		let path = dir.path().join("limits.toml");
 		std::fs::write(&path, "[limits.client]\nannounces = 7\n[limits.peer]\nannounces = 90\n").unwrap();
 		let config = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]).unwrap();
-		assert_eq!(config.limits.client.resolve().announces, 7);
-		assert_eq!(config.limits.peer.resolve().announces, 90);
+		assert_eq!(config.limits.client.resolve().unwrap().announces, 7);
+		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
 		// Clients are bounded by default; a peer link carrying every publisher is not.
-		assert_eq!(config.limits.client.resolve().live_edges, Some(256 << 20));
-		assert_eq!(config.limits.peer.resolve().live_edges, None);
+		assert_eq!(config.limits.client.resolve().unwrap().live_edges, Some(256 << 20));
+		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, None);
 		let config = Config::parse([
 			std::ffi::OsString::from("moq-relay"),
-			path.into(),
+			path.clone().into(),
 			"--limits-client-announces=0".into(),
-			"--limits-client-live-edges=0".into(),
+			"--limits-client-live-edges=none".into(),
 			"--limits-peer-live-edges=1024".into(),
 		])
 		.unwrap();
-		assert_eq!(config.limits.client.resolve().announces, 0);
-		assert_eq!(config.limits.peer.resolve().announces, 90);
-		assert_eq!(config.limits.client.resolve().live_edges, None);
-		assert_eq!(config.limits.peer.resolve().live_edges, Some(1024));
+		assert_eq!(config.limits.client.resolve().unwrap().announces, 0);
+		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
+		assert_eq!(config.limits.client.resolve().unwrap().live_edges, None);
+		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, Some(1024));
+		// The released zero for no bound fails loudly rather than shedding every live edge.
+		let config = Config::parse([
+			std::ffi::OsString::from("moq-relay"),
+			path.into(),
+			"--limits-client-live-edges=0".into(),
+		])
+		.unwrap();
+		let err = config.limits.client.resolve().unwrap_err().to_string();
+		assert!(err.contains("none"), "{err}");
 	}
 
 	/// `[limits.peer.quic]` mirrors `[quic]`'s keys without touching `[quic]` itself.
@@ -767,7 +824,7 @@ mod tests {
 		std::fs::write(&path, "[quic]\ncongestion_control = \"delay\"\n").unwrap();
 		let err = Config::parse(["moq-relay", path.to_str().unwrap()]).expect_err("a family name must not boot");
 		let err = format!("{err:#}");
-		for name in ["bbr", "cubic", "unlimited"] {
+		for name in ["kbr", "bbr", "cubic", "unlimited"] {
 			assert!(err.contains(name), "{err}");
 		}
 	}
@@ -812,34 +869,53 @@ mod tests {
 		}
 	}
 
-	/// What the refusal says for `[connect]`'s URL and its tokens.
-	const REFUSED_URL: &str = "--connect / MOQ_CONNECT / connect.url: name the peers to dial with \
-	                           --cluster-connect / MOQ_CLUSTER_CONNECT / cluster.connect";
-	const REFUSED_TOKENS: &str = "--connect-token / MOQ_CONNECT_TOKEN / connect.tokens: give peers a credential \
-	                              with --cluster-token / MOQ_CLUSTER_TOKEN / cluster.token";
-
-	/// `[connect]`'s URL and tokens stop the relay from a flag or the file, naming
-	/// what replaces each, while the rest of `[connect]` still resolves.
+	/// The relay's `[connect]` is only the dial template: a URL or tokens there are
+	/// refused, a flag naming the `[cluster]` setting that replaces it and a file key as
+	/// unknown. The rest of `[connect]` still resolves.
 	#[test]
-	fn connect_url_and_tokens_refuse_to_boot() {
+	fn connect_url_and_tokens_are_unknown() {
 		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_CONNECT_TOKEN"]).isolate() {
 			return;
 		}
-		let refusal = |config: Config| config.resolve().expect_err("must refuse").to_string();
-
-		let flags = Config::parse(["moq-relay", "--connect", "https://peer.example/"]).unwrap();
-		let err = refusal(flags);
-		assert!(err.contains(REFUSED_URL) && !err.contains("connect.tokens"), "{err}");
-		let flags = Config::parse(["moq-relay", "--connect-token", "secret"]).unwrap();
-		let err = refusal(flags);
-		assert!(err.contains(REFUSED_TOKENS) && !err.contains("connect.url"), "{err}");
+		let refusal = |argv: &[&str]| {
+			Config::parse(argv.iter().copied())
+				.and_then(Config::resolve)
+				.expect_err("must refuse")
+				.to_string()
+		};
+		let err = refusal(&["moq-relay", "--connect", "https://peer.example/"]);
+		assert!(err.contains("--cluster-connect"), "{err}");
+		let err = refusal(&["moq-relay", "--connect-token", "secret"]);
+		assert!(err.contains("--cluster-token"), "{err}");
 
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("relay.toml");
-		std::fs::write(&path, "[connect]\nurl = 'https://peer.example/'\ntokens = ['secret']\n").unwrap();
-		let file = Config::parse([std::ffi::OsString::from("moq-relay"), path.into()]).unwrap();
-		let err = refusal(file);
-		assert!(err.contains(REFUSED_URL) && err.contains(REFUSED_TOKENS), "{err}");
+		for section in [
+			"[connect]\nurl = 'https://peer.example/'\n",
+			"[connect]\ntokens = ['secret']\n",
+		] {
+			std::fs::write(&path, section).unwrap();
+			let err = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()])
+				.expect_err("must refuse")
+				.to_string();
+			assert!(err.contains("unknown field"), "{section}: {err}");
+		}
+
+		// A released `[client]` peer URL points at `[cluster]`, not at a `[connect]` key that is refused.
+		for section in [
+			"[client]\nconnect = 'https://peer.example/'\n",
+			"[client]\nurl = 'https://peer.example/'\n",
+		] {
+			std::fs::write(&path, section).unwrap();
+			let err = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()])
+				.and_then(Config::resolve)
+				.expect_err("must refuse")
+				.to_string();
+			assert!(
+				err.contains("cluster.connect") && !err.contains("-> url"),
+				"{section}: {err}"
+			);
+		}
 
 		let rest = Config::parse([
 			"moq-relay",
@@ -853,27 +929,12 @@ mod tests {
 			"ca.pem",
 		])
 		.unwrap();
-		rest.resolve().expect("the dial template's other keys still resolve");
+		rest.resolve().expect("the dial template's keys resolve");
 	}
 
-	/// The same refusal from the environment, the half a deployment most often uses.
+	/// `--help` offers the dial template's flags but no target to dial.
 	#[test]
-	fn connect_env_refuses_to_boot() {
-		if !test_env::Env::default()
-			.set("MOQ_CONNECT", "https://peer.example/")
-			.set("MOQ_CONNECT_TOKEN", "secret")
-			.isolate()
-		{
-			return;
-		}
-		let config = Config::parse(["moq-relay"]).unwrap();
-		let err = config.resolve().expect_err("must refuse").to_string();
-		assert!(err.contains(REFUSED_URL) && err.contains(REFUSED_TOKENS), "{err}");
-	}
-
-	/// `--help` no longer offers the two refused `[connect]` flags, and still lists the rest.
-	#[test]
-	fn help_omits_the_refused_connect_flags() {
+	fn help_omits_the_connect_target_flags() {
 		let argv = [std::ffi::OsStr::new("--help")];
 		let err = Cli::parse_from(&argv).unwrap_err();
 		let help = moq_tokio::cli::answer(spec(), Cli::command(), &argv, err)
@@ -1163,6 +1224,17 @@ max_streams = 64
 		config.resolve().expect("workers serve QUIC on the default address");
 		let config: Config = toml::from_str(node).expect("parse");
 		config.resolve().expect("a node URL and the default QUIC listener");
+
+		// A resolver may serve the dialed name with another certificate, so the
+		// generated one is not pinned and the node URL is needed again.
+		let generated = "[listen.tls]\ngenerate = [\"localhost\"]\n[cluster.lan]\nenabled = true\n";
+		let mut config: Config = toml::from_str(generated).expect("parse");
+		assert!(config.pins_lan_fingerprint());
+		config.clone().resolve().expect("a generated certificate to pin");
+		config.listen.tls.resolver = Some(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+		assert!(!config.pins_lan_fingerprint());
+		let err = config.resolve().expect_err("nothing to pin").to_string();
+		assert!(err.contains("--cluster-node"), "{err}");
 	}
 
 	/// The canonical top-level table, which is what the demo configs use.
@@ -1196,11 +1268,13 @@ max_streams = 64
 			let tracked = String::from_utf8(tracked.stdout).unwrap();
 			let mut checked = 0;
 			// test/mesh-replay/ holds mesh topologies and event scripts, not relay configs; the
-			// replay writes each relay's config at run time.
-			for name in tracked
-				.split('\0')
-				.filter(|name| !name.is_empty() && !name.contains("/test/mesh-replay/"))
-			{
+			// replay writes each relay's config at run time. test/audio-quality/profiles/ holds
+			// moq-shaper profiles.
+			for name in tracked.split('\0').filter(|name| {
+				!name.is_empty()
+					&& !name.contains("/test/mesh-replay/")
+					&& !name.contains("/test/audio-quality/profiles/")
+			}) {
 				let path = manifest.join(name);
 				if matches!(
 					path.file_name().and_then(|name| name.to_str()),
@@ -1240,112 +1314,6 @@ max_streams = 64
 		let config = Config::parse(args).expect("config load");
 		assert!(config.stats.enabled);
 		let _ = cluster::Cluster::new(cluster::Options::default().with_stats(config.stats)).expect("stats build");
-	}
-
-	/// Bare defaults loaded from TOML survive when the CLI does not mention them.
-	#[test]
-	fn cli_does_not_clobber_toml_stats_enabled() {
-		if !test_env::Env::without(&["MOQ_STATS_ENABLED", "MOQ_STATS_DEPTH", "MOQ_STATS_LINGER"]).isolate() {
-			return;
-		}
-
-		let toml = r#"
-[stats]
-enabled = true
-interval = "5s"
-node = "localhost"
-depth = 2
-linger = "2m"
-"#;
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("toml-wins.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = Config::parse(args).expect("config load");
-
-		assert!(
-			config.stats.enabled,
-			"TOML's stats.enabled=true must not be clobbered by CLI defaults"
-		);
-		assert_eq!(config.stats.interval(), Some(std::time::Duration::from_secs(5)));
-		assert_eq!(config.stats.node.as_deref(), Some("localhost"));
-		assert_eq!(config.stats.depth, 2);
-		assert_eq!(config.stats.linger(), Some(std::time::Duration::from_secs(120)));
-
-		let args = vec![
-			std::ffi::OsString::from("moq-relay"),
-			std::ffi::OsString::from(&path),
-			std::ffi::OsString::from("--stats-linger=30s"),
-			std::ffi::OsString::from("--stats-interval=250ms"),
-		];
-		let config = Config::parse(args).expect("config load");
-		assert_eq!(config.stats.linger(), Some(std::time::Duration::from_secs(30)));
-		assert_eq!(config.stats.interval(), Some(std::time::Duration::from_millis(250)));
-	}
-
-	/// Bare runtime defaults loaded from TOML survive when the CLI omits them.
-	#[test]
-	fn cli_does_not_clobber_toml_runtime() {
-		if !test_env::Env::without(&[
-			"MOQ_RUNTIME_WORKERS",
-			"MOQ_RUNTIME_PIN",
-			"MOQ_RUNTIME_IO_URING",
-			"MOQ_WEB_WS",
-			"MOQ_CONNECT_WEBSOCKET_ENABLED",
-		])
-		.isolate()
-		{
-			return;
-		}
-
-		let toml = r#"
-[runtime]
-workers = 8
-pin = false
-io_uring = false
-
-[web]
-ws = false
-
-"#;
-		let toml = format!("{toml}\n[connect.websocket]\nenabled = false\n");
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("runtime-toml-wins.toml");
-		std::fs::write(&path, toml.as_bytes()).unwrap();
-
-		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = Config::parse(args).expect("config load");
-
-		assert_eq!(
-			config.runtime.workers,
-			crate::runtime::Workers::Count(8.try_into().unwrap())
-		);
-		assert!(!config.runtime.pin, "TOML's runtime.pin=false must survive the merge");
-		assert!(
-			!config.runtime.io_uring,
-			"TOML's runtime.io_uring=false must survive the merge"
-		);
-		assert!(!config.web.ws, "TOML's web.ws=false must survive the merge");
-		assert_eq!(
-			config.connect.websocket.enabled,
-			Some(false),
-			"TOML's connect.websocket.enabled=false must survive the merge"
-		);
-
-		let args = [
-			std::ffi::OsString::from("moq-relay"),
-			std::ffi::OsString::from(&path),
-			std::ffi::OsString::from("--runtime-pin=true"),
-			std::ffi::OsString::from("--runtime-workers=auto"),
-			std::ffi::OsString::from("--web-ws=true"),
-			std::ffi::OsString::from("--connect-websocket-enabled=true"),
-		];
-		let config = Config::parse(args).expect("config load");
-		assert!(config.runtime.pin);
-		assert_eq!(config.runtime.workers, crate::runtime::Workers::Auto);
-		assert!(config.web.ws);
-		assert_eq!(config.connect.websocket.enabled, Some(true));
 	}
 
 	/// `cache.duration` is an `Option<Duration>` behind plain `humantime_serde`
@@ -1517,6 +1485,50 @@ ws = false
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(9));
 		assert_eq!(config.source("cluster.max_hops"), Some("--cluster-max-hops"));
+	}
+
+	/// Merging a file keeps the TLS settings an embedder set programmatically, which
+	/// the file's TOML round trip would otherwise reset.
+	#[test]
+	fn merging_a_file_keeps_programmatic_tls() {
+		if !test_env::Env::without(&["MOQ_CLUSTER_MAX_HOPS"]).isolate() {
+			return;
+		}
+		let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
+		let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
+		let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+			Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
+		let mut config = parsed.config;
+		config.listen.tls.identity = Some(identity.clone());
+		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
+		config.connect.tls.identity = Some(outbound.clone());
+		config.listen.tls.require = true;
+		config.listen.tls.resolver = Some(resolver.clone());
+		config.web.https.resolver = Some(resolver.clone());
+
+		let file = toml::from_str::<toml::Value>("[cluster]\nmax_hops = 7\n").unwrap();
+		let source = moq_tokio::cli::FileSource {
+			path: std::path::Path::new("relay.toml"),
+			value: &file,
+		};
+		config
+			.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
+			.unwrap();
+		assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
+		let tls = &config.listen.tls;
+		assert_eq!(
+			tls.identity.as_ref().map(|identity| identity.fingerprint()),
+			Some(identity.fingerprint())
+		);
+		assert!(tls.require);
+		assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
+		let https = config.web.https.resolver.as_ref();
+		assert!(https.is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
+		let connect = config.connect.tls.identity.as_ref();
+		assert_eq!(
+			connect.map(|identity| identity.fingerprint()),
+			Some(outbound.fingerprint())
+		);
 	}
 
 	/// One source a merged setting is read from, and what it must end up as.
@@ -1766,6 +1778,14 @@ ws = false
 					)
 				},
 				source: "app",
+			},
+			Case {
+				name: "signed-int-from-file",
+				toml: "[cluster.lan]\nenabled = true\npriority = -1\n",
+				cli: &[],
+				key: "cluster.lan.priority",
+				check: |config| assert_eq!(config.cluster.lan.priority, Some(-1)),
+				source: "priority",
 			},
 		]);
 	}

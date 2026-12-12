@@ -14,11 +14,18 @@ pub enum Bind {
 }
 
 impl Bind {
-	/// The socket address this names, resolving a host now.
+	/// The socket address this names, resolving a host now to its first address,
+	/// since the listener binds one UDP socket.
 	pub fn resolve(&self) -> std::io::Result<std::net::SocketAddr> {
+		use std::net::ToSocketAddrs;
 		match self {
 			Self::Addr(addr) => Ok(*addr),
-			Self::Host(host, port) => crate::util::resolve(Some(&format!("{host}:{port}")), ""),
+			// The formatted form, so a bracketed IPv6 host an embedder builds by hand
+			// (`[::1]`) parses as an address.
+			Self::Host(host, port) => format!("{host}:{port}")
+				.to_socket_addrs()?
+				.next()
+				.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses resolved")),
 		}
 	}
 }
@@ -114,7 +121,8 @@ pub struct Config {
 
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
-	/// By default, the server accepts every supported version except the opt-in `moq-lite-07-wip`.
+	/// By default, the server accepts every supported version except the work-in-progress
+	/// `moq-lite-08-wip` and the partial `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -131,7 +139,8 @@ pub struct Config {
 			"moq-lite-04",
 			"moq-lite-05",
 			"moq-lite-06",
-			"moq-lite-07-wip",
+			"moq-lite-07",
+			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
@@ -140,9 +149,8 @@ pub struct Config {
 	)]
 	pub version: Vec<moq_net::Version>,
 
-	/// Offer the `ietf` extension on moq-lite-07. Behind the `relay` feature: moq-relay's
-	/// door for its own links, not a setting.
-	#[cfg(feature = "relay")]
+	/// Offer the `ietf` extension on moq-lite-07 for moq-relay's own links via the private `_relay` feature.
+	#[cfg(feature = "_relay")]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub ietf: bool,
@@ -276,10 +284,10 @@ impl std::fmt::Debug for Reset {
 
 /// The QUIC listener settings with defaults applied, produced by [`Config::resolve`].
 ///
-/// Exhaustive on purpose, unlike [`crate::connect::Resolved`]: a QUIC runtime outside
-/// this crate destructures it without `..`, so a setting added here fails to compile
-/// until every runtime honors or refuses it.
+/// Non-exhaustive because it gains a field for every knob [`Config`] gains: a QUIC
+/// runtime outside this crate must honor or refuse each one it reads.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Resolved {
 	/// The QUIC listen address; unset leaves the choice of default to the runtime.
 	pub bind: Option<Bind>,
@@ -323,19 +331,6 @@ pub(crate) struct Legacy {
 		name = "server-version",
 		long = "server-version",
 		env = "MOQ_SERVER_VERSION",
-		choices(
-			"moq-lite-01",
-			"moq-lite-02",
-			"moq-lite-03",
-			"moq-lite-04",
-			"moq-lite-05",
-			"moq-lite-06",
-			"moq-lite-07-wip",
-			"moq-transport-18",
-			"moq-transport-20",
-			"moq-transport-22",
-			"moq-transport-23"
-		),
 		hide = true
 	)]
 	version: Vec<moq_net::Version>,
@@ -455,7 +450,7 @@ impl Config {
 	///
 	/// A binary checks this before anything else and exits when it isn't empty. The
 	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::Server::new`] rejects them too, so a config that
+	/// can honor them: [`crate::server::Config::init`] rejects them too, so a config that
 	/// skipped the check can't reach a listener that quietly ignored half of it.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
 		let mut found = self.legacy.deprecated();
@@ -537,6 +532,10 @@ impl Config {
 				"tls.identity needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
+				!tcp_tls && self.tls.resolver.is_some(),
+				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
 				self.preferred_v4.is_some(),
 				"--listen-preferred-v4 needs a QUIC listener (--listen)",
 			),
@@ -570,7 +569,7 @@ impl Config {
 
 	/// The QUIC listener settings, for a runtime outside this crate to map.
 	///
-	/// Refuses released spellings and invalid combinations, as [`crate::Server::new`]
+	/// Refuses released spellings and invalid combinations, as [`crate::server::Config::init`]
 	/// does. Destructures every field, so a new one fails to compile here until it is
 	/// either carried into [`Resolved`] or named as something a QUIC listener never
 	/// reads.
@@ -586,7 +585,7 @@ impl Config {
 			version: _,
 			// Offered by the moq-net server every listener accepts with, which no QUIC
 			// listener reads.
-			#[cfg(feature = "relay")]
+			#[cfg(feature = "_relay")]
 				ietf: _,
 			#[cfg(feature = "test-support")]
 				decline_solicit: _,
@@ -801,6 +800,13 @@ mod tests {
 	}
 
 	#[test]
+	fn bind_host_resolves_dns() {
+		let addr = Bind::Host("localhost".to_string(), 0).resolve().unwrap();
+		assert!(addr.ip().is_loopback());
+		assert_eq!(addr.port(), 0);
+	}
+
+	#[test]
 	fn cli_load_balancer_survives_the_merge_round_trip() {
 		let config = config_from(["test", "--listen-lb-id", "ab", "--listen-lb-nonce", "9"]);
 		let encoded = toml::Value::try_from(config).expect("serialize");
@@ -923,10 +929,15 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 7] = [
+		let cases: [(&str, Set); 8] = [
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
+			("tls.resolver", |c| {
+				let identity = crate::tls::Identity::generate(["localhost"]).unwrap();
+				let certified = identity.certified().rustls.clone();
+				c.tls.resolver = Some(std::sync::Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
+			}),
 			("--listen-preferred-v4", |c| {
 				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())
 			}),
@@ -1031,6 +1042,7 @@ mod duration_tests {
 /// QUIC-LB settings for a listener, unset until a server ID is supplied.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LoadBalancer {
 	/// Server ID to embed in connection IDs for QUIC-LB compatibility.
 	/// If set, connection IDs will be derived semi-deterministically.
