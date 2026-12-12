@@ -543,8 +543,9 @@ impl Client {
 				self.resolution_delay,
 			)
 			.await?;
-			let identity = self.identity(session.peer_certificates().map(<[_]>::to_vec));
-			let session = connect_session(moq, session).await?;
+			let reached = Reached::from(session);
+			let identity = self.identity(reached.chain);
+			let session = connect_session(moq, reached.session).await?;
 			return Ok(Dialed::new(session, crate::Transport::Tls, identity));
 		}
 

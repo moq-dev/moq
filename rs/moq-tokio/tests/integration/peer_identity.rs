@@ -141,11 +141,21 @@ async fn an_unauthenticated_dial_reports_no_server() {
 	kio::clock::host_time(); // real sockets
 	let pki = pki();
 
-	let mut listen = moq_tokio::listen::Config::default();
-	listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	listen.tls.cert = vec![pki.cert.clone()];
-	listen.tls.key = vec![pki.key.clone()];
-	let server = listen.init(Default::default()).unwrap();
+	// The `http://` dial below fetches its pin over TCP on the QUIC listener's port number, so
+	// hold a TCP port first and bind QUIC on the same number, retrying if UDP has it taken.
+	let (http, server) = 'bound: {
+		for _ in 0..16 {
+			let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut listen = moq_tokio::listen::Config::default();
+			listen.bind = Some(moq_tokio::listen::Bind::Addr(http.local_addr().unwrap()));
+			listen.tls.cert = vec![pki.cert.clone()];
+			listen.tls.key = vec![pki.key.clone()];
+			if let Ok(server) = listen.init(Default::default()) {
+				break 'bound (http, server);
+			}
+		}
+		panic!("no port free on both TCP and UDP");
+	};
 	let fingerprint = server.certificates().fingerprints().remove(0);
 	let server = server.listen().await.unwrap();
 	let quic = server.local_addr().unwrap().port();
@@ -159,9 +169,7 @@ async fn an_unauthenticated_dial_reports_no_server() {
 	assert!(connection.transport().is_some());
 	assert!(connection.peer_identity().is_none(), "insecure verified a server");
 
-	// An `http://` dial pins the fingerprint a plaintext fetch returned, on the QUIC
-	// listener's port number over TCP.
-	let http = tokio::net::TcpListener::bind(("127.0.0.1", quic)).await.unwrap();
+	// An `http://` dial pins the fingerprint a plaintext fetch returned.
 	tokio::spawn(async move {
 		while let Ok((mut stream, _)) = http.accept().await {
 			let mut buf = [0; 1024];
