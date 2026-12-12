@@ -1844,8 +1844,10 @@ async fn v3_holes_read_alike_live_and_historical() {
 	assert_eq!(sequence(&mut reader).await, Some(0));
 	// Fed live: a hole spanning two objects, whose skips a record holds, then one inside an
 	// object, whose skip it holds inline.
-	archive.skip_record("t", 0, vec![3..5]).await;
-	archive.object_v3("t", groups(&[5, 9]), vec![8..9]).await;
+	archive.skip_record("t", 0, std::iter::once(3..5).collect()).await;
+	archive
+		.object_v3("t", groups(&[5, 9]), std::iter::once(8..9).collect())
+		.await;
 	let expected = vec![
 		(1, NotFound),
 		(2, NotFound),
@@ -1858,7 +1860,7 @@ async fn v3_holes_read_alike_live_and_historical() {
 	assert_eq!(verdicts(&mut reader, 1, Some(9)).await, expected, "live");
 
 	// Past the newest group up to the end, as the end settles it.
-	archive.skip_record("t", 1, vec![11..12]).await;
+	archive.skip_record("t", 1, std::iter::once(11..12).collect()).await;
 	archive.end("t", End::Finish(At { group: 13, frame: 0 })).await;
 	archive.complete().await;
 	let tail = vec![(10, NotFound), (11, Skipped), (12, NotFound)];
@@ -1879,8 +1881,10 @@ async fn v3_holes_read_alike_live_and_historical() {
 	// Below the oldest object, from its inline runs and the records.
 	let archive = Archive::new();
 	archive.track("oldest", 0, false).await;
-	archive.skip_record("oldest", 0, vec![0..1]).await;
-	archive.object_v3("oldest", groups(&[4, 5]), vec![2..3]).await;
+	archive.skip_record("oldest", 0, std::iter::once(0..1).collect()).await;
+	archive
+		.object_v3("oldest", groups(&[4, 5]), std::iter::once(2..3).collect())
+		.await;
 	let (historical, _run) = serve(&archive.store).await;
 	let mut reader = subscribe(&historical, "oldest").await;
 	let expected = vec![(0, Skipped), (1, NotFound), (2, Skipped), (3, NotFound)];
@@ -1902,9 +1906,13 @@ async fn holes_a_v2_object_bounds_keep_their_verdicts() {
 		let (live, _run) = serve(&archive.store).await;
 		let mut reader = subscribe(&live, "t").await;
 		assert_eq!(sequence(&mut reader).await, Some(0));
-		archive.skip_record("t", 0, vec![2..3]).await;
+		archive.skip_record("t", 0, std::iter::once(2..3).collect()).await;
 		match v3_upper {
-			true => archive.object_v3("t", groups(&[4]), vec![1..2]).await,
+			true => {
+				archive
+					.object_v3("t", groups(&[4]), std::iter::once(1..2).collect())
+					.await
+			}
 			false => archive.object("t", 0, groups(&[2, 4])).await,
 		}
 		let holes: &[u64] = if v3_upper { &[1, 2, 3] } else { &[1, 3] };
