@@ -79,8 +79,7 @@ fn request_respects_peer_min_ack_delay() {
 fn acks_with_threshold(threshold: Option<u64>, pings: usize) -> Vec<bool> {
 	let _guard = subscribe();
 	let mut pair = pair_with(|_| {});
-	let (client_ch, server_ch) =
-		super::super::ack_frequency::connect_without_ack_frequency(&mut pair, client_with(|_| {}));
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_with(|_| {}));
 
 	// The Requested Max Ack Delay is the default 25 ms, and a Reordering Threshold of 0 ignores
 	// reordering. The IMMEDIATE_ACK gets this packet acknowledged, so the count starts at zero.

@@ -5140,7 +5140,7 @@ fn reordering_pair() -> (Pair, ConnectionHandle) {
 	// A PING arrives a millisecond or two late, inside the time threshold of 9/8 RTT, which with
 	// no delay would bottom out at a millisecond
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
+	let (client_ch, _) = pair.connect_without_ack_frequency(client_config_with_deterministic_pns());
 	pair.drive();
 	(pair, client_ch)
 }
@@ -5701,7 +5701,7 @@ fn immediate_ack_triggers_ack() {
 fn out_of_order_ack_eliciting_packet_triggers_ack() {
 	let _guard = subscribe();
 	let mut pair = Pair::default_with_deterministic_pns();
-	let (client_ch, server_ch) = pair.connect_with(client_config_with_deterministic_pns());
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config_with_deterministic_pns());
 	pair.drive();
 
 	let default_mtu = pair.mtu;
@@ -6248,7 +6248,7 @@ fn stream_gso() {
 fn datagram_gso() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config());
 
 	// Sending ack-eliciting packet from server let client send ACK, which prevents
 	// sending bundled ACK for a while.
@@ -7599,8 +7599,6 @@ fn congestion_callbacks_resolve_each_packet_once() {
 fn recorded_pair(factory: PacketRecorderFactory) -> (Pair, ConnectionHandle, PacketLog) {
 	let factory = Arc::new(factory);
 	let transport = transport::Config {
-		// These tests count ACKs at the default every-other-packet cadence.
-		ack_frequency: Some(Default::default()),
 		congestion: factory.clone(),
 		..transport::Config::default()
 	};
@@ -8013,7 +8011,9 @@ fn check_acks_go_alone(factory: PacketRecorderFactory) {
 	let _guard = subscribe();
 	let mut config = client_config();
 	config.transport.congestion = Arc::new(factory);
-	let mut pair = Pair::default();
+	let mut server = server_config();
+	server.transport.ack_frequency = Some(Default::default());
+	let mut pair = Pair::new(Default::default(), server);
 	let (client_ch, server_ch) = pair.connect_with(config);
 	// Refill a pacer the handshake drained, as `check_blocked_backlog_is_not_app_limited` does.
 	pair.time = pair.time.saturating_add(Duration::from_millis(100));

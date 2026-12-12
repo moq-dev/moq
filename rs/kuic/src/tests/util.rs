@@ -260,6 +260,27 @@ impl Pair {
 		(client_ch, server_ch)
 	}
 
+	/// Connects a client that treats the server as lacking the extension from the moment it learns
+	/// the server's transport parameters, before it could send an ACK_FREQUENCY
+	pub(super) fn connect_without_ack_frequency(
+		&mut self,
+		config: client::Config,
+	) -> (ConnectionHandle, ConnectionHandle) {
+		let client_ch = self.begin_connect(config);
+		loop {
+			let now = self.time;
+			self.client.receive_only(now, self.server.addr);
+			self.client_conn_mut(client_ch).disable_peer_ack_frequency();
+			if !self.step() {
+				break;
+			}
+		}
+		let server_ch = self.server.assert_accept();
+		self.finish_connect(client_ch, server_ch);
+		self.settle_pacing();
+		(client_ch, server_ch)
+	}
+
 	/// Advance time until each connection's pacer holds a whole burst, as after the pause any
 	/// connection gets before the application writes. The MTU probes that end a handshake are
 	/// paced, so they leave the pacer spent at the instant the pair goes idle.

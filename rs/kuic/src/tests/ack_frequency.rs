@@ -130,7 +130,7 @@ fn run(workload: Workload) -> Measured {
 	}
 	let (client_ch, server_ch) = match workload.adaptive {
 		true => pair.connect_with(client),
-		false => connect_without_ack_frequency(&mut pair, client),
+		false => pair.connect_without_ack_frequency(client),
 	};
 	if let Some(buffer) = workload.buffer {
 		pair.to_server.bottleneck = Some(Bottleneck::new(workload.rate, buffer, false));
@@ -260,27 +260,6 @@ fn run(workload: Workload) -> Measured {
 	measured.lost = client.path.lost_packets - client_before.path.lost_packets;
 	measured.dropped = pair.to_server.bottleneck.take().map_or(0, |b| b.stats.dropped);
 	measured
-}
-
-/// Connects a client that treats the server as lacking the extension from the moment it learns
-/// the server's transport parameters, before it could send an ACK_FREQUENCY
-pub(super) fn connect_without_ack_frequency(
-	pair: &mut Pair,
-	config: client::Config,
-) -> (ConnectionHandle, ConnectionHandle) {
-	let client_ch = pair.begin_connect(config);
-	loop {
-		let now = pair.time;
-		pair.client.receive_only(now, pair.server.addr);
-		pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
-		if !pair.step() {
-			break;
-		}
-	}
-	let server_ch = pair.server.assert_accept();
-	pair.finish_connect(client_ch, server_ch);
-	pair.settle_pacing();
-	(client_ch, server_ch)
 }
 
 /// One seed's run each way

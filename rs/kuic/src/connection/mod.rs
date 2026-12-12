@@ -2768,13 +2768,13 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	/// Send the PING-only probe [`Self::probe`] queued, ahead of anything the congestion window
+	/// Send the PING probe [`Self::probe`] queued, ahead of anything the congestion window
 	/// or pacer holds back
 	///
 	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
 	/// can fall past the idle timeout, so the probe skips both, as a PTO's probe skips the window;
 	/// the send rate cap, a local policy rather than the path's, still holds it. It carries
-	/// only a PING, never stream data, so what it adds is a few dozen bytes per probe interval
+	/// a PING and, when negotiated, IMMEDIATE_ACK, never stream data, so what it adds is a few dozen bytes per probe interval
 	/// until the idle timeout closes the connection. They stay tracked, so an outage's probes are declared lost
 	/// with the rest and count toward persistent congestion, but only the latest
 	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
@@ -2817,6 +2817,11 @@ impl<R: Route> Conn<R> {
 		trace!("sending keep-alive probe");
 		buf.write(frame::FrameType::PING);
 		self.stats.frame_tx.ping += 1;
+		// The peer's ACK delay can outlast the interval until we would mark it stale.
+		if self.peer_supports_ack_frequency() {
+			buf.write(frame::FrameType::IMMEDIATE_ACK);
+			self.stats.frame_tx.immediate_ack += 1;
+		}
 		self.paths[path].keep_alive_probes_sent.push_back(builder.exact_number);
 		builder.finish_and_track(
 			now,
@@ -4345,6 +4350,9 @@ impl<R: Route> Conn<R> {
 	) -> SentFrames {
 		let (max_size, pn, path) = (builder.max_size, builder.exact_number, builder.path);
 		let mut sent = SentFrames::default();
+		// A sparse probe can fill its inflight allowance before it reaches the peer's
+		// threshold. Waiting for the ACK timer then measures the timer instead of the link.
+		let probe_feedback = bandwidth_probe && self.peer_supports_ack_frequency();
 		let space = &mut self.spaces[space_id];
 		let p = &mut self.paths[path];
 		let numbers = &mut p.spaces[space_id];
@@ -4382,7 +4390,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// IMMEDIATE_ACK
-		if ack_eliciting && mem::replace(&mut numbers.immediate_ack_pending, false) {
+		if ack_eliciting && (mem::replace(&mut numbers.immediate_ack_pending, false) || probe_feedback) {
 			trace!("IMMEDIATE_ACK");
 			buf.write(frame::FrameType::IMMEDIATE_ACK);
 			sent.non_retransmits = true;
@@ -5773,7 +5781,7 @@ const MIN_SHORT_PACKET_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 32;
 const MAX_TRACKED_PROBES: usize = 32;
 
 /// The most a keep-alive probe takes, which the send rate cap must allow before it goes: a short
-/// header, a PING with the padding header protection may need, and a 16-byte AEAD tag
+/// header, a PING, optional IMMEDIATE_ACK, header protection padding, and a 16-byte AEAD tag
 const KEEP_ALIVE_PROBE_SIZE: u64 = (1 + MAX_CID_SIZE + 4 + 6 + 16) as u64;
 
 /// The least room a packet in `space` needs, excluding its tag
