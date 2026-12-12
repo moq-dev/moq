@@ -646,6 +646,8 @@ pub struct Consumer {
 	// The absolute index of the next datagram to read.
 	cursor: u64,
 	stats: stats::Scope,
+	// Counts this consumer among its track's subscriptions while it adds demand.
+	reading: Option<stats::Subscription>,
 	// A wire publisher counts each datagram once the transport takes it, see [`Self::delegate`].
 	delegated: bool,
 }
@@ -668,6 +670,7 @@ impl Consumer {
 			state: state.clone(),
 			slot: Some(slot),
 			cursor,
+			reading: priority.map(|_| stats.read_datagrams()),
 			stats,
 			delegated: false,
 		})
@@ -682,6 +685,7 @@ impl Consumer {
 			slot: None,
 			cursor,
 			stats: stats::Scope::default(),
+			reading: None,
 			delegated: false,
 		}
 	}
@@ -694,7 +698,17 @@ impl Consumer {
 		self.stats.clone()
 	}
 
+	/// This reader counted as a lookup rather than a subscription, for one held to answer a
+	/// peer's question about the track: it still adds demand, but lists no subscription.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn as_lookup(mut self) -> Self {
+		self.reading = None;
+		self
+	}
+
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
+		// Counted on the new scope's track instead.
+		self.reading = self.reading.take().map(|_| scope.read_datagrams());
 		self.stats = scope;
 		self
 	}
@@ -794,6 +808,9 @@ impl Consumer {
 	pub fn set_priority(&mut self, priority: i8) {
 		if let Some(slot) = self.slot {
 			self.state.lock().priorities[slot] = Some(priority);
+			if self.reading.is_none() {
+				self.reading = Some(self.stats.read_datagrams());
+			}
 		}
 	}
 
@@ -811,6 +828,7 @@ impl Consumer {
 			slot,
 			cursor: self.cursor,
 			stats: self.stats.clone(),
+			reading: None,
 			delegated: false,
 		}
 	}
@@ -835,6 +853,7 @@ impl Clone for Consumer {
 			state: self.state.clone(),
 			slot,
 			cursor: self.cursor,
+			reading: self.reading.as_ref().map(|_| self.stats.read_datagrams()),
 			stats: self.stats.clone(),
 			delegated: self.delegated,
 		}

@@ -1170,7 +1170,7 @@ fn distinct_contexts_are_distinct_viewers() {
 }
 
 #[test]
-fn a_track_lists_while_its_session_holds_it() {
+fn a_track_lists_while_its_session_holds_and_uses_it() {
 	let stats = test_stats();
 	let ctx = stats
 		.tier(Tier::default())
@@ -1183,17 +1183,108 @@ fn a_track_lists_while_its_session_holds_it() {
 		.subscribe();
 	assert!(ctx.tracks().is_empty(), "ingress and excluded paths list nothing");
 
+	// A lookup alone, as a peer asking about the track holds, lists nothing.
 	let scope = ctx.egress(path.clone()).track("data");
+	assert_eq!(ctx.track(&path, "data"), None);
 	let subscription = scope.subscribe();
-	assert!(ctx.carries(&path, "data"));
-	assert!(!ctx.carries(&path, "other"));
+	let entry = ctx.track(&path, "data").expect("subscribed");
+	assert_eq!((entry.path.as_str(), &*entry.name), ("demo/bbb", "data"));
+	assert_eq!(
+		entry.egress,
+		TrackTraffic {
+			subscriptions: 1,
+			..Default::default()
+		}
+	);
+	assert_eq!(ctx.track(&path, "other"), None);
+	assert_eq!(ctx.tracks(), vec![entry]);
+
+	let mut meter = scope.meter().with_group();
+	meter.frames(2);
+	meter.bytes(10);
 	drop(subscription);
-	assert!(!ctx.carries(&path, "data"));
-	assert_eq!(ctx.tracks().len(), 1, "the scope still holds the track");
-	drop(scope);
+	let egress = ctx.track(&path, "data").expect("sent on, and still held").egress;
+	assert_eq!(
+		egress,
+		TrackTraffic {
+			subscriptions: 0,
+			bytes: 10,
+			frames: 2,
+			groups: 1,
+			datagrams: 0,
+		}
+	);
+	drop((scope, meter));
 	assert!(ctx.tracks().is_empty());
 	let inner = ctx.inner.as_ref().expect("tagged");
-	assert!(inner.tracks.lock().unwrap().is_empty(), "the session forgets the path");
+	assert!(inner.tracks.lock().unwrap().is_empty(), "the session forgets the track");
+
+	// A later subscription starts from zero.
+	let scope = ctx.egress(path.clone()).track("data");
+	let _subscription = scope.subscribe();
+	assert_eq!(ctx.track(&path, "data").unwrap().egress.bytes, 0);
+}
+
+#[test]
+fn stream_and_datagram_readers_of_a_name_share_one_entry() {
+	let stats = test_stats();
+	let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let broadcast = ctx.egress(path.clone());
+	let stream = broadcast.track("audio");
+	let datagrams = broadcast.track("audio");
+
+	let _subscription = stream.subscribe();
+	let reading = datagrams.read_datagrams();
+	datagrams.meter().datagram(7);
+	let egress = ctx.track(&path, "audio").unwrap().egress;
+	assert_eq!((egress.subscriptions, egress.datagrams, egress.bytes), (2, 1, 7));
+	assert_eq!(ctx.tracks().len(), 1);
+	// A datagram reader is no subscription or viewer of the broadcast's traffic.
+	let traffic = raw();
+	assert_eq!((traffic.subscriptions_started, traffic.broadcasts_started), (1, 1));
+	assert_eq!(traffic.datagrams, 1);
+
+	drop(reading);
+	assert_eq!(ctx.track(&path, "audio").unwrap().egress.subscriptions, 1);
+}
+
+#[test]
+fn each_session_counts_its_own_tracks() {
+	let stats = test_stats();
+	let path = crate::Path::from_static("demo/bbb");
+	let sessions: Vec<_> = ["a", "b"]
+		.map(|label| {
+			stats
+				.tier(Tier::default())
+				.session(SessionInfo::new(crate::Path::from_static(label)))
+		})
+		.into();
+	let scopes: Vec<_> = sessions.iter().map(|ctx| ctx.egress(path.clone()).track("data")).collect();
+	scopes[0].meter().bytes(3);
+	scopes[1].meter().bytes(5);
+	assert_eq!(sessions[0].track(&path, "data").unwrap().egress.bytes, 3);
+	assert_eq!(sessions[1].track(&path, "data").unwrap().egress.bytes, 5);
+}
+
+#[test]
+fn a_track_lookup_never_lists_on_an_untagged_or_disabled_session() {
+	let path = crate::Path::from_static("demo/bbb");
+	for ctx in [
+		Session::default(),
+		Registry::disabled()
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("a"))),
+	] {
+		let scope = ctx.egress(path.clone()).track("data");
+		let _subscription = scope.subscribe();
+		scope.meter().bytes(3);
+		assert!(scope.track.is_none());
+		assert!(ctx.tracks().is_empty());
+	}
 }
 
 #[test]

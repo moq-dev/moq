@@ -2158,7 +2158,8 @@ enum TrackInfoServe {
 	/// The stream track's query, its Lite-05/06 fallback, and once answered, the name's
 	/// datagram track held for the SUBSCRIBE alongside.
 	Track(track::Resolving, Option<Box<Legacy>>, Option<DatagramHold>),
-	/// Lite-05/06: a name no stream track has, answered for its datagram track.
+	/// Lite-05/06: a name no stream track has, answered for its datagram track. Counted as a
+	/// lookup, so the SUBSCRIBE alongside is the name's only subscription.
 	Datagrams(datagram::Consumer),
 	/// Answered from the datagram track, which stays asked for while held for the SUBSCRIBE
 	/// alongside.
@@ -2204,7 +2205,7 @@ impl Request for TrackInfoServe {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
 		match broadcast.track(track) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
-			Err(err) => Ok(Self::Datagrams(Legacy::datagrams(legacy, err)?)),
+			Err(err) => Ok(Self::Datagrams(Legacy::datagrams(legacy, err)?.as_lookup())),
 		}
 	}
 
@@ -2221,11 +2222,11 @@ impl Request for TrackInfoServe {
 		let ietf = ready!(shared.peer_setup.poll_ietf(waiter));
 		if let Self::Track(querying, legacy, _) = self {
 			match querying.poll_ok(waiter) {
-				Poll::Ready(Err(err)) => *self = Self::Datagrams(Legacy::datagrams(legacy.take(), err)?),
+				Poll::Ready(Err(err)) => *self = Self::Datagrams(Legacy::datagrams(legacy.take(), err)?.as_lookup()),
 				Poll::Ready(Ok(_)) => {}
 				Poll::Pending => {
 					if let Poll::Ready(consumer) = Legacy::poll_datagrams(legacy, waiter) {
-						*self = Self::Datagrams(consumer);
+						*self = Self::Datagrams(consumer.as_lookup());
 					}
 				}
 			}
