@@ -5143,6 +5143,12 @@ impl Consumer {
 		self.cursor.index.saturating_add(skip)
 	}
 
+	/// Whether this reader reached its range's end: by the frame it returns next, so a rider
+	/// capped there needs none of the frames it would drop first.
+	fn capped(&self) -> bool {
+		self.cursor.end.is_some_and(|end| self.position() >= end)
+	}
+
 	/// Note that the read moved from position `from` to where it is without reading the frames
 	/// between.
 	fn skipped(&mut self, from: usize) {
@@ -5720,6 +5726,11 @@ impl Consumer {
 		waiter: &kio::Waiter,
 		mut read: impl FnMut(&mut Self, &kio::Waiter) -> Poll<Result<Option<T>>>,
 	) -> Poll<Result<Option<T>>> {
+		// Dropping frames never moves the reader's position, so a cap it has not reached here
+		// stays unreached through the catch-up below.
+		if self.capped() {
+			return Poll::Ready(Ok(None));
+		}
 		let mut boarded = false;
 		loop {
 			ready!(self.poll_boarding(waiter))?;
@@ -5787,7 +5798,7 @@ impl Consumer {
 	/// on the wait. A reader capped where it stands needs nothing from the flight, so it
 	/// waits only once its cap is raised.
 	fn poll_boarding(&mut self, waiter: &kio::Waiter) -> Poll<Result<()>> {
-		if self.cursor.capped() {
+		if self.capped() {
 			return Poll::Ready(Ok(()));
 		}
 		let Some(ride) = self.ride_mut() else {
@@ -5899,7 +5910,7 @@ impl Consumer {
 	/// end, as a FIN without GROUP_END does, below the reader's own cap: the group may hold
 	/// more than this copy got.
 	fn closed_short(&self) -> bool {
-		!self.cursor.capped()
+		!self.capped()
 			&& matches!(
 				self.cursor.state.read().outcome,
 				Outcome::Finished(frames, None) | Outcome::Released(frames, None, _) if self.cursor.index >= frames
@@ -6059,6 +6070,8 @@ impl Consumer {
 	/// The next frame from the prefetched batch, through `take`. A read parks only with its
 	/// batch drained, so neither the drift budget, which judges only a read that would park,
 	/// nor the idle gate, nor a route applies: one adopted onto a new copy starts empty.
+	///
+	/// The copy's own cap suffices here: a flight's rider still dropping frames holds no batch.
 	fn take_prefetched<T>(&mut self, take: impl Fn(&mut Prefetch) -> Option<T>) -> Option<T> {
 		if self.expired || self.cursor.capped() {
 			return None;
@@ -6248,7 +6261,7 @@ impl Consumer {
 		// inflates from frame 0 and drops.
 		let position = self.position() as u64;
 		// Reads end cleanly at the range's end, whatever becomes of the frames past it.
-		if self.cursor.capped() {
+		if self.capped() {
 			return Poll::Ready(Ok(position));
 		}
 		let (raw, end) = (self.cursor.raw, self.cursor.end);

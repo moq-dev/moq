@@ -26584,18 +26584,64 @@ fn joiners_a_few_frames_apart_share_a_pending_flight() {
 	}
 }
 
+/// A later joiner partway through dropping the frames a shared flight started it on below its
+/// own: the flight wrote only its first frame, so the rider holds `own - 4` frames to drop.
+#[cfg(feature = "async")]
+struct StalledRider {
+	_held: (Producer, group::Producer, group::Consumer, group::Consumer),
+	flight: group::Producer,
+	near: group::Consumer,
+	warm: u32,
+	own: u64,
+}
+
+#[cfg(feature = "async")]
+impl StalledRider {
+	fn new() -> Self {
+		let (producer, requests, live, reader) = shed_live_group(3_000);
+		let mut first = live.consume();
+		let warm = read_warm(&mut first);
+		assert_eq!(read_numbered(&mut first), None, "boarding");
+		let mut near = live.consume();
+		let own = u64::from(warm) + 5;
+		near.skip_to(own);
+		assert_eq!(read_numbered(&mut near), None, "boarding the same flight");
+		let flight = asked(&requests)
+			.expect("the shared flight")
+			.accept(0, None)
+			.unwrap()
+			.expect("a fresh group");
+		let mut rider = Self {
+			_held: (producer, live, reader, first),
+			flight,
+			near,
+			warm,
+			own,
+		};
+		rider.write(warm);
+		assert_eq!(read_numbered(&mut rider.near), None, "still catching up");
+		assert_eq!(rider.near.index(), own);
+		rider
+	}
+
+	fn write(&mut self, index: u32) {
+		let time = crate::Timestamp::unscaled(self.flight.start);
+		self.flight.write_frame(Frame::new(time, numbered(index))).unwrap();
+	}
+
+	/// What a read returns now: `Some(Some(frame))`, `Some(None)` at its cap, `None` parked.
+	fn read(&mut self) -> Option<Option<u32>> {
+		let frame = self.near.read_frame().now_or_never()?.expect("read failed");
+		Some(frame.map(|frame| u32::from_le_bytes(frame.payload[..4].try_into().unwrap())))
+	}
+}
+
 /// A later joiner still dropping the frames a shared flight started it on positions by the
 /// frame it returns next: a skip to it or below keeps it, a skip past it lands there, and a
 /// range from it yields it once, as on a reader with no flight.
 #[test]
 #[cfg(feature = "async")]
 fn positioning_a_rider_catching_up_keeps_its_own_frame() {
-	// What a read returns now: `Some(Some(frame))`, `Some(None)` at its cap, `None` parked.
-	fn read(reader: &mut group::Consumer) -> Option<Option<u32>> {
-		let frame = reader.read_frame().now_or_never()?.expect("read failed");
-		Some(frame.map(|frame| u32::from_le_bytes(frame.payload[..4].try_into().unwrap())))
-	}
-
 	type Position = fn(group::Consumer, u64) -> group::Consumer;
 	let cases: [(&str, Position, &[Option<u32>]); 6] = [
 		(
@@ -26635,39 +26681,52 @@ fn positioning_a_rider_catching_up_keeps_its_own_frame() {
 		("range ending at it", |near, own| near.with_range(..own), &[None]),
 	];
 	for (case, position, expect) in cases {
-		let (_producer, requests, live, _reader) = shed_live_group(3_000);
-		let mut first = live.consume();
-		let warm = read_warm(&mut first);
-		assert_eq!(read_numbered(&mut first), None, "boarding");
-		let mut near = live.consume();
-		let own = u64::from(warm) + 5;
-		near.skip_to(own);
-		assert_eq!(read_numbered(&mut near), None, "boarding the same flight");
-		let mut flight = asked(&requests)
-			.expect("the shared flight")
-			.accept(0, None)
-			.unwrap()
-			.expect("a fresh group");
-		let mut write = |index: u32| {
-			flight
-				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-				.unwrap();
-		};
-		write(warm);
-		assert_eq!(read_numbered(&mut first), Some(warm));
-		assert_eq!(read_numbered(&mut near), None, "{case}: still catching up");
-		assert_eq!(near.index(), own, "{case}");
-
-		let mut near = position(near, own);
+		let mut rider = StalledRider::new();
+		let (warm, own) = (rider.warm, rider.own);
+		rider.near = position(rider.near, own);
 		for index in warm + 1..warm + 10 {
-			write(index);
+			rider.write(index);
 		}
-		let got: Vec<_> = expect.iter().map(|_| read(&mut near)).collect();
+		let got: Vec<_> = expect.iter().map(|_| rider.read()).collect();
 		let expect: Vec<_> = expect
 			.iter()
 			.map(|frame| Some(frame.map(|frame| warm + frame)))
 			.collect();
 		assert_eq!(got, expect, "{case}");
+	}
+}
+
+/// A rider capped at the frame it returns next ends there at once, its read and its end
+/// alike, though the flight has yet to bring the frames it drops first; raising the cap
+/// resumes the catch-up at its own frame.
+#[test]
+#[cfg(feature = "async")]
+fn a_rider_capped_where_it_stands_ends_before_catching_up() {
+	for (case, cap) in [
+		(
+			"an empty range",
+			(|near, own| near.with_range(own..own)) as fn(group::Consumer, u64) -> group::Consumer,
+		),
+		("a range ending at it", |near, own| near.with_range(..own)),
+	] {
+		let mut rider = StalledRider::new();
+		let (warm, own) = (rider.warm, rider.own);
+		rider.near = cap(rider.near, own);
+		assert_eq!(rider.read(), Some(None), "{case}: the read ends");
+		let finished = rider.near.poll_finished(&kio::Waiter::noop());
+		assert!(
+			matches!(finished, Poll::Ready(Ok(index)) if index == own),
+			"{case}: {finished:?}"
+		);
+
+		rider.near = rider.near.with_range(own..own + 2);
+		assert_eq!(rider.read(), None, "{case}: catching up again");
+		for index in warm + 1..warm + 10 {
+			rider.write(index);
+		}
+		let got = [rider.read(), rider.read(), rider.read()];
+		let want = [Some(Some(warm + 5)), Some(Some(warm + 6)), Some(None)];
+		assert_eq!(got, want, "{case}");
 	}
 }
 
