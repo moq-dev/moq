@@ -2339,10 +2339,13 @@ impl Exact {
 		if prefix.is_empty() || Self::holds(exact, prefix) {
 			return true;
 		}
-		// Sorted, the paths beneath `prefix` are a run starting with `prefix/`.
-		let below = format!("{prefix}/");
-		let first = exact.partition_point(|path| path.as_str() < below.as_str());
-		exact.get(first).is_some_and(|path| path.as_str().starts_with(&below))
+		// Sorted, the paths beneath `prefix` are a run starting with `prefix/`, found without
+		// building that text.
+		let below = || prefix.bytes().chain(std::iter::once(b'/'));
+		let first = exact.partition_point(|path| path.as_str().bytes().lt(below()));
+		exact
+			.get(first)
+			.is_some_and(|path| (path.as_str().strip_prefix(prefix)).is_some_and(|rest| rest.starts_with('/')))
 	}
 
 	/// These limits within `allowed`, further limited to `paths` when given. `None` when no
