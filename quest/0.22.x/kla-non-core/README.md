@@ -16,8 +16,7 @@ Conventions for every child quest:
 
 Epic's own closing work (once all children merge):
 
-1. Verify every `kla` suite added by this epic runs cleanly under `just ci` without inflating nextest runtime budgets.
-2. Update `REVIEW.md` -> Models to document the non-core `kla` coverage alongside the core protocol models.
+1. Verify every `kla` suite added by this epic runs cleanly under `just ci` without inflating nextest runtime budgets, and drop any stale manual-check notes superseded by automated `kla` tests.
 
 Public API: none. Wire: none.
 

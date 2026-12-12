@@ -13,12 +13,16 @@ Decided 2026-12-11 (maintainer, `/quest-plan`):
 
 Scope:
 
-1. **Shared UDP mux security and table invariants (`server/mux.rs`)**:
-   - Extract or directly model `Registry` (`by_ufrag`, `by_addr`, `claims`, per-session `addrs` capped at `MAX_ADDRS`) under arbitrary session registrations, signed and unsigned STUN binding requests, spoofed source addresses, `Route::confirm`, full-inbox drops, and session teardown (`Registration::drop`).
-   - Prove `NoUnconfirmedHijack` (a signed binding request from a second session for an address held by a live session only records a claim and never diverts non-STUN traffic until `Route::confirm` or the holder ends), `BoundedPerSessionAddrs` (`addrs.len() <= MAX_ADDRS`), `TableConsistency` (`by_addr`, `claims`, and each session's `addrs` stay in exact bijection with no orphaned entries after teardown or eviction), and `ConfirmedTakeoverClean`.
+1. **Shared UDP mux security and ICE confirmation (`server/mux.rs`, `ice/agent.rs`)**:
+   - Model `Registry` (`by_ufrag`, `by_addr`, `claims`, per-session `addrs` capped at `MAX_ADDRS`) composed with `ice::Agent`'s check-validation gate (`checks` ring, `answered`, and `answers_check` verifying a successful binding response matches a recorded `(trans_id, src)` before calling `Route::confirm` on ICE connect) under arbitrary session registrations, signed and unsigned STUN binding requests, spoofed source addresses, spoofed STUN answers/role switches, full-inbox drops, and session teardown (`Registration::drop`).
+   - Prove `NoUnconfirmedHijack` (a signed binding request from a second session for an address held by a live session only records a claim and never diverts non-STUN traffic until `answers_check` authorizes `Route::confirm` or the holder ends), `ConfirmRequiresValidCheck` (`Agent` calls `Route::confirm(src)` only for addresses whose `(trans_id, src)` answered a check sent by that agent), `BoundedPerSessionAddrs` (`addrs.len() <= MAX_ADDRS`), and `TableConsistency` (every `by_addr`/`claims` entry appears in its own session's `addrs` while live, permitting lazy eviction in `Registry::holder`, and `Registration::drop` leaves no entries for that session in `by_addr` or `claims`).
 2. **ICE agent lifecycle and termination (`ice/agent.rs`)**:
-   - Extract the pure transition logic around `Phase::{Establishing, Connected, Failed}`, `closing`, `outbox` backpressure, `CHECKS` ring bounds, `ESTABLISH_TIMEOUT`, and DTLS handshake timeout, and check it with `kla` + `kla::live`.
-   - Prove `EventuallyConnectsOrFails` (a silent peer or DTLS stall always hits timeout and transitions to `Phase::Failed(Error::Timeout)`), `CloseDrainsOutbox` (queued datagrams flush before closing once writable, or fail cleanly on fatal error), and `TerminalPhaseSticky` (once `Failed`, every later poll returns the same failure without mutating state).
-3. Include witness (`find`) and negative-control checks (such as removing the `Route::confirm` guard to confirm `NoUnconfirmedHijack` trips). Fix small non-breaking root causes inline; file reproducible fix quests for larger ones.
+   - Extract the pure transition logic around `Phase::{Establishing, Connected, Failed}`, `closing`, `outbox` backpressure, `CHECKS` ring bounds, `ESTABLISH_TIMEOUT`, and `Rtc` errors/disconnects, and check it with `kla` + `kla::live`.
+   - Prove `EventuallyConnectsOrFails` (a silent peer or pre-connect DTLS failure hits `Phase::Failed(Error::Timeout)` via `ESTABLISH_TIMEOUT` or pre-connect DTLS mapping, and any post-connect `Rtc` error or disconnect transitions to `Phase::Failed(_)` without wedging, leaving post-ICE DTLS timeout error typing to [webrtc-dtls-timeout](/quest/m4/webrtc-dtls-timeout.md)), `FailedDrainsOutboxThenErrors` (entering `Failed` locks the first error reason, drains already-queued `events` and `outbox` datagrams such as DTLS `close_notify` while logging and dropping send errors without overwriting the reason, and then returns that fixed error on every subsequent poll), and `CloseDrainsWhenConnected`.
+3. Include witness (`find`) and negative-control checks (such as bypassing `answers_check` or removing the `Route::confirm` guard to confirm `NoUnconfirmedHijack` / `ConfirmRequiresValidCheck` trip). Fix small non-breaking root causes inline; file reproducible fix quests for larger ones.
 
 Public API: none. Wire: none.
+
+## Related
+
+- [webrtc-dtls-timeout](/quest/m4/webrtc-dtls-timeout.md) - owns post-ICE DTLS timeout error classification

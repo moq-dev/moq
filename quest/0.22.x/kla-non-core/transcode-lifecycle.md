@@ -18,7 +18,7 @@ Scope:
    - Prove `NoLeakedSessions` (`kla::live`: once demand ceases or the source/ladder closes, every encoder/decoder session and feed handle returns to idle or closes), `OpenGroupFinishesOnIdle` (going `unused` finishes the open live group cleanly rather than aborting it mid-group), and `FetchCapRespected`.
 2. **Resize retirement and fetch-vs-retire races (`rung.rs`, `ladder.rs`)**:
    - Model `Retire` firing while a live group is open and fetches are queued or in flight.
-   - Prove `RetireDrainsInFlightFetches` (`kla::live`: retirement waits for accepted fetches to finish without deadlocking, refuses post-retire requests with `NotFound`, and drops the track at the group boundary).
+   - Prove `RetireDrainsInFlightFetches` (`kla::live`: retirement waits for accepted fetches to finish without deadlocking, returns retryable `Cancel` to new fetches on a retained rung while draining so callers can retry groups still published by live/in-flight work, drops the track at the group boundary, and answers `NotFound` once the retired rung is no longer available).
 3. **Billing cursor and counters (`active.rs`)**:
    - Model `active::Consumer` and `Meter` across ladder resolution, resize retirement, zero-frame rung pruning, and an in-flight fetch beating retirement to encode after the rung became unpublished.
    - Prove `PublishedFlagTruthful`, `EncodingEdgeConsistent`, `NoUnboundedRetiredHandles`, and `CountersNeverLost` (an unpublished handle that encodes after retirement is re-reported as encoding while staying `published = false`, and handles that encoded stay retained).

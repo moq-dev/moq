@@ -127,4 +127,4 @@ Public API: additive (a streaming segment handle on `Rendition`; `range` on
 ## Related
 
 - [Serve LL-HLS playlists](/quest/0.22.x/ll-hls/playlist.md) - lists these parts
-- [Prove moq-hls export grid, segment window, and driver invariants with kla](/quest/0.22.x/kla-non-core/hls-export.md) - preserve and extend the proved `grid`/`segments` `kla` invariants when bumping `grid::RULES` to 4 and adding open-segment parts
+- [Prove moq-hls export grid, segment window, and driver invariants with kla](/quest/0.22.x/kla-non-core/hls-export.md) - if already landed, preserve and extend the proved `grid`/`segments` `kla` invariants when bumping `grid::RULES` to 4 and adding open-segment parts

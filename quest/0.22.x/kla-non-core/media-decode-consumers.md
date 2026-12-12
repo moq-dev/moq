@@ -27,4 +27,4 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/kla: publish a `kla` release with the serial `History` API and adopt it in `moq`'s workspace `Cargo.toml` ([moq-dev/moq#11390](https://github.com/moq-dev/moq/issues/11390)); verify with `cargo info kla` and that root `Cargo.toml` pins a release exposing `kla::history`
+- kixel-ai/kla: publish a `kla` release with the serial `History` API; verify with `cargo info kla` (whichever quest runs first bumps `kla` in workspace `Cargo.toml`, coordinating with [moq-dev/moq#11390](https://github.com/moq-dev/moq/issues/11390))

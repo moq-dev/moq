@@ -15,13 +15,13 @@ Scope:
 
 1. **Grid placement and multi-edge agreement (`export/grid.rs`)**:
    - Check pure `Machine` transitions for two exporters observing the same bounded stream of groups, frames, pauses, overruns, and `GROUP_END` arrivals from different join points and arrival orders.
-   - Prove `EdgeAgreement` (identical segment numbers, `EXT-X-MEDIA-SEQUENCE`, and gap slots for every segment both edges prove whole), `GroupNeverSplit`, and `ExtinfBounded` (`EXTINF <= 2 * segment_length`).
+   - Prove `EdgeAgreement` (identical segment numbers, `EXT-X-MEDIA-SEQUENCE`, and gap slots for every segment both edges prove whole), `GroupNeverSplit`, `NonFinalExtinfBounded` (`EXTINF <= 2 * segment_length` for every non-final slot), and `FinalOverrunPreserved` (a final segment that overruns the grid is listed intact rather than truncated or dropped).
 2. **Segment window, recorder cursor, and discontinuities (`export/segments.rs`, `export/renditions.rs`)**:
    - Extract or drive pure transitions across `Phase::{Live, Ended, Cut, Failed}`, `MAX_SEGMENTS` eviction, resets, reconfigures, and publisher-run restarts.
-   - Prove `CutIsFrozen` (no later append, trim, or failure mutates a cut window), `DiscontinuityMonotonic` per `(Kind, name)` across reconfigures and restarts, and `CursorNoDuplicateOrSilentGap` (a `segments::Consumer` either yields each consecutive segment once or observes eviction/reset explicitly).
+   - Prove `CutIsFrozen` (no later append, trim, or failure mutates a cut window), `DiscontinuityMonotonic` per `(Kind, name)` across reconfigures and restarts, and `CursorDeliverySound` (accounting for permitted skips of unavailable rows already listed at join and `MAX_SEGMENTS` gap-window jumps after long pauses, eligible rows arrive at most once in strictly increasing sequence order and unexpected loss surfaces an explicit failure/reset).
 3. **Driver lead priority and drain (`export/driver.rs`)**:
    - Model `Driver` (`leads` vs `tasks` lanes, inbox close, `Broadcaster::drop` while a recording cursor holds a rendition alive) with `kla::live`.
-   - Prove a catalog reconfigure on `leads` always retires its rendition before the rendition's media watcher on `tasks` consumes post-reconfigure groups, and `Driver` always reaches `Poll::Ready(())` once all owners drop.
+   - Prove that whenever a catalog reconfigure on `leads` is ready to read, `Driver` polls it ahead of `tasks` so the old rendition retires before its watcher reads post-reconfigure groups; when a resized media group arrives before the catalog update on its separate track, verify the old watcher closes the predecessor's segment while excluding the new media from the old rendition; and prove `Driver` always reaches `Poll::Ready(())` once all owners drop.
 4. Add witness (`find`) or negative-control checks proving each invariant fails on a broken variant. Fix small non-breaking root causes inline; file reproducible fix quests for larger ones.
 
 Public API: none. Wire: none.
