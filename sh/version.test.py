@@ -374,6 +374,16 @@ class Versions(unittest.TestCase):
         # Other crates keep their versions.
         shared = tomllib.loads((self.root / "rs/shared/Cargo.toml").read_text())
         self.assertEqual(shared["package"]["version"], "0.21.3")
+        # A drifted group catches up to its newest member, which keeps its patch.
+        self.crate("grouped", "0.8.3", '[dependencies]\nindependent = { path = "../independent", version = "0.7.0" }\n')
+        self.call("cargo", "update", "--offline", "-p", "grouped")
+        self.commit("feat!: grouped breaks alone")
+        self.check(ok=False)
+        self.group_cut("pair", "0.8.0")
+        for name, expected in (("independent", "0.8.0"), ("grouped", "0.8.3")):
+            manifest = tomllib.loads((self.root / f"rs/{name}/Cargo.toml").read_text())
+            self.assertEqual(manifest["package"]["version"], expected)
+        self.check()
 
 
 if __name__ == "__main__":

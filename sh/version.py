@@ -294,10 +294,15 @@ def bump_group(root, config, group, target):
         raise ValueError(f"no rust version group named {group!r}")
     metadata = cargo_metadata(root)
     current = {p["name"]: version(p["version"]) for p in metadata["packages"] if p["name"] in names}
-    if any(v[:2] >= (major, minor) for v in current.values()):
-        raise ValueError(f"version group {group}: {target} must be a newer minor than every member")
+    if any(v[:2] > (major, minor) for v in current.values()):
+        raise ValueError(f"version group {group}: {target} must not be below any member's minor")
+    # Members already on the target minor keep their patch, so a drifted group can
+    # catch up to its newest member.
+    behind = sorted(n for n, v in current.items() if v[:2] < (major, minor))
+    if not behind:
+        raise ValueError(f"version group {group}: every member is already on {major}.{minor}")
     with restoring(root, metadata, {}):
-        set_rust(root, names, target)
+        set_rust(root, behind, target)
         check(root, config)
 
 
