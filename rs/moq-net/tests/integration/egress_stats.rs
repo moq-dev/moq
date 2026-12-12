@@ -290,12 +290,16 @@ async fn egress_counts_each_delivered_group_once_without_a_downstream_cache() {
 /// What `session` reports it sent on the track `name` of `room`, once some handle holds it:
 /// subscriptions, bytes, frames, groups, and datagrams.
 fn egress(session: &stats::Session, name: &str) -> Option<(u64, u64, u64, u64, u64)> {
-	session
-		.track(&moq_net::Path::from_static("room"), name)
-		.map(|entry| {
-			let egress = entry.egress;
-			(egress.subscriptions, egress.bytes, egress.frames, egress.groups, egress.datagrams)
-		})
+	session.track(&moq_net::Path::from_static("room"), name).map(|entry| {
+		let egress = entry.egress;
+		(
+			egress.subscriptions,
+			egress.bytes,
+			egress.frames,
+			egress.groups,
+			egress.datagrams,
+		)
+	})
 }
 
 /// Two sessions served from one publisher, each subscribed to a different track of one
@@ -409,7 +413,11 @@ async fn each_session_reports_the_tracks_it_carries() {
 			let (subscriptions, bytes, frames, groups, _) = egress(session, name).expect("subscribed again");
 			assert_eq!(subscriptions, 1, "{version}: {name} again");
 			assert!((1..=2).contains(&groups), "{version}: {name} again: {groups} groups");
-			assert_eq!((frames, bytes), (groups, groups * size as u64), "{version}: {name} again");
+			assert_eq!(
+				(frames, bytes),
+				(groups, groups * size as u64),
+				"{version}: {name} again"
+			);
 		}
 		drop(readers);
 		drop(pairs);
@@ -506,7 +514,10 @@ async fn a_datagram_track_lists_with_its_datagrams() {
 			.expect("the publisher answered");
 
 		producer
-			.write(moq_net::datagram::Datagram::new(Timestamp::from_millis(1).unwrap(), PAYLOAD))
+			.write(moq_net::datagram::Datagram::new(
+				Timestamp::from_millis(1).unwrap(),
+				PAYLOAD,
+			))
 			.unwrap();
 		let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 			.await
@@ -543,10 +554,13 @@ async fn lookups_and_metadata_subscriptions_list_nothing() {
 		.create_track("data", Info::default().with_timescale(Timescale::MILLI))
 		.unwrap();
 	route.announce().unwrap();
-	let broadcast = kio::clock::timeout(TIMEOUT, publisher.consume().with_stats(session.clone()).request("room", None))
-		.await
-		.expect("resolve timeout")
-		.expect("broadcast resolves");
+	let broadcast = kio::clock::timeout(
+		TIMEOUT,
+		publisher.consume().with_stats(session.clone()).request("room", None),
+	)
+	.await
+	.expect("resolve timeout")
+	.expect("broadcast resolves");
 
 	let lookup = broadcast.track("data").unwrap();
 	let info = kio::clock::timeout(TIMEOUT, lookup.info())

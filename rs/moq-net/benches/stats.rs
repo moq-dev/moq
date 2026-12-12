@@ -2,6 +2,10 @@
 //! one reused report, swept over broadcasts, tiers, labels, sessions and connections
 //! so a cost that grows faster than the entries it reports shows up as a slope.
 //!
+//! The `write` benches time one payload bump through each kind of meter, and the `tracks`
+//! benches tagged sessions subscribing to, fetching, and reading the tracks of one
+//! broadcast, swept over sessions and tracks.
+//!
 //! Run with `cargo bench -p moq-net --bench stats`.
 
 use std::fmt;
@@ -177,6 +181,201 @@ mod stats {
 		#[bench(setup = session)]
 		fn session_bytes((_, meter): &(stats::Registry, fuzz::Meter)) {
 			meter.bytes(1)
+		}
+
+		fn track() -> (stats::Registry, fuzz::Meter) {
+			let registry = stats::Registry::new(stats::Config::new());
+			let meter = fuzz::track_meter(&registry, stats::Tier::default(), "root", "room/live", "video");
+			(registry, meter)
+		}
+
+		/// A session's meter narrowed to one track, which also counts the track's bytes.
+		#[bench(setup = track)]
+		fn track_bytes((_, meter): &(stats::Registry, fuzz::Meter)) {
+			meter.bytes(1)
+		}
+	}
+
+	/// Tagged sessions reading tracks of one broadcast through the model, as a relay's
+	/// egress does, swept over `<sessions>x<tracks>`. Each session counts each track it
+	/// reads apart, so a cost that grows with either axis beyond the reads shows up as a
+	/// slope.
+	mod tracks {
+		use std::hint::black_box;
+		use std::task::Poll;
+
+		use moq_net::{Timestamp, broadcast, frame::Frame, origin, stats, track};
+		use swole::bench;
+
+		use super::super::{Case, cases};
+
+		fn sweep() -> Vec<Case> {
+			cases(&[1, 10, 100], &[1, 10, 100])
+		}
+
+		fn items(Case(sessions, tracks): Case) -> usize {
+			sessions * tracks
+		}
+
+		/// One broadcast of `tracks` tracks, each holding one finished group, and one
+		/// tagged session per reader, each with its view of the broadcast.
+		struct Tracks {
+			_registry: stats::Registry,
+			driver: origin::Driver,
+			_route: origin::Route,
+			tracks: Vec<track::Producer>,
+			names: Vec<String>,
+			sessions: Vec<stats::Session>,
+			broadcasts: Vec<broadcast::Consumer>,
+			waiter: kio::Waiter,
+			/// The next group's key.
+			next: u64,
+		}
+
+		fn setup(Case(sessions, tracks): Case) -> Tracks {
+			let registry = stats::Registry::new(stats::Config::new());
+			let (producer, driver) = origin::Producer::new(origin::Config::default());
+			let route = producer.route("room", origin::RouteOptions::default()).unwrap();
+			let names: Vec<String> = (0..tracks).map(|i| format!("track{i}")).collect();
+			let info = track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+			let tracks: Vec<_> = names
+				.iter()
+				.map(|name| {
+					let track = route.broadcast().create_track(name.as_str(), info.clone()).unwrap();
+					track
+						.append_group(Frame::new(Timestamp::ZERO, &b"frame"[..]))
+						.unwrap()
+						.finish()
+						.unwrap();
+					track
+				})
+				.collect();
+			route.announce().unwrap();
+			let sessions: Vec<_> = (0..sessions)
+				.map(|i| {
+					registry.tier(stats::Tier::default()).session(stats::SessionInfo::new(
+						moq_net::Path::new(&format!("session{i}")).unwrap(),
+					))
+				})
+				.collect();
+			let waiter = kio::Waiter::noop();
+			let mut driver = driver;
+			let broadcasts = sessions
+				.iter()
+				.map(|session| {
+					let mut pending = producer.consume().with_stats(session.clone()).request("room", None);
+					resolve(&mut driver, &waiter, &mut *pending).unwrap()
+				})
+				.collect();
+			Tracks {
+				_registry: registry,
+				driver,
+				_route: route,
+				tracks,
+				names,
+				sessions,
+				broadcasts,
+				waiter,
+				next: 1,
+			}
+		}
+
+		/// Poll `pending` to its answer, running the origin's driver between polls.
+		fn resolve<T: kio::Task>(driver: &mut origin::Driver, waiter: &kio::Waiter, pending: &mut T) -> T::Output {
+			for _ in 0..10 {
+				if let Poll::Ready(output) = pending.poll(waiter) {
+					return output;
+				}
+				driver.poll(moq_net::clock::Instant::now(), waiter).unwrap();
+			}
+			panic!("a local request resolves once the driver runs");
+		}
+
+		impl Tracks {
+			fn subscribe(&mut self, session: usize, track: usize) -> track::Subscriber {
+				let mut pending = self.broadcasts[session]
+					.track(&self.names[track])
+					.unwrap()
+					.subscribe(None);
+				resolve(&mut self.driver, &self.waiter, &mut *pending).unwrap()
+			}
+		}
+
+		/// Every session subscribes to every track and drops the subscription, as viewers
+		/// joining and leaving do.
+		#[bench(args = sweep(), setup = setup, items = items)]
+		fn subscribe_churn(input: &mut Tracks) {
+			for session in 0..input.broadcasts.len() {
+				for track in 0..input.names.len() {
+					black_box(input.subscribe(session, track));
+				}
+			}
+		}
+
+		/// Every session fetches each track's group, reads its frame, and drops it, one
+		/// fetch after another.
+		#[bench(args = sweep(), setup = setup, items = items)]
+		fn fetch_churn(input: &mut Tracks) {
+			for session in 0..input.broadcasts.len() {
+				for track in 0..input.names.len() {
+					let consumer = input.broadcasts[session].track(&input.names[track]).unwrap();
+					let mut pending = consumer.fetch_group(0, None);
+					let mut group = resolve(&mut input.driver, &input.waiter, &mut *pending).unwrap();
+					let Poll::Ready(Ok(Some(frame))) = group.poll_read_frame(&input.waiter) else {
+						panic!("a finished group reads at once");
+					};
+					black_box(frame);
+				}
+			}
+		}
+
+		/// The sessions' subscriptions to every track, beside the broadcast they read.
+		struct Fanout {
+			tracks: Tracks,
+			subscribers: Vec<track::Subscriber>,
+		}
+
+		fn fanout(case: Case) -> Fanout {
+			let mut tracks = setup(case);
+			let mut subscribers = Vec::new();
+			for session in 0..tracks.broadcasts.len() {
+				for track in 0..tracks.names.len() {
+					let mut subscriber = tracks.subscribe(session, track);
+					// The group from before the subscription, if it is handed out.
+					while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&tracks.waiter) {}
+					subscribers.push(subscriber);
+				}
+			}
+			let room = moq_net::Path::from_static("room");
+			let counted = tracks.sessions[0]
+				.track(&room, &tracks.names[0])
+				.map(|entry| entry.egress.subscriptions);
+			assert_eq!(counted, Some(1), "each session counts the tracks it reads");
+			Fanout { tracks, subscribers }
+		}
+
+		/// One finished group on every track, read whole by every session's subscriber.
+		#[bench(args = sweep(), setup = fanout, items = items)]
+		fn fanout_group(input: &mut Fanout) {
+			let at = Timestamp::from_millis(input.tracks.next).unwrap();
+			input.tracks.next += 1;
+			for track in &input.tracks.tracks {
+				track
+					.append_group(Frame::new(at, &b"frame"[..]))
+					.unwrap()
+					.finish()
+					.unwrap();
+			}
+			let waiter = &input.tracks.waiter;
+			for subscriber in &mut input.subscribers {
+				let Poll::Ready(Ok(Some(mut group))) = subscriber.poll_recv_group(waiter) else {
+					panic!("a finished group is handed out at once");
+				};
+				let Poll::Ready(Ok(Some(frame))) = group.poll_read_frame(waiter) else {
+					panic!("a finished group reads at once");
+				};
+				black_box(frame);
+			}
 		}
 	}
 

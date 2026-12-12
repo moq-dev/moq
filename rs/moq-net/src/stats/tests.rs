@@ -1263,7 +1263,10 @@ fn each_session_counts_its_own_tracks() {
 				.session(SessionInfo::new(crate::Path::from_static(label)))
 		})
 		.into();
-	let scopes: Vec<_> = sessions.iter().map(|ctx| ctx.egress(path.clone()).track("data")).collect();
+	let scopes: Vec<_> = sessions
+		.iter()
+		.map(|ctx| ctx.egress(path.clone()).track("data"))
+		.collect();
 	scopes[0].meter().bytes(3);
 	scopes[1].meter().bytes(5);
 	assert_eq!(sessions[0].track(&path, "data").unwrap().egress.bytes, 3);
