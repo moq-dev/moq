@@ -40,14 +40,6 @@ pub(super) struct Slot {
 	queued: Option<Queued>,
 }
 
-impl Slot {
-	/// Whether the stream belongs to a send group.
-	#[inline]
-	pub(super) fn is_grouped(&self) -> bool {
-		self.group.is_some()
-	}
-}
-
 #[derive(Debug, Clone, Copy)]
 enum Queued {
 	/// The stream a group resumes first, when fairness between its streams is off.
@@ -205,6 +197,8 @@ pub(super) struct Schedule<K, D> {
 	/// demand once `levels_stale`, which only a writer short of credit asks for.
 	member_levels: Vec<i64>,
 	levels_stale: bool,
+	/// Streams that name a group.
+	grouped: u32,
 }
 
 impl<K: Copy, D> Schedule<K, D> {
@@ -222,6 +216,7 @@ impl<K: Copy, D> Schedule<K, D> {
 			deferred: Vec::new(),
 			member_levels: Vec::new(),
 			levels_stale: false,
+			grouped: 0,
 		}
 	}
 
@@ -274,6 +269,12 @@ impl<K: Copy, D> Schedule<K, D> {
 
 	pub(super) fn group_priority(&self, group: usize) -> i64 {
 		self.groups[group].priority
+	}
+
+	/// Whether any stream belongs to a send group.
+	#[inline]
+	pub(super) fn any_grouped(&self) -> bool {
+		self.grouped > 0
 	}
 
 	/// The priority of the group a stream belongs to, or `None` while ungrouped.
@@ -329,6 +330,7 @@ impl<K: Copy, D> Schedule<K, D> {
 		if let Some(group) = group {
 			self.groups[group].members += 1;
 			self.levels_stale |= self.groups[group].members == 1;
+			self.grouped += 1;
 		}
 		if queued {
 			self.push(id, slot, priority);
@@ -655,6 +657,7 @@ impl<K: Copy, D> Schedule<K, D> {
 		if let Some(group) = slot.group.take() {
 			self.groups[group].members -= 1;
 			self.levels_stale |= self.groups[group].members == 0;
+			self.grouped -= 1;
 			self.free_group(group);
 		}
 	}

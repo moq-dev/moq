@@ -128,11 +128,13 @@ struct Line {
 	seq: u64,
 }
 
-/// What a polling writer may take: its own grant, and in all.
-#[derive(Debug, Clone, Copy)]
+/// What a polling writer may take: its own grant, and in all, and whether it was waiting in
+/// line before the poll ended its wait.
+#[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Admitted {
 	pub(super) own: u64,
 	pub(super) limit: u64,
+	pub(super) was_waiting: bool,
 }
 
 impl Admission {
@@ -173,7 +175,23 @@ impl Admission {
 		Admitted {
 			own,
 			limit: own + shared,
+			was_waiting: false,
 		}
+	}
+
+	/// Cut the grant of `id` to the `need` bytes its write can take, returning whether credit
+	/// was freed, which passes on before the write rather than after.
+	pub(super) fn trim(&mut self, id: StreamId, need: u64) -> bool {
+		let Some(line) = &mut self.line else {
+			return false;
+		};
+		let Some(grant) = line.grants.iter_mut().find(|grant| grant.id == id) else {
+			return false;
+		};
+		let excess = grant.bytes.saturating_sub(need);
+		grant.bytes -= excess;
+		line.granted -= excess;
+		excess > 0
 	}
 
 	/// Wait in line for credit to write `demand` bytes, behind every writer of a higher rank.

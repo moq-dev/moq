@@ -1326,6 +1326,44 @@ impl StreamsState {
 		}
 	}
 
+	/// What of `room` the writer of `id` may take for `demand` bytes, when the write path's
+	/// usual case does not settle it
+	///
+	/// A writer granted credit keeps only what this write can take of it, and passes the rest on
+	/// now, so a write that fits leaves nothing of its grant to pass on after it.
+	pub(super) fn admit(&mut self, id: StreamId, room: u64, demand: u64) -> admission::Admitted {
+		let Some(stream) = self.send.get(&id).and_then(|s| s.as_deref()) else {
+			// Its state is not allocated yet, so it is ungrouped and neither waits nor holds a grant
+			let free = room.saturating_sub(self.admission.granted());
+			return admission::Admitted {
+				own: 0,
+				limit: free,
+				was_waiting: false,
+			};
+		};
+		let need = demand.min(stream.max_data - stream.offset());
+		let rank = stream.rank(&self.pending);
+		if self.admission.trim(id, need) {
+			self.pass_credit();
+		}
+		let base = self.headroom_base();
+		let stream = self.send.get_mut(&id).and_then(|s| s.as_mut()).expect("checked above");
+		let was_waiting = stream.blocked == admission::Blocked::Waiting;
+		let pending = &mut self.pending;
+		let admitted = self.admission.admit(
+			id,
+			&mut stream.blocked,
+			room,
+			demand,
+			admission::Rank::max_headroom(base),
+			|| rank.headroom(base, |priority, cap| pending.levels_above(priority, cap)),
+		);
+		admission::Admitted {
+			was_waiting,
+			..admitted
+		}
+	}
+
 	/// The headroom base for this connection's windows.
 	pub(super) fn headroom_base(&self) -> u64 {
 		admission::headroom_base(self.send_window, self.peer_window)

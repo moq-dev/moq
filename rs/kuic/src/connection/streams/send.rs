@@ -8,7 +8,7 @@ use tracing::trace;
 
 use super::{
 	Schedule, StreamsState,
-	admission::{self, Admitted, Blocked, Rank},
+	admission::{Admitted, Blocked, Rank},
 	schedule::Slot,
 };
 use crate::connection::{ConnectionTag, send_buffer::SendBuffer, spaces::Retransmits, waits::Wait};
@@ -510,32 +510,32 @@ impl<'a> Stream<'a> {
 		}
 
 		let room = self.state.write_limit();
+		let admitted = match self.state.admission.is_idle() {
+			// No writer is blocked or holds a grant, and no headroom could reach this write: no
+			// stream is grouped, or there is room to spare. The usual case.
+			true if !self.state.pending.any_grouped()
+				|| room >= (data.remaining() as u64).saturating_add(Rank::max_headroom(self.state.headroom_base())) =>
+			{
+				Admitted {
+					own: 0,
+					limit: room,
+					was_waiting: false,
+				}
+			}
+			_ => self.state.admit(self.id, room, data.remaining() as u64),
+		};
+		let Admitted {
+			own,
+			limit,
+			was_waiting,
+		} = admitted;
 		let max_data = self.state.max_send_data(self.id);
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
-			return Err(self.gone());
-		};
-		// Admission ends the wait, which a poll without a waiter keeps only for an earlier poll's.
-		// Nothing waits on the usual path.
-		let mut was_waiting = false;
-		let Admitted { own, limit } = match !stream.slot.is_grouped() && self.state.admission.is_idle() {
-			// No writer is blocked or holds a grant, and an ungrouped stream keeps no headroom:
-			// the usual case
-			true => Admitted { own: 0, limit: room },
-			false => {
-				let base = admission::headroom_base(self.state.send_window, self.state.peer_window);
-				was_waiting = stream.blocked == Blocked::Waiting;
-				let rank = stream.rank(&self.state.pending);
-				let pending = &mut self.state.pending;
-				let demand = data.remaining() as u64;
-				self.state.admission.admit(
-					self.id,
-					&mut stream.blocked,
-					room,
-					demand,
-					Rank::max_headroom(base),
-					|| rank.headroom(base, |priority, cap| pending.levels_above(priority, cap)),
-				)
+			// A grant it held passes on
+			if own > 0 {
+				self.state.pass_credit();
 			}
+			return Err(self.gone());
 		};
 		let was_pending = stream.is_pending();
 		let written = match stream.write(data, limit) {
@@ -580,26 +580,19 @@ impl<'a> Stream<'a> {
 					self.pending.stream_data_blocked.insert(self.id);
 					self.state.waits.wake_transmit();
 				}
-				// Blocked on its own stream credit, so a grant it held passes on
-				if own > 0 {
-					self.state.pass_credit();
-				}
 			}
 			return Ok(None);
 		};
-		if written > 0 {
-			self.state.data_sent += written as u64;
-			self.state.buffered_data += written as u64;
-			trace!(stream = %self.id, "wrote {} bytes", written);
-			if !was_pending {
-				self.state.pending.push(self.id, &mut stream.slot, stream.priority);
-			}
-			self.state.waits.wake_transmit();
+		if written == 0 {
+			return Ok(Some(0));
 		}
-		// What the writer left of the credit it was granted passes on
-		if own > 0 {
-			self.state.pass_credit();
+		self.state.data_sent += written as u64;
+		self.state.buffered_data += written as u64;
+		trace!(stream = %self.id, "wrote {} bytes", written);
+		if !was_pending {
+			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
 		}
+		self.state.waits.wake_transmit();
 		Ok(Some(written))
 	}
 
