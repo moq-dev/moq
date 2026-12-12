@@ -62,7 +62,7 @@ fn payload(nal: &[u8], header: usize) -> &[u8] {
 }
 
 /// The four-byte Annex B start code preceding a NAL unit.
-pub const START_CODE: Bytes = Bytes::from_static(&[0, 0, 0, 1]);
+pub(crate) const START_CODE: Bytes = Bytes::from_static(&[0, 0, 0, 1]);
 
 /// Annex B parsing errors.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -218,11 +218,19 @@ pub(crate) type ParameterSets = BTreeMap<(u8, u32), Bytes>;
 /// Adopt the parameter sets of one type that an access unit or init defined: each layer it
 /// defined any for replaces that layer's retained sets, dropping ids the new configuration no
 /// longer uses, while every other layer keeps its own. An empty `sets` changes nothing.
-pub(crate) fn adopt_parameter_sets(retained: &mut ParameterSets, mut sets: ParameterSets) {
+///
+/// Returns whether the retained sets changed. Only the replaced layers are compared, so this
+/// reads no more bytes than `sets` holds.
+pub(crate) fn adopt_parameter_sets(retained: &mut ParameterSets, mut sets: ParameterSets) -> bool {
 	let defined = layers(&sets);
+	let changed = retained
+		.iter()
+		.filter(|&(&(layer, _), _)| defined & 1 << layer != 0)
+		.ne(sets.iter());
 	retained.retain(|&(layer, _), _| defined & 1 << layer == 0);
 	// Appending to an emptied map moves `sets` in rather than inserting each set.
 	retained.append(&mut sets);
+	changed
 }
 
 /// The layers `sets` holds any for, as a bitmask: `nuh_layer_id` has six bits.
@@ -291,8 +299,8 @@ impl InBandCodec {
 	/// Annex-B init defines. A type the init omits keeps its retained sets.
 	///
 	/// Each init replaces the last one's sets rather than accumulating onto them, as a keyframe's
-	/// inline sets do in [`reconcile_keyframe_params`].
-	pub(crate) fn adopt_init(self, data: &[u8], retained: &mut [&mut ParameterSets]) -> Result<()> {
+	/// inline sets do in [`reconcile_keyframe_params`]. Returns whether the retained sets changed.
+	pub(crate) fn adopt_init(self, data: &[u8], retained: &mut [&mut ParameterSets]) -> Result<bool> {
 		let types = self.parameter_sets();
 		debug_assert_eq!(types.len(), retained.len());
 		let mut sets = vec![ParameterSets::new(); types.len()];
@@ -305,10 +313,11 @@ impl InBandCodec {
 				self.insert_parameter_set(&mut sets[index], &nal)?;
 			}
 		}
+		let mut changed = false;
 		for (retained, set) in retained.iter_mut().zip(sets) {
-			adopt_parameter_sets(retained, set);
+			changed |= adopt_parameter_sets(retained, set);
 		}
-		Ok(())
+		Ok(changed)
 	}
 
 	fn delimiter(self) -> u8 {
@@ -437,21 +446,22 @@ fn length_prefix(out: &mut BytesMut, nal: &[u8]) -> Result<()> {
 ///   and each after those it references.
 ///
 /// `seen` is this AU's inline NALs (already appended to `chunks`); `retained` is
-/// the cross-GOP set re-injected on bare keyframes.
+/// the cross-GOP set re-injected on bare keyframes. Returns whether the retained sets changed.
 pub(crate) fn reconcile_keyframe_params(
 	codec: InBandCodec,
 	chunks: &mut BytesMut,
 	retained: &mut [&mut ParameterSets],
 	seen: &mut [&mut ParameterSets],
-) -> Result<()> {
+) -> Result<bool> {
 	let mut missing = false;
+	let mut changed = false;
 	for (retained, seen) in retained.iter_mut().zip(seen.iter_mut()) {
 		missing |= layers(retained) & !layers(seen) != 0;
-		adopt_parameter_sets(retained, std::mem::take(*seen));
+		changed |= adopt_parameter_sets(retained, std::mem::take(*seen));
 		seen.clone_from(retained);
 	}
 	if !missing {
-		return Ok(());
+		return Ok(changed);
 	}
 
 	let block = build_prefix(retained.iter().flat_map(|sets| sets.values()));
@@ -475,7 +485,7 @@ pub(crate) fn reconcile_keyframe_params(
 	if !injected {
 		chunks.extend_from_slice(&block);
 	}
-	Ok(())
+	Ok(changed)
 }
 
 /// Every NAL in a complete Annex-B buffer, including the final one that no start code terminates.
@@ -540,20 +550,8 @@ impl<'a, T: Buf + AsRef<[u8]> + 'a> Iterator for NalIterator<'a, T> {
 	}
 }
 
-/// Rewrite a length-prefixed NALU buffer (avc1/hvc1 sample, each NAL preceded
-/// by a `length_size`-byte big-endian length) into Annex-B by replacing every
-/// length prefix with a 4-byte start code. This is the inverse of the
-/// length-prefixing done by [`crate::codec::h264::Avc1`] / [`crate::codec::h265::Hvc1`].
-pub fn length_prefixed_to_annexb(data: &[u8], length_size: usize, out: &mut Vec<u8>) -> Result<()> {
-	for nal in length_prefixed_nals(data, length_size)? {
-		out.extend_from_slice(&START_CODE);
-		out.extend_from_slice(nal?);
-	}
-	Ok(())
-}
-
 /// Return the leading start code size, or `None` if more bytes are needed.
-pub fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
+pub(crate) fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
 	if b.len() < 3 {
 		return Ok(None);
 	}
@@ -715,23 +713,6 @@ mod tests {
 		let mut expected = prefix.to_vec();
 		expected.extend_from_slice(&[0, 0, 0, 1, 0x09, 1, 0x80]);
 		assert_eq!(from_length_prefixed(payload, 4, Some(&prefix)).unwrap(), expected);
-	}
-
-	#[test]
-	fn length_prefixed_to_annexb_rewrites_prefixes() {
-		// Two 4-byte-length-prefixed NALs -> two start-code-delimited NALs.
-		let input = [0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 3, 0x68, 0xce, 0x3c];
-		let mut out = Vec::new();
-		length_prefixed_to_annexb(&input, 4, &mut out).unwrap();
-		assert_eq!(out, vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0x3c]);
-	}
-
-	#[test]
-	fn length_prefixed_to_annexb_rejects_truncated() {
-		// Declared length (5) overruns the buffer.
-		let input = [0, 0, 0, 5, 0x67];
-		let mut out = Vec::new();
-		assert!(length_prefixed_to_annexb(&input, 4, &mut out).is_err());
 	}
 
 	// Tests for after_start_code - validates and measures start code at buffer beginning

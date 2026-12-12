@@ -73,7 +73,7 @@ fn main() -> anyhow::Result<()> {
 				);
 				wanted[index] = now;
 			}
-			if now && !camera.render(rgb, frame, frame * 33_333) {
+			if now && camera.render(rgb, frame, frame * 33_333).is_none() {
 				eprintln!("standin: frame {frame} dropped, every slot busy");
 			}
 		}

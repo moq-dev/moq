@@ -29,6 +29,11 @@ watch.setAttribute("name", required("broadcast"));
 // the element rejects `delay="250"`.
 watch.setAttribute("delay", params.get("delay") ?? "auto");
 watch.appendChild(document.createElement("canvas"));
+// The player picks a rendition no larger than it is shown, so a player shown at the top rung's size
+// leaves bandwidth alone to choose the rung. The tone rows have no picture to show.
+watch.style.display = "block";
+watch.style.width = "640px";
+watch.style.height = "480px";
 document.body.appendChild(watch);
 
 // Audio is the measurement: muted, nothing would reach the ring. Volume first, because un-muting

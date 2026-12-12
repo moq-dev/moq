@@ -205,12 +205,12 @@ export async function probeScale(
 			size = 0;
 			const options: EncodeOptions = { keyFrame: true, [codec]: { quantizer } };
 			encoder.encode(frame, options);
-			const flushed = await effect.race(
+			const flushed = await effect.race([
 				encoder.flush().then(
 					() => true,
 					() => false,
 				),
-			);
+			]);
 			if (flushed === undefined) return;
 			if (!flushed) break;
 			sizes.push(size);

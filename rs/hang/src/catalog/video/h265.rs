@@ -29,9 +29,8 @@ pub struct H265 {
 	/// The HEVC codec string renders this bit-reversed, so raw `[0x60, 0, 0, 0]` prints as `6`.
 	pub profile_compatibility_flags: [u8; 4],
 
-	/// Tier flag: false = 'L' (Low), true = 'H' (High)
-	/// 0 = 'L', 1 = 'H'
-	pub tier_flag: bool,
+	/// Tier (`L` for Main or `H` in the codec string).
+	pub tier: crate::catalog::Tier,
 	/// Level IDC identifying the level
 	pub level_idc: u8,
 
@@ -82,9 +81,9 @@ impl fmt::Display for H265 {
 			},
 			self.profile_idc,
 			compatibility,
-			match self.tier_flag {
-				true => "H",
-				false => "L",
+			match self.tier {
+				crate::catalog::Tier::High => "H",
+				crate::catalog::Tier::Main => "L",
 			},
 			self.level_idc,
 			constraints,
@@ -119,9 +118,9 @@ impl FromStr for H265 {
 
 		let level = parts.next().ok_or(Error::InvalidCodec)?;
 
-		let tier_flag = match level.as_bytes().first() {
-			Some(b'H') => true,
-			Some(b'L') => false,
+		let tier = match level.as_bytes().first() {
+			Some(b'H') => crate::catalog::Tier::High,
+			Some(b'L') => crate::catalog::Tier::Main,
 			_ => return Err(Error::InvalidCodec),
 		};
 
@@ -146,7 +145,7 @@ impl FromStr for H265 {
 			profile_space,
 			profile_idc,
 			profile_compatibility_flags,
-			tier_flag,
+			tier,
 			level_idc,
 			constraint_flags,
 		})
@@ -168,7 +167,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0xB0, 0, 0, 0, 0, 0],
 		}
@@ -190,7 +189,7 @@ mod tests {
 			profile_idc: 4,
 			// Raw 0x82000000 renders bit-reversed as "41".
 			profile_compatibility_flags: [0x82, 0, 0, 0],
-			tier_flag: true,
+			tier: crate::catalog::Tier::High,
 			level_idc: 120,
 			constraint_flags: [0xB0, 0x23, 0, 0, 0, 0],
 		};
@@ -223,7 +222,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 150,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		};
@@ -242,7 +241,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0, 0, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		};
@@ -259,7 +258,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0x80, 0, 0],
-			tier_flag: false,
+			tier: crate::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		};

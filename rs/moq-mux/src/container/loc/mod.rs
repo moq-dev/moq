@@ -4,10 +4,43 @@
 //! holds a small property block (timestamp, optional per-frame
 //! timescale) followed by the codec bitstream. Defaults to microsecond
 //! timestamps. See [draft-ietf-moq-loc-04](https://www.ietf.org/archive/id/draft-ietf-moq-loc-04.html).
+//!
+//! [`Wire`] is the container a track reads and writes; [`encode`] and [`decode`] handle one
+//! [`Frame`] on its own.
+//!
+//! # Wire format
+//!
+//! A LOC frame is laid out as:
+//!
+//! ```text
+//! [varint: properties_length]
+//! [properties_block: properties_length bytes of KVPs]
+//! [codec_bitstream: remaining bytes]
+//! ```
+//!
+//! Each KVP starts with a delta-encoded type id, so properties are serialized in
+//! ascending type order. Even types carry a single varint value, odd types carry
+//! length-prefixed bytes. Recognized types:
+//!
+//! | ID   | Name        | Decoded into       |
+//! |------|-------------|--------------------|
+//! | 0x08 | Timescale   | [`Frame::timescale`] (optional, per-frame override) |
+//! | 0x0d | Video Config | Skipped. The hang catalog's `description` is authoritative. |
+//! | 0x10 | Timestamp   | [`Frame::timestamp`] (required) |
+//!
+//! Any other property is silently skipped on decode and never emitted on
+//! encode. Public properties are not handled here. They belong in the MoQ
+//! object header and are stripped by the transport layer.
+//!
+//! Varint encoding is QUIC-style throughout via [`moq_net::varint`].
 
 use moq_net::{Timescale, Timestamp};
 
-use crate::container::{Container, Frame, Kind};
+use crate::container::{self, Container, Kind};
+
+mod frame;
+
+pub use frame::{Error, Frame, decode, encode};
 
 /// LOC's catalog convention: timestamps are in microseconds when no per-frame
 /// 0x08 timescale property is present.
@@ -23,27 +56,19 @@ impl Wire {
 	/// The bytes preceding a frame's payload: its property block.
 	pub(crate) fn prefix(&self, timestamp: Timestamp) -> crate::Result<bytes::Bytes> {
 		let timestamp = timestamp.convert(DEFAULT_TIMESCALE).map_err(hang::Error::from)?;
-		Ok(moq_loc::encode(&moq_loc::Frame {
-			timestamp: timestamp.value(),
-			timescale: None,
-			payload: bytes::Bytes::new(),
-		})?)
+		Ok(encode(&Frame::new(timestamp.value(), bytes::Bytes::new()))?)
 	}
 }
 
 impl Container for Wire {
 	type Error = crate::Error;
 
-	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
+	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[container::Frame]) -> Result<(), Self::Error> {
 		for frame in frames {
 			// LOC's wire format omits per-frame timescale by convention; the catalog
 			// default is microseconds, so convert at the boundary.
 			let timestamp = frame.timestamp.convert(DEFAULT_TIMESCALE).map_err(hang::Error::from)?;
-			let data = moq_loc::encode(&moq_loc::Frame {
-				timestamp: timestamp.value(),
-				timescale: None,
-				payload: frame.payload.clone(),
-			})?;
+			let data = encode(&Frame::new(timestamp.value(), frame.payload.clone()))?;
 
 			// The property carries the presentation time, and the transport the newest so far
 			// (converted to the track's timescale), which never decreases within a group.
@@ -56,18 +81,18 @@ impl Container for Wire {
 		Ok(())
 	}
 
-	fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
+	fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<container::Frame>, Self::Error> {
 		// On a data track an object with no bytes is its discontinuity marker, not a frame.
 		// Elsewhere it is malformed, so it fails to decode below.
 		if self.0 == Kind::Data && frame.payload.is_empty() {
 			return Ok(Vec::new());
 		}
 
-		let loc = moq_loc::decode(frame.payload)?;
+		let loc = decode(frame.payload)?;
 		let scale = loc.timescale.unwrap_or(DEFAULT_TIMESCALE);
 		let timestamp = Timestamp::new(loc.timestamp, scale).map_err(hang::Error::from)?;
 
-		Ok(vec![Frame {
+		Ok(vec![container::Frame {
 			timestamp,
 			decode: None,
 			payload: loc.payload,
@@ -83,7 +108,7 @@ impl Container for Wire {
 		self.0
 	}
 
-	fn end(&self, frame: &Frame) -> Option<moq_net::Timestamp> {
+	fn end(&self, frame: &container::Frame) -> Option<moq_net::Timestamp> {
 		(self.0 != Kind::Data && frame.payload.is_empty()).then_some(frame.timestamp)
 	}
 
@@ -97,7 +122,7 @@ impl Container for Wire {
 		{
 			self.write(
 				group,
-				&[Frame {
+				&[container::Frame {
 					timestamp,
 					decode: None,
 					payload: bytes::Bytes::new(),

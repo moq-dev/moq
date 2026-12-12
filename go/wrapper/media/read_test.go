@@ -33,4 +33,8 @@ func TestMediaReadPreservesFramesAndBreaks(t *testing.T) {
 	if !reflect.DeepEqual(end, ReadEnd{End: tick}) {
 		t.Fatalf("end: %#v", end)
 	}
+	unknown, err := mediaRead(ffi.MoqMediaReadUnknown{})
+	if err != nil || unknown != (ReadUnknown{}) {
+		t.Fatalf("unknown: %#v, %v", unknown, err)
+	}
 }

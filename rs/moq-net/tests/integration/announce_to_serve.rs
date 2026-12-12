@@ -57,7 +57,7 @@ fn drain(announced: &mut moq_net::origin::Routes) -> Vec<String> {
 /// How a request for the path answers.
 async fn request(consumer: &origin::Consumer) -> Result<moq_net::broadcast::Consumer, String> {
 	consumer.request(PATH, None).await.map_err(|err| match err {
-		Error::Unroutable => "unroutable".to_string(),
+		Error::Stream(moq_net::StreamError::Unroutable) => "unroutable".to_string(),
 		err => err.to_string(),
 	})
 }

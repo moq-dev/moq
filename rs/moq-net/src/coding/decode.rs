@@ -261,7 +261,11 @@ impl<'a> Decoder<'a> {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
 		let start = self.buf;
-		let len = usize::try_from(self.varint()?).map_err(|_| DecodeError::BoundsExceeded)?;
+		let len = usize::try_from(self.varint()?).map_err(|_| {
+			// A length past `usize` (32-bit targets) fails like any other read: consuming nothing.
+			self.buf = start;
+			DecodeError::BoundsExceeded
+		})?;
 		self.slice(len).inspect_err(|_| self.buf = start)
 	}
 
@@ -283,34 +287,114 @@ impl<'a> Decoder<'a> {
 	}
 }
 
-#[cfg(test)]
-mod tests {
+/// Kani proofs over every input (`just rs kani`): each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
 	use super::*;
 
-	/// A short read must leave the decoder where it was, or a retry with more bytes
-	/// would start mid-value.
-	#[test]
-	fn short_consumes_nothing() {
-		let mut r = Decoder::new(&[0x05, b'a', b'b'], Form::Quic);
-		assert!(matches!(r.bytes(), Err(DecodeError::Short)));
-		assert_eq!(r.remaining(), 3);
+	/// The longest input the proofs try: past the longest varint, so a length prefix can be
+	/// followed by a body.
+	const MAX: usize = 12;
 
-		let mut r = Decoder::new(&[0x40], Form::Quic);
-		assert!(matches!(r.varint(), Err(DecodeError::Short)));
-		assert_eq!(r.remaining(), 1);
+	fn any_form() -> Form {
+		if kani::any() { Form::Quic } else { Form::LeadingOnes }
 	}
 
-	/// A short read reports how much it needed from the start, so a reader can wait for
-	/// all of it rather than retry once per byte.
-	#[test]
-	fn short_reports_what_it_needed() {
-		let mut r = Decoder::new(&[0x01, 0x05, b'a', b'b'], Form::Quic);
-		assert_eq!(r.varint().unwrap(), 1);
-		assert!(matches!(r.bytes(), Err(DecodeError::Short)));
-		assert_eq!(r.need(), 7, "a 5 byte body after two prefix bytes");
+	/// A decoder over any prefix of `bytes`, already advanced by up to its whole length.
+	fn any_decoder(bytes: &[u8; MAX]) -> Decoder<'_> {
+		let len: usize = kani::any_where(|&len| len <= MAX);
+		let mut r = Decoder::new(&bytes[..len], any_form());
+		let skip: usize = kani::any_where(|&skip| skip <= len);
+		r.slice(skip).unwrap();
+		r
+	}
 
-		let mut r = Decoder::new(&[0x40], Form::Quic);
-		assert!(matches!(r.varint(), Err(DecodeError::Short)));
-		assert_eq!(r.need(), 2);
+	/// A read returns exactly the bytes it consumed, from where the decoder stood, or fails
+	/// having consumed nothing and records a need past the end.
+	fn check(before: &Decoder<'_>, after: &Decoder<'_>, read: Result<&[u8], DecodeError>, want: Option<usize>) {
+		match read {
+			Ok(head) => {
+				assert_eq!(after.remaining() + head.len(), before.remaining());
+				assert_eq!(head, &before.buf[..head.len()]);
+				if let Some(want) = want {
+					assert_eq!(head.len(), want);
+				}
+			}
+			Err(DecodeError::Short) => {
+				assert_eq!(after.remaining(), before.remaining());
+				assert!(after.need() > before.len);
+			}
+			Err(_) => assert_eq!(after.remaining(), before.remaining()),
+		}
+	}
+
+	/// [`Decoder::slice`] never reads past its input, for every requested length.
+	#[kani::proof]
+	#[kani::unwind(14)]
+	fn slice_stays_in_bounds() {
+		let bytes: [u8; MAX] = kani::any();
+		let mut r = any_decoder(&bytes);
+		let before = r.clone();
+		let len: usize = kani::any();
+		let read = r.slice(len);
+		check(&before, &r, read, Some(len));
+	}
+
+	/// [`Decoder::sub`] hands out exactly the bytes it consumed, whatever length is asked.
+	#[kani::proof]
+	#[kani::unwind(14)]
+	fn sub_stays_in_bounds() {
+		let bytes: [u8; MAX] = kani::any();
+		let mut r = any_decoder(&bytes);
+		let before = r.clone();
+		let len: usize = kani::any();
+		match r.sub(len) {
+			Ok(mut sub) => {
+				assert_eq!(sub.form(), before.form());
+				let head = sub.rest();
+				check(&before, &r, Ok(head), Some(len));
+			}
+			Err(err) => check(&before, &r, Err(err), None),
+		}
+	}
+
+	/// [`Decoder::bytes`] reads a varint length and that many bytes, never past its input,
+	/// and a short read rewinds past the length too.
+	#[kani::proof]
+	#[kani::unwind(14)]
+	fn bytes_stays_in_bounds() {
+		let bytes: [u8; MAX] = kani::any();
+		let mut r = any_decoder(&bytes);
+		let before = r.clone();
+		let read = r.bytes();
+		match read {
+			Ok(body) => {
+				// The body starts right after the length prefix, and nothing else is consumed.
+				let (len, rest) = varint::read(before.buf, before.form()).unwrap();
+				assert_eq!(len, body.len() as u64);
+				assert_eq!(body, &rest[..body.len()]);
+				assert_eq!(r.remaining(), rest.len() - body.len());
+			}
+			Err(err) => check(&before, &r, Err(err), None),
+		}
+	}
+
+	/// [`Decoder::varint`] consumes exactly the encoding it read, or nothing.
+	#[kani::proof]
+	#[kani::unwind(14)]
+	fn varint_stays_in_bounds() {
+		let bytes: [u8; MAX] = kani::any();
+		let mut r = any_decoder(&bytes);
+		let before = r.clone();
+		match r.varint() {
+			Ok(value) => {
+				let (read, rest) = varint::read(before.buf, before.form()).unwrap();
+				assert_eq!((value, rest.len()), (read, r.remaining()));
+			}
+			Err(err) => check(&before, &r, Err(err), None),
+		}
 	}
 }
+
+#[cfg(test)]
+mod tests;

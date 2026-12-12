@@ -59,4 +59,3 @@ sent none.
 ## Related
 
 - [Track lock passes](/quest/m3/relay-track-lock.md) - `main`'s extra relay CPU per frame in the same workload
-- [QUIC connection lock and packet dispatch profile](/quest/m4/perf/quic-lock-contention.md) - the endpoint-to-connection packet hop this backlog sits behind

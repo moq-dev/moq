@@ -225,7 +225,7 @@ export class TooFarBehind extends Stream {
  * A frame is larger than a group can cache, so appending it would exceed the budget by itself.
  *
  * Raised locally by a frame write, and decoded from a moq-lite peer's `FRAME_TOO_LARGE` reset.
- * Mirrors the Rust `Error::FrameTooLarge`, which rejects the same frame before touching any state.
+ * Mirrors the Rust `StreamError::FrameTooLarge`, which rejects the same frame before touching any state.
  *
  * @public
  */
@@ -262,7 +262,7 @@ export class GroupTooLarge extends Stream {
  * on a track that has one, or a group's first frame starting before the group below it.
  *
  * Raised locally by a frame or datagram write, and decoded from a moq-lite peer's
- * `TIMESTAMP_MISMATCH` reset. Mirrors the Rust `Error::TimestampMismatch`.
+ * `TIMESTAMP_MISMATCH` reset. Mirrors the Rust `StreamError::TimestampMismatch`.
  *
  * @public
  */

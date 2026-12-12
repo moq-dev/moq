@@ -39,6 +39,7 @@ mod psi;
 mod release;
 mod release_clock;
 pub mod republish;
+pub mod rtp;
 mod schedule;
 mod si;
 mod step;
@@ -48,6 +49,7 @@ mod unclaimed;
 // of undecoded elementary streams) and the `Catalog` capability, re-exported flat so
 // they read as `ts::Catalog`, `ts::Mpegts`, ... instead of stuttering under `catalog`.
 mod catalog;
+pub(crate) use catalog::Access;
 
 pub use catalog::{
 	Catalog, Descriptor, Ext, Framing, Mpegts, PassthroughTrack, PesPacket, Program, SiEntry, Track, Verbatim,
@@ -65,6 +67,8 @@ pub use step::Step;
 
 pub mod stats;
 
+#[cfg(test)]
+mod audio_test;
 #[cfg(test)]
 mod export_test;
 #[cfg(test)]
@@ -87,5 +91,7 @@ mod release_test;
 mod revision_test;
 #[cfg(test)]
 mod routes_test;
+#[cfg(test)]
+mod rtp_test;
 #[cfg(test)]
 mod step_test;

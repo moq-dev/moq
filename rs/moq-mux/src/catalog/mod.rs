@@ -38,7 +38,7 @@ pub(crate) mod tracks;
 
 pub(crate) use claim::Claim;
 pub use consumer::Consumer;
-pub(crate) use consumer::Subscribing;
+pub use consumer::Subscribing;
 pub use data::IntoRendition;
 pub(crate) use data::Listing;
 pub use entry::Entry;
@@ -54,4 +54,4 @@ pub use stream::Stream;
 pub(crate) use timebase::Offset;
 pub use timebase::Timebase;
 pub(crate) use tracks::{AudioTrack, Rendition, VideoTrack};
-pub use tracks::{RenditionConfig, Reserved, VideoHint};
+pub use tracks::{Published, RenditionConfig, Reserved, VideoHint};

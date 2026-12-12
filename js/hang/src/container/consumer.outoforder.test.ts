@@ -76,7 +76,7 @@ async function drain(consumer: Consumer): Promise<[bigint, number | undefined][]
 // it was served alongside. The ordered read starts at the floor the subscription names and waits for
 // it under the budget. A group below that floor is never delivered and adds no gap.
 test("the head of the window arriving after the live edge is delivered first", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		maxAge: Duration.millis(30_000),
 	});
@@ -113,7 +113,7 @@ test("the head of the window arriving after the live edge is delivered first", a
 // loop consumes faster than the network delivers). Removing it at that instant silently truncates
 // its tail, so removal must wait for the group to finish.
 test("a head group still downloading is not truncated", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		maxAge: Duration.millis(30_000),
 	});
@@ -151,7 +151,7 @@ test("a head group still downloading is not truncated", async () => {
 // budget, or forever on an open track, for groups it never gets. Mirrors Rust's
 // `an_excluded_gap_between_ranges_does_not_stall`.
 test("an excluded gap between ranges does not stall", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		maxAge: Duration.millis(30_000),
 	});

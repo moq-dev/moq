@@ -69,7 +69,7 @@ class Connection {
 		for (let index = 0; index < shape.reservations; index++) {
 			// Shifted into -128..=127, which keeps up to 256 tiers distinct.
 			const priority = (index % shape.tiers) - 128;
-			const track = new TrackProducer(`t${index}`).accept({ priority });
+			const track = new TrackProducer(`t${index}`, { priority });
 			const subscriber = shape.idle && index % 2 === 1 ? undefined : track.subscribe();
 			const max = ceiling(index);
 			const reservation = this.allocator.reserve(track.demand(), max);

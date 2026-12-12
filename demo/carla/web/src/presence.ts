@@ -1,7 +1,7 @@
 import type * as Moq from "@moq/net";
 
 /** What the map has to show: vehicles, or why there are none. */
-export type Presence = "online" | "offline" | "connecting";
+type Presence = "online" | "offline" | "connecting";
 
 /**
  * Whether the simulator is publishing, judged from the relay session and the

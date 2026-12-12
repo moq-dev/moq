@@ -4,6 +4,7 @@ import * as Catalog from "@moq/hang/catalog";
 import { Path } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast.ts";
+import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Source, type Target } from "./source.ts";
 
@@ -16,12 +17,6 @@ beforeEach(() => {
 	decoder = stubSupport({ video: (config) => answer(config) });
 });
 afterEach(() => decoder[Symbol.dispose]());
-
-const flush = () => yieldNow();
-
-async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await flush();
-}
 
 function config(codec: string, fields: Record<string, unknown> = {}): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({ codec, container: { kind: "legacy" }, ...fields });
@@ -70,7 +65,7 @@ describe("Source error signal", () => {
 				broadcast: mockBroadcast({ hd: config("hev1.1.6.L120.90") }),
 			});
 
-			await settle();
+			await waitFor(source.out.error, (value) => value?.name === "NotSupportedError");
 			expect(source.out.error.peek()?.name).toBe("NotSupportedError");
 			expect(source.out.available.peek()).toEqual({});
 
@@ -91,7 +86,7 @@ describe("Source error signal", () => {
 				}),
 			});
 
-			await settle();
+			await waitFor(source.out.track, (value) => value === "good");
 			expect(source.out.error.peek()).toBeUndefined();
 			expect(Object.keys(source.out.available.peek())).toEqual(["good"]);
 
@@ -107,14 +102,14 @@ describe("Source error signal", () => {
 			const state = mutableBroadcast({ hd: config("avc1.640028") });
 			const source = new Source({ broadcast: state.broadcast });
 
-			await settle();
+			await waitFor(source.pending, (value) => Boolean(value));
 			expect(source.out.available.peek()).toEqual({});
 
 			// A catalog update reruns the effect, which has to tear the parked probe down first.
 			// If it cannot, this rerun never opens and the new probe never runs.
 			answer = () => true;
 			state.catalog.set({ video: { renditions: { hd: config("avc1.64001f") } } });
-			await settle();
+			await waitFor(source.out.track, (value) => value === "hd");
 
 			expect(Object.keys(source.out.available.peek())).toEqual(["hd"]);
 
@@ -128,7 +123,8 @@ describe("Source error signal", () => {
 			broadcast: mockBroadcast({}),
 		});
 
-		await settle();
+		// Let the empty catalog be considered before checking that it selects nothing.
+		await yieldNow();
 		expect(source.out.error.peek()).toBeUndefined();
 		expect(source.out.available.peek()).toEqual({});
 
@@ -167,7 +163,7 @@ describe("Source error signal", () => {
 		const error = console.error;
 		console.error = () => {};
 		try {
-			await settle();
+			await waitFor(broadcast.out.status, (value) => value === "loading");
 			expect(broadcast.out.catalog.peek()).toBeUndefined();
 			expect(Object.keys(source.out.available.peek())).toEqual([]);
 			expect(source.out.track.peek()).toBeUndefined();
@@ -190,7 +186,7 @@ describe("Source disabled rendition selection", () => {
 			broadcast: state.broadcast,
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "high");
 		expect(source.out.track.peek()).toBe("high");
 
 		state.catalog.set({
@@ -201,7 +197,7 @@ describe("Source disabled rendition selection", () => {
 				},
 			},
 		});
-		await settle();
+		await waitFor(source.out.track, (value) => value === "low");
 		expect(source.out.track.peek()).toBe("low");
 
 		state.catalog.set({
@@ -212,7 +208,7 @@ describe("Source disabled rendition selection", () => {
 				},
 			},
 		});
-		await settle();
+		await waitFor(source.out.track, (value) => value === "high");
 		expect(source.out.track.peek()).toBe("high");
 		source.close();
 	});
@@ -226,7 +222,7 @@ describe("Source disabled rendition selection", () => {
 			target: { name: "high" },
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "low");
 		expect(source.out.track.peek()).toBe("low");
 		source.close();
 	});
@@ -239,7 +235,7 @@ describe("Source disabled rendition selection", () => {
 			}),
 		});
 
-		await settle();
+		await waitFor(source.out.available, (value) => Object.keys(value).length === 2);
 		expect(source.out.track.peek()).toBeUndefined();
 		expect(source.out.config.peek()).toBeUndefined();
 		source.close();
@@ -249,13 +245,13 @@ describe("Source disabled rendition selection", () => {
 		const state = mutableBroadcast({ high: config("avc1.640028", { bitrate: 2_000_000 }) });
 		const source = new Source({ broadcast: state.broadcast });
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "high");
 		expect(source.out.track.peek()).toBe("high");
 
 		state.catalog.set({
 			video: { renditions: { high: config("avc1.640028", { bitrate: 2_000_000, enabled: false }) } },
 		});
-		await settle();
+		await waitFor(source.out.track, (value) => value === undefined);
 		expect(source.out.track.peek()).toBeUndefined();
 		expect(source.out.config.peek()).toBeUndefined();
 		source.close();
@@ -269,7 +265,7 @@ describe("Source disabled rendition selection", () => {
 			}),
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "high");
 		expect(source.out.track.peek()).toBe("high");
 		source.close();
 	});
@@ -285,7 +281,7 @@ describe("Source disabled rendition selection", () => {
 			broadcast: state.broadcast,
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "high");
 		expect(probes).toBe(1);
 
 		state.catalog.set({
@@ -300,7 +296,7 @@ describe("Source disabled rendition selection", () => {
 				},
 			},
 		});
-		await settle();
+		await waitFor(source.out.config, (value) => Number(value?.bitrate) === 1_500_000);
 
 		expect(probes).toBe(1);
 		expect(Number(source.out.config.peek()?.bitrate)).toBe(1_500_000);
@@ -318,12 +314,12 @@ describe("Source disabled rendition selection", () => {
 			};
 			const source = new Source({ broadcast: state.broadcast });
 
-			await settle();
+			await waitFor(source.out.track, (value) => value === "high");
 			expect(probes).toBe(1);
 			expect(Object.keys(source.out.available.peek())).toEqual(["high"]);
 
 			state.catalog.set({ video: { renditions: { high: config("hvc1.1.6.L93.B0") } } });
-			await settle();
+			await waitFor(source.out.track, (value) => value === undefined);
 
 			expect(probes).toBe(2);
 			expect(source.out.available.peek()).toEqual({});
@@ -340,7 +336,7 @@ describe("Source rendition rank", () => {
 			}),
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "d");
 		expect(source.out.track.peek()).toBe("d");
 		source.close();
 	});
@@ -353,7 +349,7 @@ describe("Source rendition rank", () => {
 			}),
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "zero");
 		expect(source.out.track.peek()).toBe("zero");
 		source.close();
 	});
@@ -366,7 +362,7 @@ describe("Source rendition rank", () => {
 			}),
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "b");
 		expect(source.out.track.peek()).toBe("b");
 		source.close();
 	});
@@ -383,7 +379,7 @@ describe("Source rendition preference", () => {
 	it("selects a supported source over a lower preference with a higher bitrate", async () => {
 		const source = new Source({ broadcast: mockBroadcast(renditions()) });
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "source");
 		expect(source.out.track.peek()).toBe("source");
 		source.close();
 	});
@@ -397,7 +393,7 @@ describe("Source rendition preference", () => {
 			target: { bitrate: 1_500_000 },
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "source");
 		expect(source.out.track.peek()).toBe("source");
 		source.close();
 	});
@@ -406,7 +402,7 @@ describe("Source rendition preference", () => {
 		answer = decodes("hvc1");
 		const source = new Source({ broadcast: mockBroadcast(renditions()) });
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "fallback");
 		expect(source.out.track.peek()).toBe("fallback");
 		source.close();
 	});
@@ -417,13 +413,13 @@ describe("Source rendition preference", () => {
 			...renditions(),
 		});
 		const all = new Source({ broadcast });
-		await settle();
+		await waitFor(all.out.track, (value) => value === "av1");
 		expect(all.out.track.peek()).toBe("av1");
 		all.close();
 
 		answer = decodes("av01");
 		const noAv1 = new Source({ broadcast });
-		await settle();
+		await waitFor(noAv1.out.track, (value) => value === "source");
 		expect(noAv1.out.track.peek()).toBe("source");
 		noAv1.close();
 	});
@@ -434,7 +430,7 @@ describe("Source rendition preference", () => {
 			target: { name: "fallback" },
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "fallback");
 		expect(source.out.track.peek()).toBe("fallback");
 		source.close();
 	});
@@ -459,7 +455,7 @@ describe("Source rendition preference", () => {
 			target: { bitrate: 1_000_000 },
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "video/360p");
 		expect(source.out.track.peek()).toBe("video/360p");
 		source.close();
 	});
@@ -478,20 +474,21 @@ describe("Source rendition orientation", () => {
 		const target = new Signal<Target | undefined>(undefined);
 		const source = new Source({ broadcast: mockBroadcast(renditions()), target });
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "wide");
 		expect(source.out.track.peek()).toBe("wide");
 
 		target.set({ width: 1080, height: 1920 });
-		await settle();
+		await waitFor(source.out.track, (value) => value === "tall");
 		expect(source.out.track.peek()).toBe("tall");
 
 		target.set({ width: 1920, height: 1080 });
-		await settle();
+		await waitFor(source.out.track, (value) => value === "wide");
 		expect(source.out.track.peek()).toBe("wide");
 
 		// A square box has no orientation, so the ranking decides.
 		target.set({ width: 1920, height: 1920 });
-		await settle();
+		// The square target should leave the selected track unchanged.
+		await yieldNow();
 		expect(source.out.track.peek()).toBe("wide");
 		source.close();
 	});
@@ -503,7 +500,7 @@ describe("Source rendition orientation", () => {
 			rate: 1_000_000,
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "tall/360p");
 		expect(source.out.track.peek()).toBe("tall/360p");
 		source.close();
 	});
@@ -522,7 +519,7 @@ describe("Source rendition orientation", () => {
 			target: { width: 1080, height: 1920 },
 		});
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "square");
 		expect(source.out.track.peek()).toBe("square");
 		source.close();
 	});
@@ -531,7 +528,7 @@ describe("Source rendition orientation", () => {
 		answer = (config) => !config.codec.startsWith("vp09");
 		const source = new Source({ broadcast: mockBroadcast(renditions()), target: { width: 1080, height: 1920 } });
 
-		await settle();
+		await waitFor(source.out.track, (value) => value === "wide/360p");
 		// Only the 360p landscape rendition fits a 1080-wide box.
 		expect(source.out.track.peek()).toBe("wide/360p");
 		source.close();
@@ -557,7 +554,7 @@ describe("rotated renditions", () => {
 				out: { catalog: new Signal({ video: { renditions, rotation } }) },
 			} as unknown as Broadcast;
 			const source = new Source({ broadcast, target: { width: 720, height: 1280 } });
-			await settle();
+			await waitFor(source.out.track, (value) => value === track);
 			expect([rotation, source.out.track.peek()]).toEqual([rotation, track]);
 			source.close();
 		}
@@ -595,18 +592,18 @@ describe("Source viewer ceiling", () => {
 		const { broadcast, catalog } = mutableBroadcast(renditions);
 		const source = new Source({ broadcast });
 		try {
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 5_000_000);
 			// Over the selection margin, so a rate that reaches it selects 1080p.
 			expect(source.out.ceiling.peek()).toBe(5_000_000);
 
 			catalog.set({
 				video: { renditions: { ...renditions, "1080p": { ...renditions["1080p"], enabled: false } } },
 			});
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 3_000_000);
 			expect(source.out.ceiling.peek()).toBe(3_000_000);
 
 			catalog.set({ video: { renditions } });
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 5_000_000);
 			expect(source.out.ceiling.peek()).toBe(5_000_000);
 		} finally {
 			source.close();
@@ -617,13 +614,13 @@ describe("Source viewer ceiling", () => {
 		const rate = new Signal<number | undefined>(undefined);
 		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
 		try {
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value !== undefined);
 			const ceiling = source.out.ceiling.peek() ?? 0;
 			rate.set(ceiling);
-			await settle();
+			await waitFor(source.out.track, (value) => value === "1080p");
 			expect(source.out.track.peek()).toBe("1080p");
 			rate.set(ceiling - 1);
-			await settle();
+			await waitFor(source.out.track, (value) => value === "720p");
 			expect(source.out.track.peek()).toBe("720p");
 		} finally {
 			source.close();
@@ -634,15 +631,16 @@ describe("Source viewer ceiling", () => {
 		const rate = new Signal<number | undefined>(undefined);
 		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
 		try {
-			await settle();
+			await waitFor(source.out.track, (value) => value === "1080p");
 			expect(source.out.track.peek()).toBe("1080p");
 
 			rate.set(1_000_000);
-			await settle();
+			await waitFor(source.out.track, (value) => value === "360p");
 			expect(source.out.track.peek()).toBe("360p");
 
 			rate.set(undefined);
-			await settle();
+			// Let the estimate clear before checking that selection keeps the current track.
+			await yieldNow();
 			expect(source.out.track.peek()).toBe("360p");
 		} finally {
 			source.close();
@@ -656,13 +654,13 @@ describe("Source viewer ceiling", () => {
 		});
 		const source = new Source({ broadcast });
 		try {
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 1_000_000);
 			expect(source.out.ceiling.peek()).toBe(1_000_000);
 
 			catalog.set({
 				video: { renditions: { "4k": config("avc1.640028", { codedWidth: 3840, codedHeight: 2160 }) } },
 			});
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === undefined);
 			expect(source.out.ceiling.peek()).toBeUndefined();
 		} finally {
 			source.close();
@@ -673,20 +671,20 @@ describe("Source viewer ceiling", () => {
 		const target = new Signal<Target | undefined>({ height: 720 });
 		const source = new Source({ broadcast: mockBroadcast(ladder()), target });
 		try {
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 3_000_000);
 			expect(source.out.ceiling.peek()).toBe(3_000_000);
 
 			target.set({ name: "360p" });
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 800_000);
 			expect(source.out.ceiling.peek()).toBe(800_000);
 
 			target.set({ bitrate: 3_000_000 });
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 2_400_000);
 			expect(source.out.ceiling.peek()).toBe(2_400_000);
 
 			// A zero bitrate is explicit too: the lowest rendition, not the rate's pick.
 			target.set({ bitrate: 0 });
-			await settle();
+			await waitFor(source.out.ceiling, (value) => value === 800_000);
 			expect(source.out.ceiling.peek()).toBe(800_000);
 		} finally {
 			source.close();

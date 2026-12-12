@@ -138,9 +138,10 @@ func (p *StreamProducer) Demand() (*moq.TrackDemand, error) {
 
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. Once it appended a record, that reader
-// reads Dropped instead, since another producer could not continue its log. The producer is
-// unusable afterwards.
+// request for it while a request handler is live. A log has a single incarnation, since
+// another producer could not continue it, so don't close and recreate one a reader may still
+// want under the same name; keep it while idle, or use a fresh name or broadcast. The
+// producer is unusable afterwards.
 func (p *StreamProducer) Close() { p.inner.Destroy() }
 
 // Finish closes the stream track.
@@ -306,9 +307,10 @@ func (p *WindowProducer) Demand() (*moq.TrackDemand, error) {
 
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. Once it pushed a record, that reader
-// reads Dropped instead, since another producer would number its records afresh. The
-// producer is unusable afterwards.
+// request for it while a request handler is live. A window has a single incarnation, since
+// another producer would number its records afresh, so don't close and recreate one a reader
+// may still want under the same name; keep it while idle, or use a fresh name or broadcast.
+// The producer is unusable afterwards.
 func (p *WindowProducer) Close() { p.inner.Destroy() }
 
 // Finish closes the window track.
@@ -316,7 +318,8 @@ func (p *WindowProducer) Finish() error {
 	return p.inner.Finish()
 }
 
-// WindowEvent is one change to a window: a WindowEventPush, WindowEventPop, or WindowEventSkip.
+// WindowEvent is one change to a window: a WindowEventPush, WindowEventPop, WindowEventSkip,
+// or WindowEventUnknown.
 type WindowEvent interface {
 	windowEvent()
 }
@@ -347,9 +350,13 @@ type WindowEventSkip struct {
 	End uint64
 }
 
-func (WindowEventPush) windowEvent() {}
-func (WindowEventPop) windowEvent()  {}
-func (WindowEventSkip) windowEvent() {}
+// WindowEventUnknown is a change this version of the package cannot name yet; skip it.
+type WindowEventUnknown struct{}
+
+func (WindowEventPush) windowEvent()    {}
+func (WindowEventPop) windowEvent()     {}
+func (WindowEventSkip) windowEvent()    {}
+func (WindowEventUnknown) windowEvent() {}
 
 // WindowTimed is a window change and the timestamp of the frame that carried it.
 type WindowTimed struct {
@@ -373,6 +380,8 @@ func windowTimed(value *ffi.MoqJsonWindowTimed) (*WindowTimed, error) {
 		out.Event = WindowEventPop{Start: event.Start, End: event.End}
 	case ffi.MoqJsonWindowEventSkip:
 		out.Event = WindowEventSkip{Start: event.Start, End: event.End}
+	case ffi.MoqJsonWindowEventUnknown:
+		out.Event = WindowEventUnknown{}
 	default:
 		return nil, fmt.Errorf("unknown window event: %T", event)
 	}

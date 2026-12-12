@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration, Instant, now, yieldNow } from "@moq/clock";
+import { Duration, Instant, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
@@ -8,6 +8,7 @@ import { Derived, Effect, Signal } from "@moq/signals";
 import { defined } from "./defined.test-util.ts";
 import { nextMedia, subscribeMedia } from "./media.ts";
 import { Sync } from "./sync.ts";
+import { waitFor } from "./wait-for.test-util.ts";
 
 let fixture: { clock: Manual; effect: Effect };
 beforeEach(() => {
@@ -73,8 +74,7 @@ test("waits on a stable clock leave nothing behind", async () => {
 	const sync = new Sync({ delay });
 	effect.cleanup(() => sync.close());
 	const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-	// Let the delay effect run before anchoring.
-	await yieldNow();
+	await waitFor(sync.out.delay, (value) => value.eq(delay));
 	if (signal.aborted) return;
 	video.received(now().since(Instant.ZERO));
 
@@ -144,7 +144,7 @@ test("a long subscription through the player path leaves nothing behind", async 
 
 			const timestamp = next.frame.timestamp;
 			audio.received(timestamp);
-			const presented = effect.race(audio.wait(timestamp, signal));
+			const presented = effect.race([audio.wait(timestamp, signal)]);
 			presenting.add(presented);
 			void presented.then((ready) => {
 				presenting.delete(presented);

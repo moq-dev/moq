@@ -115,7 +115,7 @@ fn bind_workers(
 /// Pinning is off throughout: a CI container may restrict which cores it may run
 /// on, and none of these tests are about placement.
 fn config(count: u16) -> worker::Config {
-	worker::Config::new(count)
+	worker::Config::new(std::num::NonZeroU16::new(count).unwrap())
 }
 
 /// Workers that outlive their owner are a leak with teeth: the threads keep
@@ -562,146 +562,88 @@ async fn dropping_a_server_keeps_its_socket() {
 	);
 }
 
-/// Completing one serving member ends serving for the whole group.
+/// One serving member ending, whether it completes, is cancelled, or panics, ends
+/// serving for the whole group, and its outcome still reaches its own handle.
 ///
 /// The group owns termination: the first member to return stops its siblings
 /// and the threads join, rather than leaving a resized reuseport group behind.
 #[tokio::test]
-async fn completing_a_member_stops_its_siblings() {
+async fn an_ending_member_stops_its_siblings() {
+	#[derive(Clone, Copy, Debug)]
+	enum End {
+		Complete,
+		Cancel,
+		Panic,
+	}
+
 	let _ = rind_rustls::default_provider().install_default();
+	const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (cert, key) = certificate(dir.path());
-	let workers = bind_workers(listen_config(&cert, &key, 0), Default::default(), config(2)).expect("bind workers");
-	let addr = workers.local_addr();
-	let owned = bound(addr);
-	let mut group = workers.split();
-	let mut members = group.members();
-	assert_eq!(members.len(), 2);
+	for end in [End::Complete, End::Cancel, End::Panic] {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let (cert, key) = certificate(dir.path());
+		let workers = bind_workers(listen_config(&cert, &key, 0), Default::default(), config(2)).expect("bind workers");
+		let addr = workers.local_addr();
+		let owned = bound(addr);
+		let mut group = workers.split();
+		let mut members = group.members();
+		assert_eq!(members.len(), 2);
 
-	// The sibling signals once its serving future is running, so the completion
-	// below cannot win the race before it has started.
-	let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-	let member_sibling = members.pop().expect("sibling");
-	let sibling = member_sibling.serve(|server| async move {
-		let _listener = server.listen().await.expect("bind stream listeners");
-		let _ = started_tx.send(());
-		std::future::pending::<()>().await;
-	});
-	let member_done = members.pop().expect("completing member");
-	let done = member_done.serve(|server| async move {
-		let _listener = server.listen().await.expect("bind stream listeners");
-		started_rx.await.expect("sibling started");
-		"done"
-	});
-	// Spawners are borrows; ending them lets the group shut down below.
-	drop(members);
+		// The sibling signals once its serving future is running, so the ending
+		// member cannot win the race before it has started.
+		let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+		let sibling = members.pop().expect("sibling").serve(|server| async move {
+			let _listener = server.listen().await.expect("bind stream listeners");
+			let _ = started_tx.send(());
+			std::future::pending::<()>().await;
+		});
+		let ending = members.pop().expect("ending member").serve(move |server| async move {
+			let _listener = server.listen().await.expect("bind stream listeners");
+			started_rx.await.expect("sibling started");
+			match end {
+				End::Complete => "done",
+				End::Cancel => std::future::pending().await,
+				End::Panic => panic!("serving panicked"),
+			}
+		});
+		// Spawners are borrows; ending them lets the group shut down below.
+		drop(members);
 
-	assert_eq!(
-		kio::clock::timeout(std::time::Duration::from_secs(10), done)
+		match end {
+			End::Complete => assert_eq!(
+				kio::clock::timeout(WAIT, ending)
+					.await
+					.expect("completing member hangs")
+					.expect("completing member failed"),
+				"done"
+			),
+			End::Cancel => {
+				ending.abort();
+				let _ = kio::clock::timeout(WAIT, ending)
+					.await
+					.expect("an aborted member must not hang");
+			}
+			End::Panic => {
+				let err = kio::clock::timeout(WAIT, ending)
+					.await
+					.expect("a panicking member must not hang")
+					.expect_err("a panic must reach its handle");
+				assert!(err.is_panic(), "expected a panic, got cancellation");
+			}
+		}
+		kio::clock::timeout(WAIT, group.finished())
 			.await
-			.expect("completing member hangs")
-			.expect("completing member failed"),
-		"done"
-	);
-	kio::clock::timeout(std::time::Duration::from_secs(10), group.finished())
-		.await
-		.expect("the group must report the end of serving");
-	let _ = kio::clock::timeout(std::time::Duration::from_secs(10), sibling)
-		.await
-		.expect("a stopped sibling must not hang");
+			.unwrap_or_else(|_| panic!("{end:?} must end the group"));
+		let _ = kio::clock::timeout(WAIT, sibling)
+			.await
+			.unwrap_or_else(|_| panic!("{end:?}: a stopped sibling must not hang"));
 
-	group.shutdown().await;
-	assert!(owned.is_disjoint(&open_sockets()), "the group must release its port");
-}
-
-/// Cancelling one serving member ends serving for the whole group.
-#[tokio::test]
-async fn cancelling_a_member_stops_its_siblings() {
-	let _ = rind_rustls::default_provider().install_default();
-
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (cert, key) = certificate(dir.path());
-	let workers = bind_workers(listen_config(&cert, &key, 0), Default::default(), config(2)).expect("bind workers");
-	let addr = workers.local_addr();
-	let owned = bound(addr);
-	let mut group = workers.split();
-	let mut members = group.members();
-
-	let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-	let member_a = members.pop().expect("member a");
-	let task_a = member_a.serve(|server| async move {
-		let _listener = server.listen().await.expect("bind stream listeners");
-		let _ = started_tx.send(());
-		std::future::pending::<()>().await;
-	});
-	let member_b = members.pop().expect("member b");
-	let task_b = member_b.serve(|server| async move {
-		let _listener = server.listen().await.expect("bind stream listeners");
-		started_rx.await.expect("sibling started");
-		std::future::pending::<()>().await;
-	});
-	drop(members);
-
-	task_a.abort();
-	kio::clock::timeout(std::time::Duration::from_secs(10), group.finished())
-		.await
-		.expect("an abort must end the group");
-	// The aborted handle reports cancellation; the sibling is stopped with it.
-	let _ = kio::clock::timeout(std::time::Duration::from_secs(10), task_a)
-		.await
-		.expect("an aborted member must not hang");
-	let _ = kio::clock::timeout(std::time::Duration::from_secs(10), task_b)
-		.await
-		.expect("a cancelled sibling must not hang");
-
-	group.shutdown().await;
-	assert!(owned.is_disjoint(&open_sockets()), "the group must release its port");
-}
-
-/// A panicking serving member ends serving for the whole group, and the panic
-/// still reaches its own handle.
-#[tokio::test]
-async fn a_panicking_member_stops_its_siblings() {
-	let _ = rind_rustls::default_provider().install_default();
-
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (cert, key) = certificate(dir.path());
-	let workers = bind_workers(listen_config(&cert, &key, 0), Default::default(), config(2)).expect("bind workers");
-	let addr = workers.local_addr();
-	let owned = bound(addr);
-	let mut group = workers.split();
-	let mut members = group.members();
-
-	let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-	let member_sibling = members.pop().expect("sibling");
-	let sibling = member_sibling.serve(|server| async move {
-		let _listener = server.listen().await.expect("bind stream listeners");
-		let _ = started_tx.send(());
-		std::future::pending::<()>().await;
-	});
-	let member_panics = members.pop().expect("panicking member");
-	let panics = member_panics.serve(|server| async move {
-		let _listener = server.listen().await.expect("bind stream listeners");
-		started_rx.await.expect("sibling started");
-		panic!("serving panicked");
-	});
-	drop(members);
-
-	let err = kio::clock::timeout(std::time::Duration::from_secs(10), panics)
-		.await
-		.expect("a panicking member must not hang")
-		.expect_err("a panic must reach its handle");
-	assert!(err.is_panic(), "expected a panic, got cancellation");
-	kio::clock::timeout(std::time::Duration::from_secs(10), group.finished())
-		.await
-		.expect("a panic must end the group");
-	let _ = kio::clock::timeout(std::time::Duration::from_secs(10), sibling)
-		.await
-		.expect("a panicking sibling must not hang");
-
-	group.shutdown().await;
-	assert!(owned.is_disjoint(&open_sockets()), "the group must release its port");
+		group.shutdown().await;
+		assert!(
+			owned.is_disjoint(&open_sockets()),
+			"{end:?}: the group must release its port"
+		);
+	}
 }
 
 /// Explicit shutdown with work in flight stops every worker and joins.
@@ -873,7 +815,8 @@ async fn a_group_missing_a_member_is_refused() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	for taken in [1, 2] {
-		let mut group = kuic_sock::shard::bind("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+		let mut group =
+			kuic_sock::shard::bind("127.0.0.1:0".parse().unwrap(), std::num::NonZeroU16::new(2).unwrap()).unwrap();
 		for _ in 0..taken {
 			group.member().unwrap().expect("a member");
 		}

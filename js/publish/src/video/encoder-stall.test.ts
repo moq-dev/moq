@@ -109,7 +109,7 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 		}),
 		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
 	);
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 	const order = new Order();
 	// An on-time audio rendition shares the broadcast, writing each capture as it happens.
 	const audio = new Estimator();

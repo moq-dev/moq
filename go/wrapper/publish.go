@@ -163,9 +163,10 @@ func (d *TrackDemand) Wanted() bool {
 	return d.inner.Wanted()
 }
 
-// WantedChanged blocks until Wanted changes and returns it. The first call returns at once.
-// End a track nobody wants by closing its producer once this returns false: a
-// reader that joined since is served by the next request for the track while a request handler is live.
+// WantedChanged blocks until Wanted changes and returns it. The first call returns at once. End a
+// track nobody wants by closing its producer once this returns false: a reader that joined since
+// reads Dropped, unless the producer served a track request and a request handler is live, which
+// the next request for the track then serves.
 func (d *TrackDemand) WantedChanged(ctx context.Context) (bool, error) {
 	return d.inner.WantedChanged(ctx)
 }
@@ -177,6 +178,11 @@ func (d *TrackDemand) WantedChanged(ctx context.Context) (bool, error) {
 // keyframe or a snapshot.
 func (d *TrackDemand) Refresh(ctx context.Context) error {
 	return d.inner.Refresh(ctx)
+}
+
+// Cancel fails every current and future WantedChanged and Refresh. Terminal.
+func (d *TrackDemand) Cancel() {
+	d.inner.Cancel()
 }
 
 // TrackProducer writes arbitrary byte payloads with no codec required.
@@ -226,14 +232,10 @@ func (t *TrackProducer) Largest() (*Position, error) {
 	return t.inner.Largest()
 }
 
-// Abort closes the track with an application error code.
-func (t *TrackProducer) Abort(errorCode uint16) error {
-	return t.inner.Abort(errorCode)
-}
-
-// Close releases the producer on the calling goroutine without finishing its track: a
-// track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
+// Close releases the producer on the calling goroutine without finishing its track: a track nobody
+// wants ends cleanly, and a reader that joined since reads Dropped, unless this track served a
+// request and a request handler is live, which the next request for it then serves. The producer is
+// unusable afterwards.
 func (t *TrackProducer) Close() { t.inner.Destroy() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
@@ -251,7 +253,7 @@ func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, err
 }
 
 // Finish ends the track at the live edge, or past the highest group a requests drop gave up
-// above it. The handle remains so Abort can still run.
+// above it. The handle remains for groups below its end until Close.
 func (t *TrackProducer) Finish() error {
 	return t.inner.Finish()
 }
@@ -329,10 +331,11 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill, failing with the track's cause once it is aborted.
-// (nil, nil) is for a track no reader can ask a fill of again, which this handler never sees
-// yet: it holds the track open, so a finished or released track keeps asking while readers do.
-// Cancel it to stop serving.
+// RequestedFill waits for the next fill, failing with the track's cause once it is aborted, and
+// as cancelled or (nil, nil), whichever comes first, once its broadcast closes. It returns
+// (nil, nil) once the track ends: when its producer closes unfinished, or for a finished track,
+// which its broadcast keeps for late readers, when the broadcast closes. This handler doesn't
+// keep the track open, so a fill loop ends with it. Cancel it to stop serving sooner.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
 	if err != nil || inner == nil {
@@ -406,12 +409,14 @@ func (f *Fill) End() uint64 {
 }
 
 // Priority is the most urgent delivery priority among the readers waiting on it.
-func (f *Fill) Priority() int8 {
+// Errors with ErrCancelled after Cancel.
+func (f *Fill) Priority() (int8, error) {
 	return f.inner.Priority()
 }
 
-// Order is which end to fill first.
-func (f *Fill) Order() Order {
+// Order is which end to fill first now, as the readers waiting on it change.
+// It fails with ErrCancelled after Cancel.
+func (f *Fill) Order() (Order, error) {
 	return f.inner.Order()
 }
 
@@ -456,4 +461,11 @@ func (f *Fill) IsWanted(start uint64) bool {
 // serving it.
 func (f *Fill) Unwanted(ctx context.Context, start uint64) error {
 	return f.inner.Unwanted(ctx, start)
+}
+
+// Cancel releases the fill now, from any goroutine, naming whatever is left as
+// dropped while a reader still wants it. Current and future waits fail with
+// ErrCancelled; groups already accepted keep filling. Terminal.
+func (f *Fill) Cancel() {
+	f.inner.Cancel()
 }

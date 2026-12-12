@@ -12,8 +12,8 @@ Core media library for [Media over QUIC](https://moq.dev/) (MoQ). Provides share
 ## Features
 
 - **Catalog** - JSON track describing other tracks and their codec properties (audio, video, chat, location, etc.)
-- **Container** - Media framing in two formats: CMAF (fMP4) and Legacy (varint-timestamp + raw codec bitstream)
-- **Utilities** - Hex encoding, Opus and AAC audio polyfill ([`@moq/libav`](../libav)), latency computation, browser detection workarounds
+- **Container** - Media framing: CMAF (fMP4), Legacy (varint-timestamp + raw codec bitstream), and LOC
+- **Codec helpers** - `Catalog.Aac`, `Catalog.Opus`, and `Catalog.Hex` for the codec fields a catalog carries, plus latency computation. No WebCodecs polyfill or browser detection: `@moq/watch` and `@moq/publish` load the libav fallback ([`@moq/libav`](../libav)) themselves
 
 Browser support detection is provided by [`<moq-watch-support>`](../watch) and [`<moq-publish-support>`](../publish).
 

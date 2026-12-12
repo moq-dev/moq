@@ -1,7 +1,7 @@
 {
   description = "MoQ - Media over QUIC";
 
-  # nix.moq.dev caches the default branch's dev shell, along with moq-relay
+  # nix.moq.dev caches the default branch's dev shells, along with moq-relay
   # and moq on x86 Linux, with a 14-day expiry:
   #   nix run github:moq-dev/moq#moq-relay --accept-flake-config
   # Release Nix retains tagged packages permanently once a release cut
@@ -13,10 +13,17 @@
   # The CI paths expire 14 days after upload, possibly before a path
   # that depends on them; `fallback` builds whatever is missing instead of
   # failing the substitution.
+  #
+  # nix.kixel.quest serves the toolchains the quest input pins, and quest.toml
+  # requires it (`quest check`).
   nixConfig = {
-    extra-substituters = [ "https://nix.moq.dev" ];
+    extra-substituters = [
+      "https://nix.moq.dev"
+      "https://nix.kixel.quest"
+    ];
     extra-trusted-public-keys = [
       "nix.moq.dev-1:BZ0DtCypDFv1ESX3hxuB42yc0vitSA1YHojSmVwB5bk="
+      "nix.kixel.quest-2:VxG5pPqlpBKsAoH+pudaBvTehL5DRBbkMtblKZnK8qY="
     ];
     fallback = true;
   };
@@ -39,7 +46,7 @@
     # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
     # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
     # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently.
+    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
       # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
@@ -138,13 +145,23 @@
           }
         );
 
+        # Bun also launches Rust checks via sh/local.sh. Python and jq drive
+        # repository scripts across toolchains.
+        baseDeps = with pkgs; [
+          just
+          git
+          curl
+          jq
+          bun
+          uv
+          python3
+        ];
+
         # Rust dependencies
         rustDeps =
           with pkgs;
           [
             rust-toolchain
-            just
-            git
             cmake
             pkg-config
             # Sets LIBCLANG_PATH + BINDGEN_EXTRA_CLANG_ARGS so ffmpeg-sys-next's
@@ -154,11 +171,12 @@
             glib
             libressl
             ffmpeg
+            # The `vmaf` CLI that scores test/video-quality's frames; it reads Y4M itself.
+            libvmaf
             # moq-video's `vpx` feature (VP8/VP9 software decode): libvpx-native-sys
             # finds it through pkg-config, and `VPX_STATIC` below links the archive
             # so nothing built here needs libvpx.so at runtime.
             libvpx
-            curl
             # MPEG-TS validation (tsp, tsanalyze) for the ts-compliance harness.
             tsduck
             cargo-sort
@@ -169,7 +187,11 @@
             cargo-bloat
             # The workspace-hack that gives every build one feature set per dependency.
             cargo-hakari
+            # The generated per-crate Nix plan is formatted before release.
+            nixfmt
             cargo-nextest
+            # Proves the temporary bench relay owns its TCP and UDP sockets.
+            lsof
             # Sets versions for a release cut; `sh/version.py` needs 0.4.1 or newer.
             release-plz
             # Source-based test coverage (`just rs coverage`).
@@ -185,7 +207,6 @@
               };
             })
           ]
-          ++ gstreamerDeps
           ++ pkgs.lib.optionals (!pkgs.stdenv.hostPlatform.isDarwin) [
             # cpal's `alsa-sys` (moq-audio `capture` / `playback` features) links
             # libasound on Linux via pkg-config; macOS uses CoreAudio, so no dep
@@ -205,6 +226,11 @@
             # time (bindgenHook above provides libclang). Linux-only; macOS uses
             # ScreenCaptureKit.
             pkgs.pipewire
+            # The session manager `rs audio-devices` runs beside a private
+            # PipeWire, which links moq-audio's system audio capture to the
+            # default output and gives each stream the ports an application
+            # capture links.
+            pkgs.wireplumber
             # Isolated X11 server for SHM/GetImage capture measurements.
             pkgs.xvfb-run
           ];
@@ -230,21 +256,14 @@
 
         # JavaScript dependencies
         jsDeps = with pkgs; [
-          bun
           # Only for NPM publishing
           nodejs_24
           # One browser build for local and CI Playwright checks.
           playwright-driver.browsers
         ];
 
-        # Python dependencies
-        pyDeps = with pkgs; [
-          uv
-          python3
-        ];
-
         # CDN/deployment dependencies
-        cdnDeps = with pkgs; [
+        infraDeps = with pkgs; [
           opentofu
         ];
 
@@ -286,20 +305,11 @@
             gzip
           ];
 
-        # Developer workflow tooling not needed for builds: jq reads
-        # `cargo metadata` in `just rs check-changed`.
-        devTools = with pkgs; [
-          jq
-          # Runs the moq.sh installer tests under a strict POSIX shell.
-          dash
-          # Proves the temporary bench relay owns its TCP and UDP sockets.
-          lsof
-        ];
-
         # Linters / formatters used by `just check` and `just fix`, which
         # skip a module whose tools aren't on $PATH. CI sets CI_STRICT=1,
         # which turns that skip into an error (see the tools map in
-        # sh/dispatch.sh), so this list and that one have to stay in step.
+        # sh/dispatch.sh), so this list plus rustDeps' nixfmt and that one have
+        # to stay in step.
         lintDeps =
           with pkgs;
           [
@@ -308,7 +318,7 @@
             actionlint
             zizmor
             taplo
-            nixfmt
+            rumdl
             # Formats and lints every Python file; the same version uv.lock pins.
             ruff
           ]
@@ -391,38 +401,6 @@
           pkgs.govulncheck
         ];
 
-        # uniffi-bindgen-dart renders rs/moq-ffi into dart/moq_ffi. The fork
-        # carries the uniffi 0.32 port, library-mode CLI, and RustBuffer leak
-        # fixes while those changes remain open upstream. Its tags add a
-        # `-kixelated.N` pre-release so they never collide with upstream's.
-        uniffi-bindgen-dart = pkgs.rustPlatform.buildRustPackage rec {
-          pname = "uniffi-bindgen-dart";
-          version = "0.3.1-kixelated.7+v0.32.0";
-
-          src = pkgs.fetchFromGitHub {
-            owner = "kixelated";
-            repo = "uniffi-dart";
-            rev = "v${version}";
-            hash = "sha256-uSApyCocEhADWu8Koj5vXIt0fMYQVjnBVKctDWQHqLM=";
-          };
-
-          # The upstream repository ignores Cargo.lock so cargo installs test
-          # the unlocked resolver. Nix still consumes committed lock data.
-          cargoLock.lockFile = ./nix/uniffi-dart-Cargo.lock;
-          # Carry record converter, per-operation cancellation, and negative duration fixes at the source.
-          patches = [
-            ./nix/uniffi-dart-record-error.patch
-            ./nix/uniffi-dart-cancellation.patch
-            ./nix/uniffi-dart-duration-negative.patch
-          ];
-          postPatch = ''
-            cp ${./nix/uniffi-dart-Cargo.lock} Cargo.lock
-          '';
-          buildFeatures = [ "binary" ];
-          cargoBuildFlags = [ "--bin=uniffi_bindgen_dart" ];
-          doCheck = false;
-        };
-
         # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,
         # with its C backend, c/moq. Not in nixpkgs, so build it from source;
         # without it `just check` skips the c and cpp modules, which CI_STRICT
@@ -465,96 +443,125 @@
           doCheck = false;
         };
 
-        # C++ binding generator; CMake comes from rustDeps and the compiler from stdenv.
-        cppDeps = [
-          uniffi-bindgen-cpp
-        ];
-
-        # Dart bindings plus the pinned external generator.
-        dartDeps = [
-          pkgs.dart
-          uniffi-bindgen-dart
-        ];
-
-        # The libobs headers, unpacked from the same OBS release
-        # cpp/obs/buildspec.json downloads. Headers only: nothing here links, so
-        # it works on Darwin even though obs-studio itself does not build there,
-        # and it costs ~2 MB of store instead of the multi-hundred-MB obs-deps
-        # bundle. `just obs compile` type-checks the plugin against it.
-        #
-        # Keep `version` equal to buildspec.json's obs-studio version; `just obs
-        # check` fails when the two drift, and when either drifts a minor
-        # release from the nixpkgs obs-studio below.
-        obs-headers = pkgs.stdenvNoCC.mkDerivation rec {
-          pname = "libobs-headers";
-          version = "32.2.2";
-
-          src = pkgs.fetchzip {
-            url = "https://github.com/obsproject/obs-studio/archive/refs/tags/${version}.tar.gz";
-            hash = "sha256-miLe4MhiVhLlPvwzDjL31BwdcjVhgWvmcSzH9pgZV6U=";
-          };
-
-          dontBuild = true;
-
-          # The layout matches a real OBS install (everything flat under
-          # include/obs, frontend API included), so a plugin's include paths are
-          # the same here as against the system package on Linux.
-          installPhase = ''
-            runHook preInstall
-            (cd libobs && find . \( -name '*.h' -o -name '*.hpp' \) -exec install -Dm444 {} $out/include/obs/{} \;)
-            install -Dm444 frontend/api/obs-frontend-api.h $out/include/obs/obs-frontend-api.h
-            # obs.h includes obsconfig.h, which the OBS build generates. Only the
-            # two version macros have to hold a value; everything else it
-            # configures is internal to libobs, so leave the #cmakedefines unset.
-            sed -e 's/^#cmakedefine.*$//' -e 's/@OBS_RELEASE_CANDIDATE@/0/' -e 's/@OBS_BETA@/0/' \
-              libobs/obsconfig.h.in > $out/include/obs/obsconfig.h
-            runHook postInstall
-          '';
-        };
-
-        # Dependencies for the OBS plugin (`just obs build`, `just obs compile`,
-        # `just obs check`). ffmpeg + cmake come from rustDeps.
-        #
-        # Only the *build* is Linux-only: nixpkgs' obs-studio lists no Darwin
-        # platform, so macOS and Windows link libobs/Qt6 from the OBS buildspec
-        # bundle instead (see cpp/obs/buildspec.json and doc/bin/obs.md).
-        # Type-checking needs headers rather than libraries, and those are
-        # cross-platform -- obs-headers above, plus qt6.qtbase, which does build
-        # on Darwin. So `just obs compile` and the lints run everywhere while
-        # `just obs build` stays native. On Linux it links nixpkgs' obs-studio,
-        # which only the `.#obs` shell below carries.
-        obsDeps =
+        # C and C++ share the formatter; `just c check` dry-runs a Ninja superbuild.
+        cppDeps =
           with pkgs;
           [
-            obs-headers
-            # libobs' public headers include <simde/x86/sse2.h> as of OBS 32,
-            # which used to be vendored under libobs/util/ and so travelled with
-            # obs-headers. obs-deps ships it beside libobs for the macOS and
-            # Windows builds, and nixpkgs' obs-studio propagates it for the
-            # Linux one; listed here so the header-only path has it on Darwin
-            # too. Same 0.8.2 that obs-deps carries.
-            simde
-            qt6.qtbase
-            # clang-format, for the plugin and the c/ and cpp/moq packages.
+            uniffi-bindgen-cpp
             clang-tools
-            gersemi
           ]
-          ++ lib.optionals (!stdenv.hostPlatform.isDarwin) [
-            ninja
-          ];
-
-        # The obs-studio `just obs ci` links against on Linux, which is a third
-        # version alongside buildspec.json and obs-headers and the only one this
-        # repo doesn't choose. Read the string on every platform, Darwin
-        # included, so `just obs check` compares it everywhere rather than only
-        # where the package builds. It moves when flake.lock does, so the guard
-        # fails on the nixpkgs bump that opens the gap.
-        obs-linked-version = pkgs.obs-studio.version;
+          ++ lib.optionals (!stdenv.hostPlatform.isDarwin) [ ninja ];
 
         # Apply our overlay to get the package definitions
         overlayPkgs = pkgs.extend self.overlays.default;
 
         quest-cli = quest.packages.${system}.default;
+
+        ffiDeps = cppDeps ++ ktDeps ++ goDeps;
+
+        mkDevShell =
+          {
+            packages ? [ ],
+            rust ? false,
+            browser ? false,
+            full ? false,
+          }:
+          pkgs.mkShell {
+            packages = baseDeps ++ [ quest-cli ] ++ packages;
+
+            # jemalloc's configure uses -O0 test builds, which conflict with
+            # Nix's _FORTIFY_SOURCE hardening (requires -O).
+            hardeningDisable = [ "fortify" ];
+
+            shellHook = ''
+              # nix-direnv also restores the caller's temporary directory.
+              if [[ ''${NIX_BUILD_TOP-} == */nix-shell.* && -d $NIX_BUILD_TOP ]]; then
+                rm -rf "$NIX_BUILD_TOP"
+                export TMPDIR=''${NIX_BUILD_TOP%/*}
+                unset NIX_BUILD_TOP TMP TEMP TEMPDIR
+              fi
+            ''
+            # The pinned toolchain shadows the mbx Cargo shim. setup --status
+            # names its path even when unrelated setup checks fail.
+            + pkgs.lib.optionalString rust ''
+              status=$(mbx setup --status 2>/dev/null || true)
+              shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
+              if [ -x "$shim" ]; then
+                export PATH="$(dirname "$shim"):$PATH"
+              fi
+            ''
+            + ''
+              # Skills invoke quest directly, so keep it ahead of host installs.
+              export PATH="${quest-cli}/bin:$PATH"
+            ''
+            # Names the checkout this shell was entered for, so `quest test` runs
+            # quest.toml's tasks here instead of entering the shell again; quest
+            # itself checks that the toolchain matches that checkout's shell. A
+            # narrow shell lacks other tasks' tools, so quest enters the default.
+            + pkgs.lib.optionalString full ''
+              QUEST_DEV_SHELL=$PWD
+              while [ ! -f "$QUEST_DEV_SHELL/flake.nix" ] && [ "$QUEST_DEV_SHELL" != / ]; do
+                QUEST_DEV_SHELL=$(dirname "$QUEST_DEV_SHELL")
+              done
+              if [ -f "$QUEST_DEV_SHELL/flake.nix" ]; then
+                export QUEST_DEV_SHELL
+              else
+                unset QUEST_DEV_SHELL
+              fi
+            ''
+            + ''
+              # Nested shells repeat PATH entries. mbx encodes PATH in two
+              # variables, which can then exceed Linux's per-variable size limit.
+              PATH=$(printf '%s' "$PATH" | awk -v RS=: '!seen[$0]++ { printf "%s%s", sep, $0; sep = ":" }')
+            '';
+
+            # moq binaries reject any MOQ_* variable they don't read, so the
+            # shell must export none.
+            env =
+              let
+                vars = {
+                  # Without it, stdenv links every binary with an RPATH to
+                  # `<checkout>/outputs/out/lib`, which never exists, so the same
+                  # code built in two checkouts differs by its path and counts
+                  # different instructions (quest/m3/repeatable-instruction-counts.md).
+                  NIX_NO_SELF_RPATH = "1";
+
+                  # Local launchers need the exact build without evaluating the flake again.
+                  # QUEST_* belongs to quest itself.
+                  DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
+                }
+                // pkgs.lib.optionalAttrs full {
+                  # What sh/dispatch.sh checks before a scoped `just check` or `just
+                  # fix`. IN_NIX_SHELL would also pass inside another project's shell,
+                  # and a narrow shell lacks the other modules' tools.
+                  IN_MOQ_DEV_SHELL = "1";
+                }
+                // pkgs.lib.optionalAttrs rust {
+                  # Link vpx statically so the Rust binaries need no system codec library.
+                  VPX_STATIC = "1";
+                }
+                // pkgs.lib.optionalAttrs (rust && pkgs.stdenv.hostPlatform.isLinux) {
+                  ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
+                }
+                // pkgs.lib.optionalAttrs browser {
+                  PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+                  PLAYWRIGHT_VERSION = pkgs.playwright-driver.version;
+                  PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+                }
+                // pkgs.lib.optionalAttrs (browser && pkgs.stdenv.hostPlatform.isLinux) {
+                  # Firefox loads these at runtime; harness.ts exposes them only to its process.
+                  PLAYWRIGHT_FIREFOX_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+                    pkgs.ffmpeg
+                    pkgs.libpulseaudio
+                  ];
+                };
+                moq = builtins.filter (pkgs.lib.hasPrefix "MOQ_") (builtins.attrNames vars);
+              in
+              assert pkgs.lib.assertMsg (
+                moq == [ ]
+              ) "dev shell must not export MOQ_* (moq binaries reject them): ${toString moq}";
+              vars;
+          };
       in
       {
         packages = (rec {
@@ -586,7 +593,7 @@
             moq-gst
             ;
 
-          inherit uniffi-bindgen-cpp uniffi-bindgen-dart;
+          inherit uniffi-bindgen-cpp;
 
           # The @moq/libav npm package, which js/libav/build.ts copies into js/libav/dist.
           moq-libav = pkgs.callPackage ./js/libav/package.nix { };
@@ -620,6 +627,13 @@
           moxygen = pkgs.callPackage ./nix/moxygen.nix { };
 
           runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
+
+          # The runner VM's NixOS tests boot QEMU guests and build a repart image,
+          # which need KVM and user namespaces. runner-vm.yml builds them, so
+          # `nix flake check` stays fast and runs on any Linux builder.
+          runner-vm = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+            import ./nix/runner/checks.nix { inherit pkgs; }
+          );
 
           # Nightly `just test route-proof` type-checks the route rule's convergence
           # proof. Its own Agda pin, so neither the dev shell nor `nix flake check`
@@ -662,145 +676,58 @@
           # the dev shell, which every CI job downloads.
           rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
 
-          # The gate's `just rs cross-lint` runs clippy for the macOS and Windows
-          # targets from Linux with it: the dev shell's compiler plus those
-          # targets' std, kept out of the dev shell, which every CI job downloads.
+          # The gate's `just rs cross-lint` runs clippy for the macOS, iOS, and
+          # Windows targets from Linux with it: the dev shell's compiler plus
+          # those targets' std, kept out of the dev shell, which every CI job
+          # downloads.
           rust-cross = rust-stable.override {
             extensions = [ "clippy" ];
             targets = [
               "aarch64-apple-darwin"
+              "aarch64-apple-ios"
               "x86_64-pc-windows-msvc"
             ];
           };
-
-          # `nix develop .#obs`: the default shell plus obs-studio, which linking
-          # the plugin on Linux needs (`just obs build`, `just obs ci`). Kept out
-          # of the default shell because it pulls in ~3 GB (CEF, mostly) that
-          # every other CI job would download. Under legacyPackages rather than
-          # devShells so `nix flake check` doesn't build it on every Rust PR.
-          obs = self.devShells.${system}.default.overrideAttrs (old: {
-            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.obs-studio ];
-          });
         };
 
-        devShells.default = pkgs.mkShell {
-          packages =
-            rustDeps
-            ++ jsDeps
-            ++ pyDeps
-            ++ cdnDeps
-            ++ draftsDeps
-            ++ packagingDeps
-            ++ lintDeps
-            ++ obsDeps
-            ++ ktDeps
-            ++ goDeps
-            ++ cppDeps
-            ++ dartDeps
-            ++ devTools
-            ++ [ quest-cli ]
-            # `just bench-profile`: perf records relay waits and CPU stacks, and
-            # jemalloc's jeprof symbolizes heap snapshots.
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-              pkgs.perf
-              pkgs.jemalloc
-            ];
-
-          # jemalloc's configure uses -O0 test builds, which conflict with
-          # Nix's _FORTIFY_SOURCE hardening (requires -O).
-          hardeningDisable = [ "fortify" ];
-
-          # The pinned Rust toolchain goes on PATH ahead of everything the
-          # host had, which shadows the Cargo shim `mbx setup` installs. Put it
-          # back in front, so a bare `cargo` in this shell reaches the same
-          # wrapper it reaches outside. `setup --status` is what knows where
-          # that shim lives, naming it on its first line even when it is
-          # missing. Its exit code is no guide: it also fails over unrelated
-          # setup, such as a rust-analyzer config `mbx setup` never wrote, so
-          # only the shim existing decides.
-          #
-          # CI included: `.github/actions/rust-cache` runs `mbx setup` so this
-          # finds a shim there too. That is the only way mbx reaches a build
-          # that spawns Cargo itself, which release-plz does.
-          shellHook = ''
-            # `nix develop` points TMPDIR at a fresh nix-shell.* dir that it
-            # never removes. Drop it and keep the caller's TMPDIR, as nix-direnv
-            # does, so nothing piles up there.
-            if [[ ''${NIX_BUILD_TOP-} == */nix-shell.* && -d $NIX_BUILD_TOP ]]; then
-              rm -rf "$NIX_BUILD_TOP"
-              export TMPDIR=''${NIX_BUILD_TOP%/*}
-              unset NIX_BUILD_TOP TMP TEMP TEMPDIR
-            fi
-
-            status=$(mbx setup --status 2>/dev/null || true)
-            shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
-            if [ -x "$shim" ]; then
-              export PATH="$(dirname "$shim"):$PATH"
-            fi
-
-            # Skills also invoke quest directly, so keep it ahead of host installs.
-            export PATH="${quest-cli}/bin:$PATH"
-
-            # Each nested shell (direnv, then `nix develop`, then another
-            # inside a gate) prepends this shell's ~160 store paths again,
-            # about 10 KB. mbx copies PATH into two variables at ~3.6 times
-            # its size, and Linux rejects any one variable over 128 KiB, so
-            # four nested shells failed every Cargo launch with E2BIG. Keep
-            # each directory's first entry only: lookups resolve as before.
-            PATH=$(printf '%s' "$PATH" | awk -v RS=: '!seen[$0]++ { printf "%s%s", sep, $0; sep = ":" }')
-          '';
-
-          # moq binaries reject any MOQ_* variable they don't read, so the
-          # shell must export none.
-          env =
-            let
-              vars = {
-                # What sh/dispatch.sh checks before a scoped `just check` or `just
-                # fix`. IN_NIX_SHELL would also pass inside another project's shell.
-                IN_MOQ_DEV_SHELL = "1";
-
-                # Without it, stdenv links every binary with an RPATH to
-                # `<checkout>/outputs/out/lib`, which never exists, so the same
-                # code built in two checkouts differs by its path and counts
-                # different instructions (quest/m3/repeatable-instruction-counts.md).
-                NIX_NO_SELF_RPATH = "1";
-
-                # Local launchers need the exact build without evaluating the flake again.
-                # QUEST_* belongs to quest itself.
-                DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
-
-                PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
-                PLAYWRIGHT_VERSION = pkgs.playwright-driver.version;
-                PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
-
-                # Where `just obs compile` and `just obs test` look for libobs. Set
-                # on every platform so the plugin type-checks against the pinned OBS
-                # release everywhere, rather than whatever the host happens to have.
-                OBS_INCLUDE_DIR = "${obs-headers}/include/obs";
-
-                # What `just obs check` compares the two in-repo OBS pins against.
-                # Exported rather than read back out of nix, so the guard costs a
-                # variable lookup instead of a nested evaluation of this flake.
-                OBS_LINKED_VERSION = obs-linked-version;
-
-                # Link libvpx statically for moq-video's `vpx` feature, the shape the
-                # quest ships: no system codec library at runtime.
-                VPX_STATIC = "1";
-              }
-              // pkgs.lib.optionalAttrs (!pkgs.stdenv.hostPlatform.isDarwin) {
-                ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
-                # Firefox loads these at runtime; harness.ts exposes them only to its process.
-                PLAYWRIGHT_FIREFOX_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-                  pkgs.ffmpeg
-                  pkgs.libpulseaudio
-                ];
-              };
-              moq = builtins.filter (pkgs.lib.hasPrefix "MOQ_") (builtins.attrNames vars);
-            in
-            assert pkgs.lib.assertMsg (
-              moq == [ ]
-            ) "dev shell must not export MOQ_* (moq binaries reject them): ${toString moq}";
-            vars;
+        devShells = {
+          base = mkDevShell { };
+          rs = mkDevShell {
+            rust = true;
+            packages = rustDeps ++ gstreamerDeps;
+          };
+          js = mkDevShell {
+            browser = true;
+            packages = jsDeps;
+          };
+          ffi = mkDevShell {
+            rust = true;
+            packages = rustDeps ++ ffiDeps;
+          };
+          drafts = mkDevShell { packages = draftsDeps; };
+          infra = mkDevShell { packages = infraDeps; };
+          default = mkDevShell {
+            full = true;
+            rust = true;
+            browser = true;
+            packages =
+              rustDeps
+              ++ gstreamerDeps
+              ++ jsDeps
+              ++ ffiDeps
+              ++ draftsDeps
+              ++ infraDeps
+              ++ packagingDeps
+              ++ lintDeps
+              # Installer tests use dash.
+              ++ [ pkgs.dash ]
+              # bench/run.sh uses setsid and taskset for builds, perf and jeprof for profiling.
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.util-linux
+                pkgs.perf
+                pkgs.jemalloc
+              ];
+          };
         };
 
         formatter = pkgs.nixfmt-tree;
@@ -847,9 +774,10 @@
               touch "$out"
             '';
         }
-        // pkgs.lib.optionalAttrs (system == "x86_64-linux") (
-          import ./nix/runner/checks.nix { inherit pkgs; }
-        );
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # Pure NixOS module evaluation; the VM tests are legacyPackages.runner-vm.
+          github-runner-vm-config = import ./nix/runner/config-test.nix { inherit pkgs; };
+        };
       }
     );
 }

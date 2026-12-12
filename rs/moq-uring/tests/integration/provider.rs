@@ -4,26 +4,15 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 
 use std::net::UdpSocket;
 use std::sync::Arc;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 const ALPN: &str = "moq-uring-test";
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring provider test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
 
 /// A dial trusting `certs` whose TLS runs on `provider`.
 fn dial_on(certs: &support::Certs, provider: Arc<rustls::crypto::CryptoProvider>) -> quic::client::Config {
@@ -44,7 +33,7 @@ fn dial_on(certs: &support::Certs, provider: Arc<rustls::crypto::CryptoProvider>
 /// one with the same algorithms, while a one-shot dial's endpoint takes the dial's own.
 #[test]
 fn a_dial_runs_on_its_endpoints_provider() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("provider") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let socket = || {

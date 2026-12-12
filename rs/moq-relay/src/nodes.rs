@@ -139,7 +139,8 @@ impl Dial {
 			Phase::Connected { transport, .. } | Phase::Migrating { transport, .. } => {
 				peer.connections.insert(id, (self.id, transport));
 			}
-			Phase::Connecting { .. } | Phase::Disconnected { .. } | Phase::Closed { .. } => {
+			// Whatever else a phase may be, nothing serves through it.
+			_ => {
 				peer.connections.remove(&id);
 			}
 		}
@@ -168,17 +169,9 @@ mod tests {
 	}
 
 	fn observation(transport: Option<moq_tokio::Transport>) -> moq_tokio::connection::Observation {
-		moq_tokio::connection::Observation {
-			revision: 1,
-			connects: 1,
-			last_connected: Some(kio::clock::now()),
-			phase: match transport {
-				Some(transport) => moq_tokio::connection::Phase::Connected {
-					transport,
-					version: moq_net::Version::ALL[0],
-				},
-				None => moq_tokio::connection::Phase::Disconnected { failure: None },
-			},
+		match transport {
+			Some(transport) => moq_tokio::connection::Observation::connected(transport, moq_net::Version::ALL[0]),
+			None => moq_tokio::connection::Observation::disconnected(),
 		}
 	}
 

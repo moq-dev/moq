@@ -49,8 +49,14 @@ RUN = 16
 PCR_HZ = 27_000_000
 # A PCR's range in 27 MHz ticks: a 33-bit 90 kHz base times 300.
 PCR_WRAP = 2**33 * 300
-# The stream types the importer groups on: video, as `passthrough.rs` lists them.
-VIDEO_STREAM_TYPES = {0x01, 0x02, 0x10, 0x1B, 0x1F, 0x20, 0x24, 0x33, 0x42, 0xD1, 0xEA}
+# The stream types the importer groups on: video as `psi::is_video_stream_type` lists it, less
+# the temporal subsets (0x25, 0x34) that `passthrough.rs` leaves out.
+VIDEO_STREAM_TYPES = (
+    {0x01, 0x02, 0x10, 0x1B, 0x42, 0xD1, 0xEA}
+    | set(range(0x1E, 0x27))
+    | set(range(0x28, 0x2C))
+    | set(range(0x31, 0x36))
+) - {0x25, 0x34}
 
 
 @dataclass

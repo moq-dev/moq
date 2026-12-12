@@ -401,13 +401,11 @@ mod tests {
 		} else {
 			&[0x31, 0x00, 0x00][..]
 		};
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::copy_from_slice(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			bytes::Bytes::copy_from_slice(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	/// A catalog config declaring a two-second join interval up front, so its renditions are listed.
@@ -580,7 +578,7 @@ mod tests {
 		let server = Server::new(origin.consume(), Default::default());
 		let app = server.router();
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
-		wait_listed(&app, &playlist, "seg/c913b6a2.0.m4s").await;
+		wait_listed(&app, &playlist, "seg/523b5cf0.0.m4s").await;
 		let followed = Arc::downgrade(&server.inner.broadcasts.lock().unwrap()["live"]);
 		let half = (crate::export::Config::default().window + super::super::IDLE_GRACE) / 2;
 
@@ -666,9 +664,9 @@ mod tests {
 
 		let app = Server::new(origin.consume(), Default::default()).router();
 		let old_playlist = format!("/live/@{AT}/video/video0/media.m3u8");
-		let old_segment = format!("/live/@{AT}/video/video0/seg/c913b6a2.0.m4s");
+		let old_segment = format!("/live/@{AT}/video/video0/seg/523b5cf0.0.m4s");
 		wait_listed(&app, "/live/master.m3u8", &format!("@{AT}/video/video0/media.m3u8")).await;
-		wait_listed(&app, &old_playlist, "seg/c913b6a2.0.m4s").await;
+		wait_listed(&app, &old_playlist, "seg/523b5cf0.0.m4s").await;
 
 		let next = moq_net::Identity::random();
 		let new = origin
@@ -687,7 +685,7 @@ mod tests {
 			&format!("@{}/video/video0/media.m3u8", crate::export::token(&next)),
 		)
 		.await;
-		wait_listed(&app, &new_playlist, "seg/c913b6a2.0.m4s").await;
+		wait_listed(&app, &new_playlist, "seg/523b5cf0.0.m4s").await;
 		assert_eq!(status(&app, &old_playlist).await, StatusCode::OK);
 		assert_eq!(status(&app, &old_segment).await, StatusCode::OK);
 
@@ -716,7 +714,7 @@ mod tests {
 		let server = Server::new(origin.consume(), Default::default());
 		let app = server.router();
 		let old_playlist = format!("/live/@{AT}/video/video0/media.m3u8");
-		wait_listed(&app, &old_playlist, "seg/c913b6a2.1.m4s").await;
+		wait_listed(&app, &old_playlist, "seg/523b5cf0.1.m4s").await;
 		let replaced = server.broadcaster("live").await.expect("announced");
 		let mut old_renditions = replaced.renditions();
 		let old_rendition = replaced.rendition(Kind::Video, "video0").expect("listed");
@@ -777,7 +775,7 @@ mod tests {
 		assert_eq!(recorded, [0, 1], "exactly what was listed before the takeover");
 		let playlist = old_rendition.media_playlist(None).unwrap().expect("listed");
 		assert!(playlist.contains("#EXT-X-ENDLIST"), "{playlist}");
-		assert!(!playlist.contains("seg/c913b6a2.2.m4s"), "{playlist}");
+		assert!(!playlist.contains("seg/523b5cf0.2.m4s"), "{playlist}");
 
 		let mut added = 0;
 		while let Some(event) = kio::clock::timeout(TIMEOUT, old_renditions.next())
@@ -805,12 +803,12 @@ mod tests {
 		wait_listed(
 			&app,
 			&format!("/live/@{AT}/video/video0/media.m3u8"),
-			"seg/c913b6a2.1.m4s",
+			"seg/523b5cf0.1.m4s",
 		)
 		.await;
 
 		// Segment 2 lists once the keyframe after it arrives.
-		let uri = format!("/live/@{AT}/video/video0/seg/c913b6a2.2.m4s");
+		let uri = format!("/live/@{AT}/video/video0/seg/523b5cf0.2.m4s");
 		let next = tokio::spawn({
 			let app = app.clone();
 			async move { oneshot(app, &uri).await }
@@ -824,19 +822,19 @@ mod tests {
 		// A listed segment answers without waiting.
 		let start = kio::clock::now();
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/c913b6a2.1.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/523b5cf0.1.m4s")).await,
 			StatusCode::OK
 		);
 		assert_eq!(start.elapsed(), Duration::ZERO, "a listed segment waited");
 	}
 
-	/// A failed media track answers every listing with an uncacheable error rather than ending it
+	/// A dropped media track answers every listing with an uncacheable error rather than ending it
 	/// as a complete recording.
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_media_track_answers_an_uncacheable_error() {
+	async fn a_dropped_media_track_answers_an_uncacheable_error() {
 		let origin = moq_tokio::origin::spawn();
 		let broadcast = origin.route("live", run()).expect("publish");
-		let (_catalog, _registration, track, mut media) =
+		let (mut catalog, _registration, track, mut media) =
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut media);
 		media.write(vp8_frame(6_000_000, true)).unwrap();
@@ -845,10 +843,17 @@ mod tests {
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".2.m4s").await;
 		assert_eq!(status(&app, "/live/manifest.mpd").await, StatusCode::OK);
 
-		// The track fails while its rendition stays in the catalog.
-		track
-			.abort(moq_net::Error::Transport("connection lost".into()))
-			.unwrap();
+		// The track drops unfinished while its rendition stays in the catalog, as a relay's copy
+		// does when its upstream is lost: dropping the producer retires the rendition, so list it
+		// again at once.
+		let rendition = catalog.snapshot().video.renditions["video0"].clone();
+		drop((track, media));
+		catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.insert("video0".into(), rendition);
 		for uri in [&format!("/live/@{AT}/video/video0/media.m3u8"), "/live/manifest.mpd"] {
 			let deadline = kio::clock::now().saturating_add(TIMEOUT);
 			let response = loop {
@@ -862,7 +867,6 @@ mod tests {
 			assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
 			assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store", "{uri}");
 		}
-		drop(media);
 	}
 
 	/// Only the URLs the renderers emit are served: the init under its hash, segments under the
@@ -880,7 +884,7 @@ mod tests {
 		wait_listed(
 			&app,
 			&format!("/live/@{AT}/video/video0/media.m3u8"),
-			"seg/c913b6a2.0.m4s",
+			"seg/523b5cf0.0.m4s",
 		)
 		.await;
 		let broadcaster = server.broadcaster("live").await.expect("broadcaster");
@@ -889,7 +893,7 @@ mod tests {
 		let response = oneshot(app.clone(), &format!("/live/@{AT}/video/video0/media.m3u8")).await;
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let playlist = String::from_utf8(body.to_vec()).unwrap();
-		assert!(playlist.contains("\nseg/run-1.c913b6a2.0.m4s\n"), "{playlist}");
+		assert!(playlist.contains("\nseg/run-1.523b5cf0.0.m4s\n"), "{playlist}");
 		let map = playlist.lines().find(|line| line.starts_with("#EXT-X-MAP:")).unwrap();
 		let init = map
 			.strip_prefix("#EXT-X-MAP:URI=\"")
@@ -911,26 +915,26 @@ mod tests {
 		);
 
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.c913b6a2.0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s")).await,
 			StatusCode::OK
 		);
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.c913b6a2.t0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.t0.m4s")).await,
 			StatusCode::OK
 		);
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/c913b6a2.0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/523b5cf0.0.m4s")).await,
 			StatusCode::NOT_FOUND
 		);
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-0.c913b6a2.0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/run-0.523b5cf0.0.m4s")).await,
 			StatusCode::NOT_FOUND
 		);
 
 		// A new run: the previous generation's URLs are refused even for numbers it reuses.
 		broadcaster.set_generation(Some("run-2")).unwrap();
 		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.c913b6a2.0.m4s")).await,
+			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s")).await,
 			StatusCode::NOT_FOUND
 		);
 	}

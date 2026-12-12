@@ -12,8 +12,8 @@ The [hang media format](/concept/hang) as TypeScript types and codecs, shared
 by [`@moq/watch`](/lib/js/watch) and [`@moq/publish`](/lib/js/publish).
 
 - **Catalog**: zod schemas for the root, renditions, data tracks, includes, and `sync`. The root is a loose object, so `z.extend(Catalog.RootSchema, { yourSection })` adds your own. `Catalog.watch(broadcast, { delay })` iterates validated catalog updates, each with the media timestamp it takes effect at: the newest only, or with a `delay`, every update a reader that far behind the live edge may still need. Parsing throws `Catalog.UnsupportedVersion` on a catalog that needs a newer moq-hang draft; an entry that needs one is skipped instead, and `Catalog.skipped(root)` lists it. `Catalog.Audio.ranked(renditions)` and `Catalog.Video.ranked(renditions)` order renditions best first, with enabled renditions ahead; `<moq-watch>` uses the video order.
-- **Containers**: `Container.Legacy` producer/consumer and separate `@moq/hang/cmaf` decoding. Import the CMAF module only when reading fMP4.
-- **Utilities**: priority and latency math, a libav polyfill (Opus, plus AAC decoding) for runtimes without native WebCodecs audio, and the browser quirks the media packages work around.
+- **Containers**: `Container.Legacy` producer/consumer, `Container.Loc` (its `Format` plus single-frame `encode`/`decode`), and separate `@moq/hang/cmaf` decoding. Import the CMAF module only when reading fMP4.
+- **Codec helpers**: `Catalog.Aac`, `Catalog.Opus`, and `Catalog.Hex` read and build the codec fields a catalog carries, plus priority and latency math. `@moq/hang` loads no WebCodecs polyfill and touches no browser global: `@moq/watch` and `@moq/publish` load the libav fallback ([`@moq/libav`](/lib/js/api/libav)) themselves, and a custom player without native WebCodecs audio installs `@moq/libav` with `@kixelated/libavjs-webcodecs-polyfill` and calls its `load({ LibAV, polyfill: true })`. That polyfill decodes Opus as configured but refuses every `mp4a` codec string, so configure an AAC decoder (where `Catalog.Aac.objectType(codec)` is defined) with `codec: { libavjs: { codec: "aac" } }` instead, through the polyfill module's own `AudioDecoder`, whose config type accepts that object where the DOM's does not.
 
 ```ts
 import * as Catalog from "@moq/hang/catalog";
@@ -28,7 +28,7 @@ or building a custom player.
 
 A catalog's `sync` section may carry a `clock` that maps PTS zero to wall time.
 `Catalog.wallClockTime(clock, pts, ptsTimescale)` turns a frame's timestamp
-into a `Date`. It takes integer ticks at a timescale, so pass a frame's
+into a `@moq/clock` `Wall` (`new Date(wall.asUnixMillis())` for a `Date`). It takes integer ticks at a timescale, so pass a frame's
 `Duration` timestamp as whole microseconds with `1_000_000`.
 
 ```ts

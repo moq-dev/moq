@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.25](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.24...moq-rtmp-v0.3.25) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.24](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.23...moq-rtmp-v0.3.24) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.23](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.22...moq-rtmp-v0.3.23) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.22](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.21...moq-rtmp-v0.3.22) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.21](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.20...moq-rtmp-v0.3.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.20](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.19...moq-rtmp-v0.3.20) - 2026-11-03
+
+### Other
+
+- backport main's benchmark cases to release for the pre-cut pairing
+
+## [0.3.19](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.18...moq-rtmp-v0.3.19) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.3.18](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.17...moq-rtmp-v0.3.18) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.17](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.16...moq-rtmp-v0.3.17) - 2026-10-22
+
+### Other
+
+- backport main's benchmarks to release for before/after runs
+
+## [0.3.16](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.15...moq-rtmp-v0.3.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.15](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.14...moq-rtmp-v0.3.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.14](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.13...moq-rtmp-v0.3.14) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.13](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.12...moq-rtmp-v0.3.13) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.3.12](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.11...moq-rtmp-v0.3.12) - 2026-10-11
+
+### Fixed
+
+- *(rtmp)* reassemble interleaved chunk streams independently ([#4735](https://github.com/moq-dev/moq/pull/4735))
+
 ## [0.3.11](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.10...moq-rtmp-v0.3.11) - 2026-10-05
 
 ### Other

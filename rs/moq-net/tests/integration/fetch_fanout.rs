@@ -26,9 +26,12 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 		let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
 		let track = broadcast
 			.broadcast()
+			// A max age past the test's end: the relay serves each group it fetched until then.
 			.create_track(
 				"video",
-				track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+				track::Info::default()
+					.with_timescale(moq_net::Timescale::MILLI)
+					.with_max_age(Duration::from_secs(10)),
 			)
 			.unwrap();
 		let relay = origin(2);
@@ -305,7 +308,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 	let fills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 	let counted = fills.clone();
 	let filling = kio::clock::sim::spawn(async move {
-		while let Ok(fill) = requests.requested_fill().await {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
 			counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			kio::clock::sleep(Duration::from_millis(500)).await;
 			if let Ok(Some(mut group)) = fill.accept(3, None) {

@@ -143,25 +143,24 @@ impl Import {
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
 	/// track, which keeps it and its catalog rendition published.
 	///
-	/// A record no keyframe followed publishes as it stands. A finish that fails ends the track with
-	/// the cause instead, so it can't be retried.
+	/// A record no keyframe followed publishes as it stands. A finish that fails drops the track
+	/// instead, so it can't be retried.
 	pub fn finish(
 		mut self,
 	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
-		match self.publish_pending() {
-			Ok(()) => self.track.finish(),
-			Err(err) => {
-				let _ = self.track.end_with(Some(err.reason()));
-				Err(err)
-			}
-		}
+		self.publish_pending()?;
+		self.track.finish()
 	}
 
 	/// [`finish`](Self::finish) the track in place, for an owner that keeps this importer.
 	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
-		let published = self.publish_pending();
-		let ended = self.track.end_with(published.as_ref().err().map(crate::Error::reason));
-		published.and(ended)
+		match self.publish_pending() {
+			Ok(()) => self.track.finish_in_place(),
+			Err(err) => {
+				self.track.fail();
+				Err(err)
+			}
+		}
 	}
 
 	/// End the track unless it already ended, dropping a record no keyframe followed, for an owner
@@ -179,12 +178,6 @@ impl Import {
 		};
 		self.catalog.hdr(&mut self.track, Default::default(), true)?;
 		self.apply_config(config)
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 
 	/// Cut the current group at `end` without finishing the track.

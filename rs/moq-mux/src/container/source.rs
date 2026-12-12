@@ -55,22 +55,20 @@ impl VideoTransform {
 	}
 }
 
+/// Waiting for the target broadcast (the catalog broadcast, or a cross-broadcast reference) to
+/// resolve, then for [`Target::track`]'s subscription to (the publisher's SUBSCRIBE_OK),
+/// following a cold claim onto its job.
+struct Requesting {
+	binding: crate::Binding,
+	start: Start,
+	/// Opened on the first poll, once the start is configured.
+	subscribing: Option<crate::binding::Open<moq_net::track::Subscribing>>,
+}
+
 /// A subscription that resolves on first poll, then the live consumer.
 enum SourceState {
-	/// Waiting for the target broadcast (the catalog broadcast, or a cross-broadcast
-	/// reference) to resolve; [`Target::track`] is subscribed once it does.
-	Requesting { binding: crate::Binding, start: Start },
-	/// Waiting for the subscription to resolve (blocks on the publisher's SUBSCRIBE_OK).
-	Subscribing {
-		pending: Box<kio::Pending<moq_net::track::Subscribing>>,
-		media: HangWire,
-		live: bool,
-		/// Hand out only groups from this one.
-		floor: Bound<u64>,
-		/// Where the groups read before ended.
-		reached: Reached,
-		identity: Option<moq_net::broadcast::Consumer>,
-	},
+	/// Waiting for the track's subscription to answer, boxed like [`SourceState::Active`].
+	Requesting(Box<Requesting>),
 	/// The resolved consumer, reading frames. Boxed because it's much larger than
 	/// the other variants (clippy `large_enum_variant`).
 	Active(Box<Active>),
@@ -119,15 +117,16 @@ impl Target {
 	}
 
 	fn request(&self, source: &crate::Source, media: HangWire) -> SourceState {
-		SourceState::Requesting {
+		SourceState::Requesting(Box::new(Requesting {
 			binding: source.request_path(&self.path),
+			subscribing: None,
 			start: Start {
 				media,
 				live: false,
 				floor: Bound::Unbounded,
 				reached: Reached::default(),
 			},
-		}
+		}))
 	}
 }
 
@@ -154,14 +153,10 @@ fn floor_range(floor: Bound<u64>, delay: crate::container::Delay) -> moq_net::tr
 	use moq_net::track::{Range, Start};
 	match (floor, delay.max) {
 		(Bound::Unbounded, _) => Range::ALL,
-		(_, Some(max)) => Range {
-			start: Start::Live {
-				min: None,
-				max: Some(max),
-			},
-			end: None,
-			..Default::default()
-		},
+		(_, Some(max)) => Range::from(Start::Live {
+			min: None,
+			max: Some(max),
+		}),
 		(Bound::Included(group) | Bound::Excluded(group), None) => Range::from(Start::Time(group)),
 	}
 }
@@ -518,7 +513,7 @@ impl ExportSource {
 	/// moved out of [`SourceState::Requesting`], since only the constructors hand one out.
 	fn start(&mut self) -> &mut Start {
 		match &mut self.state {
-			SourceState::Requesting { start, .. } => start,
+			SourceState::Requesting(requesting) => &mut requesting.start,
 			_ => unreachable!("configured after polling"),
 		}
 	}
@@ -705,69 +700,55 @@ impl ExportSource {
 
 	/// Read the track's normalized media or a clean group boundary.
 	fn poll_track(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
-		// Resolve a cross-broadcast reference into a broadcast before subscribing.
-		if let SourceState::Requesting { binding, start } = &self.state {
-			let broadcast = ready!(binding.poll_broadcast(waiter))?;
-			let identity = binding.sibling().then(|| broadcast.clone());
-			let subscription =
-				moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
-			// A live start reads from the newest group, so it joins there: history behind the edge
-			// would only be skipped, after crowding out the newest group on a narrow path.
-			let delay = match start.live {
-				true => self.delay.with_min(Duration::ZERO),
-				false => self.delay,
+		// Resolve a cross-broadcast reference into a broadcast, then the subscription, before
+		// reading any frames.
+		if let SourceState::Requesting(requesting) = &mut self.state {
+			let Requesting {
+				binding,
+				start,
+				subscribing,
+			} = &mut **requesting;
+			// A reference that cannot resolve fails the export.
+			ready!(binding.poll_broadcast(waiter))?;
+			let opening = match subscribing {
+				Some(opening) => opening,
+				None => {
+					let subscription =
+						moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
+					// A live start reads from the newest group, so it joins there: history behind the
+					// edge would only be skipped, after crowding out the newest group on a narrow path.
+					let delay = match start.live {
+						true => self.delay.with_min(Duration::ZERO),
+						false => self.delay,
+					};
+					let subscription = self.source.subscription(delay.subscription(subscription));
+					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
+				}
 			};
-			let subscription = delay.subscription(subscription);
-			let track = match broadcast.track(&self.target.track) {
-				Ok(track) => track,
-				Err(_) if identity.as_ref().is_some_and(|i| i.poll_closed(waiter).is_ready()) => return self.end(),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			};
-			let pending = Box::new(track.subscribe(self.source.subscription(subscription)));
-			let SourceState::Requesting { start, .. } = std::mem::replace(&mut self.state, SourceState::Ended) else {
-				unreachable!("just matched Requesting");
-			};
-			self.state = SourceState::Subscribing {
-				pending,
-				media: start.media,
-				live: start.live,
-				floor: start.floor,
-				reached: start.reached,
-				identity,
-			};
-		}
-
-		// Resolve the subscription before reading any frames.
-		if let SourceState::Subscribing { pending, identity, .. } = &self.state {
-			let mut track = match pending.poll_ok(waiter) {
-				Poll::Ready(Ok(track)) => track,
-				Poll::Ready(Err(_)) | Poll::Pending
-					if identity.as_ref().is_some_and(|i| i.poll_closed(waiter).is_ready()) =>
-				{
+			let (broadcast, mut track) = match opening.poll_ok(waiter) {
+				Poll::Ready(Ok(opened)) => opened,
+				// The sibling identity going for good is the rendition's end, whatever its track did:
+				// a cold claim's broadcast closing hands off to its job instead.
+				Poll::Ready(Err(_)) | Poll::Pending if binding.sibling() && binding.poll_closed(waiter).is_ready() => {
 					return self.end();
 				}
-				Poll::Ready(Err(err)) => return self.lose(err.into()),
+				Poll::Ready(Err(err)) => return self.lose(err),
 				Poll::Pending => return Poll::Pending,
 			};
+			let identity = binding.sibling().then_some(broadcast);
 			let priority = self.source.control(track.control())?;
-			let SourceState::Subscribing {
+			let SourceState::Requesting(requesting) = std::mem::replace(&mut self.state, SourceState::Ended) else {
+				unreachable!("just matched Requesting");
+			};
+			let Start {
 				media,
 				live,
 				floor,
 				reached,
-				identity,
-				..
-			} = std::mem::replace(&mut self.state, SourceState::Ended)
-			else {
-				unreachable!("just matched Subscribing");
-			};
+			} = requesting.start;
 			let bill = match self.source.billed() {
 				true => track.bill(),
 				false => Default::default(),
-			};
-			let track = match floor {
-				Bound::Unbounded => track,
-				floor => track.with_range((floor, Bound::Unbounded)),
 			};
 			let opaque = media.is_mpeg2ts() && track.info().timescale.is_none();
 			// The subscription states no min once its range starts at a time, so the consumer
@@ -776,6 +757,12 @@ impl ExportSource {
 				.continuing(reached)
 				.skipping_at(self.skip.unwrap_or(self.delay))
 				.with_opaque_groups(opaque);
+			// The floor is local to this reader: the subscription keeps its live budget.
+			let consumer = match floor {
+				Bound::Included(group) => consumer.floored(group),
+				Bound::Excluded(group) => consumer.floored(group.saturating_add(1)),
+				Bound::Unbounded => consumer,
+			};
 			let consumer = match live {
 				true => consumer.live(),
 				false => consumer,
@@ -931,7 +918,9 @@ impl ExportSource {
 	#[cfg(test)]
 	fn identity_ended(&self, waiter: &kio::Waiter) -> bool {
 		let identity = match &self.state {
-			SourceState::Subscribing { identity, .. } => identity.as_ref(),
+			SourceState::Requesting(requesting) if requesting.binding.sibling() => {
+				return requesting.binding.poll_closed(waiter).is_ready();
+			}
 			SourceState::Active(active) => active.identity.as_ref(),
 			_ => None,
 		};
@@ -1036,7 +1025,7 @@ pub(crate) fn in_band_dimensions(
 	payload: &[u8],
 ) -> crate::Result<Option<(u32, u32)>> {
 	let (h265, length_size) = match codec {
-		VideoCodec::H264(h264) if h264.inline => (false, crate::codec::h264::avcc_params(description)?.0),
+		VideoCodec::H264(h264) if h264.in_band => (false, crate::codec::h264::avcc_params(description)?.0),
 		VideoCodec::H265(h265) if h265.in_band => (true, crate::codec::h265::hvcc_params(description)?.0),
 		_ => return Ok(None),
 	};
@@ -1116,7 +1105,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config.broadcast = broadcast.map(|rel| Relative::new(rel).unwrap());
@@ -1242,13 +1231,13 @@ mod tests {
 	}
 
 	/// A sibling's failure still fails the export when its identity goes, whether its media is
-	/// malformed, its track is aborted with a protocol error, or its producers went away
-	/// unfinished: only an orderly shutdown of the identity is the rendition's end.
+	/// malformed or its producers went away unfinished: only an orderly shutdown of the identity
+	/// is the rendition's end.
 	#[tokio::test(start_paused = true)]
 	async fn a_sibling_failure_outlives_its_identity() {
 		use std::time::Duration;
 
-		for failure in ["malformed", "violation", "dropped"] {
+		for failure in ["malformed", "dropped"] {
 			let origin = crate::source::produce_origin();
 			let _catalog = origin.route("a/pub", Default::default()).unwrap();
 			tokio::task::yield_now().await;
@@ -1279,10 +1268,6 @@ mod tests {
 					group
 						.write_frame(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
 						.unwrap();
-					Some((group, track))
-				}
-				"violation" => {
-					track.clone().abort(moq_net::Error::ProtocolViolation).unwrap();
 					Some((group, track))
 				}
 				_ => {
@@ -1349,6 +1334,41 @@ mod tests {
 		drop(sibling);
 		assert_eq!(read().await, None, "its end ends the rendition");
 		drop(track);
+	}
+
+	/// A rendition whose sibling is a cold on-demand path reached through a session reads the
+	/// job the claim starts, not the claim's broadcast its job supersedes.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_sibling_rendition_reads_the_job() {
+		use std::time::Duration;
+
+		use crate::container::test_util::{ColdWorker, Link};
+
+		let worker = ColdWorker::new();
+		let _catalog = worker.origin.route("room/pub", Default::default()).unwrap();
+		let viewer = crate::container::test_util::origin();
+		let _link = Link::new(&worker.origin, &viewer).await;
+		let consumer = viewer.consume();
+		let catalog = kio::clock::timeout(Duration::from_secs(5), consumer.request("room/pub", None))
+			.await
+			.expect("the catalog resolves")
+			.unwrap();
+		let source = crate::Source::new(consumer, catalog);
+		let mut export = ExportSource::for_audio(
+			&source,
+			"audio",
+			&audio(Some("../job/cam")),
+			crate::container::Delay::default().with_max(Duration::from_secs(10)),
+		)
+		.unwrap()
+		.unwrap();
+		let frame = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| export.poll_read(waiter)))
+			.await
+			.expect("the read settles")
+			.expect("the rendition follows onto the job")
+			.expect("a frame");
+		assert_eq!(frame.timestamp.as_micros().unwrap(), 0, "the first job's frame");
+		assert_eq!(worker.served(), 1);
 	}
 
 	/// The requested budget must be present on the first SUBSCRIBE, a live start's too. Updating

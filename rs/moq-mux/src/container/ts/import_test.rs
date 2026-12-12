@@ -5,6 +5,8 @@
 
 use bytes::BytesMut;
 
+use super::import::pcr;
+
 /// A drift budget no test timeline comes close to, so the reader sees every group.
 ///
 /// The media track's full max age, so a reader started after importing can
@@ -26,7 +28,7 @@ fn import_ts(data: &[u8]) -> crate::catalog::hang::Catalog {
 
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	let buf = BytesMut::from(data);
-	import.decode(&buf).unwrap();
+	import.decode_at(&buf, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	catalog.snapshot()
@@ -43,7 +45,7 @@ fn import_ts_ext(data: &[u8]) -> crate::catalog::hang::Catalog<crate::container:
 	.unwrap();
 
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-	import.decode(data).unwrap();
+	import.decode_at(data, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	catalog.snapshot()
@@ -84,7 +86,7 @@ async fn public_container_preserves_loc_for_ts() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let reserved = catalog.reserve();
 	let mut import = super::Import::new(broadcast, reserved).with_container(hang::catalog::Container::Loc);
-	import.decode(data).unwrap();
+	import.decode_at(data, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
@@ -237,7 +239,7 @@ async fn import_opus_frames() {
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-	import.decode(&BytesMut::from(&data[..])).unwrap();
+	import.decode_at(&BytesMut::from(&data[..]), None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	let name = catalog
@@ -296,7 +298,7 @@ async fn opus_catalog_carries_the_anchored_clock() {
 	// Packet by packet, so a snapshot published at the PMT is seen before the PES replaces it.
 	let mut published = Vec::new();
 	for pkt in data.chunks(188) {
-		import.decode(pkt).unwrap();
+		import.decode_at(pkt, None).unwrap();
 		published.extend(clocks.drain());
 	}
 	let _finished = import.finish().unwrap();
@@ -333,18 +335,12 @@ fn import_eac3_catalog() {
 /// PCR PID, ATSC PSIP tables, and a dirty mid-stream start. Audio surfaces as
 /// two typed renditions; MPEG-2 video is clock-only, so no video rendition.
 ///
-/// `kyrion_mpeg2av_ac3_tsduck.txt` holds two TSDuck dumps of the capture, with
-/// the regen command above each: the three splice_inserts (CRC32 OK; cues only
-/// document the capture, the audio path is what's under test) and the PMT,
-/// which evidences that the Kyrion itself pairs stream_type 0x81 with the
+/// The capture's PMT shows the Kyrion itself pairs stream_type 0x81 with the
 /// 'AC-3' registration descriptor, the same announcement our export writes.
-/// `bbb_cbr.ts` is `scte35/bbb5s.ts` remuxed at a constant 400 kb/s (`ffmpeg -i
-/// scte35/bbb5s.ts -t 2.8 -c copy -muxrate 400000 -f mpegts bbb_cbr.ts`): ffmpeg
-/// byte-locks the PCR to the mux rate and fills the rest with null packets, so the
-/// whole-multiplex rate lands in the catalog exactly.
+/// [`BBB_CBR`](super::fixture::BBB_CBR) is constant-rate, so its mux rate lands in the catalog exactly.
 #[test]
 fn import_records_the_cbr_mux_rate() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 	let catalog = import_ts_ext(data);
 
 	let rate = catalog.ext.mpegts.mux_rate.expect("a CBR source records its mux rate");
@@ -406,19 +402,6 @@ fn import_kyrion_ac3_mp2_catalog() {
 }
 
 #[test]
-fn import_resyncs_after_byte_misalignment() {
-	let data = include_bytes!("test_data/bbb.ts");
-	// Prepend stray bytes so the stream no longer starts on a packet boundary. A
-	// byte-wise resync still finds the first sync byte and demuxes; a 188-stride
-	// resync would never re-align and the catalog would come back empty.
-	let mut misaligned = vec![0x00, 0x11, 0x22];
-	misaligned.extend_from_slice(data);
-	let catalog = import_ts(&misaligned);
-	assert_eq!(catalog.video.renditions.len(), 1, "resync failed: no video track");
-	assert_eq!(catalog.audio.renditions.len(), 1, "resync failed: no audio track");
-}
-
-#[test]
 fn resyncs_past_false_sync_byte() {
 	let data = include_bytes!("test_data/bbb.ts");
 	// Lead with a non-sync byte so demux enters resync, then a stray 0x47 (payload-like)
@@ -445,7 +428,7 @@ fn resyncs_across_chunk_boundaries() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	for chunk in misaligned.chunks(100) {
-		import.decode(&BytesMut::from(chunk)).unwrap();
+		import.decode_at(&BytesMut::from(chunk), None).unwrap();
 	}
 	let _finished = import.finish().unwrap();
 
@@ -472,7 +455,7 @@ async fn import_export_import_roundtrip() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	let buf = BytesMut::from(&data[..]);
-	import.decode(&buf).unwrap();
+	import.decode_at(&buf, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	// Re-export to TS. `import` and `catalog` stay alive so the exporter can
@@ -523,7 +506,7 @@ async fn survives_midstream_join() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	import
-		.decode(&BytesMut::from(&buf[..]))
+		.decode_at(&BytesMut::from(&buf[..]), None)
 		.expect("a mid-stream join must not abort the demux");
 	let _finished = import.finish().unwrap();
 
@@ -561,8 +544,7 @@ async fn survives_midstream_join() {
 /// the first packet is a video continuation (PUSI=0) and hundreds of media packets
 /// arrive before the first PAT/PMT. The importer must survive the join (gate +
 /// keyframe wait) AND extract the six SCTE-35 cues the encoder emitted. TSDuck
-/// decodes all six as splice_inserts, CRC32 OK; that decode is checked in alongside
-/// as `kyrion_dirtystart_tsduck.txt` (regen: `tsp -I file kyrion_dirtystart.ts
+/// decodes all six as splice_inserts, CRC32 OK (`tsp -I file kyrion_dirtystart.ts
 /// -P tables --pid 0x14d -O drop`).
 #[tokio::test(start_paused = true)]
 async fn kyrion_dirtystart_extracts_real_cues() {
@@ -577,7 +559,7 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 	.unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	import
-		.decode(&BytesMut::from(&data[..]))
+		.decode_at(&BytesMut::from(&data[..]), None)
 		.expect("a dirty mid-stream join must not abort the demux");
 	let _finished = import.finish().unwrap();
 
@@ -628,27 +610,6 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 		cues.iter().all(|(_, ts)| *ts != moq_net::Timestamp::ZERO),
 		"cues stamped with their PCR placement"
 	);
-}
-
-#[test]
-fn import_handles_unaligned_chunks() {
-	// Feed the fixture in 100-byte chunks so most `decode` calls end mid-packet,
-	// exercising the partial-packet retention across calls.
-	let data = include_bytes!("test_data/bbb.ts");
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-
-	for chunk in data.chunks(100) {
-		let buf = BytesMut::from(chunk);
-		import.decode(&buf).unwrap();
-	}
-	let _finished = import.finish().unwrap();
-
-	let snapshot = catalog.snapshot();
-	assert_eq!(snapshot.video.renditions.len(), 1);
-	assert_eq!(snapshot.audio.renditions.len(), 1);
 }
 
 /// `data` with every PES PTS/DTS and PCR base moved `ticks` later on the 90 kHz clock, as an
@@ -719,13 +680,21 @@ struct Imported {
 
 /// Import `data` on a catalog with the default clock.
 async fn import_stream(data: &[u8]) -> Imported {
+	import_stream_sent(&[(data, None)]).await
+}
+
+/// Import each chunk on a catalog with the default clock, told it was sent `lag` ago when given.
+async fn import_stream_sent(chunks: &[(&[u8], Option<std::time::Duration>)]) -> Imported {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 
 	let before = kio::clock::wall();
-	import.decode(data).unwrap();
+	for &(data, lag) in chunks {
+		let sent = lag.map(|lag| kio::clock::wall().checked_sub(lag).expect("a send time"));
+		import.decode_at(data, sent).unwrap();
+	}
 	let after = kio::clock::wall();
 	let _finished = import.finish().unwrap();
 
@@ -741,7 +710,7 @@ async fn import_stream(data: &[u8]) -> Imported {
 /// the offset their PES headers gave them, and the catalog clock maps it to the arrival time.
 #[tokio::test]
 async fn import_publishes_stream_pts_on_an_arrival_clock() {
-	let data: &[u8] = include_bytes!("test_data/bbb_cbr.ts");
+	let data: &[u8] = super::fixture::BBB_CBR;
 	let hours = std::time::Duration::from_secs(10 * 3600);
 	let original = import_stream(data).await;
 	let shifted = import_stream(&shift_clock(data, hours.as_secs() * 90_000)).await;
@@ -765,17 +734,35 @@ async fn import_publishes_stream_pts_on_an_arrival_clock() {
 	);
 }
 
-/// The PCR a packet's adaptation field carries, in 27 MHz ticks.
-fn pcr(pkt: &[u8]) -> Option<u64> {
-	if pkt[3] & 0x20 == 0 || pkt[4] < 7 || pkt[5] & 0x10 == 0 {
-		return None;
-	}
-	let base = (u64::from(pkt[6]) << 25)
-		| (u64::from(pkt[7]) << 17)
-		| (u64::from(pkt[8]) << 9)
-		| (u64::from(pkt[9]) << 1)
-		| (u64::from(pkt[10]) >> 7);
-	Some(base * 300 + ((u64::from(pkt[10] & 0x01) << 8) | u64::from(pkt[11])))
+/// A transport that held the stream (SRT's receive latency) says when it was sent, and the catalog
+/// clock maps the first frame to that send time instead of its later arrival.
+#[kio::test]
+async fn import_places_the_clock_at_the_send_time() {
+	let data: &[u8] = super::fixture::BBB_CBR;
+	let lag = std::time::Duration::from_secs(60);
+	let arrived = import_stream(data).await;
+	let sent = import_stream_sent(&[(data, Some(lag))]).await;
+
+	// The simulated wall clock stands still, so both arrive at the same instant.
+	assert_eq!(sent.arrival, arrived.arrival);
+	let moved = arrived.clock.wall().as_micros().unwrap() - sent.clock.wall().as_micros().unwrap();
+	assert_eq!(moved, lag.as_micros(), "the stream is placed at its send time");
+}
+
+/// Input that carries no timestamp (here the SDT, PAT and PMT) does not fix the send time: the
+/// first PTS or PCR is placed at the send time of the input that carried it.
+#[kio::test]
+async fn import_places_the_clock_at_the_send_time_of_the_first_timestamp() {
+	let data: &[u8] = super::fixture::BBB_CBR;
+	let (tables, media) = data.split_at(3 * 188);
+	let pids: Vec<u16> = tables.chunks(188).map(packet_pid).collect();
+	assert_eq!(pids, [0x11, 0, 0x1000], "the first chunk carries no PES or PCR");
+	let lag = std::time::Duration::from_secs(30);
+	let arrived = import_stream(data).await;
+	let sent = import_stream_sent(&[(tables, Some(std::time::Duration::from_secs(60))), (media, Some(lag))]).await;
+
+	let moved = arrived.clock.wall().as_micros().unwrap() - sent.clock.wall().as_micros().unwrap();
+	assert_eq!(moved, lag.as_micros(), "placed at the media's send time");
 }
 
 fn packet_pid(pkt: &[u8]) -> u16 {
@@ -847,13 +834,7 @@ fn suppress(ts: &[u8], pid: u16, from: std::time::Duration, to: std::time::Durat
 /// not one continuity error the fixture didn't already have.
 fn assert_legal(ts: &[u8], stimulus: &[u8]) {
 	assert_eq!(ts.len(), stimulus.len(), "the mux rate moved");
-	let clocks = |ts: &[u8]| {
-		ts.as_chunks::<188>()
-			.0
-			.iter()
-			.filter_map(|pkt| pcr(pkt))
-			.collect::<Vec<_>>()
-	};
+	let clocks = |ts: &[u8]| ts.as_chunks::<188>().0.iter().filter_map(pcr).collect::<Vec<_>>();
 	assert_eq!(clocks(ts), clocks(stimulus), "a PCR went missing");
 	let errors = |ts: &[u8]| {
 		let mut last = std::collections::HashMap::new();
@@ -892,11 +873,11 @@ fn sample(ts: &[u8], at: &[std::time::Duration]) -> Vec<crate::container::ts::st
 			* timed(ts)
 				.position(|(now, _)| now >= at)
 				.expect("the fixture reaches it");
-		import.decode(&ts[done..end]).unwrap();
+		import.decode_at(&ts[done..end], None).unwrap();
 		samples.push(import.stats());
 		done = end;
 	}
-	import.decode(&ts[done..]).unwrap();
+	import.decode_at(&ts[done..], None).unwrap();
 	samples.push(import.stats());
 	samples
 }

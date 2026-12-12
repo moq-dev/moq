@@ -19,6 +19,8 @@ mod follow;
 // The failover state machine origin fronts run; pure, so its transitions are
 // tested without a runtime.
 mod front;
+#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+pub(crate) use front::StandbyBench;
 
 mod bytes;
 mod clock;
@@ -40,9 +42,15 @@ mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
 mod resume;
+// What a front's standby compares: the frames another route reported that a track's copy lacks.
+mod standby;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
+// A hash map in insertion order, in place of `hashlink`.
+mod ordered;
+// Values under never-reused keys, in place of `slab`.
+mod slots;
 // Group spans and frame timestamps checked exhaustively.
 #[cfg(all(test, feature = "async"))]
 mod spans_model;
@@ -51,7 +59,7 @@ mod time;
 mod weak_cache;
 
 use request_queue::RequestQueue;
-use weak_cache::{WeakCache, WeakEntry};
+pub(crate) use weak_cache::{WeakCache, WeakEntry};
 
 pub use bytes::*;
 pub use time::*;
@@ -71,7 +79,7 @@ pub mod origin {
 		RouteOptions,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{Lane, NodeFilter, filed};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, filed, validate_direct_path};
 
 	// Relay-level: every route change, for forwarding and stats. Apps read
 	// `announce` and `follow` instead.

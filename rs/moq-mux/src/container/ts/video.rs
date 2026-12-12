@@ -19,15 +19,36 @@ pub(super) enum Codec {
 }
 
 impl Codec {
-	fn end(self, nal: &[u8]) -> bool {
+	/// Whether this NAL is an EOS or EOB, which ends its AU, and whether it ends the coded video
+	/// sequence the picture clock times. In HEVC only the base layer's does: an enhancement
+	/// layer's EOS (F.7.4.2.4.4) ends that layer alone.
+	fn end(self, nal: &[u8]) -> (bool, bool) {
 		match self {
-			Self::Avc => matches!(nal[0] & 31, 10 | 11),
-			Self::Hevc => matches!((nal[0] >> 1) & 63, 36 | 37),
+			Self::Avc => {
+				let end = matches!(nal[0] & 31, 10 | 11);
+				(end, end)
+			}
+			Self::Hevc => {
+				let end = matches!((nal[0] >> 1) & 63, 36 | 37);
+				(end, end && crate::codec::h265::is_base_layer(nal))
+			}
+		}
+	}
+
+	/// The H.264 data partition this NAL is, if any.
+	fn partition(self, nal: &[u8]) -> Option<Partition> {
+		match self {
+			Self::Avc => match nal[0] & 31 {
+				2 => Some(Partition::A),
+				3 | 4 => Some(Partition::Rest),
+				_ => None,
+			},
+			Self::Hevc => None,
 		}
 	}
 
 	/// Whether this NAL begins a picture or its leading non-VCL data
-	/// (H.264 7.4.1.2.3, H.265 7.4.2.4.4), and whether it is a slice.
+	/// (H.264 7.4.1.2.3, H.265 7.4.2.4.4 and F.7.4.2.4.4), and whether it is a slice.
 	fn boundary(self, nal: &[u8]) -> Result<(bool, bool)> {
 		match self {
 			Self::Avc => {
@@ -39,7 +60,12 @@ impl Codec {
 					return Err(crate::Error::from(crate::codec::h264::Error::ForbiddenZeroBit).into());
 				}
 				let kind = header & 31;
-				let slice = matches!(kind, 1..=5);
+				// Data partitions B and C open with slice_id, not first_mb_in_slice, and always
+				// follow the partition A that carries their slice header (7.4.1.2.4).
+				if matches!(kind, 3 | 4) {
+					return Ok((false, false));
+				}
+				let slice = matches!(kind, 1 | 2 | 5);
 				let first = if slice {
 					*nal.get(1)
 						.ok_or(crate::codec::h264::Error::NalTooShort)
@@ -59,7 +85,11 @@ impl Codec {
 					return Err(crate::Error::from(crate::codec::h265::Error::ForbiddenZeroBit).into());
 				}
 				let kind = (header >> 1) & 63;
-				let slice = kind <= 31;
+				let layer = crate::codec::h265::layer_id(nal)
+					.ok_or(crate::codec::h265::Error::NalTooShort)
+					.map_err(crate::Error::from)?;
+				// The slice types `h265::Split` frames: reserved VCL types open no picture.
+				let slice = matches!(kind, 0..=9 | 16..=23);
 				let first = if slice {
 					*nal.get(2)
 						.ok_or(crate::codec::h265::Error::NalTooShort)
@@ -68,10 +98,20 @@ impl Codec {
 				} else {
 					matches!(kind, 32..=35 | 39 | 41..=44 | 48..=55)
 				};
-				Ok((first, slice))
+				// A layered stream (MV-HEVC, SHVC) carries each enhancement picture, and the
+				// non-VCL units before it, inside its base picture's access unit.
+				Ok((first && layer == 0, slice))
 			}
 		}
 	}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Partition {
+	/// Partition A, which carries the slice header.
+	A,
+	/// Partition B or C, which must follow its partition A (7.4.1.2.4).
+	Rest,
 }
 
 struct Span {
@@ -85,7 +125,6 @@ pub(super) struct Unit {
 	pub pts: Option<Timestamp>,
 	pub reorder: Option<Timestamp>,
 	end_sequence: bool,
-	parameters: bool,
 	// Charges remain live while the caller parses and publishes this AU.
 	_retained: Retained,
 }
@@ -102,8 +141,9 @@ pub(super) struct Assembly {
 	current: BytesMut,
 	stamp: Option<(Option<Timestamp>, Option<Timestamp>)>,
 	has_slice: bool,
+	/// The open AU holds an H.264 data partition A, which a partition B or C must follow.
+	has_partition_a: bool,
 	ending: bool,
-	parameters: bool,
 	retained: Option<Retained>,
 	/// No start code has been seen since a join or a break. ISO 13818-1 doesn't align PES to
 	/// NALs, so the first PES after either can open mid-NAL; its bytes before the first start
@@ -122,8 +162,8 @@ impl Assembly {
 			current: BytesMut::new(),
 			stamp: None,
 			has_slice: false,
+			has_partition_a: false,
 			ending: false,
-			parameters: false,
 			retained: None,
 			acquiring: true,
 		}
@@ -267,25 +307,40 @@ impl Assembly {
 			let nal = self.tail.copy_to_bytes(end - start);
 			let consumed = end;
 			self.searched = 0;
+			// Validates the NAL header, which the classifiers below read.
 			let (_, slice) = self.codec.boundary(&nal)?;
+			match self.codec.partition(&nal) {
+				Some(Partition::A) => self.has_partition_a = true,
+				// One whose partition A was lost belongs to no picture this AU holds.
+				Some(Partition::Rest) if !self.has_partition_a => {
+					self.spend(consumed);
+					if self.current.is_empty() {
+						// Its stamp opened no AU.
+						self.stamp = None;
+					}
+					self.account()?;
+					continue;
+				}
+				_ => {}
+			}
 			self.has_slice |= slice;
-			self.ending = self.codec.end(&nal);
-			self.parameters |= match self.codec {
-				Codec::Avc => matches!(nal[0] & 31, 7 | 8),
-				Codec::Hevc => matches!((nal[0] >> 1) & 63, 32..=34),
-			};
+			let (end, sequence) = self.codec.end(&nal);
+			self.ending = sequence;
 			self.current.extend_from_slice(&START_CODE);
 			self.current.extend_from_slice(&nal);
 			self.spend(consumed);
 			self.account()?;
-			if self.ending {
+			if end {
 				if self.has_slice {
 					return self.emit();
 				}
+				// An end with no picture, such as a higher layer's EOS trailing the AU its base
+				// EOS already closed, joins no later AU.
 				self.current.clear();
 				self.stamp = None;
-				self.ending = false;
-				self.clock.reset();
+				if std::mem::take(&mut self.ending) {
+					self.clock.reset();
+				}
 				self.account()?;
 			}
 		}
@@ -318,6 +373,7 @@ impl Assembly {
 		let (pts, reorder) = self.stamp.take().expect("a picture has a first byte");
 		let data = std::mem::take(&mut self.current).freeze();
 		self.has_slice = false;
+		self.has_partition_a = false;
 		let retained = self
 			.retained
 			.as_mut()
@@ -328,7 +384,6 @@ impl Assembly {
 			pts,
 			reorder,
 			end_sequence: std::mem::take(&mut self.ending),
-			parameters: std::mem::take(&mut self.parameters),
 			_retained: retained,
 		}))
 	}
@@ -346,8 +401,8 @@ impl Assembly {
 		self.current = BytesMut::new();
 		self.stamp = None;
 		self.has_slice = false;
+		self.has_partition_a = false;
 		self.ending = false;
-		self.parameters = false;
 		self.retained = None;
 		self.acquiring = true;
 	}
@@ -384,12 +439,15 @@ macro_rules! publish {
 		pub(super) fn $name(
 			split: &mut crate::codec::$codec::Split,
 			import: &mut crate::codec::$codec::Import,
+			captions: &mut crate::container::captions::Captions,
 			assembly: &mut Assembly,
 			eof: bool,
 		) -> Result<u64> {
 			let mut published = 0;
 			while let Some(unit) = assembly.next(eof)? {
-				let params = unit.parameters.then(|| split.params());
+				// A clock that lost its parser context takes the retained sets, whether or not this
+				// AU carries sets of its own, or it stays untimed until one does.
+				let params = assembly.clock.bootstrap(split.revision()).then(|| split.params());
 				// No provisional timestamp reaches the producer: the AU's own replaces it below.
 				let provisional = unit.pts.unwrap_or(Timestamp::ZERO);
 				let mut frames = split
@@ -412,7 +470,12 @@ macro_rules! publish {
 				for mut frame in frames {
 					frame.timestamp = pts;
 					frame.decode = decode;
-					published += u64::from(super::skip_missing_keyframe(import.decode([frame]))?);
+					let (payload, keyframe) = (frame.payload.clone(), frame.keyframe);
+					// Captions follow the pictures the video publishes.
+					if super::skip_missing_keyframe(import.decode([frame]))? {
+						published += 1;
+						captions.access_unit(&payload, None, pts, decode, keyframe);
+					}
 				}
 				assembly.clock.commit();
 				if let Some(reorder) = unit.reorder {
@@ -518,6 +581,178 @@ mod tests {
 					[START_CODE.as_ref(), &opener].concat()
 				);
 			}
+		}
+	}
+
+	/// An enhancement layer's picture and the non-VCL units before it ride in their base
+	/// picture's AU, as `h265::Split` frames them, and only the base layer's EOS ends it.
+	#[test]
+	fn hevc_enhancement_layers_stay_in_the_base_access_unit() {
+		// nuh_layer_id 1 sets 0x08 of the second header byte.
+		let base = [0x26, 0x01, 0x80, 0xaa];
+		let layered = [
+			vec![0x40, 0x09, 0x01],       // VPS
+			vec![0x42, 0x09, 0x01],       // SPS
+			vec![0x44, 0x09, 0x01],       // PPS
+			vec![0x46, 0x09, 0x50],       // AUD
+			vec![0x4e, 0x09, 0x01],       // prefix SEI
+			vec![0x48, 0x09, 0x01],       // EOS
+			vec![0x26, 0x09, 0x80, 0xbb], // IDR, first slice segment
+		];
+		let next = [0x02, 0x01, 0x80, 0xcc];
+		for nal in layered {
+			let staging = Arc::default();
+			let mut assembly = Assembly::new(Codec::Hevc);
+			let data = [&[0, 0, 1][..], &base, &[0, 0, 1], &nal, &[0, 0, 1], &next].concat();
+			assembly.push(pending(&staging, &data, Some(90_000))).unwrap();
+			let mut units = Vec::new();
+			drain(&mut assembly, true, &mut units);
+			assert_eq!(units.len(), 2, "layer 1 {nal:02x?}");
+			assert_eq!(
+				units[0].data.as_ref(),
+				[START_CODE.as_ref(), &base, &START_CODE, &nal].concat()
+			);
+			assert!(!units[0].end_sequence);
+			assert_eq!(units[1].data.as_ref(), [START_CODE.as_ref(), &next].concat());
+		}
+
+		// A layer-1 EOS trailing the base EOS that closed the AU joins neither AU.
+		let (eos, layered_eos) = ([0x48, 0x01], [0x48, 0x09]);
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Hevc);
+		let data = [
+			&[0, 0, 1][..],
+			&base,
+			&[0, 0, 1],
+			&eos,
+			&[0, 0, 1],
+			&layered_eos,
+			&[0, 0, 1],
+			&next,
+		]
+		.concat();
+		assembly.push(pending(&staging, &data, Some(90_000))).unwrap();
+		let mut units = Vec::new();
+		drain(&mut assembly, true, &mut units);
+		assert_eq!(units.len(), 2);
+		assert_eq!(
+			units[0].data.as_ref(),
+			[START_CODE.as_ref(), &base, &START_CODE, &eos].concat()
+		);
+		assert!(units[0].end_sequence);
+		assert_eq!(units[1].data.as_ref(), [START_CODE.as_ref(), &next].concat());
+	}
+
+	/// A reserved VCL type opens no picture, as `h265::Split` frames it, even with the bit a
+	/// first slice segment sets.
+	#[test]
+	fn hevc_reserved_vcl_types_open_no_access_unit() {
+		let base = [0x26, 0x01, 0x80, 0xaa];
+		let next = [0x02, 0x01, 0x80, 0xcc];
+		for kind in [10u8, 15, 24, 31] {
+			let reserved = [kind << 1, 0x01, 0x80];
+			let staging = Arc::default();
+			let mut assembly = Assembly::new(Codec::Hevc);
+			let data = [&[0, 0, 1][..], &base, &[0, 0, 1], &reserved, &[0, 0, 1], &next].concat();
+			assembly.push(pending(&staging, &data, Some(90_000))).unwrap();
+			let mut units = Vec::new();
+			drain(&mut assembly, true, &mut units);
+			assert_eq!(units.len(), 2, "type {kind}");
+			assert_eq!(
+				units[0].data.as_ref(),
+				[START_CODE.as_ref(), &base, &START_CODE, &reserved].concat()
+			);
+		}
+	}
+
+	/// A partition B or C whose partition A was lost joins no AU, and its PES stamp stays with
+	/// the next AU that opens.
+	#[test]
+	fn avc_orphaned_data_partitions_are_dropped() {
+		let (p, a, b, c, aud) = (
+			[0x41, 0x80, 0x01],
+			[0x62, 0x80, 0x11],
+			[0x63, 0x80, 0x22],
+			[0x64, 0x80, 0x33],
+			[0x09, 0xf0, 0x00],
+		);
+		let annexb = |nals: &[&[u8]]| -> Vec<u8> {
+			nals.iter()
+				.flat_map(|nal| [START_CODE.as_ref(), nal].concat())
+				.collect()
+		};
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Avc);
+		for (pts, nals) in [
+			// Leading the stream, then behind an unpartitioned picture, then once an AUD has
+			// opened the next AU.
+			(9_000, &[&b[..], &c][..]),
+			(90_000, &[&p]),
+			(180_000, &[&b, &c]),
+			(270_000, &[&a, &b, &c]),
+			(360_000, &[&aud, &b, &c]),
+			(450_000, &[&a, &b, &c]),
+		] {
+			assembly.push(pending(&staging, &annexb(nals), Some(pts))).unwrap();
+		}
+		let mut units = Vec::new();
+		drain(&mut assembly, true, &mut units);
+		let got: Vec<_> = units
+			.iter()
+			.map(|unit| (unit.pts.unwrap().as_micros().unwrap(), unit.data.to_vec()))
+			.collect();
+		assert_eq!(
+			got,
+			[
+				(1_000_000, annexb(&[&p])),
+				(3_000_000, annexb(&[&a, &b, &c])),
+				(4_000_000, annexb(&[&aud, &a, &b, &c])),
+			]
+		);
+	}
+
+	/// Back-to-back start codes frame an empty NAL, which is refused rather than classified.
+	#[test]
+	fn an_empty_nal_is_refused() {
+		for codec in [Codec::Avc, Codec::Hevc] {
+			let staging = Arc::default();
+			let mut assembly = Assembly::new(codec);
+			assembly
+				.push(pending(&staging, &[0, 0, 1, 0, 0, 1, 0x41, 0x80], Some(90_000)))
+				.unwrap();
+			assert!(assembly.next(true).is_err());
+		}
+	}
+
+	/// Data partitions B and C open with slice_id, whose 0 sets the bit first_mb_in_slice 0
+	/// would, yet belong to the picture their partition A began.
+	#[test]
+	fn avc_data_partitions_b_and_c_stay_with_their_picture() {
+		let picture = [
+			&[0, 0, 1, 0x62, 0x80, 0x11][..],
+			&[0, 0, 1, 0x63, 0x80, 0x22],
+			&[0, 0, 1, 0x64, 0x80, 0x33],
+		]
+		.concat();
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Avc);
+		assembly
+			.push(pending(&staging, &[&picture[..], &picture].concat(), Some(90_000)))
+			.unwrap();
+		let mut units = Vec::new();
+		drain(&mut assembly, true, &mut units);
+		assert_eq!(units.len(), 2);
+		let expected = [
+			START_CODE.as_ref(),
+			&[0x62, 0x80, 0x11],
+			&START_CODE,
+			&[0x63, 0x80, 0x22],
+			&START_CODE,
+			&[0x64, 0x80, 0x33],
+		]
+		.concat();
+		for unit in &units {
+			assert_eq!(unit.data.as_ref(), expected);
 		}
 	}
 

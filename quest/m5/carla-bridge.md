@@ -27,7 +27,10 @@ and its hardware tests. This quest only removes what the bridge still pins.
 Already done: the bridge passes the plugin's device and driver UUID as
 `encode::Config::input`, imports each slot with the exporter's
 `memoryTypeIndex` and allocation size, recycles slots on moq-video's
-completion, and takes keyframes from `Encoded::keyframe`. Its parameter-set
+completion, and takes keyframes from `Encoded::keyframe`. The plugin and the
+stand-in hand each slot over through `VK_QUEUE_FAMILY_EXTERNAL`, and
+`carla_bridge_source_acquire` reports whether a slot was encoded or skipped,
+so the producer reacquires it after the right timeline value. Its parameter-set
 probe opens the camera's own backend with a CPU picture.
 
 - Selection: switch `stream.rs` `config` from `Kind::Named("nvenc")` to
@@ -87,10 +90,6 @@ probe opens the camera's own backend with a CPU picture.
     VA-API cannot take.
   - Run H.264 and H.265 on AMD, and the NVIDIA branch on a CARLA host.
 - Docs: `demo/carla/README.md` and the crate description stop saying NVENC.
-
-## Required
-
-- [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) - the AMD encoder this exercises
 
 ## Related
 

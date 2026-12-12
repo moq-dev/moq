@@ -90,6 +90,12 @@ test("sign - skips a public-only key that claims sign", async () => {
 	expect(decodeProtectedHeader(token).kid).toBe("active");
 });
 
+test("new - refuses a duplicate kid", async () => {
+	const [a, b] = await Promise.all([Key.generate("ES256", "1"), Key.generate("ES256", "1")]);
+	expect(() => KeySet.new([a, b])).toThrow(/duplicate kid/);
+	expect(KeySet.new([a, await Key.generate("ES256", "2")]).keys.length).toBe(2);
+});
+
 test("public - strips private material", async () => {
 	const key = await Key.generate("ES256", "key-1");
 	const publicSet = KeySet.public({ keys: [key] });

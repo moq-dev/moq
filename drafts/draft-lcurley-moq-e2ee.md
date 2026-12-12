@@ -156,11 +156,11 @@ physical = nonce || AES-128-GCM(name_key, nonce, padded)
 ~~~
 
 `broadcast` is the semantic broadcast name, the same string the path derives from.
-`padded` appends `0x80` and the minimum zero bytes needed to reach a multiple of 16 bytes.
-The physical track name is the unpadded base64url encoding of `physical` (at least 59 characters; applications must keep semantic names short enough that the encoded physical name fits transport message limits).
+`padded` appends `0x80` and the minimum zero bytes needed to reach a multiple of 16 bytes, so `physical` has length `12 + 16*k + 16` bytes (`k >= 1`, at least 44 bytes).
+The physical track name is the canonical unpadded base64url encoding ({{RFC4648, Section 3.5}} and Section 5: no `=` padding, trailing unused bits zero) of `physical` (at least 59 characters; applications must keep semantic names short enough that the encoded physical name fits transport message limits).
 
 Because `nonce` is deterministic, equal semantic names in one generation map to one physical name for relay caching and deduplication.
-A publisher recovers `semantic_name` from an incoming subscription by base64url-decoding, opening under `name_key` with the leading 12 bytes as `nonce`, verifying `nonce == HMAC-SHA-256(name_mac, padded)[0..12]`, stripping canonical `0x80 0x00*` padding, and validating UTF-8.
+A publisher recovers `semantic_name` from an incoming subscription by canonical unpadded base64url-decoding, verifying the decoded length is `12 + 16*k + 16` (`k >= 1`), opening under `name_key` with the leading 12 bytes as `nonce`, verifying `nonce == HMAC-SHA-256(name_mac, padded)[0..12]`, stripping canonical `0x80 0x00*` padding, and validating UTF-8.
 Any malformed encoding (`identity`) or verification failure (`authentication`) MUST be answered as a missing track without retaining state.
 
 ## Payload AEAD Keys

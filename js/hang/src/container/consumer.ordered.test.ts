@@ -21,7 +21,7 @@ const OPUS = new Uint8Array([0xf8]);
 function setup(wait: number, opus = false) {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const requests = track.requests();
 	const ordered = track.subscribe(subscription({ min: Duration.ZERO, max: Duration.millis(wait) })).ordered();
 	const consumer = new Consumer(track.subscribe(within(Duration.secs(2))), {
@@ -225,7 +225,7 @@ test("an open group that never delivers a frame is passed once the reader's wait
 test("an open GOP past keys the reader gave up on waits for its leading picture", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("video");
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const requests = track.requests();
 	const ordered = track.subscribe(subscription({ min: Duration.ZERO, max: Duration.millis(100) })).ordered();
 	const consumer = new Consumer(track.subscribe(within(Duration.secs(2))), {

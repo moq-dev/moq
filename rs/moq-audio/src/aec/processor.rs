@@ -100,7 +100,9 @@ pub struct Processor {
 	render: Stream,
 	capture: Stream,
 	inner: AudioProcessing,
-	stream_delay: Duration,
+	/// Unset until the caller provides one: setting any delay, even zero, gives
+	/// Sonora's echo canceller an alignment hint it otherwise estimates itself.
+	stream_delay: Option<Duration>,
 	render_pending: Vec<f32>,
 	capture_pending: Vec<f32>,
 	capture_processed: Vec<f32>,
@@ -111,7 +113,8 @@ pub struct Processor {
 }
 
 impl Processor {
-	/// Build a processor for fixed playback and microphone formats.
+	/// Build a processor for fixed playback and microphone formats, which may
+	/// differ in sample rate and channel layout.
 	pub fn new(config: Config, render: Stream, capture: Stream) -> Result<Self, Error> {
 		let render_config = render.validate("playback")?;
 		let capture_config = capture.validate("microphone")?;
@@ -124,7 +127,7 @@ impl Processor {
 			render,
 			capture,
 			inner,
-			stream_delay: Duration::ZERO,
+			stream_delay: None,
 			render_pending: Vec::with_capacity(render_samples),
 			capture_pending: Vec::with_capacity(
 				capture_samples + MAX_CALLBACK_FRAMES * capture.layout.channels() as usize,
@@ -220,18 +223,31 @@ impl Processor {
 		self.inner
 			.set_stream_delay_ms(delay.as_millis() as i32)
 			.expect("the delay is within the supported range");
-		self.stream_delay = delay;
+		self.stream_delay = Some(delay);
 		Ok(())
 	}
 
-	/// Return the configured render-to-capture delay.
-	pub fn stream_delay(&self) -> Duration {
+	/// Return the configured render-to-capture delay, `None` until one is set.
+	///
+	/// Setting any delay, zero included, replaces Sonora's own delay estimate
+	/// with that hint, so `None` means Sonora still estimates it.
+	pub fn stream_delay(&self) -> Option<Duration> {
 		self.stream_delay
 	}
 
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	pub(super) fn capture(&self) -> Stream {
 		self.capture
+	}
+
+	/// Interleaved microphone samples held between calls, by which
+	/// [`process_capture`](Self::process_capture)'s output trails its input.
+	///
+	/// The output only ever pads with silence to make up for samples held back, so since the
+	/// last [`clear_buffers`](Self::clear_buffers) the delay equals what is held now.
+	#[cfg(all(feature = "capture", feature = "playback"))]
+	pub(super) fn capture_delay(&self) -> usize {
+		self.capture_pending.len() + self.capture_processed.len()
 	}
 
 	/// Return the latest echo-cancellation measurements.
@@ -244,9 +260,11 @@ impl Processor {
 		let render = stream_config(self.render);
 		let capture = stream_config(self.capture);
 		self.inner = build(&self.config, render, capture);
-		self.inner
-			.set_stream_delay_ms(self.stream_delay.as_millis() as i32)
-			.expect("a previously accepted delay remains valid");
+		if let Some(delay) = self.stream_delay {
+			self.inner
+				.set_stream_delay_ms(delay.as_millis() as i32)
+				.expect("a previously accepted delay remains valid");
+		}
 		self.clear_buffers();
 	}
 
@@ -256,12 +274,12 @@ impl Processor {
 		self.capture_processed.clear();
 	}
 
-	#[cfg(all(test, feature = "capture", feature = "playback"))]
+	#[cfg(test)]
 	pub(super) fn pending_samples(&self) -> usize {
 		self.capture_pending.len()
 	}
 
-	#[cfg(all(test, feature = "capture", feature = "playback"))]
+	#[cfg(test)]
 	pub(super) fn processed_samples(&self) -> usize {
 		self.capture_processed.len()
 	}
@@ -430,14 +448,95 @@ mod tests {
 	}
 
 	#[test]
+	fn rate_bounds_are_inclusive() {
+		for rate in [7_900, 384_100] {
+			assert!(Processor::new(Config::default(), Stream::new(rate, Layout::Mono), stream(48_000)).is_err());
+			assert!(Processor::new(Config::default(), stream(48_000), Stream::new(rate, Layout::Mono)).is_err());
+		}
+
+		for rate in [8_000, 384_000] {
+			for layout in [Layout::Mono, Layout::Stereo] {
+				let format = Stream::new(rate, layout);
+				let mut processor = Processor::new(Config::default(), format, format).unwrap();
+				run(&mut processor, 0x9e37_79b9);
+			}
+		}
+	}
+
+	#[test]
+	fn mismatched_render_and_capture_formats_are_processed() {
+		let low = Stream::new(8_000, Layout::Stereo);
+		let high = Stream::new(384_000, Layout::Mono);
+		for (render, capture) in [(low, high), (high, low)] {
+			let mut processor = Processor::new(Config::default(), render, capture).unwrap();
+			run(&mut processor, 0x2545_f491);
+		}
+	}
+
+	#[test]
+	fn reset_discards_partial_frames() {
+		let formats = [stream(8_000), Stream::new(384_000, Layout::Stereo)];
+		let delays = [None, Some(Duration::ZERO), Some(Duration::from_millis(40))];
+		for (format, delay) in formats
+			.into_iter()
+			.flat_map(|format| delays.map(|delay| (format, delay)))
+		{
+			let channels = format.layout.channels() as usize;
+			let mut fresh = Processor::new(Config::default(), format, format).unwrap();
+			let mut reset = Processor::new(Config::default(), format, format).unwrap();
+			if let Some(delay) = delay {
+				fresh.set_stream_delay(delay).unwrap();
+				reset.set_stream_delay(delay).unwrap();
+			}
+
+			// Leave a partial 10 ms frame in both directions, plus processed
+			// samples the short capture buffer could not return yet.
+			let frame = format.sample_rate as usize / 100 * channels;
+			reset.process_render(&vec![0.9; frame + channels * 3]).unwrap();
+			reset.process_capture(&mut vec![0.9; channels * 5]).unwrap();
+			reset.process_capture(&mut vec![-0.7; frame - channels * 2]).unwrap();
+			assert_eq!(reset.pending_samples(), channels * 3);
+			assert_eq!(reset.processed_samples(), channels * 2);
+			reset.reset();
+
+			assert_eq!(run(&mut reset, 7), run(&mut fresh, 7));
+		}
+	}
+
+	fn stream(sample_rate: u32) -> Stream {
+		Stream::new(sample_rate, Layout::Mono)
+	}
+
+	/// Feed irregular noise through both directions and return the processed capture.
+	fn run(processor: &mut Processor, seed: u32) -> Vec<f32> {
+		let render = processor.render.layout.channels() as usize;
+		let capture = processor.capture.layout.channels() as usize;
+		let mut noise = Noise(seed);
+		let mut output = Vec::new();
+		for frames in [1, 79, 80, 3_839, 3_840, 3_841, 7_681] {
+			let played: Vec<f32> = (0..frames * render).map(|_| noise.next()).collect();
+			processor.process_render(&played).unwrap();
+			let mut heard: Vec<f32> = (0..frames * capture).map(|_| noise.next()).collect();
+			processor.process_capture(&mut heard).unwrap();
+			assert_eq!(heard.len(), frames * capture);
+			assert!(heard.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.0));
+			output.extend(heard);
+		}
+		// The input lagged by under one frame, so whole frames came back.
+		assert!(output.iter().any(|sample| *sample != 0.0));
+		output
+	}
+
+	#[test]
 	fn delay_is_typed_and_bounded() {
 		let mut processor = processor();
+		assert_eq!(processor.stream_delay(), None, "unset is not a zero delay");
 		processor.set_stream_delay(Duration::from_millis(140)).unwrap();
-		assert_eq!(processor.stream_delay(), Duration::from_millis(140));
+		assert_eq!(processor.stream_delay(), Some(Duration::from_millis(140)));
 		assert!(processor.set_stream_delay(Duration::from_micros(1)).is_err());
 		assert!(processor.set_stream_delay(Duration::from_millis(501)).is_err());
 		processor.reset();
-		assert_eq!(processor.stream_delay(), Duration::from_millis(140));
+		assert_eq!(processor.stream_delay(), Some(Duration::from_millis(140)));
 	}
 
 	#[test]
@@ -468,6 +567,52 @@ mod tests {
 			let before = energy(&echo);
 			processor.process_capture(&mut echo).unwrap();
 			if round >= 150 {
+				heard += before;
+				left += energy(&echo);
+			}
+		}
+
+		let attenuation = 10.0 * (heard / left.max(f64::MIN_POSITIVE)).log10();
+		assert!(attenuation > 20.0, "echo was only attenuated by {attenuation:.1} dB");
+	}
+
+	#[test]
+	fn cancels_echo_across_mismatched_rates() {
+		const DELAY: usize = 2;
+		let mut processor = Processor::new(
+			Config {
+				noise_suppression: false,
+				auto_gain: false,
+				..Default::default()
+			},
+			Stream::new(16_000, Layout::Stereo),
+			stream(48_000),
+		)
+		.unwrap();
+		let mut noise = Noise::default();
+		let mut history = VecDeque::new();
+		let mut heard = 0.0;
+		let mut left = 0.0;
+
+		for round in 0..300 {
+			let played: Vec<f32> = (0..160).map(|_| noise.next()).collect();
+			let render: Vec<f32> = played.iter().flat_map(|sample| [*sample, *sample]).collect();
+			processor.process_render(&render).unwrap();
+			history.push_back(played);
+			if history.len() <= DELAY {
+				continue;
+			}
+
+			// Hold each 16 kHz sample for three 48 kHz samples: a linear echo path.
+			let mut echo: Vec<f32> = history
+				.pop_front()
+				.unwrap()
+				.into_iter()
+				.flat_map(|sample| [sample * 0.5; 3])
+				.collect();
+			let before = energy(&echo);
+			processor.process_capture(&mut echo).unwrap();
+			if round >= 250 {
 				heard += before;
 				left += energy(&echo);
 			}

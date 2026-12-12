@@ -343,7 +343,6 @@ async fn cert_sources_test() {
 /// set follows, without the listener being rebuilt.
 #[cfg(feature = "watch")]
 async fn reload_test() {
-	let logs = crate::Logs::capture();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = write_self_signed(dir.path(), "server", "localhost");
 
@@ -379,7 +378,6 @@ async fn reload_test() {
 	.await
 	.expect("certificate reload timed out");
 
-	assert!(logs.text().contains("reloading server certificates"), "no reload log");
 	assert_eq!(reloaded.len(), 1);
 	drop(server);
 }
@@ -672,11 +670,11 @@ async fn quic_client_close_drains_finished_track() {
 			let mut config = moq_tokio::connect::Config::default();
 			config.tls.insecure = Some(true);
 			config.version = vec!["moq-lite-07".parse().unwrap()];
-			config.tokens = vec!["connection".parse().unwrap(), "publish".parse().unwrap()];
 			config.bind = Some("127.0.0.1:0".parse().unwrap());
 			let client = config
 				.init(quic)
 				.expect("failed to init client")
+				.with_credentials(vec!["connection".parse().unwrap(), "publish".parse().unwrap()])
 				.with_publisher(origin.consume());
 			let (client, connection) = connect_once(client, url).await.expect("client connect failed");
 

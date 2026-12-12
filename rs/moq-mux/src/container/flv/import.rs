@@ -106,11 +106,13 @@ enum VideoStream {
 	H264 {
 		import: Box<crate::codec::h264::Import>,
 		record: Bytes,
+		captions: Box<Captioned>,
 	},
 	/// H.265 through its importer, which holds the hvcC the same way.
 	H265 {
 		import: Box<crate::codec::h265::Import>,
 		record: Bytes,
+		captions: Box<Captioned>,
 	},
 	/// AV1 or VP9, configured from its av1C or keyframe header.
 	Plain(Box<PlainVideo>),
@@ -122,20 +124,51 @@ struct PlainVideo {
 	config: VideoConfig,
 }
 
+/// The CEA-608 captions an H.264 or H.265 track's SEI carries, published as `cea608` text tracks
+/// while the SEI stays in the video.
+struct Captioned {
+	/// The NAL length prefix size of the track's record.
+	length_size: usize,
+	captions: crate::container::captions::Captions,
+}
+
+impl Captioned {
+	/// Read the captions of `frame`, once the video took it.
+	fn write(&mut self, frame: Frame, video: impl FnOnce(Frame) -> crate::Result<()>) -> crate::Result<()> {
+		// A tag with no composition offset decodes when it presents.
+		let (payload, timestamp, decode, keyframe) = (
+			frame.payload.clone(),
+			frame.timestamp,
+			frame.decode.unwrap_or(frame.timestamp),
+			frame.keyframe,
+		);
+		video(frame)?;
+		self.captions
+			.access_unit(&payload, Some(self.length_size), timestamp, Some(decode), keyframe);
+		Ok(())
+	}
+}
+
 impl VideoStream {
 	fn write(&mut self, frame: Frame) -> crate::Result<()> {
 		match self {
-			Self::H264 { import, .. } => import.decode([frame]),
-			Self::H265 { import, .. } => import.decode([frame]),
+			Self::H264 { import, captions, .. } => captions.write(frame, |frame| import.decode([frame])),
+			Self::H265 { import, captions, .. } => captions.write(frame, |frame| import.decode([frame])),
 			Self::Plain(plain) => plain.track.write(frame),
 		}
 	}
 
-	/// End the track for a successor or a drop, leaving a record no keyframe followed unpublished.
+	/// End the track for a successor or the finish, leaving a record no keyframe followed unpublished.
 	fn end(&mut self) -> crate::Result<()> {
 		match self {
-			Self::H264 { import, .. } => import.end(),
-			Self::H265 { import, .. } => import.end(),
+			Self::H264 { import, captions, .. } => {
+				captions.captions.end();
+				import.end()
+			}
+			Self::H265 { import, captions, .. } => {
+				captions.captions.end();
+				import.end()
+			}
 			Self::Plain(plain) => plain.track.end(),
 		}
 	}
@@ -143,17 +176,15 @@ impl VideoStream {
 	/// End the track as the input ends, publishing a record no keyframe followed as it stands.
 	fn finish(&mut self) -> crate::Result<()> {
 		match self {
-			Self::H264 { import, .. } => import.finish_in_place(),
-			Self::H265 { import, .. } => import.finish_in_place(),
+			Self::H264 { import, captions, .. } => {
+				captions.captions.end();
+				import.finish_in_place()
+			}
+			Self::H265 { import, captions, .. } => {
+				captions.captions.end();
+				import.finish_in_place()
+			}
 			Self::Plain(plain) => plain.track.end(),
-		}
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::H264 { import, .. } => import.abort(err),
-			Self::H265 { import, .. } => import.abort(err),
-			Self::Plain(plain) => plain.track.abort(err),
 		}
 	}
 }
@@ -226,7 +257,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
 		self.container = container;
 		self
@@ -575,10 +607,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// FLV stores DTS in the tag; PTS is DTS plus the composition offset.
 		let pts_ms = (dts as i64) + (composition_time as i64);
 		if pts_ms < 0 {
-			return Err(crate::Error::NegativeFlvPts {
+			return Err(crate::Error::Flv(crate::container::flv::Error::NegativePts {
 				dts_ms: dts,
 				composition_time_ms: composition_time,
-			});
+			}));
 		}
 		if !self.video.contains_key(&track_id) {
 			tracing::debug!("video frame before sequence header, dropping");
@@ -600,8 +632,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			)?),
 			offset => Some(
 				timestamp.checked_add(
-					Timestamp::from_millis(offset.unsigned_abs() as u64)?
-						.convert(timestamp.scale().ok_or(moq_net::Error::TimestampMismatch)?)?,
+					Timestamp::from_millis(offset.unsigned_abs() as u64)?.convert(
+						timestamp
+							.scale()
+							.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?,
+					)?,
 				)?,
 			),
 		};
@@ -699,12 +734,34 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			_ => drop(crate::codec::h264::config_from_avcc(record)?),
 		}
 		let last = match (self.video.get_mut(&track_id), fourcc) {
-			(Some(VideoStream::H264 { import, record: last }), b"avc1") if last.as_ref() != record => {
+			(
+				Some(VideoStream::H264 {
+					import,
+					record: last,
+					captions,
+				}),
+				b"avc1",
+			) if last.as_ref() != record => {
 				import.initialize(record)?;
+				captions.length_size = crate::codec::cea608::avcc_length_size(record);
+				captions
+					.captions
+					.declare((crate::codec::cea608::Codec::H264.record)(record));
 				last
 			}
-			(Some(VideoStream::H265 { import, record: last }), b"hvc1") if last.as_ref() != record => {
+			(
+				Some(VideoStream::H265 {
+					import,
+					record: last,
+					captions,
+				}),
+				b"hvc1",
+			) if last.as_ref() != record => {
 				import.initialize(record)?;
+				captions.length_size = crate::codec::cea608::hvcc_length_size(record);
+				captions
+					.captions
+					.declare((crate::codec::cea608::Codec::H265.record)(record));
 				last
 			}
 			// Unchanged, the importer would only re-detect what its last keyframe already settled.
@@ -719,6 +776,26 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	fn build_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8]) -> crate::Result<()> {
+		let (codec, length_size) = match fourcc {
+			b"hvc1" => (
+				crate::codec::cea608::Codec::H265,
+				crate::codec::cea608::hvcc_length_size(record),
+			),
+			_ => (
+				crate::codec::cea608::Codec::H264,
+				crate::codec::cea608::avcc_length_size(record),
+			),
+		};
+		// Joined before the old stream ends, so a codec switch hands its caption channels to this
+		// stream on the same tracks.
+		let captions = Box::new(Captioned {
+			length_size,
+			captions: {
+				let mut captions = crate::container::captions::Captions::new(self.catalog.clone(), codec);
+				captions.declare((codec.record)(record));
+				captions
+			},
+		});
 		let track = self.replace_video(track_id)?;
 		// Past the initial reservation, a fresh one still holds an unpublished catalog for this
 		// track's first keyframe, and holds nothing once the catalog went out.
@@ -737,6 +814,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				import.initialize(&record)?;
 				VideoStream::H265 {
 					import: Box::new(import),
+					captions,
 					record,
 				}
 			}
@@ -745,6 +823,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				import.initialize(&record)?;
 				VideoStream::H264 {
 					import: Box::new(import),
+					captions,
 					record,
 				}
 			}
@@ -846,11 +925,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	/// Finish every track, flushing the current group, and return the [`Finished`] import.
 	///
-	/// Every track ends even when one fails to, aborting with the cause, so a failed finish can't
-	/// be retried.
+	/// Every track ends even when one fails to, and a failed finish drops them all unfinished, so
+	/// it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
 		self.finish_in_place()?;
-		Ok(Finished { import: self })
+		Ok(Finished { _import: self })
 	}
 
 	fn finish_in_place(&mut self) -> crate::Result<()> {
@@ -881,26 +960,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		result
 	}
-
-	/// Abort every track with `err`, so consumers see the real cause instead of the
-	/// generic [`moq_net::Error::Dropped`] a bare drop surfaces. The counterpart to
-	/// [`Self::finish`] for a failed teardown (e.g. the RTMP client disconnected).
-	/// Consumes the importer.
-	///
-	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
-	/// rather than ending them as a complete recording.
-	pub fn abort(mut self, err: moq_net::Error) {
-		for stream in std::mem::take(&mut self.video).into_values() {
-			stream.abort(err.clone());
-		}
-		for stream in std::mem::take(&mut self.audio).into_values() {
-			stream.track.abort(err.clone());
-		}
-	}
 }
 
 /// An FLV import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
 ///
@@ -911,28 +974,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	import: Import<E>,
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
-	}
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	fn drop(&mut self) {
-		let (video, audio) = (std::mem::take(&mut self.video), std::mem::take(&mut self.audio));
-		let video = video.into_values().map(|mut stream| stream.end());
-		let audio = audio.into_values().map(|mut stream| stream.track.end());
-		for result in video.chain(audio) {
-			if let Err(err) = result {
-				tracing::warn!(%err, "failed to end a dropped FLV track");
-			}
-		}
-	}
+	/// Held so the tracks stay published until this drops.
+	_import: Import<E>,
 }
 
 /// The multitrack framing common to every track in one tag: the layout and the
@@ -1040,7 +1083,7 @@ fn stated_duration(config: &AudioConfig, data: &[u8]) -> Option<Timestamp> {
 	let header = match &config.codec {
 		AudioCodec::Mp3 => return crate::codec::mp3::duration(data),
 		AudioCodec::Ac3 => crate::codec::ac3::parse_header(data).ok()?,
-		AudioCodec::Ec3 => crate::codec::eac3::parse_header(data).ok()?,
+		AudioCodec::Ec3 => crate::codec::eac3::carried_header(data).ok()?,
 		AudioCodec::AAC(_) => return crate::codec::aac::frame_duration(config.description.as_deref()?),
 		_ => return crate::container::legacy::Audio::new(config)?.duration(data),
 	};
@@ -1095,7 +1138,7 @@ fn config_from_ac3(frame: &[u8]) -> crate::Result<AudioConfig> {
 
 /// Build an audio config for E-AC-3 from a sync frame header.
 fn config_from_eac3(frame: &[u8]) -> crate::Result<AudioConfig> {
-	let header = crate::codec::eac3::parse_header(frame)?;
+	let header = crate::codec::eac3::carried_header(frame)?;
 	Ok(AudioConfig::new(
 		AudioCodec::Ec3,
 		header.sample_rate,

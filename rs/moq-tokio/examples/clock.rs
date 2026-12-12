@@ -28,7 +28,7 @@ struct Config {
 
 	/// The MoQ client configuration.
 	#[usage(flatten)]
-	client: moq_tokio::connect::Config,
+	client: moq_tokio::connect::Peer,
 
 	/// The name of the clock track.
 	#[usage(long, default = "seconds")]
@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
 	let config = Config::parse();
 	config.log.init()?;
 
-	let url = config.client.url.clone().context("--connect is required")?;
+	let url = config.client.target.url.clone().context("--connect is required")?;
 	let client = config.client.init(Default::default())?;
 
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "connecting to server");

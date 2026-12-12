@@ -2,21 +2,34 @@
 
 How to update your code for each breaking change, newest first.
 
-## Unreleased
+## 0.0.25 -> 0.0.26
 
-### Recording format version 4 drops the datagram form ([#7752](https://github.com/moq-dev/moq/pull/7752))
+### Record with `Producer` and serve with `Consumer` ([#6160](https://github.com/moq-dev/moq/pull/6160), [#6262](https://github.com/moq-dev/moq/pull/6262), [#6517](https://github.com/moq-dev/moq/pull/6517))
 
-An archive records stream tracks only, and its entries carry no `Form`. Versions 2 and 3 still read, but an entry of the datagram form refuses its object with `Error::Form`.
-A version 4 producer refuses to resume a prefix holding a version 2 or 3 track, failing with `Error::Version` before it writes anything: start a new recording prefix, and read the older one with a reader.
+The object-level API is gone: `Key`, the `segment` module (`Object`, `Group`, `Frame`, also re-exported at the root), the public `store` module with `store::list::{Query, Entry, Page}`, and every `Store` method but `new` and `prefix` (`inner`, `path`, `put_info`, `get_info`, `put_groups`, `get_groups`, `put_segments`, `get_segments`, `delete`, `list`, `list_paginated`). Name the store `moq_archive::Store`. The object layout is described in the crate docs and is not an API.
+Record a broadcast with `Producer::new(store, broadcast, Default::default()).run().await?`, taking a `moq_net::broadcast::Consumer`: it subscribes every track, writes the objects, and resumes a prefix it already wrote. `producer::Config::with_dvr` deletes superseded objects.
+Serve one with `Consumer::open(store, broadcast, Default::default()).await?`, taking a `moq_net::broadcast::Producer`: every stored track exists once it returns, so announce the broadcast, then `run().await?`, which serves older groups from the store on demand.
+Keep your own `ObjectStore` handle to list or delete objects yourself.
 
-### Recording format version 3 replaces version 1
+```rust
+let store = moq_archive::Store::new(object_store, "recordings/demo");
+moq_archive::Producer::new(store, broadcast, Default::default()).run().await?;
+```
 
-Release wrote version 1; the current codecs refuse it. Start a new recording prefix and retain an older reader for existing version 1 recordings.
-`Info::priority` and `Info::new` take signed `i8` priority, with 0 unset, rather than the moq-lite byte. Subtract 128 from an old byte to preserve its wire priority.
-`Info::timescale` is optional, and `Info::new` takes `Some(timescale)` for timed tracks or `None` for untimed tracks.
+### Recording format version 2 replaces version 1 ([#8932](https://github.com/moq-dev/moq/pull/8932))
 
-### Objects are keyed by timeline segment
+0.0.25 wrote version 1, which this release refuses. Start a new recording prefix and keep a 0.0.25 reader to serve retained version 1 archives. Archives written by development builds of the earlier experimental layouts also need a fresh prefix.
+Version 2 objects preserve declared group ends, and a track's `.info` is at version 2 too. A reader refuses any other version with `Error::Version`, which reports the rejected version.
+`Info::version` is removed, and `Info` no longer implements `Serialize`/`Deserialize`: use `Info::encode`/`Info::decode`. `Info` is `#[non_exhaustive]`, so build it with `Info::new`.
+`Info::priority` and `Info::new` take a signed `i8` priority, higher first, with 0 unset, rather than the moq-lite byte. Subtract 128 from an old byte to keep its wire priority.
+`Info::timescale` is `Option<moq_net::Timescale>` instead of `u64`, and `Info::new(priority, timescale)` takes one: `Some(moq_net::Timescale::new(scale)?)` for a timed track, or `None` for an untimed one, whose frames store no timestamps.
 
-`Key::Groups`, `Key::groups`, and the `Store` group-range operations are removed. Use `Key::Segments` / `Key::segments` and `Store::get_segments` for timeline record sequences.
-`Error::Bounds { smallest, largest }` is `Error::Span`; update exhaustive matches.
-`segment::Frame::timestamp` is optional. Pass the track's timing to `Object::decode(buf, timed)` and `Store::get_segments(track, segment, timed)`; a timing mismatch is `Error::Timing`.
+### `Error` variants ([#6262](https://github.com/moq-dev/moq/pull/6262), [#6517](https://github.com/moq-dev/moq/pull/6517), [#9924](https://github.com/moq-dev/moq/pull/9924))
+
+`Error::Bounds`, `Error::Directory`, and `Error::Pagination` are removed with the APIs that returned them.
+`Error::Priority` carries `i8` priorities, and `Error::TimescaleMismatch` carries `Option<moq_net::Timescale>`.
+`Error` no longer implements `PartialEq`/`Eq`: compare with `matches!`. `Moq(moq_net::Error)`, `Timing`, and `Source(String)` are new.
+
+### `object_store` is not re-exported ([#8247](https://github.com/moq-dev/moq/pull/8247))
+
+`moq_archive::object_store` is removed. Depend on `object_store` 0.14 and import it directly.

@@ -10,8 +10,9 @@ front from one broadcast, on demand, the way Rust does.
 ## Plan
 
 Split 2026-11-03 (maintainer) from
-[JS undeclared track names](/quest/m5/e2ee/js-undeclared-names.md), which
-keeps the `@moq/e2ee` half and now requires this. Kixel's T3 host needs
+JS undeclared track names (tracked under
+[moq-dev/moq#3023](https://github.com/moq-dev/moq/issues/3023), which keeps the
+`@moq/e2ee` half). Kixel's T3 host needs
 only the plaintext half: without it, one environment broadcast would need a
 track per thread created up front, so T3 claims a broadcast per entity
 instead and can collapse to one once this lands. Today the request pull
@@ -31,6 +32,6 @@ of a track nobody wants ends it cleanly, and a track accepted from
 broadcast's handler as a fresh request ([moq-dev/moq#9550](https://github.com/moq-dev/moq/pull/9550)),
 uniformly for timed and untimed tracks. Upfront `createTrack` tracks never
 renew on close, and there is no `abandon()` or `acceptRenewable()` flag
-(decided 2026-12-04 in [drop-track-abort](/quest/m2/drop-track-abort.md)). JS
+(decided 2026-12-04 in [drop-track-abort](https://github.com/moq-dev/moq/pull/10616)). JS
 `Producer.close()` still aborts an unfinished track with `Cancel`; give it the
 Rust drop's behavior once a JS handler can serve the re-request.

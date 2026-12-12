@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 
-use crate::{Bridge, Device, Format, Size, Source};
+use crate::{Bridge, Device, Format, Previous, Size, Source};
 
 static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
 
@@ -24,6 +24,20 @@ thread_local! {
 
 /// Opaque to C.
 pub struct CarlaBridgeSource(Source);
+
+/// `CarlaBridgeAcquired` in the header, filled in by `carla_bridge_source_acquire`.
+#[repr(C)]
+pub struct CarlaBridgeAcquired {
+	slot: u32,
+	previous: u32,
+	wait: u64,
+	ready: u64,
+}
+
+/// The header's `CARLA_BRIDGE_SLOT_*` values for [`CarlaBridgeAcquired::previous`].
+const SLOT_FRESH: u32 = 0;
+const SLOT_ENCODED: u32 = 1;
+const SLOT_SKIPPED: u32 = 2;
 
 fn guard<T>(failed: T, body: impl FnOnce() -> Result<T>) -> T {
 	let error = match catch_unwind(AssertUnwindSafe(body)) {
@@ -114,7 +128,9 @@ pub unsafe extern "C" fn carla_bridge_source_open(
 
 /// # Safety
 /// `source` is a live source; the descriptors are owned by the caller and
-/// consumed by this call whatever it returns.
+/// consumed by this call whatever it returns. They export the image and
+/// timeline semaphore the header describes, kept alive until the source closes
+/// and the producer's own last copy into the slot has finished.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn carla_bridge_source_import(
 	source_: *mut CarlaBridgeSource,
@@ -133,8 +149,8 @@ pub unsafe extern "C" fn carla_bridge_source_import(
 		let (Some(memory), Some(timeline)) = (memory, timeline) else {
 			bail!("invalid file descriptor");
 		};
-		// SAFETY: forwarded from the caller.
-		unsafe { source(source_) }?.import(slot as usize, memory, timeline, allocation_size, memory_type)?;
+		// SAFETY: forwarded from the caller, including `Source::import`'s contract.
+		unsafe { source(source_)?.import(slot as usize, memory, timeline, allocation_size, memory_type) }?;
 		Ok(0)
 	})
 }
@@ -148,32 +164,41 @@ pub unsafe extern "C" fn carla_bridge_source_wanted(source_: *const CarlaBridgeS
 }
 
 /// # Safety
-/// `source` is a live source and `slot`/`ready` are writable.
+/// `source` is a live source and `acquired` is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn carla_bridge_source_acquire(
 	source_: *mut CarlaBridgeSource,
-	slot: *mut u32,
-	ready: *mut u64,
+	acquired: *mut CarlaBridgeAcquired,
 ) -> c_int {
 	guard(-1, || {
-		if slot.is_null() || ready.is_null() {
+		if acquired.is_null() {
 			bail!("output pointer is NULL");
 		}
 		// SAFETY: forwarded from the caller.
-		let Some((index, value)) = unsafe { source(source_) }?.acquire()? else {
+		let Some(slot) = unsafe { source(source_) }?.acquire()? else {
 			return Ok(0);
 		};
-		// SAFETY: the caller passes writable outputs.
+		let (previous, wait) = match slot.previous {
+			Previous::Fresh => (SLOT_FRESH, 0),
+			Previous::Encoded { complete } => (SLOT_ENCODED, complete),
+			Previous::Skipped { ready } => (SLOT_SKIPPED, ready),
+		};
+		// SAFETY: the caller passes a writable output.
 		unsafe {
-			*slot = index as u32;
-			*ready = value;
+			acquired.write(CarlaBridgeAcquired {
+				slot: slot.index as u32,
+				previous,
+				wait,
+				ready: slot.ready,
+			});
 		}
 		Ok(1)
 	})
 }
 
 /// # Safety
-/// `source` is a live source.
+/// `source` is a live source, and the producer queued the slot's handoff as
+/// the header's per-frame sequence describes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn carla_bridge_source_submit(
 	source_: *mut CarlaBridgeSource,
@@ -182,8 +207,8 @@ pub unsafe extern "C" fn carla_bridge_source_submit(
 	timestamp_us: u64,
 ) -> c_int {
 	guard(-1, || {
-		// SAFETY: forwarded from the caller.
-		unsafe { source(source_) }?.submit(slot as usize, frame, timestamp_us)?;
+		// SAFETY: forwarded from the caller, including `Source::submit`'s contract.
+		unsafe { source(source_)?.submit(slot as usize, frame, timestamp_us) }?;
 		Ok(0)
 	})
 }

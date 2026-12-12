@@ -49,4 +49,4 @@ not on the message text.
 
 ## Related
 
-- [Route health failover](/quest/m3/route-health/failover.md) - measures how long a dead route takes to detect
+- [Route health](/quest/m3/route-health/README.md) - measures how long a dead route takes to detect

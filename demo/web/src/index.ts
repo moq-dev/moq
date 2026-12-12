@@ -193,7 +193,7 @@ discovery.run((effect) => {
 	const live = new Set<string>();
 	effect.spawn(async () => {
 		for (;;) {
-			const entry = await effect.race(announced.next());
+			const entry = await effect.race([announced.next()]);
 			if (!entry) break;
 			const path = entry.prefix;
 			// Only catalog-backed broadcasts are watchable streams; this skips the relay's
@@ -450,7 +450,7 @@ ui.run((effect) => {
 	effect.spawn(async () => {
 		try {
 			for (;;) {
-				const state = await effect.race(consumer.latest());
+				const state = await effect.race([consumer.latest()]);
 				if (state === undefined) break;
 				metaSignal.set(state.value);
 			}

@@ -142,6 +142,8 @@ struct Sim {
 /// Waker state shared with every slot; deliberately `T`-free so the wakers
 /// stay `Send + Sync` even when the tasks themselves are not.
 struct Shared {
+	/// Orders the held wakes of a batch so it coalesces each set's, unique within the process.
+	id: u64,
 	/// The waker of whoever polls the set, re-registered on every poll.
 	parent: Mutex<Option<Waker>>,
 	/// Set by the first wake since the last poll began, so a burst of wakes
@@ -237,7 +239,7 @@ impl Polling {
 					);
 				});
 				// Keep holding O(1), then coalesce the same set's wakes across passes.
-				mine.sort_unstable_by_key(Arc::as_ptr);
+				mine.sort_unstable_by_key(|shared| shared.id);
 				mine.dedup_by(|a, b| Arc::ptr_eq(a, b));
 				// Outside the borrow: a waker may poll inline and open a batch of its own.
 				for shared in mine {
@@ -327,6 +329,10 @@ impl<T> Tasks<T> {
 			free: Vec::new(),
 			len: 0,
 			shared: Arc::new(Shared {
+				id: {
+					static NEXT: AtomicU64 = AtomicU64::new(0);
+					NEXT.fetch_add(1, Ordering::Relaxed)
+				},
 				parent: Mutex::new(None),
 				pending: AtomicBool::new(false),
 				ready: AtomicU64::new(0),

@@ -1,6 +1,4 @@
-import { closeReason, SessionError } from "../error.ts";
 import { type OpenOptions, Stream } from "../stream.ts";
-import { IetfSessionCode } from "./error.ts";
 import type { IetfVersion } from "./version.ts";
 
 /** How {@link Session.openBi} opens: its send order, and a signal that gives up the wait. */
@@ -12,8 +10,6 @@ export interface Session {
 	openBi(options?: BiOptions): Stream | Promise<Stream>;
 	acceptBi(): Promise<Stream | undefined>;
 	nextRequestId(signal?: AbortSignal): Promise<bigint | undefined>;
-	/** Check a request ID the peer used, closing the session on a wrong-parity one. */
-	checkRequestId(id: bigint): void;
 	close(): void;
 	readonly version: IetfVersion;
 	/** Whether we opened the session. */
@@ -34,16 +30,6 @@ export class NativeSession implements Session {
 		this.version = version;
 		this.client = client;
 		this.#requestId = client ? 0n : 1n;
-	}
-
-	checkRequestId(id: bigint): void {
-		try {
-			checkPeerRequestId(id, this.client);
-		} catch (err) {
-			if (err instanceof SessionError)
-				this.#quic.close({ closeCode: err.code, reason: closeReason(err.message) });
-			throw err;
-		}
 	}
 
 	async openBi(options: BiOptions = {}): Promise<Stream> {
@@ -71,16 +57,4 @@ export class NativeSession implements Session {
 	close() {
 		this.#quic.close();
 	}
-}
-
-/**
- * Check a request ID the peer used: it must have the peer's parity, odd from a server.
- *
- * Request streams can arrive out of order, and a reused ID is accepted too: each request owns
- * its stream, so a reuse only confuses the reusing peer's own joining FETCHes, and remembering
- * every skipped ID would cost memory the peer chooses. Mirrors moq-net.
- */
-export function checkPeerRequestId(id: bigint, client: boolean): void {
-	// No peer reaches 2^62 requests; refusing past it matches moq-net, whose counter would overflow.
-	if (id >= 1n << 62n || id % 2n !== (client ? 1n : 0n)) throw new SessionError(IetfSessionCode.InvalidRequestId);
 }

@@ -101,9 +101,30 @@ relay.with_web(web).run().await?;
   `Connection::with_shutdown`, so the drain waits for its handshakes too.
 - To serve a session from any other moq-net transport, such as the in-memory
   one in tests, enable the `test-support` feature, read its SETUP with `moq_net::Server::handshake` and pass
-  `Accepted::new(handshake, transport)` to `Connection::accepted`. The client must
+  `Accepted::new(handshake, transport)` to `Connection::accepted`, adding
+  `.with_identity(identity)` when that transport verified the peer (see
+  [Embedded transports](/bin/relay/auth#embedded-transports)). The client must
   send its path in the SETUP. The server's accept timeout (`moq_net::Server::with_timeout`)
   bounds admission and, on moq-lite 01/02, the SETUP reply too.
+- To accept a session on your own transport, as a client or a cluster peer,
+  take its lease from `relay.auth().admit(request)`, or `auth::Lease::new`
+  with a grant you decided (`link = Peer` for a peer), and pass it to
+  `relay.cluster().scope(lease, &request)`. Read the session's SETUP with
+  `moq_net::Server::handshake` and pass it to the returned `Admitted::serve`,
+  which applies the session's origins, stats, and limits (clearing any origin
+  your `Server` set that the session may not use), counts it in the drain,
+  abandons a SETUP reply still pending at the drain deadline, and supervises it
+  with re-checks, revocation, and the drain's GOAWAY.
+- To dial a cluster peer on your own transport, take one
+  `relay.cluster().peer_link(Link::Peer)` (or `Link::Upstream`) per link, keep
+  it across reconnects, and hand its publisher, subscriber, limits, and stats
+  to each session. Pin the session's peer node from the identity your
+  transport authenticated, so reconnects count as the same peer. When the peer
+  drains (`session.draining()`), dial a replacement and close the old session,
+  or the peer holds it to its drain deadline and counts it as forced. When
+  `relay.shutdown()` starts, stop redialing, then pass the live session to
+  `PeerLink::drain`, or drop the link if no session is up: the drain waits for
+  every `PeerLink` with no deadline. Never count it with `serve()`.
 - To decide admissions yourself, leave `[auth]` empty and answer
   `relay.admissions()`; see [Authentication](/bin/relay/auth#in-process).
 - To serve WebRTC media (WHIP, WHEP) on the QUIC port, take `relay.webrtc()`:

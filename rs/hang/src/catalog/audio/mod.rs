@@ -126,6 +126,11 @@ pub struct AudioConfig {
 	#[serde_as(as = "crate::catalog::NotNull")]
 	pub label: Option<String>,
 
+	/// The BCP-47 language tag (e.g. "en", "es-419"), if known.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub lang: Option<String>,
+
 	/// The codec, see the registry for details:
 	/// <https://w3c.github.io/webcodecs/codec_registry.html>
 	#[serde_as(as = "DisplayFromStr")]
@@ -182,7 +187,7 @@ pub struct AudioConfig {
 	/// Serialized as a whole number of milliseconds, rounded up, so an upper bound never
 	/// rounds down into a promise the publisher can't keep.
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub jitter: Option<std::time::Duration>,
 
 	/// After a non-continuous join, decode from the group start, present at start plus warmup, and join that much earlier.
@@ -209,7 +214,7 @@ pub struct AudioConfig {
 	/// share an origin. It only ever grows over the life of a stream, and is serialized like
 	/// [`jitter`](Self::jitter).
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default, skip_serializing_if = "crate::catalog::millis::no_delay")]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub delay: Option<std::time::Duration>,
 }
 
@@ -225,6 +230,7 @@ impl AudioConfig {
 			broadcast: None,
 			track: None,
 			label: None,
+			lang: None,
 			codec: codec.into(),
 			sample_rate,
 			channel_count,

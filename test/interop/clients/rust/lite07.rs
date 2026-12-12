@@ -98,12 +98,10 @@ async fn drain(mut track: moq_net::track::Subscriber) -> anyhow::Result<BTreeSet
 }
 
 fn range(start: Start, end: Option<u64>, priority: i8, order: Order) -> Range {
-	Range {
-		start,
-		end,
-		priority,
-		order,
-	}
+	Range::from(start)
+		.with_end(end)
+		.with_priority(priority)
+		.with_order(order)
 }
 
 fn subscription(ranges: impl IntoIterator<Item = Range>) -> Subscription {

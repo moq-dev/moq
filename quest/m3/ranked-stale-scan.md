@@ -17,4 +17,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Re-rank in-flight groups when a relay places a provisional live join](/quest/m3/inflight-placement-rank.md) - the other ranked-scheduling follow-up from the same PR
+- [Re-rank in-flight groups when a relay places a provisional live join](/quest/0.22.x/inflight-placement-rank.md) - the other ranked-scheduling follow-up from the same PR

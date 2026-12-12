@@ -15,7 +15,7 @@ by its stream id `m=` mode:
   stream it to the caller, so `vlc srt://...` and `ffmpeg -i srt://...` can play
   any broadcast the origin carries (H.264/H.265 video, AAC/AC-3/MP2 audio).
 
-Pure Rust: SRT is provided by `srt-tokio`, with no libsrt or ffmpeg dependency.
+Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crates/kodecs-srt), driven on tokio here, with no libsrt or ffmpeg dependency.
 
 ## Library
 
@@ -58,10 +58,18 @@ while let Some(request) = server.accept().await {
 }
 ```
 
+### Encryption
+
+Set `Import::passphrase` or `Export::passphrase` to encrypt a connection with
+AES, keyed from a 10 to 79 byte passphrase. It is chosen per connection, so an
+accept loop can pick it from the stream id before the handshake completes. A
+caller with the wrong passphrase, or with none, is refused during the handshake,
+and so is an encrypted caller accepted without one, each with libsrt's reason;
+the listener keeps serving everyone else. `Client` encrypts its call with the
+same fields.
+
 ## CLI
 
 A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
 top of this library. Its listener bridges the single `--broadcast` and ignores
 the stream id; see [`doc/bin/srt.md`](../../doc/bin/srt.md).
-
-SRT passphrase encryption is a separate, planned next step.

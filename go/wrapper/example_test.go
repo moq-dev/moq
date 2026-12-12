@@ -175,7 +175,7 @@ func Example_mediaVideoHint() {
 func ExampleListen() {
 	ctx := context.Background()
 
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -187,11 +187,11 @@ func ExampleListen() {
 }
 
 // Serve one broadcast to every session. Without a publish origin, each session gets its own.
-func ExampleWithServerPublishOrigin() {
+func ExampleListen_publish() {
 	ctx := context.Background()
 
 	origin := moq.NewOriginProducer()
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"), moq.WithServerPublishOrigin(origin))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}, Publish: origin})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func ExampleWithServerPublishOrigin() {
 func ExampleServer_All() {
 	ctx := context.Background()
 
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		log.Fatal(err)
 	}

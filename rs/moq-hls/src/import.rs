@@ -247,7 +247,8 @@ impl Fetcher {
 			// Bound playlist/segment fetches so a stuck request can't wedge `run()`.
 			.timeout(REQUEST_TIMEOUT)
 			.redirect(redirect)
-			.build()?;
+			.build()
+			.map_err(crate::Error::http)?;
 		Ok(Self {
 			client: Some(client),
 			entry,
@@ -292,11 +293,14 @@ impl Fetcher {
 			};
 			return Ok(Body::new(url.clone(), resource.range, source));
 		};
-		let response = Self::request(client, resource).send().await?;
+		let response = Self::request(client, resource)
+			.send()
+			.await
+			.map_err(crate::Error::http)?;
 		if response.status().is_redirection() {
 			return Err(Error::ResourceRefused);
 		}
-		let response = response.error_for_status()?;
+		let response = response.error_for_status().map_err(crate::Error::http)?;
 		if let Some(range) = resource.range {
 			// An origin that ignores `Range` sends the whole resource, which would cost every
 			// earlier byte of the file for each segment.
@@ -378,7 +382,7 @@ impl Body {
 	/// The next chunk of the body, or `None` once it has ended with every byte its range asked for.
 	async fn chunk(&mut self) -> Result<Option<Bytes>> {
 		let chunk = match &mut self.source {
-			Source::Http(response) => response.chunk().await?,
+			Source::Http(response) => response.chunk().await.map_err(crate::Error::http)?,
 			Source::File(file) => {
 				let mut chunk = BytesMut::with_capacity(FILE_CHUNK_BYTES);
 				file.read_buf(&mut chunk).await?;
@@ -466,7 +470,8 @@ struct TrackState {
 	sink: Sink,
 	/// The current init segment's importer, minted by [`Self::ensure_map`].
 	generation: Option<Generation>,
-	/// The last generation's tracks once [`Import::finish`] ended them, kept servable while held.
+	/// The last generation's tracks once its playlist ended or [`Import::finish`] ended them, kept
+	/// servable while held.
 	finished: Option<moq_mux::container::fmp4::Finished>,
 	/// Tracks a finished generation failed on their own, by name; see [`Finished::failed`]. A live
 	/// import may retire generations forever, so only the first retired one with failures is kept.
@@ -512,9 +517,9 @@ impl TrackState {
 
 	/// Give up on this rendition's current importer generation after repeated failures.
 	///
-	/// Dropping the importer ends its tracks and retires their catalog entries and HLS records, so
-	/// players stop selecting a rendition that no longer advances; a later successful step rebuilds
-	/// it from the init segment.
+	/// Dropping the importer drops its tracks unfinished and retires their catalog entries and HLS
+	/// records, so players stop selecting a rendition that no longer advances; a later successful
+	/// step rebuilds it from the init segment.
 	fn evict(&mut self) {
 		self.generation = None;
 		self.reanchor();
@@ -532,6 +537,18 @@ impl TrackState {
 
 		let consumed = self.consume_segments(fetcher, &playlist, &base).await?;
 		self.ended = playlist.end_list && self.next_sequence.is_none_or(|next| next == end);
+		// Nothing follows, so the rendition finishes now rather than with the whole import: a
+		// sibling that stays live takes over the caption channels it carried.
+		if self.ended
+			&& let Some(generation) = self.generation.take()
+		{
+			let finished = generation.importer.finish().map_err(|source| Error::Decode {
+				rendition: self.label.clone(),
+				source,
+			})?;
+			self.failed.extend_from_slice(finished.failed());
+			self.finished = Some(finished);
+		}
 		Ok(consumed)
 	}
 
@@ -794,8 +811,8 @@ impl TrackState {
 		//
 		// Once the importer has read part of a segment it cannot take that segment again from the
 		// start, so a failed fetch past that point retires the generation and the next pass
-		// rejoins with a gap. A decode failure keeps it instead: it ends the import, and the
-		// tracks are aborted with the cause rather than dropped.
+		// rejoins with a gap. A decode failure keeps it instead: it ends the import, whose drop
+		// leaves the tracks unfinished.
 		let mut evict = false;
 		let streamed = loop {
 			let chunk = match body.chunk().await {
@@ -832,7 +849,7 @@ impl TrackState {
 /// An [`Import`] whose tracks and catalog finished, keeping them servable while held.
 #[must_use = "dropping it releases the finished tracks and catalog"]
 pub struct Finished {
-	import: Import,
+	_import: Import,
 	failed: Vec<String>,
 }
 
@@ -843,11 +860,6 @@ impl Finished {
 	/// failures; every one is logged as its generation retires.
 	pub fn failed(&self) -> &[String] {
 		&self.failed
-	}
-
-	/// Abort every finished track and the catalog with `err`.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
 	}
 }
 
@@ -1000,47 +1012,21 @@ impl Import {
 	/// The finished tracks stay servable while the import is held, so hand it and the
 	/// broadcast to a [`moq_mux::Linger`] to keep them up for late subscribers.
 	///
-	/// A rendition that fails to finish fails the whole import: every other track and the catalog
-	/// end with that error instead of a clean finish. A track that failed on its own is listed in
-	/// [`Finished::failed`] instead.
+	/// A rendition that fails to finish fails the whole import, dropping every track and the
+	/// catalog unfinished. Dropping the [`Import`] without finishing does the same. A track that
+	/// failed on its own is listed in [`Finished::failed`] instead.
 	pub fn finish(mut self) -> Result<Finished> {
 		let mut failed = Vec::new();
-		let result = (|| {
-			for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
-				if let Some(generation) = track.generation.take() {
-					let finished = generation.importer.finish()?;
-					track.failed.extend_from_slice(finished.failed());
-					track.finished = Some(finished);
-				}
-				failed.append(&mut track.failed);
-			}
-			self.sink.catalog.finish()
-		})();
-		match result {
-			Ok(()) => Ok(Finished { import: self, failed }),
-			Err(err) => {
-				self.abort(moq_net::Error::Transport(format!("{err:#}")));
-				Err(err.into())
-			}
-		}
-	}
-
-	/// Abort every rendition's importer and the catalog with `err` so subscribers see the real
-	/// cause.
-	///
-	/// Call this when the import is torn down with a known error; simply dropping the
-	/// [`Import`] instead lets its tracks end as [`moq_net::Error::Dropped`]. Consumes
-	/// the import: every rendition is dead afterwards.
-	pub fn abort(mut self, err: moq_net::Error) {
 		for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
 			if let Some(generation) = track.generation.take() {
-				generation.importer.abort(err.clone());
+				let finished = generation.importer.finish()?;
+				track.failed.extend_from_slice(finished.failed());
+				track.finished = Some(finished);
 			}
-			if let Some(finished) = track.finished.take() {
-				finished.abort(err.clone());
-			}
+			failed.append(&mut track.failed);
 		}
-		self.sink.catalog.clone().abort(err);
+		self.sink.catalog.finish()?;
+		Ok(Finished { _import: self, failed })
 	}
 
 	/// Perform a single import step for all active tracks.
@@ -1373,6 +1359,7 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_mux::catalog::Stream as _;
 	use std::path::{Path, PathBuf};
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2214,6 +2201,47 @@ mod tests {
 		assert!(matches!(run, Err(Error::PlaylistEnded)), "{run:?}");
 	}
 
+	/// A rendition whose playlist ends while a sibling stays live finishes at once, so the caption
+	/// channels it carried pass to the sibling, rather than holding them until the whole import
+	/// finishes.
+	#[tokio::test]
+	async fn a_rendition_that_ends_beside_a_live_one_finishes_at_once() {
+		tokio::time::pause();
+		let dir = temp_dir();
+		let (resource, playlist) = recording(3, false);
+		std::fs::write(dir.join("media.mp4"), &resource).unwrap();
+		std::fs::write(dir.join("low.m3u8"), &playlist).unwrap();
+		std::fs::write(dir.join("high.m3u8"), &playlist).unwrap();
+		let master = "#EXTM3U\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f\"\nlow.m3u8\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\"\nhigh.m3u8\n";
+		std::fs::write(dir.join("master.m3u8"), master).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let cfg = Config::new(Url::from_file_path(dir.join("master.m3u8")).unwrap());
+		let mut import = Import::new(broadcast, catalog, cfg).unwrap();
+		import.init().await.unwrap();
+
+		std::fs::write(dir.join("low.m3u8"), recording(4, true).1).unwrap();
+		std::fs::write(dir.join("high.m3u8"), recording(4, false).1).unwrap();
+		let outcome = import.step(OnError::Fail).await.unwrap();
+		assert!(!outcome.ended, "the live rendition keeps the import going");
+		let (ended, live): (Vec<_>, Vec<_>) = import.video.iter().partition(|track| track.ended);
+		let [ended] = &ended[..] else {
+			panic!("one rendition ended")
+		};
+		let [live] = &live[..] else {
+			panic!("one rendition is live")
+		};
+		assert!(
+			ended.generation.is_none() && ended.finished.is_some(),
+			"it finished at once"
+		);
+		assert!(live.generation.is_some() && live.finished.is_none());
+		let _finished = import.finish().unwrap();
+	}
+
 	/// A followed playlist that gains `EXT-X-ENDLIST` ends the import once its last segment is in,
 	/// including one published alongside the end, and the finished import keeps serving it,
 	/// catalog included, while it is held.
@@ -2419,7 +2447,7 @@ mod tests {
 		for _ in 0..MAX_RENDITION_FAILURES {
 			assert!(import.step(OnError::Warn).await.unwrap().ended);
 		}
-		assert!(import.video[0].generation.is_some(), "the ended rendition is kept");
+		assert!(import.video[0].finished.is_some(), "the ended rendition is kept");
 	}
 
 	/// A live window longer than `ANCHOR_SEGMENTS` is joined mid-playlist, which means the
@@ -2554,13 +2582,12 @@ mod tests {
 	fn write_synth(dir: &Path, muxer: &moq_mux::container::fmp4::Muxer, prefix: &str, stamps: &[u64]) {
 		std::fs::write(dir.join(format!("{prefix}init.mp4")), muxer.init().unwrap().unwrap()).unwrap();
 		for (index, &micros) in stamps.iter().enumerate() {
-			let frame = moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-				decode: None,
-				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
-				payload: Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
-				keyframe: true,
-			};
+			let frame = moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_micros(20_000).unwrap()));
 			let fragment = muxer.fragment(index as u32, &[frame], None).unwrap();
 			std::fs::write(dir.join(format!("{prefix}{index}.m4s")), fragment).unwrap();
 		}

@@ -231,16 +231,10 @@ impl Producer {
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, and then `track` is aborted.
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, and then `track` is dropped.
 	pub fn produce(&self, track: moq_net::track::Producer, semantic: &str) -> Result<track::Producer> {
-		match self.claim(semantic, Domain::Group) {
-			Ok((keys, claim)) => Ok(track::Producer::new(track, keys, claim)),
-			// Its subscribers should see the refusal, not the track vanish.
-			Err(err) => {
-				let _ = track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-				Err(err)
-			}
-		}
+		let (keys, claim) = self.claim(semantic, Domain::Group)?;
+		Ok(track::Producer::new(track, keys, claim))
 	}
 
 	/// Protect a net datagram track under the semantic name `semantic`, whatever the track is
@@ -248,15 +242,10 @@ impl Producer {
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, and then `track` is aborted.
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, and then `track` is dropped.
 	pub fn produce_datagrams(&self, track: moq_net::datagram::Producer, semantic: &str) -> Result<datagram::Producer> {
-		match self.claim(semantic, Domain::Datagram) {
-			Ok((keys, claim)) => Ok(datagram::Producer::new(track, keys, claim)),
-			Err(err) => {
-				track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-				Err(err)
-			}
-		}
+		let (keys, claim) = self.claim(semantic, Domain::Datagram)?;
+		Ok(datagram::Producer::new(track, keys, claim))
 	}
 
 	/// Claim `semantic` in `domain` for good, returning its keys and high-water mark. Claiming it

@@ -1,7 +1,7 @@
 //! Small MoQ-side helpers shared across endpoints.
 //!
-//! The dial and accept loops live in `moq-tokio` (`Client::publish`/`consume`
-//! and `Server::serve_publish`/`serve_consume`); this module carries the systemd
+//! The dial and accept loops live in `moq-tokio` (`Client::connect` and
+//! `Server::listen`); this module carries the systemd
 //! readiness notification used by every endpoint plus the MoQ side of an import.
 
 /// The MoQ side of an import: where a gateway publishes, under what name, and how

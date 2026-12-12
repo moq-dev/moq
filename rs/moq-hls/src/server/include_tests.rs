@@ -217,7 +217,7 @@ async fn a_finished_parent_catalog_keeps_its_includes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_parent_catalog_stops_its_includes() {
+async fn a_dropped_parent_catalog_stops_its_includes() {
 	let origin = moq_tokio::origin::spawn();
 	let root = Identity::random();
 	let root_url = crate::export::token(&root);
@@ -235,9 +235,7 @@ async fn a_failed_parent_catalog_stops_its_includes() {
 	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
-	parent_catalog_track
-		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		.unwrap();
+	drop(parent_catalog_track);
 	let deadline = kio::clock::now().saturating_add(Duration::from_secs(10));
 	// A live include's playlist waits for media this test never writes, so bound each request.
 	while !matches!(
@@ -378,7 +376,7 @@ async fn an_include_rendition_whose_broadcast_failed_is_not_listed() {
 		.await
 		.expect("the binding never asked")
 		.unwrap()
-		.reject(moq_net::Error::Unroutable);
+		.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let listed = master(&server, &format!("@{root_url}/video/same"), true).await;
 	assert!(!listed.contains("include/"), "{listed}");

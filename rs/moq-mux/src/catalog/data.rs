@@ -18,6 +18,13 @@ pub trait IntoRendition<E: CatalogExt, D> {
 
 	/// Build the catalog entry.
 	fn into_rendition(self) -> Self::Config;
+
+	/// For a JSON snapshot, whether changes ride as merge-patch deltas; see
+	/// [`json::Config::deltas`](crate::json::Config::deltas). Not written into the entry. `true`
+	/// unless the config says otherwise.
+	fn deltas(&self) -> bool {
+		true
+	}
 }
 
 impl<E: CatalogExt, D, C: RenditionConfig<E> + AsMut<D>> IntoRendition<E, D> for C {

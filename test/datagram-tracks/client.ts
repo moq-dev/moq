@@ -1,5 +1,5 @@
 /**
- * The JavaScript peer of `just test datagram-tracks`: publishes or reads broadcast `dg` over
+ * The JavaScript peer of `just test js-peers`: publishes or reads broadcast `dg` over
  * QMux on WebSocket, which carries datagrams in order, so a delivery the test misses is a bug.
  *
  * `dg` holds a timed datagram track `audio`, an untimed datagram track `events`, and a

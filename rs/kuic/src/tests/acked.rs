@@ -279,6 +279,39 @@ fn plain_reset_keeps_its_acked_len() {
 	assert_eq!(acked(&mut pair, client_ch, s, header), Ok(true));
 }
 
+/// A stream's sent prefix grows as bytes first go out, not as they are queued. A retransmit
+/// puts bytes on the wire again without growing it, and a reset keeps what went out before it,
+/// while the reset is in flight and once it frees the stream.
+#[test]
+fn sent_len_counts_first_transmissions() {
+	let _guard = subscribe();
+	let mut pair = pair(false);
+	let (client_ch, server_ch) = pair.connect();
+	let s = open(&mut pair, client_ch, server_ch);
+	let sent_len = |pair: &mut Pair| pair.client_send(client_ch, s).sent_len();
+	assert_eq!(sent_len(&mut pair), 6, "the header went out");
+
+	pair.client_send(client_ch, s).write(&mut &b"lost"[..]).unwrap();
+	assert_eq!(sent_len(&mut pair), 6, "queued is not sent");
+	lose_client_packets(&mut pair);
+	assert_eq!(sent_len(&mut pair), 10, "lost on the way is still sent");
+
+	let wire = pair.client_conn_mut(client_ch).stats().udp_tx.bytes;
+	pair.drive();
+	assert!(pair.client_conn_mut(client_ch).stats().path.lost_packets > 0);
+	assert!(pair.client_conn_mut(client_ch).stats().udp_tx.bytes > wire);
+	assert_eq!(sent_len(&mut pair), 10, "a retransmit counts once");
+
+	pair.client_send(client_ch, s).write(&mut &b"sent"[..]).unwrap();
+	lose_client_packets(&mut pair);
+	pair.client_send(client_ch, s).write(&mut &b"queued"[..]).unwrap();
+	pair.client_send(client_ch, s).reset(VarInt(42)).unwrap();
+	assert_eq!(sent_len(&mut pair), 14, "while the reset is in flight");
+	pair.drive();
+	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
+	assert_eq!(sent_len(&mut pair), 14, "once the reset freed it");
+}
+
 /// A waiter whose offset a later reset drops wakes to learn so, even beside a lower waiter the
 /// reset keeps.
 #[test]

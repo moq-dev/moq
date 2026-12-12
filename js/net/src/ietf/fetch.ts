@@ -9,6 +9,7 @@ import { DEFAULT_WIRE } from "./priority.ts";
 import * as Properties from "./properties.ts";
 import { RequestOk } from "./request.ts";
 import { GroupOrder } from "./subscribe.ts";
+import { tokenIntoRequest } from "./token.ts";
 import { type IetfVersion, isDraft23 } from "./version.ts";
 
 /**
@@ -95,6 +96,9 @@ export class Fetch {
 	/** Whether the requester wants Track Properties in FETCH_OK (INCLUDE_PROPERTIES, draft-22). */
 	propertiesWanted: boolean;
 
+	/** The AUTHORIZATION TOKEN to send, the session credential. Decoding leaves it unset. */
+	token?: Uint8Array;
+
 	constructor({
 		requestId,
 		type,
@@ -102,6 +106,7 @@ export class Fetch {
 		groupOrder,
 		rangeFilters = false,
 		propertiesWanted = true,
+		token,
 	}: {
 		requestId: bigint;
 		type: FetchType;
@@ -109,6 +114,7 @@ export class Fetch {
 		groupOrder?: Order;
 		rangeFilters?: boolean;
 		propertiesWanted?: boolean;
+		token?: Uint8Array;
 	}) {
 		this.requestId = requestId;
 		this.type = type;
@@ -116,6 +122,7 @@ export class Fetch {
 		this.groupOrder = groupOrder;
 		this.rangeFilters = rangeFilters;
 		this.propertiesWanted = propertiesWanted;
+		this.token = token;
 	}
 
 	async #encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -123,6 +130,7 @@ export class Fetch {
 
 		const params = new Parameters();
 		params.subscriberPriority = this.subscriberPriority;
+		if (this.token) tokenIntoRequest(params, this.token);
 		if (this.groupOrder !== undefined)
 			params.groupOrder = this.groupOrder === "ascending" ? GroupOrder.Ascending : GroupOrder.Descending;
 
@@ -200,12 +208,6 @@ export class Fetch {
 		}
 
 		const params = await Parameters.decode(r, version, "fetch");
-		if (params.rangeFilters && !Filter.hasRangeFilters(version)) {
-			throw new Error("Range Filters need draft-22");
-		}
-		if (params.trackPropertyFilter) {
-			throw new Error("TRACK_PROPERTY_FILTER is not allowed on FETCH");
-		}
 		// An absent LOCATION_FILTER fetches the whole track.
 		if (type.kind === "filtered") type.filter = params.subscriptionFilter ?? { kind: "unfiltered" };
 
@@ -279,7 +281,7 @@ export class FetchOk {
 		}
 		await params.encode(w, version);
 		// Track Properties are the final field, so nothing may follow.
-		await Properties.encode(w, this.properties, version);
+		await Properties.encode(w, this.properties);
 	}
 
 	async encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -294,7 +296,7 @@ export class FetchOk {
 		if (isDraft23(version)) {
 			// EXPIRES is read and ignored, like SUBSCRIBE_OK's.
 			const params = await Parameters.decode(r, version, "fetch-ok");
-			const properties = await Properties.decode(r, version);
+			const properties = await Properties.decode(r);
 			const at = params.largest;
 			const largest = at && { group: at.groupId, object: at.objectId };
 			return new FetchOk({
@@ -308,7 +310,7 @@ export class FetchOk {
 		const endLocation = { group: await r.u62(), object: await r.u62() };
 		// FETCH_OK lists no parameters, so any is a protocol violation.
 		await Parameters.decode(r, version, "fetch-ok");
-		const properties = await Properties.decode(r, version);
+		const properties = await Properties.decode(r);
 		return new FetchOk({ endOfTrack, endLocation, properties });
 	}
 }

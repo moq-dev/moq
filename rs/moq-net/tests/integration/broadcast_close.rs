@@ -2,7 +2,7 @@
 
 //! `broadcast::Producer::close()` ends a broadcast the same way for a local consumer
 //! and a remote one: the handle closes, every new track lookup answers
-//! [`Error::Unroutable`](moq_net::Error::Unroutable), a fresh request for the path
+//! [`StreamError::Unroutable`](moq_net::StreamError::Unroutable), a fresh request for the path
 //! answers the same, and the broadcast can never be announced again.
 
 use crate::support;
@@ -43,9 +43,18 @@ async fn close_then_lookup(publisher: moq_net::origin::Producer, reader: moq_net
 	kio::clock::timeout(TIMEOUT, handle.closed())
 		.await
 		.expect("the handle never closed");
-	assert!(matches!(handle.track("video"), Err(Error::Unroutable)));
-	assert!(matches!(handle.track("audio"), Err(Error::Unroutable)));
-	assert!(matches!(consumer.request("bcast", None).await, Err(Error::Unroutable)));
+	assert!(matches!(
+		handle.track("video"),
+		Err(Error::Stream(moq_net::StreamError::Unroutable))
+	));
+	assert!(matches!(
+		handle.track("audio"),
+		Err(Error::Stream(moq_net::StreamError::Unroutable))
+	));
+	assert!(matches!(
+		consumer.request("bcast", None).await,
+		Err(Error::Stream(moq_net::StreamError::Unroutable))
+	));
 	assert!(matches!(broadcast.announce(), Err(Error::Closed)));
 }
 

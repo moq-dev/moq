@@ -15,8 +15,8 @@ original goal of trimming zero-stuffed MPEG-2 leading B-pictures is dropped,
 and that arm was the only one with a nonzero `join`.
 
 In `rs/moq-mux/src/container/ts/recovery_test.rs`, give
-`open_gop_trims_only_the_orphans` (`Profile::Open`) and
-`hevc_trims_only_orphaned_rasl` (`Profile::Rasl`) an arm with a nonzero
+`open_gop_trims_only_the_orphans`, for both its `Profile::Open` and
+`Profile::Rasl` rows, an arm with a nonzero
 `join` that lands inside a group, and assert what the export does with the
 leading pictures of the group it starts on. Check the grader's join-group
 accounting (`joined` in `recover`) models that case before relying on it.

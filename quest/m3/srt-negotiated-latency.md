@@ -8,7 +8,7 @@ Non-goals: changing public `moq-srt` config types or wire protocols.
 
 ## Plan
 
-Follow-up of [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185) (`srt-fork`), tracked in [moq-dev/moq#10342](https://github.com/moq-dev/moq/issues/10342).
+Follow-up of [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185), tracked in [moq-dev/moq#10342](https://github.com/moq-dev/moq/issues/10342). moq-srt's driver exposes the negotiated latencies through `Connection::settings()` and logs them at accept and dial. TSBPD negotiates each direction to the larger of the two sides' requests, so the delay only grows, and only for a peer that asked for more.
 
 Steps:
 - Pass the connection's negotiated send latency into `ts::Options::latency` in `Play::accept` (`rs/moq-srt/src/server.rs`) and `Client::publish` (`rs/moq-srt/src/dial.rs`), keeping `MIN_DELAY` in `rs/moq-srt/src/ts.rs`.
@@ -16,10 +16,6 @@ Steps:
 - Add an end-to-end test where a caller requests a longer latency than the server and verify the export delay follows the negotiated value.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [The SRT stack lives in kodecs as kodecs-srt](/quest/m3/srt-fork.md) - exposes negotiated TSBPD latencies on the SRT driver connection
 
 ## Closes
 

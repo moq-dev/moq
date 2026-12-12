@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [A capture listing a picker can draw](/quest/m3/capture-list.md) - introduces `Camera::kind`
+- [A capture listing a picker can draw](/quest/0.23/capture-list.md) - introduces `Camera::kind`
 
 ## Related
 

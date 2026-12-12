@@ -28,15 +28,17 @@ thread_local! {
 
 struct Counting;
 
-// Counting only. Every call forwards to the system allocator unchanged.
+// SAFETY: Counting only. Every call forwards to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		// `try_with`, because TLS is unavailable while a thread is being torn down.
 		let _ = ALLOCS.try_with(|allocs| allocs.set(allocs.get() + 1));
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 }

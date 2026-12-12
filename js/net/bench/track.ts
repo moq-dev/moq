@@ -56,7 +56,7 @@ async function measure(
 	// Held rows stay within the idle window while the media budget keeps their frames usable.
 	const held = hold.count;
 	const window = Duration.millis(held > 0 ? 3_600_000 : retained);
-	const producer = new Producer("bench").accept({ timescale: Timescale.MILLI, maxAge: window });
+	const producer = new Producer("bench", { timescale: Timescale.MILLI, maxAge: window });
 	const subscribers = Array.from({ length: subscriberCount }, () => producer.subscribe({ ranges: [{}] }));
 	let sequence = 0;
 	// Inserted by sequence, the way the wire hands a subscribed track its groups.

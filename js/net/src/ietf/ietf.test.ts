@@ -8,7 +8,6 @@ import * as Varint from "../varint.ts";
 import { Fetch } from "./fetch.ts";
 import * as GoAway from "./goaway.ts";
 import { framed, unframed } from "./message.test-util.ts";
-import * as Namespace from "./namespace.ts";
 import {
 	EndOfRange,
 	FetchEndOfRange,
@@ -246,43 +245,19 @@ test("Leading-ones varint: boundary round-trips", () => {
 	}
 });
 
-test("Leading-ones varint: 0xFC is a 7-byte form on draft-18+ (per #1595)", () => {
-	// Only check that it doesn't reject the prefix as reserved: it needs more bytes.
-	expect(() => {
-		Varint.decodeLeadingOnes(new Uint8Array([0xfc]));
-	}).toThrow(/buffer too short/);
-});
-
-test("Reader#u62: accepts 0xFC 7-byte form on draft-18", async () => {
+test("Leading-ones varint: 0xFC is a 7-byte form on draft-18+", async () => {
 	const value = 0x12_3456_789a_bcn;
 	const bytes = new Uint8Array([0xfc, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
-	const reader = new Reader(undefined, bytes, Version.DRAFT_18);
-	expect(await reader.u62()).toBe(value);
-	expect(await reader.done()).toBe(true);
-});
-
-test("Reader#u62: accepts 0xFC 7-byte form on draft-22", async () => {
-	const value = 0x12_3456_789a_bcn;
-	const bytes = new Uint8Array([0xfc, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
-	const reader = new Reader(undefined, bytes, Version.DRAFT_22);
-	expect(await reader.u62()).toBe(value);
-	expect(await reader.done()).toBe(true);
-});
-
-test("Leading-ones varint: 7-byte form round-trips on draft-18", () => {
-	// Encode 7 bytes manually: 1111110_0 (prefix bit 48 = 0) + 6 bytes payload
-	const value = 0x12_3456_789a_bcn;
-	const bytes = new Uint8Array(7);
-	bytes[0] = 0xfc; // 1111110_0
-	bytes[1] = 0x12;
-	bytes[2] = 0x34;
-	bytes[3] = 0x56;
-	bytes[4] = 0x78;
-	bytes[5] = 0x9a;
-	bytes[6] = 0xbc;
 	const [decoded, remain] = Varint.decodeLeadingOnes(bytes);
 	expect(decoded).toBe(value);
 	expect(remain.length).toBe(0);
+	// The prefix alone is not rejected as reserved: it needs more bytes.
+	expect(() => Varint.decodeLeadingOnes(bytes.subarray(0, 1))).toThrow(/buffer too short/);
+	for (const version of [Version.DRAFT_18, Version.DRAFT_22]) {
+		const reader = new Reader(undefined, bytes, version);
+		expect(await reader.u62()).toBe(value);
+		expect(await reader.done()).toBe(true);
+	}
 });
 
 test("GoAway v18: carries the Request ID", async () => {
@@ -342,145 +317,6 @@ test("TrackStatusRequest v18: round trip", async () => {
 	expect(decoded.requestId).toBe(3n);
 	expect(decoded.trackNamespace).toBe("live" as Path.Valid);
 	expect(decoded.trackName).toBe("data");
-});
-
-// --- Namespace encoding tests ---
-
-// Helper to encode a namespace to raw bytes
-async function encodeNamespace(namespace: Path.Valid): Promise<Uint8Array> {
-	const { stream, written } = createTestWritableStream();
-	const writer = new Writer(stream, Version.DRAFT_18);
-	await Namespace.encode(writer, namespace);
-	writer.close();
-	await writer.closed;
-	return concatChunks(written);
-}
-
-// Helper to decode a namespace from raw bytes
-async function decodeNamespace(bytes: Uint8Array): Promise<Path.Valid> {
-	const reader = new Reader(undefined, bytes, Version.DRAFT_18);
-	return await Namespace.decode(reader);
-}
-
-// Helper to encode raw IETF namespace tuple fields
-async function encodeNamespaceTuple(parts: string[]): Promise<Uint8Array> {
-	const { stream, written } = createTestWritableStream();
-	const writer = new Writer(stream, Version.DRAFT_18);
-	await writer.u53(parts.length);
-	for (const part of parts) await writer.string(part);
-	writer.close();
-	await writer.closed;
-	return concatChunks(written);
-}
-
-test("Namespace: empty encodes as zero-length tuple", async () => {
-	const bytes = await encodeNamespace(Path.empty());
-
-	// Should be a single byte: varint 0 (zero parts)
-	expect(bytes).toEqual(new Uint8Array([0x00]));
-});
-
-test("Namespace: empty round trip", async () => {
-	const encoded = await encodeNamespace(Path.empty());
-	const decoded = await decodeNamespace(encoded);
-
-	expect(decoded).toBe("" as Path.Valid);
-});
-
-test("Namespace: single part round trip", async () => {
-	const encoded = await encodeNamespace(Path.from("test"));
-	const decoded = await decodeNamespace(encoded);
-
-	expect(decoded).toBe("test" as Path.Valid);
-});
-
-test("Namespace: single part encodes as one-length tuple", async () => {
-	const bytes = await encodeNamespace(Path.from("test"));
-
-	// varint 1 (one part), then length-prefixed "test"
-	expect(bytes[0]).toBe(0x01);
-});
-
-test("Namespace: multi-part round trip", async () => {
-	const encoded = await encodeNamespace(Path.from("conference/room/123"));
-	const decoded = await decodeNamespace(encoded);
-
-	expect(decoded).toBe("conference/room/123" as Path.Valid);
-});
-
-test("Namespace: multi-part encodes correct count", async () => {
-	const bytes = await encodeNamespace(Path.from("a/b/c"));
-
-	// First byte should be varint 3 (three parts)
-	expect(bytes[0]).toBe(0x03);
-});
-
-test("Namespace: slash in tuple part is escaped", async () => {
-	const tuple = await encodeNamespaceTuple(["foo/bar", "baz"]);
-	const decoded = await decodeNamespace(tuple);
-
-	expect(decoded).toBe("foo\\/bar/baz" as Path.Valid);
-	expect(await encodeNamespace(decoded)).toEqual(tuple);
-});
-
-test("Namespace: literal backslash round trips", async () => {
-	const tuple = await encodeNamespaceTuple(["foo\\bar/baz", "qux"]);
-	const decoded = await decodeNamespace(tuple);
-
-	expect(decoded).toBe("foo\\\\bar\\/baz/qux" as Path.Valid);
-	expect(await encodeNamespace(decoded)).toEqual(tuple);
-});
-
-test("Namespace: slashes at field boundaries", async () => {
-	// A slash anywhere in a field escapes to content of one segment, never an empty one.
-	for (const fields of [
-		["/foo", "/bar"],
-		["/foo", "b/ar", "/baz"],
-	]) {
-		const tuple = await encodeNamespaceTuple(fields);
-		const decoded = await decodeNamespace(tuple);
-		expect(Path.parts(decoded).map(Path.unescape)).toEqual(fields);
-		expect(await encodeNamespace(decoded)).toEqual(tuple);
-	}
-	expect(await decodeNamespace(await encodeNamespaceTuple(["/a/b", "c"]))).toBe("\\/a\\/b/c" as Path.Valid);
-
-	// TEMPORARY MIGRATION, delete at the next version cut and move these up: a field ending in a
-	// slash, or holding `//`, spells a bare slash beside an escaped one, which the previous release
-	// would trim or collapse into another path, so it is refused until it is gone.
-	for (const fields of [["/foo", "bar/", "/baz/"], ["foo/", "bar"], ["/"], ["a//"], ["//", "/"]]) {
-		await expect(decodeNamespace(await encodeNamespaceTuple(fields))).rejects.toThrow();
-	}
-
-	// A namespace of 32 fields stays 32 segments however many of them hold a slash.
-	const fields = Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}/${i}`);
-	const tuple = await encodeNamespaceTuple(fields);
-	const decoded = await decodeNamespace(tuple);
-	expect(Path.parts(decoded)).toHaveLength(Path.MAX_PARTS);
-	expect(await encodeNamespace(decoded)).toEqual(tuple);
-});
-
-test("Namespace: Subscribe with empty namespace round trip", async () => {
-	const msg = new Subscribe.Subscribe({
-		requestId: 1n,
-		trackNamespace: Path.empty(),
-		trackName: "video",
-		subscriberPriority: 128,
-	});
-
-	const encoded = await encodeVersioned(msg, Version.DRAFT_18);
-	const decoded = await decodeVersioned(encoded, Subscribe.Subscribe.decode, Version.DRAFT_18);
-
-	expect(decoded.trackNamespace).toBe("" as Path.Valid);
-	expect(decoded.trackName).toBe("video");
-});
-
-test("Namespace: PublishNamespace with empty namespace round trip", async () => {
-	const msg = new Announce.PublishNamespace({ requestId: 1n, trackNamespace: Path.empty() });
-
-	const encoded = await encodeVersioned(msg, Version.DRAFT_18);
-	const decoded = await decodeVersioned(encoded, Announce.PublishNamespace.decode, Version.DRAFT_18);
-
-	expect(decoded.trackNamespace).toBe("" as Path.Valid);
 });
 
 // --- Draft-18 message tests ---

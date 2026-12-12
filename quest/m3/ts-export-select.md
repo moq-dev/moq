@@ -34,10 +34,9 @@ Decided 2026-11-24 (maintainer, /quest-import):
   peak rate measured by the import and recorded in the catalog (a new
   `mpegts` draft field in Rust and JS, and a later video peak above it fails
   the export); requiring `--mux-rate` with every selection; padding to the
-  source's rate, which spends the saving on null packets. This revisits
-  [the export pacing quest](/quest/m3/ts-export-pace.md)'s rejection of an
-  unpadded default tied to a selection, which rested on `enabled` toggles
-  flipping the rate mid-stream. A command-line selection can't.
+  source's rate, which spends the saving on null packets. A command-line
+  selection stays fixed, so it avoids the rate changes that tying padding
+  to `enabled` toggles would cause.
 - ✅ The selection is a filter applied to every catalog update, so the PMT
   follows catalog changes as the unselected export does: a new matching track
   joins, a departed one leaves (rejected: resolving it once at start and
@@ -56,10 +55,6 @@ but don't wait on it to land.
 
 Public API: moq-mux's TS export gains a track selection, and `moq export ts`
 gains `--track`. Wire: none.
-
-## Required
-
-- [The TS export releases its multiplex on its PCR](/quest/m3/ts-export-pace.md) - makes `--mux-rate 0` mean unpadded, and edits the same rate and schedule code
 
 ## Closes
 

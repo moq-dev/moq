@@ -36,6 +36,16 @@
 //! With the `macros` feature, `#[kio::machine]` writes a `poll_*` state machine from
 //! straight-line code with explicit waits, and `#[kio::wrapper]` generates the `async
 //! fn` that awaits a `poll_*` method.
+//!
+//! # Lock order
+//!
+//! Debug builds check lock order when `KIO_LOCK_ORDER=1` is in the environment. Each
+//! [`Lock`] and each channel behind a [`Producer`], [`Consumer`], or [`Shared`] has a class,
+//! the type it guards and where it was made (the call to `new` or `default`), and taking a lock while
+//! holding another records that order between their classes. Once one thread takes classes
+//! in an order another took them the other way, the process exits with both backtraces,
+//! whether or not the two ever collided; nesting two locks of one class counts too.
+//! Release builds compile none of it.
 
 #![warn(missing_docs)]
 // Verus's attribute syntax puts macro attributes on statements in `log`'s proof. Only
@@ -54,6 +64,7 @@ use std::{
 
 mod channel;
 mod lock;
+mod order;
 mod waiter;
 
 pub mod clock;

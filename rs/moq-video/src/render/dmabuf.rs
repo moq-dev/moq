@@ -306,7 +306,6 @@ unsafe fn adopt_plane(
 /// would produce, with pixels it chose itself.
 #[cfg(all(test, feature = "vaapi"))]
 pub(super) mod fixture {
-	use std::sync::Arc;
 
 	use super::*;
 	use crate::frame::DmaBufLayout;
@@ -421,7 +420,7 @@ pub(super) mod fixture {
 	/// offsets and pitches. A `vaCreateImage` upload rather than a derived one,
 	/// so the driver writes the pixels into whatever layout the surface has.
 	fn upload(
-		display: &Arc<kodecs_vaapi::Display>,
+		display: &kodecs_vaapi::Display,
 		surface: &mut kodecs_vaapi::Surface<()>,
 		format: DrmFormat,
 		size: Size,

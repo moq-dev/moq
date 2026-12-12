@@ -39,7 +39,7 @@ Most important, in this order:
 
 `unsafe` is rare and worth reading closely where it appears: `rs/kuic`, `rs/moq-net/src/model`, `rs/moq-net/src/util/cell.rs`, `rs/moq-net/src/transport.rs`, and `rs/moq-relay/src/uring.rs`.
 
-Out of scope: `js/` and the other language bindings (`py/`, `swift/`, `kt/`, `go/`, `dart/`, `cpp/`, `rs/moq-ffi`, `rs/libmoq`), capture and encode crates that read local devices (`moq-video`, `moq-audio`, `moq-transcode`, `moq-gst`, `moq-boy`), `demo/`, `bench/`, `test/`, `infra/`, `doc/`, `drafts/`, and CI configuration. A flaw that lies wholly inside a dependency (quinn, rustls, aws-lc, tokio, hyper) belongs upstream unless our use of it makes it reachable.
+Out of scope: `js/` and the other language bindings (`py/`, `swift/`, `kt/`, `go/`, `cpp/`, `rs/moq-ffi`, `rs/libmoq`), capture and encode crates that read local devices (`moq-video`, `moq-audio`, `moq-transcode`, `moq-gst`, `moq-boy`), `demo/`, `bench/`, `test/`, `infra/`, `doc/`, `drafts/`, and CI configuration. A flaw that lies wholly inside a dependency (quinn, rustls, aws-lc, tokio, hyper) belongs upstream unless our use of it makes it reachable.
 
 ## How to exercise it
 
@@ -48,7 +48,7 @@ The image is offline, with every crate fetched and `CARGO_NET_OFFLINE` set. The 
 - **Tests**: `cargo nextest run -p path+file:///src/rs/moq-net` (or any in-scope crate; the path spec is needed because the lockfile also has published copies of some crates). Use nextest as CI does: some tests install process-global state and fail under plain `cargo test`. The io\_uring backend's tests in the relay and `moq-uring` skip on a kernel without io\_uring support. Unit tests use the deterministic clock in `kio::clock` rather than wall time, so they are fast and reproducible.
 - **A relay to attack**: `./target/debug/moq-relay demo/relay/localhost.toml` listens on UDP and TCP `[::]:4443` with a self-signed certificate and anonymous access to every path. The binary is built with io\_uring support; pass `--runtime-io-uring` to serve QUIC from the io\_uring workers in `rs/moq-uring` and `rs/moq-relay/src/uring.rs` instead of tokio. For authorization testing, grant a narrow anonymous pattern with `[auth] public_subscribe` / `public_publish`, or run the reference auth server (`moq auth generate`, `moq auth sign`, `moq auth serve`, then `[auth] url`; see `doc/bin/cli.md`) and try to escape a signed token's root and patterns. `doc/bin/relay/` documents the config, auth, cluster, and HTTP endpoints.
 - **A client**: `./target/debug/moq --help` publishes, subscribes, fetches, and lists announcements against a relay. `curl http://localhost:4443/announced/` and `curl http://localhost:4443/fetch/<broadcast>/<track>` hit the HTTP endpoints.
-- **Fuzz harnesses**: `rs/moq-net/fuzz` and `rs/kuic/fuzz` hold cargo-fuzz targets for the wire codecs and the QUIC state machine. cargo-fuzz and a nightly toolchain are not in the image, but the targets show the parser entry points.
+- **Fuzz harnesses**: `fuzz/` holds the cargo-fuzz targets (shims in `fuzz/fuzz_targets/<crate>/`, bodies in each crate's `fuzz` module), such as the wire codecs and the QUIC state machine. cargo-fuzz and a nightly toolchain are not in the image, but the targets show the parser entry points.
 
 ## How you rate severity
 

@@ -20,10 +20,24 @@ use crate::{
 /// its parent, say) without the two keeping each other alive forever.
 ///
 /// [`upgrade`](Self::upgrade) it back to a [`Producer`] while the channel is still live.
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::Weak<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::Weak<std::rc::Rc<()>>>();
+/// ```
 pub struct Weak<T> {
 	pub(crate) state: sync::Weak<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
+
+crate::channel::handle_traits!(Weak { state, counts });
 
 impl<T> Weak<T> {
 	/// A handle that never upgrades, mirroring [`std::sync::Weak::new`].
@@ -92,11 +106,25 @@ impl<T> std::fmt::Debug for Weak<T> {
 ///
 /// It does keep the state *allocated*, which is what lets it read a closed channel's final
 /// value. Reach for [`Weak`] instead when the handle is stored inside that same state.
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::ProducerPassive<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::ProducerPassive<std::rc::Rc<()>>>();
+/// ```
 #[derive(Debug)]
 pub struct ProducerPassive<T> {
 	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
+
+crate::channel::handle_traits!(ProducerPassive { state, counts });
 
 impl<T> ProducerPassive<T> {
 	/// Upgrade to a [`Producer`], returning `None` if the channel is already closed.
@@ -201,11 +229,25 @@ impl<T> Clone for ProducerPassive<T> {
 /// It never keeps the channel open and is never demand. Like [`ProducerPassive`] it keeps
 /// the state allocated, but it can only mint more [`Consumer`]s, so a read-only handle can
 /// never grow write access.
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::ConsumerPassive<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::ConsumerPassive<std::rc::Rc<()>>>();
+/// ```
 #[derive(Debug)]
 pub struct ConsumerPassive<T> {
 	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
+
+crate::channel::handle_traits!(ConsumerPassive { state, counts });
 
 impl<T> ConsumerPassive<T> {
 	/// Create a consumer that can read the final value even after the channel closes.

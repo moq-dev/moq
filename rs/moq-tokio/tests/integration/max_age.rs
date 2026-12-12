@@ -147,7 +147,7 @@ async fn max_age_relay_rust() {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test max-age in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn max_age_relay_javascript() {
 	for version in [
 		"moq-lite-07",

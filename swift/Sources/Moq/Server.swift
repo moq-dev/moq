@@ -14,6 +14,8 @@ public final class Server: Sendable {
     ///   - tls: The served identity: PEM `cert`/`key` files, or hostnames to `generate`
     ///     a self-signed certificate for (clients then pin `certFingerprints` or skip verification).
     ///   - quic: QUIC tuning, such as each peer's inbound stream cap.
+    ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
+    ///     advertised in SETUP ahead of this package's.
     ///   - publish: The origin whose broadcasts are served to incoming sessions.
     ///   - consume: The origin that receives broadcasts published by incoming sessions.
     /// - Throws: `MoqError.Config` for a value the native side cannot use.
@@ -22,6 +24,7 @@ public final class Server: Sendable {
         versions: [String] = [],
         tls: ServerTls = ServerTls(),
         quic: QuicConfig = QuicConfig(),
+        implementation: String? = nil,
         publish: OriginProducer? = nil,
         consume: OriginProducer? = nil
     ) throws {
@@ -32,7 +35,7 @@ public final class Server: Sendable {
                 versions: versions,
                 tls: tls,
                 quic: quic,
-                implementation: implementation,
+                implementation: implementationTokens(implementation),
                 publish: publish?.ffi,
                 consume: consume?.ffi
             ))

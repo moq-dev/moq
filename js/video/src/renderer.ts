@@ -166,7 +166,7 @@ export class Renderer {
 			surface = new Gpu(context, current);
 			this.#surface.set(surface);
 
-			const lost = await effect.race(current.lost);
+			const lost = await effect.race([current.lost]);
 			if (!lost) return;
 
 			this.#surface.set(undefined);

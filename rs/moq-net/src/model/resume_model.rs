@@ -699,7 +699,7 @@ impl Model {
 		let mut filled = false;
 		for identity in 0..IDENTITIES {
 			for slot in 0..SLOTS {
-				while let Some(Poll::Ready(Ok(fill))) = self.identities[identity].routes[slot]
+				while let Some(Poll::Ready(Ok(Some(fill)))) = self.identities[identity].routes[slot]
 					.as_ref()
 					.map(|copy| copy.fills.poll_requested_fill(&kio::Waiter::noop()))
 				{

@@ -78,6 +78,15 @@ pub enum Error {
 	/// carry.
 	#[error("{0}")]
 	Malformed(String),
+
+	/// A video frame resolved to a negative presentation timestamp.
+	#[error("negative FLV video presentation timestamp: dts={dts_ms}ms composition_time={composition_time_ms}ms")]
+	NegativePts {
+		/// The FLV tag decode timestamp in milliseconds.
+		dts_ms: u64,
+		/// The signed FLV composition-time offset in milliseconds.
+		composition_time_ms: i32,
+	},
 }
 
 #[cfg(test)]

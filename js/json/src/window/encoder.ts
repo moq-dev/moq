@@ -1,3 +1,4 @@
+import { Errors as NetError } from "@moq/net";
 import { MAX_FRAME_BYTES, TAIL_BYTES, tailCharge } from "../limits.ts";
 import { stringify } from "../parse.ts";
 import type { Span } from "./decoder.ts";
@@ -230,7 +231,7 @@ export class Encoder<T> {
 		const text = `{"offset":${offset}${checkpoint},"records":[${window.join(",")}]}`;
 		const payload = new TextEncoder().encode(text);
 		if (payload.length > MAX_FRAME_BYTES) {
-			throw new Error("window header exceeds the group cache limit");
+			throw new NetError.FrameTooLarge();
 		}
 
 		this.#groupCharge = tailCharge(payload.length);

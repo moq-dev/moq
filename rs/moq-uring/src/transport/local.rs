@@ -148,6 +148,10 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 		self.0.poll_acked(waiter, offset)
 	}
 
+	fn unsent(&self, offset: &Self::Offset) -> u64 {
+		self.0.unsent(offset)
+	}
+
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
 		self.0.poll_write(waiter, buf)
 	}

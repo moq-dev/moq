@@ -20,8 +20,8 @@ default:
 # Build moq-ffi (maturin cdylib + bindings) and install the pure-python moq-rs
 # wrapper, both editable into the workspace venv. `--no-deps` on the wrapper
 # keeps uv from fetching moq-ffi off PyPI; maturin just installed it locally.
-# The build shares target/ffi-testing with dart because both enable the same
-# `testing,openh264` features, while keeping that cdylib separate from the
+# The build uses target/ffi-testing for its `testing,openh264` features,
+# keeping that cdylib separate from the
 # default build the other bindings read from target/debug. Maturin's own
 # `cargo run --bin uniffi-bindgen --features cli`, from the workspace root,
 # misses mbx, so the same selection builds first, where mbx caches it, and
@@ -65,6 +65,11 @@ samples:
 test:
     uv sync --locked --no-install-workspace
     just _develop {{ test_features }}
+    just pytest
+
+# Run the unit tests on the editable build `check` or `test` installed. sh/dispatch.sh runs
+# this right after `check`, which already built and installed `test`'s features.
+pytest:
     bash ../sh/local.sh uv run --no-sync pytest moq-rs/tests/ moq-ffi/tests/
 
 # Local dev build: editable install of moq-ffi (with the cdylib + uniffi

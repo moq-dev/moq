@@ -33,8 +33,9 @@ impl From<std::io::Error> for Error {
 	}
 }
 
-impl From<anyhow::Error> for Error {
-	fn from(err: anyhow::Error) -> Self {
+impl Error {
+	/// A session failure, from the internal error that describes it.
+	pub(crate) fn session(err: anyhow::Error) -> Self {
 		Error::Session(err.to_string())
 	}
 }

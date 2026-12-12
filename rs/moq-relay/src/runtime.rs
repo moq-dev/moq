@@ -129,7 +129,7 @@ impl Config {
 		let mut config = match self.workers {
 			Workers::Shared => return None,
 			Workers::Auto => moq_tokio::worker::Config::auto(),
-			Workers::Count(count) => moq_tokio::worker::Config::new(count.get()),
+			Workers::Count(count) => moq_tokio::worker::Config::new(count),
 		};
 		config.pin = self.pin;
 		Some(config)

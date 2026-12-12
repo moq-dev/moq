@@ -9,6 +9,7 @@ import { backend } from "./ambient.ts";
 import { type Wall, wallOf } from "./types.ts";
 
 export type { Installed } from "./ambient.ts";
+export { Clock } from "./captured.ts";
 export {
 	Elapsed,
 	Interval,

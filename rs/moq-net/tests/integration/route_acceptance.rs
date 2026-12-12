@@ -410,12 +410,16 @@ async fn a_vanished_relay_is_noticed_a_keep_alive_apart() {
 		);
 	}
 	// Pinned: each move is onto a route through the dead `X`, in milliseconds after `X`
-	// vanished.
+	// vanished. Within one instant a relay may show the first equal alternative to land
+	// and then a better-ranked one, in whichever order the scheduler delivers them, so
+	// moves in one instant count once.
 	let moves = |seen: &[Seen]| -> Vec<u128> {
-		(seen.iter())
+		let mut moves: Vec<u128> = (seen.iter())
 			.filter(|seen| seen.available && !withdrawn(seen))
 			.map(|seen| seen.at.as_millis())
-			.collect()
+			.collect();
+		moves.dedup();
+		moves
 	};
 	assert_eq!(moves(&seen[0]), [0, 1_500], "R1: {:?}", seen[0]);
 	assert_eq!(moves(&seen[1]), [1_500], "R2: {:?}", seen[1]);
@@ -487,10 +491,9 @@ async fn a_dispute_wheel_settles() {
 /// either within the debounce or long after: every relay ends back on the primary, at the
 /// cost it had before.
 ///
-/// `B` and `C` move onto the backup as soon as the cut's news arrives, staying available,
-/// and back as soon as the primary returns. `A` is left with the backup through `B`, which
-/// routed through `A` and so offered it nothing until it moved: `A` shows the claim
-/// unavailable until then, here in the same instant.
+/// `B` stays available through its direct backup. `A` and `C` may briefly lose their
+/// route while `B`'s backup advertisement is on its way. All three settle on the
+/// backup in the same simulated instant as the cut.
 #[kio::test]
 async fn a_primary_that_fails_and_returns_takes_every_relay_back() {
 	for back in [DEBOUNCE / 2, HOLD + DEBOUNCE] {
@@ -524,41 +527,29 @@ async fn a_primary_that_fails_and_returns_takes_every_relay_back() {
 		let _p_a = join(version, &p, &a, primary()).await;
 		quiesce().await;
 		let seen: Vec<Vec<Seen>> = watched.iter_mut().map(|watch| watch.seen(start)).collect();
-		for ((name, cost), seen) in [("A", 1), ("B", 2), ("C", 2)].into_iter().zip(&seen) {
+		for ((name, primary, backup), seen) in [("A", 1, 5), ("B", 2, 4), ("C", 2, 5)].into_iter().zip(&seen) {
+			let settled = seen.iter().take_while(|event| event.at.is_zero()).last();
+			assert!(
+				settled.is_some_and(|event| event.available && event.cost == backup),
+				"{name} after {back:?}: onto the backup at once: {seen:?}"
+			);
+			assert!(
+				seen.iter()
+					.all(|event| !withdrawn(event) && (event.available || (name != "B" && event.at.is_zero()))),
+				"{name} after {back:?}: stays shown and available after convergence: {seen:?}"
+			);
+			assert!(
+				seen.iter()
+					.filter(|event| !event.at.is_zero() && event.at < back)
+					.all(|event| event.cost == backup),
+				"{name} after {back:?}: on the backup until the primary returns: {seen:?}"
+			);
 			let last = seen.last().expect("moved");
 			assert!(
-				last.available && !withdrawn(last) && last.cost == cost,
+				last.available && last.cost == primary && last.at >= back,
 				"{name} after {back:?}: back on the primary: {seen:?}"
 			);
 		}
-		for ((name, backup), seen) in [("B", 4), ("C", 5)].into_iter().zip(&seen[1..]) {
-			assert!(
-				seen.iter().all(|seen| seen.available && !withdrawn(seen)),
-				"{name} after {back:?}: {seen:?}"
-			);
-			assert!(
-				seen[0].cost == backup && seen[0].at < DEBOUNCE / 2,
-				"{name} after {back:?}: onto the backup at once: {seen:?}"
-			);
-			let returned = seen.iter().position(|seen| seen.cost == 2).expect("returned");
-			assert!(
-				seen[returned].at >= back,
-				"{name} after {back:?}: not back before the primary: {seen:?}"
-			);
-		}
-		assert!(
-			seen[0]
-				.iter()
-				.all(|seen| !withdrawn(seen) && (seen.available || seen.at.is_zero())),
-			"A after {back:?}: {:?}",
-			seen[0]
-		);
-		let backup = seen[0].iter().find(|seen| seen.available).expect("moved");
-		assert!(
-			backup.cost == 5 && backup.at.is_zero(),
-			"A after {back:?}: onto the backup at once: {:?}",
-			seen[0]
-		);
 	}
 }
 

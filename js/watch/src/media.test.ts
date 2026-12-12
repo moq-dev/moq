@@ -2,10 +2,10 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
-import { Effect, Once, Signal } from "@moq/signals";
-import { nextMedia, subscribeMedia } from "./media.ts";
-
-const flush = () => yieldNow();
+import { Derived, Effect, Once, Signal } from "@moq/signals";
+import { hooks } from "../../net/src/internal.ts";
+import { mediaOrder, nextMedia, subscribeMedia } from "./media.ts";
+import { waitFor } from "./wait-for.test-util.ts";
 
 test("media joins live at its min delay, retunes only the join's max, and updates its priority", async () => {
 	let initial: Moq.Track.Subscription | undefined;
@@ -41,20 +41,62 @@ test("media joins live at its min delay, retunes only the join's max, and update
 	expect(initial).toEqual({ ranges: live(250) });
 
 	delay.set({ min: Duration.millis(100), max: Duration.millis(500) });
-	await flush();
+	await waitFor(current, (value) => value?.ranges?.[0]?.start !== undefined && updates.length > 0);
 	expect(updates.at(-1)).toEqual({ ranges: live(500) });
 
 	// A new min moves no join: the range resolves once, and placing it anew would skip media
 	// buffered behind the new start.
 	delay.set({ min: Duration.millis(300), max: Duration.millis(500) });
-	await flush();
+	// Changing only the minimum should leave the last subscription update unchanged.
+	await yieldNow();
 	expect(updates.at(-1)).toEqual({ ranges: live(500) });
 
 	priority.set(-3);
-	await flush();
+	await waitFor(current, (value) => value?.ranges?.[0]?.priority === -3);
 	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
 
 	effect.close();
+});
+
+test("media asks its group order on the request and carries a change of it in an update", async () => {
+	let initial: Moq.Track.Subscription | undefined;
+	const current = new Signal<Moq.Track.Subscription | undefined>(undefined);
+	const subscriber = {
+		close: () => undefined,
+		subscription: current,
+		update: (subscription: Moq.Track.Subscription) => current.set(subscription),
+	} as unknown as Moq.Track.Subscriber;
+	const broadcast = {
+		closed: new Once<Error | null>(),
+		track: () => ({
+			subscribe: (subscription: Moq.Track.Subscription) => {
+				initial = subscription;
+				current.set(subscription);
+				return subscriber;
+			},
+		}),
+	} as unknown as Moq.Broadcast.Consumer;
+	const delay = new Signal<Container.Delay>({ min: Duration.millis(100), max: Duration.millis(250) });
+	const buffered = new Signal(true);
+	const effect = new Effect();
+	try {
+		subscribeMedia(effect, {
+			broadcast,
+			track: "media",
+			priority: 1,
+			delay,
+			order: new Derived([buffered], mediaOrder),
+		});
+		const start = { live: { min: Duration.millis(100), max: Duration.millis(250) } };
+		expect(initial).toEqual({ ranges: [{ start, priority: 1, order: "ascending" }] });
+
+		// Going live keeps the join where it started and only turns the order newest first.
+		buffered.set(false);
+		await waitFor(current, (value) => value?.ranges?.[0]?.order === "descending");
+		expect(current.peek()).toEqual({ ranges: [{ start, priority: 1, order: "descending" }] });
+	} finally {
+		effect.close();
+	}
 });
 
 for (const end of [
@@ -65,11 +107,11 @@ for (const end of [
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
-		const track = new Moq.Track.Producer("test");
+		const track = new Moq.Track.Producer("test", {});
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
-			track.abort(end);
+			hooks.abortTrack(track, end);
 			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {
@@ -80,7 +122,7 @@ for (const end of [
 
 // Only the publisher's clean finish says the media ended; its owner closing the reader does not.
 test("media reads a clean finish, but not its own close, as the end", async () => {
-	const track = new Moq.Track.Producer("test");
+	const track = new Moq.Track.Producer("test", {});
 	const finished = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 	const owner = new AbortController();
 	const closed = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });

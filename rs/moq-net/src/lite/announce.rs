@@ -336,7 +336,7 @@ pub(crate) fn request_fits<'a>(set: impl Iterator<Item = &'a Path>, version: Ver
 
 /// The Adds of one ANNOUNCE_REQUEST, counted as they arrive, so checking that they still
 /// fit costs only the latest.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RequestSize {
 	version: Version,
 	count: usize,
@@ -357,6 +357,13 @@ impl RequestSize {
 	pub fn add(&mut self, prefix: &Path) {
 		self.count += 1;
 		self.bytes = self.bytes.saturating_add(add_size(prefix, self.version));
+	}
+
+	/// Stop counting an Add of `prefix`, counted before.
+	#[cfg(feature = "async")]
+	pub fn remove(&mut self, prefix: &Path) {
+		self.count -= 1;
+		self.bytes -= add_size(prefix, self.version);
 	}
 
 	/// Whether the Adds counted fit one message.
@@ -948,64 +955,4 @@ impl<'a> Message<'a> for AnnounceOk {
 }
 
 #[cfg(all(test, feature = "async"))]
-mod chain_tests {
-	use super::*;
-
-	/// A claim's chain names at most 31 relays: one more would be the Relay of a node that
-	/// does not take the claim, so the codec refuses it in both directions.
-	#[test]
-	fn a_claim_chain_at_the_hop_limit_is_refused() {
-		let form = Version::Lite07.into();
-		let claim = |relays: u64| Claim {
-			item: route::node::Attr { epoch: 0, above: 0 },
-			cost: 0,
-			priority: i8::MAX,
-			draining: false,
-			unavailable: false,
-			chain: (1..=relays).collect(),
-			marked: false,
-		};
-		let encode = |relays: u64| {
-			let mut buf = Vec::new();
-			encode_claim(&mut Encoder::new(&mut buf, form), &claim(relays)).map(|()| buf)
-		};
-		let longest = route::MAX_HOPS as u64 - 1;
-
-		let buf = encode(longest).expect("the longest chain");
-		let decoded = decode_claim(&mut Decoder::new(&buf, form), 0).expect("the longest chain");
-		assert_eq!(decoded.chain.len() as u64, longest);
-		assert!(encode(longest + 1).is_err());
-
-		// One relay more, as only a peer outside the rule sends: every field is one byte.
-		let mut buf = vec![0, 0, 0, 0, route::MAX_HOPS as u8];
-		buf.extend(1..=route::MAX_HOPS as u8);
-		let refused = decode_claim(&mut Decoder::new(&buf, form), 0);
-		assert!(matches!(refused, Err(DecodeError::TooMany)), "{refused:?}");
-	}
-
-	/// A cost above the draft's ceiling, which lite-07's varint can still carry, reads as
-	/// the ceiling, so this node never forwards it raw.
-	#[test]
-	fn a_claim_cost_saturates_at_the_ceiling() {
-		let form = Version::Lite07.into();
-		for (sent, read) in [
-			(route::MAX_COST, route::MAX_COST),
-			(route::MAX_COST + 1, route::MAX_COST),
-			(u64::MAX, route::MAX_COST),
-		] {
-			let claim = Claim {
-				item: route::node::Attr { epoch: 0, above: 0 },
-				cost: sent,
-				priority: i8::MAX,
-				draining: false,
-				unavailable: false,
-				chain: Vec::new(),
-				marked: false,
-			};
-			let mut buf = Vec::new();
-			encode_claim(&mut Encoder::new(&mut buf, form), &claim).unwrap();
-			let decoded = decode_claim(&mut Decoder::new(&buf, form), 0).unwrap();
-			assert_eq!(decoded.cost, read, "{sent}");
-		}
-	}
-}
+mod chain_tests;

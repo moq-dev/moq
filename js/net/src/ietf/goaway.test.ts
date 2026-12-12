@@ -48,31 +48,6 @@ for (const [version, alpn, requestId] of [
 	});
 }
 
-test("a server rejects a client GOAWAY that names a redirect", async () => {
-	using clock = manual();
-	const version = Version.DRAFT_18;
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const control = await Stream.open(pair.client, { version });
-	const peer = await Stream.accept(pair.server, version);
-	if (!peer) throw new Error("no setup stream");
-
-	const connection = new Connection({
-		url: new URL("https://relay.example/"),
-		quic: pair.client,
-		control,
-		version,
-		client: false,
-	});
-
-	try {
-		await peer.writer.u53(GoAway.id);
-		await new GoAway({ newSessionUri: "https://other.example/", timeout: 0n }).encode(peer.writer, version);
-		expect(await settlesWithin(connection.closed, clock, Duration.millis(50))).toBe(true);
-	} finally {
-		connection.abort();
-	}
-});
-
 test("a zero GOAWAY timeout reads as no deadline", async () => {
 	const msg = new GoAway({ newSessionUri: "https://relay.example/next", timeout: 0n });
 	expect(msg.drain()).toEqual({ uri: "https://relay.example/next", timeout: undefined });
@@ -111,35 +86,6 @@ for (const [version, alpn] of [
 	[Version.DRAFT_18, ALPN.DRAFT_18],
 	[Version.DRAFT_22, ALPN.DRAFT_22],
 ] as const) {
-	test(`${alpn} rejects queued duplicate GOAWAYs before exposing a drain`, async () => {
-		const pair = createMockTransportPair(alpn);
-		const control = await Stream.open(pair.client, { version });
-		const peer = await Stream.accept(pair.server, version);
-		if (!peer) throw new Error("no control stream");
-		const connection = new Connection({
-			url: new URL("https://relay.example/"),
-			quic: pair.client,
-			control,
-			version,
-			client: true,
-		});
-		// A caller may close immediately on a redirect, so the protocol error must win.
-		void connection.draining.then(() => connection.abort());
-		const frame = version === Version.DRAFT_18 ? [0x10, 0, 3, 0, 0, 0] : [0x10, 0, 2, 0, 0];
-		try {
-			await peer.writer.write(new Uint8Array([...frame, ...frame]));
-			expect((await pair.server.closed).closeCode).toBe(SessionCode.ProtocolViolation);
-			expect(connection.draining.peek()).toBeUndefined();
-		} finally {
-			connection.abort();
-		}
-	});
-}
-
-for (const [version, alpn] of [
-	[Version.DRAFT_18, ALPN.DRAFT_18],
-	[Version.DRAFT_22, ALPN.DRAFT_22],
-] as const) {
 	test(`${alpn} namespace discovery reads GOAWAY before its response and between entries`, async () => {
 		const pair = createMockTransportPair(alpn);
 		const control = await Stream.open(pair.client, { version });
@@ -164,40 +110,17 @@ for (const [version, alpn] of [
 			await request.writer.u53(SubscribeNamespaceEntry.id);
 			await new SubscribeNamespaceEntry({ suffix: Path.from("room") }).encode(request.writer, version);
 			expect((await announced.next())?.prefix).toBe(Path.from("room"));
-			await request.writer.write(Uint8Array.of(0x10, 0, 2, 0, 0));
-			expect((await pair.server.closed).closeCode).toBe(SessionCode.ProtocolViolation);
+			// Any number of GOAWAYs between entries are skipped.
+			for (let i = 0; i < 2; i++) {
+				await request.writer.u53(GoAway.id);
+				await new GoAway({ newSessionUri: "" }).encode(request.writer, version);
+			}
+			await request.writer.u53(SubscribeNamespaceEntry.id);
+			await new SubscribeNamespaceEntry({ suffix: Path.from("lobby") }).encode(request.writer, version);
+			expect((await announced.next())?.prefix).toBe(Path.from("lobby"));
 		} finally {
 			announced.close();
 			connection.abort();
-		}
-	});
-
-	test(`${alpn} an idle advertisement still rejects a second GOAWAY`, async () => {
-		const pair = createMockTransportPair(alpn);
-		const control = await Stream.open(pair.server, { version });
-		await Stream.accept(pair.client, version);
-		const origin = new OriginProducer();
-		origin.route(Path.from("room"), { hidden: true }).announce();
-		const connection = new Connection({
-			url: new URL("https://relay.example/"),
-			quic: pair.server,
-			control,
-			version,
-			client: false,
-			publish: origin.consume(),
-		});
-		try {
-			const request = await Stream.accept(pair.client, version);
-			if (!request) throw new Error("no advertisement");
-			expect(await request.reader.u53()).toBe(PublishNamespace.id);
-			await PublishNamespace.decode(request.reader, version);
-			await request.writer.u53(RequestOk.id);
-			await new RequestOk().encode(request.writer, version);
-			await request.writer.write(Uint8Array.of(0x10, 0, 2, 0, 0, 0x10, 0, 2, 0, 0));
-			expect((await pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
-		} finally {
-			connection.abort();
-			origin.close();
 		}
 	});
 

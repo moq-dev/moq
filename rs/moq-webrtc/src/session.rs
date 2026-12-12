@@ -59,11 +59,6 @@ pub trait MediaSink: Send {
 	/// loop has already converted the timestamp to microseconds.
 	fn on_frame(&mut self, mid: str0m::media::Mid, frame: codec::Frame) -> Result<()>;
 
-	/// Called once when the session ends other than by the peer's clean end, so the sink can
-	/// abort its tracks, the catalog included, with the real cause instead of a bare
-	/// `Error::Dropped`.
-	fn abort(&mut self, err: moq_net::Error);
-
 	/// Called once when the peer ends the session cleanly after its final media: finish
 	/// every track and return the broadcast. The finished tracks stay servable while the sink
 	/// is held.
@@ -193,18 +188,9 @@ impl Session {
 	/// Drive the media session until it fails, the peer disconnects, or an egress has sent its
 	/// broadcast's end and closed; the last two are `Ok`.
 	pub async fn run(&mut self) -> Result<()> {
-		let result = self.run_loop().await;
-		// Any end but the peer's DELETE, a disconnect or an offer that never connected
-		// included, ends the sink's tracks with its cause, so subscribers see the publisher
-		// go rather than its tracks dropped unfinished.
-		if let MediaRole::Ingest(sink) = &mut self.role {
-			let cause = match &result {
-				Ok(()) => "session closed".to_string(),
-				Err(err) => err.to_string(),
-			};
-			sink.abort(moq_net::Error::Transport(cause));
-		}
-		result
+		// Any end but the peer's DELETE, a disconnect or an offer that never connected included,
+		// leaves an ingest's tracks to drop unfinished with the session.
+		self.run_loop().await
 	}
 
 	/// Returns `Ok` only when the peer disconnects or an egress closed after its broadcast's end.
@@ -862,16 +848,6 @@ impl Bridges {
 			self.finished.push(bridge.finish()?);
 		}
 		Ok(())
-	}
-
-	/// Abort every bridge's track with `err` so subscribers see the real cause
-	/// rather than a bare `Error::Dropped`.
-	///
-	/// Aborting consumes each bridge, so the map is emptied: the session is over.
-	pub fn abort(&mut self, err: moq_net::Error) {
-		for bridge in std::mem::take(&mut self.inner).into_values() {
-			bridge.abort(err.clone());
-		}
 	}
 }
 

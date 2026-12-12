@@ -1,5 +1,4 @@
 import * as Catalog from "@moq/hang/catalog";
-import * as Util from "@moq/hang/util";
 import { base64ToBytes } from "../base64.ts";
 import { hardwareAcceleration } from "./config.ts";
 
@@ -22,7 +21,7 @@ export async function accepted(config: Catalog.VideoConfig): Promise<string | un
 
 	let description: Uint8Array | undefined;
 	if (config.description) {
-		description = Util.Hex.toBytes(config.description);
+		description = Catalog.Hex.toBytes(config.description);
 	} else if (config.container.kind === "cmaf") {
 		try {
 			const Cmaf = await import("@moq/hang/cmaf");

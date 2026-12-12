@@ -2,7 +2,7 @@
 
 ```ts
 export namespace InvalidPrefix {
-	export type Code = "wildcard" | "path";
+	export type Code = "path" | "wildcard";
 }
 
 export class InvalidPrefix extends Error {

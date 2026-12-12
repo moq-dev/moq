@@ -311,15 +311,6 @@ pub(crate) struct VideoEncoder {
 	children: crate::publish::Children,
 }
 
-impl crate::publish::Abort for Shared<VideoEncoder> {
-	fn abort(self, err: moq_net::Error) {
-		// The encoder and the bandwidth claim close with the producer.
-		if let Some(encoder) = self.take() {
-			encoder.producer.abort(err);
-		}
-	}
-}
-
 /// A delivered frame: the decoded picture, retained until its id is freed, and
 /// the packed pixels [`moq_decode_video_read`] produces from it on first use.
 ///
@@ -391,7 +382,7 @@ const HAS_SURFACE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn surface(frame: &moq_video::Frame) -> *const c_void {
 	match &frame.surface {
-		moq_video::Surface::PixelBuffer(pixels) => std::ptr::from_ref(pixels.buffer()).cast(),
+		moq_video::Surface::PixelBuffer(pixels) => pixels.buffer().as_ptr().cast_const(),
 		_ => std::ptr::null(),
 	}
 }
@@ -428,8 +419,8 @@ impl VideoEncoder {
 
 	/// Drain and finish the encoder behind handle `id`.
 	///
-	/// A drain that fails ends the track with an error instead, since a clean finish promises
-	/// the subscriber everything the publisher produced.
+	/// A drain that fails drops the track unfinished instead, so subscribers see it end with
+	/// `Dropped`, since a clean finish promises everything the publisher produced.
 	fn publish_finish(self, id: Id) -> Result<(), Error> {
 		let child = crate::publish::Child::Video(id);
 		match block_on(self.producer.finish()) {
@@ -537,8 +528,8 @@ impl Video {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
-							let broadcast = crate::consume::Rendition::resolve(broadcast, origin, &catalog).await?;
-							Ok(moq_video::decode::Consumer::new(&broadcast, &catalog, name, options).await?)
+							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
+							Ok(moq_video::decode::Consumer::from_binding(&binding, &catalog, name, options).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -714,14 +705,15 @@ pub(crate) unsafe fn encoder_config(
 /// Open a video track on a broadcast, encoding the raw frames you publish to it.
 ///
 /// The encoder is opened here, so an unsupported codec, resolution, or backend
-/// fails now rather than on the first frame. The track is named after the codec
-/// (`.avc3` / `.hev1`) and its catalog rendition is published immediately, read
-/// out of the encoder rather than guessed, so a subscriber can find the track
+/// fails now rather than on the first frame. A NULL or empty `name` names the track
+/// after the codec (`.avc3` / `.hev1`). Its catalog rendition is published immediately,
+/// read out of the encoder rather than guessed, so a subscriber can find the track
 /// before a frame is written to it.
 ///
 /// Returns a non-zero handle on success or a negative error code.
 ///
 /// # Safety
+/// - `name` must be NULL or point to `name_len` bytes of UTF-8.
 /// - `input` / `output` must point to fully populated structs.
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
 ///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
@@ -729,26 +721,25 @@ pub(crate) unsafe fn encoder_config(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_video(
 	broadcast: u32,
+	name: *const c_char,
+	name_len: usize,
 	input: *const moq_video_encoder_input,
 	output: *const moq_video_encoder_output,
 	options: *const moq_video_encode_options,
 ) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
-		let encode = unsafe { Encode::parse(input, output, options)? };
+		let name = unsafe { ffi::parse_str_optional(name, name_len)? }.map(str::to_string);
+		let mut encode = unsafe { Encode::parse(input, output, options)? };
+		encode.options.track = name;
 
-		// Everything the producer needs from the global state, taken out of it: bringing up a
-		// hardware encoder is slow enough that every other call would wait behind it.
-		let (encode, producer, catalog, children) = {
+		// The encoder opens with the global lock released: bringing up a hardware encoder is slow
+		// enough that every other call would wait behind it. The broadcast is looked up first so a
+		// stale handle opens nothing.
+		let encode = {
 			let mut state = State::lock();
-			let encode = encode.resolve(&mut state)?;
-			let target = state.publish.target(broadcast)?;
-			(
-				encode,
-				target.producer.clone(),
-				target.catalog.clone(),
-				target.children.clone(),
-			)
+			state.publish.target(broadcast)?;
+			encode.resolve(&mut state)?
 		};
 		let Encode {
 			format,
@@ -757,8 +748,17 @@ pub unsafe extern "C" fn moq_encode_video(
 			reserved,
 			..
 		} = encode;
-		let encoder = block_on(moq_video::encode::Producer::new(&producer, catalog, options))?;
-		State::lock().video.insert(&children, encoder, format, size, reserved)
+		let opened = block_on(moq_video::encode::Opened::new(options))?;
+
+		// Published and registered under one lock, so a racing close either finds the track among
+		// the broadcast's children or comes first and leaves no track to publish on. A broadcast
+		// gone by now drops the encoder after the guard, unlocked; a publish that fails closes it
+		// under the lock.
+		let mut state = State::lock();
+		let State { publish, video, .. } = &mut *state;
+		let target = publish.target(broadcast)?;
+		let encoder = opened.publish(target.producer, target.catalog.clone())?;
+		video.insert(target.children, encoder, format, size, reserved)
 	})
 }
 
@@ -786,11 +786,13 @@ pub unsafe extern "C" fn moq_track_request_encode_video(
 		let request = ffi::parse_id(request)?;
 		let encode = unsafe { Encode::parse(input, output, options)? };
 
-		// Out of the global state, as moq_encode_video opens its encoder.
-		let (encode, requested) = {
+		// Opened with the global lock released, as moq_encode_video does, and before the request is
+		// taken, so a racing close finds it still pending. A request that can't be served is
+		// refused first, so it opens nothing.
+		let encode = {
 			let mut state = State::lock();
-			let encode = encode.resolve(&mut state)?;
-			(encode, state.publish.track_request_take(request)?)
+			state.publish.track_request_check(request)?;
+			encode.resolve(&mut state)?
 		};
 		let Encode {
 			format,
@@ -799,13 +801,25 @@ pub unsafe extern "C" fn moq_track_request_encode_video(
 			reserved,
 			..
 		} = encode;
+		let opened = block_on(moq_video::encode::Opened::new(options));
+
+		// Taken, accepted, and registered under one lock: a close that came first rejects the
+		// request as `Unroutable`, and one that comes after finds the track among its children.
+		let mut state = State::lock();
 		let crate::publish::Requested {
 			request,
 			catalog,
 			children,
-		} = requested;
-		let encoder = block_on(moq_video::encode::Producer::requested(request, catalog, options))?;
-		State::lock().video.insert(&children, encoder, format, size, reserved)
+		} = state.publish.track_request_take(request)?;
+		let encoder = match opened {
+			Ok(opened) => opened.requested(request, catalog)?,
+			Err(err) => {
+				// A configuration this machine can't encode won't be served.
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				return Err(err.into());
+			}
+		};
+		state.video.insert(&children, encoder, format, size, reserved)
 	})
 }
 

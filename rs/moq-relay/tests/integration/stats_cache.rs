@@ -27,8 +27,8 @@ const WARMUP: usize = 5;
 /// it opens a new session and subscribes, then closes the old one.
 async fn peak(version: moq_net::Version) -> u64 {
 	let mut cache = moq_relay::cache::Config::default();
-	cache.capacity = Some(CAPACITY.to_string());
-	cache.headroom = Some("0".to_string());
+	cache.capacity = Some(CAPACITY.into());
+	cache.headroom = Some(moq_relay::Size::NONE);
 	let cache = cache.init().expect("cache");
 	let pool = cache.pool.clone();
 	let mut stats = moq_relay::stats::Config::default();

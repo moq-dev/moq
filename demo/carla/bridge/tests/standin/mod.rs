@@ -2,16 +2,38 @@
 //! bridge exactly the way the plugin will from Unreal's RHI thread.
 //!
 //! Each camera owns a private render target, like a scene capture's, and a
-//! ring of exportable slots. A frame clears the render target to a known
-//! color (the "render"), copies it on the GPU into an acquired slot, moves the
-//! slot to `GENERAL`, and signals the slot's timeline with the value the bridge
-//! handed out. No pixel ever passes through host memory.
+//! ring of exportable slots. A frame reacquires a reused slot from
+//! `VK_QUEUE_FAMILY_EXTERNAL` once its previous use is done, clears the render
+//! target to a known color (the "render"), copies it on the GPU into the slot,
+//! moves the slot to `GENERAL`, releases it to `VK_QUEUE_FAMILY_EXTERNAL`, and
+//! signals the slot's timeline with the value the bridge handed out. No pixel
+//! ever passes through host memory.
 
 use std::ffi::CStr;
 use std::os::fd::{FromRawFd, OwnedFd};
 
 use ash::vk;
-use carla_bridge::{Bridge, Device, Format, Size, Source};
+use carla_bridge::{Bridge, Device, Format, Previous, Size, Source};
+
+const RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+	aspect_mask: vk::ImageAspectFlags::COLOR,
+	base_mip_level: 0,
+	level_count: 1,
+	base_array_layer: 0,
+	layer_count: 1,
+};
+
+/// A whole-image ownership transfer in `GENERAL`, as the bridge's encoders
+/// expect on the other side.
+fn ownership(image: vk::Image, from: u32, to: u32) -> vk::ImageMemoryBarrier<'static> {
+	vk::ImageMemoryBarrier::default()
+		.old_layout(vk::ImageLayout::GENERAL)
+		.new_layout(vk::ImageLayout::GENERAL)
+		.src_queue_family_index(from)
+		.dst_queue_family_index(to)
+		.image(image)
+		.subresource_range(RANGE)
+}
 
 pub struct Gpu {
 	_entry: ash::Entry,
@@ -164,10 +186,12 @@ struct Slot {
 	image: vk::Image,
 	memory: vk::DeviceMemory,
 	timeline: vk::Semaphore,
-	/// The last recording into this slot, freed when the bridge hands the slot
-	/// back: by then the encoder has waited on its signal, so it has executed.
-	commands: Option<vk::CommandBuffer>,
-	written: bool,
+	/// Recorded once: the acquire from `VK_QUEUE_FAMILY_EXTERNAL`, submitted
+	/// behind a wait on the slot's timeline before every reuse. Submitting it
+	/// while an earlier submission is pending is allowed, as the plugin's is.
+	reacquire: vk::CommandBuffer,
+	/// The last recording into this slot and the value its submission signals.
+	commands: Option<(vk::CommandBuffer, u64)>,
 }
 
 /// One camera: a render target, its slots, and the bridge source they feed.
@@ -247,15 +271,44 @@ impl<'a> Camera<'a> {
 					OwnedFd::from_raw_fd(timeline_handle),
 				)
 			};
-			source
-				.import(index, memory_handle, timeline_handle, allocation_size, memory_type)
+			// SAFETY: the image was created as the header describes, and the
+			// camera destroys it only after the source closes and the queue idles.
+			unsafe { source.import(index, memory_handle, timeline_handle, allocation_size, memory_type) }
 				.expect("import the slot");
+			let reacquire = unsafe {
+				gpu.device.allocate_command_buffers(
+					&vk::CommandBufferAllocateInfo::default()
+						.command_pool(pool)
+						.level(vk::CommandBufferLevel::PRIMARY)
+						.command_buffer_count(1),
+				)
+			}
+			.expect("command buffer")[0];
+			unsafe {
+				gpu.device
+					.begin_command_buffer(
+						reacquire,
+						&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE),
+					)
+					.expect("begin");
+				gpu.device.cmd_pipeline_barrier(
+					reacquire,
+					vk::PipelineStageFlags::ALL_COMMANDS,
+					vk::PipelineStageFlags::ALL_COMMANDS,
+					vk::DependencyFlags::empty(),
+					&[],
+					&[],
+					&[ownership(image, vk::QUEUE_FAMILY_EXTERNAL, gpu.queue_family)
+						.dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
+				);
+				gpu.device.end_command_buffer(reacquire).expect("end");
+			}
 			ring.push(Slot {
 				image,
 				memory,
 				timeline,
+				reacquire,
 				commands: None,
-				written: false,
 			});
 		}
 		Self {
@@ -278,16 +331,41 @@ impl<'a> Camera<'a> {
 		self.source().wanted()
 	}
 
-	/// Render one solid `rgb` frame and hand it to the bridge. Returns false
-	/// when every slot is still in use.
-	pub fn render(&mut self, rgb: [u8; 3], frame: u64, timestamp_us: u64) -> bool {
-		let Some((index, ready)) = self.source().acquire().expect("acquire a slot") else {
-			return false;
-		};
+	/// Render one solid `rgb` frame and hand it to the bridge, returning how
+	/// the slot's previous use ended, or `None` when every slot is still in use.
+	pub fn render(&mut self, rgb: [u8; 3], frame: u64, timestamp_us: u64) -> Option<Previous> {
+		let acquired = self.source().acquire().expect("acquire a slot")?;
 		let device = &self.gpu.device;
-		let slot = &mut self.slots[index];
-		if let Some(previous) = slot.commands.take() {
-			unsafe { device.free_command_buffers(self.pool, &[previous]) };
+		let slot = &mut self.slots[acquired.index];
+		if let Some((previous, signalled)) = slot.commands.take() {
+			// A skipped slot comes back before its copy may have run; only the
+			// stand-in waits here, since the plugin records into Unreal's buffers.
+			let semaphores = [slot.timeline];
+			let values = [signalled];
+			unsafe {
+				device
+					.wait_semaphores(
+						&vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values),
+						u64::MAX,
+					)
+					.expect("wait for the previous copy");
+				device.free_command_buffers(self.pool, &[previous]);
+			}
+		}
+		if let Some(wait) = acquired.previous.wait() {
+			// The encoders' completion, or this camera's own copy when the
+			// bridge skipped it, before the image comes back to this queue.
+			let waits = [wait];
+			let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&waits);
+			let semaphores = [slot.timeline];
+			let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+			let buffers = [slot.reacquire];
+			let submit = vk::SubmitInfo::default()
+				.push_next(&mut timeline)
+				.wait_semaphores(&semaphores)
+				.wait_dst_stage_mask(&stages)
+				.command_buffers(&buffers);
+			unsafe { device.queue_submit(self.gpu.queue, &[submit], vk::Fence::null()) }.expect("submit the reacquire");
 		}
 		let commands = unsafe {
 			device.allocate_command_buffers(
@@ -298,13 +376,7 @@ impl<'a> Camera<'a> {
 			)
 		}
 		.expect("command buffer")[0];
-		let range = vk::ImageSubresourceRange {
-			aspect_mask: vk::ImageAspectFlags::COLOR,
-			base_mip_level: 0,
-			level_count: 1,
-			base_array_layer: 0,
-			layer_count: 1,
-		};
+		let range = RANGE;
 		let layers = vk::ImageSubresourceLayers {
 			aspect_mask: vk::ImageAspectFlags::COLOR,
 			mip_level: 0,
@@ -376,10 +448,10 @@ impl<'a> Camera<'a> {
 					),
 					barrier(
 						slot.image,
-						if slot.written {
-							vk::ImageLayout::GENERAL
-						} else {
+						if acquired.previous == Previous::Fresh {
 							vk::ImageLayout::UNDEFINED
+						} else {
+							vk::ImageLayout::GENERAL
 						},
 						vk::ImageLayout::TRANSFER_DST_OPTIMAL,
 						vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
@@ -417,9 +489,21 @@ impl<'a> Camera<'a> {
 					vk::AccessFlags::MEMORY_READ,
 				)],
 			);
+			// Hand the image to the encoder's queue family, whatever device it
+			// imports on.
+			device.cmd_pipeline_barrier(
+				commands,
+				vk::PipelineStageFlags::ALL_COMMANDS,
+				vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+				vk::DependencyFlags::empty(),
+				&[],
+				&[],
+				&[ownership(slot.image, self.gpu.queue_family, vk::QUEUE_FAMILY_EXTERNAL)
+					.src_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+			);
 			device.end_command_buffer(commands).expect("end");
 		}
-		let signals = [ready];
+		let signals = [acquired.ready];
 		let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signals);
 		let buffers = [commands];
 		let semaphores = [slot.timeline];
@@ -428,20 +512,21 @@ impl<'a> Camera<'a> {
 			.command_buffers(&buffers)
 			.signal_semaphores(&semaphores);
 		unsafe { device.queue_submit(self.gpu.queue, &[submit], vk::Fence::null()) }.expect("submit");
-		slot.commands = Some(commands);
-		slot.written = true;
+		slot.commands = Some((commands, acquired.ready));
 		self.rendered += 1;
-		self.source()
-			.submit(index, frame, timestamp_us)
-			.expect("submit to the bridge");
-		true
+		// SAFETY: the reacquire, copy, release, and `ready` signal are queued
+		// in order above, and the camera leaves the slot alone until the next
+		// acquire returns it.
+		unsafe { self.source().submit(acquired.index, frame, timestamp_us) }.expect("submit to the bridge");
+		Some(acquired.previous)
 	}
 }
 
 impl Drop for Camera<'_> {
 	fn drop(&mut self) {
 		// The plugin's teardown order: close the source, which returns once the
-		// GPU is done with every slot, then free the images.
+		// encoders are done with every slot, wait for this producer's own
+		// copies, then free the images.
 		drop(self.source.take());
 		let device = &self.gpu.device;
 		unsafe {

@@ -4,6 +4,8 @@ use std::{
 	sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use crate::order;
+
 /// A cloneable mutex wrapper backed by `Arc<Mutex<T>>`.
 ///
 /// [`Queue`](crate::Queue) keeps its state in one of these, with its [`WaiterList`]s
@@ -27,6 +29,8 @@ use std::{
 /// [`WaiterList`]: crate::WaiterList
 pub struct Lock<T> {
 	inner: Arc<Mutex<T>>,
+	/// Part of the lock's class for the debug lock-order checker.
+	site: order::Site,
 }
 
 // SAFETY: Mutex<T> is Send + Sync when T: Send, so this is
@@ -39,16 +43,23 @@ unsafe impl<T: Send> Sync for Lock<T> {}
 
 impl<T> Lock<T> {
 	/// Wrap a value.
+	///
+	/// In debug builds, the caller's location and `T` name the lock's class for the
+	/// `KIO_LOCK_ORDER` checker (see the [crate docs](crate#lock-order)).
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
 		Self {
 			inner: Arc::new(Mutex::new(value)),
+			site: order::Site::caller(),
 		}
 	}
 
 	/// Lock the state, blocking until it is free.
 	pub fn lock(&self) -> LockGuard<'_, T> {
+		let held = order::acquire::<T>(&self.site);
 		LockGuard {
 			inner: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+			_held: held,
 		}
 	}
 
@@ -62,11 +73,13 @@ impl<T> Clone for Lock<T> {
 	fn clone(&self) -> Self {
 		Self {
 			inner: self.inner.clone(),
+			site: self.site.clone(),
 		}
 	}
 }
 
 impl<T: Default> Default for Lock<T> {
+	#[cfg_attr(debug_assertions, track_caller)]
 	fn default() -> Self {
 		Self::new(T::default())
 	}
@@ -84,6 +97,7 @@ impl<T: fmt::Debug> fmt::Debug for Lock<T> {
 /// A guard providing access to the locked value. Releases the lock on drop.
 pub struct LockGuard<'a, T> {
 	inner: MutexGuard<'a, T>,
+	_held: order::Held,
 }
 
 impl<T: fmt::Debug> fmt::Debug for LockGuard<'_, T> {

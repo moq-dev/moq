@@ -42,7 +42,7 @@ function prior(): Float64Array {
 const PRIOR = prior();
 
 /** One frame as the receiver saw it, in milliseconds. */
-export interface Arrival {
+interface Arrival {
 	/** The receiver's monotonic clock when the frame came off the transport. */
 	arrival: number;
 	/** The frame's container timestamp, converted to milliseconds. */
@@ -50,7 +50,7 @@ export interface Arrival {
 }
 
 /** What the receiver knows about the track before any frame arrives. */
-export interface Config {
+interface Config {
 	/** The codec's frame duration, never learned from observed timestamps. */
 	frame: number;
 	/** The publisher's advertised flush span, a floor on the measured term. */

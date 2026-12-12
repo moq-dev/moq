@@ -3,14 +3,8 @@
 //! `--drain-timeout` promises that the first shutdown signal sends every session
 //! a GOAWAY and keeps serving for that long, so clients reconnect elsewhere
 //! instead of being cut off. This raises a real SIGINT at a relay with a live
-//! session and checks the promise end to end.
-//!
-//! The regression it guards: the accept loop installed its own ctrl-C handler
-//! and reported the interrupt as end-of-stream, so `serve` returned "stopped
-//! accepting connections" in milliseconds and won `Relay::run`'s `select!`
-//! against the drain future that deliberately waits out the window. SIGTERM was
-//! unaffected (only the drain future watches it), which is how the gap stayed
-//! hidden behind systemd while an operator's ctrl-C dropped every session.
+//! session and checks the promise end to end: no accept loop may treat the
+//! interrupt as end-of-stream and return before the drain waits out the window.
 //!
 //! An embedder draining on its own schedule (withdraw from DNS, wait out the
 //! TTL, then drain) turns the relay's signal handling off and fires the trigger
@@ -149,7 +143,6 @@ fn a_trigger_before_run_keeps_the_deadline() {
 
 #[test]
 fn a_reconnecting_client_rides_out_a_restart() {
-	kio::clock::host_time(); // a real relay on real sockets
 	run_test(a_reconnecting_client_rides_out_a_restart_inner);
 }
 
@@ -442,6 +435,9 @@ async fn a_trigger_before_run_keeps_the_deadline_inner() {
 /// Every one of those sessions served, so none counts against the retry window, and the
 /// publisher is still there to land on the relay that takes the address over.
 async fn a_reconnecting_client_rides_out_a_restart_inner() {
+	use moq_tokio::connection::{Dials, Phase};
+
+	let clock = crate::manual();
 	let _ = rind_rustls::default_provider().install_default();
 
 	let relay = Relay::load(relay_config())
@@ -450,6 +446,7 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 		.with_signals(false);
 	let addr = relay.tcp_addr().expect("TCP listener bound");
 	let trigger = relay.shutdown_trigger().clone();
+	let mut shutdown = relay.shutdown().clone();
 	let run = tokio::spawn(relay.run());
 	let url: url::Url = format!("tcp://{addr}/").parse().expect("parse url");
 
@@ -458,28 +455,60 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 		.route("cam", moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
 	let mut publisher = moq_tokio::connect::Config::default();
+	let retry = DRAIN_TIMEOUT / 15;
 	// Redials paced well inside the drain, under a window that ends long before it.
-	publisher.backoff.initial = Some((DRAIN_TIMEOUT / 15).into());
-	publisher.backoff.max = Some((DRAIN_TIMEOUT / 15).into());
+	publisher.backoff.initial = Some(retry.into());
+	publisher.backoff.max = Some(retry.into());
 	publisher.backoff.timeout = Some((DRAIN_TIMEOUT / 3).into());
+	let dials = Dials::new();
 	let publisher = publisher
 		.init(Default::default())
 		.expect("client init")
 		.with_publisher(&origin)
-		.connect(url.clone())
-		.await
-		.expect("connect");
+		.with_credentials(dials.clone())
+		.connect(url.clone());
+	dials.next().await.expect("initial dial").present(Vec::new());
+	let publisher = publisher.await.expect("connect");
 
 	// Holds the drain open for its whole window, as the rest of a busy relay's sessions would.
-	let straggler = straggler(addr.port()).await;
+	// Wait for relay admission: this version has no acceptance message, so the
+	// client would otherwise need elapsed time to report it established.
+	let straggler = client(vec!["moq-lite-03".parse().expect("parse version")]).connect(url.clone());
+	while shutdown.tally().open < 2 {
+		shutdown.changed().await;
+	}
 
+	let monitor = publisher.monitor();
+	let mut state = monitor.state();
 	trigger.start();
-	kio::clock::timeout(Duration::from_secs(15), run)
-		.await
-		.expect("relay never exited after the drain window")
+	// Let two sessions see GOAWAY, with more than a retry window between them.
+	// Each observation means the reconnect policy has armed its backoff.
+	for connects in 1..=2 {
+		while state.connects < connects || !matches!(state.phase, Phase::Migrating { .. }) {
+			state = monitor
+				.state_changed(state.revision)
+				.await
+				.expect("publisher gave up during drain");
+		}
+		clock.advance(DRAIN_TIMEOUT / 2).expect("advance the drain clock");
+		if connects == 1 {
+			dials.next().await.expect("dial during drain").present(Vec::new());
+		}
+	}
+	run.await
 		.expect("relay task panicked")
 		.expect("relay exited with an error");
 	drop(straggler);
+
+	// Release the next dial only after the old listener closes, so the publisher
+	// sees a refusal. Keep its retry budget frozen until the replacement is bound.
+	dials.next().await.expect("dial after shutdown").present(Vec::new());
+	while monitor.failure().is_none() {
+		state = monitor
+			.state_changed(state.revision)
+			.await
+			.expect("publisher gave up before restart");
+	}
 
 	let mut config = relay_config();
 	config.listen.tcp.bind = Some(addr);
@@ -489,6 +518,8 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 		.with_signals(false);
 	let trigger = relay.shutdown_trigger().clone();
 	let run = tokio::spawn(relay.run());
+	clock.advance(retry).expect("advance past the reconnect backoff");
+	dials.next().await.expect("replacement dial").present(Vec::new());
 
 	let subscriber = moq_tokio::origin::spawn();
 	let consumer = subscriber.consume();
@@ -503,14 +534,11 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 			res.expect("the publisher's broadcast never resolved");
 		}
 		res = publisher.closed() => panic!("the publisher gave up during the restart: {res:?}"),
-		_ = kio::clock::sleep(Duration::from_secs(15)) => panic!("the publisher never reached the new relay"),
 	}
 
 	drop((publisher, observer));
 	trigger.start();
-	kio::clock::timeout(Duration::from_secs(15), run)
-		.await
-		.expect("relay never exited after its sessions left")
+	run.await
 		.expect("relay task panicked")
 		.expect("relay exited with an error");
 }

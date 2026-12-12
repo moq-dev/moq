@@ -168,14 +168,6 @@ const millis = (rate: number, samples: number) => (samples / rate) * 1000;
 const micros = (ms: number) => Math.round(ms * 1000);
 
 /**
- * Run every microtask already queued, and every one those queue, before returning.
- *
- * A macrotask starts only once the microtask queue is empty, and nothing between a group write and
- * the ring arms a timer, so this orders the replay behind the consumer rather than waiting on time.
- */
-const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-/**
  * Play `trace` in simulated real time, yielding every render quantum from the first arrival to the
  * end of the observation.
  *
@@ -230,7 +222,8 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	const buffered = !lookahead.isZero();
 	const stretch = options.stretch !== undefined ? Duration.millis(options.stretch) : STRETCH;
 	const sync = new Sync({ delay: options.delay, lookahead, stretch });
-	const track = new Track.Producer("audio");
+	const manual = new Manual();
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	// The live join max, as the decoder sets it, which the consumer drops aged media at too.
 	const maxDelay = new Derived([sync.out.delay, sync.out.maxDelay], (delay, max) =>
 		audioMaxDelay({ delay, maxDelay: max }),
@@ -287,7 +280,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 		ordered.update(reading(max.add(warmup)));
 	});
 	signals.cleanup(() => requests.close());
-	await settle();
+	await manual.advance(Duration.ZERO);
 
 	let delay = sync.out.delay.peek();
 	const skip = () => bound({ delay, maxDelay: sync.out.maxDelay.peek(), stretch });
@@ -362,7 +355,6 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 
 	// The consumer stamps each arrival on the monotonic clock, which the estimator measures, so a
 	// manual clock reads the trace's time instead until the replay finishes.
-	const manual = new Manual();
 	const moveTo = (ms: number) => manual.jump(Duration.millis(ms).saturatingSub(manual.now().since(Instant.ZERO)));
 	let clock = first.at;
 	moveTo(clock);
@@ -378,7 +370,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 				// The consumer stamps a frame as it reads it, so the clock moves on only once
 				// everything that arrived at the previous instant has been read.
 				if (arrival.at !== clock) {
-					if (next > stamped) await settle();
+					if (next > stamped) await manual.advance(Duration.ZERO);
 					stamped = next;
 					clock = arrival.at;
 					moveTo(clock);
@@ -403,12 +395,12 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 				}
 				next++;
 			}
-			if (next > stamped) await settle();
+			if (next > stamped) await manual.advance(Duration.ZERO);
 			clock = now;
 			moveTo(clock);
 			if (options.decodeAfter !== undefined && now >= options.decodeAfter) {
 				delivery.resolve();
-				await settle();
+				await manual.advance(Duration.ZERO);
 			}
 			if (failure) throw failure.error;
 

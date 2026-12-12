@@ -26,9 +26,17 @@ Recommended:
   it for the routing lookup before building on it.
 - Config nests under `[quic]` with typed fields (an interface and a role
   per entry), not `name=role` strings, per `AGENTS.md`. A setting the
-  platform cannot honor stops startup.
+  platform cannot honor stops startup. When a client sets `max_paths > 0` with
+  a congestion controller whose `kongest::Factory::receive_timestamps` is
+  `Some(_)` (such as default `Kbr` after `/quest/0.22.x/quic-kbr-receive-ts.md`
+  lands), skip auto-enabling `receive_timestamps` on that client so default
+  `Kbr` + `max_paths > 0` does not trip the fail-loud guard that
+  `Endpoint::connect` applies to a client's config until `/quest/0.24/quic-multipath-receive-ts.md` lands; relays keep
+  `receive_timestamps` enabled on their endpoint config so single-path
+  `Conn<One>` connections keep using it while `Conn<Many>` suppresses it per
+  connection.
 - The session handle follows the path lifecycle enum from the
-  [protocol quest](/quest/m3/quic-multipath/core.md), and per-path stats
+  [protocol quest](/quest/m3/quic-multipath/failover-and-api.md), and per-path stats
   join the session's stats beside the totals.
 - Every path reaches the relay that holds the connection, as the epic's
   Plan lays out. An extra path goes to the address the handshake reached,
@@ -60,7 +68,7 @@ keep a path that lands on the wrong one; an IPv6-only second link gets its
 path through the preferred address. Report the gap.
 
 This is the first quest whose binaries can negotiate multipath, so it owns
-the relay half of [the epic's baseline](/quest/m3/quic-multipath/README.md),
+the relay half of [the kuic-perf procedure](/quest/m3/kuic-perf/README.md) (step 4),
 in two runs that answer different questions. The regression check is a
 workload of one-path connections alone on both sides,
 `just bench-relay <merge-base> quic`, within noise: a mixed run would hide
@@ -69,7 +77,17 @@ negotiate the mix anyway. Then add a `bench/` relay workload that mixes
 one-path and negotiated publishers on one relay and report it for the head
 alone, as what a deployment pays.
 
-Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags.
+Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags,
+except kuic-sock's `Transmit` (`kuic_sock::udp::Transmit`, which kuic-sock
+defines without depending on kuic). The driver maps each kuic transmit's
+local handle to an egress interface, so that `Transmit` gains an egress
+interface index of its own (`Option<u32>`, matching
+`RecvMeta::interface_index`) and `#[non_exhaustive]`: it is exhaustive with
+only public fields today, so like kuic's `Transmit` (decided 2026-12-09,
+maintainer, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497))
+this is a breaking change, and this piece lands in the cycle's breaking
+phase too.
 Wire: none beyond the protocol quest's.
 
 ## Hosts
@@ -78,4 +96,4 @@ Wire: none beyond the protocol quest's.
 
 ## Required
 
-- [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes
+- [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - the last piece of the protocol: roles, failover, and the path API the driver exposes

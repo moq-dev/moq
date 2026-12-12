@@ -145,10 +145,9 @@ if git -C "$WORK/mirror" diff --cached --quiet; then
         exit 0
     fi
 
-    # An untagged HEAD is only ours to fix if we made it. Publishing pushes the
-    # branch and the tag together, but that used to be two pushes, and a tag
-    # that never landed strands its content: the patch number is derived from a
-    # diff, so every retry matched HEAD and stopped above. The stranded commit
+    # An untagged HEAD is only ours to fix if we made it. A tag that never
+    # landed strands its content: the patch number is derived from a diff, so
+    # every retry matches HEAD and stops above. The stranded commit
     # names the version it was meant to carry, so restore exactly that rather
     # than inventing the next one, and leave anything we didn't write alone.
     HEAD_SUBJECT=$(git -C "$WORK/mirror" log -1 --format=%s)
@@ -199,8 +198,7 @@ git -C "$WORK/mirror" commit -m "Release ${MIRROR_TAG}"
 git -C "$WORK/mirror" tag "${MIRROR_TAG}"
 
 # One push, all or nothing. Landing the branch without its tag publishes content
-# that no version resolves to, and the recovery above only exists because that
-# window used to be two separate pushes wide.
+# that no version resolves to.
 git -C "$WORK/mirror" push --atomic origin "HEAD:refs/heads/main" "refs/tags/${MIRROR_TAG}"
 
 echo "Published ${MIRROR_REPO}@${MIRROR_TAG}"

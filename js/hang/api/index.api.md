@@ -31,13 +31,13 @@ export namespace Echo {
 		arrival: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniObject<{
 			timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>;
 			wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Net.Clock.Wall, number>>;
-		}, $strip>>, ZodMiniTransform<{
+		}, $strip>>, ZodMiniTransform<undefined | {
 			timestamp: Net.Clock.Duration;
 			wall: Net.Clock.Wall;
-		} | undefined, {
+		}, null | {
 			timestamp: Net.Clock.Duration;
 			wall: Net.Clock.Wall;
-		} | null>>>;
+		}>>>;
 		bytes: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 		decoded: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 		errors: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
@@ -52,10 +52,10 @@ export namespace Echo {
 	export type SnapshotInput = input<typeof Echo.SnapshotSchema>;
 	export const SnapshotSchema: ZodMiniObject<{
 		renditions: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			arrival?: {
+			arrival?: undefined | {
 				timestamp: Net.Clock.Duration;
 				wall: Net.Clock.Wall;
-			} | undefined;
+			};
 			bytes?: U53 | undefined;
 			decoded?: U53 | undefined;
 			errors?: U53 | undefined;
@@ -103,7 +103,7 @@ export namespace Health {
 		transport: Health.Connection;
 		verdict: Health.Verdict;
 	}
-	export type Input = "rtt" | "loss" | "headroom" | "skipped" | "late" | "errors" | "stalled";
+	export type Input = "errors" | "headroom" | "late" | "loss" | "rtt" | "skipped" | "stalled";
 	export interface Limits<T = number> {
 		degraded: T;
 		unhealthy: T;
@@ -145,7 +145,7 @@ export namespace Health {
 		loss: Health.Limits;
 		rtt: Health.Limits<Net.Clock.Duration>;
 	}
-	export type Verdict = "unknown" | "healthy" | "degraded" | "unhealthy";
+	export type Verdict = "degraded" | "healthy" | "unhealthy" | "unknown";
 	export interface ViewerThresholds {
 		errors: Health.Limits;
 		late: Health.Limits;
@@ -163,7 +163,7 @@ export namespace Health {
 export * as Net from "@moq/net";
 
 export namespace Report {
-	export type Direction = "send" | "receive";
+	export type Direction = "receive" | "send";
 	export const INTERVAL: Net.Clock.Duration;
 	export class Writer<T, I = T> {
 		constructor(broadcast: Net.Broadcast.Producer, name: string, schema: ZodMiniType<T, I>);

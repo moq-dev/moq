@@ -56,10 +56,12 @@ test.each(["close", "clear", "disable"])("%s during media import does not start 
 test("exposes a decode error until the file is cleared", async () => {
 	const source = new FileSource({ file: new File(["invalid"], "broken.mp4") });
 	try {
-		expect(await source.out.error.changed()).toBeInstanceOf(Error);
+		let state = source.out.state.peek();
+		while (state.kind !== "ended") state = await source.out.state.changed();
+		expect(state).toMatchObject({ kind: "ended", reason: "error" });
 		source.file.set(undefined);
 		await settle();
-		expect(source.out.error.peek()).toBeUndefined();
+		expect(source.out.state.peek()).toEqual({ kind: "off" });
 	} finally {
 		source.close();
 	}

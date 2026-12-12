@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crate::{Acked, Lost};
+use crate::{Acked, Lost, StampSent};
 
 const MTU: u16 = 1200;
 /// One-way propagation delay, each way
@@ -117,7 +117,8 @@ impl Sim {
                     if !self.fill_probes
                         || probe.is_none_or(|probe| self.in_flight + u64::from(MTU) > probe)
                     {
-                        self.gcc.on_app_limited(self.in_flight);
+                        self.gcc
+                            .on_app_limited(self.in_flight, &mut Delivery::default());
                         return;
                     }
                     true
@@ -130,12 +131,13 @@ impl Sim {
                 return;
             }
             if duplicate {
-                self.gcc.on_probe_filled(self.in_flight);
+                self.gcc
+                    .on_probe_filled(self.in_flight, &mut Delivery::default());
             } else {
                 self.backlog = self.backlog.saturating_sub(MTU.into());
             }
             self.in_flight += u64::from(MTU);
-            let packet = self.gcc.on_sent(Sent {
+            let packet = self.gcc.stamp_sent(Sent {
                 now: self.now,
                 bytes: MTU,
                 in_flight: self.in_flight,
@@ -197,21 +199,27 @@ impl Sim {
             }
         }
         if !lost.is_empty() {
-            self.gcc.on_loss(Loss {
-                now: self.now,
-                packets: &lost,
-                in_flight: self.in_flight,
-                persistent: false,
-            });
+            self.gcc.on_loss(
+                Loss {
+                    now: self.now,
+                    packets: &lost,
+                    in_flight: self.in_flight,
+                    persistent: false,
+                },
+                &Delivery::default(),
+            );
         }
         if !acked.is_empty() {
-            self.gcc.on_ack(Ack {
-                now: self.now,
-                packets: &acked,
-                in_flight: self.in_flight,
-                app_limited: false,
-                rtt: 2 * DELAY,
-            });
+            self.gcc.on_ack(
+                Ack {
+                    now: self.now,
+                    packets: &acked,
+                    in_flight: self.in_flight,
+                    app_limited: false,
+                    rtt: 2 * DELAY,
+                },
+                &mut Delivery::default(),
+            );
         }
     }
 
@@ -291,7 +299,7 @@ fn falls_back_to_ack_arrival() {
 fn counts_packets_acknowledged_without_times() {
     let mut sim = Sim::new(LINK, Source::Bulk);
     let untimed = |gcc: &mut Gcc, now| {
-        let packet = gcc.on_sent(Sent {
+        let packet = gcc.stamp_sent(Sent {
             now,
             bytes: MTU,
             in_flight: MTU.into(),
@@ -349,7 +357,7 @@ fn probes_aim_at_the_target() {
         let mut sim = Sim::new(10 * LINK, Source::Media(MEDIA));
         sim.fill_probes = true;
         if let Some(target) = target {
-            sim.gcc.on_probe_target(target);
+            sim.gcc.on_probe_target(std::num::NonZeroU64::new(target));
         }
         sim.run(Duration::from_secs(10));
         sim.estimate()
@@ -390,7 +398,7 @@ fn probe_inflight_rounds_up_to_a_packet() {
     let mut in_flight = 0;
     for _ in 0..2 {
         in_flight += u64::from(MTU);
-        gcc.on_sent(Sent {
+        gcc.stamp_sent(Sent {
             now,
             bytes: MTU,
             in_flight,
@@ -402,7 +410,7 @@ fn probe_inflight_rounds_up_to_a_packet() {
     );
 
     in_flight += u64::from(MTU);
-    gcc.on_sent(Sent {
+    gcc.stamp_sent(Sent {
         now,
         bytes: MTU,
         in_flight,
@@ -459,7 +467,7 @@ fn survives_hostile_receive_times() {
     ];
     for round in 0..2000 {
         now = now.saturating_add(Duration::from_millis(1));
-        let packet = gcc.on_sent(Sent {
+        let packet = gcc.stamp_sent(Sent {
             now,
             bytes: MTU,
             in_flight: MTU.into(),
@@ -470,13 +478,16 @@ fn survives_hostile_receive_times() {
             packet,
             received: times[round % times.len()],
         }];
-        gcc.on_ack(Ack {
-            now,
-            packets: &acked,
-            in_flight: 0,
-            app_limited: false,
-            rtt: Duration::from_millis(100),
-        });
+        gcc.on_ack(
+            Ack {
+                now,
+                packets: &acked,
+                in_flight: 0,
+                app_limited: false,
+                rtt: Duration::from_millis(100),
+            },
+            &mut Delivery::default(),
+        );
         let _ = gcc.pace(now, MTU.into());
         let metrics = gcc.metrics();
         assert!(metrics.bandwidth_estimate.unwrap() >= 5_000 / 8);
@@ -498,7 +509,7 @@ fn window_floor_tracks_mtu() {
     });
     for _ in 0..200 {
         now = now.saturating_add(Duration::from_millis(10));
-        let packet = gcc.on_sent(Sent {
+        let packet = gcc.stamp_sent(Sent {
             now,
             bytes: MTU,
             in_flight: MTU.into(),
@@ -509,13 +520,16 @@ fn window_floor_tracks_mtu() {
             packet,
             received: Some(now - Instant::ZERO),
         }];
-        gcc.on_ack(Ack {
-            now,
-            packets: &acked,
-            in_flight: 0,
-            app_limited: false,
-            rtt: Duration::from_millis(10),
-        });
+        gcc.on_ack(
+            Ack {
+                now,
+                packets: &acked,
+                in_flight: 0,
+                app_limited: false,
+                rtt: Duration::from_millis(10),
+            },
+            &mut Delivery::default(),
+        );
     }
     let shrunk = gcc.cc.congestion_window().expect("a window from feedback");
     assert!(

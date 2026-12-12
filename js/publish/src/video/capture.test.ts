@@ -492,7 +492,7 @@ test("an encoder resuming on a still source encodes a keyframe of the current pi
 	});
 
 	const capture = new Capture({ source: input.source });
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI });
 	// No subscriber yet, so the encoder idles while the source sends its only frame.
 	const live = new Signal<Moq.Track.Producer | undefined>(undefined);
 	const rendition = {
@@ -607,7 +607,7 @@ test("an encoder torn down while a frame is in flight closes that frame", async 
 	Object.defineProperty(globalThis, "VideoEncoder", { configurable: true, value: NullVideoEncoder, writable: true });
 
 	const capture = new Capture({ source: input.source });
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI });
 	const live = new Signal<Moq.Track.Producer | undefined>(undefined);
 	const rendition = {
 		slot: new Signal(undefined),

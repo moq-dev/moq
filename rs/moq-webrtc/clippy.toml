@@ -21,3 +21,10 @@ disallowed-types = [
     { path = "tokio::time::Sleep", reason = "use kio::clock::Sleep" },
     { path = "tokio::time::Interval", reason = "use kio::clock::Interval" },
 ]
+
+# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s and a channel's.
+await-holding-invalid-types = [
+    { path = "kio::LockGuard", reason = "release kio's lock before awaiting" },
+    { path = "kio::Ref", reason = "release the channel's lock before awaiting" },
+    { path = "kio::Mut", reason = "release the channel's lock before awaiting" },
+]

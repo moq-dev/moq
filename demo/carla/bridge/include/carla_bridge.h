@@ -2,20 +2,34 @@
  * The CARLA demo's GPU video bridge, as the CARLA plugin sees it.
  *
  * A source is one camera. The plugin allocates `slots` exportable Vulkan
- * images on Unreal's device, each a dedicated VK_IMAGE_TILING_OPTIMAL
- * allocation of the capture size in R8G8B8A8 or B8G8R8A8 UNORM with
- * VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, plus one timeline semaphore
- * per image exported as an opaque fd and starting at 0. Per rendered frame,
- * on the RHI thread:
+ * images on Unreal's device, each a 2D image of the capture size in R8G8B8A8
+ * or B8G8R8A8 UNORM with one mip level, array layer and sample, no create
+ * flags, VK_SHARING_MODE_EXCLUSIVE, VK_IMAGE_TILING_OPTIMAL, and usage
+ * TRANSFER_DST | SAMPLED | STORAGE, bound at offset 0 to a dedicated
+ * allocation exported with VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT. Each
+ * image has a timeline semaphore exported as an opaque fd and starting at 0.
+ * The encoder imports both on its own device, so the image changes hands with
+ * a queue family ownership transfer through VK_QUEUE_FAMILY_EXTERNAL. Per
+ * rendered frame, on the RHI thread:
  *
+ *   CarlaBridgeAcquired a;
  *   if (carla_bridge_source_wanted(source) &&
- *       carla_bridge_source_acquire(source, &slot, &ready) == 1) {
- *     record: barrier (after every earlier use of the image on this queue)
- *             -> copy the render target into image[slot]
- *             -> transition image[slot] to VK_IMAGE_LAYOUT_GENERAL
- *     vkQueueSubmit(..., signal timeline[slot] = ready)
- *     carla_bridge_source_submit(source, slot, frame, timestamp_us);
+ *       carla_bridge_source_acquire(source, &a) == 1) {
+ *     submit, in order on one queue:
+ *       unless a.previous is CARLA_BRIDGE_SLOT_FRESH:
+ *         wait timeline[a.slot] >= a.wait
+ *         -> acquire image[a.slot] from VK_QUEUE_FAMILY_EXTERNAL,
+ *            GENERAL -> GENERAL
+ *       barrier (after every earlier use of the render target on this queue)
+ *       -> copy the render target into image[a.slot]
+ *       -> transition image[a.slot] to GENERAL
+ *       -> release image[a.slot] to VK_QUEUE_FAMILY_EXTERNAL, GENERAL -> GENERAL
+ *       -> signal timeline[a.slot] = a.ready
+ *     carla_bridge_source_submit(source, a.slot, frame, timestamp_us);
  *   }
+ *
+ * Every barrier covers the whole color subresource. The producer then leaves
+ * the image and its timeline alone until it acquires the slot again.
  *
  * Nothing here blocks except carla_bridge_source_close. Functions returning
  * int report -1 on failure with a message in carla_bridge_error(). A producer
@@ -71,15 +85,36 @@ int carla_bridge_source_import(CarlaBridgeSource *source, uint32_t slot, int mem
 /* Whether the stream wants this camera's pictures now: render only if so. */
 bool carla_bridge_source_wanted(const CarlaBridgeSource *source);
 
-/*
- * Take an idle slot. Returns 1 with the slot and the timeline value the copy's
- * submission must signal, 0 when every slot is busy (drop this picture), or -1.
- */
-int carla_bridge_source_acquire(CarlaBridgeSource *source, uint32_t *slot, uint64_t *ready);
+/* How a slot's previous use ended, in CarlaBridgeAcquired::previous. */
+/* Never handed over: the image is still the producer's, in UNDEFINED. */
+#define CARLA_BRIDGE_SLOT_FRESH 0u
+/* The encoder read it, then signalled `wait` once done. */
+#define CARLA_BRIDGE_SLOT_ENCODED 1u
+/* No encoder wanted it: `wait` is the producer's own last `ready` signal. */
+#define CARLA_BRIDGE_SLOT_SKIPPED 2u
+
+typedef struct CarlaBridgeAcquired {
+	uint32_t slot;
+	/* A CARLA_BRIDGE_SLOT_* value. */
+	uint32_t previous;
+	/*
+	 * The timeline value to wait for before reacquiring the image from
+	 * VK_QUEUE_FAMILY_EXTERNAL, or 0 for a fresh slot.
+	 */
+	uint64_t wait;
+	/* The timeline value the copy's submission signals once it released the image. */
+	uint64_t ready;
+} CarlaBridgeAcquired;
 
 /*
- * Hand an acquired slot to the encoder once its submission, including the
- * `ready` signal, is queued. `frame` is CARLA's frame counter and
+ * Take an idle slot. Returns 1 with `acquired` filled in, 0 when every slot is
+ * busy (drop this picture), or -1.
+ */
+int carla_bridge_source_acquire(CarlaBridgeSource *source, CarlaBridgeAcquired *acquired);
+
+/*
+ * Hand an acquired slot to the encoder once its submission, from the wait to
+ * the `ready` signal, is queued. `frame` is CARLA's frame counter and
  * `timestamp_us` the simulation time of the picture.
  */
 int carla_bridge_source_submit(CarlaBridgeSource *source, uint32_t slot, uint64_t frame, uint64_t timestamp_us);
@@ -92,12 +127,18 @@ int carla_bridge_source_submit(CarlaBridgeSource *source, uint32_t slot, uint64_
  */
 int carla_bridge_source_fail(CarlaBridgeSource *source, const char *message);
 
-/* Return an acquired slot without submitting it, when recording failed. */
+/*
+ * Return an acquired slot the producer queued no work for, when recording
+ * failed; its previous use still says what the next acquire waits for. A
+ * producer that queued any of the slot's sequence fails the source instead.
+ */
 int carla_bridge_source_cancel(CarlaBridgeSource *source, uint32_t slot);
 
 /*
- * Stop the camera and free `source`. Blocks until the GPU has finished with
- * every slot, after which the images and semaphores may be destroyed.
+ * Stop the camera and free `source`. Blocks until the encoders have finished
+ * with every slot. The producer's own last copy into a slot may still be in
+ * flight, such as one no encoder took: wait for each slot's last `ready`
+ * signal before destroying its image and semaphore.
  */
 void carla_bridge_source_close(CarlaBridgeSource *source);
 

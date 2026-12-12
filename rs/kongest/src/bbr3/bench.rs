@@ -25,14 +25,18 @@ fn measure(flight: usize, batch: usize, steady: bool) -> (Duration, usize) {
         seed: 0,
     };
     let mut bbr = Bbr3::new(Arc::new(config), init);
+    let mut delivery = Delivery::default();
     let bytes = u64::from(PACKET);
     let mut sent = Vec::with_capacity(2 * flight);
     for pn in 0..flight {
-        sent.push(bbr.on_sent(Sent {
+        let send = Sent {
             now: base,
             bytes: PACKET,
             in_flight: (pn as u64 + 1) * bytes,
-        }));
+        };
+        let mut packet = delivery.on_sent(send);
+        bbr.on_sent(send, &mut packet);
+        sent.push(packet);
     }
     let mut acked = Vec::with_capacity(batch);
     let retained = || {
@@ -62,20 +66,24 @@ fn measure(flight: usize, batch: usize, steady: bool) -> (Duration, usize) {
             packet,
             received: None,
         }));
-        bbr.on_ack(Ack {
+        let ack = Ack {
             now,
             packets: &acked,
             in_flight,
             app_limited: false,
             rtt: Duration::from_millis(10),
-        });
+        };
+        delivery.on_ack(&ack);
+        bbr.on_ack(ack, &mut delivery);
         if steady {
             for pn in first..end {
-                let packet = bbr.on_sent(Sent {
+                let send = Sent {
                     now,
                     bytes: PACKET,
                     in_flight: in_flight + (pn - first + 1) as u64 * bytes,
-                });
+                };
+                let mut packet = delivery.on_sent(send);
+                bbr.on_sent(send, &mut packet);
                 sent.push(packet);
             }
         }

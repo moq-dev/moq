@@ -19,7 +19,7 @@ const quic = new Qmux(new URL(address), {
 	requireProtocol: true,
 });
 await quic.ready;
-await exchangeSetup(quic, version, "interop-control", { client: true, solicit: false });
+await exchangeSetup(quic, version, "interop-control", { client: true });
 
 const session = new NativeSession(quic, version, true);
 try {

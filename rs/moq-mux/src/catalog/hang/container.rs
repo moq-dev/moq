@@ -204,7 +204,7 @@ impl Container for Wire {
 			Format::Cts(kind, audio) => (cts::Wire(*kind).decode(frame)?, audio),
 			Format::Mpeg2ts => {
 				if frame.payload.is_empty() || !frame.payload.len().is_multiple_of(mpeg2ts::ts::TsPacket::SIZE) {
-					return Err(crate::Error::InvalidTsObject);
+					return Err(crate::Error::from(crate::container::ts::Error::InvalidObject));
 				}
 				// An untimed track uses the ordered reader without timestamp-based skips.
 				// Release replaces this placeholder before presenting any bytes.

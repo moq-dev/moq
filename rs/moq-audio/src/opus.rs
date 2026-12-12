@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use crate::decode::Rejected;
 use crate::{Activity, Error};
 
 /// Sample rates libopus runs at, ascending.
@@ -85,11 +86,11 @@ pub(crate) fn error(err: kodecs_opus::Error, context: &str) -> Error {
 ///
 /// Only a rejected packet is the stream's problem and worth skipping; the rest
 /// mean we handed libopus something wrong, which no later packet fixes.
-pub(crate) fn decode_error(err: kodecs_opus::Error) -> Error {
+pub(crate) fn decode_error(err: kodecs_opus::Error) -> Result<Rejected, Error> {
 	if err == kodecs_opus::Error::InvalidPacket {
-		return Error::Decode(format!("libopus rejected the packet: {err}"));
+		return Ok(Rejected::decode(format!("libopus rejected the packet: {err}")));
 	}
-	error(err, "decode")
+	Err(error(err, "decode"))
 }
 
 /// Classify a packet, preserving DTX across packet loss.

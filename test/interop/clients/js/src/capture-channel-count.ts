@@ -1,15 +1,24 @@
-/** Real capture measurements isolating format overrides before encoding or playout. */
+/** Real capture measurements isolating format overrides before encoding or playout, and the capture clock's pace. */
 import * as Publish from "@moq/publish";
 import { Effect } from "@moq/signals";
 
 declare global {
 	interface Window {
-		captureMatrix: () => Promise<unknown[]>;
+		captureMatrix: () => Promise<CaptureResult[]>;
 	}
 }
 
+type CaptureResult = {
+	mode: string;
+	channelsAudible: boolean[];
+	gaps: number;
+	format: Publish.Audio.Format | undefined;
+	/** Captured seconds per wall-clock second. */
+	pace: number;
+};
+
 window.captureMatrix = async () => {
-	const results = [];
+	const results: CaptureResult[] = [];
 	for (const mode of ["none", "rate", "channels", "both"]) {
 		const source = new AudioContext({ sampleRate: 48_000 });
 		const oscillator = source.createOscillator();
@@ -34,9 +43,14 @@ window.captureMatrix = async () => {
 			const channelsAudible: boolean[] = [];
 			let gaps = 0;
 			let expected: number | undefined;
+			// Samples delivered after the first frame, against the wall time they took to arrive.
+			let samples = 0;
+			let start: number | undefined;
 			for (let i = 0; i < 512; i++) {
 				const { value: frame } = await reader.read();
 				if (!frame) throw new Error("capture ended");
+				if (start === undefined) start = performance.now();
+				else samples += frame.channels[0].length;
 				for (const [channel, samples] of frame.channels.entries()) {
 					if (!samples.length || samples.some((sample) => !Number.isFinite(sample))) {
 						throw new Error(`capture channel ${channel} has invalid PCM`);
@@ -48,8 +62,10 @@ window.captureMatrix = async () => {
 				if (expected !== undefined && Math.abs(timestamp - expected) > 2) gaps++;
 				expected = timestamp + (frame.channels[0].length / 48_000) * 1_000_000;
 			}
+			const elapsed = (performance.now() - (start ?? 0)) / 1000;
 			await reader.cancel();
-			results.push({ mode, channelsAudible, gaps, format: capture.out.format.peek() });
+			const pace = samples / 48_000 / elapsed;
+			results.push({ mode, channelsAudible, gaps, format: capture.out.format.peek(), pace });
 		} finally {
 			effect.close();
 			capture.close();

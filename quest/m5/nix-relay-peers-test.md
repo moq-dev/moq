@@ -26,8 +26,7 @@ Moved to m5 2026-11-12 (maintainer, /quest-audit): no consumer; parked rather th
 - A VM test (root plus two leaves) only if it stays cheap in CI; otherwise
   leave it out and say so.
 
-The string-to-list break needs a `MIGRATE.md` line; the
-[migration audit](/quest/m3/release/migrate-audit.md) handles it, not this
-quest.
+The string-to-list break's `MIGRATE.md` line is in moq-relay's NixOS module
+notes, not this quest.
 
 Public API: none. Wire: none.

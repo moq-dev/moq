@@ -2,9 +2,8 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Effect, Signal } from "@moq/signals";
+import { waitFor } from "../wait-for.test-util.ts";
 import { decoderConfig, decoderDescription, frameDuration, packetDuration, playbackIdentity } from "./config.ts";
-
-const flush = () => yieldNow();
 
 function config(fields: Record<string, unknown> = {}): Catalog.AudioConfig {
 	return Catalog.AudioConfigSchema.parse({
@@ -26,24 +25,33 @@ test("metadata and routing changes do not change the decoder config", async () =
 		effect.get(decoder);
 		worklets++;
 	});
-	await flush();
+	await waitFor(
+		() => worklets >= 1,
+		(value) => value,
+	);
 	expect(worklets).toBe(1);
 
 	// A bitrate-only republish, the shape the MPEG-TS importer emits as it refines its estimate.
 	rendition.set(config({ bitrate: 128_000 }));
-	await flush();
+	// A bitrate-only update should not rebuild the worklet.
+	await yieldNow();
 	expect(worklets).toBe(1);
 
 	rendition.set(config({ bitrate: 96_000, jitter: 20, timeline: { track: "timeline" } }));
-	await flush();
+	// Jitter and timeline metadata should leave the worklet unchanged.
+	await yieldNow();
 	expect(worklets).toBe(1);
 
 	rendition.set(config({ broadcast: "../source" }));
-	await flush();
+	// A routing update should leave the worklet unchanged.
+	await yieldNow();
 	expect(worklets).toBe(1);
 
 	rendition.set(config({ sampleRate: 44100 }));
-	await flush();
+	await waitFor(
+		() => worklets >= 2,
+		(value) => value,
+	);
 	expect(worklets).toBe(2);
 
 	root.close();

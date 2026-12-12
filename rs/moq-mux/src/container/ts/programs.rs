@@ -70,7 +70,7 @@ pub struct Programs {
 	/// The programs reading each PID they claim, indexed by PID, in program order. The PAT and
 	/// the SI PIDs go to every program instead.
 	readers: Vec<Vec<usize>>,
-	/// The programs the current [`decode`](Self::decode) call routed a packet to.
+	/// The programs the current [`decode_at`](Self::decode_at) call routed a packet to.
 	touched: Vec<usize>,
 	/// Whether a retired program had announced.
 	announced: bool,
@@ -189,7 +189,7 @@ struct Program {
 	claims: Vec<u16>,
 	/// The ways it reads each PID, sorted, but for the PAT and the SI PIDs every program reads.
 	reads: Vec<(u16, Checks)>,
-	/// Whether the current [`Programs::decode`] call routed it a packet.
+	/// Whether the current [`Programs::decode_at`] call routed it a packet.
 	touched: bool,
 }
 
@@ -366,16 +366,26 @@ impl Programs {
 		}
 	}
 
-	/// Demux a chunk of the multiplex. A trailing partial packet is retained for the next call.
-	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
+	/// Demux a chunk of the multiplex, sent at `sent` when the transport says. A trailing partial
+	/// packet is retained for the next call.
+	///
+	/// Each program's first timestamp places its clock at the send time of the packet carrying it,
+	/// instead of at its arrival; see [`Import::decode_at`](super::Import::decode_at).
+	pub fn decode_at(&mut self, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<()> {
 		let mut demux = std::mem::take(&mut self.demux);
-		let result = self.decode_with(&mut demux, data);
+		let result = self.decode_with(&mut demux, data, sent);
 		self.demux = demux;
 		result
 	}
 
-	fn decode_with(&mut self, demux: &mut Demux, data: &[u8]) -> Result<()> {
-		demux.push(data);
+	/// [`decode_at`](Self::decode_at) with no send time.
+	#[deprecated(note = "use `decode_at(data, None)`")]
+	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
+		self.decode_at(data, None)
+	}
+
+	fn decode_with(&mut self, demux: &mut Demux, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<()> {
+		demux.push(data, sent);
 		let mut read = None;
 		while let Some(packet) = demux.next() {
 			let at = health::At {
@@ -606,7 +616,8 @@ impl Programs {
 			.filter(|(_, program)| leaving(program))
 			.map(|(index, program)| (index, (program.import.stats(), program.import.errors().clone())))
 			.collect();
-		// A refusal leaves every program listed, so the caller's abort reaches them all.
+		// A refusal leaves every program listed, so dropping the importer after it ends them all
+		// unfinished.
 		for program in self.programs.iter_mut().filter(|program| leaving(program)) {
 			tracing::info!(
 				program = program.number,
@@ -937,8 +948,8 @@ impl Programs {
 	/// The finished tracks stay servable while the [`Finished`] programs are held, so hand them and
 	/// their [`broadcasts`](Finished::broadcasts) to a [`Linger`](crate::Linger) to keep them up for
 	/// late subscribers. Fails when the input ended before its PAT listed a program or any program
-	/// declared a track. A finish that fails aborts every program with the cause, so it can't be
-	/// retried.
+	/// declared a track. A finish that fails drops every program's tracks unfinished, so it can't
+	/// be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		if let Err(err) = self.end() {
 			self.fail(err.clone().into());
@@ -973,28 +984,23 @@ impl Programs {
 			.collect()
 	}
 
-	/// Abort every program's catalog and media tracks with `err`. Consumes the importer.
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.fail(err.into());
-	}
-
-	/// Abort every program's catalog and media tracks with `cause`.
+	/// Drop every program's media tracks unfinished, which retires them from its catalog, and
+	/// refuse later input with `cause`.
 	fn fail(&mut self, cause: crate::Error) {
 		for program in &mut self.programs {
-			program.catalog.clone().abort(cause.reason());
 			program.import.fail(cause.clone());
 		}
 	}
 }
 
 /// Every program of a multiplex [finished](Programs::finish): every track has ended, and they can
-/// still be read or aborted, but it takes no more input.
+/// still be read, but it takes no more input.
 ///
 /// Dropping it releases every program's tracks, which leave their broadcasts' listings.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_decode(mut programs: moq_mux::container::ts::programs::Finished) {
-/// programs.decode(b"").unwrap();
+/// programs.decode_at(b"", None).unwrap();
 /// # }
 /// ```
 #[must_use = "dropping it releases every program's tracks"]
@@ -1011,11 +1017,6 @@ impl Finished {
 	/// Every program's counters in one map; see [`Programs::stats`].
 	pub fn stats(&self) -> stats::Snapshot {
 		self.programs.stats()
-	}
-
-	/// Abort every program's catalog and media tracks with `err`; see [`Programs::abort`].
-	pub fn abort(self, err: moq_net::Error) {
-		self.programs.abort(err);
 	}
 }
 
@@ -1037,6 +1038,7 @@ mod test {
 	use std::time::Duration;
 
 	use super::*;
+	use crate::catalog::Stream as _;
 	use crate::catalog::hang::Wire;
 	use crate::container::Consumer;
 	use crate::container::ts::fixture::{Flags, MS, Mux};
@@ -1083,7 +1085,7 @@ mod test {
 			}
 			// Past both 72 ms frames.
 			self.pts += 18_000;
-			programs.decode(&std::mem::take(&mut self.mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut self.mux.out), None).unwrap();
 		}
 	}
 
@@ -1149,7 +1151,7 @@ mod test {
 		steps.mux.pat(&[(2, 0x200)]);
 		steps.mux.out.extend(mp2_pes(0x71, 1, 108_000, [0x71; 2]));
 		for packet in std::mem::take(&mut steps.mux.out).chunks(188) {
-			programs.decode(packet).unwrap();
+			programs.decode_at(packet, None).unwrap();
 		}
 		let running: Vec<_> = identities(&programs).into_iter().map(|(number, _)| number).collect();
 		assert_eq!(running, [2]);
@@ -1177,7 +1179,7 @@ mod test {
 				.pmt(0x400, 4, 0x1ff, &[], 0)
 				.packet(0x73, Flags::default())
 				.packet(0x1ff, Flags::pcr(27_000_000 + ms * MS));
-			programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 			let stats = programs.stats();
 			let refused = stats.streams.get(&0x73).map_or(0, |row| row.refused);
 			(stats.pmt_error, refused)
@@ -1228,7 +1230,7 @@ mod test {
 					mux.pmt(0x100, 1, 0x1ff, &[(MP2, 0x61)], 0);
 				}
 				mux.packet(0x1ff, Flags::pcr(27_000_000 + ms * MS));
-				programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+				programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 			}
 			programs.stats().pmt_error
 		};
@@ -1253,7 +1255,7 @@ mod test {
 			mux.pmt(0x100, 1, 0x1ff, &[(MP2, 0x61)], 0)
 				.section(0x300, &corrupt(pmt_section(3, 0, &[(MP2, 0x73, &[])])))
 				.packet(0x1ff, Flags::pcr(27_000_000 + ms * MS));
-			programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		}
 		let stats = programs.stats();
 		assert_eq!(stats.crc_error, 21, "each PMT section counts its bad CRC");
@@ -1286,7 +1288,7 @@ mod test {
 			};
 			mux.pmt(0x500, 5, 0x1ff, &[(MP2, 0x65)], 0)
 				.packet(0x1ff, Flags::pcr(27_000_000 + ms * MS));
-			programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 			pmt_error.push((ms, programs.stats().pmt_error));
 		}
 		let at = |ms: u64| pmt_error.iter().find(|&&(at, _)| at == ms).unwrap().1;
@@ -1317,15 +1319,15 @@ mod test {
 			(0..).map(|n: u8| video_pes(0x50, n & 0x0f, 90_000 + u64::from(n) * 3_000, None, &annexb_au(n == 0)));
 		mux.out.extend(pictures.next().unwrap());
 		mux.out.extend(pictures.next().unwrap());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		let units = |programs: &Programs| programs.stats().streams[&0x50].units;
 		assert_eq!(units(&programs), 1, "the second picture ends at the third");
 
 		mux.pat(&both[1..]);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.programs.len(), 1);
 		assert_eq!(units(&programs), 1, "program 2 still holds the second picture");
-		programs.decode(&pictures.next().unwrap()).unwrap();
+		programs.decode_at(&pictures.next().unwrap(), None).unwrap();
 		assert_eq!(units(&programs), 2, "the second picture counts once");
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
@@ -1352,7 +1354,7 @@ mod test {
 			(0..).map(|n: u8| video_pes(0x50, n & 0x0f, 90_000 + u64::from(n) * 3_000, None, &annexb_au(n == 0)));
 		mux.out.extend(pictures.next().unwrap());
 		mux.out.extend(pictures.next().unwrap());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		let units = |programs: &Programs| programs.stats().streams[&0x50].units;
 		assert_eq!(units(&programs), 1, "the second picture ends at the third");
 
@@ -1360,11 +1362,11 @@ mod test {
 		mux.pmt_at(1, 0x200, 2, 0x50, &[(MP2, 0x61, &[])], 0);
 		mux.out.extend(pictures.next().unwrap());
 		mux.out.extend(pictures.next().unwrap());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(units(&programs), 3, "program 1 delivers the second and third");
 
 		mux.pat(&both[1..]);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.programs.len(), 1);
 		assert_eq!(units(&programs), 4, "program 1's finish delivers the fourth");
 	}
@@ -1391,12 +1393,12 @@ mod test {
 		let long = psi_packets(0x0100, &mut cc[1], &[], &long);
 		assert_eq!(long.len(), 2 * 188);
 		data.extend(&long[..188]);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.programs.len(), 1);
 
 		let mut data = psi_packets(0, &mut cc[0], &[], &pat_section(&[(1, 0x0200), (2, 0x0100)]));
 		data.extend(&long[188..]);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.stats().crc_error, 1);
 	}
 
@@ -1420,12 +1422,12 @@ mod test {
 		data.extend(psi_packets(0x0300, &mut cc[2], &[], &pmt(3)));
 		data.extend(psi_packets(0x0100, &mut cc[1], &[], &corrupt(pmt(2))));
 		data.extend(psi_packets(0x0300, &mut cc[2], &[], &corrupt(pmt(3))));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.programs.len(), 3);
 		assert_eq!(programs.stats().crc_error, 2);
 
 		programs
-			.decode(&psi_packets(0, &mut cc[0], &[], &pat_section(&[(1, 0x0100)])))
+			.decode_at(&psi_packets(0, &mut cc[0], &[], &pat_section(&[(1, 0x0100)])), None)
 			.unwrap();
 		assert_eq!(programs.programs.len(), 1);
 		assert_eq!(programs.stats().crc_error, 2, "each dropped section still counts once");
@@ -1448,13 +1450,13 @@ mod test {
 			mux.pat(&all).pmt(pid, program, 0x61, &[(MP2, 0x61)], 0);
 			mux.out
 				.extend(mp2_pes(0x61, cc, 90_000 + u64::from(cc) * 18_000, [0x61; 2]));
-			programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		}
 		assert_eq!(programs.programs.len(), 3);
 		assert_eq!(programs.stats().streams[&0x61].units, 6);
 		for listed in [&all[1..], &all[2..]] {
 			mux.pat(listed);
-			programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 			assert_eq!(programs.programs.len(), listed.len());
 			assert_eq!(programs.stats().streams[&0x61].units, 6, "{} running", listed.len());
 		}
@@ -1503,7 +1505,7 @@ mod test {
 					mux.pmt(0x200, 2, 0x1ff, &[(MP2, 0x61)], 0);
 				}
 				mux.packet(0x1ff, Flags::pcr(27_000_000 + ms * MS));
-				programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+				programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 			}
 			assert_eq!(programs.programs.len(), if leave == Leave::Retire { 1 } else { 2 });
 			programs.stats().streams[&0x61].pts_error
@@ -1525,27 +1527,27 @@ mod test {
 		mux.pat(&both[..1]).pmt(0x100, 1, 0x1ff, &[(MP2, 0x61)], 0);
 		mux.packet(0x1ff, Flags::pcr(27_000_000));
 		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0x61; 2]));
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		tokio::time::advance(std::time::Duration::from_millis(200)).await;
 		mux.pat(&both).pmt(0x200, 2, 0x1f2, &[(MP2, 0x61)], 0);
 		mux.packet(0x1f2, Flags::pcr(27_000_000));
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		tokio::time::advance(std::time::Duration::from_millis(1)).await;
 		mux.packet(0x1fff, Flags::default());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		tokio::time::advance(std::time::Duration::from_millis(19)).await;
 		mux.packet(0x1f2, Flags::pcr(27_000_000 + 20 * MS));
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		tokio::time::advance(std::time::Duration::from_millis(30)).await;
 		mux.pmt_at(1, 0x100, 1, 0x1ff, &[(MP2, 0x62, &[])], 0);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		tokio::time::advance(std::time::Duration::from_millis(450)).await;
 		mux.packet(0x1fff, Flags::default());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.stats().pts_error, 0, "exactly 700 ms is on time");
 		tokio::time::advance(std::time::Duration::from_millis(1)).await;
 		mux.packet(0x1fff, Flags::default());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(
 			programs.stats().pts_error,
 			1,
@@ -1565,29 +1567,29 @@ mod test {
 		mux.pat(&both[..1]).pmt(0x100, 1, 0x1ff, &[(MP2, 0x61)], 0);
 		mux.packet(0x1ff, Flags::pcr(27_000_000));
 		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0x61; 2]));
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		tokio::time::advance(std::time::Duration::from_millis(200)).await;
 		mux.pat(&both).pmt(0x200, 2, 0x1ff, &[(MP2, 0x61)], 0);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.stats().pcr_repetition_error, 1);
 		tokio::time::advance(std::time::Duration::from_millis(50)).await;
 		mux.pat(&both[1..]);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		for _ in 0..3 {
 			tokio::time::advance(std::time::Duration::from_millis(100)).await;
 			mux.packet(0x1fff, Flags::default());
-			programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 			assert_eq!(programs.stats().pcr_repetition_error, 1, "the same outage still runs");
 		}
 		// The PTS was seen at t=0. Rebasing against a stale destination clock must
 		// not turn its exact 700 ms boundary into an early PTS error.
 		tokio::time::advance(std::time::Duration::from_millis(150)).await;
 		mux.packet(0x1fff, Flags::default());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.stats().pts_error, 0);
 		tokio::time::advance(std::time::Duration::from_millis(1)).await;
 		mux.packet(0x1fff, Flags::default());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.stats().pts_error, 1);
 		let _finished = programs.finish().unwrap();
 	}
@@ -1610,7 +1612,7 @@ mod test {
 					mux.packet(clock, Flags::pcr(27_000_000));
 				}
 				mux.out.extend(mp2_pes(0x61, 0, 90_000, [0x61; 2]));
-				programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+				programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 				for i in 1..=10 {
 					tokio::time::advance(std::time::Duration::from_millis(100)).await;
 					if continuing {
@@ -1626,7 +1628,7 @@ mod test {
 					}
 					// No program reads this packet: it must still advance every health check.
 					mux.packet(0x1fff, Flags::default());
-					programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+					programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 				}
 				let stats = programs.stats();
 				assert_eq!(stats.pcr_repetition_error, 1, "{shared_clock} {continuing}: {stats:?}");
@@ -1658,7 +1660,7 @@ mod test {
 			for (program, pid) in both {
 				mux.pmt(pid, program, 0x1fff, &[(MP2, 0x61), (SECTIONS, 0x72)], 0);
 			}
-			programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 			assert_eq!(programs.programs.len(), listed.len());
 			assert_eq!(programs.stats().streams[&0x72].refused, 1, "{} running", listed.len());
 		}
@@ -1677,9 +1679,9 @@ mod test {
 		let mut mux = Mux::default();
 		let both = [(1, 0x100), (2, 0x200)];
 		mux.pat(&both).pmt(0x100, 1, 0x61, &[(MP2, 0x62)], 0);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		mux.pat(&both).pmt(0x200, 2, 0x1f2, &[(MP2, 0x61)], 0);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.programs.len(), 2);
 		// PCRs every 50 ms but for a 150 ms gap on 0x61, which breaks the 100 ms bound once, and
 		// a PES of two frames on each stream every 150 ms.
@@ -1697,7 +1699,7 @@ mod test {
 				cc += 1;
 			}
 		}
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
 		let stats = programs.stats();
@@ -1727,14 +1729,14 @@ mod test {
 			(0..).map(|n: u8| video_pes(0x50, n & 0x0f, 90_000 + u64::from(n) * 3_000, None, &annexb_au(n == 0)));
 		mux.out.extend(pictures.next().unwrap());
 		mux.out.extend(pictures.next().unwrap());
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		let units = |programs: &Programs| programs.stats().streams[&0x50].units;
 		assert_eq!(units(&programs), 1, "the second picture ends at the third");
 
 		mux.pmt_at(1, 0x100, 1, 0x1f1, &[(MP2, 0x61, &[])], 0);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(units(&programs), 1, "program 2 still holds the second picture");
-		programs.decode(&pictures.next().unwrap()).unwrap();
+		programs.decode_at(&pictures.next().unwrap(), None).unwrap();
 		assert_eq!(units(&programs), 2, "the second picture counts once");
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
@@ -1763,10 +1765,10 @@ mod test {
 			}
 		};
 		step(&mut mux, &[(1, 0x100), (2, 0x100), (3, 0x300), (4, 0x100)], 0);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.programs.len(), 4);
 		step(&mut mux, &[(2, 0x100), (4, 0x100)], 1);
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
 		let running: Vec<_> = identities(programs).into_iter().map(|(number, _)| number).collect();
@@ -1794,7 +1796,7 @@ mod test {
 		mux.pat(&[(1, 0x100)]).pmt(0x100, 1, 0x61, &[(MP2, 0x61)], 0);
 		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0x61; 2]));
 		mux.pat(&[]);
-		programs.decode(&mux.out).unwrap();
+		programs.decode_at(&mux.out, None).unwrap();
 		assert!(programs.programs.is_empty());
 		let _finished = programs.finish().unwrap();
 	}
@@ -1812,7 +1814,9 @@ mod test {
 		let mut steps = Steps::new();
 		steps.step(&mut programs, &[(1, 0x100)]);
 		steps.mux.pat_in(2, &[(2, 0x200)]);
-		let err = programs.decode(&std::mem::take(&mut steps.mux.out)).unwrap_err();
+		let err = programs
+			.decode_at(&std::mem::take(&mut steps.mux.out), None)
+			.unwrap_err();
 		assert!(
 			matches!(&err, Error::Unsupported(msg) if msg.contains("transport_stream_id")),
 			"{err}"
@@ -1821,7 +1825,8 @@ mod test {
 	}
 
 	/// A dropped program that cannot finish refuses the multiplex, as at the end of the input,
-	/// and stays listed for the abort that follows, so its subscribers see the cause.
+	/// and stays listed, so dropping the importer leaves its catalog unfinished rather than
+	/// finished.
 	#[tokio::test(start_paused = true)]
 	async fn a_retired_program_that_cannot_finish_refuses_the_multiplex() {
 		let origin = crate::source::produce_origin();
@@ -1841,37 +1846,39 @@ mod test {
 			.packet(0x71, Flags::pcr(27_000_000))
 			.section(0x72, &CUE);
 		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0x61; 2]));
-		programs.decode(&std::mem::take(&mut mux.out)).unwrap();
+		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.programs.len(), 2);
 		let mut catalog = programs.programs[1].catalog.consume().unwrap();
 
 		mux.pat(&[(1, 0x100)]);
-		let err = programs.decode(&std::mem::take(&mut mux.out)).unwrap_err();
+		let err = programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap_err();
 		assert!(
 			matches!(&err, Error::Malformed(msg) if msg.contains("without a media timestamp")),
 			"{err}"
 		);
-		programs.abort(moq_net::Error::Transport("decode failed".into()));
+		drop(programs);
 		let err = loop {
 			match catalog.next().await {
 				Ok(Some(_)) => {}
 				other => break other.unwrap_err(),
 			}
 		};
-		assert!(matches!(err, crate::Error::Moq(moq_net::Error::Transport(ref reason)) if reason == "decode failed"));
+		assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err}");
 	}
 
+	/// Dropping the importer leaves every program's catalog unfinished rather than ending it
+	/// cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn internal_program_abort_preserves_the_catalog_error() {
+	async fn dropped_programs_leave_every_catalog_unfinished() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
 			moq_net::Path::from_static("event.hang"),
 			catalog::Config::default(),
 		);
-		programs.decode(&two_programs()).unwrap();
+		programs.decode_at(&two_programs(), None).unwrap();
 		let mut consumers: Vec<_> = programs.programs.iter().map(|p| p.catalog.consume().unwrap()).collect();
-		programs.abort(moq_net::Error::Transport("decode failed".into()));
+		drop(programs);
 		for consumer in &mut consumers {
 			let err = loop {
 				match consumer.next().await {
@@ -1879,9 +1886,7 @@ mod test {
 					other => break other.unwrap_err(),
 				}
 			};
-			assert!(
-				matches!(err, crate::Error::Moq(moq_net::Error::Transport(ref reason)) if reason == "decode failed")
-			);
+			assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err}");
 		}
 	}
 
@@ -1898,7 +1903,7 @@ mod test {
 	/// The first whole PAT in a buffer, as the parser reads it.
 	fn pat_programs(data: &[u8]) -> Option<Vec<u16>> {
 		let mut demux = Demux::new(false);
-		demux.push(data);
+		demux.push(data, None);
 		while let Some(packet) = demux.next() {
 			if let Some(pat) = packet.pat {
 				return Some(pat.programs.iter().map(|entry| entry.program_number).collect());
@@ -1930,7 +1935,7 @@ mod test {
 		);
 		let input = fifty_programs();
 		for chunk in input.chunks(100) {
-			programs.decode(chunk).unwrap();
+			programs.decode_at(chunk, None).unwrap();
 		}
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
@@ -1964,13 +1969,13 @@ mod test {
 		let mut cc = 0;
 		let mut data = psi_packets(0, &mut cc, &[], &corrupt(pat_section(&[(1, 0x0100)])));
 		data.extend_from_slice(&null);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert!(programs.pat.is_none());
 		assert_eq!(programs.stats().crc_error, 1);
 
 		let mut data = psi_packets(0, &mut cc, &[], &pat_section(&[(1, 0x0100)]));
 		data.extend_from_slice(&null);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert!(programs.pat.is_some());
 		assert_eq!(programs.stats().crc_error, 1);
 	}
@@ -1999,12 +2004,58 @@ mod test {
 			moq_net::Path::from_static("event.hang"),
 			catalog::Config::default(),
 		);
-		programs.decode(&two_section_pat()).unwrap();
+		programs.decode_at(&two_section_pat(), None).unwrap();
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
 		assert_eq!(programs.programs.len(), 2);
 		assert_eq!(renditions(&origin, "event/1.hang").await, 1);
 		assert_eq!(renditions(&origin, "event/2.hang").await, 1);
+	}
+
+	/// Each program's clock starts at the send time of the packet carrying its first timestamp,
+	/// not of the chunk that started the program: program 2's PMT comes in the first chunk and its
+	/// first PCR in the second, sent at another time.
+	#[kio::test]
+	async fn each_program_starts_its_clock_at_its_first_timestamps_send_time() {
+		let mut mux = Mux::default();
+		mux.pat(&[(1, 0x100), (2, 0x200)])
+			.pmt(0x100, 1, 0x1f1, &[(MP2, 0x61)], 0)
+			.pmt(0x200, 2, 0x1f2, &[(MP2, 0x71)], 0)
+			.packet(0x1f1, Flags::pcr(90_000 * 300));
+		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0x61; 2]));
+		let first = std::mem::take(&mut mux.out);
+		mux.packet(0x1f2, Flags::pcr(90_000 * 300));
+		mux.out.extend(mp2_pes(0x71, 0, 90_000, [0x71; 2]));
+		let second = mux.out;
+
+		// The wall clock of each program's PTS zero, in microseconds, with each chunk sent
+		// `lags[i]` ago when given.
+		let clocks = |lags: [Option<Duration>; 2]| {
+			let mut programs = Programs::new(
+				crate::source::produce_origin(),
+				moq_net::Path::from_static("event.hang"),
+				catalog::Config::default(),
+			);
+			for (data, lag) in [(&first, lags[0]), (&second, lags[1])] {
+				let sent = lag.map(|lag| kio::clock::wall().checked_sub(lag).expect("a send time"));
+				programs.decode_at(data, sent).unwrap();
+			}
+			programs
+				.programs
+				.iter()
+				.map(|program| {
+					let clock = program.catalog.snapshot().sync.clock.expect("a clock");
+					clock.wall().as_micros().unwrap()
+				})
+				.collect::<Vec<_>>()
+		};
+
+		let secs = Duration::from_secs;
+		let arrived = clocks([None; 2]);
+		let sent = clocks([Some(secs(60)), Some(secs(20))]);
+		assert_eq!(arrived.len(), 2, "both programs run");
+		assert_eq!(arrived[0] - sent[0], secs(60).as_micros(), "program 1");
+		assert_eq!(arrived[1] - sent[1], secs(20).as_micros(), "program 2");
 	}
 
 	/// A PAT naming a thousand programs starts only the two whose PMTs the input carries, even
@@ -2041,7 +2092,7 @@ mod test {
 			data.extend(psi_packets(pmt_pid(program), &mut 0, &[], &pmt));
 			data.extend(mp2_pes(pid, 0, 90_000, fills));
 		}
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
 
@@ -2074,7 +2125,7 @@ mod test {
 			));
 		}
 		data.extend(mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
 
@@ -2097,7 +2148,7 @@ mod test {
 		sections.extend(pmt_section(1, 1, &[(MP2, 0x0061, &[])]));
 		data.extend(psi_packets(0x0100, &mut 0, &[], &sections));
 		data.extend(mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		let _finished = programs.finish().unwrap();
 		assert_eq!(renditions(&origin, "event/1.hang").await, 1);
 	}
@@ -2119,7 +2170,7 @@ mod test {
 		assert_eq!(packets.len(), 2 * 188, "the PMT spans two packets");
 		data.extend(packets);
 		data.extend(mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		let _finished = programs.finish().unwrap();
 		assert_eq!(renditions(&origin, "event/1.hang").await, 1);
 	}
@@ -2146,7 +2197,7 @@ mod test {
 			data.extend(psi_packets(0x0100, &mut cc, &[], &section));
 		}
 		data.extend_from_slice(&null);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.programs.len(), 2);
 		assert_eq!(programs.stats().crc_error, 4);
 
@@ -2162,7 +2213,7 @@ mod test {
 		let moved = [0x00, 0x01, 0xe2, 0x00, 0x00, 0x02, 0xe2, 0x00];
 		data.extend(psi_packets(0, &mut cc, &[], &psi::section(0x00, 1, 1, 0, 0, &moved)));
 		data.extend(psi_packets(0x0200, &mut 0, &[], &corrupt(pmt(2))));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.programs.len(), 1);
 		assert_eq!(programs.stats().crc_error, 1);
 
@@ -2189,7 +2240,7 @@ mod test {
 		data.extend_from_slice(&split[..188]);
 		data.extend(psi_packets(0, &mut cc, &[], &psi::section(0x00, 1, 1, 0, 0, &moved)));
 		data.extend_from_slice(&split[188..]);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.stats().crc_error, 1);
 
 		// After that move, a section start abandons the partial for another split corrupt
@@ -2211,7 +2262,7 @@ mod test {
 			&[],
 			&corrupt(pmt_section(2, 0, &[(MP2, 0x0071, &private)])),
 		));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.stats().crc_error, 1);
 
 		// A corrupt section begun in the packet that starts a program sharing the PID: the new
@@ -2226,7 +2277,7 @@ mod test {
 		let mut sections = pmt(1);
 		sections.extend(corrupt(pmt_section(2, 0, &[(MP2, 0x0071, &private)])));
 		data.extend(psi_packets(0x0100, &mut 0, &[], &sections));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.programs.len(), 1);
 		assert_eq!(programs.stats().crc_error, 1);
 
@@ -2242,7 +2293,7 @@ mod test {
 		let mut data = psi_packets(0, &mut 0, &[], &pat_section(&[(1, 0x0100), (2, 0x0061)]));
 		data.extend(psi_packets(0x0100, &mut 0, &[], &pmt(1)));
 		data.extend(psi_packets(0x0061, &mut 0, &[], &corrupt(pmt(2))));
-		let err = programs.decode(&data).expect_err("a section is no PES");
+		let err = programs.decode_at(&data, None).expect_err("a section is no PES");
 		assert!(err.to_string().contains("PES header on PID 97"), "{err}");
 		assert_eq!(programs.programs.len(), 1);
 		assert_eq!(programs.stats().crc_error, 1);
@@ -2258,7 +2309,7 @@ mod test {
 			moq_net::Path::from_static("event.hang"),
 			catalog::Config::default(),
 		);
-		programs.decode(&two_section_pat()).unwrap();
+		programs.decode_at(&two_section_pat(), None).unwrap();
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
 		assert!(
@@ -2288,7 +2339,7 @@ mod test {
 		let mut packets = input.chunks(188);
 		while programs.programs.is_empty() {
 			programs
-				.decode(packets.next().expect("a PMT starts a program"))
+				.decode_at(packets.next().expect("a PMT starts a program"), None)
 				.unwrap();
 		}
 		assert!(
@@ -2296,7 +2347,7 @@ mod test {
 			"announced on the PSI alone"
 		);
 		for packet in packets {
-			programs.decode(packet).unwrap();
+			programs.decode_at(packet, None).unwrap();
 		}
 		let finished = programs.finish().unwrap();
 		let programs = &finished.programs;
@@ -2317,7 +2368,7 @@ mod test {
 		);
 		let mut null = vec![0x47, 0x1f, 0xff, 0x10];
 		null.resize(188, 0xff);
-		programs.decode(&null).unwrap();
+		programs.decode_at(&null, None).unwrap();
 		let Err(err) = programs.finish() else { panic!("no PAT") };
 		assert!(matches!(err, Error::Empty("its PAT listed a program")), "{err}");
 	}
@@ -2333,7 +2384,7 @@ mod test {
 			catalog::Config::default(),
 		);
 		let input = two_programs();
-		programs.decode(&input[..3 * 188]).unwrap();
+		programs.decode_at(&input[..3 * 188], None).unwrap();
 
 		// The finish's own steps, so the programs can be inspected after the failure.
 		let Err(err) = programs.end() else {
@@ -2355,11 +2406,11 @@ mod test {
 			moq_net::Path::from_static("event.hang"),
 			catalog::Config::default(),
 		);
-		programs.decode(&fifty_programs()[..188]).unwrap();
+		programs.decode_at(&fifty_programs()[..188], None).unwrap();
 		let mut null = vec![0x47, 0x1f, 0xff, 0x10];
 		null.resize(188, 0xff);
 		for _ in 0..1000 {
-			programs.decode(&null).unwrap();
+			programs.decode_at(&null, None).unwrap();
 		}
 		assert!(programs.programs.is_empty());
 		assert!(programs.demux.held() < 188, "held {} bytes", programs.demux.held());
@@ -2381,7 +2432,7 @@ mod test {
 		let mut null = vec![0x47, 0x1f, 0xff, 0x10];
 		null.resize(188, 0xff);
 		data.extend_from_slice(&null);
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert!(programs.pat.is_some());
 		assert_eq!(programs.stats().crc_error, 1);
 	}
@@ -2415,7 +2466,7 @@ mod test {
 		data.extend(es(0));
 		data.extend(pmt(2));
 		data.extend(es(2));
-		programs.decode(&data).unwrap();
+		programs.decode_at(&data, None).unwrap();
 		assert_eq!(programs.stats().continuity_count_error, 1);
 	}
 
@@ -2433,12 +2484,12 @@ mod test {
 
 		let input = two_programs();
 		let before = kio::clock::wall();
-		programs.decode(&input[..100]).unwrap();
+		programs.decode_at(&input[..100], None).unwrap();
 		assert!(
 			programs.programs.is_empty(),
 			"no program is known before the PAT is whole"
 		);
-		programs.decode(&input[100..]).unwrap();
+		programs.decode_at(&input[100..], None).unwrap();
 		let _finished = programs.finish().unwrap();
 		let after = kio::clock::wall();
 

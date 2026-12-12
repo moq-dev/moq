@@ -62,10 +62,6 @@ const OBSERVED = [
 	"video-priority",
 	"audio-priority",
 	"follow",
-	// Renamed to `follow`, observed only to refuse it.
-	"announced",
-	// Renamed to `lookahead`, observed only to refuse it.
-	"buffer",
 	"delay",
 	"lookahead",
 	"stretch",
@@ -285,10 +281,11 @@ export default class MoqWatch extends HTMLElement {
 	/**
 	 * Use this effect for subscriptions that should survive removing and reattaching the element.
 	 * The connection and media handles keep their identity across mounts. When discarding the
-	 * element permanently, call `element.signals.close()` to release its resources.
+	 * element permanently, call {@link close} to release its resources.
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
+	#closed = false;
 	// Each mirrored attribute's value as the property currently formats it.
 	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
 
@@ -428,6 +425,8 @@ export default class MoqWatch extends HTMLElement {
 	// This wouldn't be so bad if there was a destructor for web components to clean up our effects.
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		// A closed element has nothing left to mount.
+		if (this.#closed) return;
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
@@ -479,12 +478,6 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "video-priority") this.videoPriority = parsePriority("video", newValue);
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
-			else if (name === "announced" && newValue !== null)
-				throw new Error("moq-watch: `announced` was renamed to `follow`");
-			else if (name === "announced") this.#accept("announced");
-			else if (name === "buffer" && newValue !== null)
-				throw new Error("moq-watch: `buffer` was renamed to `lookahead`");
-			else if (name === "buffer") this.#accept("buffer");
 			else if (name === "delay") this.delay = parseDelay(newValue);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
@@ -684,7 +677,10 @@ export default class MoqWatch extends HTMLElement {
 	 * once they would sit further than `delay + lookahead` past the playhead. Audio that falls
 	 * behind, as after a stall, catches up by playing faster, and skips onto the clock only past
 	 * the larger of the lookahead and the {@link stretch}. Call `reset()` at each utterance boundary. Not a jitter buffer: live
-	 * streams leave it at zero and tune `delay`.
+	 * streams leave it at zero and tune `delay`. A nonzero lookahead joins audio and video
+	 * `delay + lookahead` behind the newest frame, so a reply written in one burst plays from its
+	 * opening, and asks for them oldest group first, so the opening never arrives after its live edge;
+	 * a relay also serving live viewers at the same priority forwards newest first.
 	 */
 	get lookahead(): Duration {
 		return this.controls.lookahead.peek();
@@ -774,6 +770,12 @@ export default class MoqWatch extends HTMLElement {
 	set echo(value: string | undefined) {
 		this.#echo.set(parseEcho(value ?? null));
 		this.#accept("echo");
+	}
+
+	/** Release the connection, decoders, and feedback for good; the element plays nothing afterward. */
+	close(): void {
+		this.#closed = true;
+		this.signals.close();
 	}
 }
 

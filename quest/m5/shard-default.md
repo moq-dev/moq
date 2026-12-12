@@ -60,7 +60,3 @@ way until a measurement justifies the flip.
 Update `doc/bin/relay/` for the default change.
 
 `runtime.workers` is `"shared" | "auto" | <n>`, defaulting to `"shared"`, so flipping the default changes only the default: `auto` already sizes the group from `available_parallelism`, capped at `MAX_SHARDS`.
-
-## Related
-
-- [kio channel contention](/quest/m5/kio-channel-contention/README.md) - its per-thread spikes run on the workers

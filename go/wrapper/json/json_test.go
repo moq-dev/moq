@@ -278,8 +278,8 @@ func TestDemand(t *testing.T) {
 	}
 }
 
-// TestCloseServesALateReader closes a stream a reader joined after its demand went
-// unwanted, and the broadcast asks for the track again.
+// TestCloseServesALateReader closes a stream serving a request while a reader still reads it, and
+// the broadcast asks for the track again.
 func TestCloseServesALateReader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
@@ -291,30 +291,42 @@ func TestCloseServesALateReader(t *testing.T) {
 	}
 	defer dynamic.Cancel()
 
-	stream, err := moqjson.NewStreamProducer(broadcast, publishTrack(t, broadcast, "events"))
+	// The subscribe completes once the request it makes is answered.
+	subscribed := make(chan *moq.TrackConsumer, 1)
+	go func() {
+		track, err := consumer.SubscribeTrack(ctx, "events", nil)
+		if err != nil {
+			t.Error(err)
+		}
+		subscribed <- track
+	}()
+	request, err := dynamic.RequestedTrack(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	demand, err := stream.Demand()
+	scale := uint64(1_000)
+	served, err := request.Accept(&moq.TrackInfo{Timescale: &scale})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := untilWanted(ctx, demand, false); err != nil {
+	stream, err := moqjson.NewStreamProducer(broadcast, served)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	late, err := moqjson.NewStreamConsumer(subscribeTrack(ctx, t, consumer, "events"))
+	reader := <-subscribed
+	if reader == nil {
+		t.FailNow()
+	}
+	late, err := moqjson.NewStreamConsumer(reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer late.Cancel()
 	stream.Close()
 
-	request, err := dynamic.RequestedTrack(ctx)
-	if err != nil {
+	if request, err = dynamic.RequestedTrack(ctx); err != nil {
 		t.Fatal(err)
 	}
-	scale := uint64(1_000)
 	track, err := request.Accept(&moq.TrackInfo{Timescale: &scale})
 	if err != nil {
 		t.Fatal(err)

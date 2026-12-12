@@ -110,8 +110,8 @@ int main(void) {
     CHECK(created > 0);
     uint32_t broadcast = (uint32_t)created;
     moq_audio_encoder_input input = {MOQ_AUDIO_SAMPLE_FORMAT_F32, 48000, 2};
-    moq_audio_encoder_output output = {"pcm", 3, 0, 0, 0, 0};
-    int32_t producer = moq_encode_audio((uint32_t)broadcast, "audio", 5, &input, &output, 0);
+    moq_audio_encoder_output output = {MOQ_AUDIO_CODEC_PCM, 0, 0, 0, 0};
+    int32_t producer = moq_encode_audio((uint32_t)broadcast, "audio", 5, &input, &output, NULL);
     CHECK(producer > 0);
     float pcm[960 * 2];
     for (size_t sample = 0; sample < 960; sample++) { pcm[sample * 2] = 0.25f; pcm[sample * 2 + 1] = -0.5f; }

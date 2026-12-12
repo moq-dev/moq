@@ -1,6 +1,6 @@
 # @moq/libav
 
-[libav.js](https://github.com/Yahweasel/libav.js) built to decode Opus and AAC, for the WebCodecs polyfill [`@moq/hang`](https://www.npmjs.com/package/@moq/hang) loads when a runtime has no native `AudioDecoder`, such as Node or Bun.
+[libav.js](https://github.com/Yahweasel/libav.js) built to decode Opus and AAC, for the WebCodecs polyfill [`@moq/watch`](https://www.npmjs.com/package/@moq/watch) and [`@moq/publish`](https://www.npmjs.com/package/@moq/publish) load when a browser has no native `AudioDecoder` or `AudioEncoder`.
 
 libav.js publishes no variant that decodes AAC, so this is its `opus-af` variant plus ffmpeg's native AAC parser and decoder. Only the single-threaded WebAssembly target ships.
 
@@ -11,7 +11,7 @@ import * as Polyfill from "@kixelated/libavjs-webcodecs-polyfill";
 await Polyfill.load({ LibAV, polyfill: true });
 ```
 
-Most apps never import this directly: `@moq/hang`'s `Util.Libav.polyfill()` does.
+Most apps never import this directly: `@moq/watch` and `@moq/publish` load it as their WebCodecs fallback.
 
 It loads a worker and WebAssembly from beside its own module, a path app bundlers may not keep. `@moq/watch` and `@moq/publish` ship both in their `assets/`, so a page under a strict CSP that hosts those and calls their `assets()` points the polyfill at its own copies.
 

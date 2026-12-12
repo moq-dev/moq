@@ -26,6 +26,8 @@ public final class Client: Sendable {
     ///   - websocket: The WebSocket fallback raced against QUIC for `http(s)` URLs.
     ///   - once: Dial once instead of redialing with backoff whenever the transport drops.
     ///   - backoff: Retry pacing for the automatic reconnect.
+    ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
+    ///     advertised in SETUP ahead of this package's.
     ///   - publish: The origin whose broadcasts are published to the remote.
     ///   - consume: The origin that receives the remote's broadcasts. With neither origin
     ///     given, both sides of each session share one, so a broadcast announced via
@@ -44,6 +46,7 @@ public final class Client: Sendable {
         websocket: WebSocketConfig = WebSocketConfig(),
         once: Bool = false,
         backoff: Backoff = Backoff(),
+        implementation: String? = nil,
         publish: OriginProducer? = nil,
         consume: OriginProducer? = nil
     ) throws {
@@ -67,7 +70,7 @@ public final class Client: Sendable {
                 websocket: websocket,
                 once: once,
                 backoff: backoff,
-                implementation: implementation,
+                implementation: implementationTokens(implementation),
                 publish: publish?.ffi,
                 consume: consume?.ffi
             ))
@@ -122,6 +125,12 @@ public final class Session: Sendable {
     /// Either derived from `Client(consume:)`, or auto-created.
     public var consume: OriginConsumer {
         OriginConsumer(ffi.consume())
+    }
+
+    /// Consume a named broadcast directly over this session without waiting for
+    /// prior announcements or discovery.
+    public func consumeBroadcast(_ path: String) throws -> BroadcastConsumer {
+        BroadcastConsumer(try ffi.consumeBroadcast(path: path))
     }
 
     /// Suspend until the session is over: an error when the connection gave up for

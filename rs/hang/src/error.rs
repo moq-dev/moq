@@ -29,10 +29,6 @@ pub enum Error {
 	#[error("invalid codec")]
 	InvalidCodec,
 
-	/// Failed to parse an integer value.
-	#[error("expected int")]
-	ExpectedInt(#[from] std::num::ParseIntError),
-
 	/// The timestamp is too large.
 	#[error("timestamp overflow")]
 	TimestampOverflow(#[from] moq_net::TimeOverflow),
@@ -68,6 +64,10 @@ pub enum Error {
 	/// An application catalog section's name collides with a member either catalog reserves.
 	#[error("reserved catalog section: {0}")]
 	ReservedSection(String),
+
+	/// A catalog number is NaN or infinite, which JSON writes as `null` and readers refuse.
+	#[error("catalog {0} must be finite")]
+	NotFinite(&'static str),
 }
 
 /// A Result type alias for hang operations.

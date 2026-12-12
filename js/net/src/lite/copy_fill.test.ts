@@ -738,7 +738,7 @@ test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets 
 
 // A publisher whose cache holds group 2 from frame 3 only has its serving reader fetch the head
 // from the track's handler and serves the group whole to a subscriber reading whole groups, as the
-// Rust `position_group` does: a cache only makes things faster. A refused head drops the group.
+// Rust `position_group` does: caching never breaks stream correctness. A refused head drops the group.
 // Routed, the publisher serves a relay's front, whose route copy asks that route's handler.
 test.each([
 	[Lite.ALPN_07, "local"],

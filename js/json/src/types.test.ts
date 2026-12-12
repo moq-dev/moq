@@ -22,7 +22,7 @@ test("track-owning wrappers take one options object", () => {
 	];
 	expect(arities).toEqual([1, 1, 1, 1, 1, 1]);
 
-	const producerTrack: SnapshotProducerInit["track"] = new Track.Producer("test");
+	const producerTrack: SnapshotProducerInit["track"] = new Track.Producer("test", {});
 	const consumerTrack: SnapshotConsumerInit["track"] = producerTrack;
 	expect(producerTrack).toBeDefined();
 	expect(consumerTrack).toBeDefined();
@@ -51,7 +51,7 @@ test("consumer options omit producer-only knobs", () => {
 });
 
 test("object literals reject producer knobs and positional tracks", () => {
-	const source = new Track.Producer("test");
+	const source = new Track.Producer("test", {});
 	const track = source.subscribe();
 	const reject = () => {
 		// @ts-expect-error deltas is producer-only
@@ -69,19 +69,19 @@ test("object literals reject producer knobs and positional tracks", () => {
 		// @ts-expect-error a positional track is not an options object
 		new Stream.Consumer(track);
 		// @ts-expect-error a positional track is not an options object
-		new Stream.Producer(new Track.Producer("test"));
+		new Stream.Producer(new Track.Producer("test", {}));
 		// @ts-expect-error Encoder does not take a track
-		new Snapshot.Encoder({ track: new Track.Producer("test") });
+		new Snapshot.Encoder({ track: new Track.Producer("test", {}) });
 		// @ts-expect-error Decoder does not take a track
 		new Snapshot.Decoder({ track });
 		// @ts-expect-error Encoder does not take a track
-		new Stream.Encoder({ track: new Track.Producer("test") });
+		new Stream.Encoder({ track: new Track.Producer("test", {}) });
 		// @ts-expect-error Decoder does not take a track
 		new Window.Decoder({ track });
 		// @ts-expect-error compression is set on the track
-		new Snapshot.Producer({ track: new Track.Producer("test"), compression: "deflate" });
+		new Snapshot.Producer({ track: new Track.Producer("test", {}), compression: "deflate" });
 		// @ts-expect-error compression is set on the track
-		new Stream.Producer({ track: new Track.Producer("test"), compression: "deflate" });
+		new Stream.Producer({ track: new Track.Producer("test", {}), compression: "deflate" });
 	};
 	expect(reject).toBeDefined();
 });

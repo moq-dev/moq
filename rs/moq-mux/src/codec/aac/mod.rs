@@ -90,6 +90,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// AudioSpecificConfig.
 ///
 /// Marked `#[non_exhaustive]`: build one with [`new`](Self::new) or [`parse`](Self::parse).
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
 	/// The leading audioObjectType: 2 for AAC-LC, 5 for HE-AAC (SBR), 29 for HE-AACv2 (PS).

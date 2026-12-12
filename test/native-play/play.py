@@ -233,6 +233,9 @@ def run():
             for child, _ in reversed(second):
                 stop(child)
             opens = (root / f"{version}-player.log").read_bytes().count(b"opened audio output")
+            # Switches reuse the speaker, and a transient backend error must not rebuild it.
+            if opens != 1:
+                raise RuntimeError(f"{version}: the player opened its audio output {opens} times; see the player log")
             print(
                 json.dumps(
                     {

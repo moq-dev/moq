@@ -9,9 +9,9 @@ A relay publishes its traffic counters as ordinary MoQ broadcasts, so any
 subscriber can read them: a dashboard, a billing meter, an aggregator in
 another region. This page is the wire contract for those broadcasts, enough to
 read them in any language. [`moq-stats`](https://docs.rs/moq-stats) is the Rust
-producer and consumer, [`@moq/stats`](https://github.com/moq-dev/moq/tree/main/js/stats)
-the JavaScript consumer (node discovery, typed frames, and bucket runs followed
-through the track listing), and the relay's [`[stats]`](/bin/relay/config#stats)
+producer and consumer, [`js/stats`](https://github.com/moq-dev/moq/tree/main/js/stats)
+an unpublished JavaScript consumer (node discovery, typed frames, and bucket runs
+followed through the track listing), and the relay's [`[stats]`](/bin/relay/config#stats)
 section turns it on.
 
 ## Media reports
@@ -44,9 +44,12 @@ it reads and records its newest arrival. In the browser, `<moq-publish stats>`
 and `echo-path` do the same for the [publisher](/lib/js/publish#stats-and-feedback),
 and `<moq-watch echo>` reports what its [player](/lib/js/watch#feedback)
 received, decoded, and played. Both reporters include uptime, PROBE RTT when
-available, and the loss counters their browser’s WebTransport implementation
-exposes. A publisher's `rate` is its transport's send estimate, beside its sent
-bytes; a viewer's is the peer's PROBE estimate of what it receives. See the
+available, and any loss counters their browser’s WebTransport implementation
+exposes. No shipping browser exposes WebTransport sent bytes or loss counters
+today, so a browser publisher's `loss` and `headroom` grade
+[`unknown`](#health). A publisher's `rate` is its transport's send estimate,
+beside its sent bytes; a viewer's is the peer's PROBE estimate of what it
+receives. See the
 [hang draft](/draft/moq-hang#media-stats) for track framing, field units, and
 the feedback convention.
 
@@ -65,7 +68,10 @@ program clock since its last access unit. Its losses are `resyncs`, bytes
 `discarded` scanning for audio sync, `unconfirmed` frames, `damaged` units,
 `unplaced` units the program clock could not place, the times the stream was
 `refused`, and its shares of `continuityCountError`, `transportError`, and
-`ptsError`. A TS-scrambled packet on a carried stream counts as `refused`.
+`ptsError`. A TS-scrambled packet on a carried stream counts as `refused`. On an
+SI PID's `.si` row, a section failing its CRC-32 counts as `damaged`, and a table
+refused for outgrowing the SI capture's budget as `refused` (only the largest
+table is refused; the other tables and the media carry on).
 
 Every PID but the null PID either takes a route or is counted. A listed stream
 the import cannot carry, such as `0x86` without a SCTE-35 registration, gets a
@@ -87,7 +93,7 @@ fixed limits:
 | `continuityCountError` | 1.4 `Continuity_count_error` |
 | `pmtError` | 1.5 `PMT_error_2` |
 | `transportError` | 2.1 `Transport_error` |
-| `crcError` | 2.2 `CRC_error`, on the PAT and PMT only |
+| `crcError` | 2.2 `CRC_error`, on the PAT and PMT only (SI counts on its `.si` row) |
 | `pcrRepetitionError` | 2.3a `PCR_repetition_error` |
 | `pcrDiscontinuityIndicatorError` | 2.3b `PCR_discontinuity_indicator_error` |
 | `ptsError` | 2.5 `PTS_error` |
@@ -450,6 +456,12 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 | `datagrams` | Datagrams of datagram tracks delivered. A datagram belongs to no group, so it counts in neither `groups` nor `frames`. |
 | `inflated` | Bytes inflated from compressed groups for plain readers, counted once per group however many share the copy. Not part of `bytes`, which counts payload as stored or sent. |
 | `stale` | Payload skipped because it aged past a subscriber's latency budget, with `bytes`, `frames`, and `groups`. Disjoint from the top-level payload counters. |
+| `drift` | Ingress only: the bytes of each complete frame of a live track with a timescale, by how late it arrived against the track's own best pace over the last 60 seconds: its arrival minus its timestamp, less the lowest such offset in that window. Keys are each bucket's exclusive upper edge, `50ms`, `100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, then `inf`; empty buckets are left out. A publisher that sends each frame as it is due stays under `50ms` while its frames' transfer times vary by less than 44 ms over the window: a clock 100 ppm off adds up to 6 ms across it. A frame that takes longer to arrive than the window's quickest, as a large frame does on a constant-rate link or any frame delayed by network jitter, reads late by the difference, and a publisher falling behind climbs further. History, which arrives behind the clock by design, is left out: a fetched group, or a frame of a group older than one whose frames already arrived, as when a viewer reaches back. Untimed tracks are left out too. |
+| `timestamp_regressions` | Ingress only: frames of a live track with a timescale whose timestamp is below the newest of the group before theirs, a timeline gone backwards. Within a group, the relay already refuses a frame below its predecessor. On `moq-lite-07`, where a group is keyed by its start, a group starting before the previous group's start reads as an earlier group, so only an overlap counts. |
+| `stalls` | Ingress only: gaps of more than one second between two complete frames of one publisher's broadcast, on any of its live tracks with a timescale: a publisher that stopped sending, or a frame that took more than a second to arrive. A gap spanning any of the broadcast's tracks' upstream feeds stopping is none, so a viewer pausing a track, or leaving a relay that drops its upstream subscription, reads as no stall. Only a frame of a track sending at least twice a second ends a gap, so a broadcast of sparse tracks alone, such as captions, a data track, or a node's own `.stats` telemetry, counts none. |
+
+`drift`, `timestamp_regressions`, and `stalls` reach the totals, the prefix
+tracks, and each bucket's totals, but not a bucket's per-path rows.
 
 ### Presence
 
@@ -457,7 +469,7 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 {
   "acme": {
     "requests": 3, "sessions_started": 12, "sessions_ended": 10,
-    "sent_bytes": 1048576, "received_bytes": 524288,
+    "sent_bytes": 1048576, "received_bytes": 524288, "transmitted_bytes": 1064960,
     "sessions_refused": { "refused": 0, "unavailable": 0, "request": 0, "forbidden": 0, "membership": 0, "expired": 0 },
     "sessions_failed": { "idle_timeout": 1, "transport": 0, "application": 0, "expired": 0 },
     "announces_peak": 40, "subscriptions_peak": 900,
@@ -483,6 +495,24 @@ bucket's `paths` count. A changed label moves later presence and bytes; bytes
 before the change remain under the old label. Older readers ignore these fields
 and newer readers default missing fields to zero.
 
+`sent_bytes` counts sent payload once the peer acknowledged it, so payload on a
+stream reset before its acknowledgment, as when a subscriber skips stale groups,
+switches tracks, or leaves, never counts. `transmitted_bytes` counts the same
+payload once it first went out on the wire instead: what a reset discarded after
+it went out still counts, what was still queued in the transport does not, and a
+retransmit counts nothing more. Between two readouts, the `wire_tx` delta minus
+the `transmitted_bytes` delta is then transport overhead alone: framing,
+acknowledgments, control, and retransmits. Take deltas, never the absolute
+difference: a `presence.json` hold starts `wire_tx` from zero, while
+`transmitted_bytes` stays cumulative like `sent_bytes`. A transport that cannot
+see when bytes go out counts them as the stream takes them, and datagrams count
+in both as the transport takes them. Payload no wire counter covers, such as
+HTTP responses, counts only in `sent_bytes`, so it never reads as overhead. A
+relay that predates the field omits it, and a sum over such a relay, as when
+merging several, omits it too rather than report overhead from part of the
+sessions behind its `wire_tx`. Read a missing `transmitted_bytes` as unknown,
+not zero.
+
 The label is the grant's `label`, a path the auth server picks to attribute
 usage, independent of the root that scopes what the session may access. A grant
 without a `label` counts under the empty label, never under its root.
@@ -498,7 +528,7 @@ records its connection's cumulative totals on it, and holds the returned guard.
 Dropping the guard records the final reading.
 `moq-srt` fills one per connection through the `wire` field of its `Import` and
 `Export`: SRT packet bytes, headers and retransmits included, without IP and
-UDP, refreshed every 250 ms, so a connection's last quarter second goes uncounted.
+UDP, refreshed every 250 ms and once more when the connection ends.
 
 A qmux session over TCP, which is every WebSocket session, counts the kernel's
 `TCP_INFO` bytes for its socket. `wire_tx` includes TLS, WebSocket, and qmux

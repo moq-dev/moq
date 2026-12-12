@@ -172,6 +172,60 @@ export const METRICS = {
 		description:
 			"Chromium's render capacity: the share of each quantum's budget the graph used. High says the runner, not the player, was short of time.",
 	},
+	video_freezes: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["total", "per_min"],
+		description:
+			"Video freezes: gaps between the pictures the player put up longer than two frame intervals, including one still open at the end.",
+	},
+	video_freeze_ms: {
+		unit: "ms",
+		clock: "viewer",
+		aggregations: ["total", "max"],
+		description: "How long the picture stood still in those freezes, summed, and the longest one as `max`.",
+	},
+	video_skew_ms: {
+		unit: "ms",
+		clock: "media",
+		aggregations: ["p50", "p95"],
+		description:
+			"Each picture's gap to audio as it went up: the audio playhead minus the picture's timestamp. Positive is video behind audio.",
+	},
+	video_recover_ms: {
+		unit: "ms",
+		clock: "viewer",
+		aggregations: ["max"],
+		description:
+			"After each rise in the shaped rate, how long until video played two seconds without a freeze: from the rise to the start of that stretch, or to the next change if none began.",
+	},
+	video_downgrade_ms: {
+		unit: "ms",
+		clock: "viewer",
+		aggregations: ["max"],
+		description:
+			"After each fall in the shaped rate that leaves no room for the rung playing plus audio, how long until the first picture of a rung that fits went up.",
+	},
+	video_upgrade_ms: {
+		unit: "ms",
+		clock: "viewer",
+		aggregations: ["max"],
+		description:
+			"After each rise in the shaped rate that makes room for the top rung plus audio, how long until the top rung's first picture went up.",
+	},
+	video_switches: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["total"],
+		description: "Changes of rung between consecutive pictures in the window.",
+	},
+	video_reversals: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["max"],
+		description:
+			"Oscillation: the most times within one rate step the rung turned back the way it came, counted from the rung playing as the rate changed. A clean step has none, however many rungs it walks.",
+	},
 } as const satisfies Record<string, MetricSpec>;
 
 /** Every `<metric>_<aggregation>` key, in schema order, so tables read the same every run. */
@@ -369,6 +423,36 @@ export type Stall = {
 	stalled: boolean;
 };
 
+/** A video picture the canvas painted, as the page saw it. */
+export type Frame = {
+	/** When it went up, on the `viewer` clock. */
+	at: Ms;
+	/** Its timestamp, on the `media` clock. */
+	timestamp: Ms;
+	/** Its displayed height in pixels, which names its rung. */
+	height: number;
+	/** The audio playhead at that instant, on the `media` clock, or absent with none. */
+	audio?: Ms;
+};
+
+/** A video rendition the catalog advertised: one rung of the ladder. */
+export type Rung = {
+	name: string;
+	/** Its advertised bitrate, bits per second. */
+	bitrate?: number;
+	/** Its coded height in pixels. */
+	height?: number;
+	/** Its advertised frame rate, frames per second. */
+	framerate?: number;
+};
+
+/** One shaped downlink rate, from `at` until the next, on the `viewer` clock. */
+export type RateStep = {
+	at: Ms;
+	/** Bits per second. */
+	bps: number;
+};
+
 /** Native only: audio resuming after a silence the publisher declared, such as a push-to-talk mute. */
 export type Utterance = {
 	/** When the player wrote it to the speaker, on the `viewer` clock. */
@@ -426,6 +510,10 @@ export type Sample = {
 	accelerated?: Ms;
 	/** The current connection PROBE round trip. */
 	rtt?: Ms;
+	/** The connection's receive estimate from PROBE, bits per second: what ABR divides. */
+	estimate?: number;
+	/** The video rendition the player selected, which may not have shown yet. */
+	rendition?: string;
 	/** The selected rendition's advertised jitter at this sample. */
 	jitter?: Ms;
 	/** The selected rendition's advertised delay at this sample. */
@@ -449,6 +537,8 @@ export type Sample = {
 	gaps?: Gap[];
 	/** Stall changes since the previous sample. */
 	stalls?: Stall[];
+	/** Video pictures put up since the previous sample. */
+	frames?: Frame[];
 	/** Native only: cumulative device time filled with comfort noise for a declared silence. */
 	comfort?: Ms;
 	/** Native only: utterances resumed since the previous sample. */
@@ -471,6 +561,12 @@ export type Environment = {
 	largest?: number;
 	/** The AudioContext's rate, Hz, which the render clock counts in. Natively, the output device's. */
 	contextRate?: number;
+	/** The audio rendition's advertised bitrate, bits per second. */
+	bitrate?: number;
+	/** The video ladder the catalog advertised, absent on an audio-only broadcast. */
+	video?: Rung[];
+	/** `performance.timeOrigin`: the Unix epoch, in ms, of the `viewer` clock's zero. */
+	timeOrigin?: Ms;
 };
 
 // ── what a row reduces to ───────────────────────────────────────────────────

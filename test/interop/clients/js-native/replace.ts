@@ -28,7 +28,7 @@ const serving = (async () => {
 	for await (const request of claim.requested()) request.serve(broadcast);
 })();
 
-// The aborted track no longer holds the name, so its replacement takes it.
+// The closed track no longer holds the name, so its replacement takes it.
 function replacement(): Moq.Track.Producer {
 	const created = broadcast.createTrack("value", { maxAge: null });
 	if (!created) throw new Error("the track already exists");
@@ -88,11 +88,11 @@ try {
 	write(0n);
 	ordered = subscribe(0, 0n);
 	check(await ordered.readFrame(), 0n);
-	// Leave the old-group miss to the relay, as a failed live source does. This loop checks
+	// Leave the old-group miss to the relay, as a stopped live source does. This loop checks
 	// only that each reader reaches the replacement; the explicit fetches below assert the codec.
 	for (let sequence = 1n; sequence <= 64n; sequence++) {
 		const continued = ordered.readFrame();
-		track.abort(new Moq.Errors.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.close();
 		track = replacement();
 		write(sequence);
 		check(await continued, sequence);
@@ -102,7 +102,7 @@ try {
 	}
 	for (const [index, sequence] of [66n, 68n].entries()) {
 		const continued: ReturnType<Moq.Track.Ordered["readFrame"]> = ordered.readFrame();
-		track.abort(new Moq.Errors.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.close();
 		track = replacement();
 		const requests = track.requests();
 		write(sequence, requests);
@@ -144,7 +144,10 @@ try {
 			const fetched = await fetching;
 			try {
 				assert.equal(fetched.start, future);
-				assert.equal(await fetched.readString(), String(future));
+				assert.equal(
+					await fetched.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload)),
+					String(future),
+				);
 			} finally {
 				fetched.close();
 			}

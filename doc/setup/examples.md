@@ -19,8 +19,7 @@ migration guides.
 | Send input back to a live application | [MoQ Boy](/bin/demo#moq-boy) | [`demo/boy`](https://github.com/moq-dev/moq/tree/main/demo/boy) |
 | Send input and receive live video over a direct connection | [Relay-free MoQ](/bin/demo#relay-free-interactive-video) | [`demo/relay-free`](https://github.com/moq-dev/moq/tree/main/demo/relay-free) |
 | Stream a simulator and send controls | [CARLA](/bin/demo#carla) | [`demo/carla`](https://github.com/moq-dev/moq/tree/main/demo/carla) |
-| Play 360 or VR180 video with spatial audio in a headset | [VR](/bin/demo#vr) | [`demo/vr`](https://github.com/moq-dev/moq/tree/main/demo/vr) |
-| Bring an existing media tool | [OBS](/bin/obs), [GStreamer](/bin/gstreamer), or [gateways](/bin/#gateways) | [`demo/pub`](https://github.com/moq-dev/moq/tree/main/demo/pub), [`demo/sub`](https://github.com/moq-dev/moq/tree/main/demo/sub) |
+| Bring an existing media tool | [OBS](/bin/obs), [GStreamer](/bin/gstreamer), or [gateways](/bin/#gateways) | [`demo/pub`](https://github.com/moq-dev/moq/tree/main/demo/pub) |
 
 Run checkout examples inside the [Nix dev shell](/setup/dev). Each demo's
 README or recipe describes its tools and inputs.

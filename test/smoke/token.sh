@@ -5,8 +5,8 @@
 # in several flavours from several registries:
 #
 #   - rust    : `moq auth` from the moq-cli crate or the moq package (cargo / brew / apt) or the moq flake (nix)
-#   - js-node : the @moq/auth npm package's `moq-auth` CLI, run under node
-#   - js-bun  : the same published npm package, run under bun
+#   - js-node : the @moq/auth npm package, driven by clients/token/js/token.mjs under node
+#   - js-bun  : the same published npm package and adapter, run under bun
 #
 # A token minted by any one of these must verify under every other one, or a
 # relay keyed by implementation A would reject a perfectly valid token from a
@@ -19,7 +19,7 @@
 #
 # This is the install/packaging companion to moq's in-tree token unit tests:
 # those run against workspace source with hardcoded fixtures; this runs the
-# real CLIs a user installs, live on both sides.
+# real packages a user installs, live on both sides.
 set -euo pipefail
 
 SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -33,9 +33,8 @@ VERIFIERS="rust"
 # can't silently stop exercising one. Override with --algorithms / TOKEN_ALGORITHMS.
 ALGORITHMS="${TOKEN_ALGORITHMS:-HS256,EdDSA,ES256,RS256}"
 
-# The Rust CLI under test, as a command prefix: the same `moq` binary smoke.sh
-# tests (CLI_BIN, else PATH), since moq-token-cli was folded into `moq auth`
-# (moq-dev/moq#3684). TOKEN_BIN overrides the whole prefix.
+# The Rust CLI under test, as a command prefix: `moq auth` from the same `moq`
+# binary smoke.sh tests (CLI_BIN, else PATH). TOKEN_BIN overrides the whole prefix.
 TOKEN="${TOKEN_BIN:-${CLI_BIN:-moq} auth}"
 
 # The published Docker image for the `rust-docker` cell. Untagged = :latest, the
@@ -93,8 +92,6 @@ needs() {
 }
 
 TMP=$(mktemp -d)
-CLI_NODE="" # node + @moq/auth CLI path (set in prepare)
-CLI_BUN=""  # bun  + @moq/auth CLI path (set in prepare)
 BROKEN_IMPLS=""
 
 mark_broken() {
@@ -130,7 +127,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # Symmetric (HS256): sign.jwk == verify.jwk (shared secret).
 # Asymmetric (EdDSA/ES256/RS256): verify.jwk is the public half.
 # Key encodings cross over fine: the Rust CLI writes base64url-JSON and reads
-# either; @moq/auth writes plain JSON and reads either.
+# either; the @moq/auth adapter writes plain JSON and reads either.
 
 cli_for() {
     # The command prefix that runs each implementation's token CLI. The word
@@ -142,8 +139,8 @@ cli_for() {
         # key/token files token.sh hands it. The image bundles the nix store, so
         # the binary's libiconv deps resolve (the brew bottle's bug doesn't apply).
         rust-docker) echo "$DOCKER run --rm --user $(id -u):$(id -g) -v $TMP:$TMP -w $TMP $DOCKER_TOKEN_IMAGE auth" ;;
-        js-node) echo "node $CLI_NODE" ;;
-        js-bun) echo "bun $CLI_BUN" ;;
+        js-node) echo "node $JS_DIR/token.mjs" ;;
+        js-bun) echo "bun $JS_DIR/token.mjs" ;;
         *) return 1 ;;
     esac
 }
@@ -260,21 +257,7 @@ if needs js-node || needs js-bun; then
     if ! have bun; then
         for v in js-node js-bun; do needs "$v" && mark_broken "$v" "bun not found (needed to install)"; done
     elif (cd "$JS_DIR" && bun install) >"$TMP/js-install.log" 2>&1; then
-        # Resolve the published CLI path under each runtime we actually need.
-        if needs js-bun; then
-            if CLI_BUN=$(cd "$JS_DIR" && bun resolve-bin.mjs 2>"$TMP/js-bun-resolve.log"); then :; else
-                mark_broken js-bun "could not resolve @moq/auth CLI under bun"
-                sed 's/^/        /' "$TMP/js-bun-resolve.log" >&2 || true
-            fi
-        fi
-        if needs js-node; then
-            if ! have node; then
-                mark_broken js-node "node not found"
-            elif CLI_NODE=$(cd "$JS_DIR" && node resolve-bin.mjs 2>"$TMP/js-node-resolve.log"); then :; else
-                mark_broken js-node "could not resolve @moq/auth CLI under node"
-                sed 's/^/        /' "$TMP/js-node-resolve.log" >&2 || true
-            fi
-        fi
+        if needs js-node && ! have node; then mark_broken js-node "node not found"; fi
     else
         for v in js-node js-bun; do needs "$v" && mark_broken "$v" "bun install failed"; done
         sed 's/^/        /' "$TMP/js-install.log" >&2 || true

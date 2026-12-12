@@ -3,7 +3,6 @@ use crate::frame::{self, Cached, Payload};
 use crate::model::object::Fields;
 use crate::{Error, Result, StreamError, stats};
 use bytes::Bytes;
-use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 /// A small batch of completed frames, drained from the shared group state under one
@@ -11,9 +10,8 @@ use std::sync::Arc;
 ///
 /// Each [`super::Consumer::poll_read_frame`] otherwise takes the group mutex and allocates a
 /// waker just to clone one `Bytes`; draining a batch amortizes both across `CAP`
-/// frames. Storage is uninitialized and allocated by the first non-empty fill, so a
-/// consumer that never reads whole frames, or drains through a higher-level buffer,
-/// pays nothing. Inline storage would triple the size of every [`super::Consumer`], which
+/// frames. Storage is allocated by the first non-empty fill, so a consumer that never
+/// reads whole frames, or drains through a higher-level buffer, pays nothing. Inline storage would triple the size of every [`super::Consumer`], which
 /// moves by value through each layer that hands out a group.
 ///
 /// The frame buffer's allocation also holds its cursor and optional metadata pointers,
@@ -26,9 +24,9 @@ pub(super) struct Prefetch {
 }
 
 struct Batch {
-	// Initialized, not-yet-taken frames are `frames[pos..len]`; the rest are uninitialized.
+	// Not-yet-taken frames are `frames[pos..len]`; the rest are empty.
 	// A slot whose frame is in `chains` holds an empty payload.
-	frames: [MaybeUninit<frame::Frame>; Prefetch::CAP],
+	frames: [Option<frame::Frame>; Prefetch::CAP],
 	// Segmented payloads for `frames`, allocated by the first batch that carries one.
 	chains: Option<Box<[Option<frame::Chain>; Prefetch::CAP]>>,
 	// Relay metadata for `frames`, allocated by the first batch that carries any.
@@ -85,8 +83,9 @@ impl Prefetch {
 		if batch.pos == batch.len {
 			return None;
 		}
-		// SAFETY: `pos < len`, so this slot was written by `push` and not yet taken.
-		let frame = unsafe { batch.frames[batch.pos].assume_init_read() };
+		let frame = batch.frames[batch.pos]
+			.take()
+			.expect("written by push and not yet taken");
 		batch.pos += 1;
 		Some(frame)
 	}
@@ -110,7 +109,10 @@ impl Prefetch {
 		let Some(batch) = &mut self.batch else {
 			return;
 		};
-		debug_assert_eq!(batch.pos, batch.len, "a refill of a non-empty batch would leak frames");
+		debug_assert_eq!(
+			batch.pos, batch.len,
+			"a refill of a non-empty batch would drop unread frames"
+		);
 		batch.pos = 0;
 		batch.len = 0;
 		if !inflated {
@@ -133,7 +135,7 @@ impl Prefetch {
 	pub(super) fn push(&mut self, entry: &Entry, inflated: bool) -> u64 {
 		let batch = self.batch.get_or_insert_with(|| {
 			Box::new(Batch {
-				frames: [const { MaybeUninit::uninit() }; Self::CAP],
+				frames: [const { None }; Self::CAP],
 				chains: None,
 				fields: None,
 				inflated: None,
@@ -153,7 +155,7 @@ impl Prefetch {
 				Bytes::new()
 			}
 		};
-		batch.frames[at].write(frame::Frame {
+		batch.frames[at] = Some(frame::Frame {
 			timestamp: entry.frame.timestamp,
 			payload,
 			created: entry.frame.created,
@@ -257,17 +259,22 @@ impl Prefetch {
 		for i in batch.pos..batch.len {
 			match job.get(local + i) {
 				Ok(payload) => {
-					// SAFETY: slots in `pos..len` are initialized (written by `push`, not yet popped).
-					unsafe { batch.frames[i].assume_init_mut() }.payload = payload;
-					if let Some(chains) = &mut batch.chains {
-						chains[i] = None;
-					}
+					let slot = batch.frames[i].as_mut().expect("written by push and not yet taken");
+					// A frame inflated past one segment stays in segments, as `push` keeps one.
+					slot.payload = match (payload, &mut batch.chains) {
+						(Payload::Whole(bytes), Some(chains)) => {
+							chains[i] = None;
+							bytes
+						}
+						(Payload::Whole(bytes), None) => bytes,
+						(Payload::Chain(chain), chains) => {
+							chains.get_or_insert_default()[i] = Some(chain);
+							Bytes::new()
+						}
+					};
 				}
 				Err(err) => {
-					for slot in &mut batch.frames[i..batch.len] {
-						// SAFETY: as above, and `len` drops below them right after.
-						unsafe { slot.assume_init_drop() };
-					}
+					batch.frames[i..batch.len].fill_with(|| None);
 					batch.len = i;
 					job.plain.trim();
 					return if i == batch.pos { Err(err) } else { Ok(()) };
@@ -286,9 +293,8 @@ impl Prefetch {
 		let Some(batch) = &self.batch else {
 			return (0, 0);
 		};
-		for slot in &batch.frames[batch.pos..batch.len] {
-			// SAFETY: slots in `pos..len` are initialized (written by `push`, not yet popped).
-			bytes += unsafe { slot.assume_init_ref() }.payload.len() as u64;
+		for frame in batch.frames[batch.pos..batch.len].iter().flatten() {
+			bytes += frame.payload.len() as u64;
 		}
 		if let Some(chains) = &batch.chains {
 			bytes += chains[batch.pos..batch.len]
@@ -301,80 +307,5 @@ impl Prefetch {
 	}
 }
 
-impl Drop for Batch {
-	fn drop(&mut self) {
-		for slot in &mut self.frames[self.pos..self.len] {
-			// SAFETY: slots in `pos..len` are initialized and were never taken.
-			unsafe { slot.assume_init_drop() };
-		}
-	}
-}
-
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::model::flate;
-	use crate::{Timestamp, cache, track};
-
-	#[test]
-	fn drop_with_partial_batch() {
-		let mut prefetch = Prefetch::default();
-		let owner = Arc::<[u8]>::from(&b"frame"[..]);
-		for _ in 0..2 {
-			let payload = Bytes::from_owner(owner.clone());
-			let entry = Entry::plain(frame::Frame::new(Timestamp::ZERO, payload).into(), 0);
-			prefetch.push(&entry, false);
-		}
-		assert_eq!(prefetch.buffered(), (2, 10));
-
-		let first = prefetch.pop().unwrap();
-		assert_eq!(prefetch.buffered(), (1, 5));
-		assert_eq!(Arc::strong_count(&owner), 3);
-		drop(prefetch);
-		assert_eq!(Arc::strong_count(&owner), 2);
-		assert_eq!(first.payload.as_ref(), b"frame");
-		drop(first);
-		assert_eq!(Arc::strong_count(&owner), 1);
-	}
-
-	#[kio::test]
-	async fn inflation_failure_truncates_the_batch() {
-		let mut group = super::super::Producer::new(
-			0u64.into(),
-			track::Info::default().with_compression(track::Compression::Deflate),
-			cache::Track::new(
-				cache::Pool::unbounded(),
-				Default::default(),
-				Default::default(),
-				kio::Weak::new(),
-			),
-		);
-		let mut encoder = flate::Encoder::new();
-		for (payload, declared) in [(b"first", 5), (b"wrong", 6), (b"third", 5)] {
-			let slice = encoder.frame(payload);
-			let header = frame::Header {
-				info: frame::Info {
-					size: slice.len() as u64,
-					timestamp: Timestamp::unscaled(0),
-				},
-				fields: None,
-				inflated: Some(declared),
-			};
-			let mut frame = group.create_object(header).unwrap();
-			frame.write(slice).unwrap();
-			group = frame.finish().unwrap();
-		}
-		let group = group.finish().unwrap();
-
-		let mut prefetch = Prefetch::default();
-		let job = {
-			let state = group.handle.state.read();
-			prefetch.fill(&state, 0, Prefetch::CAP, false).unwrap().unwrap()
-		};
-		assert_eq!(prefetch.buffered().0, 3);
-		prefetch.inflate(&job, 0, &stats::Meter::default()).unwrap();
-		assert_eq!(prefetch.buffered(), (1, 5));
-		assert_eq!(prefetch.pop().unwrap().payload.as_ref(), b"first");
-		assert!(prefetch.pop().is_none());
-	}
-}
+mod tests;

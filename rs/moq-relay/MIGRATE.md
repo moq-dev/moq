@@ -3,213 +3,181 @@
 How to update your code, invocation, and config for each breaking change, newest first.
 Rolling a cluster across a release also follows the [upgrade guide](https://moq.dev/setup/upgrade).
 
-## Unreleased
+## 0.17 -> 0.22
 
-### `Lease::new` validates its grant
+### Grants are prefixes, and QUIC enforces bitrate caps ([#9251](https://github.com/moq-dev/moq/pull/9251), [#7535](https://github.com/moq-dev/moq/pull/7535))
 
-`Lease::new` refuses a grant `Grant::validate` refuses, as an auth server's answer
-already was: one that grants nothing, marks a non-peer upstream, revalidates without a
-bound, names an invalid tier or label, or has expired. Fix the grant an embedder builds;
-an expired one is refused as `Refusal` reason `expired`.
+`auth::Granted::{publish, subscribe}` are `moq_auth::Access`, a prefix set (`path`) and an optional `rate` cap, instead of `moq_auth::Patterns`.
+Public rules (`--auth-public`, `--auth-public-publish`, `--auth-public-subscribe`, TOML `public*`) refuse a wildcard at startup: write `anon/**` as `anon`, and `**` as the empty prefix `""`.
+A token or auth-server grant naming `foo/**` or `**` still reads as that prefix.
+A grant may cap a role's bitrate. A QUIC session holds the connection to it through its pacer; a session over any other transport is refused a capped grant rather than served past it.
 
-### Shutdown reports deadline cuts separately from end reports
+### Only a cluster link lists hidden routes ([#9055](https://github.com/moq-dev/moq/pull/9055), [#8933](https://github.com/moq-dev/moq/pull/8933))
 
-`shutdown::Observer::drained()` now returns `shutdown::Drained` instead of `()`.
-Callers that match its result against `()` should discard it or read the summary.
-An embedder's drain alert can page on `forced`: sessions still open at the deadline.
-`ending` counts sessions already closed strictly before it but still reporting their end,
-and `elapsed` measures the drain itself, even when the first observer arrives later.
-Sample `Observer::tally()` or await `Observer::changed()` for the live `Tally { open, ending }`.
+Only a grant marking a cluster link (`"link": "peer"`, with `"peer": true` beside it while relays before 0.22 run) lists `.`-named routes to a session that did not ask for them.
+Have the auth server mark cluster peers (`moq auth serve --mtls-link peer`) before upgrading, or a peer below moq-lite-07 loses those paths.
+A certificate-only peer the server does not mark gets `[limits.client]`, not `[limits.peer]`, so it is closed with `TOO_MANY_REQUESTS` past 1000 announced broadcasts.
 
-`session::View` adds `closed: Option<kio::clock::Wall>`; add it to struct literals.
-`GET /sessions` omits `closed` while open and includes its Unix seconds timestamp
-while the session finishes reporting its end. Refused SETUP replies remain refusals,
-not forced cuts. No protocol wire change.
+### Clients are capped by default ([#6535](https://github.com/moq-dev/moq/pull/6535), [#10685](https://github.com/moq-dev/moq/pull/10685))
 
-### Transport and HTTP cryptography use rind
+A client session may announce at most 1000 broadcasts (`limits.client.announces`, `--limits-client-announces`) and hold 256 MiB in the newest groups it publishes (`limits.client.live_edges`); a peer the auth server marks gets `[limits.peer]` (100000 announces, no live-edge bound).
+Past the announce limit a session is closed with `TOO_MANY_REQUESTS`. Raise the limits for a client that publishes more.
+`live_edges` takes a size such as `"512MiB"`, a percentage of memory, or `"none"` for no bound; a zero is refused.
 
-The relay checks rind CPU support at startup, including `Relay::load` for embedders.
-Its HTTP clients and HTTPS listener use rustls without enabling another crypto provider.
-x86\_64 CPUs without crypto extensions and aarch64 Raspberry Pi 4, CM4, and Zero 2 W remain supported through rind's software paths; aarch64 requires NEON and armv7 remains supported.
-No configuration or wire format changes.
+### The cache keeps 10% of memory free by default ([#9269](https://github.com/moq-dev/moq/pull/9269), [#10685](https://github.com/moq-dev/moq/pull/10685))
 
-### Built-in ACME is removed ([#7803](https://github.com/moq-dev/moq/pull/7803))
+With neither `cache.capacity` nor `cache.headroom` set, the cache is no longer unbounded in bytes: it targets 10% of system memory (or the cgroup limit) free, as `headroom = "10%"` does.
+Set `cache.headroom = "none"` (`--cache-headroom none`) to keep the released unbounded cache, or set `capacity`.
+`capacity` and `headroom` take bytes (`"8GiB"`, or a TOML integer), a percentage, or `"none"`, and a `headroom` that comes to zero bytes stops startup naming `"none"`.
+In Rust, `cache::Config::{capacity, headroom}` are `Option<moq_relay::Size>` instead of `Option<String>`: parse one with `"10%".parse::<moq_relay::Size>()?`, or use `Size::NONE` or `Size::from(bytes)`.
 
-Remove the `acme` Cargo feature, `[acme]` table, `--acme-*` flags, and `MOQ_ACME_*` variables.
-In Rust, remove `Config::acme` and uses of `moq_relay::acme::Config`.
-The removed flags, TOML table, and environment variables are refused as unknown settings.
-Have an external certificate manager issue and renew the certificate, then set `listen.tls.cert` / `key` and, for HTTPS, `web.https.cert` / `key` to its PEM files; both listeners reload changes.
-For local development, `listen.tls.generate` still creates self-signed certificates.
+### Renamed flags, environment variables, and keys ([#6522](https://github.com/moq-dev/moq/pull/6522), [#6535](https://github.com/moq-dev/moq/pull/6535), [#8924](https://github.com/moq-dev/moq/pull/8924), [#9876](https://github.com/moq-dev/moq/pull/9876))
 
-The NixOS module also removes `services.moq-relay.acme.*`: use `services.moq-relay.tls.certs` for externally managed certificates, or `tls.generate` for development.
-If you used `acme.httpsPort`, configure the HTTPS listener separately through the service's `MOQ_WEB_HTTPS_LISTEN`, `MOQ_WEB_HTTPS_CERT`, and `MOQ_WEB_HTTPS_KEY` environment variables, and grant `CAP_NET_BIND_SERVICE` if its port is below 1024.
+Each released spelling still parses but stops startup naming its replacement.
 
-### `/nodes` lists peers that are down ([#7776](https://github.com/moq-dev/moq/pull/7776))
+| Before | After |
+| --- | --- |
+| `--listen-quic-lb-id`, `--listen-quic-lb-nonce` (`MOQ_LISTEN_QUIC_LB_*`) | `--listen-lb-id`, `--listen-lb-nonce` (`MOQ_LISTEN_LB_*`); TOML `listen.lb.*` unchanged |
+| `--cluster-connect-api` (`MOQ_CLUSTER_CONNECT_API`), `[cluster] connect_api` | `--cluster-api-url` (`MOQ_CLUSTER_API_URL`), `[cluster.api] url` |
+| `--cluster-connect-api-tls-root`, `[cluster] connect_api_tls_root` | `--cluster-api-root` (`MOQ_CLUSTER_API_ROOT`), `[cluster.api] root` |
+| `--backoff-*` (`MOQ_BACKOFF_*`) | `--connect-backoff-*` (`MOQ_CONNECT_BACKOFF_*`); TOML `[connect.backoff]` unchanged |
+| `--goaway-*` (`MOQ_GOAWAY_*`) | `--connect-goaway-*` (`MOQ_CONNECT_GOAWAY_*`); TOML `[connect.goaway]` unchanged |
+| `--quic-keep-alive` (`MOQ_QUIC_KEEP_ALIVE`), `quic.keep_alive` | `--quic-ping-interval` (`MOQ_QUIC_PING_INTERVAL`), `quic.ping_interval` |
 
-The internal `/nodes` endpoint lists every configured outbound peer, not only those with a live session.
-A peer that is connecting, retrying, or has never connected has an empty `connections` array, so tooling that counts entries as live peers must count those with a nonempty `connections` instead.
-Each connection adds `transport`, and each peer adds `last_connected_seconds_ago`, null until its first successful connect.
-A LAN peer is named by its mDNS identity instead of the first address dialed, whose path carried its credential.
+In Rust, `cluster::Config::{connect_api, connect_api_tls_root}` are `cluster::Config::api` (`api::Config { url, root }`).
 
-### Stats are configured in `cluster::Options` ([#7673](https://github.com/moq-dev/moq/pull/7673))
+### Removed settings ([#6529](https://github.com/moq-dev/moq/pull/6529), [#8023](https://github.com/moq-dev/moq/pull/8023), [#8927](https://github.com/moq-dev/moq/pull/8927), [#9387](https://github.com/moq-dev/moq/pull/9387), [#10685](https://github.com/moq-dev/moq/pull/10685))
 
-`Cluster::with_stats` is removed, and `stats::Config::build` is no longer public. Pass the stats config to `Cluster::new` instead, which builds the producer on the cluster's origin and runs its publisher in the returned `Driver`:
+- `--cluster-id` (`MOQ_CLUSTER_ID`, `[cluster] id`, `cluster::Config::id`) stops startup: the node ID is random on every start and nothing pins it. A zero-cost cluster link is refused.
+- `--connect` and `--connect-token` (`MOQ_CONNECT`, `MOQ_CONNECT_TOKEN`) stop startup on the relay, and `connect.url` and `connect.tokens` are refused as unknown keys: list peers with `--cluster-connect` (`MOQ_CLUSTER_CONNECT`) and give them `--cluster-token` or a `token` on a peer object.
+- `--connect-once` (`MOQ_CONNECT_ONCE`, `connect.once`) is an unknown setting: cluster dials always reconnect.
+- A cluster peer object's `egress`, in config or an `api.url` response, is refused as an unknown field (`cluster::Peer::{egress, with_egress}` are removed). Delete it; any accepted value equalled `cost`, so routing does not change. On an invalid API response the relay keeps its last good peer list.
 
-```rust
-// Before
-let (cluster, driver) = Cluster::new(options)?;
-let (stats, publisher) = stats_config.build(cluster.origin.clone())?;
-let cluster = cluster.with_stats(stats, publisher);
+### `--cluster-mesh` and `--cluster-linger` are unknown flags (#4818)
 
-// After
-let (cluster, driver) = Cluster::new(options.with_stats(stats_config))?;
-```
-
-Read the registry from `cluster.stats`; `Relay::stats` still returns the producer. Publishing runs only while the driver is polled, which `Relay::run` does, and stops when the driver drops. Building stats needs no Tokio runtime, and an invalid stats config now fails `Cluster::new`.
-
-### The iroh transport is removed ([#7345](https://github.com/moq-dev/moq/pull/7345))
-
-The `iroh` feature, the `[iroh]` table, the `--iroh-*` flags, and `Cluster::with_iroh` are gone.
-An `[iroh]` table is refused as an unknown field, and a `MOQ_IROH_*` variable stops startup like any other unknown `MOQ_*` variable: remove them, and serve clients and cluster peers over QUIC or WebTransport.
-
-### Smaller default receive windows ([#7624](https://github.com/moq-dev/moq/pull/7624))
-
-`[quic]` defaults to a 4 MiB `receive_window`, a 1 MiB `stream_receive_window`, and a 4 MiB `send_window`, down from 128 MiB, 4 MiB, and 16 MiB, and the smallest `receive_window` accepted here or in `[limits.peer.quic]` is 1 MiB instead of about 64 MiB.
-`[limits.peer.quic]` defaults to a 16 MiB `receive_window` and `send_window`, down from 640 MiB. Set the old values to keep them: a link that must carry more than about 450 Mbps at a 250 ms RTT needs a larger window.
-WebSocket, `tcp://`, `tls://`, and `unix://` sessions take the `[quic]` windows and stream count instead of qmux's own 1 MiB and 256 KiB, cancel the least urgent stream when incomplete messages fill the window as QUIC does, and peers over them widen to `[limits.peer.quic]`.
-An embedder that builds `web::Web` itself passes the relay's `[quic]` with `Web::with_quic`; without it, WebSocket sessions start at the `[quic]` defaults until admitted.
-A lite-01/02 peer whose initial announcement set exceeds 1 MiB is refused; it needs lite-03 or later.
-
-### `Cluster::new` returns a driver to poll ([#7626](https://github.com/moq-dev/moq/pull/7626))
-
-`Cluster::new` no longer spawns the origin's lifecycle work or the cache governor; it returns `(Cluster, Driver)`, and nothing runs until the driver is polled.
-`Relay` polls it for you. An embedder building a `Cluster` itself keeps the driver for as long as the cluster serves, and polls it with `Driver::poll` or runs it with `Driver::run`, for example `tokio::spawn(driver.run())`:
-
-```rust
-let (cluster, driver) = moq_relay::cluster::Cluster::new(options)?;
-tokio::spawn(driver.run());
-```
-
-Dropping the driver tears the origin down. `Driver::run` returns the first panic among its tasks, such as `origin driver panicked: ...`, which `Started::run` used to report.
-
-### `tls://` links verify client certificates ([#7358](https://github.com/moq-dev/moq/pull/7358))
-
-The `listen.tcp.tls` listener applies `listen.tls.root` and pinned `tls.peers` as the QUIC listener does, so a stream-only relay with that listener no longer refuses them.
-A peer dialing `tls://` with a `connect.tls` certificate now presents it, and a certificate presented beside a JWT is refused as it is on QUIC: give such a peer `cluster.token` or a certificate, not both.
-With pinned `tls.peers`, a `tls://` peer must present a pinned certificate; a token alone is refused.
-The auth request's `server_name` reports the SNI on `tls://` too.
-
-### Paths with an empty segment are refused ([#6648](https://github.com/moq-dev/moq/pull/6648))
-
-A session dialed at a URL path with a trailing or doubled `/`, such as `/room/` or `/room//cam`, is refused as a bad request instead of collapsed; dial `/room`. An auth grant whose `root`, `mounts`, `tier`, or `label` has one is refused as forbidden, and `stats.prefix`, `stats.node`, and `--cluster-tier` with one refuse to start.
-
-### `moq_net::Path` has no lifetime
-
-`auth` token fields that were `PathOwned` are `moq_net::Path`. `auth::Token::new` and `auth::Lease::new` return `Result`, refusing a grant whose root, mount, tier, or label is longer than `moq_net::Path::MAX_BYTES`. See moq-net's migration for the rest.
-
-### Tiers are metric-safe names (#6778)
-
-`--cluster-tier` and the auth server's grant and refusal `tier` must be `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`.
-The relay refuses to start with any other `--cluster-tier`, and treats a grant naming one as an auth server error; rename such tiers, for example `gold tier` to `gold-tier`.
+Remove the flags, TOML `mesh` and `linger`, and `MOQ_CLUSTER_MESH` / `MOQ_CLUSTER_LINGER`.
+The removed environment variables stop startup rather than being ignored.
+List every peer with `--cluster-connect` or `--cluster-api-url`.
+In Rust, `cluster::Config::mesh` is removed.
 
 ### Unknown `MOQ_*` environment variables stop startup ([#6633](https://github.com/moq-dev/moq/pull/6633))
 
 A `MOQ_*` variable moq-relay does not read, such as a misspelling, a removed name, or one meant for another binary, now stops startup with the variable named instead of being ignored.
 Remove or rename what the error lists.
 
+### Settings no listener reads stop startup (#5006)
+
+A stream-only relay (TCP or Unix, no `--listen`) refuses the QUIC-only `--listen-preferred-v4` / `-v6` and `--listen-lb-id`.
+It also refuses `--listen-tls-cert`, `-key`, or `-generate` unless `--listen-tcp-tls` serves it, and `listen.tls.root` or pinned `tls.peers` unless `--listen-tcp-tls` verifies them.
+`--listen-unix-allow-*` needs `--listen-unix-bind`, and `web.https.cert`, `key`, and `root` need `web.https.listen`.
+Each used to be ignored: drop it, or add the listener it configures.
+
+### Settings the relay ignored stop startup ([#8224](https://github.com/moq-dev/moq/pull/8224))
+
+- `stats.enabled` on a clustered relay (any of `cluster.connect`, `cluster.api.url`, `cluster.node`, `cluster.lan`) needs `stats.node`; without it every node published the same `<prefix>/node` broadcast.
+- `cluster.lan` needs a QUIC listener and a `cluster.node` or generated certificate to advertise.
+- `runtime.pin` needs `runtime.workers`, and `runtime.io_uring` needs `listen.bind`.
+- `GET /sessions` and `/sessions/revalidate` refuse a repeated filter key instead of keeping the last.
+
+### A QUIC load-balancer nonce needs its server id (#5114)
+
+`listen.lb.nonce` (`--listen-lb-nonce`, `MOQ_LISTEN_LB_NONCE`) without `lb.id` stops startup.
+Setting `lb.id` or `lb.nonce` together with `load_balancer` also stops; `lb.id` used to win.
+Set `load_balancer`, or `lb.id` alone (nonce 8), or `lb.id` with `lb.nonce`.
+
+### Timeouts say `none` instead of zero ([#9931](https://github.com/moq-dev/moq/pull/9931), [#9876](https://github.com/moq-dev/moq/pull/9876))
+
+`listen.timeout`, `connect.timeout`, and `quic.idle_timeout` (and their `--listen-timeout`, `--connect-timeout`, `--quic-idle-timeout` flags) refuse `0`/`0s` at startup: write `none` to turn one off.
+`quic.ping_interval` refuses zero, and unset derives the PING interval from the effective idle timeout (3 s against the 10 s default).
+Release's `quic.keep_alive = "0s"` disabled keep-alives, which nothing replaces: leave `ping_interval` unset.
+
+### WebSocket and TCP sessions take `quic.idle_timeout` ([#10130](https://github.com/moq-dev/moq/pull/10130))
+
+A set `quic.idle_timeout` and `quic.ping_interval` now also govern WebSocket, `tcp://`, `tls://`, and `unix://` sessions.
+Unset, those keep a 30 s idle timeout, since their probes wait behind TCP's retransmit backoff, and probe a quiet peer every 9 s instead of WebSocket's former 5 s ping.
+A relay with `quic.idle_timeout` set below 30 s now closes a silent WebSocket peer sooner; raise it, or leave it unset, if WebSocket clients ride through longer outages.
+With `quic.idle_timeout = "none"` on both ends and `quic.ping_interval` unset, a quiet QMux session sends nothing, not even its RTT probe; behind a proxy with its own idle limit (Cloudflare's is about 100 s), expect the proxy to close it.
+
+### Admission runs under the handshake deadline (#5765)
+
+`listen.timeout` now bounds auth admission as part of the handshake, replacing the fixed ten-second admission timeout, so `--listen-timeout none` (`listen.timeout = "none"`) lets admission wait forever; `0s` is refused.
+HTTP reads bound admission by the web listener's timeout.
+`Auth::admit` no longer times out on its own, so a slow embedded decider no longer refuses after ten seconds: the caller owns the deadline.
+Wrap it in `tokio::time::timeout`; dropping the future withdraws the admission from the decider.
+Tokens attached in band keep their ten-second bound and are refused as `auth::Error::Unavailable` past it.
+
+### Reconnect bounds of zero ([#8954](https://github.com/moq-dev/moq/pull/8954))
+
+`connect.backoff.max = 0` (`--connect-backoff-max 0`) now retries at once instead of uncapping the delay, and `connect.backoff.timeout = 0` gives up at the first failure instead of retrying forever.
+Write `none` for the old meaning, or leave `timeout` unset, since its default already retries forever.
+
+### Smaller default windows and a 1 MiB floor ([#5878](https://github.com/moq-dev/moq/pull/5878), [#7624](https://github.com/moq-dev/moq/pull/7624), [#9329](https://github.com/moq-dev/moq/pull/9329))
+
+`[quic]` defaults to a 4 MiB `receive_window`, `stream_receive_window`, and `send_window`, down from a 64 MiB connection window and the QUIC stack's own stream and send defaults.
+Authenticated cluster peers take the new `[limits.peer.quic]` instead, which defaults to a 64 MiB `receive_window` and `send_window`, release's connection window, so peer links carry what they did.
+A `receive_window` below 1 MiB (`moq_net::transport::MIN_RECEIVE_WINDOW`), here or in `[limits.peer.quic]`, stops startup; raise it or remove it.
+Set `[quic]` larger for a client that must carry more than about 270 Mbps at a 100 ms RTT.
+WebSocket, `tcp://`, and `unix://` sessions take the `[quic]` windows and stream count instead of qmux's own, cancel the least urgent stream when incomplete messages fill the window as QUIC does, and peers over them widen to `[limits.peer.quic]`.
+An embedder that builds `web::Web` itself passes the relay's `[quic]` with `web::Builder::with_quic`; without it, WebSocket sessions start at the `[quic]` defaults until admitted.
+A lite-01/02 peer whose initial announcement set exceeds 1 MiB is refused; it needs lite-03 or later.
+
+### `max_streams = 0` is refused (#5871)
+
+A `[quic]` or `[limits.peer.quic]` `max_streams` of 0 stops startup, since zero streams wedge the connection.
+Remove it to keep the default.
+
+### Congestion control is named by algorithm ([#8944](https://github.com/moq-dev/moq/pull/8944))
+
+`quic.congestion_control` (`--quic-congestion-control`, `MOQ_QUIC_CONGESTION_CONTROL`) takes `bbr`, `cubic`, or `unlimited`.
+Replace `delay` with `bbr` and `loss` with `cubic`.
+
+### Protocol versions: moq-lite-07 is final, and drafts 14 to 17, 19, and 21 are gone ([#10595](https://github.com/moq-dev/moq/pull/10595), [#6753](https://github.com/moq-dev/moq/pull/6753), [#6754](https://github.com/moq-dev/moq/pull/6754))
+
+The relay offers `moq-lite-07` by default and prefers it, falling back to older moq-lite versions, beside `moq-transport-18`, `-20`, and `-22` (`-23` on request).
+A `--listen-version` or `--connect-version` naming `moq-lite-07-wip` or a removed moq-transport draft stops startup: write `moq-lite-07` for the former.
+A `moq-lite-07-wip` peer and a `moq-lite-07` peer refuse each other, so upgrade both ends of an opted-in link together; upgrade any peer pinned to a removed draft to one both sides offer before upgrading relays.
+
+### `stats.interval` is a duration (#6472)
+
+`stats.interval`, `--stats-interval`, and `MOQ_STATS_INTERVAL` take a duration such as `"1s"` or `"500ms"` instead of a bare number of seconds, and an interval under 1 ms refuses to start ([#9961](https://github.com/moq-dev/moq/pull/9961)).
+Write `interval = 5` as `interval = "5s"`.
+In Rust, `stats::Config::interval` is an `Option<moq_tokio::cli::Duration>` (`None` publishes every second).
+
+### `cluster.lan.secret` is a file path only (#5910)
+
+`--cluster-lan-secret`, `MOQ_CLUSTER_LAN_SECRET`, and `[cluster.lan] secret` no longer accept 64 hex characters inline.
+Write the hex to a file (`openssl rand -hex 32 > cluster.key`) and pass its path; `LanConfig::secret` is now an `Option<PathBuf>` instead of an `Option<String>`.
+
+### Tiers are metric-safe names (#6778)
+
+`--cluster-tier` and the auth server's grant and refusal `tier` must be `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`.
+The relay refuses to start with any other `--cluster-tier`, and treats a grant naming one as an auth server error; rename such tiers, for example `gold tier` to `gold-tier`.
+
+### Paths with an empty segment are refused ([#6648](https://github.com/moq-dev/moq/pull/6648))
+
+A session dialed at a URL path with a trailing or doubled `/`, such as `/room/` or `/room//cam`, is refused as a bad request instead of collapsed; dial `/room`.
+An auth grant whose `root`, `mounts`, `tier`, or `label` has one is refused as forbidden, and `stats.prefix`, `stats.node`, and `--cluster-tier` with one refuse to start.
+
 ### Auth `server_name` is the SNI only (#6509)
 
 The auth request's `server_name` no longer falls back to the HTTP `Host` header, `:authority`, or the WebTransport CONNECT host: it is absent over plain `http://` and `ws://` and for an IP-literal dial, while HTTPS and `wss://` report the SNI.
 An auth server that scopes tenants by hostname must see them over TLS, and still binds the tenant to the credential.
-
-### A client certificate alone lists no hidden routes (#6509)
-
-Only a grant with `peer: true` lists `.`-named routes to a session that did not ask for them.
-Have the auth server mark cluster peers as `peer` (`moq auth serve --mtls-peer`) before upgrading, or a peer below moq-lite-07-wip loses those paths.
-
-### `stats.interval` is a duration (#6472)
-
-`stats.interval`, `--stats-interval`, and `MOQ_STATS_INTERVAL` take a duration such as `"1s"` or `"500ms"` instead of a bare number of seconds, and a zero interval refuses to start.
-Write `interval = 5` as `interval = "5s"`.
-In Rust, `stats::Config::interval` is an `Option<Duration>` (`None` publishes every second), and `stats::Config::build` returns a `Result`.
-
-### `receive_window` has a floor (#5878)
-
-The `[quic]` and `[peer.quic]` `receive_window` must be at least 67108880 bytes (64 MiB plus 16), or the relay refuses to start; the `[quic]` default is now 128 MiB.
-Raise an explicit value below that, or remove it.
 
 ### WebSocket clients must offer a QMux subprotocol (#6231)
 
 The relay answers a WebSocket upgrade with 400 when its `Sec-WebSocket-Protocol` offers none of the relay's QMux subprotocols, instead of falling back to the legacy `webtransport` format.
 Upgrade any client that still speaks only `webtransport` over WebSocket before the relay.
 
-### io\_uring workers start serving separately (#6245)
+### The iroh transport is removed ([#7345](https://github.com/moq-dev/moq/pull/7345))
 
-`uring::Workers::serve(cluster, auth, shutdown, sessions)` is now `spawn` with the same arguments, which sets every worker up without accepting, followed by `serve()`, which starts them accepting.
-Install anything that must be in place before the first session (`Relay::run` installs its signal handlers) between the two.
+The `iroh` feature, the `[iroh]` table, the `--iroh-*` flags, and `Config::iroh` are gone.
+An `[iroh]` table is refused as an unknown field, and a `MOQ_IROH_*` variable stops startup like any other unknown `MOQ_*` variable: remove them, and serve clients and cluster peers over QUIC or WebTransport.
 
-### `Accepted` takes any transport's handshake (#6176)
+### Cargo features are gone ([#8852](https://github.com/moq-dev/moq/pull/8852), [#8853](https://github.com/moq-dev/moq/pull/8853), [#7345](https://github.com/moq-dev/moq/pull/7345))
 
-`Accepted` loses its transport type parameter, since `moq_net::server::Handshake` has none: write `Accepted` instead of `Accepted<S>`.
-
-### `supervise` takes a `Serving` guard (#6144)
-
-`moq_relay::supervise` takes the `shutdown::Serving` from `Observer::serve` in place of the `Observer`.
-Take it before the session's SETUP reply, and bound that reply with `Observer::until_deadline`, so the drain waits for the session to report its end but not for a stalled reply:
-
-```rust
-let serving = shutdown.serve();
-let (session, driver) = shutdown
-	.until_deadline(request.ok())
-	.await
-	.context("the SETUP reply was still pending at the drain deadline")??;
-moq_relay::supervise(session, lease, serving, None).await
-```
-
-### `cluster.lan.secret` is a file path only (#5910)
-
-`--cluster-lan-secret`, `MOQ_CLUSTER_LAN_SECRET`, and `[cluster.lan] secret` no longer accept 64 hex characters inline.
-Write the hex to a file (`openssl rand -hex 32 > cluster.key`) and pass its path; `LanConfig::secret` is now a `PathBuf`.
-
-### Admission runs under the handshake deadline (#5765)
-
-`listen.timeout` now bounds auth admission as part of the handshake, replacing the fixed ten-second admission timeout, so `"0"` also lets admission wait forever.
-HTTP reads bound admission by the web listener's timeout.
-`Auth::admit` and `Cluster::admit` no longer time out on their own, so a slow embedded decider no longer refuses after ten seconds: the caller owns the deadline.
-Bound them with `moq_tokio::server::Request::within` on an accepted session, or wrap them in `tokio::time::timeout`; dropping the future withdraws the admission from the decider.
-Tokens attached in band keep their ten-second bound and are refused as `auth::Error::Unavailable` past it.
-
-### Usage types come from usage-rs 7 (#6060)
-
-The relay's `Args` and `Config` derives now implement usage-rs 7 traits.
-A CLI that flattens them depends on `usage-rs = "7"` under its own name: the derives emit `::usage_rs` paths and no longer read `Cargo.toml`.
-
-### Typed admission refusals (#5996)
-
-`auth::Error::Refused` now carries the shared `moq_auth::Refusal`.
-Pass `auth::Error::Refused(moq_auth::Refusal::default())` to `Admission::refuse` for an unattributed refusal, or set its `reason`, optional verified `root`, and `tier`.
-Match `auth::Error::Refused(refusal)` to inspect it; never use the dialed path as refusal attribution.
-
-### Key logging is opt-in (#5907)
-
-`SSLKEYLOGFILE` alone no longer writes TLS session secrets.
-Add `--quic-keylog` (`MOQ_QUIC_KEYLOG`, `[quic] keylog = true`) to capture them; without `SSLKEYLOGFILE` it stops startup.
-
-### Cluster dials build from a template (#5674)
-
-`Relay::client()` and `Cluster::with_client` are removed.
-Give the cluster `with_connect(connect, quic)`, and build your own `moq_tokio::Client` for other outbound dials.
-
-### `max_streams = 0` is refused (#5871)
-
-A `[quic]` `max_streams` of 0 stops startup, as `[peer.quic]` already did, since zero streams wedge the connection.
-Remove it to keep the default.
-
-### Auth roles are patterns
-
-`auth::Token::publish` and `subscribe` are `moq_auth::Patterns`, matching release.
-Read and construct each pattern union directly instead of using `moq_auth::Access` and `.path`.
-Token and auth-server grant parsers refuse object roles, including bitrate caps, before relay admission; no transport currently enforces a cap.
+`noq`, `iroh`, `cluster-lan`, `websocket`, `uds`, `io-uring`, and `qlog` are removed, along with the internal `_quic` and `_uring`: every build serves QUIC, WebSocket, TCP, TLS, Unix sockets, LAN discovery, and qlog, and Linux builds can run io\_uring workers.
+Delete them from `features = [...]` and `--features`; `jemalloc` remains. `default-features = false` no longer drops a transport.
+A qlog directory gets one file per endpoint instead of one per connection.
 
 ### Workers default to unpinned (#5688)
 
@@ -221,44 +189,164 @@ Set it to keep the old placement.
 pin = true
 ```
 
-### The `noq` cargo feature is `quic`
+### Key logging is opt-in (#5907)
 
-Rename it wherever you enable it; the QUIC stack is MoQ's own `moq-quic`.
-A qlog directory gets one file per endpoint instead of one per connection.
+`SSLKEYLOGFILE` alone no longer writes TLS session secrets.
+Add `--quic-keylog` (`MOQ_QUIC_KEYLOG`, `[quic] keylog = true`) to capture them; without `SSLKEYLOGFILE` it stops startup.
 
-### A QUIC load-balancer nonce needs its server id (#5114)
+### Transport and HTTP cryptography use rind
 
-`listen.lb_nonce` (`--listen-quic-lb-nonce`, `MOQ_LISTEN_QUIC_LB_NONCE`) without `lb_id` stops startup.
-Setting `lb_id` or `lb_nonce` together with `load_balancer` also stops; `lb_id` used to win.
-Set `load_balancer`, or `lb_id` alone (nonce 8), or `lb_id` with `lb_nonce`.
+The relay's QUIC, TLS, and HTTP clients and HTTPS listener use rustls with rind's provider instead of aws-lc-rs.
+x86\_64 CPUs without crypto extensions and aarch64 Raspberry Pi 4, CM4, and Zero 2 W remain supported through rind's software paths; aarch64 requires NEON and armv7 remains supported.
+No configuration or wire format changes.
 
-### Settings no listener reads stop startup (#5006)
+### The container image runs unprivileged ([#6774](https://github.com/moq-dev/moq/pull/6774))
 
-A stream-only relay (TCP or Unix, no `--listen`) refuses the QUIC-only `--listen-preferred-v4` / `-v6` and `--listen-quic-lb-id`.
-It also refuses `--listen-tls-cert`, `-key`, or `-generate` unless `--listen-tcp-tls` serves it, and `listen.tls.root` or pinned `tls.peers` unless `--listen-tcp-tls` verifies them.
-`--listen-unix-allow-*` needs `--listen-unix-bind`, and `web.https.cert`, `key`, and `root` need `web.https.listen`.
-Each used to be ignored: drop it, or add the listener it configures.
+The image runs as uid 65532 instead of root.
+Make mounted config, certificate, and key files readable by that uid, and to bind a port below 1024 under `--network host` or Kubernetes, add `NET_BIND_SERVICE`, lower `net.ipv4.ip_unprivileged_port_start`, or listen on 1024 or above.
 
-### `--cluster-mesh` and `--cluster-linger` are unknown flags (#4818)
+### HTTP endpoints ([#8638](https://github.com/moq-dev/moq/pull/8638), [#9800](https://github.com/moq-dev/moq/pull/9800), [#7776](https://github.com/moq-dev/moq/pull/7776))
 
-Remove the flags, TOML `mesh` and `linger`, and `MOQ_CLUSTER_MESH` / `MOQ_CLUSTER_LINGER`.
-The removed environment variables stop startup rather than being ignored.
-List every peer with `--cluster-connect` or `--cluster-connect-api`.
-In Rust, `cluster::Config` has no `mesh` or `linger` field.
+- `GET /fetch/<path>?group=N` returns the group whose key is `N`: the timestamp of its first frame in the track's timescale (a moq-lite-05/06 copy keys groups by wire sequence), instead of the group with sequence `N`. Omitting `group` still returns the latest group.
+- The internal `GET /sessions` filter takes `prefix=` instead of `path=`, which is refused naming `prefix`. In Rust, `session::Filter::path` is `prefix`.
+- The internal `/nodes` endpoint lists every configured outbound peer, not only those with a live session. A peer that is connecting, retrying, or has never connected has an empty `connections` array, so tooling that counts entries as live peers must count those with a nonempty `connections` instead. Each connection adds `transport`, and each peer adds `last_connected_seconds_ago`, null until its first successful connect. A LAN peer is named by its mDNS identity instead of the first address dialed, whose path carried its credential.
 
-### A route without a publisher keeps hop 0 (#4969)
+### Metrics ([#7752](https://github.com/moq-dev/moq/pull/7752))
 
-A route that names no publisher keeps its 0 instead of gaining a random hop.
+`moq_relay_stale_datagrams_total` is removed, and `moq_relay_datagrams_total` counts datagrams rather than groups.
+Drop dashboards and alerts on the removed series.
+
+### `Cluster::new` returns a driver and takes its stats config ([#7626](https://github.com/moq-dev/moq/pull/7626), [#7673](https://github.com/moq-dev/moq/pull/7673))
+
+`Cluster::new` returns `(Cluster, cluster::Driver)` and no longer spawns the origin's lifecycle work or the cache governor: nothing runs until the driver is polled.
+`Cluster::with_stats` is removed and `stats::Config::build` is private: pass the stats config through `cluster::Options::with_stats` (or the `stats` field), and read the registry from `cluster.stats`.
+
+```rust
+// Before
+let cluster = Cluster::new(options)?;
+let stats = stats_config.build(cluster.origin.clone());
+let cluster = cluster.with_stats(stats);
+
+// After
+let (cluster, driver) = Cluster::new(options.with_stats(stats_config))?;
+tokio::spawn(driver.run());
+```
+
+`Relay` polls the driver itself. An embedder keeps it for as long as the cluster serves; dropping it tears the origin down and stops stats publishing.
+`Driver::run` returns the first panic among its tasks.
+An invalid stats config (zero interval, bad prefix or node) now fails `Cluster::new`, and building stats needs no Tokio runtime.
+
+### Cluster dials build from a template (#5674)
+
+`Relay::client()`, `Cluster::with_client`, and `Cluster::with_client_tls` are removed.
+Give the cluster `with_connect(connect, quic)`, which also supplies the client identity for `cluster.api.url` fetches, and build your own `moq_tokio::Client` for other outbound dials.
+
+### `supervise` takes a `Serving` guard (#6144)
+
+`moq_relay::supervise` takes the `shutdown::Serving` from `Observer::serve` in place of the `Observer`.
+Take it before the session's SETUP reply, and bound that reply with `Observer::until_deadline`, so the drain waits for the session to report its end but not for a stalled reply:
+
+```rust
+let serving = shutdown.serve();
+let session = shutdown
+	.until_deadline(request.ok())
+	.await
+	.context("the SETUP reply was still pending at the drain deadline")??;
+moq_relay::supervise(session, lease, serving, None).await
+```
+
+### Shutdown reports deadline cuts separately from end reports
+
+`shutdown::Observer::drained()` now returns `shutdown::Drained` instead of `()`.
+Callers that match its result against `()` should discard it or read the summary.
+An embedder's drain alert can page on `forced`: sessions still open at the deadline.
+`ending` counts sessions already closed strictly before it but still reporting their end,
+and `elapsed` measures the drain itself, even when the first observer arrives later.
+Sample `Observer::tally()` or await `Observer::changed()` for the live `Tally { open, ending }`.
+
+`session::View`, `shutdown::Tally`, and `shutdown::Drained` are `#[non_exhaustive]`: read their fields instead of building or exhaustively destructuring them.
+`View` adds `closed: Option<kio::clock::Wall>`.
+`GET /sessions` omits `closed` while open and includes its Unix seconds timestamp while the session finishes reporting its end.
+Refused SETUP replies remain refusals, not forced cuts. No protocol wire change.
+
+### `auth::Lease::new` validates its grant
+
+`auth::Lease::new` returns `Result<Lease, auth::Error>` and refuses a grant `Grant::validate` refuses, as an auth server's answer already was: one that grants nothing, marks a non-peer upstream, revalidates without a bound, names an invalid tier or label, has expired (refused as `Refusal` reason `expired`), or caps a bitrate, which a lease built this way cannot enforce.
+Add `?` and fix the grant an embedder builds.
+
+### `moq_net::Path` has no lifetime
+
+`auth::Granted` (formerly `auth::Token`) fields that were `PathOwned` are `moq_net::Path`.
+`auth::Granted::new` and `auth::Lease::new` return `Result`, refusing a grant whose root, mount, tier, or label is not a valid path or is longer than `moq_net::Path::MAX_BYTES`.
+See moq-net's migration for the rest.
+
+### Typed admission refusals (#5996)
+
+`auth::Error::Refused` now carries the shared `moq_auth::Refusal`.
+Pass `auth::Error::Refused(moq_auth::Refusal::default())` to `Admission::refuse` for an unattributed refusal, or set its `reason`, optional verified `root`, and `tier`.
+Match `auth::Error::Refused(refusal)` to inspect it; never use the dialed path as refusal attribution.
 
 ### Embedding: auth takes the client-CA answer (#4912)
 
 `auth::Config::validate` and `init` take `client_ca: bool`, whether any listener verifies client certificates, and `validate_client_ca` is gone.
 Pass `client_ca` to `validate` and delete the `validate_client_ca` call.
 
-### Embedding: io\_uring workers bind from the server config (#5312)
+### Usage types come from usage-rs 7 (#6060)
 
-`uring::Workers::bind` takes a `moq_tokio::server::Config`, so generated and rotating certificates work in both worker modes.
-Set `listen` and `quic` on a `moq_tokio::server::Config` and pass it to `bind`.
+The relay's `Args` and `Config` derives now implement usage-rs 7 traits.
+A CLI that flattens them depends on `usage-rs = "7"` under its own name: the derives emit `::usage_rs` paths and no longer read `Cargo.toml`.
+
+### Rust API ([#9930](https://github.com/moq-dev/moq/pull/9930), [#6535](https://github.com/moq-dev/moq/pull/6535), [#8088](https://github.com/moq-dev/moq/pull/8088), [#8268](https://github.com/moq-dev/moq/pull/8268), [#8265](https://github.com/moq-dev/moq/pull/8265), [#8919](https://github.com/moq-dev/moq/pull/8919), [#10685](https://github.com/moq-dev/moq/pull/10685))
+
+| Before | After |
+| --- | --- |
+| `auth::Token`, `Lease::token()` | `auth::Granted`, `Lease::granted()` |
+| `Token::peer: bool` | `Granted::link: Option<moq_auth::Link>` |
+| `Relay::addr()`; `Relay::quic_addr() -> anyhow::Result<SocketAddr>` | `Relay::quic_addr() -> Option<SocketAddr>` |
+| `moq_relay::fetch_group` | removed; fetch through `moq_net` |
+| `web::Web::new(auth, cluster, certificates, config).with_versions(..).with_timeout(..).with_shutdown(..).with_sessions(..)` | `web::Builder::new(auth, cluster, certificates, config).with_listen(&listen)?.with_shutdown(..).with_sessions(..).build()` |
+| `Config::merge_into(..)` | `Config::merge(&cli_layer)?` |
+| `Config::parse_and_merge(args) -> anyhow::Result<Config>` | returns `anyhow::Result<Parsed>`: `Parsed::Run(Box<Config>)` or `Parsed::Answer(String)` for `--help`, `--version`, and completions; it no longer exits (`Config::load` still does) |
+| `Connection::run(self) -> anyhow::Result<()>` | `Connection::run(self)` resolves `()` and logs the close itself |
+| `moq_relay::uring` (`Workers`) | private; set `runtime.io_uring` (`--runtime-io-uring`) and run through `Relay` |
+| `Internal::with_uring` | private |
+| `auth::Config::deprecated()` | removed |
+| `Cache::duration: Duration` (`Duration::MAX` for none) | `Option<Duration>` |
+
+`Web::with_listen` sets the WebSocket versions, SETUP extensions, and timeout from the relay's `listen::Config` and refuses a zero timeout.
+`session::{Filter, Remote, List, Nudged}` are `#[non_exhaustive]`: build a `Filter` from `Filter::default()` and set its fields, and add `..` or `_` to matches and destructuring.
+
+`Cache`, `cluster::Options`, and `auth::Lease` are `Send` but no longer `Sync`.
+Each is handed over by value (`Options` to `Cluster::new`, `Lease` to `supervise`); wrap one in a `Mutex` if you shared it by reference across threads.
+`Cache` and `Auth` are no longer `UnwindSafe`; wrap a closure that captures one in `std::panic::AssertUnwindSafe` before `catch_unwind`.
+
+### NixOS module
+
+#### `cluster.rootUrl` is `cluster.connect`, a list ([#7343](https://github.com/moq-dev/moq/pull/7343), [#8924](https://github.com/moq-dev/moq/pull/8924))
+
+`services.moq-relay.cluster.rootUrl` (a string) is replaced by `cluster.connect`, a non-empty list of full peer URLs.
+Setting `rootUrl` fails evaluation naming `connect`, and an empty list fails too.
+
+```nix
+# Before
+services.moq-relay.cluster.rootUrl = "https://root:4443";
+# After
+services.moq-relay.cluster.connect = [ "https://root:4443" ];
+```
+
+Release's module passed `rootUrl` as `MOQ_CLUSTER_ROOT`, which the relay never read, so a leaf configured that way did not dial its root; with `connect` it does.
+
+#### `cluster.mode` is removed ([#8854](https://github.com/moq-dev/moq/pull/8854))
+
+Delete `services.moq-relay.cluster.mode`; setting it fails evaluation as an unknown option.
+A relay dials peers exactly when `cluster.connect` is set.
+
+#### Leaves no longer sign a cluster token ([#8301](https://github.com/moq-dev/moq/pull/8301))
+
+A leaf with `auth.enable` and no `cluster.tokenFile` used to sign and present `cluster.jwt`; now it presents nothing, and the module warns when `cluster.connect` has no credential.
+Issue each relay a certificate from a cluster CA: set `cluster.ca` on every relay peers dial (it needs `auth.enable`), and `cluster.certFile` with `cluster.keyFile` on each dialing relay.
+Or keep a token by pointing `cluster.tokenFile` at one the root's auth server verifies.
+`certFile` and `tokenFile` are mutually exclusive.
 
 ## 0.16 -> 0.17
 

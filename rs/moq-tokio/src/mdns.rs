@@ -560,18 +560,9 @@ impl Discovery {
 	///
 	/// With a shared secret this proves membership. Without one it is a public
 	/// random marker that distinguishes peer dials from ordinary request paths.
-	/// Compare an inbound session's credential against this with
-	/// [`verify_credential`](Self::verify_credential).
+	/// Compare an inbound session's credential against it in constant time.
 	pub fn credential(&self) -> &str {
 		&self.credential
-	}
-
-	/// Whether `presented` is the credential this listener expects.
-	///
-	/// Without a secret this verifies only the public collision-avoidance marker,
-	/// not membership.
-	pub fn verify_credential(&self, presented: &str) -> bool {
-		ct_eq(&self.credential, presented)
 	}
 
 	/// The next discovery event, or `None` once discovery shuts down.
@@ -1411,9 +1402,9 @@ mod tests {
 			.expect("a second advertiser on a working host");
 
 		let (on_a, on_b) = tokio::join!(find(&mut same_a, "same-b"), find(&mut same_b, "same-a"));
-		assert!(same_b.verify_credential(&on_a.credential));
-		assert!(same_a.verify_credential(&on_b.credential));
-		assert!(!same_a.verify_credential(&on_a.credential), "not its own");
+		assert_eq!(on_a.credential, same_b.credential());
+		assert_eq!(on_b.credential, same_a.credential());
+		assert_ne!(on_a.credential, same_a.credential(), "not its own");
 		assert_ne!(
 			same_a.should_dial(&on_a.id),
 			same_b.should_dial(&on_b.id),

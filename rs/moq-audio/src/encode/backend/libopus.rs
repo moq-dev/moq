@@ -1,4 +1,4 @@
-//! Opus through libopus 1.3.1, via [`kodecs_opus`].
+//! Opus through [`kodecs_opus`], a safe-Rust port of libopus 1.6.1.
 
 use std::collections::VecDeque;
 

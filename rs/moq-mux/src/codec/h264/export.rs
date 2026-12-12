@@ -63,7 +63,7 @@ impl annexb::Codec for Codec {
 			None => None,
 			Some(avcc) => {
 				let params = super::Avcc::parse(avcc)?;
-				if matches!(&config.codec, hang::catalog::VideoCodec::H264(codec) if !codec.inline)
+				if matches!(&config.codec, hang::catalog::VideoCodec::H264(codec) if !codec.in_band)
 					&& (params.sps.is_empty() || params.pps.is_empty())
 				{
 					return Err(super::Error::MissingParamSets {
@@ -115,7 +115,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -171,7 +171,7 @@ mod tests {
 		first.track = Some("a".into());
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -192,7 +192,7 @@ mod tests {
 		assert_ne!(first_prefix, second_prefix);
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -290,17 +290,12 @@ mod tests {
 		let primary = live.track.name().to_string();
 		let config = live.catalog.snapshot().video.renditions[&primary].clone();
 		let mut sibling = live.add_track(".sibling", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
 		});
 		assert!(primary.as_str() < sibling.name(), "the primary is first by name");
 		let set_enabled = |live: &mut Live, enabled: bool| {
 			live.catalog
-				.modify(live.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -339,12 +334,7 @@ mod tests {
 		let mut config = live.catalog.snapshot().video.renditions[&primary].clone();
 		config.preference = 1;
 		let mut sibling = live.add_track(".sibling", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
 		});
 		assert!(primary.as_str() < sibling.name(), "name order would pick the primary");
 		let mut export = Export::new(live.source().await, live.catalog_stream().await);
@@ -362,7 +352,7 @@ mod tests {
 			let hang::catalog::VideoCodec::H264(codec) = &mut config.codec else {
 				unreachable!()
 			};
-			codec.inline = in_band;
+			codec.in_band = in_band;
 			let broadcast = moq_net::broadcast::Info::new().produce();
 			let track = broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))

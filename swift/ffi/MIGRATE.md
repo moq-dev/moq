@@ -1,10 +1,14 @@
 # Migrating the Swift MoqFFI package
 
-## Unreleased
+## 0.4 -> 0.22
+
+### Requires iOS 16
+
+The package requires iOS 16, up from iOS 15, since decoded video surfaces resize on the GPU with `VTPixelTransferSession`. Raise your app's iOS deployment target to 16; the macOS floor stays 12.3.
 
 ### Separate datagram tracks
 
-Generated bindings now expose separate `MoqDatagramProducer`, `MoqDatagramConsumer`, `MoqDatagramInfo`, `MoqDatagramRequest`, and `MoqDatagramRequests` types. Create or subscribe through the broadcast's datagram methods, write with `append` / `insert`, and read with `recv`; stream-track datagram methods are removed. Demand is aggregate subscriber priority, and the broadcast request handler has a separate `datagrams` queue. Regenerate and rebuild native bindings together with your wrapper.
+Generated bindings expose separate `MoqDatagramProducer`, `MoqDatagramConsumer`, `MoqDatagramInfo`, `MoqDatagramRequest`, and `MoqDatagramRequests` types. Create or subscribe through `MoqBroadcastProducer.createDatagrams(name:info:)` and `MoqBroadcastConsumer.datagrams(name:)`, write with `MoqDatagramProducer.write(datagram:)`, and read with `recv()`; `MoqTrackProducer.appendDatagram` and `MoqTrackConsumer.recvDatagram` are removed. `MoqDatagram` is `{timestamp, payload}` with no `sequence`, keyed by its timestamp, so give each datagram on a track a unique one. Demand is aggregate subscriber priority (`priority()` / `priorityChanged(last:)`), and the broadcast request handler has a separate `datagrams()` queue.
 
 ### Follow the core API migration guide
 

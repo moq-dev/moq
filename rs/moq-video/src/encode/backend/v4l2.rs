@@ -40,11 +40,14 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use kodecs_v4l::sys::{
-	V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
-	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
-	V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
-	V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START,
-	V4L2_ENC_CMD_STOP, v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, v4l2_mpeg_video_h264_level,
+	V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE, V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+	V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+	V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, V4L2_CID_MPEG_VIDEO_H264_MIN_QP,
+	V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
+	V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP,
+	v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED,
+	v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
+	v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED, v4l2_mpeg_video_h264_level,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
@@ -65,7 +68,7 @@ use kodecs_v4l::sys::{
 };
 use moq_net::Timestamp;
 
-use super::super::encoder::{Applied, Codec, Config, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, Size};
@@ -131,6 +134,10 @@ pub(crate) struct V4l2 {
 	/// open so a cut on a driver without it is refused up front rather than
 	/// discovered on the frame it was meant for.
 	cuts: bool,
+	/// Whether the driver may skip a frame to hold the rate: ruled out once it
+	/// took a frame-skip control set to disabled, which open requires under
+	/// [`FrameDrops::Never`].
+	frame_drops: FrameDrops,
 	/// The quantizer bounds the driver took, as [`Applied`] names them; empty
 	/// when [`Config::qp`] sets none.
 	qp: String,
@@ -183,6 +190,26 @@ impl V4l2 {
 			V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 			v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR as i32,
 		);
+		// A driver that skips frames to hold the rate (s5p-mfc's level and buffer
+		// limits) does so by default, so only a request to rule skips out touches
+		// it. Both spellings, since s5p-mfc took the MFC51 one before the generic
+		// one existed. A driver that takes neither may still skip, so it refuses.
+		if config.frame_drops == FrameDrops::Never {
+			let disabled = device.try_control(
+				V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
+				v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
+			) | device.try_control(
+				V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE,
+				v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
+			);
+			if !disabled {
+				return Err(super::refuse_frame_drops(
+					NAME,
+					"the driver took no frame-skip control set to disabled",
+				));
+			}
+		}
+		let frame_drops = config.frame_drops;
 		let qp = set_qp(&device, config.qp);
 
 		// The parameter sets belong in the first access unit rather than on a coded
@@ -286,6 +313,7 @@ impl V4l2 {
 			phase: Phase::Stopped,
 			drainable: true,
 			cuts,
+			frame_drops,
 			qp,
 		}))
 	}
@@ -623,10 +651,15 @@ impl Backend for V4l2 {
 	fn applied(&self) -> Applied {
 		// B-frames and the codec's queue depth are the driver's defaults: nothing
 		// here sets or reads them back.
+		let skipping = match self.frame_drops {
+			FrameDrops::Allowed => "",
+			FrameDrops::Never => ", no frame skipping",
+		};
 		Applied::unconfirmed(format!(
-			"CBR{}; frame reordering and queue depth left to the driver",
+			"CBR{}{skipping}; frame reordering and queue depth left to the driver",
 			self.qp
 		))
+		.with_frame_drops(self.frame_drops)
 	}
 }
 
@@ -1397,5 +1430,29 @@ mod tests {
 		assert!(access_unit(&[0; 8], 8).is_empty());
 		// `bytesused` past the mapping is clamped rather than trusted.
 		assert_eq!(access_unit(&buffer, 64).len(), 6);
+	}
+
+	/// A driver that took the frame-skip control codes every frame, even under a
+	/// cap far below what fresh noise costs, and one without it refuses to open.
+	/// Skips without an M2M encoder node.
+	#[test]
+	fn a_driver_without_frame_skipping_codes_every_frame() {
+		use super::super::test_util::noise_units;
+
+		let config = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(50_000)),
+			frame_drops: FrameDrops::Never,
+			..config(320, 240, 30)
+		};
+		match crate::encode::Encoder::new(&config) {
+			Ok(encoder) => assert_eq!(encoder.applied().frame_drops, FrameDrops::Never),
+			Err(err) => {
+				eprintln!("skipping: no V4L2 H.264 encoder that rules out frame skipping: {err}");
+				return;
+			}
+		}
+		let (fed, units) = noise_units(&config, 30).unwrap();
+		assert_eq!(units, fed, "a frame dropped with frame skipping disabled");
 	}
 }

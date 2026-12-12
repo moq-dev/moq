@@ -10,8 +10,7 @@ use kodecs_v4l::buffer::Type as BufType;
 use kodecs_v4l::capability::Flags;
 use kodecs_v4l::frameinterval::FrameIntervalEnum;
 use kodecs_v4l::framesize::FrameSizeEnum;
-use kodecs_v4l::io::mmap::Stream as MmapStream;
-use kodecs_v4l::io::traits::CaptureStream;
+use kodecs_v4l::io::mmap::{Stream as MmapStream, Streaming};
 use kodecs_v4l::video::Capture;
 use kodecs_v4l::video::capture::Parameters;
 use kodecs_v4l::{Device, Format, FourCC};
@@ -90,8 +89,8 @@ fn convertible(device: &Device) -> Result<bool, Error> {
 	})
 }
 
-// Read one entry at a time, like `frame_sizes`: kodecs-v4l's `enum_formats` treats
-// every error as end-of-list.
+// Read one entry at a time, like `frame_sizes`: discovery stops at the first
+// convertible format instead of listing them all.
 fn convertible_with(mut format: impl FnMut(u32) -> Result<Option<FourCC>, Error>) -> Result<bool, Error> {
 	for index in 0..=u32::MAX {
 		match format(index)? {
@@ -186,8 +185,8 @@ pub(super) fn bounds(min: u32, max: u32, step: u32) -> Option<(u32, u32)> {
 	(first <= last).then_some((first, last))
 }
 
-// Read one entry at a time: kodecs-v4l's collection helpers treat every error after
-// the first entry as end-of-list, hiding device failures and malformed replies.
+// Read one entry at a time through the raw ioctls: kodecs-v4l has no size or
+// interval enumeration, and this separates end-of-list from a device failure.
 fn frame_sizes(device: &Device, fourcc: FourCC) -> Result<Vec<FrameSizeEnum>, Error> {
 	let mut sizes = Vec::new();
 	for index in 0..=u32::MAX {
@@ -333,7 +332,7 @@ impl Source {
 }
 
 pub(crate) struct Camera {
-	stream: MmapStream,
+	stream: MmapStream<Streaming>,
 	source: Source,
 	width: u32,
 	height: u32,
@@ -368,6 +367,9 @@ impl Camera {
 		let mut stream = MmapStream::with_buffers(&device, BufType::VideoCapture, BUFFER_COUNT)
 			.map_err(|e| Error::codec(anyhow::anyhow!("V4L2 stream init: {e}")))?;
 		stream.set_timeout(READ_TIMEOUT);
+		let stream = stream
+			.start()
+			.map_err(|(e, _)| Error::SourceUnavailable(format!("V4L2 camera {name}: stream on: {e}")))?;
 
 		tracing::info!(device = %name, width, height, "opened V4L2 capture");
 		Ok(Self {
@@ -384,7 +386,7 @@ impl Camera {
 	/// Pull the next frame. Blocks one frame interval, or at most [`READ_TIMEOUT`];
 	/// the pump thread calls this in a loop and checks its stop flag between calls.
 	fn read(&mut self) -> Result<pump::Read, Error> {
-		let (buf, meta) = match CaptureStream::next(&mut self.stream) {
+		let (buf, meta) = match self.stream.next_frame() {
 			Ok(next) => next,
 			// No frame yet. The stream stays open, so a slow camera can still start.
 			Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(pump::Read::Idle),

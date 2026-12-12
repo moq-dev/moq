@@ -70,6 +70,7 @@ fi
 # Untracked files count too: a brand new crate or module is the whole change.
 # A rename lists both sides, since a reader of the old path is affected too.
 {
-    git diff --name-only --no-renames "$merge_base"
-    git ls-files --others --exclude-standard
+    # Unquoted, so a non-ASCII path matches the scope patterns and names its file.
+    git -c core.quotePath=false diff --name-only --no-renames "$merge_base"
+    git -c core.quotePath=false ls-files --others --exclude-standard
 } | sort -u

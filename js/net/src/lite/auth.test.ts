@@ -69,7 +69,7 @@ test("prefix grants travel exactly, reduced", async () => {
 	expect(got.subscribe.equals(ok.subscribe)).toBe(true);
 });
 
-// The same bytes as `auth_ok_golden` in `rs/moq-net/src/lite/auth.rs`.
+// The same bytes as `auth_ok_golden` in `rs/moq-net/src/lite/auth/tests.rs`.
 test("AUTH_OK matches the Rust encoding", async () => {
 	const ok = new AuthOk(prefixes("room-b", "room/a"), prefixes(""), 1000);
 	const r = await roundTrip((w) => ok.encode(w, Lite.Version.DRAFT_07));
@@ -87,7 +87,7 @@ test("AUTH_OK matches the Rust encoding", async () => {
 	]);
 });
 
-// Mirrors `oversized_message_is_refused` in `rs/moq-net/src/lite/auth.rs`: the peer would
+// Mirrors `oversized_message_is_refused` in `rs/moq-net/src/lite/auth/tests.rs`: the peer would
 // refuse it, so the acceptor withholds it, type included, before sending AUTH_ERROR.
 test("a reply larger than the peer reads writes nothing", async () => {
 	const body = new Uint8Array(Message.MAX_MESSAGE_SIZE + 1);
@@ -97,7 +97,7 @@ test("a reply larger than the peer reads writes nothing", async () => {
 	expect((await r.readAll()).byteLength).toBe(0);
 });
 
-// Mirrors the refused texts in `rs/moq-net/src/lite/auth.rs`: a wildcard or a malformed path.
+// Mirrors the refused texts in `rs/moq-net/src/lite/auth/tests.rs`: a wildcard or a malformed path.
 test("only valid prefixes decode", async () => {
 	for (const text of ["**", "room/**", "*", "room/*/cam", "cam-*.hang", "/room", "room/", "room//a", "a\\b"]) {
 		const r = await roundTrip(async (w) => {
@@ -206,7 +206,7 @@ test("malformed AUTH_ERROR reasons close their session", async () => {
 	}
 });
 
-// Mirrors `only_three_codes_leave_a_token_undecided` in `rs/moq-net/src/lite/auth.rs`.
+// Mirrors `only_three_codes_leave_a_token_undecided` in `rs/moq-net/src/lite/auth/tests.rs`.
 test("only INTERNAL_ERROR, TOO_MANY_REQUESTS, and CONTROL_MESSAGE_TIMEOUT leave a token undecided", () => {
 	for (const code of [...Array(0x100).keys(), 0xffffffff]) {
 		expect([code, new AuthError(code, "").undecided()]).toEqual([code, [0x1, 0x7, 0x11].includes(code)]);

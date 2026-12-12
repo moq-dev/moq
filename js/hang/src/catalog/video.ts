@@ -38,11 +38,36 @@ function codecValid(codec: string): boolean {
 	return true;
 }
 
-// A CIE 1931 xy chromaticity coordinate.
-const ChromaticitySchema = z.object({ x: z.number(), y: z.number() });
+/**
+ * A CIE 1931 xy chromaticity coordinate.
+ *
+ * @internal
+ */
+export const ChromaticitySchema = z.object({ x: z.number(), y: z.number() });
 
 // A CTA-861.3 light level in candelas per square metre; zero means unknown.
 const lightSchema = z.number().check(z.int(), z.nonnegative(), z.lte(0xffff));
+
+/**
+ * The display a rendition was mastered on, as SMPTE ST 2086, luminance in cd/m².
+ *
+ * @internal
+ */
+export const MasteringSchema = z.object({
+	red: ChromaticitySchema,
+	green: ChromaticitySchema,
+	blue: ChromaticitySchema,
+	white: ChromaticitySchema,
+	maxLuminance: z.number(),
+	minLuminance: z.number(),
+});
+
+/**
+ * A rendition's light levels, as CTA-861.3.
+ *
+ * @internal
+ */
+export const ContentLightSchema = z.object({ maxCll: lightSchema, maxFall: lightSchema });
 
 /**
  * Schema for the colour a rendition's pixels carry. The code points are ITU-T H.273's, which every
@@ -58,18 +83,9 @@ export const ColorSchema = z.object({
 	// The numeric range of the samples: studio swing, or every code used.
 	range: z.optional(z.enum(["limited", "full"])),
 	// The display the content was mastered on, as SMPTE ST 2086, luminance in cd/m².
-	mastering: z.optional(
-		z.object({
-			red: ChromaticitySchema,
-			green: ChromaticitySchema,
-			blue: ChromaticitySchema,
-			white: ChromaticitySchema,
-			maxLuminance: z.number(),
-			minLuminance: z.number(),
-		}),
-	),
+	mastering: z.optional(MasteringSchema),
 	// The content's light levels, as CTA-861.3.
-	contentLight: z.optional(z.object({ maxCll: lightSchema, maxFall: lightSchema })),
+	contentLight: z.optional(ContentLightSchema),
 });
 
 /** The colour a rendition's pixels carry: H.273 code points plus static HDR metadata. */
@@ -217,6 +233,16 @@ export const VideoConfigSchema = z.object({
 });
 
 /**
+ * The size in pixels to render the video at.
+ *
+ * @internal
+ */
+export const DisplaySchema = z.object({
+	width: u53Schema.check(z.lte(0xffff_ffff)),
+	height: u53Schema.check(z.lte(0xffff_ffff)),
+});
+
+/**
  * Schema for the catalog video section: renditions plus display size, rotation, and flip.
  * Renditions mirror WebCodecs VideoDecoderConfig (https://w3c.github.io/webcodecs/#video-decoder-config).
  */
@@ -227,12 +253,7 @@ export const VideoSchema = z.object({
 
 	// Render the video at this size in pixels.
 	// This is separate from the display aspect ratio because it does not require reinitialization.
-	display: z.optional(
-		z.object({
-			width: u53Schema.check(z.lte(0xffff_ffff)),
-			height: u53Schema.check(z.lte(0xffff_ffff)),
-		}),
-	),
+	display: z.optional(DisplaySchema),
 
 	// The rotation of the video in degrees.
 	// Default: 0

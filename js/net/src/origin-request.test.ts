@@ -4,6 +4,7 @@ import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error";
 import { toHop, WireRoute } from "./hop";
 import * as Identity from "./identity.ts";
+import { frameText } from "./mock.ts";
 import { type Claim, type Following, Producer, type Requesting, type Route } from "./origin";
 import * as Path from "./path";
 import { readsFrom } from "./resume.test-util";
@@ -408,7 +409,7 @@ test("an application serves held content without an exact route", async () => {
 	pending.serve(source.consume());
 	await settle();
 	const reader = request.active.peek()?.track("data").subscribe().ordered();
-	expect(await reader?.readString()).toBe("held");
+	expect(await reader?.readFrame().then(frameText)).toBe("held");
 	expect(wireOf(origin.consume()).advertised.peek()?.has(Path.from("room/alice"))).toBe(false);
 	reader?.close();
 	request.close();
@@ -637,7 +638,7 @@ test("announcing a job route again keeps it answering under one identity", async
 	expect(job.broadcast.closed.peek()).toBeUndefined();
 	expect(request.active.peek()?.identity).toBe(job.identity);
 	const reader = request.active.peek()?.track("data").subscribe().ordered();
-	expect(await reader?.readString()).toBe("published");
+	expect(await reader?.readFrame().then(frameText)).toBe("published");
 	reader?.close();
 	request.close();
 	job.close();
@@ -674,7 +675,7 @@ for (const cleanup of ["close", "dispose", "broadcast", "announce"] as const) {
 		await settle();
 		expect(later.active.peek()?.identity).toBe(job.identity);
 		const reader = later.active.peek()?.track("data").subscribe().ordered();
-		expect(await reader?.readString()).toBe(cleanup);
+		expect(await reader?.readFrame().then(frameText)).toBe(cleanup);
 		reader?.close();
 		old.close();
 		later.close();
@@ -1191,7 +1192,7 @@ test.each(["request", "follow"] as const)(
 		const active = reader.active.peek();
 		expect(active?.identity).toBe(identity);
 		const track = active?.track("data").subscribe().ordered();
-		expect(await track?.readString()).toBe("first");
+		expect(await track?.readFrame().then(frameText)).toBe("first");
 		expect(handed).toEqual([active]);
 		expect(reader.closed.peek()).toBeUndefined();
 		stop();
@@ -1449,11 +1450,11 @@ test("a job's end keeps the claim's held answers", async () => {
 	await settle();
 	expect(reader.closed.peek()).toBeUndefined();
 	const track = reader.active.peek()?.track("data").subscribe().ordered();
-	expect(await track?.readString()).toBe("held");
+	expect(await track?.readFrame().then(frameText)).toBe("held");
 	const later = origin.request(Path.from("room/held"));
 	expect(later.active.peek()?.identity).toBe(routing);
 	const again = later.active.peek()?.track("data").subscribe().ordered();
-	expect(await again?.readString()).toBe("held");
+	expect(await again?.readFrame().then(frameText)).toBe("held");
 
 	track?.close();
 	again?.close();

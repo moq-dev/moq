@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>", "Brian Medley <bpm@bmedley.org>"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.7.0"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -49,7 +49,6 @@ cbindgen = "0.29"
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["runtime"] }
-moq-loc = { path = "../moq-loc" }
 # A peer without MoQ Solicit.
 moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they

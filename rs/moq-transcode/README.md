@@ -26,7 +26,7 @@ are eligible when a matching decoder is available. On an NVIDIA GPU the pipeline
 is fully GPU-resident: NVDEC decodes and scales in hardware and NVENC encodes the
 CUDA frame in place, with no CPU copies. macOS also resizes on the GPU. Windows
 uses the Direct3D11 video processor by default; set
-`Config::resize.output` to `Output::Cpu` to decode to CPU pixels and resize
+`Config::output` to `Output::Cpu` to decode to CPU pixels and resize
 there.
 
 The features mirror `moq-video`: `nvidia` is on by default and the `openh264`

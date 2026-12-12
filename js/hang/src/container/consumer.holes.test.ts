@@ -21,7 +21,7 @@ function owed(track: Track.Producer, max: Duration): Track.Subscriber {
 test.each([0, 100])("a sequence hole before a paused data marker expires at %sms", async (budget) => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("data");
+	const track = new Track.Producer("data", {});
 	const consumer = new Consumer(owed(track, Duration.millis(budget)), {
 		format: new Format("data"),
 		delay: { min: null, max: Duration.millis(budget) },
@@ -73,7 +73,7 @@ test.each([0, 100])("a sequence hole before a paused data marker expires at %sms
 test("a filled hole cancels its timer and the next hole gets a fresh budget", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("data");
+	const track = new Track.Producer("data", {});
 	const consumer = new Consumer(owed(track, Duration.millis(100)), {
 		format: new Format("data"),
 		delay: { min: null, max: Duration.millis(100) },
@@ -133,7 +133,7 @@ test("a filled hole cancels its timer and the next hole gets a fresh budget", as
 test("the holes a stalled source left behind share one budget", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("data");
+	const track = new Track.Producer("data", {});
 	const consumer = new Consumer(owed(track, Duration.millis(100)), {
 		format: new Format("data"),
 		delay: { min: null, max: Duration.millis(100) },
@@ -180,7 +180,7 @@ test("the holes a stalled source left behind share one budget", async () => {
 test("a hole is late from the earliest arrival past it", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("data");
+	const track = new Track.Producer("data", {});
 	const consumer = new Consumer(owed(track, Duration.millis(100)), {
 		format: new Format("data"),
 		delay: { min: null, max: Duration.millis(100) },
@@ -228,7 +228,7 @@ test("a hole is late from the earliest arrival past it", async () => {
 test("a hole in a drained backlog is late from the earliest arrival past it, not the first admitted", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("data");
+	const track = new Track.Producer("data", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const marker = (sequence: bigint) => {
 		const group = hooks.createEmpty(track, sequence);
 		group.writeFrame({
@@ -287,7 +287,7 @@ test("a hole in a drained backlog is late from the earliest arrival past it, not
 test.each([true, false])("the head after a declared end is waited for (arrives: %p)", async (arrives) => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio", {});
 	const consumer = new Consumer(owed(track, Duration.millis(300)), {
 		format: new Format("audio"),
 		delay: { min: null, max: Duration.millis(300) },
@@ -370,7 +370,7 @@ test("a newest-first flush past a hole delivers the groups landing behind its ne
 	// Time stands still while the flush lands, so only the timestamps can prove the hole.
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio", {});
 	const consumer = new Consumer(owed(track, Duration.millis(80)), {
 		format: new Format("audio"),
 		delay: { min: null, max: Duration.millis(80) },
@@ -424,7 +424,7 @@ test("a newest-first flush past a hole delivers the groups landing behind its ne
 test("a hole is waited for the max delay, as an arrived group plays up to it", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio", {});
 	const consumer = new Consumer(owed(track, Duration.millis(1000)), {
 		format: new Format("audio"),
 		delay: { min: Duration.millis(100), max: Duration.millis(1000) },
@@ -495,7 +495,7 @@ test("a hole is waited for the max delay, as an arrived group plays up to it", a
 test("a hole ends at the max delay, not the min delay", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio", {});
 	const consumer = new Consumer(owed(track, Duration.millis(2_000)), {
 		format: new Format("audio"),
 		delay: { min: Duration.millis(500), max: Duration.millis(2_000) },

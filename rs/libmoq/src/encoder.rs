@@ -6,8 +6,6 @@
 //! [moq_audio_encoder_packet]. Publish them with [crate::moq_publish_audio] or
 //! [crate::moq_publish_video] and [crate::moq_publish_media_frame].
 
-use std::time::Duration;
-
 use bytes::Bytes;
 
 use crate::state::Shared;
@@ -128,22 +126,29 @@ fn video(encoders: &Encoders) -> &NonZeroSlab<Shared<VideoEncoder>> {
 /// zero `sample_rate` is 48000 and a zero `channels` is 2. Returns a positive encoder handle,
 /// or a negative code on failure; release it with [moq_audio_encoder_free].
 ///
+/// AAC from a platform encoder starts with its priming, which the AudioSpecificConfig cannot
+/// declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation (Windows).
+/// Stamp packet `n` at `origin + n * 1024 - priming` samples, as [crate::moq_encode_audio] does,
+/// or the audio decodes that much late. It picks an origin at least the priming past zero and
+/// past the previous stream's end, so no packet stamps negative or overlaps it.
+///
 /// # Safety
-/// - `output` must point at a readable [moq_audio_encoder_output] whose `codec` is valid.
+/// - `output` must point at a readable [moq_audio_encoder_output].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_audio_encoder_create(output: *const moq_audio_encoder_output) -> i32 {
 	ffi::enter(move || {
 		let raw = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
-		let codec = unsafe { ffi::parse_str(raw.codec, raw.codec_len)? };
-		let codec = codec.parse().map_err(|_| Error::UnknownFormat(codec.to_string()))?;
+		// With no input to match, the output's rate and channels stand in for one (48000 and 2
+		// when zero), so the codec snaps and packetizes from them as a producer does from its input.
 		let sample_rate = if raw.sample_rate == 0 { 48_000 } else { raw.sample_rate };
 		let layout = moq_audio::Layout::from_channels(if raw.channels == 0 { 2 } else { raw.channels })?;
 		let input = moq_audio::encode::Input::new(sample_rate, layout);
-		let mut config = moq_audio::encode::Config::from_input(codec, &input);
-		config.bitrate = (raw.bitrate != 0).then(|| moq_net::bandwidth::Rate::from_bps(raw.bitrate.into()));
-		if raw.frame_duration_us != 0 {
-			config.frame_duration = Duration::from_micros(raw.frame_duration_us.into());
-		}
+		let derived = moq_audio_encoder_output {
+			sample_rate: 0,
+			channels: 0,
+			..*raw
+		};
+		let config = crate::audio::encoder_config(&derived, &input)?;
 
 		let encoder = moq_audio::encode::Encoder::new(&config)?;
 		let format = match encoder.codec() {
@@ -259,6 +264,11 @@ pub unsafe extern "C" fn moq_audio_encoder_receive(encoder: u32, dst: *mut moq_a
 
 /// Mark the end of input, so [moq_audio_encoder_receive] returns every packet the codec still
 /// holds, without padding or closing the encoder.
+///
+/// Since nothing is padded, the input the codec's lookahead still holds never comes out: AAC on
+/// AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from the next
+/// frame. Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with
+/// [moq_audio_encoder_finish] instead.
 ///
 /// Returns zero, or a negative code.
 #[unsafe(no_mangle)]

@@ -97,8 +97,8 @@ mid-group counting only the unacknowledged frames as `dropped`, an
 unsupported backend leaving both fields absent, and a far-future timestamp
 clearing at the next group.
 
-Public API: additive `Traffic` fields and a new `stats::Histogram`,
-re-exported by `moq-stats`. Wire: the stats JSON gains the egress fields.
+Public API: additive `Traffic` fields reusing `moq_net::stats::Histogram`
+and its edges, which publisher timeliness added, re-exported by `moq-stats`. Wire: the stats JSON gains the egress fields.
 Update `doc/concept/stats.md` and the stats section of
 `doc/bin/relay/config.md`.
 

@@ -47,7 +47,7 @@ pub struct Config {
 
 	/// Flow-control windows and stream counts. Each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data.
+	/// unacknowledged outgoing data. A rate cap is refused: QMux never paces.
 	pub limits: Limits,
 
 	/// Close the session after this long without hearing from the peer, or `None` to never time
@@ -216,11 +216,18 @@ impl Config {
 	}
 }
 
-/// Refuse limits a peer would refuse, and a receive window that cannot fit the largest unit a
-/// moq-net session assembles: incomplete messages hold leased credit, so a smaller one could
-/// stall the session.
+/// Refuse limits a peer would refuse, a rate cap (QMux never paces, so only
+/// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), and a receive window that cannot fit
+/// the largest unit a moq-net session assembles: incomplete messages hold leased credit, so a
+/// smaller one could stall the session.
 pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 	limits.validate()?;
+	let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
+	if capped(limits.receive_rate) || capped(limits.send_rate) {
+		return Err(crate::Error::InvalidConfig(
+			"qmux does not pace, so it takes no rate cap",
+		));
+	}
 	if let Some(window) = limits.receive_window
 		&& window.get() < moq_net::transport::MIN_RECEIVE_WINDOW
 	{
@@ -302,6 +309,22 @@ mod tests {
 			Err(crate::Error::ReceiveWindowTooSmall(got)) if got == min
 		));
 		config.limits.receive_window = std::num::NonZeroU64::new(min);
+		assert!(config.to_mux().is_ok());
+	}
+
+	/// QMux never paces, so a rate cap is refused at construction as `Session::set_limits` refuses
+	/// it later, while an explicit "no cap" is fine.
+	#[test]
+	fn a_rate_cap_is_refused() {
+		let cap = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+		let mut config = Config::default();
+		config.limits.send_rate = cap;
+		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		config.limits.send_rate = None;
+		config.limits.receive_rate = cap;
+		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		config.limits.receive_rate = Some(kuic::Rate::Unlimited);
+		config.limits.send_rate = Some(kuic::Rate::Unlimited);
 		assert!(config.to_mux().is_ok());
 	}
 

@@ -236,7 +236,7 @@ impl Fixture {
 			response.json().await.expect("list body")
 		} else {
 			let _ = response.text().await;
-			List { sessions: Vec::new() }
+			List::default()
 		};
 		(status, list)
 	}
@@ -317,7 +317,7 @@ async fn push_by_id_refuses_inside_the_cadence() {
 	);
 	let id = list.sessions[0].id.clone();
 
-	script.on_revalidate(Answer::Status(403));
+	script.on_revalidate(Answer::Status(401));
 	let (status, nudged) = fixture.revalidate(&format!("?id={id}")).await;
 	assert_eq!(status, reqwest::StatusCode::ACCEPTED);
 	assert_eq!(nudged.ids.as_slice(), std::slice::from_ref(&id));
@@ -331,6 +331,7 @@ async fn push_by_id_refuses_inside_the_cadence() {
 /// A path prefix and a CIDR each match the right subset of three sessions.
 #[tokio::test]
 async fn path_and_cidr_select_a_subset() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
 
@@ -393,6 +394,7 @@ async fn path_and_cidr_select_a_subset() {
 /// A WebSocket session is listed and closes on a push like a QUIC one.
 #[tokio::test]
 async fn websocket_is_listed_and_closes_on_a_push() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::ws(build_auth(script.spawn().await)).await;
 	let session = connect(fixture.path("/room"), "127.0.0.1:0").await;
@@ -411,6 +413,7 @@ async fn websocket_is_listed_and_closes_on_a_push() {
 /// An empty filter reaches every session on this node.
 #[tokio::test]
 async fn empty_filter_reaches_all() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
 	let _a = connect(fixture.path("/a"), "127.0.0.1:0").await;
@@ -467,6 +470,7 @@ async fn a_pushed_retier_arrives_on_the_next_reply() {
 /// empty list.
 #[tokio::test]
 async fn unknown_fields_are_refused() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
 

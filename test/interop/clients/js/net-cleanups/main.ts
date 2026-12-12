@@ -11,12 +11,12 @@ export async function run() {
 	const group = new Net.Group.Producer(0n);
 	group.writeFrame({ payload: new TextEncoder().encode("first"), timestamp: Net.Time.Timestamp.unscaled(0n) });
 	const first = group.consume();
-	const a = await first.readString();
+	const a = await first.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
 	const second = group.consume();
-	const b = await second.readString();
+	const b = await second.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
 	first.close();
 	group.writeFrame({ payload: new TextEncoder().encode("second"), timestamp: Net.Time.Timestamp.unscaled(0n) });
-	const c = await second.readString();
+	const c = await second.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
 	group.finish();
 	second.close();
 	const json = new Net.Group.Producer(0n);
@@ -26,11 +26,13 @@ export async function run() {
 	json.finish();
 	let malformed = false;
 	try {
-		await reader.readJson();
+		await reader.readFrame().then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)));
 	} catch (error) {
 		malformed = error instanceof SyntaxError;
 	}
-	const value = await reader.readJson();
+	const value = await reader
+		.readFrame()
+		.then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)));
 	reader.close();
 	const probes: { rate?: number; rtt?: number }[] = [];
 	for (const alpn of ["moq-lite-03", "moq-lite-04"]) {

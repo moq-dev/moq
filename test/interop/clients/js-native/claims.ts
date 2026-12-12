@@ -51,7 +51,11 @@ async function read(request: Moq.Origin.Requesting | Moq.Origin.Following): Prom
 	}
 	const track = active.track("value").subscribe().ordered();
 	try {
-		assert.equal(await track.readString(), request.path, "wrong claim answer");
+		assert.equal(
+			await track.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload)),
+			request.path,
+			"wrong claim answer",
+		);
 	} finally {
 		track.close();
 	}

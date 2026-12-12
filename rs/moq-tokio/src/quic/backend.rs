@@ -6,7 +6,7 @@ use crate::connect;
 use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
-use crate::tls::FingerprintVerifier;
+use moq_crypto::tls::FingerprintVerifier;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,7 +21,7 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	if let Some(gso) = quic.gso {
 		transport.segmentation_offload = gso;
 	}
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	transport.validate()?;
 	apply_qlog(&mut transport, quic, role)?;
 	Ok(transport)
@@ -272,7 +272,7 @@ pub(crate) struct Client {
 	endpoints: Arc<Mutex<Endpoints>>,
 	bind: Bind,
 	pub transport: driver::transport::Config,
-	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::Connect::allows_http_bootstrap]).
+	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
 	/// Optional TLS SNI / verification hostname override (from config).
 	pub host_name: Option<String>,
@@ -387,7 +387,7 @@ impl Client {
 			endpoints,
 			bind,
 			transport,
-			http_bootstrap: config.tls.allows_http_bootstrap(),
+			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
 			host_name: config.tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
@@ -498,9 +498,10 @@ impl Client {
 					.text()
 					.await
 					.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?;
-				let fingerprint = hex::decode(fingerprint.trim())?;
+				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
+					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
 
-				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint]);
+				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));
 			} else {
 				tracing::warn!(
@@ -556,6 +557,15 @@ impl Client {
 }
 
 impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::InvalidDnsName | Self::InvalidScheme | Self::UnsupportedScheme(_) => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+
 	pub(crate) fn connect_error(&self) -> Option<crate::ConnectError> {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
@@ -1056,14 +1066,14 @@ mod tests {
 
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
-		tokio::spawn(async move {
+		tokio::spawn(crate::runtime::boxed(async move {
 			let (mut socket, _) = listener.accept().await.unwrap();
 			let mut buf = [0; 1024];
 			let _ = socket.read(&mut buf).await;
 			let _ = socket
 				.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
 				.await;
-		});
+		}));
 
 		let config = connect::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -1094,10 +1104,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1186,10 +1193,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some(bind.parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1262,12 +1266,7 @@ mod tests {
 	fn each_algorithm_builds_its_controller() {
 		use crate::quic::CongestionControl;
 
-		let init = kongest::Init {
-			now: kio::clock::Instant::now(),
-			mtu: 1200,
-			rtt: std::time::Duration::from_millis(333),
-			seed: 0,
-		};
+		let init = kongest::Init::new(kio::clock::Instant::now(), 1200, std::time::Duration::from_millis(333));
 		let build = |algorithm: CongestionControl| {
 			let factory: Arc<dyn kongest::Factory + Send + Sync> = algorithm.into();
 			factory.build(init)
@@ -1276,6 +1275,10 @@ mod tests {
 		let cubic = build(CongestionControl::Cubic);
 		assert!(cubic.metrics().ssthresh.is_some());
 		assert!(!cubic.probes());
+
+		let kbr = build(CongestionControl::Kbr);
+		assert!(kbr.probes());
+		assert!(kbr.metrics().pacing_rate.is_some());
 
 		let bbr = build(CongestionControl::Bbr);
 		assert!(bbr.probes());
@@ -1312,10 +1315,7 @@ mod tests {
 	async fn live(quic: crate::quic::Config) -> Live {
 		let server_config = listen::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 
@@ -1332,11 +1332,11 @@ mod tests {
 		.expect("server init");
 		let addr = server.local_addr();
 
-		let accepted = tokio::spawn(async move {
+		let accepted = tokio::spawn(crate::runtime::boxed(async move {
 			let incoming = server.accept().await.expect("no incoming connection");
 			let conn = incoming.accept().expect("accept").await.expect("handshake");
 			Controller::of(&conn)
-		});
+		}));
 
 		// tls::Connect has a private field, so it can't be built with a struct literal.
 		let mut tls_config = crate::tls::Connect::default();
@@ -1393,6 +1393,58 @@ mod tests {
 			assert!(!controller.probe, "{end} is not running CUBIC");
 			assert!(controller.cwnd < u64::MAX, "{end} is not running CUBIC");
 		}
+	}
+
+	/// Loopback test: an application's own controller, written against kongest's public API
+	/// alone, runs both ends' live connections. Its factory counts its builds, and its fixed
+	/// window, which no built-in controller starts at, shows up in each end's stats.
+	#[tokio::test]
+	async fn custom_reaches_the_live_connection() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		const WINDOW: u64 = 123_457;
+
+		#[derive(Clone)]
+		struct Fixed;
+
+		impl kongest::Controller for Fixed {
+			fn on_sent(&mut self, _: kongest::Sent, _: &mut kongest::Packet) {}
+			fn on_ack(&mut self, _: kongest::Ack<'_>, _: &mut kongest::Delivery) {}
+			fn on_loss(&mut self, _: kongest::Loss<'_>, _: &kongest::Delivery) {}
+			fn on_ce(&mut self, _: kongest::Ce) {}
+			fn on_mtu_update(&mut self, _: u16) {}
+			fn window(&self) -> u64 {
+				WINDOW
+			}
+			fn pace(&mut self, _: kongest::Instant, _: u64) -> Option<kongest::Instant> {
+				None
+			}
+			fn clone_box(&self) -> Box<dyn kongest::Controller> {
+				Box::new(self.clone())
+			}
+		}
+
+		#[derive(Default)]
+		struct Counting(AtomicUsize);
+
+		impl kongest::Factory for Counting {
+			fn build(self: Arc<Self>, _: kongest::Init) -> Box<dyn kongest::Controller> {
+				self.0.fetch_add(1, Ordering::Relaxed);
+				Box::new(Fixed)
+			}
+		}
+
+		let factory = Arc::new(Counting::default());
+		let quic = crate::quic::Config {
+			congestion_control: Some(crate::quic::CongestionControl::Custom(factory.clone())),
+			..Default::default()
+		};
+		let live = live(quic).await;
+		for (end, controller) in [("client", live.client), ("server", live.server)] {
+			assert_eq!(controller.cwnd, WINDOW, "{end} is not running the custom controller");
+		}
+		let builds = factory.0.load(Ordering::Relaxed);
+		assert!(builds >= 2, "at least one build per end's path, got {builds}");
 	}
 
 	/// The peers file skips this server's own entry, so every server can share it, and refuses

@@ -1,6 +1,11 @@
 # `@moq/clock`
 
 ```ts
+export class Clock {
+	static current(): Clock;
+	now(): Instant;
+}
+
 export class Duration {
 	static readonly ZERO: Duration;
 	[Symbol.toPrimitive](hint: string): string;

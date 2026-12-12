@@ -18,7 +18,7 @@ afterEach(() => installed.close());
 // A track at hang's microsecond timescale, as `trackInfo` pins it: each group starts at its first
 // frame's timestamp. No publisher max age, so a reader reaches superseded groups.
 function micro(): Track.Producer {
-	return new Track.Producer("rewind").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	return new Track.Producer("rewind", { timescale: Time.Timescale.MICRO, maxAge: null });
 }
 
 function setup() {

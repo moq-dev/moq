@@ -6,10 +6,8 @@ import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import { FetchHeader } from "./fetch.ts";
 import {
 	decodeFetchObject,
-	decodeGroupGap,
 	decodeObjectProperties,
 	EndOfRange,
-	encodeGroupGap,
 	encodeObjectProperties,
 	Frame,
 	Group,
@@ -25,12 +23,13 @@ function block(...values: (number | bigint)[]): Uint8Array {
 	return concat(values.map((value) => encodeVarint(value, VERSION)));
 }
 
-function readGap(properties: Uint8Array): bigint | undefined {
-	return new Cursor(properties, VERSION).exact(properties.byteLength, decodeGroupGap);
+function readGap(properties: Uint8Array = new Uint8Array()): bigint | undefined {
+	return new Cursor(properties, VERSION).exact(properties.byteLength, decodeObjectProperties).groupGap;
 }
 
 test("a Prior Group ID Gap round trips", () => {
-	for (const gap of [1n, 63n, 64n, 1n << 40n]) expect(readGap(encodeGroupGap(gap, VERSION))).toBe(gap);
+	for (const gap of [1n, 63n, 64n, 1n << 40n])
+		expect(readGap(encodeObjectProperties({ groupGap: gap }, VERSION))).toBe(gap);
 });
 
 test("a Prior Group ID Gap is read among other properties, a Timestamp only skipped", () => {

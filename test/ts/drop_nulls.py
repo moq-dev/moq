@@ -4,7 +4,7 @@
 Restamping the null-free packets at their average rate moves each by the running excess of
 nulls before it, which in a VBR video's clip wanders by tens of milliseconds. Video sent
 most of a second ahead absorbs that, but audio sent just in time can then arrive after it
-decodes, and a stream carried at its placement, such as DVB AC-3, keeps it. So every other
+decodes. So every other
 PID's packets keep their time in the padded clip, and the absorbing PID's fill the slots
 between, in its own order.
 """

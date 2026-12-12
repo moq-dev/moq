@@ -68,12 +68,13 @@ pub enum MoqProtocolKind {
 	Expired,
 	/// The peer could not parse an authorization token.
 	MalformedAuthToken,
-	/// The peer cannot support the requested feature, token, or grant. Session only.
+	/// The peer cannot support the requested feature, token, or grant. Session 0x30 or
+	/// stream 0x30.
 	Unsupported,
 	/// A control request took too long to be answered. Stream only; the session
 	/// counterpart is [`Self::Timeout`].
 	ControlTimeout,
-	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	/// A peer aborted a group it could not make room for.
 	GroupTooLarge,
 	/// The publisher declared that no group will ever exist at these starts.
 	Skip,
@@ -147,6 +148,7 @@ fn stream_kind(err: &moq_net::StreamError) -> MoqProtocolKind {
 		moq_net::StreamError::Internal => MoqProtocolKind::Internal,
 		moq_net::StreamError::Cancel => MoqProtocolKind::Cancel,
 		moq_net::StreamError::DeliveryTimeout => MoqProtocolKind::DeliveryTimeout,
+		moq_net::StreamError::NotSupported => MoqProtocolKind::Unsupported,
 		moq_net::StreamError::ControlTimeout => MoqProtocolKind::ControlTimeout,
 		moq_net::StreamError::GoingAway => MoqProtocolKind::GoingAway,
 		moq_net::StreamError::TooFarBehind => MoqProtocolKind::TooFarBehind,
@@ -507,9 +509,9 @@ impl From<moq_net::Error> for MoqError {
 			| moq_net::Error::Stream(moq_net::StreamError::Session(_)) => Self::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Self::Unauthorized,
 			moq_net::Error::Expired => Self::Expired,
-			moq_net::Error::Unsupported | moq_net::Error::Version => Self::Unsupported,
+			moq_net::Error::Stream(moq_net::StreamError::NotSupported) | moq_net::Error::Version => Self::Unsupported,
 			// The session's own close code, which this side sends when the drain runs out.
-			moq_net::Error::GoawayTimeout => Self::Protocol {
+			moq_net::Error::Session(moq_net::SessionError::GoawayTimeout) => Self::Protocol {
 				details: MoqProtocolError::from_session(&moq_net::SessionError::GoawayTimeout),
 			},
 			moq_net::Error::Session(err) => Self::Protocol {
@@ -517,10 +519,6 @@ impl From<moq_net::Error> for MoqError {
 			},
 			moq_net::Error::Stream(err) => Self::Protocol {
 				details: MoqProtocolError::from_stream(&err),
-			},
-			// Local abort/cancel uses `App` without a registry; abort APIs are stream-scoped.
-			moq_net::Error::App(app) => Self::Protocol {
-				details: MoqProtocolError::from_stream(&moq_net::StreamError::App(app)),
 			},
 			other => {
 				// Local stream conditions have a defined outgoing code. A failure without
@@ -669,18 +667,66 @@ mod tests {
 		}
 	}
 
+	/// Every code the stream registry names keeps its kind, name, scope, and number; every
+	/// other code below the application range stays a raw `Unknown` with its number.
 	#[test]
-	fn named_stream_codes_keep_a_known_kind() {
-		for (code, kind) in [
-			(0x31, MoqProtocolKind::ControlTimeout),
-			(0x32, MoqProtocolKind::GroupTooLarge),
-			(0x3a, MoqProtocolKind::Skip),
-		] {
-			let error = MoqProtocolError::from_stream(&moq_net::StreamError::from_code(code));
+	fn every_stream_code_keeps_its_registry_entry() {
+		let named = [
+			(0x0, MoqProtocolKind::Internal, "internal error"),
+			(0x1, MoqProtocolKind::Cancel, "cancelled"),
+			(0x2, MoqProtocolKind::DeliveryTimeout, "delivery timeout"),
+			(0x4, MoqProtocolKind::GoingAway, "going away"),
+			(0x5, MoqProtocolKind::TooFarBehind, "too far behind"),
+			(0x12, MoqProtocolKind::MalformedTrack, "malformed track"),
+			(0x30, MoqProtocolKind::Unsupported, "not supported"),
+			(0x31, MoqProtocolKind::ControlTimeout, "control timeout"),
+			(0x32, MoqProtocolKind::GroupTooLarge, "group too large"),
+			(0x33, MoqProtocolKind::NotFound, "not found"),
+			(0x34, MoqProtocolKind::Old, "old"),
+			(0x35, MoqProtocolKind::Evicted, "evicted"),
+			(0x36, MoqProtocolKind::Unroutable, "unroutable"),
+			(0x37, MoqProtocolKind::WrongSize, "wrong frame size"),
+			(0x38, MoqProtocolKind::FrameTooLarge, "frame too large"),
+			(
+				0x39,
+				MoqProtocolKind::TimestampMismatch,
+				"frame timestamp doesn't fit its track",
+			),
+			(0x3a, MoqProtocolKind::Skip, "skipped"),
+			(0x3b, MoqProtocolKind::Unauthorized, "unauthorized"),
+		];
+		// SESSION_CLOSED: a graceful close, which reads as `Closed` rather than a protocol error.
+		const SESSION_CLOSED: u32 = 0x3;
+
+		for code in 0..64 {
+			let stream = moq_net::StreamError::from_code(code);
+			if code == SESSION_CLOSED {
+				let err = MoqError::from(moq_net::Error::from(stream));
+				assert!(matches!(err, MoqError::Closed), "{err:?}");
+				assert!(err.is_shutdown());
+				continue;
+			}
+			let error = MoqProtocolError::from_stream(&stream);
 			assert_eq!(error.scope, MoqErrorScope::Stream);
 			assert_eq!(error.code, code);
-			assert_eq!(error.kind, kind, "stream code {code:#x}");
+			match named.iter().find(|(named, ..)| *named == code) {
+				Some((_, kind, name)) => {
+					assert_eq!(error.kind, *kind, "stream code {code:#x}");
+					assert_eq!(error.message, *name, "stream code {code:#x}");
+				}
+				None => {
+					// A code this side does not name must not have a variant it forgot to map.
+					assert!(
+						matches!(stream, moq_net::StreamError::Unknown(raw) if raw == code),
+						"stream code {code:#x} has an unmapped variant {stream:?}"
+					);
+					assert_eq!(error.kind, MoqProtocolKind::Unknown, "stream code {code:#x}");
+				}
+			}
 		}
+
+		let error = MoqProtocolError::from_stream(&moq_net::StreamError::from_code(64 + 7));
+		assert_eq!((error.code, error.kind), (64 + 7, MoqProtocolKind::App));
 	}
 
 	/// A codec crate's transport, container, and timestamp failures keep their own variants
@@ -924,7 +970,7 @@ mod tests {
 
 	#[test]
 	fn local_app_abort_is_a_stream_protocol_error() {
-		let err = MoqError::from(moq_net::Error::App(404));
+		let err = MoqError::from(moq_net::Error::Stream(moq_net::StreamError::App(404)));
 		match err {
 			MoqError::Protocol { details: protocol } => {
 				assert_eq!(protocol.scope, MoqErrorScope::Stream);
@@ -943,25 +989,20 @@ mod tests {
 			Error::Transport("reset".into()),
 			Error::IdleTimeout,
 			Error::Version,
+			Error::ProtocolViolation,
+			Error::TooManyRequests,
 			Error::UnexpectedStream,
 			Error::Duplicate,
 			Error::Skipped,
 			Error::Timeout,
-			Error::App(3),
 			Error::InvalidRange,
-			Error::Unroutable,
 			Error::WrongSize,
-			Error::ProtocolViolation,
 			Error::Expired,
 			Error::UnexpectedMessage,
-			Error::Unsupported,
-			Error::TooManyRequests,
 			Error::UnknownAlpn("x".into()),
 			Error::Closed,
 			Error::GoingAway,
-			Error::GoawayTimeout,
 			Error::Lagged,
-			Error::FrameTooLarge,
 			Error::Remote(0x7),
 			Error::Dropped,
 		];

@@ -110,23 +110,20 @@ impl Waiter {
 	/// still holds this waiter. A record of an older round of the same list is
 	/// replaced, since the drain that ended that round took the entry with it.
 	fn record(&self, tag: u64) -> bool {
-		// The common case, kept a tight loop of its own.
-		if self.parked.iter().any(|slot| slot.load(Ordering::Relaxed) == tag) {
-			return false;
-		}
-
 		let serial = tag >> ROUND_BITS;
 		for slot in &self.parked {
 			let old = slot.load(Ordering::Relaxed);
-			// The first empty slot ends the records. A record of the same list in an
-			// older round is stale: the drain that ended that round took the entry.
+			if old == tag {
+				return false;
+			}
+			// A record of the same list in an older round is stale: the drain that ended
+			// that round took the entry, and only this list's lock writes its serial.
 			if old >> ROUND_BITS == serial {
-				// Only a registration on this list, under its lock, writes this slot.
 				slot.store(tag, Ordering::Relaxed);
 				return true;
 			}
-			// Claimed, not stored: another thread registering this waiter on another
-			// list may be taking the same empty slot.
+			// The first empty slot ends the records. Claimed, not stored: another thread
+			// registering this waiter on another list may be taking the same empty slot.
 			if old == 0
 				&& slot
 					.compare_exchange(0, tag, Ordering::Relaxed, Ordering::Relaxed)
@@ -143,7 +140,19 @@ impl Waiter {
 	/// `tag` still holds this waiter. Zero, a list never registered on, matches nothing.
 	#[inline]
 	pub(crate) fn holds(&self, tag: u64) -> bool {
-		tag != 0 && self.parked.iter().any(|slot| slot.load(Ordering::Relaxed) == tag)
+		if tag == 0 {
+			return false;
+		}
+		for slot in &self.parked {
+			let old = slot.load(Ordering::Relaxed);
+			if old == tag {
+				return true;
+			}
+			if old == 0 {
+				return false;
+			}
+		}
+		false
 	}
 
 	/// Whether every list holding this waiter is recorded, so registering it again
@@ -604,7 +613,9 @@ mod tests {
 		// 8 B; Darwin boxes its pthread mutex behind a 16 B one, once per lock, and a
 		// smaller one (2 B on Windows) leaves room.
 		let mutexes = 2 * std::mem::size_of::<std::sync::Mutex<()>>().saturating_sub(8);
-		assert!(state <= 200 + mutexes, "Channel<()> grew to {state} B");
+		// The lock-order checker's construction site, which only debug builds keep.
+		let site = std::mem::size_of::<crate::order::Site>();
+		assert!(state <= 200 + mutexes + site, "Channel<()> grew to {state} B");
 	}
 
 	/// Wakes made under a hold go out when the outermost hold drops, never before.

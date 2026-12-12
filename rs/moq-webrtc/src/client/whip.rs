@@ -56,13 +56,14 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		.header(reqwest::header::ACCEPT, "application/sdp")
 		.body(offer.to_sdp_string())
 		.send()
-		.await?;
+		.await
+		.map_err(crate::Error::http)?;
 
 	if !res.status().is_success() {
 		return Err(Error::HttpStatus(res.status().as_u16()));
 	}
 
-	let body = res.text().await?;
+	let body = res.text().await.map_err(crate::Error::http)?;
 	let answer = SdpAnswer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
 
 	rtc.sdp_api().accept_answer(pending, answer).map_err(Error::rtc)?;

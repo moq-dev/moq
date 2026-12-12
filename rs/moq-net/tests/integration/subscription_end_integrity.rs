@@ -346,7 +346,11 @@ async fn fetch_killed(version: &str, kill: Kill) -> moq_net::Error {
 	let request = dynamic.requested_track().await.expect("the track request arrives");
 	let groups = request.requests();
 	let track = request.accept(timed());
-	let fill = groups.requested_fill().await.expect("the fetch arrives");
+	let fill = groups
+		.requested_fill()
+		.await
+		.expect("the fetch arrives")
+		.expect("a live track");
 
 	match kill {
 		Kill::Death => server.abort(moq_net::Error::Session(DEATH)),

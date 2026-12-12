@@ -82,6 +82,23 @@ test("a retired alias rejects late groups immediately", async () => {
 	await expect(aliases.get(7n)).rejects.toBeInstanceOf(RetiredTrackAlias);
 });
 
+// A SUBSCRIBE_OK refused before its alias was bound leaves groups that overtook it waiting; the
+// refusal rejects them and later ones at once, so a reuse of the alias never inherits them, while
+// a binding another subscription holds stays.
+test("a refused alias rejects waiting and late groups, but keeps a live binding", async () => {
+	const aliases = new TrackAliases<object>();
+	const track = { broadcast: "cam", name: "video" };
+	const waiting = aliases.get(7n);
+	aliases.refuse(7n, track);
+	await expect(waiting).rejects.toBeInstanceOf(RetiredTrackAlias);
+	await expect(aliases.get(7n)).rejects.toBeInstanceOf(RetiredTrackAlias);
+
+	const kept = {};
+	aliases.set(8n, kept, track);
+	aliases.refuse(8n, track);
+	expect(await aliases.get(8n)).toBe(kept);
+});
+
 // The publisher may point a retired alias at a new track, so a later SUBSCRIBE_OK
 // reclaims it rather than colliding with the tombstone.
 test("a later subscribe reclaims a retired alias", async () => {

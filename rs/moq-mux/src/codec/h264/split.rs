@@ -37,6 +37,8 @@ pub struct Split {
 	/// Retained PPS NALs. A keyframe may carry several (slices reference them by
 	/// id); all are kept and re-injected, but a new GOP's set supersedes them.
 	pps: ParameterSets,
+	/// Counts changes to the retained parameter sets' contents; a keyframe repeating them is none.
+	revision: u64,
 	zero: Option<kio::clock::Instant>,
 	pending: Vec<crate::container::Frame>,
 }
@@ -62,6 +64,8 @@ struct Avc3Frame {
 	/// how broadcast contribution/distribution H.264 signals random access.
 	contains_recovery_point: bool,
 	contains_slice: bool,
+	/// A data partition A, which a partition B or C must follow, is in this access unit.
+	contains_partition_a: bool,
 	/// SPS NALs already inline in this access unit, so re-injection skips them.
 	sps_seen: ParameterSets,
 	/// PPS NALs already inline in this access unit.
@@ -82,6 +86,7 @@ impl Split {
 			current: Avc3Frame::default(),
 			sps: ParameterSets::new(),
 			pps: ParameterSets::new(),
+			revision: 0,
 			zero: None,
 			pending: Vec::new(),
 		}
@@ -104,7 +109,9 @@ impl Split {
 		// The init is complete, so its final NAL ends with it.
 		self.end_tail(pts)?;
 		frames.append(&mut self.pending);
-		InBandCodec::H264.adopt_init(data, &mut [&mut self.sps, &mut self.pps])?;
+		if InBandCodec::H264.adopt_init(data, &mut [&mut self.sps, &mut self.pps])? {
+			self.revision += 1;
+		}
 		Ok(frames)
 	}
 
@@ -198,12 +205,20 @@ impl Split {
 				self.current.contains_idr = true;
 				self.current.contains_slice = true;
 			}
-			Some(Avc3NalType::NonIdrSlice)
-			| Some(Avc3NalType::DataPartitionA)
-			| Some(Avc3NalType::DataPartitionB)
-			| Some(Avc3NalType::DataPartitionC) => {
+			// Partitions B and C open with slice_id, not first_mb_in_slice, and always follow the
+			// partition A carrying their slice header (7.4.1.2.4), so they never open a picture.
+			// One whose partition A was lost has no picture to join, so it is dropped.
+			Some(Avc3NalType::DataPartitionB) | Some(Avc3NalType::DataPartitionC) => {
+				if !self.current.contains_partition_a {
+					return Ok(());
+				}
+			}
+			Some(Avc3NalType::NonIdrSlice) | Some(Avc3NalType::DataPartitionA) => {
 				if nal.get(1).ok_or(Error::NalTooShort)? & 0x80 != 0 {
 					self.maybe_start_frame(pts)?;
+				}
+				if nal_type == Some(Avc3NalType::DataPartitionA) {
+					self.current.contains_partition_a = true;
 				}
 				// The first slice of a recovery-point access unit is an open-GOP
 				// keyframe: reconcile parameter sets so it is self-contained, the
@@ -228,12 +243,14 @@ impl Split {
 	/// re-inject the retained set when the keyframe carried none, so every
 	/// keyframe (IDR or open-GOP recovery point) is self-contained.
 	fn reconcile_params(&mut self) -> Result<()> {
-		crate::codec::annexb::reconcile_keyframe_params(
+		if crate::codec::annexb::reconcile_keyframe_params(
 			InBandCodec::H264,
 			&mut self.current.chunks,
 			&mut [&mut self.sps, &mut self.pps],
 			&mut [&mut self.current.sps_seen, &mut self.current.pps_seen],
-		)?;
+		)? {
+			self.revision += 1;
+		}
 		Ok(())
 	}
 
@@ -247,6 +264,7 @@ impl Split {
 		self.current.contains_idr = false;
 		self.current.contains_recovery_point = false;
 		self.current.contains_slice = false;
+		self.current.contains_partition_a = false;
 		self.current.sps_seen.clear();
 		self.current.pps_seen.clear();
 
@@ -267,6 +285,11 @@ impl Split {
 		self.current = Avc3Frame::default();
 		self.tail.clear();
 		self.pending.clear();
+	}
+
+	/// Which contents the retained parameter sets hold: equal revisions hold equal [`params`](Self::params).
+	pub(crate) fn revision(&self) -> u64 {
+		self.revision
 	}
 
 	/// The retained parameter sets, which bootstrap a reset picture clock.
@@ -390,6 +413,69 @@ mod tests {
 		assert!(frames[0].keyframe);
 		assert!(frames[0].payload.windows(sps.len()).any(|w| w == sps));
 		assert!(frames[0].payload.windows(pps.len()).any(|w| w == pps));
+	}
+
+	/// Data partitions B and C open with slice_id, so slice_id 0 sets the bit first_mb_in_slice 0
+	/// would: they still belong to the picture their partition A began.
+	#[tokio::test(start_paused = true)]
+	async fn data_partitions_b_and_c_stay_with_their_picture() {
+		let a: &[u8] = &[0x62, 0x80, 0x11];
+		let b: &[u8] = &[0x63, 0x80, 0x22];
+		let c: &[u8] = &[0x64, 0x80, 0x33];
+		let mut split = Split::new();
+		let frames = decode_one(&mut split, &mut annexb(&[a, b, c, a, b, c]), ts());
+		assert_eq!(frames.len(), 2);
+		for frame in &frames {
+			assert_eq!(frame.payload, annexb(&[a, b, c]));
+		}
+	}
+
+	/// A partition B or C whose partition A was lost joins neither the picture before it nor the
+	/// one after.
+	#[tokio::test(start_paused = true)]
+	async fn orphaned_data_partitions_are_dropped() {
+		let p: &[u8] = &[0x41, 0x80, 0x01];
+		let a: &[u8] = &[0x62, 0x80, 0x11];
+		let b: &[u8] = &[0x63, 0x80, 0x22];
+		let c: &[u8] = &[0x64, 0x80, 0x33];
+		let mut split = Split::new();
+		let frames = decode_one(&mut split, &mut annexb(&[p, b, c, a, b, c, c]), ts());
+		assert_eq!(frames.len(), 2);
+		assert_eq!(frames[0].payload, annexb(&[p]));
+		assert_eq!(frames[1].payload, annexb(&[a, b, c, c]));
+
+		// Behind a partitioned picture, orphans are told apart only once the next AU has opened
+		// (here by an AUD); before that, its partition A is the one they follow.
+		let aud: &[u8] = &[0x09, 0xf0];
+		let mut split = Split::new();
+		let frames = decode_one(&mut split, &mut annexb(&[a, b, c, aud, b, c, a, b, c]), ts());
+		assert_eq!(frames.len(), 2);
+		assert_eq!(frames[0].payload, annexb(&[a, b, c]));
+		assert_eq!(frames[1].payload, annexb(&[aud, a, b, c]));
+	}
+
+	/// Only a change to the retained sets' contents advances the revision: a keyframe repeating
+	/// them does not, so a reader keyed on it sees each distinct snapshot once.
+	#[tokio::test(start_paused = true)]
+	async fn revision_counts_retained_set_changes() {
+		let sps: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0xde];
+		let pps: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+		let other: &[u8] = &[0x68, 0xce, 0x3c, 0x40];
+		let idr: &[u8] = &[0x65, 0x88, 0x84, 0x21];
+		let mut split = Split::new();
+		assert_eq!(split.revision(), 0);
+		decode_one(&mut split, &mut annexb(&[sps, pps, idr]), ts());
+		assert_eq!(split.revision(), 1);
+		decode_one(&mut split, &mut annexb(&[sps, pps, idr]), ts());
+		decode_one(&mut split, &mut annexb(&[idr]), ts());
+		decode_one(&mut split, &mut annexb(&[pps, idr]), ts());
+		assert_eq!(split.revision(), 1, "repeated sets change nothing");
+		decode_one(&mut split, &mut annexb(&[other, idr]), ts());
+		assert_eq!(split.revision(), 2);
+		split.initialize(&annexb(&[sps, other])).unwrap();
+		assert_eq!(split.revision(), 2);
+		split.initialize(&annexb(&[sps, pps])).unwrap();
+		assert_eq!(split.revision(), 3);
 	}
 
 	/// In streaming mode an access unit completes only once the next one begins

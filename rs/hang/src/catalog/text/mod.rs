@@ -117,6 +117,14 @@ pub struct TextConfig {
 	#[serde(default)]
 	pub label: Option<String>,
 
+	/// The caption channel within the source's in-band caption data that this rendition carries:
+	/// `CC1` to `CC4` for [`TextFormat::Cea608`] (later `SERVICE1` to `SERVICE63` for 708). Unlike
+	/// `label`, which is for display only, this identifies the channel. Unknown values are kept
+	/// verbatim so a republish preserves them.
+	#[serde_as(as = "crate::catalog::NotNull")]
+	#[serde(default)]
+	pub channel: Option<String>,
+
 	/// Container format for frame encoding. Defaults to "legacy" (a microsecond timestamp prefix
 	/// followed by the cue payload).
 	#[serde(default)]
@@ -127,7 +135,7 @@ pub struct TextConfig {
 	/// [`VideoConfig::jitter`](crate::catalog::VideoConfig::jitter). A cue written in timestamp
 	/// order adds nothing.
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub jitter: Option<std::time::Duration>,
 
 	/// How far this rendition's frames reach the transport behind the broadcast's other
@@ -148,7 +156,7 @@ pub struct TextConfig {
 	/// share an origin. It only ever grows over the life of a stream, and is serialized like
 	/// [`jitter`](Self::jitter).
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default, skip_serializing_if = "crate::catalog::millis::no_delay")]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub delay: Option<std::time::Duration>,
 }
 
@@ -167,16 +175,39 @@ impl TextConfig {
 			role: TextRole::default(),
 			lang: None,
 			label: None,
+			channel: None,
 			container: Container::default(),
 			jitter: None,
 			delay: None,
 		}
+	}
+
+	/// Whether both configs use the same cue format, container, and caption channel.
+	///
+	/// A publisher that changes any of them needs a new track name so subscribers can still parse
+	/// retained cues using the original configuration: raw `cea608` pairs carry no channel of their
+	/// own. See the draft's
+	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
+	pub fn same_identity(&self, other: &Self) -> bool {
+		self.format == other.format && self.container == other.container && self.channel == other.channel
 	}
 }
 
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	/// A caption channel is part of the identity: retained `cea608` pairs read under another
+	/// channel would be misrouted.
+	#[test]
+	fn channel_is_part_of_the_identity() {
+		let mut cc1 = TextConfig::new(TextFormat::Cea608);
+		cc1.channel = Some("CC1".into());
+		let mut cc3 = cc1.clone();
+		cc3.channel = Some("CC3".into());
+		assert!(cc1.same_identity(&cc1.clone()));
+		assert!(!cc1.same_identity(&cc3));
+	}
 
 	#[test]
 	fn roundtrip() {
@@ -221,6 +252,7 @@ mod test {
 		assert!(!output.contains("lang"), "empty lang leaked: {output}");
 		assert!(!output.contains("label"), "empty label leaked: {output}");
 		assert!(!output.contains("broadcast"), "empty broadcast leaked: {output}");
+		assert!(!output.contains("channel"), "empty channel leaked: {output}");
 
 		let decoded: Text = serde_json::from_str(&output).unwrap();
 		assert_eq!(decoded.renditions["subs"].role, TextRole::Subtitle);
@@ -241,5 +273,19 @@ mod test {
 		// And it survives a republish verbatim, so a relaying consumer doesn't erase it.
 		let output = serde_json::to_string(&decoded).expect("failed to encode");
 		assert_eq!(encoded, output, "unknown role not preserved");
+	}
+
+	#[test]
+	fn channel_roundtrip() {
+		let encoded = r#"{"renditions":{"cc1":{"format":"cea608","role":"caption","label":"English","channel":"CC1","container":{"kind":"legacy"}},"svc":{"format":"cea708","role":"caption","channel":"SERVICE9","container":{"kind":"legacy"}}}}"#;
+
+		let decoded: Text = serde_json::from_str(encoded).expect("failed to decode");
+		assert_eq!(decoded.renditions["cc1"].format, TextFormat::Cea608);
+		assert_eq!(decoded.renditions["cc1"].channel.as_deref(), Some("CC1"));
+		assert_eq!(decoded.renditions["cc1"].label.as_deref(), Some("English"));
+		assert_eq!(decoded.renditions["svc"].channel.as_deref(), Some("SERVICE9"));
+
+		let output = serde_json::to_string(&decoded).expect("failed to encode");
+		assert_eq!(encoded, output, "channel not preserved");
 	}
 }

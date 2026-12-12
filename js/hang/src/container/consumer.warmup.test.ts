@@ -17,7 +17,7 @@ function setup(delay = BUDGET, warmup = 0, min = delay, max: number | null = del
 	const installed = clock.install();
 	// Drain the in-memory readers and their continuations without moving time.
 	const flush = () => clock.advance(Duration.ZERO);
-	const track = new Track.Producer("video").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
 	if (owed !== undefined) track.requests();
 	// A null max delay sets no subscriber limit; an omitted one is zero.
 	const subscriber = track.subscribe(within(max === null ? null : Duration.millis(max + warmup)));

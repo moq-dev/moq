@@ -39,4 +39,4 @@
 export { Consumer } from "./consumer.ts";
 export { Decoder, type Event, type Group, type Span } from "./decoder.ts";
 export { type Config, type Encoded, Encoder, type Pending } from "./encoder.ts";
-export { type Finished, Producer } from "./producer.ts";
+export { Producer } from "./producer.ts";

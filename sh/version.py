@@ -49,11 +49,9 @@ WRAPPERS = {
     "python": ("moq-rs", "py/moq-rs/pyproject.toml", r'(?s:\[project\]\n(?:(?!\n\[).)*?\nversion = ")([^"\n]+)'),
     "swift": ("moq", "swift/VERSION", r"^([^\n]+)$"),
     "kotlin": ("moq", "kt/gradle.properties", r"^moq\.version=([^\n]+)$"),
-    "dart": ("moq", "dart/moq/pubspec.yaml", r"^version: ([^\n]+)$"),
     "go": ("moq", "go/wrapper/VERSION", r"^([^\n]+)$"),
     "c": ("moq", "c/moq/VERSION", r"^([^\n]+)$"),
     "cpp": ("moq", "cpp/moq/VERSION", r"^([^\n]+)$"),
-    "obs": ("moq", "cpp/obs/VERSION", r"^([^\n]+)$"),
 }
 
 
@@ -61,7 +59,6 @@ WRAPPERS = {
 # workspace/path substitutions would otherwise hide a stale registry constraint.
 FFI_REQUIREMENTS = (
     ("py/moq-rs/pyproject.toml", r'"moq-ffi ([^"\n]+)"', "~= {version}"),
-    ("dart/moq/pubspec.yaml", r"^  moq_ffi: ([^\n]+)$", "^{version}"),
     ("kt/moq/build.gradle.kts", r'^val MOQ_FFI_RANGE = "([^"\n]+)"$', "[{version},0.{next_minor})"),
 )
 
@@ -170,7 +167,7 @@ def lock_version(root, package):
 
 
 # The release cycle's phase, which the API diff reads: `additive` denies breaks.
-PHASES = (None, "additive", "api", "wire")
+PHASES = (None, "additive", "breaking")
 
 
 def check(root, config):
@@ -199,6 +196,23 @@ def check(root, config):
     if errors:
         raise ValueError("\n".join(errors))
     print(f"shared version: {len(selected)} packages on {minor}.x (patches independent)")
+
+
+def standalone_locks(root):
+    """Tracked lockfiles of Cargo projects outside the workspace, such as demos and benches."""
+    tracked = run(root, "git", "ls-files", "*Cargo.lock").split()
+    return [root / path for path in tracked if path != "Cargo.lock" and (root / path).with_name("Cargo.toml").exists()]
+
+
+def format_json(value):
+    """JSON as biome formats it: tab indents, with an array of scalars on one line."""
+    text = json.dumps(value, indent="\t")
+
+    def inline(match):
+        line = "[" + re.sub(r",\n\s*", ", ", match.group(1)) + "]"
+        return line if len(line) <= 100 else match.group(0)
+
+    return re.sub(r"\[\n\s*([^\[\]{}]*?)\n\s*\]", inline, text) + "\n"
 
 
 def bump(root, config, target):
@@ -232,12 +246,22 @@ def bump(root, config, target):
         requirement = template.format(version=target, next_minor=minor + 1)
         edits[path] = replace(edits.get(path, path.read_text()), pattern, requirement)
     rust = [p for p in selected if p.ecosystem == "rust"]
+    # Path dependents outside the workspace lock its versions too. Edit only those
+    # entries, as a resolve would need every dependency of those projects cached.
+    for lock in standalone_locks(root):
+        text = lock.read_text()
+        for p in rust:
+            pattern = rf'^\[\[package\]\]\nname = "{re.escape(p.name)}"\nversion = "([^"\n]+)"\n(?!source = )'
+            if re.search(pattern, text, re.MULTILINE):
+                text = replace(text, pattern, target)
+        if text != lock.read_text():
+            edits[lock] = text
     # set-version renames the last release heading, including published history,
     # and refuses crates without a changelog. Give it disposable changelogs;
     # release-pr will generate the real entries from the committed cut later.
     scratch = root / ".tmp"
     scratch.mkdir(exist_ok=True)
-    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits}
+    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits, *standalone_locks(root)}
     paths.update(Path(p["manifest_path"]) for p in metadata["packages"] if p["id"] in metadata["workspace_members"])
     originals = {path: path.read_bytes() if path.exists() else None for path in paths}
     try:
@@ -268,7 +292,7 @@ def bump(root, config, target):
         config = {**config, "minor": f"{major}.{minor}"}
         check(root, config)
         # Activate enforcement only after every ecosystem passed validation.
-        (root / "version.json").write_text(json.dumps(config, indent="\t") + "\n")
+        (root / "version.json").write_text(format_json(config))
     except BaseException:
         for path, original in originals.items():
             if original is None:

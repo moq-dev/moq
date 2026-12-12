@@ -98,6 +98,12 @@ pub fn qmux(data: &[u8]) -> bool {
 		return false;
 	};
 	let mode = Mode::new(selector);
+	// kio's debug lock-order checker (`KIO_LOCK_ORDER=1`, which `just test` sets) keeps the lock
+	// orders it learns for the rest of the process. One unmeasured replay of this deterministic
+	// case teaches it every one, so the measured run allocates none of its own.
+	if cfg!(debug_assertions) && std::env::var_os("KIO_LOCK_ORDER").is_some() {
+		sim::run_seeded(SEED, play(mode, script));
+	}
 	let (established, usage) = alloc::measure(|| sim::run_seeded(SEED, play(mode, script)));
 	check(usage);
 	established

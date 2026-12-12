@@ -1,9 +1,20 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Broadcast from "./broadcast.ts";
 import { Timescale, Timestamp } from "./time.ts";
 
 /** A scale-less datagram's timestamp: a bare key. */
 const seq = (sequence: bigint) => Timestamp.unscaled(sequence);
+
+// A track holds a datagram for a short age, so time moves only when a test moves it.
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => installed.close());
 
 test("a broadcast keeps same-name datagram and stream tracks independent", async () => {
 	const broadcast = new Broadcast.Producer();
@@ -42,21 +53,96 @@ test("datagram readers start live, clone their cursor, and drain only an existin
 	cloned.close();
 });
 
-test("a shared datagram buffer bounds both count and bytes for stalled readers", async () => {
-	for (const size of [1, 16384, 65535]) {
+test("a keyframe burst written before any read is held whole", async () => {
+	const track = new Datagram.Producer("test", {});
+	const reader = track.consume();
+	for (let i = 0; i < 150; i++) track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array(1200) });
+	for (let i = 0; i < 150; i++) expect((await reader.recv())?.timestamp.value).toBe(i);
+	track.finish();
+	reader.close();
+});
+
+test("a reader that stalls past the age resumes live", async () => {
+	const track = new Datagram.Producer("test", {});
+	const stalled = track.consume();
+	const fresh = track.consume();
+	for (let i = 0; i < 3; i++) track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array([i]) });
+	expect((await fresh.recv())?.timestamp.value).toBe(0);
+	await clock.advance(Duration.millis(21));
+	track.write({ timestamp: seq(3n), payload: new Uint8Array([3]) });
+	expect((await stalled.recv())?.timestamp.value).toBe(3);
+	expect((await fresh.recv())?.timestamp.value).toBe(3);
+	// Within the age, a write survives the wait.
+	track.write({ timestamp: seq(4n), payload: new Uint8Array([4]) });
+	await clock.advance(Duration.millis(20));
+	expect((await stalled.recv())?.timestamp.value).toBe(4);
+	stalled.close();
+	fresh.close();
+	track.finish();
+});
+
+test("a track ages its datagrams on the clock it captured, whichever is installed later", async () => {
+	const track = new Datagram.Producer("test", {});
+	const reader = track.consume();
+	const later = new Manual();
+	await later.advance(Duration.secs(1));
+	const swapped = later.install();
+	try {
+		track.write({ timestamp: seq(0n), payload: new Uint8Array([0]) });
+		expect((await reader.recv())?.timestamp.value).toBe(0);
+		track.write({ timestamp: seq(1n), payload: new Uint8Array([1]) });
+		await clock.advance(Duration.millis(21));
+		track.write({ timestamp: seq(2n), payload: new Uint8Array([2]) });
+		expect((await reader.recv())?.timestamp.value).toBe(2);
+	} finally {
+		swapped.close();
+	}
+	reader.close();
+	track.finish();
+});
+
+test("a shared datagram buffer bounds the bytes a stalled reader holds", async () => {
+	const budget = 212_992;
+	const entry = 64;
+	for (const [size, written] of [
+		[65535, 40],
+		[0, budget / entry + 5],
+	]) {
 		const track = new Datagram.Producer("test", {});
 		const slow = track.consume();
 		const fast = track.consume();
-		for (let i = 0; i < 70; i++) {
+		for (let i = 0; i < written; i++) {
 			track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array(size) });
 			expect((await fast.recv())?.timestamp.value).toBe(i);
 		}
 		track.finish();
-		const kept = Math.min(64, Math.floor(65536 / size));
-		expect((await slow.recv())?.timestamp.value).toBe(70 - kept);
+		const kept = Math.floor(budget / (size + entry));
+		expect((await slow.recv())?.timestamp.value).toBe(written - kept);
 		slow.close();
 		fast.close();
 	}
+});
+
+test("a datagram track holds only what a consumer has yet to read", async () => {
+	const track = new Datagram.Producer("test", {});
+	// Holding nothing for nobody, a late reader starts at the next write either way.
+	track.write({ timestamp: seq(0n), payload: new Uint8Array([0]) });
+	const fast = track.consume();
+	const slow = track.consume();
+	for (let i = 1; i <= 3; i++) track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array(65535) });
+	for (let i = 1; i <= 3; i++) expect((await fast.recv())?.timestamp.value).toBe(i);
+	// The slow reader still reads them all; a copy of it starts where it is.
+	expect((await slow.recv())?.timestamp.value).toBe(1);
+	const copy = slow.clone();
+	slow.close();
+	expect((await copy.recv())?.timestamp.value).toBe(2);
+	expect((await copy.recv())?.timestamp.value).toBe(3);
+	// With everything read, a reader joining now waits for the next write.
+	const late = track.consume();
+	track.write({ timestamp: seq(4n), payload: new Uint8Array([4]) });
+	expect((await late.recv())?.timestamp.value).toBe(4);
+	for (const reader of [fast, copy, late]) reader.close();
+	track.finish();
 });
 
 test("datagram writes preserve repeats and reordering, whatever their key", async () => {
@@ -107,12 +193,12 @@ test("a legacy wire key rides beside the datagram, out of the public type", asyn
 	reader.close();
 });
 
-test("an abort or local close wakes datagram reads with its exact result", async () => {
+test("a wire reset or local close wakes datagram reads with its exact result", async () => {
 	const track = new Datagram.Producer("test", {});
 	const reader = track.consume();
 	track.write({ timestamp: seq(0n), payload: new Uint8Array([1]) });
 	const cause = new StreamError(StreamCode.Unauthorized);
-	track.abort(cause);
+	hooks.abortDatagrams(track, cause);
 	await expect(reader.recv()).rejects.toBe(cause);
 	const live = new Datagram.Producer("live", {});
 	const local = live.consume();
@@ -123,12 +209,30 @@ test("an abort or local close wakes datagram reads with its exact result", async
 	live.finish();
 });
 
+test("closing a datagram producer cancels its reads unless it finished", async () => {
+	const track = new Datagram.Producer("test", {});
+	const reader = track.consume();
+	track.write({ timestamp: seq(0n), payload: new Uint8Array([1]) });
+	track.close();
+	await expect(reader.recv()).rejects.toMatchObject({ code: StreamCode.Cancel });
+
+	const finished = new Datagram.Producer("finished", {});
+	const drained = finished.consume();
+	finished.write({ timestamp: seq(0n), payload: new Uint8Array([2]) });
+	finished.finish();
+	finished.close();
+	expect((await drained.recv())?.payload).toEqual(new Uint8Array([2]));
+	expect(await drained.recv()).toBeUndefined();
+	expect(finished.closed.peek()).toBeNull();
+});
+
 test("each datagram reader owns its copy, and edits never reach the shared byte bound", async () => {
 	const track = new Datagram.Producer("test", {});
 	const first = track.consume();
 	const second = track.consume();
-	// Two of these fit the 64 KiB bound; a third evicts exactly one.
-	const size = 30_000;
+	// A reader that never reads holds them: three fit the byte bound, and a fourth evicts exactly one.
+	const stalled = track.consume();
+	const size = 60_000;
 	track.write({ timestamp: seq(0n), payload: new Uint8Array(size).fill(5) });
 	track.write({ timestamp: seq(1n), payload: new Uint8Array(size).fill(6) });
 
@@ -144,8 +248,12 @@ test("each datagram reader owns its copy, and edits never reach the shared byte 
 	// Replacing a returned payload must not change what eviction subtracts.
 	edited.payload = new Uint8Array(0);
 	track.write({ timestamp: seq(2n), payload: new Uint8Array(size).fill(7) });
+	track.write({ timestamp: seq(3n), payload: new Uint8Array(size).fill(8) });
 	expect((await second.recv())?.payload[0]).toBe(6);
 	expect((await second.recv())?.payload[0]).toBe(7);
+	expect((await second.recv())?.payload[0]).toBe(8);
+	expect((await stalled.recv())?.payload[0]).toBe(6);
+	stalled.close();
 	first.close();
 	second.close();
 	track.finish();
@@ -214,6 +322,24 @@ test("closing one waiting datagram consumer releases its info wait while another
 	expect((await second.info()).priority).toBe(7);
 	second.close();
 	track.finish();
+});
+
+test("accepting a datagram request with invalid info ends its readers with the validation error", async () => {
+	const track = hooks.pendingDatagrams("invalid");
+	const request = hooks.datagramRequest(track, new Set());
+	const reader = track.consume();
+	const info = reader.info();
+	let refused: Error | null = null;
+	try {
+		request.accept({ priority: 128 });
+	} catch (error) {
+		refused = error as Error;
+	}
+	expect(refused).toBeInstanceOf(RangeError);
+	await expect(info).rejects.toBe(refused);
+	await expect(reader.recv()).rejects.toBe(refused);
+	expect(await track.closed).toBe(refused);
+	reader.close();
 });
 
 test("passive forwarding drains a finished track without adding demand", async () => {

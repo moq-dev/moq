@@ -271,7 +271,9 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = moq_mux::container::ts::Import::new(broadcast, catalog.reserve());
-		let refused = import.decode(&crate::publish::tests::two_programs()).unwrap_err();
+		let refused = import
+			.decode_at(&crate::publish::tests::two_programs(), None)
+			.unwrap_err();
 		let err = suggest_program(moq_srt::Error::Mux(refused.into()));
 		let err = format!("{err:#}");
 		assert!(err.contains("--program") && err.contains("programs (1, 2)"), "{err}");

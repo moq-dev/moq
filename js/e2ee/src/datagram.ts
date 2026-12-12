@@ -108,11 +108,14 @@ export class Producer {
 		});
 	}
 
-	/** Abort immediately, rejecting queued writes. */
-	abort(error: Error): void {
-		if (this.#aborted) return;
-		this.#aborted = error;
-		this.#inner.abort(error);
+	/**
+	 * Release this producer: a finished track drains its queued writes, otherwise it closes at once,
+	 * rejecting them. Idempotent.
+	 */
+	close(): void {
+		if (this.#finished || this.#aborted) return;
+		this.#inner.close();
+		this.#aborted = this.#inner.closed.peek() ?? new Error("datagram track is closed");
 	}
 }
 

@@ -16,16 +16,7 @@ import { SetupOption, type SetupOptions } from "./setup_options.ts";
  */
 
 /**
- * What the peer declared, if anything.
- *
- * The three states are distinct, and the difference between the last two is what makes the
- * requirement enforceable:
- *
- * - `undefined`: no option at all. The peer has never heard of the extension, so it cannot
- *   have honored ours and an unsolicited advertisement from it is expected.
- * - `false`: an explicit 0. No requirement of its own, but writing the option at all proves
- *   it implements this, so it is held to ours.
- * - `true`: advertisements to it must be solicited, and likewise held to ours.
+ * What the peer declared, if anything: `true` when advertisements to it must be solicited.
  *
  * @internal
  */

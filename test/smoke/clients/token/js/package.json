@@ -2,7 +2,7 @@
 	"name": "moq-smoke-token",
 	"private": true,
 	"type": "module",
-	"description": "Installs the published @moq/auth package so token.sh can drive its CLI under node and bun.",
+	"description": "Installs the published @moq/auth package so token.sh can drive it through token.mjs under node and bun.",
 	"dependencies": {
 		"@moq/auth": "latest"
 	}

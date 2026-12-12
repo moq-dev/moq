@@ -86,7 +86,6 @@ int main(void) {
     uint32_t broadcast = (uint32_t)created;
     moq_track_info info = {0};
     info.timescale = 90000;
-    info.timescale_present = true;
     int32_t track = moq_publish_track((uint32_t)broadcast, "ticks", 5, &info);
     CHECK(track > 0);
     moq_datagram_info datagram_info = {.timescale = 90000};

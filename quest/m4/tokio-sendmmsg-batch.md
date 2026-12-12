@@ -18,12 +18,12 @@ Evidence and prior art from [#9705](https://github.com/moq-dev/moq/issues/9705):
 
 Guidance:
 
-- Design the long-term batched send API on `kuic_sock::udp::UdpSocketState` (e.g. `try_send_many(&self, socket: UdpSockRef<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize>` on Linux/Android, or the cleanest shape that fits `quic-sansio-driver`'s drain loop and future `quic-io-boundary` buffers):
+- Design the long-term batched send API on `kuic_sock::udp::UdpSocketState` (e.g. `try_send_many(&self, socket: UdpSockRef<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize>` on Linux/Android, or the cleanest shape that fits `quic-sansio-driver`'s drain loop and [quic-engine](/quest/m4/relay-fast-path/quic-engine.md)'s caller-owned TX buffer contract):
   - One `sendmmsg` of up to `BATCH_SIZE` (e.g. 32) transmits, running each through `prepare_msg` so every transmit keeps its own destination, GSO `segment_size`, ECN, and `src_ip`.
   - Zero per-call heap allocations.
   - Return the count sent; since `sendmmsg` returns an error only when 0 transmits were sent, errors map cleanly to `transmits[0]`, and `EIO`/`EINVAL` falls back through `send` so the GSO halt and `sendmsg_einval` fallback stay intact.
 - Wire it into `moq-tokio`'s single-loop I/O pass once `quic-sansio-driver` lands, draining ready transmits across connections into one batch per turn.
-- Verify with a loopback test (many peers, GSO train, ECN, mid-batch oversized transmit pinning which call reports the error), a micro-bench vs `try_send`, and `just bench BASE` on chat/fanout workloads confirming lower CPU/syscalls with no p50/p99 latency regression.
+- Verify with a loopback test (many peers, GSO train, ECN, mid-batch oversized transmit pinning which call reports the error), a micro-bench vs `try_send`, and `just bench-relay BASE` on chat/fanout workloads confirming lower CPU/syscalls with no p50/p99 latency regression.
 
 Public API: additive (`kuic_sock::udp::UdpSocketState` batched send method). Wire: none.
 
@@ -38,5 +38,4 @@ Public API: additive (`kuic_sock::udp::UdpSocketState` batched send method). Wir
 ## Related
 
 - [Fewer ACKs and tail-room piggybacking](/quest/m3/quic-ack-packing-and-pto-duplication.md) - cutting standalone ACKs unlocks the larger -14% CPU win from `sendmmsg`
-- [QUIC I/O boundary](/quest/m5/quic-io-boundary.md) - buffer ownership contract for transmit APIs
 - [Packet, ACK, and syscall count tracking](/quest/m4/quic-packet-count-metrics.md) - tracks `datagrams / ios` batch ratios

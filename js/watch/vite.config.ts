@@ -3,6 +3,10 @@ import { worklet } from "@moq/common/vite-plugin-worklet";
 import { resolve } from "path";
 import { defineConfig } from "vite";
 
+// The private workspace packages bundled into this one.
+const BUNDLED = ["@moq/browser", "@moq/ui", "@moq/video"];
+const bundled = (id: string) => BUNDLED.some((name) => id === name || id.startsWith(`${name}/`));
+
 export default defineConfig({
 	plugins: [worklet(), libav()],
 	build: {
@@ -19,12 +23,16 @@ export default defineConfig({
 		rollupOptions: {
 			// Keep every published @moq dep (and its subpaths) external
 			// so consumers dedupe against their own copy instead of bundling ours. The private
-			// @moq/ui is never published, so it is bundled.
+			// workspace packages are never published, so they are bundled.
 			// media-captions too: its browser build reads `window.VTTCue` on load, and only
 			// an external import lets a server runtime pick its `node` export instead. Its
 			// stylesheets stay bundled, since they are inlined as strings.
+			// The libav polyfill stays external so a page running both @moq/watch and
+			// @moq/publish loads one copy.
 			external: (id) =>
-				(id.startsWith("@moq/") && id !== "@moq/ui" && !id.startsWith("@moq/ui/")) || id === "media-captions",
+				(id.startsWith("@moq/") && !bundled(id)) ||
+				id === "media-captions" ||
+				id === "@kixelated/libavjs-webcodecs-polyfill",
 		},
 		sourcemap: true,
 		target: "esnext",

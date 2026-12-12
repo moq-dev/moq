@@ -25,7 +25,7 @@ that head's `sh/dispatch.sh` and `sh/rs/select.sh`, rather than applying today's
 rules to old changes. Recover discarded groups with the REST compare and
 contents endpoints. Four attempts could not recover that dispatcher and diff,
 leaving 1,979 classified attempts. The
-[per-attempt evidence](ci-selection-audit.json) includes both SHAs,
+[per-attempt evidence](https://github.com/moq-dev/moq/blob/cb98f74a00/.github/ci-selection-audit.json) includes both SHAs,
 run IDs, conclusions, triggers, and observations. Run IDs resolve under
 `https://github.com/moq-dev/moq/actions/runs/<run_id>`.
 
@@ -86,7 +86,7 @@ the Linux dispatcher to run every module.
   removed dependencies, target and optional edges, and workspace consumers.
   That resolver is not worth maintaining for so few attempts.
 - Keep flake inputs scoped to their consumers: Nix checks, browser version pins,
-  OBS inputs, and the quest validator. A flake edit is not already a blanket
+  and the quest validator. A flake edit is not already a blanket
   Rust-workspace trigger. Workflow edits retain repository-wide workflow and
   tooling checks; the platform query deliberately treats CI configuration more
   broadly. Neither is evidence that the Linux merge queue always rebuilds all

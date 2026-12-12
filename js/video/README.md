@@ -4,16 +4,12 @@
 
 # @moq/video
 
-[![npm version](https://img.shields.io/npm/v/@moq/video)](https://www.npmjs.com/package/@moq/video)
-[![TypeScript](https://img.shields.io/badge/TypeScript-ready-blue.svg)](https://www.typescriptlang.org/)
-
 Draw [Media over QUIC](https://moq.dev) video frames into a canvas, through WebGPU where the
 browser can render a `VideoFrame` with it and Canvas2D everywhere else. `@moq/watch` and the
 `@moq/publish` preview render through it.
 
-```bash
-npm add @moq/video
-```
+It is a private workspace package, never published: each of those two packages bundles it into its
+own build, like [@moq/ui](../ui), and re-exports its `Backend` and `Canvas` types.
 
 ```ts
 import { Signal } from "@moq/signals";

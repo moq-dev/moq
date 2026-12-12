@@ -11,7 +11,7 @@ export * as Cts from "./cts.ts";
 export type { Format } from "./format.ts";
 /** The legacy varint container. */
 export * as Legacy from "./legacy.ts";
-/** The LOC container, built on {@link https://www.npmjs.com/package/@moq/loc | @moq/loc}'s wire encoding. */
+/** The LOC container, plus its single-frame wire encoding. */
 export * as Loc from "./loc.ts";
 /** The raw zero-header container (PTS = transport timestamp). */
 export * as Raw from "./raw.ts";

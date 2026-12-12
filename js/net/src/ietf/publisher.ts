@@ -4,6 +4,7 @@ import type { Credential, Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { enforceGrant } from "../auth_session.ts";
+import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import { Withdrawal } from "../connection/withdrawal.ts";
 import type * as datagram from "../datagram.ts";
@@ -80,7 +81,7 @@ import {
 } from "./subscribe_namespace.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusOk, type TrackStatusRequest } from "./track.ts";
-import { hasTimestampObjectIds, type IetfVersion, isDraft23 } from "./version.ts";
+import { type IetfVersion, isDraft23 } from "./version.ts";
 
 /** First wait before re-offering a namespace the peer refused or we couldn't open for. */
 const RETRY_BASE = 100;
@@ -402,6 +403,9 @@ export class Publisher {
 	// The bytes a request carries for a route's token, for only the tokens this session issued.
 	#auth?: Carrier;
 
+	// The connection this session serves for, whose allocator counts its subscriptions.
+	#audience?: Audience;
+
 	/**
 	 * Creates a new Publisher instance.
 	 *
@@ -417,6 +421,7 @@ export class Publisher {
 		cluster,
 		grant = new Signal<Grant | undefined>(undefined),
 		auth,
+		audience,
 	}: {
 		/** The WebTransport session, for uni streams. */
 		quic: WebTransport;
@@ -436,8 +441,11 @@ export class Publisher {
 		grant?: Getter<Grant | undefined>;
 		/** This session's tokens, which a route names for its request to carry. */
 		auth?: Carrier;
+		/** The connection this session serves for, whose allocator counts its subscriptions. */
+		audience?: Audience;
 	}) {
 		this.#quic = quic;
+		this.#audience = audience;
 		this.#datagramWriter = DatagramStream.datagramWriter(quic);
 		this.#grant = grant;
 		this.#gate = new Gate(grant);
@@ -528,11 +536,13 @@ export class Publisher {
 			// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 			// Every other filter starts at the live edge, which resolves once subscribed.
 			return hooks.parked(
-				source.track(msg.trackName).subscribe(
+				hooks.consumeIn(
+					source.track(msg.trackName),
 					atPolicy(fixed.start ? serveRequest(fixed) : LIVE_JOIN, {
 						priority: fromWire(msg.subscriberPriority),
 						order: msg.groupOrder,
 					}),
+					this.#audience,
 				),
 			);
 		};
@@ -578,7 +588,7 @@ export class Publisher {
 			}
 			if (selected.kind === "datagram") {
 				track.close();
-				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
+				datagramTrack = new TrackProducer(msg.trackName, selected.info);
 				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
 				return datagramTrackInfo(selected.info);
 			}
@@ -613,7 +623,7 @@ export class Publisher {
 			// a new SUBSCRIBE would, so nothing carries across but the request.
 			while (paused) {
 				track.close();
-				datagramTrack?.abort(cancel);
+				if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
 				datagramTrack = undefined;
 				datagrams?.close();
 				datagrams = undefined;
@@ -653,7 +663,7 @@ export class Publisher {
 			}
 		} finally {
 			track.close();
-			datagramTrack?.abort(cancel);
+			if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
 			datagrams?.close();
 		}
 	}
@@ -725,7 +735,11 @@ export class Publisher {
 		let params: Parameters;
 		let requestId: bigint;
 		try {
-			({ params, requestId } = await this.#subscriptionUpdate(framed));
+			({ params, requestId } = await Message.decode(framed.reader, async (body) => {
+				const requestId = await body.u62();
+				const params = await Parameters.decode(body, version, "request-update");
+				return { params, requestId };
+			}));
 		} catch (err) {
 			// Section 8.9 rejects the update, which says more than that we do not support it.
 			if (err instanceof MalformedAuthToken) throw await refused("malformed_auth_token", err.message);
@@ -786,8 +800,9 @@ export class Publisher {
 			// The filter and any fill are relative to the live edge, so snapshot it once: the
 			// fill ends exactly where a Next Object subscription begins, which is what lets
 			// the draft's current-group join (Next Object plus a StartGroup=1 fill) cover the
-			// group with no gap and no overlap.
-			const timescale = idTimescale(info, version);
+			// group with no gap and no overlap. A timed track's Object IDs are timestamp offsets
+			// whether or not the request asked for track properties, so an Object ID names one frame.
+			const timescale = info.timescale ?? undefined;
 			const edge = liveEdge(track, timescale);
 			const fill =
 				msg.fill && msg.forward && Filter.isDraft20(version)
@@ -857,7 +872,7 @@ export class Publisher {
 							datagramTrack?.finish();
 						},
 						(err: unknown) => {
-							if (datagramTrack) datagramTrack.abort(error(err));
+							if (datagramTrack) hooks.abortTrack(datagramTrack, error(err));
 							else console.debug(`stopping datagrams on this subscription: ${reason(err)}`);
 						},
 					)
@@ -1844,7 +1859,6 @@ export class Publisher {
 					const update = next.update;
 					updating = undefined;
 					if (!update) continue;
-					this.#session.checkRequestId(update.requestId);
 					if (update.refused || (update.prefix !== undefined && Namespace.reserved(update.prefix, version))) {
 						await refuseUpdate(request.writer, version, "subscribe_namespace", {
 							condition: update.refused ?? "does_not_exist",
@@ -2199,7 +2213,7 @@ export class Publisher {
 						throw new Error(`PublishNamespace rejected: typeId=0x${response.type.toString(16)}`);
 					}
 					// Draft-14 sends PublishNamespaceOk (requestId only, no parameters)
-					this.#answered(await RequestOk.decode(response.reader, this.#session.version));
+					await RequestOk.decode(response.reader, this.#session.version);
 					return "held";
 				})(),
 			);
@@ -2220,7 +2234,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Keep reading while an advertisement is idle, so GOAWAY validation never waits for an
+	 * Keep reading while an advertisement is idle, so an unexpected message never waits for an
 	 * update. A stream that ends while idle drops the request, and the announce loop re-offers it
 	 * after a backoff.
 	 */
@@ -2247,16 +2261,6 @@ export class Publisher {
 		requests.delete(request.path);
 		request.stream.abort(new StreamError(StreamCode.Cancel, { message: "advertisement ended" }));
 		this.#lapsed.update((n) => n + 1);
-	}
-
-	/**
-	 * Check a REQUEST_OK answering a PUBLISH_NAMESPACE. ACTIVE_COUNT only answers
-	 * SUBSCRIBE_NAMESPACE (MoQ Active Count), and reading one too large to hold throws the
-	 * same violation.
-	 */
-	#answered(ok: RequestOk) {
-		if (ok.parameters.activeCount !== undefined)
-			throw new ProtocolViolation("ACTIVE_COUNT on a PUBLISH_NAMESPACE answer");
 	}
 
 	/**
@@ -2306,7 +2310,7 @@ export class Publisher {
 					if (response.type !== RequestOk.id) {
 						throw new Error(`unexpected answer to the update: typeId=0x${response.type.toString(16)}`);
 					}
-					this.#answered(await RequestOk.decode(response.reader, version));
+					await RequestOk.decode(response.reader, version);
 					request.updating = false;
 					request.reply = this.#readAdvertisement(request, requests);
 					return "held";
@@ -2405,7 +2409,7 @@ export class Publisher {
 			try {
 				const broadcast = await this.#resolve(name, hold.signal);
 				const info = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
-				const timescale = idTimescale(info, version);
+				const timescale = info.timescale ?? undefined;
 				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
 				answer = new TrackStatusOk({
 					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
@@ -2430,19 +2434,6 @@ export class Publisher {
 			watch.dispose();
 			hold.abort();
 		}
-	}
-
-	async #subscriptionUpdate(framed: Framed): Promise<{ params: Parameters; requestId: bigint }> {
-		const version = this.#session.version;
-		const update = await Message.decode(framed.reader, async (body) => {
-			const requestId = await body.u62();
-			this.#session.checkRequestId(requestId);
-			const params = await Parameters.decode(body, version, "request-update");
-			return { params, requestId };
-		});
-		if (update.params.trackPropertyFilter)
-			throw new ProtocolViolation("TRACK_PROPERTY_FILTER is only allowed on SUBSCRIBE_TRACKS updates");
-		return update;
 	}
 
 	/** End a subscription whose update failed. */
@@ -2641,7 +2632,7 @@ function untilGivenUp(group: group.Consumer, signal: AbortSignal): { signal: Abo
 export function trackProperties(info: Info, wanted: boolean): Properties.Properties {
 	// INCLUDE_PROPERTIES=0. The block stays present but empty.
 	if (!wanted) return {};
-	// TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
+	// ID_TIMESCALE declares the units of the track's Group IDs, which are its groups' starts.
 	return {
 		// An untimed track declares none, so it stays untimed downstream.
 		timescale: info.timescale ?? undefined,
@@ -2748,16 +2739,6 @@ type FillServe =
 	/** Range Filters require object properties this publisher cannot select. */
 	| { kind: "unsupported" };
 
-/** Snapshot the live edge of a track. */
-/**
- * The timescale a subscription's moq-timestamp Object IDs count in: a timed track's, on a draft-23+
- * session, whether or not the request asked for track properties, so an Object ID names one frame.
- * Undefined means dense frame ordinals.
- */
-function idTimescale(info: Info, version: IetfVersion): Timescale | undefined {
-	return hasTimestampObjectIds(version) ? (info.timescale ?? undefined) : undefined;
-}
-
 /**
  * Assigns moq-timestamp Object IDs to a group's frames as one stream reads them in order from frame
  * 0 (draft-lcurley-moq-timestamp): each is its timestamp's offset from the group start, or one past
@@ -2818,13 +2799,7 @@ function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): Liv
  * starts at or before the true edge rather than past objects still to come.
  */
 function timedObject(track: TrackSubscriber, at: TrackPosition, timescale: Timescale): bigint {
-	const cached = hooks.cachedGroup(track, at.group);
-	if (!cached) return BigInt(at.frame);
-	try {
-		return hooks.groupTimedId(cached, at.frame, timescale) ?? BigInt(at.frame);
-	} finally {
-		cached.close();
-	}
+	return hooks.cachedTimedId(track, at.group, at.frame, timescale) ?? BigInt(at.frame);
 }
 
 /**

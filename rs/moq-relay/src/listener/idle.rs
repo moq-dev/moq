@@ -355,7 +355,7 @@ mod tests {
 				}),
 			);
 			let (io, service) = acceptor.accept(server, router).await.unwrap();
-			let serving = tokio::spawn(async move {
+			let serving = tokio::spawn(crate::task::boxed(async move {
 				let mut builder =
 					hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new()).http2_only();
 				builder
@@ -369,7 +369,7 @@ mod tests {
 						hyper_util::service::TowerToHyperService::new(service),
 					)
 					.await
-			});
+			}));
 			client
 				.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
 				.await
@@ -392,7 +392,7 @@ mod tests {
 			}
 			let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 			let observed = pings.clone();
-			let peer = tokio::spawn(async move {
+			let peer = tokio::spawn(crate::task::boxed(async move {
 				loop {
 					let mut header = [0u8; 9];
 					if client.read_exact(&mut header).await.is_err() {
@@ -412,7 +412,7 @@ mod tests {
 						}
 					}
 				}
-			});
+			}));
 			if active {
 				started_rx.await.unwrap();
 				tokio::time::advance(TIMEOUT * 2).await;

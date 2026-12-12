@@ -611,7 +611,10 @@ async fn unanswered_takeover(version: &str) {
 		.await
 		.expect("subscription hung");
 	match next {
-		Err(err) => assert!(matches!(err, moq_net::Error::Unroutable), "{version}: {err}"),
+		Err(err) => assert!(
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+			"{version}: {err}"
+		),
 		Ok(group) => panic!(
 			"{version}: the replaced identity's SUBSCRIBE went on: {:?}",
 			group.map(|group| group.start)

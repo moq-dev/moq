@@ -27,13 +27,17 @@
 //! A rendition counts as encoding from its first encoded frame, not from the
 //! moment a consumer asked, for the same reason.
 //!
-//! A rendition the ladder retires before it encodes a single frame is dropped
-//! rather than kept for a bill it never ran up, so a source that keeps resizing
-//! does not grow the ladder without bound. A cursor that already reported it
-//! stops mentioning it, and its handle stays at zero, unless a pipeline already
+//! A source that resizes retires rungs from the published ladder, and a source
+//! that ends retires them all. Every cursor
+//! that reported one as published reports its retirement once, with
+//! [`Update::published`] false, so a caller pricing the ladder it currently
+//! serves never has to read the derivative catalog (which would be demand).
+//! One that never encoded a frame is then dropped rather than kept for a bill it
+//! never ran up, so a source that keeps resizing does not grow the ladder
+//! without bound, and its handle stays at zero, unless a pipeline already
 //! running for it (a fetch that beat retirement) encodes after all: the entry
-//! then comes back under the same handle and is reported as encoding. One that
-//! did encode stays, since its counters are owed.
+//! then comes back under the same handle and is reported as encoding, still
+//! unpublished. One that did encode stays, since its counters are owed.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -47,10 +51,14 @@ mod lateness;
 
 pub use lateness::Lateness;
 
-/// A rendition starting or stopping, delivered by [`Consumer`].
+/// A change to one rendition, delivered by [`Consumer`]: it started or stopped
+/// encoding, or the ladder retired it.
 ///
 /// Also delivered once per rendition when the ladder resolves, with `encoding`
 /// false, so a caller has every handle before any encoding can be missed.
+/// Either field may be unchanged from the rendition's previous update (a
+/// retirement keeps `encoding` as it was), so act on the difference from what
+/// you last saw for it rather than on each update as a start or a stop.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Update {
@@ -59,6 +67,10 @@ pub struct Update {
 
 	/// Whether it is encoding right now.
 	pub encoding: bool,
+
+	/// Whether it is in the published ladder right now, rather than retired by a
+	/// source resize or the source ending.
+	pub published: bool,
 }
 
 /// A handle to one output rendition, holding the counters a caller bills against.
@@ -75,6 +87,7 @@ impl Rendition {
 			rung: rung.clone(),
 			counts: kio::Lock::new(Counts::default()),
 			applied: kio::Lock::new(None),
+			published: AtomicBool::new(true),
 		}))
 	}
 
@@ -86,12 +99,19 @@ impl Rendition {
 	/// The output resolution, derived from the source aspect ratio.
 	///
 	/// Fixed for the life of the rendition: a source that resizes the ladder
-	/// under it retires this rung and publishes the replacement under a new name.
-	/// A retired rendition that never encoded is not reported again, unless a
-	/// pipeline already running for it encodes after all (see the
-	/// [module docs](self)).
+	/// under it retires this rung and publishes the replacement under a new name
+	/// (see the [module docs](self)).
 	pub fn size(&self) -> moq_video::Size {
 		self.0.rung.size
+	}
+
+	/// Whether this rendition is in the published ladder right now.
+	///
+	/// False for good once a source resize retires it or the source ends; a rung a
+	/// later resize brings back is a new rendition under a new name.
+	/// [`Update::published`] reports the same change as an edge.
+	pub fn published(&self) -> bool {
+		self.0.published.load(Ordering::Acquire)
 	}
 
 	/// The target bitrate.
@@ -170,6 +190,10 @@ struct Meter {
 	rung: Resolved,
 	counts: kio::Lock<Counts>,
 	applied: kio::Lock<Option<moq_video::encode::Applied>>,
+	/// Written only under the [`State`] lock, so a cursor reading it there sees
+	/// every change as an edge; the atomic lets [`Rendition::published`] read it
+	/// without that lock.
+	published: AtomicBool,
 }
 
 /// Output counters behind one lock independent of the cursor.
@@ -218,21 +242,47 @@ impl Producer {
 		}
 	}
 
-	/// Publish the resolved ladder, so a cursor holds every handle before any
-	/// rung can encode.
+	/// Publish the resolved ladder, and retire the `retired` renditions it no
+	/// longer carries, in one change so a cursor never sees the ladder half moved.
 	///
-	/// Called again whenever the source resizes the ladder. A rung re-resolved
-	/// under a new picture is a new name and so a new handle; the retired one
-	/// keeps its own, since the bill for what it already encoded outlives it.
-	pub(crate) fn declare<'a>(&self, rungs: impl IntoIterator<Item = &'a Resolved>) {
+	/// Called when the ladder first resolves, so a cursor holds every handle
+	/// before any rung can encode, and again whenever the source resizes it. A
+	/// rung re-resolved under a new picture is a new name and so a new handle;
+	/// the retired one keeps its own, since the bill for what it already encoded
+	/// outlives it.
+	///
+	/// Every cursor that reported a retired rendition published reports its
+	/// retirement once. One that never encoded a frame is then forgotten: a source
+	/// that keeps resizing mints a new name per resize, and every one of them
+	/// would otherwise stay here and in every cursor for good. One that did
+	/// encode stays, since its counters are owed. A pipeline of a pruned rendition
+	/// that encodes after all (a fetch that beat retirement) puts it back, under
+	/// the same handle.
+	pub(crate) fn publish<'a>(
+		&self,
+		rungs: impl IntoIterator<Item = &'a Resolved>,
+		retired: impl IntoIterator<Item = &'a str>,
+	) {
 		let Ok(mut state) = self.state.write() else { return };
+		for name in retired {
+			// Through `get_mut`, so the write wakes the cursors even when the entry stays.
+			let Some(entry) = state.ladder.get_mut(name) else {
+				continue;
+			};
+			entry.rendition.0.published.store(false, Ordering::Release);
+			if entry.refs > 0 || entry.rendition.frames() > 0 {
+				continue;
+			}
+			state.ladder.remove(name);
+			state.pruned += 1;
+		}
 		for rung in rungs {
 			state.entry(rung);
 		}
 	}
 
 	/// The handle for a rung, the same one the cursors were handed when it was
-	/// declared. Hold it for every pipeline the rung builds, so their output is
+	/// published. Hold it for every pipeline the rung builds, so their output is
 	/// counted on the handle a caller bills even after the entry is pruned.
 	pub(crate) fn rendition(&self, rung: &Resolved) -> Rendition {
 		match self.state.write() {
@@ -240,23 +290,6 @@ impl Producer {
 			// Closed: an orphan meter, so the pipelines still count their own work.
 			Err(_) => Rendition::new(rung),
 		}
-	}
-
-	/// Forget a rendition the ladder retired, if it never encoded a frame.
-	///
-	/// Without this, a source that keeps resizing mints a new name per resize
-	/// and every one of them stays here and in every cursor for good. One that
-	/// did encode stays, since its counters are owed. A pipeline of a pruned
-	/// rendition that encodes after all (a fetch that beat retirement) puts it
-	/// back, under the same handle.
-	pub(crate) fn retire(&self, name: &str) {
-		let Ok(mut state) = self.state.write() else { return };
-		let Some(entry) = state.ladder.get(name) else { return };
-		if entry.refs > 0 || entry.rendition.frames() > 0 {
-			return;
-		}
-		state.ladder.remove(name);
-		state.pruned += 1;
 	}
 
 	/// Attach a pipeline to a rendition until the returned guard drops.
@@ -355,16 +388,26 @@ impl Drop for Guard {
 ///
 /// It is a cursor, not a log: a rendition that starts and stops between two
 /// calls is reported neither time. Bill from [`Rendition::frames`], which counts
-/// it regardless. A rendition retired before it encoded anything is not
-/// reported again unless a pipeline already running for it encodes after all,
-/// which reports it under its original handle (see the [module docs](self)).
+/// it regardless. A retirement is reported once, with [`Update::published`]
+/// false; a retired rendition that never encoded is then not reported again
+/// unless a pipeline already running for it encodes after all, which reports it
+/// under its original handle (see the [module docs](self)).
 ///
 /// ```no_run
 /// # async fn example(active: &mut moq_transcode::active::Consumer) {
+/// // What was last reported for each rendition: (encoding, published).
+/// let mut seen = std::collections::HashMap::new();
 /// while let Some(update) = active.next().await {
-///     match update.encoding {
-///         true => println!("{} started", update.rendition.name()),
-///         false => println!("{} idle after {} frames", update.rendition.name(), update.rendition.frames()),
+///     let name = update.rendition.name().to_string();
+///     let (encoding, published) = seen.insert(name.clone(), (update.encoding, update.published)).unwrap_or((false, true));
+///     if update.encoding != encoding {
+///         match update.encoding {
+///             true => println!("{name} started"),
+///             false => println!("{name} idle after {} frames", update.rendition.frames()),
+///         }
+///     }
+///     if published && !update.published {
+///         println!("{name} retired");
 ///     }
 /// }
 /// # }
@@ -377,319 +420,99 @@ pub struct Consumer {
 /// A cursor's position: what it last reported for each rendition.
 #[derive(Default)]
 struct Seen {
-	/// A name absent from it has never been reported at all.
-	names: BTreeMap<String, bool>,
+	/// A name absent from it has never been reported at all, or was pruned after
+	/// its retirement was reported.
+	names: BTreeMap<String, Reported>,
 	/// The [`State::pruned`] these names were last checked against.
 	pruned: u64,
+}
+
+/// What a cursor last reported for one rendition. Keeps the handle so a pruned
+/// rendition's retirement can still be reported after the ladder forgot it.
+struct Reported {
+	rendition: Rendition,
+	encoding: bool,
+	published: bool,
 }
 
 impl Consumer {
 	/// The next rendition to report, or `None` once the transcoder is gone.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<Update>> {
-		let update = {
-			let seen = &mut self.seen;
-			match ready!(self.state.poll(waiter, |state| match next_update(state, seen) {
-				Some(update) => Poll::Ready(update),
-				None => Poll::Pending,
-			})) {
-				Ok(update) => update,
-				// Closed: discard the Ref so its lock guard doesn't escape this call.
-				Err(_) => return Poll::Ready(None),
-			}
-		};
-		Poll::Ready(Some(self.advance(update)))
+		let seen = &mut self.seen;
+		match ready!(self.state.poll(waiter, |state| match next_update(state, seen) {
+			Some(update) => Poll::Ready(update),
+			None => Poll::Pending,
+		})) {
+			Ok(update) => Poll::Ready(Some(update)),
+			// Closed: discard the Ref so its lock guard doesn't escape this call.
+			Err(_) => Poll::Ready(None),
+		}
 	}
 
 	/// The next rendition to report, or `None` if there is nothing new.
 	///
 	/// `None` does NOT mean the cursor is closed; see [`is_closed`](Self::is_closed).
 	pub fn try_next(&mut self) -> Option<Update> {
-		let update = next_update(&self.state.read(), &mut self.seen)?;
-		Some(self.advance(update))
+		next_update(&self.state.read(), &mut self.seen)
 	}
 
 	/// True once the transcoder is gone: nothing will start encoding again.
 	pub fn is_closed(&self) -> bool {
 		self.state.is_closed()
 	}
-
-	/// Move the cursor past an update before handing it to the caller.
-	fn advance(&mut self, update: Update) -> Update {
-		self.seen
-			.names
-			.insert(update.rendition.name().to_string(), update.encoding);
-		update
-	}
 }
 
-/// The first rendition whose state differs from `seen`, in name order. A name
-/// missing from `seen` has never been reported, so the ladder lands first.
+/// The first rendition whose state differs from `seen`, in name order, moving
+/// the cursor past it. A name missing from `seen` has never been reported, so
+/// the ladder lands first.
 ///
-/// Forgets the names of pruned renditions first, so a cursor's position stays
-/// as small as the ladder.
+/// Forgets the names of pruned renditions first, reporting the retirement of
+/// any it last reported published, so a cursor's position stays as small as the
+/// ladder.
 fn next_update(state: &State, seen: &mut Seen) -> Option<Update> {
 	if seen.pruned != state.pruned {
-		seen.names.retain(|name, _| state.ladder.contains_key(name));
+		while let Some(name) = seen
+			.names
+			.keys()
+			.find(|name| !state.ladder.contains_key(*name))
+			.cloned()
+		{
+			let Some(pruned) = seen.names.remove(&name) else { break };
+			// Pruning needs no frames, so a pruned rendition was never reported encoding.
+			if pruned.published {
+				return Some(Update {
+					rendition: pruned.rendition,
+					encoding: false,
+					published: false,
+				});
+			}
+		}
 		seen.pruned = state.pruned;
 	}
-	state.ladder.iter().find_map(|(name, entry)| {
+	let update = state.ladder.values().find_map(|entry| {
 		let encoding = entry.refs > 0;
-		if seen.names.get(name) == Some(&encoding) {
+		let published = entry.rendition.published();
+		let current = seen.names.get(entry.rendition.name());
+		if current.is_some_and(|seen| seen.encoding == encoding && seen.published == published) {
 			return None;
 		}
 		Some(Update {
 			rendition: entry.rendition.clone(),
 			encoding,
+			published,
 		})
-	})
+	})?;
+	seen.names.insert(
+		update.rendition.name().to_string(),
+		Reported {
+			rendition: update.rendition.clone(),
+			encoding: update.encoding,
+			published: update.published,
+		},
+	);
+	Some(update)
 }
 
 #[cfg(test)]
-mod tests {
-	use std::time::Duration;
-
-	use super::*;
-
-	fn resolved(name: &str, height: u32) -> Resolved {
-		Resolved {
-			name: name.to_string(),
-			short_side: height,
-			size: moq_video::Size::new(height * 16 / 9, height),
-			bitrate: moq_net::bandwidth::Rate::from_bps(100_000),
-			framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
-		}
-	}
-
-	#[kio::test]
-	async fn reports_the_ladder_then_each_edge() {
-		let active = Producer::default();
-		let rung = resolved("video/360p", 360);
-		let mut cursor = active.consume();
-		assert!(cursor.try_next().is_none());
-
-		// The ladder lands before anything encodes, so a caller holds the handle
-		// even if the first pipeline is too short to be an edge.
-		active.declare(std::slice::from_ref(&rung));
-		let update = cursor.next().await.unwrap();
-		assert_eq!(update.rendition.name(), "video/360p");
-		assert_eq!(update.rendition.size().height, 360);
-		assert!(!update.encoding);
-		assert!(cursor.try_next().is_none());
-
-		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(1, 1_000, None);
-		assert!(cursor.next().await.unwrap().encoding);
-		assert!(cursor.try_next().is_none());
-
-		drop(guard);
-		assert!(!cursor.next().await.unwrap().encoding);
-	}
-
-	/// A pipeline is billable when it produces, not when it attaches: a viewer
-	/// subscribing to a rung whose source never sends a frame costs nothing, and
-	/// a transcoder that encodes nothing must not look like one saturating a GPU.
-	#[kio::test]
-	async fn attaching_without_producing_is_not_encoding() {
-		let active = Producer::default();
-		let rung = resolved("video/360p", 360);
-		active.declare(std::slice::from_ref(&rung));
-
-		let mut cursor = active.consume();
-		let rendition = cursor.next().await.unwrap().rendition;
-
-		let guard = active.attach(&active.rendition(&rung));
-		kio::clock::sleep(Duration::from_millis(20)).await;
-		assert!(cursor.try_next().is_none(), "attaching reported an edge");
-		assert_eq!(rendition.frames(), 0);
-
-		// The first frame is what makes it encoding.
-		guard.produced(1, 1_000, None);
-		assert!(cursor.next().await.unwrap().encoding);
-		assert_eq!(rendition.frames(), 1);
-
-		drop(guard);
-		assert!(!cursor.next().await.unwrap().encoding);
-	}
-
-	/// A fetch overlapping the live session is one rendition, not two: a second
-	/// pipeline is not an edge. Its output still counts, because it really did
-	/// encode those frames.
-	#[kio::test]
-	async fn concurrent_pipelines_are_one_rendition() {
-		let active = Producer::default();
-		let low = resolved("video/240p", 240);
-		let high = resolved("video/360p", 360);
-		let mut cursor = active.consume();
-
-		let live = active.attach(&active.rendition(&high));
-		live.produced(2, 2_000, None);
-		let rendition = cursor.next().await.unwrap().rendition;
-
-		let fetch = active.attach(&active.rendition(&high));
-		fetch.produced(1, 500, None);
-		let other = active.attach(&active.rendition(&low));
-		other.produced(1, 400, None);
-		// Only the second NAME is an edge.
-		let update = cursor.next().await.unwrap();
-		assert_eq!(update.rendition.name(), "video/240p");
-		assert!(update.encoding);
-		assert!(cursor.try_next().is_none());
-
-		drop(fetch);
-		// Still live, so the release is not an edge either.
-		assert!(cursor.try_next().is_none());
-
-		drop(live);
-		let update = cursor.next().await.unwrap();
-		assert_eq!(update.rendition.name(), "video/360p");
-		assert!(!update.encoding);
-		drop(other);
-		assert!(!cursor.next().await.unwrap().encoding);
-
-		// The handle outlives the encode, and both pipelines counted their output.
-		assert_eq!(rendition.frames(), 3);
-		assert_eq!(rendition.bytes(), 2_500);
-	}
-
-	/// A fresh cursor must report what is already encoding, or a caller that only
-	/// ever awaits `next` never learns about a rendition that started first.
-	#[kio::test]
-	async fn a_fresh_cursor_reports_the_current_set() {
-		let active = Producer::default();
-		let rung = resolved("video/480p", 480);
-		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(1, 1_000, None);
-
-		let mut cursor = active.consume();
-		let update = cursor.next().await.unwrap();
-		assert_eq!(update.rendition.name(), "video/480p");
-		assert!(update.encoding);
-		// Caught up: it waits for a real change rather than spinning.
-		assert!(cursor.try_next().is_none());
-		assert!(
-			kio::clock::timeout(Duration::from_millis(50), cursor.next())
-				.await
-				.is_err()
-		);
-	}
-
-	/// The whole point of splitting the counters from the cursor: a pipeline that
-	/// starts and stops between two reads is invisible as an edge, but it still
-	/// encoded, so it still bills. This is the group-fetch path, which lives for
-	/// milliseconds. The caller can only bill it because the ladder handed it the
-	/// handle up front.
-	#[kio::test]
-	async fn a_transient_pipeline_is_metered_without_an_edge() {
-		let active = Producer::default();
-		let rung = resolved("video/360p", 360);
-		active.declare(std::slice::from_ref(&rung));
-
-		let mut cursor = active.consume();
-		let rendition = cursor.next().await.unwrap().rendition;
-		assert_eq!(rendition.frames(), 0);
-
-		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(30, 30_000, None);
-		drop(guard);
-
-		// The cursor converged without ever reporting the start or the stop.
-		assert!(cursor.try_next().is_none());
-		// The counters did not miss it.
-		assert_eq!(rendition.frames(), 30);
-		assert_eq!(rendition.bytes(), 30_000);
-	}
-
-	/// A caller bills by subtracting two reads, so the counters have to keep
-	/// their totals across an idle gap rather than restarting with the next
-	/// pipeline.
-	#[kio::test]
-	async fn the_counters_survive_an_idle_gap() {
-		let active = Producer::default();
-		let rung = resolved("video/360p", 360);
-		let mut cursor = active.consume();
-
-		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(10, 10_000, None);
-		let rendition = cursor.next().await.unwrap().rendition;
-
-		drop(guard);
-		cursor.next().await;
-		assert_eq!(rendition.frames(), 10, "the totals reset when the rendition went idle");
-
-		// A second session keeps accumulating rather than restarting at zero.
-		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(5, 5_000, None);
-		assert!(cursor.next().await.unwrap().encoding);
-		assert_eq!(rendition.frames(), 15);
-		assert_eq!(rendition.bytes(), 15_000);
-		drop(guard);
-	}
-
-	/// A cursor has to be able to tell "nothing is encoding" from "the transcoder
-	/// is gone", or a metering loop parks forever on a dead transcode.
-	#[kio::test]
-	async fn the_cursor_closes_with_the_producer() {
-		let active = Producer::default();
-		let mut cursor = active.consume();
-		assert!(!cursor.is_closed());
-
-		drop(active);
-		assert!(cursor.is_closed());
-		assert!(cursor.next().await.is_none());
-	}
-
-	/// A source that keeps resizing mints a name per resize. One retired before
-	/// it encoded anything owes nothing, so it leaves the ladder and every
-	/// cursor's position rather than accumulating; one that encoded stays.
-	#[tokio::test]
-	async fn a_retired_rendition_that_never_encoded_is_pruned() {
-		let active = Producer::default();
-		let idle = resolved("video/360p", 360);
-		let busy = resolved("video/240p", 240);
-		active.declare([&idle, &busy]);
-
-		let mut cursor = active.consume();
-		assert!(cursor.try_next().is_some());
-		assert!(cursor.try_next().is_some());
-		let guard = active.attach(&active.rendition(&busy));
-		guard.produced(1, 100, None);
-		assert!(cursor.next().await.unwrap().encoding);
-		drop(guard);
-		assert!(!cursor.next().await.unwrap().encoding);
-
-		active.retire(&idle.name);
-		active.retire(&busy.name);
-		assert!(cursor.try_next().is_none(), "pruning is not an edge");
-		assert_eq!(cursor.seen.names.keys().collect::<Vec<_>>(), [&busy.name]);
-
-		// A fresh cursor reports only what is still owed.
-		let mut fresh = active.consume();
-		assert_eq!(fresh.try_next().unwrap().rendition.name(), "video/240p");
-		assert!(fresh.try_next().is_none());
-	}
-
-	/// A fetch that beat retirement can still encode after the entry is pruned.
-	/// It counts on the handle the cursor was handed at declare, and reports its
-	/// start, so a caller billing that handle sees the work.
-	#[tokio::test]
-	async fn a_pruned_rendition_that_encodes_comes_back_under_its_handle() {
-		let active = Producer::default();
-		let rung = resolved("video/360p", 360);
-		active.declare(std::slice::from_ref(&rung));
-		let mut cursor = active.consume();
-		let reported = cursor.try_next().unwrap().rendition;
-
-		let rendition = active.rendition(&rung);
-		active.retire(&rung.name);
-		let guard = active.attach(&rendition);
-		guard.produced(3, 300, None);
-
-		let update = cursor.next().await.unwrap();
-		assert!(update.encoding);
-		assert_eq!(update.rendition.name(), "video/360p");
-		assert_eq!(reported.frames(), 3);
-		drop(guard);
-		assert!(!cursor.next().await.unwrap().encoding);
-	}
-}
+mod test;

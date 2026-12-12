@@ -33,7 +33,7 @@ export interface View {
 }
 
 /** Something with a position on the map. */
-export interface Located {
+interface Located {
 	x: number;
 	y: number;
 }

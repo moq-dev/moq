@@ -55,9 +55,7 @@ async fn after_abort(version: &str, hops: u32) {
 	let open = track.append_next(b"head".as_ref()).unwrap();
 	let mut group = sub.recv_group().await.unwrap().unwrap();
 	assert_eq!(group.read_frame().await.unwrap().unwrap().payload, b"head".as_ref());
-	track
-		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		.unwrap();
+	drop(track);
 	drop(open);
 	assert!(
 		kio::clock::timeout(Duration::from_secs(2), group.read_frame())
@@ -100,9 +98,7 @@ async fn recreate(finish: bool) {
 	let mut group = sub.recv_group().await.unwrap().unwrap();
 	assert_eq!(group.start, 2);
 	group.read_frame().await.unwrap().unwrap();
-	track
-		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		.unwrap();
+	drop(track);
 	let fresh = broadcast.broadcast().create_track("video", timed()).unwrap();
 	let _next = fresh
 		.append_group(Frame::new(fresh.key_time(3), b"next".as_ref()))

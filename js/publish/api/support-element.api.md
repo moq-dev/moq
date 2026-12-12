@@ -8,16 +8,16 @@ export interface Report {
 	summary: Level;
 }
 
-export type Show = "always" | "warning" | "error" | "never";
+export type Show = "always" | "error" | "never" | "warning";
 
-export type Status = boolean | Level | {
+export type Status = Level | boolean | undefined | {
 	hardware?: boolean;
 	software: boolean;
-} | undefined;
+};
 
 export abstract class Support extends HTMLElement {
 	constructor();
-	attributeChangedCallback(name: "show" | "details", _oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "details" | "show", _oldValue: null | string, newValue: null | string): void;
 	connectedCallback(): void;
 	get details(): boolean;
 	set details(details: boolean);

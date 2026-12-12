@@ -202,7 +202,7 @@ ui.run((effect) => {
 		...(packetLoss != null ? { packetlossperc: packetLoss } : {}),
 		useinbandfec: effect.get(opusFec),
 	};
-	publish.audio.codec.set(config);
+	publish.audio.config.update((prev) => ({ ...prev, codec: config }));
 });
 
 // ---------------------------------------------------------------------------
@@ -476,7 +476,7 @@ viz.run((effect) => {
 
 	effect.spawn(async () => {
 		for (;;) {
-			const next = await effect.race(reader.read());
+			const next = await effect.race([reader.read()]);
 			if (!next?.value) break;
 
 			frames++;

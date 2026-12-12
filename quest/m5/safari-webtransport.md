@@ -24,7 +24,7 @@ tracking since PR #3345 and closes with this.
   and Firefox as controls.
 - Cover the worker capture path in `js/publish/src/video/processor.ts` from a
   Safari publisher in the media harness (moved here from
-  [the Firefox publishing quest](/quest/m3/publish-firefox.md) on 2026-10-30):
+  [the Firefox publishing quest](/quest/0.22.0/publish-firefox.md) on 2026-10-30):
   frame transfer, source replacement, cancellation with a read pending, and
   that every `VideoFrame` is closed. Neither Firefox 157 nor Chromium 156 in
   Playwright has a worker `MediaStreamTrackProcessor` or transfers a
@@ -32,10 +32,9 @@ tracking since PR #3345 and closes with this.
   taken, and the fixture must take it.
 - Safari publishers then pace from `getStats()`'s `estimatedSendRate`, which Safari 26.4 still reports as null, so they hold their rate until WebKit fills it (decided 2026-11-07 in [Browser publishers adapt to their send estimate](/quest/m3/probe/browser-send-estimate.md)). Check the `return_object_property_estimatedSendRate` entry under `api.WebTransport.getStats` in browser-compat-data, or a Safari publisher's `Reservation.rate`, and record which.
 - Update `doc/lib/js/index.md`.
-- `parseUserAgent` in `js/net/src/connection/browser.ts` already returns
-  the Safari and iOS versions (bowser left in
-  [#5267](https://github.com/moq-dev/moq/pull/5267)); replace the
-  unconditional `webkit || ios` refusal with a version check.
+- `isWebTransportUserAgentSupported` in `js/net/src/connection/browser.ts`
+  refuses WebKit and iOS unconditionally and parses no Safari or iOS version;
+  add that parsing and replace the refusal with a version check.
 
 ## Required
 
@@ -47,4 +46,4 @@ tracking since PR #3345 and closes with this.
 
 ## Related
 
-- [macOS browser lane](/quest/m3/macos-browser-lane.md) - the nightly lane that drives Safari through safaridriver; the Safari publisher joins it
+- [macOS browser lane](/quest/0.22.0/macos-browser-lane.md) - the nightly lane that drives Safari through safaridriver; the Safari publisher joins it

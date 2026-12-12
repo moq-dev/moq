@@ -1,0 +1,47 @@
+# Raw tokio spawns left in library code, per file, which sh/rs/spawn.py holds to these counts.
+# Convert one to a `kio::Tasks` child its owner polls and lower its count (quest/m3/spawn-audit.md);
+# a new one needs a reason the reviewer accepts. `python3 sh/rs/spawn.py --write` rewrites this.
+rs/libmoq/src/api.rs 1
+rs/libmoq/src/auth.rs 2
+rs/libmoq/src/bandwidth.rs 1
+rs/libmoq/src/consume.rs 4
+rs/libmoq/src/origin.rs 1
+rs/libmoq/src/publish.rs 3
+rs/libmoq/src/server.rs 1
+rs/libmoq/src/session.rs 2
+rs/libmoq/src/task.rs 1
+rs/moq-audio/src/capture.rs 1
+rs/moq-audio/src/playback/device.rs 1
+rs/moq-auth/src/client.rs 1
+rs/moq-ffi/src/bench.rs 3
+rs/moq-ffi/src/video.rs 1
+rs/moq-hls/src/export/mod.rs 1
+rs/moq-hls/src/export/renditions.rs 1
+rs/moq-hls/src/server/mod.rs 2
+rs/moq-mux/src/source.rs 1
+rs/moq-relay/src/cluster.rs 1
+rs/moq-relay/src/listener/idle.rs 2
+rs/moq-relay/src/relay.rs 1
+rs/moq-relay/src/uring.rs 1
+rs/moq-relay/src/web.rs 1
+rs/moq-relay/src/websocket.rs 2
+rs/moq-rtsp/src/fake.rs 1
+rs/moq-shaper/src/lib.rs 1
+rs/moq-srt/src/server.rs 1
+rs/moq-srt/src/srt.rs 2
+rs/moq-stats/src/produce.rs 1
+rs/moq-tokio/src/jemalloc.rs 1
+rs/moq-tokio/src/resolve.rs 2
+rs/moq-tokio/src/runtime.rs 1
+rs/moq-tokio/src/websocket.rs 1
+rs/moq-tokio/src/worker/group.rs 4
+rs/moq-transcode/src/config.rs 1
+rs/moq-transcode/src/feed.rs 1
+rs/moq-video/src/capture/mod.rs 1
+rs/moq-video/src/capture/pipewire.rs 1
+rs/moq-video/src/capture/screencapture.rs 1
+rs/moq-webrtc/src/egress.rs 2
+rs/moq-webrtc/src/ice/wire.rs 1
+rs/moq-webrtc/src/server/mux.rs 1
+rs/moq-webrtc/src/server/whep.rs 1
+rs/moq-webrtc/src/server/whip.rs 1

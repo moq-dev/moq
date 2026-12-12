@@ -652,3 +652,24 @@ fn transmit_hears_a_local_address_change() {
 			.is_ready()
 	);
 }
+
+/// A local address change after the close wakes nothing and emits nothing, so the endpoint never
+/// hears of a connection past its drain.
+#[test]
+fn local_address_change_after_drain_is_silent() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, _) = pair.connect();
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).close(now, VarInt(0), String::new());
+	pair.drive();
+
+	let driver = Counter::new();
+	let conn = pair.client_conn_mut(client_ch);
+	assert!(conn.is_drained());
+	let mut buf = Vec::new();
+	assert!(conn.poll_transmit(&driver, now, 1, &mut buf).is_pending());
+	conn.local_address_changed();
+	assert_eq!(driver.wakes(), 0, "a drained connection has nothing to send");
+	assert!(conn.poll_endpoint_events().is_none());
+}

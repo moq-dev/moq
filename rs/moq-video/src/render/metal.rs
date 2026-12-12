@@ -72,7 +72,7 @@ fn layout_of(format: u32) -> Option<(Layout, Range)> {
 
 /// Whether [`Import::import`] takes `buffer`'s pixel format.
 pub(super) fn imports(buffer: &PixelBuffer) -> bool {
-	layout_of(CVPixelBufferGetPixelFormatType(buffer.buffer())).is_some()
+	layout_of(CVPixelBufferGetPixelFormatType(&buffer.buffer)).is_some()
 }
 
 /// Whether [`Import::new`] takes `device`: only a Metal one has the `MTLDevice`
@@ -145,7 +145,7 @@ impl Import {
 	/// Alias each plane of `buffer` as a texture.
 	pub fn import(&mut self, device: &wgpu::Device, buffer: &PixelBuffer) -> Result<Source, Error> {
 		let size = Size::new(buffer.width(), buffer.height());
-		let format = CVPixelBufferGetPixelFormatType(buffer.buffer());
+		let format = CVPixelBufferGetPixelFormatType(&buffer.buffer);
 		let Some((layout, range)) = layout_of(format) else {
 			return Err(err(format!(
 				"cannot import pixel format {format:#x}; decode or capture with render::output(&device), which delivers it as CPU frames"
@@ -203,7 +203,7 @@ impl Import {
 		metal: MTLPixelFormat,
 		format: wgpu::TextureFormat,
 	) -> Result<wgpu::TextureView, Error> {
-		let image: &CVPixelBuffer = buffer.buffer();
+		let image: &CVPixelBuffer = &buffer.buffer;
 		let width = CVPixelBufferGetWidthOfPlane(image, index);
 		let height = CVPixelBufferGetHeightOfPlane(image, index);
 		if width == 0 || height == 0 {

@@ -225,7 +225,7 @@ A publisher carrying a transport stream whole names its track in `passthrough`:
 type Passthrough = {
   "track": TrackName,
   "randomAccess": boolean,
-  "pcrPid"?: uint,
+  "pcrPid": number | undefined,
 }
 ~~~
 
@@ -244,6 +244,8 @@ Nothing is published until PAT, the clock program's PMT, and a PCR have been rea
 Thereafter, concatenating consecutive groups reproduces the input byte-for-byte without drops, reordering, or edits.
 
 ## Groups {#passthrough-groups}
+Here a program's video streams exclude temporal video subsets (stream types `0x25` and `0x34`), which have no random access points of their own.
+
 A new group starts at:
 
 - a packet with `random_access_indicator` set on the clock program's first video PID (or clock PID if there is no video);
@@ -251,7 +253,7 @@ A new group starts at:
 - the first PCR at least 1 second of PCR time after the group start or, before the first group, after the first PCR following the clock program's PMT (restarting at a PCR discontinuity), so a source without `random_access_indicator` still starts; or
 - the frame that would exceed a publisher-chosen group size cap (without splitting frames).
 
-`randomAccess` is `true` only while the PAT lists one program, its PMT declares at most one video stream, the clock PID is that PMT's `PCR_PID`, and every group so far began at `random_access_indicator`.
+`randomAccess` is `true` only while the PAT lists one program, its PMT declares at most one video stream, the clock PID is that PMT's `PCR_PID`, and every group so far began at `random_access_indicator` without a PCR discontinuity.
 Otherwise the publisher republishes the catalog with `randomAccess: false` permanently.
 Both indicators live in the unencrypted adaptation field, so scrambled multiplexes group identically to clear ones.
 
@@ -261,9 +263,8 @@ Bytes between PCRs interpolate linearly; bytes past the last or before the first
 
 PCRs unwrap into a non-decreasing 64-bit 27 MHz tick count:
 
-- Forward steps up to half the `2^33 * 300` period add directly across wraps (unless exceeding 10 seconds without `discontinuity_indicator`).
-- Flagged forward discontinuities break the timebase and add their step.
-- Backwards steps and unflagged leaps over 10 seconds break the timebase and splice from the prior rate's extrapolated time.
+- Forward steps up to 10 seconds without `discontinuity_indicator` add directly across wraps.
+- Steps `discontinuity_indicator` flags, backwards steps, and unflagged leaps over 10 seconds break the timebase and splice from the prior rate's extrapolated time.
 - Either break floors the new timebase at the last frame's timestamp, so timestamps never go back.
 - At any break, prior bytes use the old rate. The object starting the next group carries the PCR at the break.
 
@@ -295,13 +296,13 @@ The `mpegts` JSON object is identical in both catalog formats:
 A consumer rebuilding a transport stream:
 
 - MUST place each track on its recorded `pid` (assigning an unused PID if unrecorded) and emit the PMT on `program.pmtPid`.
-- MUST build PAT and PMT from `program` (synthesizing identity and SHOULD omitting `si` if `program` is absent), listing program `0` with `network_PID` `0x0010` whenever `si` carries a NIT (`table_id` `0x40` on PID `0x0010`).
+- MUST build PAT and PMT from `program` (synthesizing identity if `program` is absent), listing program `0` with `network_PID` `0x0010` whenever `si` carries a NIT (`table_id` `0x40` on PID `0x0010`).
 - MUST emit PCRs on a chosen PCR PID (using an unused adaptation-only PID when no media stream exists; never refusing audio- or data-only programs) and MUST NOT move the PCR PID until its stream ends.
 - MUST track catalog revisions monotonically: increment PMT `version_number` (mod 32) on `tracks` or `programDescriptors` changes (emitting the new PMT before added streams and stopping removed streams before it), and increment PAT `version_number` when `program.pmtPid` moves (never emitting PMT on the new PID before or the old PID after).
 - MUST re-emit `descriptors` and `programDescriptors` in order; MAY derive implied descriptors (such as SCTE-35 `CUEI` for section-framed `0x86` when `programDescriptors` is absent) only if they do not contradict recorded ones.
-- MUST re-emit each `si` entry's sections verbatim on its PID at least as often as `interval` (when declared).
+- MUST re-emit each `si` entry's sections verbatim on its PID at least as often as `interval` (when declared), except clock tables (`table_id` `0x70` TDT and `0x73` TOT), which MUST emit only on revisions and never repeat an unchanged snapshot.
 - MUST packetize each `verbatim` frame as one section and each `pesPacket` frame unchanged on its PID, starting no earlier than (and SHOULD be close to) its frame timestamp.
-- SHOULD pad output with null packets to `muxRate` when present, passing bursts through if the source exceeds `muxRate`.
+- SHOULD pad output with null packets to `muxRate` (plus framing headroom) when present.
 
 
 # Security Considerations
@@ -369,7 +370,8 @@ A DVB broadcast with decoded video/audio, a verbatim SCTE-35 stream (`0x86`), an
 - `verbatim` carries sections only, breaking -00: `framing` is required and `"section"` its only value, and `streamId` is gone. A consumer refuses a -00 catalog with `"pes"` framing or a `verbatim` record without `framing`. A publisher carries an undecoded PES stream as `pesPacket`, and refuses one it cannot carry unaltered.
 - MPEG-1/2 video and LATM AAC are named among `pesPacket` streams, and the DSM-CC types 0x0A to 0x0D among section-framed `verbatim` ones. A rebuilt PAT lists the network entry when the NIT is carried.
 - MPEG-1/2 video `pesPacket` frames group from one sequence header to the next, rather than one PES per group.
-- A `passthrough` track unwraps PCRs from its history, clamps extrapolated object times at a forward discontinuity, splices a PCR step back or an unflagged one over 10 seconds forward rather than ending, and cuts a fallback group after one second. `randomAccess` covers every published group; `muxRate` follows the measured source rate.
+- A `passthrough` track unwraps PCRs from its history, clamps extrapolated object times at a forward discontinuity, splices a flagged PCR step, a step back, or an unflagged one over 10 seconds forward rather than ending, and cuts a fallback group after one second. `randomAccess` covers every published group; `muxRate` follows the measured source rate.
+- A `passthrough` track counts no temporal video subset (`0x25`, `0x34`) as a video stream when grouping or setting `randomAccess`.
 - A `tracks` entry is never changed in place: a stream the PMT revises continues under a new name, and one it drops leaves the section. `programDescriptors` follows the PMT; `program`'s `transportStreamId` and `programNumber` do not change.
 - A consumer rebuilding a stream follows the catalog's revisions at the next PMT `version_number`, and carries a stream only while a PMT lists it.
 - `pmtPid` follows a PAT that moves the PMT, and a consumer rebuilding a stream moves the PMT behind a PAT at the next `version_number`.

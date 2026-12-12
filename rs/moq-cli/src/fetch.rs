@@ -51,13 +51,19 @@ pub async fn run(moq: MoqSide, args: Args, net: crate::Net) -> anyhow::Result<()
 /// with the live subscription that delivers it, when one does. Keep that while reading: the
 /// group carries no demand of its own (see [`moq_net::track::Subscriber::newest_group`]).
 async fn fetch_group(
-	track: &moq_net::track::Consumer,
+	binding: &moq_mux::Binding,
+	name: &str,
 	start: Option<u64>,
-) -> moq_net::Result<(moq_net::group::Consumer, Option<moq_net::track::Subscriber>)> {
+) -> moq_mux::Result<(moq_net::group::Consumer, Option<moq_net::track::Subscriber>)> {
+	// Through the binding, which follows a cold claim onto its job.
 	if let Some(start) = start {
-		return Ok((track.fetch_group(start, None).await?, None));
+		let track = name.to_string();
+		let (_, group) = binding
+			.open(move |broadcast| Ok(broadcast.track(&track)?.fetch_group(start, None).into_inner()))
+			.await?;
+		return Ok((group, None));
 	}
-	let mut subscriber = track.subscribe(None).await?;
+	let (_, mut subscriber) = binding.subscribe(name, None).await?;
 	let group = subscriber
 		.newest_group()
 		.await?
@@ -73,14 +79,16 @@ async fn fetch(
 	out: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
 	let url = moq
-		.client
+		.target
 		.url
 		.clone()
 		.context("`fetch` dials a relay: pass --connect <url>")?;
 	let broadcast = moq.broadcast.clone().unwrap_or_default();
 
-	// Scoped to the broadcast, so the relay announces it by name even when a hidden
-	// segment such as `.stats` would keep it out of an unscoped listing.
+	// Scoped to the broadcast, so a relay announces it by name even when a hidden
+	// segment such as `.stats` would keep it out of an unscoped listing, while
+	// direct single-session `consume_broadcast` serves peers that send no
+	// announcements or refuse `SUBSCRIBE_NAMESPACE`.
 	let scope =
 		moq_net::Prefix::try_from(broadcast.as_str()).with_context(|| format!("invalid broadcast `{broadcast}`"))?;
 	let origin = moq_tokio::origin::spawn()
@@ -88,10 +96,7 @@ async fn fetch(
 		.with_context(|| format!("failed to scope to `{broadcast}`"))?;
 
 	// Subscribe-only: this session reads and never publishes.
-	let client = net
-		.client(moq.client.clone())?
-		.with_subscriber(origin.clone())
-		.with_reconnect(false);
+	let client = net.client(moq)?.with_subscriber(origin.clone()).with_reconnect(false);
 
 	let connection = client.connect(url);
 	let result = fetch_from(
@@ -102,7 +107,7 @@ async fn fetch(
 		},
 		async {
 			let connection = connection.clone().await.context("failed to connect")?;
-			anyhow::Ok((origin, connection))
+			anyhow::Ok((origin, Some(connection)))
 		},
 		out,
 	)
@@ -124,32 +129,46 @@ struct Request<'a> {
 }
 
 /// Keep setup and all reads under the caller's one absolute deadline.
-async fn fetch_from<C>(
+async fn fetch_from(
 	request: Request<'_>,
-	setup: impl std::future::Future<Output = anyhow::Result<(moq_net::origin::Producer, C)>>,
+	setup: impl std::future::Future<Output = anyhow::Result<(moq_net::origin::Producer, Option<moq_tokio::Connection>)>>,
 	out: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
 	let Request { args, path, deadline } = request;
 	let result = timeout_at(deadline, async {
 		// Held until the last frame is read; the caller closes the connection afterward.
-		let (origin, _connection) = setup.await?;
+		let (origin, connection) = setup.await?;
+		let consumer = origin.consume();
+		// Subscribe to route updates before trying direct consumption so an announcement
+		// arriving in parallel is never missed if the peer does not yet serve `path`.
+		let mut following = consumer.follow(path, None)?;
 
-		// Wait for a covering route rather than asking on the spot: the announcement
-		// is still in flight right after connecting.
-		let broadcast = origin
-			.consume()
-			.follow(path, None)?
-			.available()
-			.await
-			.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
-			.context("went offline before serving")?;
-		let track = broadcast.track(&args.track)?;
-		let (mut group, _feed) = fetch_group(&track, args.group)
-			.await
-			.with_context(|| match args.group {
-				Some(start) => format!("group {start} of `{}` not found", args.track),
-				None => format!("no group of `{}` found", args.track),
-			})?;
+		let direct = match connection.as_ref().and_then(|conn| conn.consume_broadcast(path).ok()) {
+			Some(broadcast) => {
+				let binding = moq_mux::Source::new(consumer.clone(), broadcast).bind(None)?;
+				fetch_group(&binding, &args.track, args.group).await.ok()
+			}
+			None => None,
+		};
+
+		let (mut group, _feed) = match direct {
+			Some(found) => found,
+			None => {
+				// Wait for a covering route: the publisher's announcement may still be in flight.
+				let broadcast = following
+					.available()
+					.await
+					.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
+					.context("went offline before serving")?;
+				let binding = moq_mux::Source::new(consumer, broadcast).bind(None)?;
+				fetch_group(&binding, &args.track, args.group)
+					.await
+					.with_context(|| match args.group {
+						Some(start) => format!("group {start} of `{}` not found", args.track),
+						None => format!("no group of `{}` found", args.track),
+					})?
+			}
+		};
 
 		let start = group.start;
 		let mut index = 0;
@@ -258,7 +277,7 @@ mod tests {
 					path: "demo",
 					deadline: Instant::now().saturating_add(timeout),
 				},
-				std::future::ready(Ok((self.origin.clone(), ()))),
+				std::future::ready(Ok((self.origin.clone(), None))),
 				&mut out,
 			)
 			.await;
@@ -315,7 +334,7 @@ mod tests {
 
 			let (moq, _) = parse(&connect, "demo", &[]);
 			let connection = net()
-				.client(moq.client.clone())
+				.client(&moq)
 				.expect("client")
 				.with_publisher(publisher.origin.consume())
 				.with_reconnect(false)
@@ -477,7 +496,7 @@ mod tests {
 			async {
 				// Advance simulated discovery time before handing back the ready origin.
 				tokio::time::advance(TIMEOUT / 2).await;
-				Ok((fixture.origin.clone(), ()))
+				Ok((fixture.origin.clone(), None))
 			},
 			&mut out,
 		)
@@ -495,7 +514,7 @@ mod tests {
 		}
 		let (_, args) = parse(&[], "demo", &["data"]);
 		let started = Instant::now();
-		let result = fetch_from::<()>(
+		let result = fetch_from(
 			Request {
 				args: &args,
 				path: "demo",

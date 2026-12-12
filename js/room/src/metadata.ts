@@ -305,7 +305,7 @@ function subscribeJson<T>(
 		// A failed read ends the loop, so release the subscription instead of downloading what nothing reads.
 		try {
 			for (;;) {
-				const state = await effect.race(consumer.latest());
+				const state = await effect.race([consumer.latest()]);
 				if (state === undefined) break;
 				update(state.value);
 			}

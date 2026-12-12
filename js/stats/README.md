@@ -4,10 +4,10 @@
 
 # @moq/stats
 
-[![npm version](https://img.shields.io/npm/v/@moq/stats)](https://www.npmjs.com/package/@moq/stats)
-
 Read the traffic stats a [Media over QUIC](https://moq.dev/) relay publishes, the JavaScript counterpart of the Rust [`moq-stats`](https://docs.rs/moq-stats) consumer.
 See [the stats format](https://doc.moq.dev/concept/stats) for what each track and counter means.
+
+It is a private workspace package, not published to npm: the demo reads relay stats through it.
 
 ```ts
 import type { Broadcast, Origin } from "@moq/net";

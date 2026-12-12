@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Run kio's thread-spawning unit tests under Miri across many scheduler seeds:
-# sh/rs/miri-seeds.sh [SEEDS]. Random schedules, not exhaustive: a pass is evidence,
-# not proof. Nightly only, as sh/rs/miri.sh is.
+# Sweep Miri scheduler seeds over kio's and moq-net's thread-spawning unit tests.
+# Use sh/rs/miri-seeds.sh [SEEDS] with nightly Rust. A pass covers only the sampled schedules.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
+seeds=${1-8}
+if [[ ! $seeds =~ ^[1-9][0-9]*$ ]]; then
+    echo "rs: the Miri seed count must be a positive integer" >&2
+    exit 2
+fi
 COMPONENTS=miri,rust-src source sh/rs/nightly.sh
-seeds=${1:-8}
 
 # Every kio library test that spawns a thread or a Tokio worker (grep `rs/kio/src/` for
-# `thread::` and `new_multi_thread`). A rename fails the count below, not silently.
-names=(
+# `thread::` and `new_multi_thread`). The count below catches renames.
+kio_tests=(
     channel::tests::racing_publishes_and_closes_wake_every_waiter
     clock::captured::tests::a_paused_runtime_reads_the_same_everywhere
     clock::deadline::tests::entering_nests
@@ -27,23 +30,38 @@ names=(
     weak::test::upgrade_never_wins_a_closing_channel
 )
 
-out=$(mktemp)
+# moq-net has both scoped and unscoped thread spawns. The publisher test uses the
+# group log, which reaches crossbeam-epoch and needs the same flags as kio's log.
+net_tests=(
+    model::frame::tests::a_delivery_attaching_mid_write_publishes_one_payload
+    model::frame::tests::growing_buffer_reads_across_threads
+    model::frame::tests::simultaneous_deliveries_publish_one_segmented_payload
+    stats::tests::snapshot_and_report_transfer_counters_once
+    test_tracing::tests::counts_only_this_threads_warns
+)
+
+mkdir -p .tmp
+out=$(mktemp .tmp/miri-seeds.XXXXXX)
 trap 'rm -f "$out"' EXIT
 run() {
-    local count=$1
-    shift
-    "$@" 2>&1 | tee "$out"
+    local package=$1 features=$2 count
+    shift 2
+    count=$#
+    cargo miri test --locked -p "$package" --features "$features" --lib -- --exact "$@" 2>&1 | tee "$out"
     # Seeds run in parallel, so their result lines can interleave: match loosely.
     grep -Eq "ok\. $count passed" "$out" || {
-        echo "rs: expected $count tests per seed: $*" >&2
+        echo "rs: expected $count tests per seed in $package: $*" >&2
         exit 1
     }
 }
 
 echo "seeds 0..$seeds"
+miri_seeds="-Zmiri-many-seeds=0..$seeds"
 # Stacked Borrows with leak checking.
-MIRIFLAGS="-Zmiri-many-seeds=0..$seeds" run "${#names[@]}" \
-    cargo miri test --locked -p kio --lib -- --exact "${names[@]}"
-# The log on Tree Borrows, as sh/rs/miri.sh runs it.
-MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-ignore-leaks -Zmiri-many-seeds=0..$seeds" run 1 \
-    cargo miri test --locked -p kio --lib -- --exact log::test::concurrent_readers_see_every_entry
+MIRIFLAGS="$miri_seeds" run kio '' "${kio_tests[@]}"
+MIRIFLAGS="$miri_seeds" run moq-net async "${net_tests[@]}"
+
+# Tree Borrows and no leak check for the global collector, as in sh/rs/miri.sh.
+epoch_flags="$miri_seeds -Zmiri-tree-borrows -Zmiri-ignore-leaks"
+MIRIFLAGS="$epoch_flags" run kio '' log::test::concurrent_readers_see_every_entry
+MIRIFLAGS="$epoch_flags" run moq-net async ietf::publisher::range_tests::subscribe_ok_reports_a_staged_replay

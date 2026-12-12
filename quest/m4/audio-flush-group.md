@@ -1,9 +1,10 @@
-# [XS] An audio track's final flush joins its open group
+# [XS] An audio track's terminal flush joins its open group
 
 ## Goal
 
-`moq_audio::encode::Producer::finish` publishes the encoder's final flush in
-the track's open group instead of starting a new one, so a subscriber with the
+`moq_audio::encode::Producer::finish` and `Producer::discontinuity` (which
+flushes the same way when a clip ends or a capture mutes) publish the encoder's
+terminal flush in the track's open group instead of starting a new one, so a subscriber with the
 default zero `delay.max` receives the tail of the audio rather than an `Old`
 error. If upstream `main` already does this, record that and delete the quest.
 
@@ -25,7 +26,9 @@ Checked 2026-11-12 (/quest-audit): not done. When the codec's terminal drain
 carries discard padding, `publish_terminal`
 (`rs/moq-audio/src/encode/producer.rs:610`) writes an empty `keyframe: true`
 frame, which opens a new group for the tail. The same race can hit any group
-boundary under a zero `delay.max`; the final flush is only where it costs the
-most.
+boundary under a zero `delay.max`; the terminal flush is only where it costs
+the most. Since [moq-dev/moq#11021](https://github.com/moq-dev/moq/pull/11021),
+`discontinuity` takes the same path (`flush_held`), so it can hit every mute or
+clip end rather than once per track.
 
 Moved to m4 2026-11-12 (maintainer, /quest-audit): no consumer waits on it, since the downstream deployment worked around it.

@@ -5,8 +5,10 @@
 //! (sample rate, channels); the audio is never decoded.
 //!
 //! Scope: a single independent substream (strmtyp 0 or 2, substreamid 0), the
-//! shape broadcast encoders emit for up to 5.1. Dependent substreams (7.1 and
-//! beyond) and additional substream ids are rejected explicitly.
+//! shape broadcast encoders emit for up to 5.1. A TS import skips dependent
+//! substreams (7.1 and beyond) and additional substream ids, carrying the
+//! independent substream every E-AC-3 decoder plays on its own, which may be an
+//! AC-3 frame; [`parse_header`] rejects them explicitly.
 
 use super::legacy;
 
@@ -14,9 +16,41 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	track_suffix: ".eac3",
 	codec: hang::catalog::AudioCodec::Ec3,
 	sync_byte: 0x0B,
-	min_header_len: 6,
-	parse: parse_header,
+	// An AC-3 core's header is the longer.
+	min_header_len: 7,
+	// Every substream parses, so one beside independent substream 0 is skipped by its length
+	// rather than lost sync.
+	parse: frame_header,
+	carriage: |data| match ac3_core(data) || begins_unit(data) {
+		true => legacy::Carriage::Carried,
+		false => legacy::Carriage::Beside,
+	},
+	refused: None,
 };
+
+/// Parse the header of any Dolby sync frame: an E-AC-3 substream of any kind, or an AC-3 frame
+/// (such as one standing as an E-AC-3 stream's independent substream 0).
+pub(crate) fn frame_header(data: &[u8]) -> legacy::Result<legacy::Header> {
+	match ac3_core(data) {
+		true => super::ac3::parse_header(data),
+		false => sync_header(data),
+	}
+}
+
+/// Parse the header of a frame an E-AC-3 track carries: independent substream 0, which may be an
+/// AC-3 frame.
+pub(crate) fn carried_header(data: &[u8]) -> legacy::Result<legacy::Header> {
+	match ac3_core(data) {
+		true => super::ac3::parse_header(data),
+		false => parse_header(data),
+	}
+}
+
+/// Whether the sync frame at the start of `data` is AC-3 (bsid 10 or less), which an E-AC-3
+/// stream may carry as its independent substream 0 (ETSI TS 102 366 E.1.3.1.2).
+pub(crate) fn ac3_core(data: &[u8]) -> bool {
+	data.get(5).is_some_and(|byte| byte >> 3 <= 10)
+}
 
 const SAMPLE_RATE: [u32; 3] = [48000, 44100, 32000];
 // Reduced rates selected by fscod2 when fscod is 0b11.

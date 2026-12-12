@@ -85,6 +85,7 @@ export namespace Audio {
 		underruns: number;
 	}
 	export type Target = {
+		lang?: string;
 		name?: string;
 	};
 }
@@ -125,7 +126,7 @@ export type CatalogFormat = typeof CATALOG_FORMATS[number];
 
 export * as Clock from "@moq/clock";
 
-export type Delay = "instant" | "auto" | Clock.Duration;
+export type Delay = Clock.Duration | "auto" | "instant";
 
 export * as Hang from "@moq/hang";
 
@@ -137,7 +138,7 @@ export class Player {
 	readonly broadcast: Broadcast;
 	close(): void;
 	readonly emitter: Audio.Emitter;
-	readonly in: Signals.Readonlys<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & { readonly [K in "video" | "audio" | "text" | "viewer"]: Signals.Readonlys<PlayerInput[K]> };
+	readonly in: Signals.Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Signals.Readonlys<PlayerInput[K]> };
 	readonly renderer: Video.Renderer;
 	reset(): void;
 	readonly sync: Sync;
@@ -180,13 +181,13 @@ export type PlayerInput = {
 	};
 };
 
-export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & { [K in "audio" | "text" | "viewer"]?: Signals.Inputs<PlayerInput[K]> } & {
+export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "viewer"]?: Signals.Inputs<PlayerInput[K]> } & {
 	video?: Signals.Inputs<PlayerInput["video"]> & Pick<Video.DecoderProps, "measureTiming">;
 };
 
 export * as Signals from "@moq/signals";
 
-export type Status = "connecting" | "offline" | "loading" | "live" | "error" | "unsupported";
+export type Status = "connecting" | "error" | "live" | "loading" | "offline" | "unsupported";
 
 export class Sync {
 	constructor(props?: SyncProps);
@@ -250,8 +251,8 @@ export namespace Text {
 }
 
 export namespace Video {
-	export { Backend } from "@moq/video";
-	export { Canvas } from "@moq/video";
+	export type Backend = "2d" | "auto" | "webgpu";
+	export type Canvas = HTMLCanvasElement | OffscreenCanvas;
 	export class Decoder {
 		constructor(props: Video.DecoderProps);
 		close(): void;
@@ -266,10 +267,10 @@ export namespace Video {
 	};
 	export type DecoderOutput = {
 		buffered: Signals.Getter<BufferedRanges>;
-		display: Signals.Getter<{
+		display: Signals.Getter<undefined | {
 			height: number;
 			width: number;
-		} | undefined>;
+		}>;
 		ended: Signals.Getter<boolean>;
 		error: Signals.Getter<Error | undefined>;
 		frameTiming: Signals.Getter<Video.FrameTiming | undefined>;
@@ -347,10 +348,10 @@ export namespace Video {
 		pixels?: number;
 		width?: number;
 	};
-	export type Visible = "never" | "always" | string & {};
+	export type Visible = "always" | "never" | string & {};
 }
 
-export function assets(url: string | URL): void;
+export function assets(url: URL | string): void;
 
 export function toHang(msf: Catalog, base?: Net.Path.Valid): Hang.Catalog.Root;
 ```

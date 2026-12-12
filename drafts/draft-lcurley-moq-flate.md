@@ -66,7 +66,7 @@ The compression level is a publisher choice.
 
 # Declaring Compression {#declare}
 Compression is declared at the transport layer, alongside each object's inflated size.
-{{moql}} carries a Compression codec id in TRACK_INFO and an Inflated Size on each FRAME from moq-lite-07.
+{{moql}} carries a Compression codec id in TRACK_INFO and (for payload subscriptions) an Inflated Size on each FRAME from moq-lite-07.
 A consumer MUST NOT infer compression from payload bytes, and MUST treat an object whose inflated length differs from its declared inflated size as malformed and abandon the subgroup.
 
 A relay forwards compressed objects unchanged to peers whose transport negotiated compression.
@@ -86,7 +86,7 @@ Setup negotiation is used instead of a Mandatory Track Property so relays can tr
 Absence means uncompressed; any other value is invalid.
 A receiver MUST refuse a compressed track unless FLATE was negotiated.
 The property MAY appear in the mutable list or Immutable Properties, but MUST NOT appear more than once across both.
-The declaration applies even when a subscriber suppresses Track Properties in an answer with `INCLUDE_PROPERTIES=0`.
+The declaration applies even when a subscriber suppresses Track Properties in an answer with `INCLUDE_PROPERTIES=0`; a subscriber SHOULD only suppress Track Properties when it already knows the track's `COMPRESSION` setting.
 
 ## Inflated Size Object Property {#size}
 `INFLATED_SIZE` (property type `0x40B6E`, Object scope) is an integer equal to the payload's uncompressed byte length.
@@ -96,6 +96,7 @@ The object's wire payload length remains the compressed byte length.
 The same rules apply to subgroup streams and FETCH streams.
 
 A receiver MUST validate the declared inflated size against the same resource limits as an uncompressed payload before admitting it, and MUST NOT pre-allocate a buffer solely from that declaration.
+A receiver MAY refuse a compressed payload longer than `n + floor(n / 8) + floor(n / 256) + floor(n / 512) + 13` bytes for a declared inflated size of `n` (zlib's `deflateBound` for any level, window, and memory level, plus the sync flush), so the compressed length needs no limit of its own.
 A relay restates `INFLATED_SIZE` beside forwarded compressed objects and removes a mutable declaration beside inflated objects; a sealed declaration MUST match the inflated length, or the relay MUST refuse forwarding.
 
 
@@ -130,7 +131,7 @@ All three values are even (bare varints) and sit outside the Mandatory Track Pro
 # Appendix A: Changelog
 {:numbered="false"}
 
-## Since draft-lcurley-moq-flate-00 (in progress)
+## moq-flate-01
 {:numbered="false"}
 
 - Negotiated FLATE signaling adds COMPRESSION and INFLATED_SIZE properties to MoQ Transport draft-18 and later; sealed declarations are forwarded unchanged or refused when incompatible.

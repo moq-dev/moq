@@ -1,4 +1,5 @@
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
@@ -74,7 +75,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	/// the socket itself. A server that kept a handle on the accepted connection
 	/// can attach it here and get the kernel's RTT (and, on Linux, delivery rate and byte counts)
 	/// instead of only QMux's own `QX_PING` measurement, and keep the kernel's unsent
-	/// queue to about one congestion window. See `TcpStats` (Linux and macOS).
+	/// queue to about one congestion window. See [`tcp::stats`](crate::tcp::stats).
 	pub fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {
 		self.socket_stats = Some(stats);
 		self
@@ -87,17 +88,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	/// arrived, so its stream and datagram limits are known. Fails when the subprotocol
 	/// names no QMux version, or with [`Error::HandshakeTimeout`] if the parameters never
 	/// arrive.
-	pub async fn connect(self) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	pub async fn connect(self) -> Result<(Session, Driver<Transport<T>>), Error> {
 		self.start(Side::Client).await
 	}
 
 	/// Wrap as a server-side session once it is established, as with
 	/// [`connect`](Self::connect).
-	pub async fn accept(self) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	pub async fn accept(self) -> Result<(Session, Driver<Transport<T>>), Error> {
 		self.start(Side::Server).await
 	}
 
-	async fn start(self, side: Side) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	async fn start(self, side: Side) -> Result<(Session, Driver<Transport<T>>), Error> {
 		let (version, protocol) = alpn::parse(Some(&self.alpn))?;
 		let config = self.session.clone().with_negotiated(version, protocol);
 		// Before any bytes go out, so a bad config never reaches the peer.
@@ -111,9 +112,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		if let Some(stats) = self.socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		transport.start(side, config).await
+		transport.start(side, config, Transport).await
 	}
 }
+
+/// A WebSocket carrying a session over `T`, the transport an accepted or upgraded WebSocket
+/// session's [`Driver`] runs.
+pub struct Transport<T>(WsTransport<WebSocketStream<T>>);
+
+crate::transport::forward!(Transport<T>, AsyncRead + AsyncWrite + Unpin);
+
+/// The WebSocket a [`Client`] dialed, the transport its session's [`Driver`] runs.
+pub struct Dialed(WsTransport<WebSocketStream<MaybeTlsStream<TcpStream>>>);
+
+crate::transport::forward!(Dialed);
 
 /// A QMux client that opens a WebSocket and negotiates an application protocol.
 ///
@@ -186,16 +198,7 @@ impl Client {
 
 	/// Connect to a WebSocket server, negotiating an advertised `(alpn, version)`, and
 	/// return the session once it is established.
-	pub async fn connect(
-		&self,
-		url: &str,
-	) -> Result<
-		(
-			Session,
-			Driver<WsTransport<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>>,
-		),
-		Error,
-	> {
+	pub async fn connect(&self, url: &str) -> Result<(Session, Driver<Dialed>), Error> {
 		use tungstenite::{client::IntoClientRequest, http};
 
 		for (a, _) in &self.protocols {
@@ -266,7 +269,7 @@ impl Client {
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		transport.start(Side::Client, config).await
+		transport.start(Side::Client, config, Dialed).await
 	}
 }
 
@@ -356,7 +359,7 @@ impl Server {
 	pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
 		&self,
 		socket: T,
-	) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	) -> Result<(Session, Driver<Transport<T>>), Error> {
 		use std::sync::{Arc, Mutex};
 		use tungstenite::{handshake::server, http};
 
@@ -447,7 +450,9 @@ impl Server {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		WsTransport::new(ws, Address::Uri).start(Side::Server, config).await
+		WsTransport::new(ws, Address::Uri)
+			.start(Side::Server, config, Transport)
+			.await
 	}
 }
 

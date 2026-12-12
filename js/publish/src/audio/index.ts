@@ -13,6 +13,7 @@ export {
 	type Aac,
 	type AacConfig,
 	type Codec,
+	type Config,
 	Encoder,
 	type EncoderInput,
 	type EncoderOutput,

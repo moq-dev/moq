@@ -61,7 +61,7 @@ export class Decoder<T> {
 	 * Materialize the reconstructed value, or `undefined` before the first snapshot.
 	 *
 	 * The result is the caller's own copy, for the same reason as {@link value}. The state is cloned
-	 * even with a schema, since `z.unknown()` fields and loose-object extras pass references through.
+	 * even with a schema, since a validator may hand back parts of its input by reference.
 	 */
 	decode(): T | undefined {
 		if (this.#current === undefined) return undefined;

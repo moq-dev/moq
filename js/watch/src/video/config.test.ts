@@ -2,9 +2,8 @@ import { expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Effect, Signal } from "@moq/signals";
+import { waitFor } from "../wait-for.test-util.ts";
 import { playbackIdentity } from "./config.ts";
-
-const flush = () => yieldNow();
 
 function config(fields: Record<string, unknown> = {}): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({
@@ -26,7 +25,10 @@ test("metadata changes do not change the playback identity", async () => {
 		effect.get(identity);
 		runs++;
 	});
-	await flush();
+	await waitFor(
+		() => runs >= 1,
+		(value) => value,
+	);
 	expect(runs).toBe(1);
 
 	rendition.set(
@@ -39,11 +41,15 @@ test("metadata changes do not change the playback identity", async () => {
 			jitter: 33,
 		}),
 	);
-	await flush();
+	// Metadata alone should leave the playback identity unchanged.
+	await yieldNow();
 	expect(runs).toBe(1);
 
 	rendition.set(config({ codec: "avc1.640028" }));
-	await flush();
+	await waitFor(
+		() => runs >= 2,
+		(value) => value,
+	);
 	expect(runs).toBe(2);
 
 	root.close();

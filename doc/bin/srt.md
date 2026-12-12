@@ -51,3 +51,10 @@ less than that flag's 1 s default: the send-ahead that fills a receiver's
 buffers comes out of the delay. A frame arriving later than that is dropped. A `--connect` URL needs a
 `streamid` query or a path; a listener bridges one `--broadcast` and ignores
 the stream id it is offered. The library is [`moq-srt`](https://docs.rs/moq-srt).
+
+An ingest's clock starts at the time the sender sent its first frame, which
+SRT reports with each payload, rather than when the frame leaves the receive
+buffer. So the catalog's `sync.clock`, and the HLS `PROGRAM-DATE-TIME` derived
+from it, sit earlier by the receive latency than an arrival-time clock would.
+This holds for every program under `--program all` too. Frame timestamps are
+unchanged.

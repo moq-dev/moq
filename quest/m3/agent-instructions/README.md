@@ -4,7 +4,7 @@
 
 Replace unstructured agent-facing prose and recurring ablation failure modes in `moq` with executable lints, path-scoped context (`CLAUDE.md` `@AGENTS.md`, scoped `verify-*` skills, `.ignore`), and a lean domain-only `AGENTS.md` hierarchy (superseding `slim-agent-instructions.md`), while coordinating upstream `kixel-ai/quest` context slimming via [kixel-ai/quest#1390](https://github.com/kixel-ai/quest/issues/1390).
 
-Non-goals: writing quests or PRs inside `kixel-ai/quest`, deleting user-facing `doc/` site pages or active 0.22 release-cut ledgers (`BREAKING.md`, `migrate-0.22/`), or weakening any existing CI gate.
+Non-goals: writing quests or PRs inside `kixel-ai/quest`, deleting user-facing `doc/` site pages or the active 0.22 release-cut ledger (`BREAKING.md`), or weakening any existing CI gate.
 
 ## Plan
 

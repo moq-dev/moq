@@ -12,11 +12,7 @@ use moq_relay::sim::{self, Net};
 use moq_relay::{auth, cluster, shutdown};
 
 use crate::memory;
-
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::{next_update, timed};
 
 /// Long enough that only a hang reaches it; simulated time skips straight there.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -306,32 +302,4 @@ fn unknown_publisher_does_not_flap_across_a_lite_cluster_triangle() {
 #[test]
 fn unknown_publisher_does_not_flap_across_an_ietf_cluster_triangle() {
 	memory::run(|| assert_unknown_publisher_stays_announced(Some("moq-transport-22".parse().unwrap())));
-}
-
-/// Same drill over Lite04 inter-relay sessions, which have no restart support.
-/// Pre-fix, `run_announce` only retained the broadcast consumer (whose
-/// ExclusionGuard is the exposure registration) when restarts were supported,
-/// so on Lite04 the guard released right after the Active was written and a
-/// reflected UNKNOWN route could still replace the incumbent.
-#[test]
-fn unknown_publisher_does_not_flap_across_a_lite04_cluster_triangle() {
-	memory::run(|| assert_unknown_publisher_stays_announced(Some("moq-lite-04".parse().unwrap())));
-}
-
-/// The next route and whether it is active.
-async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
-	match announced.next().await? {
-		moq_net::origin::RouteEvent {
-			kind:
-				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
-			announce: route,
-			..
-		} => Some((route, true)),
-		moq_net::origin::RouteEvent {
-			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
-			announce: route,
-			..
-		} => Some((route, false)),
-		other => panic!("unexpected route event {other:?}"),
-	}
 }

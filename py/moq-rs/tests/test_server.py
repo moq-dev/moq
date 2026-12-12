@@ -68,6 +68,7 @@ async def test_server_client_roundtrip():
                 tls=moq.ClientTls(insecure=True),
                 bind="127.0.0.1:0",
                 versions=["moq-lite-07"],
+                implementation="test-app/1.0",
             ) as client:
                 async for announcement in routes(client.announced()):
                     assert announcement.prefix == "hello"
@@ -90,8 +91,9 @@ async def test_server_client_roundtrip():
 
                     break
 
-            # The wrapper names itself ahead of moq-ffi, so a server can tell bindings apart.
-            assert implementations[0].startswith("moq-py/")
+            # The caller's tokens, then the wrapper's ahead of moq-ffi's, so a server can tell
+            # applications and bindings apart.
+            assert implementations[0].startswith("test-app/1.0 moq-py/")
         finally:
             accept_task.cancel()
             try:
@@ -221,6 +223,10 @@ async def test_viewers_watch_update_and_target():
                     assert (viewer.rate() or 0) <= 500_000
                     viewers.set_target(0)
                     viewers.set_target(None)
+                    viewer.cancel()
+                    assert viewer.rate() is None
+                    with pytest.raises(moq.Error.Cancelled):
+                        viewer.update(1)
                     # Past what a PROBE target carries: refused.
                     with pytest.raises(moq.Error.OutOfRange):
                         viewers.watch(2**53)

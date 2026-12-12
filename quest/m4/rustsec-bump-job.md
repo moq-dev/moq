@@ -16,10 +16,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Dependabot hakari regen](/quest/m3/ci/dependabot-hakari-regen.md) - lockfile + hakari + Cargo.nix regeneration for automated Cargo PRs
-
 ## Closes
 
 - [#10321](https://github.com/moq-dev/moq/issues/10321)

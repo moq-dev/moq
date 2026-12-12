@@ -4,10 +4,10 @@ import { Time } from "@moq/net";
 export type { BufferedRange, BufferedRanges, Frame } from "./types.ts";
 
 import { Duration } from "@moq/clock";
+import * as Aac from "../catalog/aac.ts";
+import { Hex } from "../catalog/hex.ts";
 import type { AudioConfig, VideoConfig } from "../catalog/index.ts";
-import * as Aac from "../util/aac.ts";
-import * as Hex from "../util/hex.ts";
-import * as Opus from "../util/opus.ts";
+import * as Opus from "../catalog/opus.ts";
 import type { Format as ContainerFormat } from "./format.ts";
 import type { Frame } from "./types.ts";
 
@@ -149,13 +149,8 @@ function micros(timestamp: Duration): number {
  * {@link Producer.finish} returns it, mirroring the Rust `container::Finished`; the producer itself
  * still refuses a frame after the finish.
  */
-export interface Finished {
-	/**
-	 * Mirrors the Rust `container::Finished::abort`, and like it changes nothing a reader sees: every
-	 * group finished, so readers still draining get the rest of the track and its clean end, not `err`.
-	 */
-	abort(err: Error): void;
-}
+// biome-ignore lint/suspicious/noEmptyInterface: nothing is left to call once the track is released.
+export interface Finished {}
 
 /** Writes legacy-container frames into a MoQ track, starting a new group on each keyframe. */
 export class Producer {
@@ -428,14 +423,13 @@ export class Producer {
 	}
 
 	/**
-	 * Abort the current group, and the track with `err`, which readers see in place of a clean end. A
+	 * Give up the current group and release the track unfinished, so readers see it end short. A
 	 * no-op after {@link finish}: the track is already complete.
 	 */
 	// fallow-ignore-next-line unused-class-member
-	abort(err: Error) {
-		// The track's abort ends the open group with `err` first, so its readers see the cause.
-		this.#track.abort(err);
+	close() {
 		this.#group?.abort();
 		this.#group = undefined;
+		this.#track.close();
 	}
 }

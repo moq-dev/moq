@@ -4,29 +4,43 @@
  * @module
  */
 
-import type { Duration } from "@moq/clock";
 import type * as Moq from "@moq/net";
-import { Effect, type Getter, type GetterInit, getter, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import * as Watch from "@moq/watch";
 import { consume, type Preview, type UserInput } from "./metadata.ts";
 import { KIND, type Kind } from "./path.ts";
 
+/** Signals a member reads. */
+export type MemberInput = {
+	/** Read-side origin that supplies the broadcast, normally a connection's `origin`. */
+	origin: Getter<Moq.Origin.Reader | undefined>;
+	/** Where the player claims a viewer target, normally the connection's `viewers`; absent claims nothing. */
+	viewers: Getter<Pick<Moq.Bandwidth.Viewers, "watch"> | undefined>;
+};
+
 /** Constructor options for {@link Member}. */
-export interface MemberProps {
+export type MemberProps = Inputs<MemberInput> & {
 	/** `camera` or `screen`. */
 	kind: Kind;
-	/** Broadcast path relative to the connection root. */
+	/** Broadcast path relative to the origin. */
 	path: Moq.Path.Valid;
-	/** Reconnecting connection whose origin supplies the broadcast. */
-	connection: Moq.Connection;
-}
+};
+
+/** Signals a member derives. */
+export type MemberOutput = {
+	/** Published presence fields. */
+	preview: Getter<Preview>;
+};
 
 /** One watched broadcast (camera or screen) for a remote participant. */
 export class Member {
 	/** `camera` or `screen`. */
 	readonly kind: Kind;
-	/** Broadcast path relative to the connection root. */
+	/** Broadcast path relative to the origin. */
 	readonly path: Moq.Path.Valid;
+
+	/** The wired inputs, read-only. */
+	readonly in: Readonlys<MemberInput>;
 
 	/** Canvas to paint into; assign from the app. */
 	readonly canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
@@ -35,44 +49,41 @@ export class Member {
 	/** Playback volume, 0..1. */
 	readonly volume = new Signal(0.5);
 
-	/** The painted video's media timestamp and the video received so far. */
-	readonly video: Readonlys<{
-		timestamp: Getter<Duration | undefined>;
-		stats: Getter<Watch.Video.Stats | undefined>;
-	}>;
-	/** The playing audio's media timestamp and the audio received so far. */
-	readonly audio: Readonlys<{
-		timestamp: Getter<Duration | undefined>;
-		stats: Getter<Watch.Audio.Stats | undefined>;
-	}>;
+	/**
+	 * The playback pipeline, e.g. `player.renderer.out.timestamp` for the painted video's media
+	 * timestamp or `player.audio.out.stats` for the audio received so far.
+	 */
+	readonly player: Watch.Player;
 
 	/** Published participant identity and display fields. */
 	readonly user: Readonlys<UserInput>;
-	/** Published presence fields. */
-	readonly preview: Getter<Preview>;
 
-	#metadata: ReturnType<typeof consume>;
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<MemberOutput>;
+
 	#signals = new Effect();
 
 	constructor(props: MemberProps) {
 		this.kind = props.kind;
 		this.path = props.path;
+		this.in = {
+			origin: getter(props.origin),
+			viewers: getter(props.viewers),
+		};
 
-		const player = new Watch.Player({
-			origin: props.connection.origin,
+		this.player = new Watch.Player({
+			origin: this.in.origin,
 			name: props.path,
 			video: { canvas: this.canvas },
 			audio: { muted: this.muted, volume: this.volume },
-			viewer: { viewers: props.connection.viewers },
+			viewer: { viewers: this.in.viewers },
 		});
-		this.#signals.cleanup(() => player.close());
-		this.video = { timestamp: player.renderer.out.timestamp, stats: player.video.out.stats };
-		this.audio = { timestamp: player.audio.out.timestamp, stats: player.audio.out.stats };
+		this.#signals.cleanup(() => this.player.close());
 
-		this.#metadata = consume(player.broadcast);
-		this.user = this.#metadata.user;
-		this.preview = this.#metadata.preview;
-		this.#signals.cleanup(() => this.#metadata.close());
+		const metadata = consume(this.player.broadcast);
+		this.#signals.cleanup(() => metadata.close());
+		this.user = metadata.user;
+		this.out = { preview: metadata.preview };
 	}
 
 	/** Release this participant's subscriptions and media resources. */
@@ -81,17 +92,29 @@ export class Member {
 	}
 }
 
+/** Signals a remote reads. */
+export type RemoteInput = MemberInput & {
+	/** The live camera broadcast's path, watched while set. */
+	camera: Getter<Moq.Path.Valid | undefined>;
+	/** The live screen broadcast's path, watched while set. */
+	screen: Getter<Moq.Path.Valid | undefined>;
+};
+
 /** Constructor options for {@link Remote}. */
-export interface RemoteProps {
+export type RemoteProps = Inputs<RemoteInput> & {
 	/** Participant identity. */
 	identity: Moq.Path.Valid;
-	/** Reconnecting connection whose origin supplies this participant's broadcasts. */
-	connection: Moq.Connection;
-	/** The live camera broadcast's path, watched while set. */
-	camera?: GetterInit<Moq.Path.Valid | undefined>;
-	/** The live screen broadcast's path, watched while set. */
-	screen?: GetterInit<Moq.Path.Valid | undefined>;
-}
+};
+
+/** Signals a remote derives. */
+export type RemoteOutput = {
+	/** The live camera member, if announced. */
+	camera: Getter<Member | undefined>;
+	/** The live screen member, if announced. */
+	screen: Getter<Member | undefined>;
+	/** Published presence fields. */
+	preview: Getter<Preview>;
+};
 
 /**
  * Groups one identity's `camera` and `screen` broadcasts.
@@ -103,62 +126,65 @@ export class Remote {
 	/** Participant identity. */
 	readonly identity: Moq.Path.Valid;
 
-	readonly #camera = new Signal<Member | undefined>(undefined);
-	readonly #screen = new Signal<Member | undefined>(undefined);
+	/** The wired inputs, read-only. */
+	readonly in: Readonlys<RemoteInput>;
+
+	readonly #out = {
+		camera: new Signal<Member | undefined>(undefined),
+		screen: new Signal<Member | undefined>(undefined),
+		preview: new Signal<Preview>({}),
+	};
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<RemoteOutput> = this.#out;
+
 	readonly #user = {
 		id: new Signal<string | undefined>(undefined),
 		name: new Signal<string | undefined>(undefined),
 		avatar: new Signal<string | undefined>(undefined),
 		color: new Signal<string | undefined>(undefined),
 	};
-	readonly #preview = new Signal<Preview>({});
-
-	/** The live camera member, if announced. */
-	readonly camera: Getter<Member | undefined>;
-	/** The live screen member, if announced. */
-	readonly screen: Getter<Member | undefined>;
 	/** Published participant identity and display fields. */
-	readonly user: Readonlys<UserInput>;
-	/** Published presence fields. */
-	readonly preview: Getter<Preview>;
+	readonly user: Readonlys<UserInput> = readonlys(this.#user);
 
 	#signals = new Effect();
 
 	constructor(props: RemoteProps) {
 		this.identity = props.identity;
-		this.camera = this.#camera;
-		this.screen = this.#screen;
-		this.user = readonlys(this.#user);
-		this.preview = this.#preview;
+		this.in = {
+			origin: getter(props.origin),
+			viewers: getter(props.viewers),
+			camera: getter(props.camera),
+			screen: getter(props.screen),
+		};
 
 		for (const [kind, path, slot] of [
-			[KIND.camera, getter(props.camera), this.#camera],
-			[KIND.screen, getter(props.screen), this.#screen],
+			[KIND.camera, this.in.camera, this.#out.camera],
+			[KIND.screen, this.in.screen, this.#out.screen],
 		] as const) {
 			this.#signals.run((effect) => {
 				const current = effect.get(path);
 				if (current === undefined) return;
-				const member = new Member({ kind, path: current, connection: props.connection });
+				const member = new Member({ kind, path: current, origin: this.in.origin, viewers: this.in.viewers });
 				effect.cleanup(() => member.close());
 				effect.set(slot, member, undefined);
 			});
 		}
 
 		this.#signals.run((effect) => {
-			const member = effect.get(this.#camera) ?? effect.get(this.#screen);
+			const member = effect.get(this.#out.camera) ?? effect.get(this.#out.screen);
 			if (!member) {
 				this.#user.id.set(undefined);
 				this.#user.name.set(undefined);
 				this.#user.avatar.set(undefined);
 				this.#user.color.set(undefined);
-				this.#preview.set({});
+				this.#out.preview.set({});
 				return;
 			}
 			this.#user.id.set(effect.get(member.user.id));
 			this.#user.name.set(effect.get(member.user.name));
 			this.#user.avatar.set(effect.get(member.user.avatar));
 			this.#user.color.set(effect.get(member.user.color));
-			this.#preview.set(effect.get(member.preview));
+			this.#out.preview.set(effect.get(member.out.preview));
 		});
 	}
 

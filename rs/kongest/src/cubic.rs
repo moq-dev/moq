@@ -1,7 +1,7 @@
 use std::cmp;
 use std::sync::Arc;
 
-use super::{Ack, BASE_DATAGRAM_SIZE, Ce, Controller, Factory, Init, Loss, Packet, Sent};
+use super::{Ack, BASE_DATAGRAM_SIZE, Ce, Controller, Delivery, Factory, Init, Loss, Packet, Sent};
 use crate::pacer::{Pacer, Rate};
 use crate::{Duration, Instant};
 
@@ -237,19 +237,18 @@ impl Cubic {
 }
 
 impl Controller for Cubic {
-    fn on_sent(&mut self, sent: Sent) -> Packet {
+    fn on_sent(&mut self, sent: Sent, _packet: &mut Packet) {
         self.pacer.on_transmit(sent.bytes);
-        Packet::default()
     }
 
-    fn on_ack(&mut self, ack: Ack<'_>) {
+    fn on_ack(&mut self, ack: Ack<'_>, _delivery: &mut Delivery) {
         self.rtt = ack.rtt;
         for acked in ack.packets {
             self.on_acked(ack.now, acked.sent, acked.bytes.into(), ack.app_limited);
         }
     }
 
-    fn on_loss(&mut self, loss: Loss<'_>) {
+    fn on_loss(&mut self, loss: Loss<'_>, _delivery: &Delivery) {
         if let Some(newest) = loss.packets.last() {
             self.on_congestion(loss.now, newest.sent, loss.persistent, false);
         }
@@ -270,6 +269,11 @@ impl Controller for Cubic {
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.current_mtu = new_mtu as u64;
         self.state.window = self.state.window.max(self.minimum_window());
+    }
+
+    /// Slow start until a congestion event sets ssthresh, and again after an undo restores it
+    fn in_startup(&self) -> bool {
+        self.state.ssthresh == u64::MAX
     }
 
     fn window(&self) -> u64 {

@@ -10,7 +10,7 @@ use super::{Error as ConnectionError, StreamsState, paths::PathData, send, space
 #[cfg(any(test, feature = "fuzz"))]
 use crate::frame::FrameStruct;
 use crate::{
-	TransportError,
+	MAX_CID_SIZE,
 	cid_queue::CidQueue,
 	frame::{Datagram, OutgoingDatagram},
 	transport,
@@ -22,9 +22,10 @@ pub struct Datagrams<'a> {
 	pub(super) config: &'a transport::Config,
 	pub(super) streams: &'a mut StreamsState,
 	pub(super) incoming: &'a mut DatagramState,
-	// What [`Self::max_size`] reads, only when asked
+	// What [`Self::max_size`] reads, only when asked: the path carrying data, and its peer's
+	// connection IDs once it has one
 	pub(super) path: &'a PathData,
-	pub(super) rem_cids: &'a CidQueue,
+	pub(super) rem_cids: Option<&'a CidQueue>,
 	pub(super) data: &'a PacketSpace,
 	pub(super) peer_params: &'a TransportParameters,
 }
@@ -92,7 +93,9 @@ impl Datagrams<'_> {
 		// We use the conservative overhead bound for any packet number, reducing the budget by at
 		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
 		// datagrams to suffer avoidable packet loss.
-		let overhead = self.data.overhead_1rtt(self.rem_cids, None);
+		// A path the peer issued no connection ID for yet counts the longest it could
+		let cid_len = self.rem_cids.map_or(MAX_CID_SIZE, |cids| cids.active().len());
+		let overhead = self.data.overhead_1rtt(cid_len, 4);
 		let max_size = Datagram::max_payload((self.path.current_mtu() as usize - overhead) as u64)?;
 		let limit = Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
 		Some(limit.min(max_size) as usize)
@@ -167,34 +170,42 @@ pub(super) struct DatagramState {
 }
 
 impl DatagramState {
-	pub(super) fn received(&mut self, datagram: Datagram, window: &Option<usize>) -> Result<bool, TransportError> {
-		let window = match window {
-			None => {
-				return Err(TransportError::PROTOCOL_VIOLATION("unexpected DATAGRAM frame"));
-			}
-			Some(x) => *x,
-		};
-
-		let size_with_overhead = datagram.data.len() + size_of::<Datagram>();
+	/// Queue the payload `data` of a DATAGRAM frame within `window` bytes, dropping the oldest
+	/// queued to make room, returning whether the queue was empty
+	///
+	/// One body out of line, which both routes call with the payload in registers: inlined into
+	/// each, the copy and queue push inside it would get a second caller and move out of line.
+	#[inline(never)]
+	pub(super) fn received(&mut self, data: &[u8], window: usize) -> bool {
+		let size_with_overhead = data.len() + size_of::<Datagram>();
 
 		if size_with_overhead > window {
 			// A valid frame can still exceed the local memory budget because of queue metadata.
 			debug!("dropping datagram exceeding receive memory budget");
-			return Ok(false);
+			return false;
 		}
 
 		let was_empty = self.incoming.is_empty();
-		while self.incoming.memory_used() + size_with_overhead > window {
-			debug!("dropping stale datagram");
-			self.recv();
+		if self.incoming.memory_used() + size_with_overhead > window {
+			self.evict_stale(size_with_overhead, window);
 		}
 
 		// The window charges only the payload, but a slice keeps its whole receive buffer alive,
 		// so a peer sending tiny datagrams would otherwise hold a buffer for each.
 		self.incoming.push_back(Datagram {
-			data: Bytes::copy_from_slice(&datagram.data),
+			data: Bytes::copy_from_slice(data),
 		});
-		Ok(was_empty)
+		was_empty
+	}
+
+	/// Drop the oldest queued datagrams until `size_with_overhead` more bytes fit in `window`
+	#[cold]
+	#[inline(never)]
+	fn evict_stale(&mut self, size_with_overhead: usize, window: usize) {
+		while self.incoming.memory_used() + size_with_overhead > window {
+			debug!("dropping stale datagram");
+			self.recv();
+		}
 	}
 
 	pub(super) fn recv(&mut self) -> Option<Bytes> {
@@ -242,7 +253,7 @@ mod tests {
 		let window = 100;
 		loop {
 			let initial_count = state.incoming.queue.len();
-			state.received(datagram.clone(), &Some(window)).unwrap();
+			state.received(&datagram.data, window);
 			assert!(state.incoming.queue.len() * size_of::<Datagram>() <= window);
 			if state.incoming.queue.len() == initial_count {
 				// Datagrams are getting dropped
@@ -261,7 +272,7 @@ mod tests {
 		let batches: Vec<Bytes> = (0..WINDOW).map(|_| Bytes::from(vec![7u8; 4096])).collect();
 		for batch in &batches {
 			let datagram = Datagram { data: batch.slice(..1) };
-			state.received(datagram, &Some(WINDOW)).unwrap();
+			state.received(&datagram.data, WINDOW);
 		}
 		assert!(
 			batches.into_iter().all(|batch| batch.is_unique()),

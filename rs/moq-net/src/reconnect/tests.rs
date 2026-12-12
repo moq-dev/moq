@@ -73,9 +73,10 @@ async fn handshake() -> (Session, Session) {
 /// With `withhold`, the server answers the client's tokens itself and never does, returning
 /// the queue that keeps them unanswered while it is held.
 async fn handshake_with(version: crate::Version, withhold: bool) -> (Session, Session, Option<auth::Requests>) {
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let dial = crate::Client::new().with_versions(version.into());
 	let serve = crate::Server::new().with_versions(version.into());
@@ -805,6 +806,80 @@ async fn a_first_settled_answer_fails_fast() {
 	assert!(matches!(next(&mut machine).await, Action::Done(Err(TestError::Dial))));
 }
 
+/// A dial the peer refuses before any session answers the connection credential it carried,
+/// and settles the walk at that address. The next dial presents the credential again, which
+/// reads as unanswered until its peer answers.
+#[kio::test]
+async fn a_refused_dial_answers_its_connection_credential() {
+	let targets = vec![url("tcp://a:1/"), url("tcp://b:1/")];
+	let tokens = auth::Tokens::new(vec!["primary".parse().unwrap(), "extra".parse().unwrap()]);
+	let mut machine = established(
+		Reconnect::new(config(INITIAL, None), targets.clone(), kio::clock::now())
+			.unwrap()
+			.with_tokens(tokens.clone()),
+	);
+	let refused = || Error::Session(crate::SessionError::Unauthorized);
+	let primary = tokens.watch(&"primary".parse().unwrap());
+
+	let Action::Dial(dial) = next(&mut machine).await else {
+		panic!("expected a dial")
+	};
+	assert_eq!(dial.target, targets[0]);
+	machine.refused(kio::clock::now(), TestError::Dial, refused());
+	let status = primary.peek();
+	assert!(
+		matches!(
+			status.verdict,
+			Some(Err(Error::Session(crate::SessionError::Unauthorized)))
+		),
+		"{status:?}"
+	);
+	assert_eq!(status.grant, None);
+	assert!(
+		tokens.watch(&"extra".parse().unwrap()).peek().verdict.is_none(),
+		"a token the dial never carried was answered"
+	);
+	assert!(
+		matches!(next(&mut machine).await, Action::Retrying(_)),
+		"the walk went on"
+	);
+
+	let Action::Dial(dial) = next(&mut machine).await else {
+		panic!("expected a dial")
+	};
+	assert_eq!(
+		dial.target, targets[0],
+		"the refusal settled the walk at the first address"
+	);
+	assert!(primary.peek().verdict.is_none(), "the new dial kept the old refusal");
+}
+
+/// Before any session, a refused dial ends the policy at once, and the tokens' answer is the
+/// refusal.
+#[kio::test]
+async fn a_first_refused_dial_answers_the_tokens() {
+	let peer = url("tcp://peer:1/");
+	let tokens = auth::Tokens::new(vec!["old".parse().unwrap()]);
+	let mut machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now())
+		.unwrap()
+		.with_tokens(tokens.clone());
+
+	let Action::Dial(_) = next(&mut machine).await else {
+		panic!("expected a dial")
+	};
+	machine.refused(
+		kio::clock::now(),
+		TestError::Dial,
+		Error::Session(crate::SessionError::Unauthorized),
+	);
+	assert!(matches!(next(&mut machine).await, Action::Done(Err(TestError::Dial))));
+	let answer = tokens.answered().await;
+	assert!(
+		matches!(answer, Err(Error::Session(crate::SessionError::Unauthorized))),
+		"{answer:?}"
+	);
+}
+
 /// Ending the tokens' handle ends the policy at its next walk, rather than redialing
 /// sessions the handle refuses.
 #[kio::test]
@@ -820,11 +895,14 @@ async fn an_ended_auth_handle_ends_the_policy() {
 		!run.accepts.is_empty()
 	})
 	.await;
-	tokens.handle().abort(Error::App(9));
+	tokens.handle().abort(Error::Stream(crate::StreamError::App(9)));
 	run.servers.clear();
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(
-		matches!(ended, Some(Err(TestError::Net(Error::App(9))))),
+		matches!(
+			ended,
+			Some(Err(TestError::Net(Error::Stream(crate::StreamError::App(9)))))
+		),
 		"the policy kept redialing on an ended auth handle"
 	);
 	assert_eq!(run.accepts.len(), 1);
@@ -1159,7 +1237,9 @@ async fn a_handoff_restart_redials_once_until_the_session_closes() {
 	assert_eq!(settle(&mut machine).await, ["retired"], "the policy left the session");
 	assert_eq!(run.dials.len(), 2, "redialed the draining process again");
 
-	run.servers.remove(1).abort(Error::GoawayTimeout);
+	run.servers
+		.remove(1)
+		.abort(Error::Session(crate::SessionError::GoawayTimeout));
 	run.events.clear();
 	drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |run| {
 		run.accepts.len() == 3
@@ -1351,9 +1431,10 @@ async fn busy_handshake() -> (Session, Session, Vec<Box<dyn std::any::Any>>) {
 	broadcast.announce().unwrap();
 	let subscriber = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
 
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version().alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version().alpn().to_string());
+		config
 	});
 	let dial = crate::Client::new()
 		.with_versions(version().into())
@@ -1924,4 +2005,65 @@ async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 		failures[1].as_deref(),
 		Some(Failure::Timeout(TIMEOUT).to_string().as_str())
 	);
+}
+
+/// A dial a signer answered presents its proof once, in SETUP: its moq-transport requests
+/// carry no token, so a decider admitting a proof once never sees it again, and a token change
+/// brings none, nor does a `jwt` its URL holds. A held token rides them instead.
+#[kio::test]
+async fn a_signed_dial_carries_no_token_on_its_requests() {
+	let version: crate::Version = "moq-transport-18".parse().unwrap();
+	for (signed, peer) in [
+		(true, "tcp://peer:1/"),
+		(true, "tcp://peer:1/?jwt=url"),
+		(false, "tcp://peer:1/"),
+	] {
+		let mut machine = Reconnect::new(config(INITIAL, None), vec![url(peer)], kio::clock::now()).unwrap();
+		machine = match signed {
+			true => {
+				let dials = Dials::new();
+				answer(&dials, |_| Reply::Sign);
+				machine.with_dials(dials)
+			}
+			false => machine.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()])),
+		};
+		let tokens = machine.tokens.clone().expect("tokens");
+		let Action::Dial(attempt) = next(&mut machine).await else {
+			panic!("signed={signed}: no dial");
+		};
+		let dial = attempt.client(&crate::Client::new().with_versions(version.into()));
+		let (client, server) = crate::transport::memory::pair({
+			let mut config = crate::transport::memory::Config::default();
+			config.protocol = Some(version.alpn().to_string());
+			config
+		});
+		let serve = crate::Server::new().with_versions(version.into());
+		let (session, _server) = futures::join!(
+			async {
+				let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+				drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+				session
+			},
+			async {
+				let handshake = serve.handshake(kio::clock::now(), server).await.unwrap();
+				let (session, driver) = handshake.ok().await.unwrap();
+				drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+				session
+			},
+		);
+		let carried = |session: &Session| session.link().carried(&mut 0).map(|token| token.value);
+		match signed {
+			true => assert_eq!(carried(&session), None, "{peer}: a signed dial carries a token"),
+			false => assert_eq!(carried(&session), Some(b"held".to_vec())),
+		}
+		tokens.set(vec!["changed".parse().unwrap()]);
+		match signed {
+			true => assert_eq!(
+				carried(&session),
+				None,
+				"a token change reached a signed dial's requests"
+			),
+			false => assert_eq!(carried(&session), Some(b"changed".to_vec())),
+		}
+	}
 }

@@ -81,7 +81,7 @@ use std::{collections::VecDeque, num::NonZeroU16, sync::Arc, time::Duration};
 use kio::clock::Instant;
 
 use crate::{
-    Ack, Ce, Controller, Factory, Init, Loss, Metrics, Packet, Sent,
+    Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, Sent,
     pacer::{self, Pacer, Rate},
 };
 use api::{
@@ -346,7 +346,7 @@ impl Gcc {
 }
 
 impl Controller for Gcc {
-    fn on_sent(&mut self, sent: Sent) -> Packet {
+    fn on_sent(&mut self, sent: Sent, packet: &mut Packet) {
         self.process(sent.now);
         let now = timestamp(sent.now);
         self.in_flight = sent.in_flight;
@@ -386,13 +386,10 @@ impl Controller for Gcc {
             data_in_flight: size(sent.in_flight),
         });
         self.apply(update);
-        Packet {
-            probe_cluster,
-            ..Default::default()
-        }
+        packet.probe_cluster = probe_cluster;
     }
 
-    fn on_ack(&mut self, ack: Ack<'_>) {
+    fn on_ack(&mut self, ack: Ack<'_>, _delivery: &mut Delivery) {
         self.process(ack.now);
         self.in_flight = ack.in_flight;
         if !self.available {
@@ -417,7 +414,7 @@ impl Controller for Gcc {
         self.feed(ack.now, ack.in_flight);
     }
 
-    fn on_loss(&mut self, loss: Loss<'_>) {
+    fn on_loss(&mut self, loss: Loss<'_>, _delivery: &Delivery) {
         self.process(loss.now);
         self.in_flight = loss.in_flight;
         for packet in loss.packets {
@@ -443,7 +440,7 @@ impl Controller for Gcc {
         self.mtu = new_mtu;
     }
 
-    fn on_app_limited(&mut self, in_flight: u64) {
+    fn on_app_limited(&mut self, in_flight: u64, _delivery: &mut Delivery) {
         self.in_flight = in_flight;
         self.prober.on_app_limited();
     }
@@ -503,8 +500,9 @@ impl Controller for Gcc {
         true
     }
 
-    fn on_probe_target(&mut self, bytes_per_second: u64) {
-        self.probe_target = Some(bytes_per_second);
+    fn on_probe_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {
+        // No target allocates nothing, so GoogCC stops probing toward one
+        self.probe_target = Some(bytes_per_second.map_or(0, std::num::NonZeroU64::get));
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {

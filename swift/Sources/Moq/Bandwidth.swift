@@ -57,6 +57,13 @@ public final class Reservation: Sendable {
     public func update(maxBps: UInt64) {
         ffi.update(maxBps: maxBps)
     }
+
+    /// Let go of the claim here, not when the handle is: one from `Allocator.reserve` returns its
+    /// slice to the other reservations, while a producer's own claim stays the producer's and only
+    /// this view of it ends. Afterward `rate()` is `nil`. Terminal.
+    public func cancel() {
+        ffi.cancel()
+    }
 }
 
 /// Divides one connection's receive estimate among the broadcasts watched over it.
@@ -105,9 +112,16 @@ public final class Viewer: Sendable {
     }
 
     /// Change the ceiling, keeping the same claim. Throws `MoqError.OutOfRange`, keeping
-    /// the previous ceiling, when the ceilings would sum above `2^53 - 1`.
+    /// the previous ceiling, when the ceilings would sum above `2^53 - 1`, and
+    /// `MoqError.Cancelled` after `cancel()`.
     public func update(maxBps: UInt64) throws {
         try ffi.update(maxBps: maxBps)
+    }
+
+    /// Stop watching the broadcast here, not when the handle is, returning its slice of the
+    /// receive estimate to the other viewers. Afterward `rate()` is `nil`. Terminal.
+    public func cancel() {
+        ffi.cancel()
     }
 }
 

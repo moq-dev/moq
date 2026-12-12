@@ -253,6 +253,11 @@ export class Parameters {
 		this.#repeated.set(id, values);
 	}
 
+	/** Every AUTHORIZATION TOKEN the decoded block carried. */
+	get tokens(): readonly Token[] {
+		return this.#tokens;
+	}
+
 	/**
 	 * Whether the message carried a Range Filter. We advertise no MAX_FILTER_RANGES, so a
 	 * request with one is refused rather than served unfiltered.
@@ -446,6 +451,9 @@ export class Parameters {
 					await w.write(value);
 					break;
 				}
+				case "namespace":
+					// Decoded into `namespacePrefix`, never sent; a raw entry would go out without a value.
+					throw new Error(`cannot encode namespace message parameter: ${key.toString()}`);
 			}
 		}
 	}

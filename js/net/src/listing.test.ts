@@ -43,7 +43,7 @@ class Events {
 					if (!event) return "end";
 					if (event.kind === "synced") return "synced";
 					const sign = { added: "+", removed: "-", finished: "~" }[event.kind];
-					return `${sign}${event.datagrams ? "d:" : ""}${event.name}`;
+					return `${sign}${event.type === "datagrams" ? "d:" : ""}${event.name}`;
 				},
 				(err: unknown) => `error: ${err instanceof StreamError ? err.code : String(err)}`,
 			);
@@ -86,14 +86,14 @@ test("a datagram track is listed until it ends", async () => {
 	const broadcast = new BroadcastProducer();
 	const early = defined(broadcast.createDatagrams("early", { priority: 4 }));
 	const event = await broadcast.consume().tracks().next();
-	expect(event).toMatchObject({ kind: "added", name: "early", datagrams: true, info: { priority: 4 } });
+	expect(event).toMatchObject({ kind: "added", name: "early", type: "datagrams", info: { priority: 4 } });
 
 	const tracks = list(broadcast);
 	expect(await tracks.drain()).toEqual(["+d:early", "synced"]);
 	const late = defined(broadcast.createDatagrams("late"));
 	expect(await tracks.drain()).toEqual(["+d:late"]);
 	early.finish();
-	late.abort(new Error("aborted"));
+	late.close();
 	expect(await tracks.drain()).toEqual(["~d:early", "-d:late"]);
 
 	// A name ended is free for a new track, listed afresh.
@@ -113,13 +113,13 @@ test("the two kinds of a name are listed apart", async () => {
 	expect(await tracks.drain()).toEqual(["~d:a"]);
 
 	const lister = wireOf(broadcast).lister();
-	lister.add("b", { info: INFO });
-	lister.add("b", { datagrams: true, info: { priority: 0, timescale: null } });
-	expect(() => lister.add("b", { datagrams: true, info: { priority: 0, timescale: null } })).toThrow("duplicate");
+	lister.add("b", { type: "track", info: INFO });
+	lister.add("b", { type: "datagrams", info: { priority: 0, timescale: null } });
+	expect(() => lister.add("b", { type: "datagrams", info: { priority: 0, timescale: null } })).toThrow("duplicate");
 	lister.synced();
 	expect(await tracks.drain()).toEqual(["+b", "+d:b"]);
-	lister.finish("b", true);
-	expect(() => lister.remove("b", true)).toThrow("not listed");
+	lister.finish("b", "datagrams");
+	expect(() => lister.remove("b", "datagrams")).toThrow("not listed");
 	lister.remove("b");
 	expect(await tracks.drain()).toEqual(["~d:b", "-b"]);
 });
@@ -144,7 +144,7 @@ test("a track leaving the table is removed", async () => {
 	const tracks = list(broadcast);
 	expect(await tracks.drain()).toEqual(["+a", "+b", "synced"]);
 	broadcast.removeTrack("a");
-	b.abort(new Error("aborted"));
+	b.close();
 	expect(await tracks.drain()).toEqual(["-a", "-b"]);
 });
 
@@ -163,8 +163,8 @@ test("a lister finishes or removes a track", async () => {
 	const broadcast = new BroadcastProducer();
 	const lister = wireOf(broadcast).lister();
 	const tracks = list(broadcast);
-	lister.add("up", { info: INFO });
-	lister.add("gone", { info: INFO });
+	lister.add("up", { type: "track", info: INFO });
+	lister.add("gone", { type: "track", info: INFO });
 	lister.synced();
 	expect(await tracks.drain()).toEqual(["+up", "+gone", "synced"]);
 	lister.finish("up");
@@ -316,7 +316,7 @@ test("a clean end follows the removals before it", async () => {
 	// broadcast's end ends it unfinished, as in Rust.
 	const both = new BroadcastProducer();
 	const handler = wireOf(both).lister();
-	handler.add("a", { info: INFO });
+	handler.add("a", { type: "track", info: INFO });
 	handler.synced();
 	const own = defined(both.createTrack("a"));
 	const served = list(both);
@@ -342,7 +342,7 @@ test("a clean end follows the removals before it", async () => {
 		const answered = new BroadcastProducer();
 		const lister = wireOf(answered).lister();
 		const reader = list(answered);
-		lister.add("up", { info: INFO });
+		lister.add("up", { type: "track", info: INFO });
 		lister.synced();
 		expect(await reader.drain()).toEqual(["+up", "synced"]);
 		lister.finish("up");
@@ -377,8 +377,8 @@ test("readers wait for the lister to sync", async () => {
 	const tracks = list(broadcast);
 	expect(lister.wanted.peek()).toBe(true);
 	expect(await tracks.drain()).toEqual(["+own"]);
-	lister.add("up", { info: INFO });
-	expect(() => lister.add("up", { info: INFO })).toThrow("duplicate");
+	lister.add("up", { type: "track", info: INFO });
+	expect(() => lister.add("up", { type: "track", info: INFO })).toThrow("duplicate");
 	lister.synced();
 	expect(await tracks.drain()).toEqual(["+up", "synced"]);
 
@@ -394,17 +394,17 @@ test("a removal re-added after sync keeps synced behind the changes queued befor
 	const broadcast = new BroadcastProducer();
 	const lister = wireOf(broadcast).lister();
 	const tracks = list(broadcast);
-	lister.add("a", { info: INFO });
+	lister.add("a", { type: "track", info: INFO });
 	expect(await tracks.drain()).toEqual(["+a"]);
 	lister.remove("a");
-	lister.add("b", { info: INFO });
+	lister.add("b", { type: "track", info: INFO });
 	lister.synced();
 	// Churn coalesces in place, so it owes synced nothing extra.
 	for (let round = 0; round < 3; round++) {
-		lister.add("a", { info: INFO });
+		lister.add("a", { type: "track", info: INFO });
 		lister.remove("a");
 	}
-	lister.add("a", { info: INFO });
+	lister.add("a", { type: "track", info: INFO });
 	expect(await tracks.drain()).toEqual(["-a", "+a", "+b", "synced"]);
 });
 
@@ -412,8 +412,8 @@ test("re-adds after sync never postpone synced", async () => {
 	const broadcast = new BroadcastProducer();
 	const lister = wireOf(broadcast).lister();
 	const tracks = list(broadcast);
-	lister.add("a", { info: INFO });
-	lister.add("b", { info: INFO });
+	lister.add("a", { type: "track", info: INFO });
+	lister.add("b", { type: "track", info: INFO });
 	expect(await tracks.drain()).toEqual(["+a", "+b"]);
 	lister.synced();
 	// Before each read, a track the reader saw leaves and comes back, in an order that kept a
@@ -422,7 +422,7 @@ test("re-adds after sync never postpone synced", async () => {
 	for (const name of ["a", "b", "a", "a", "b", "b", "a", "a"]) {
 		if (events.includes("synced")) break;
 		lister.remove(name);
-		lister.add(name, { info: INFO });
+		lister.add(name, { type: "track", info: INFO });
 		const event = await tracks.tracks.next();
 		events.push(event?.kind === "synced" ? "synced" : `${event?.kind} ${event?.name}`);
 	}
@@ -433,7 +433,7 @@ test("a name listed by both is reported once", async () => {
 	const broadcast = new BroadcastProducer();
 	defined(broadcast.createTrack("a"));
 	const lister = wireOf(broadcast).lister();
-	lister.add("a", { info: INFO });
+	lister.add("a", { type: "track", info: INFO });
 	lister.synced();
 	const tracks = list(broadcast);
 	expect(await tracks.drain()).toEqual(["+a", "synced"]);
@@ -447,7 +447,7 @@ test("an aborted answer fails its readers and a later reader asks again", async 
 	const broadcast = new BroadcastProducer();
 	const lister = wireOf(broadcast).lister();
 	const tracks = list(broadcast);
-	lister.add("up", { info: INFO });
+	lister.add("up", { type: "track", info: INFO });
 	lister.abort(new NotFound("broadcast"));
 	expect(await tracks.drain()).toEqual([`error: ${StreamCode.NotFound}`]);
 	expect(lister.wanted.peek()).toBe(false);
@@ -465,7 +465,7 @@ test("an aborted answer fails its readers and a later reader asks again", async 
 test("a closed lister withdraws its answer and syncs", async () => {
 	const broadcast = new BroadcastProducer();
 	const lister = wireOf(broadcast).lister();
-	lister.add("up", { info: INFO });
+	lister.add("up", { type: "track", info: INFO });
 	const tracks = list(broadcast);
 	expect(await tracks.drain()).toEqual(["+up"]);
 	lister.close();
@@ -478,11 +478,11 @@ test("a closed lister answers nothing more, even beside its successor", async ()
 	stale.close();
 	const lister = wireOf(broadcast).lister();
 	const tracks = list(broadcast);
-	stale.add("stale", { info: INFO });
+	stale.add("stale", { type: "track", info: INFO });
 	stale.synced();
 	stale.abort(new Error("stale"));
 	expect(await tracks.drain()).toEqual([]);
-	lister.add("up", { info: INFO });
+	lister.add("up", { type: "track", info: INFO });
 	lister.synced();
 	expect(await tracks.drain()).toEqual(["+up", "synced"]);
 });
@@ -522,7 +522,7 @@ test("an ended answer ends its readers and a later reader asks again", async () 
 	const broadcast = new BroadcastProducer();
 	const lister = wireOf(broadcast).lister();
 	const tracks = list(broadcast);
-	lister.add("up", { info: INFO });
+	lister.add("up", { type: "track", info: INFO });
 	lister.synced();
 	expect(await tracks.drain()).toEqual(["+up", "synced"]);
 	lister.end();

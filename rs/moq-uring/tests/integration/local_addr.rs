@@ -12,7 +12,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use moq_uring::{Config, Error, Worker, udp};
+use crate::support::worker;
+use moq_uring::udp;
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrIn6, bind, setsockopt, socket, sockopt};
 
 const SECOND_V4: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
@@ -22,17 +23,6 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn strict() -> bool {
 	std::env::var_os("CI_STRICT").is_some()
-}
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if !strict() => {
-			eprintln!("skipping io_uring local address test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
 }
 
 /// Whether [`SECOND_V6`] is on this host, skipping loudly when it is not.
@@ -68,7 +58,7 @@ fn ablated() -> udp::Config {
 /// the address the datagram arrived on. Returns that address and the source
 /// the peer saw the answer come from.
 fn answer(server: UdpSocket, peer: &str, reach: IpAddr, config: udp::Config) -> Option<(Option<IpAddr>, IpAddr)> {
-	let mut worker = worker()?;
+	let mut worker = worker("local address")?;
 	let handle = worker.handle();
 	let server = handle.udp(server, config).expect("server socket");
 	let to = SocketAddr::new(reach, server.local_addr().expect("server addr").port());
@@ -150,7 +140,9 @@ fn a_dual_stack_wildcard_answers_a_v4_peer_from_the_address_reached() {
 fn a_wildcard_endpoint_handshakes_on_a_secondary_address() {
 	use moq_uring::quic;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("local address") else {
+		return;
+	};
 	let handle = worker.handle();
 	let certs = crate::support::certs().expect("certificates");
 	let server = quic::server::Config::new(certs.server(&[moq_tokio::quic::web::ALPN]));

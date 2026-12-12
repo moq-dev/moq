@@ -292,7 +292,7 @@ async fn lite06_cannot_list() {
 	let mut tracks = resolve(&subscriber).await.tracks().unwrap();
 	assert_eq!(
 		next(&mut tracks).await,
-		format!("error: {}", moq_net::Error::Unsupported)
+		format!("error: {}", moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 	);
 }
 

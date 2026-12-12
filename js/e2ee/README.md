@@ -84,10 +84,9 @@ never holds up another group's opens.
 Finish each group with `group.finish()` and declare the track's end with `track.finish()`.
 Groups already created remain writable until they finish or the track is released.
 `track.close()` releases the producer, draining a declared end; without `finish()` it
-cancels the unfinished track. Use `abort(error)` on a track, or `abort()` on a group, to end it,
-and await its `closed` outcome to observe completion. A group finish drains its queued writes
-unless the track aborts. A track's declared end remains abortable until its outcome settles or
-the producer is released.
+cancels the unfinished track, rejecting queued writes. Use `abort()` on a group to give it up,
+and await a track's `closed` outcome to observe completion. A group finish drains its queued
+writes unless the track is closed unfinished first.
 
 A grouped frame that fails to open ends the track with that `Failure`; a datagram that fails to
 open, or repeats a timestamp already opened, is dropped and counted in `rejected` while the track

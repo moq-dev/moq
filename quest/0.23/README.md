@@ -1,0 +1,35 @@
+# 0.23: breaking changes (API and wire)
+
+## Goal
+
+All semver-breaking changes for `0.23`: breaking public API, CLI flag, config
+key, environment variable, and binding changes together with wire-changing and
+combined API+wire work (`kixel-01-wip`, `moq-lite-08-wip`, catalog or container
+format breaks, unbounded-group wire changes, and session handover).
+
+## Plan
+
+Blocked on [0.22.0](/quest/0.22.0/README.md) and
+[0.22.x](/quest/0.22.x/README.md) and parked while `version.json`
+`phase = "additive"`, so spare agents never start breaking PRs before `0.22`
+fixes and additive work settle or while `just api-diff --deny` refuses them.
+
+The maintainer opens this milestone in the PR that sets `version.json`
+`phase = "breaking"` (after selected `0.22.0` and `0.22.x` work finishes or
+moves to [0.24](/quest/0.24/README.md) / [parked](/quest/parked/README.md)) by
+removing the phase item under `## Waiting` and `## Required` below. Keeping `0.22.0` and
+`0.22.x` alive until `0.23` publishes leaves `0.22.0` open for `release`
+backport ports, velocity/signal-only flakes, and the recurring on-demand
+`release/cut.md`, and leaves `0.22.x` open for `cut-gate/` without re-blocking
+`0.23`; both still sort ahead of `0.23` in `comparePaths`.
+
+Retire this milestone with `quest rm` once empty after `0.23` publishes.
+
+## Waiting
+
+- Maintainer (action): until `version.json` sets `phase = "breaking"` - holds breaking API and wire quests while `phase = "additive"` enforces `just api-diff --deny`; remove this waiting item alongside `## Required` when opening `phase = "breaking"`
+
+## Required
+
+- [0.22.0](/quest/0.22.0/README.md) - `0.22` bug fixes and release ports finish or are deferred before breaking changes start
+- [0.22.x](/quest/0.22.x/README.md) - `0.22` additive changes finish or are deferred before breaking changes start

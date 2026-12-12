@@ -22,21 +22,23 @@
 //! notion of one: media after it lands on the same schedule. A track whose
 //! timeline breaks, such as at lost media or a later group after a declared end,
 //! calls [`Track::reset`] so its arrivals stop holding the clock until the next
-//! one, as `@moq/watch`'s `Sync` does. Keep one active track per [`Kind`].
+//! one, as `@moq/watch`'s `Sync` does. Each [`Track`] holds its own place on the clock,
+//! so two tracks of one [`Kind`], such as two audio renditions, never displace each other.
 
 use kio::clock::Instant;
 use std::time::Duration;
 
 use moq_net::Timestamp;
 use std::{
+	collections::HashMap,
 	sync::{Arc, Mutex},
 	task::Poll,
 };
 
 use crate::container::Kind;
 
-/// One slot per [`Kind`].
-const KINDS: usize = 3;
+/// Which [`Track`] a [`Part`] belongs to, unique for its clock's life.
+type Id = u64;
 
 /// How long a track's arrivals must all trail its anchor before the anchor
 /// follows them later: the estimator's window, so the clock and the target
@@ -162,7 +164,10 @@ struct Window {
 struct State {
 	/// How far behind the reference playback runs while no track holds a target.
 	delay: Duration,
-	parts: [Part; KINDS],
+	/// Each live track's hold, by its [`Id`].
+	parts: HashMap<Id, Part>,
+	/// The [`Id`] the next track takes.
+	next: Id,
 	/// The schedule the last track to go left behind, which what it already
 	/// queued still presents against until any track anchors again.
 	left: Option<Anchor>,
@@ -172,7 +177,8 @@ impl State {
 	fn new(delay: Duration) -> Self {
 		Self {
 			delay,
-			parts: Default::default(),
+			parts: HashMap::new(),
+			next: 0,
 			left: None,
 		}
 	}
@@ -180,7 +186,7 @@ impl State {
 	/// The earliest schedule any track holds.
 	fn reference(&self) -> Option<Anchor> {
 		self.parts
-			.iter()
+			.values()
 			.filter_map(|part| part.anchor)
 			.reduce(|earliest, anchor| if anchor.earlier(&earliest) { anchor } else { earliest })
 			.or(self.left)
@@ -189,14 +195,22 @@ impl State {
 	/// How far behind the reference playback runs.
 	fn delay(&self) -> Duration {
 		self.parts
-			.iter()
+			.values()
 			.filter_map(|part| part.target)
 			.max()
 			.unwrap_or(self.delay)
 	}
 
-	/// Fold an arrival into `kind`'s timeline, reporting whether that moved the schedule.
-	fn received(&mut self, kind: Kind, timestamp: Timestamp, now: Instant) -> bool {
+	/// Hold a place for a new track, returning its [`Id`].
+	fn join(&mut self) -> Id {
+		let id = self.next;
+		self.next += 1;
+		self.parts.insert(id, Part::default());
+		id
+	}
+
+	/// Fold an arrival into track `id`'s timeline, reporting whether that moved the schedule.
+	fn received(&mut self, id: Id, timestamp: Timestamp, now: Instant) -> bool {
 		// An unscaled key has no media time to anchor on.
 		let Ok(media) = Duration::try_from(timestamp) else {
 			return false;
@@ -204,7 +218,7 @@ impl State {
 		let arrival = Anchor { at: now, media };
 		let before = self.reference();
 		let half = self.delay() / 2;
-		let part = &mut self.parts[kind as usize];
+		let part = self.parts.entry(id).or_default();
 		if part.anchor.is_none_or(|anchor| arrival.earlier(&anchor)) {
 			part.anchor = Some(arrival);
 		}
@@ -213,27 +227,27 @@ impl State {
 		moved(before, self.reference())
 	}
 
-	/// End `kind`'s timeline, reporting whether that moved the schedule.
-	fn reset(&mut self, kind: Kind) -> bool {
+	/// End track `id`'s timeline, reporting whether that moved the schedule.
+	fn reset(&mut self, id: Id) -> bool {
 		let before = self.reference();
-		let part = &mut self.parts[kind as usize];
+		let part = self.parts.entry(id).or_default();
 		part.anchor = None;
 		part.window = None;
 		moved(before, self.reference())
 	}
 
-	/// Release `kind` as its track goes.
-	fn release(&mut self, kind: Kind) {
-		let part = std::mem::take(&mut self.parts[kind as usize]);
-		if self.parts.iter().all(|part| part.anchor.is_none()) {
+	/// Release track `id` as it goes.
+	fn release(&mut self, id: Id) {
+		let part = self.parts.remove(&id).unwrap_or_default();
+		if self.parts.values().all(|part| part.anchor.is_none()) {
 			self.left = part.anchor.or(self.left);
 		}
 	}
 
-	/// Hold `target` for `kind`, reporting whether that moved the schedule.
-	fn set_target(&mut self, kind: Kind, target: Duration) -> bool {
+	/// Hold `target` for track `id`, reporting whether that moved the schedule.
+	fn set_target(&mut self, id: Id, target: Duration) -> bool {
 		let before = self.delay();
-		self.parts[kind as usize].target = Some(target);
+		self.parts.entry(id).or_default().target = Some(target);
 		before != self.delay()
 	}
 
@@ -300,7 +314,7 @@ impl PartialEq for Schedule {
 /// Dropping it releases its arrivals and target.
 pub struct Track {
 	clock: Arc<Clock>,
-	role: Kind,
+	id: Id,
 }
 
 impl Track {
@@ -313,7 +327,7 @@ impl Track {
 	/// An [unscaled](Timestamp::unscaled) timestamp has no media time, so it
 	/// moves nothing.
 	pub fn received(&self, timestamp: Timestamp, now: Instant) -> bool {
-		let moved = self.clock.state.lock().unwrap().received(self.role, timestamp, now);
+		let moved = self.clock.state.lock().unwrap().received(self.id, timestamp, now);
 		if moved {
 			self.clock.wake();
 		}
@@ -324,7 +338,7 @@ impl Track {
 	/// or a later group after a declared end: its arrivals stop holding the clock
 	/// until the next one.
 	pub fn reset(&self) {
-		if self.clock.state.lock().unwrap().reset(self.role) {
+		if self.clock.state.lock().unwrap().reset(self.id) {
 			self.clock.wake();
 		}
 	}
@@ -333,7 +347,7 @@ impl Track {
 	/// whether that moved the schedule. Playback holds the largest target any
 	/// live track asks for.
 	pub fn set_target(&self, target: Duration) -> bool {
-		let moved = self.clock.state.lock().unwrap().set_target(self.role, target);
+		let moved = self.clock.state.lock().unwrap().set_target(self.id, target);
 		if moved {
 			self.clock.wake();
 		}
@@ -354,7 +368,7 @@ impl Track {
 
 impl Drop for Track {
 	fn drop(&mut self) {
-		self.clock.state.lock().unwrap().release(self.role);
+		self.clock.state.lock().unwrap().release(self.id);
 		self.clock.wake();
 	}
 }
@@ -412,10 +426,15 @@ impl Producer {
 	}
 
 	/// Return a track bound to this broadcast's clock.
+	///
+	/// Every track holds its own place whatever its `kind`, which has no effect, so a second track of one kind
+	/// joins the clock beside the first rather than replacing it.
 	pub fn track(&self, kind: Kind) -> Track {
+		let _ = kind;
+		let id = self.clock.state.lock().unwrap().join();
 		Track {
 			clock: self.clock.clone(),
-			role: kind,
+			id,
 		}
 	}
 
@@ -727,6 +746,31 @@ mod tests {
 			reader.present([ms(200)], now.saturating_add(Duration::from_millis(100))),
 			None
 		);
+	}
+
+	/// A second track of one kind, such as another audio rendition, holds its own place: its
+	/// reset, target, and drop leave the first's untouched.
+	#[test]
+	fn tracks_of_one_kind_keep_their_own_places() {
+		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
+		let clock = Producer::new(DELAY);
+		let reader = clock.consume();
+		let first = clock.track(Kind::Audio);
+		first.received(ms(0), now);
+		first.set_target(Duration::from_millis(500));
+
+		let second = clock.track(Kind::Audio);
+		second.set_target(Duration::from_millis(100));
+		assert_eq!(reader.delay(), Duration::from_millis(500), "the larger target holds");
+		second.reset();
+		assert_eq!(
+			reader.due(ms(0)),
+			Some(now.saturating_add(Duration::from_millis(500))),
+			"the first track's anchor survives the second's reset"
+		);
+		drop(second);
+		assert_eq!(reader.delay(), Duration::from_millis(500));
+		assert_eq!(reader.due(ms(0)), Some(now.saturating_add(Duration::from_millis(500))));
 	}
 
 	#[test]

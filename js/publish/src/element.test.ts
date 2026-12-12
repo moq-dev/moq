@@ -63,15 +63,15 @@ test("defaults and child observation wait for the first mount", async () => {
 		expect(observe).toHaveBeenCalledTimes(1);
 		el.disconnectedCallback();
 		expect(disconnect).toHaveBeenCalledTimes(1);
-		el.invisible = true;
+		el.visible = "never";
 		await settle();
-		expect(reflect).toHaveBeenCalledWith("invisible", "");
+		expect(reflect).toHaveBeenCalledWith("visible", "never");
 		el.connectedCallback();
 		await settle();
 		expect(observe).toHaveBeenCalledTimes(2);
-		expect(el.invisible).toBe(true);
+		expect(el.visible).toBe("never");
 	} finally {
-		el.signals.close();
+		el.close();
 		observe.mockRestore();
 		disconnect.mockRestore();
 	}
@@ -92,7 +92,7 @@ test("a corrected attribute resumes the element", async () => {
 		await settle();
 		expect(el.connection.enabled.peek()).toBe(true);
 	} finally {
-		el.signals.close();
+		el.close();
 	}
 });
 
@@ -121,7 +121,7 @@ test("an explicit disable survives an invalid attribute being corrected", async 
 		await settle();
 		expect(el.connection.enabled.peek()).toBe(true);
 	} finally {
-		el.signals.close();
+		el.close();
 	}
 });
 
@@ -137,6 +137,40 @@ test("an explicit disable while detached survives reattaching", async () => {
 		await settle();
 		expect(el.connection.enabled.peek()).toBe(false);
 	} finally {
-		el.signals.close();
+		el.close();
+	}
+});
+
+test("close releases the connection for good", async () => {
+	const el = new MoqPublish();
+	el.connectedCallback();
+	await settle();
+	el.close();
+	expect(await el.connection.closed).toBeNull();
+	// Idempotent, and a later mount does nothing.
+	el.close();
+	el.connectedCallback();
+	await settle();
+	expect(el.connection.closed.peek()).toBeNull();
+});
+
+// Ignoring the replaced attribute would publish the camera an `invisible` page meant to hide.
+test("the replaced invisible attribute suspends the element", async () => {
+	const el = new MoqPublish();
+	try {
+		el.connectedCallback();
+		await settle();
+		expect(() => el.attributeChangedCallback("invisible", null, "")).toThrow('visible="never"');
+		await settle();
+		expect(el.connection.enabled.peek()).toBe(false);
+		el.attributeChangedCallback("invisible", "", null);
+		await settle();
+		expect(el.connection.enabled.peek()).toBe(true);
+		expect(() => {
+			(el as unknown as { invisible: boolean }).invisible = true;
+		}).toThrow("visible");
+		expect(el.visible).toBe("never");
+	} finally {
+		el.close();
 	}
 });

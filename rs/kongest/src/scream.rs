@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use crate::pacer::{Pacer, Rate};
-use crate::{Ack, Ce, Controller, Factory, Init, Loss, Metrics, Packet, Sent};
+use crate::{Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, Sent};
 use crate::{Duration, Instant};
 
 /// equivalent to MIN_REF_WND: the smallest reference window, in bytes
@@ -408,13 +408,12 @@ impl Scream {
 }
 
 impl Controller for Scream {
-    fn on_sent(&mut self, sent: Sent) -> Packet {
+    fn on_sent(&mut self, sent: Sent, _packet: &mut Packet) {
         self.pacer.on_transmit(sent.bytes);
         self.max_bytes_in_flight = Ord::max(self.max_bytes_in_flight, sent.in_flight);
-        Packet::default()
     }
 
-    fn on_ack(&mut self, ack: Ack<'_>) {
+    fn on_ack(&mut self, ack: Ack<'_>, _delivery: &mut Delivery) {
         let now = ack.now;
         self.srtt = ack.rtt;
         if now.saturating_duration_since(self.round_start) >= self.srtt {
@@ -457,7 +456,7 @@ impl Controller for Scream {
                 .is_none_or(|last| now.saturating_duration_since(last) > self.srtt);
     }
 
-    fn on_loss(&mut self, loss: Loss<'_>) {
+    fn on_loss(&mut self, loss: Loss<'_>, _delivery: &Delivery) {
         if loss.persistent {
             self.ref_wnd = MIN_REF_WND;
             self.last_congestion_detected = Some(loss.now);
@@ -581,7 +580,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use crate::{Acked, Lost};
+    use crate::{Acked, Lost, StampSent};
 
     const MTU: u16 = 1200;
     const PROPAGATION: Duration = Duration::from_millis(20);
@@ -676,7 +675,7 @@ mod tests {
             {
                 self.backlog -= bytes as f64;
                 self.in_flight += bytes;
-                self.scream.on_sent(Sent {
+                self.scream.stamp_sent(Sent {
                     now: self.now,
                     bytes: MTU,
                     in_flight: self.in_flight,
@@ -714,13 +713,16 @@ mod tests {
             let bytes = acked.len() as u64 * u64::from(MTU);
             self.in_flight -= bytes;
             self.delivered += bytes;
-            self.scream.on_ack(Ack {
-                now: self.now,
-                packets: &acked,
-                in_flight: self.in_flight,
-                app_limited: false,
-                rtt: self.srtt.unwrap(),
-            });
+            self.scream.on_ack(
+                Ack {
+                    now: self.now,
+                    packets: &acked,
+                    in_flight: self.in_flight,
+                    app_limited: false,
+                    rtt: self.srtt.unwrap(),
+                },
+                &mut Delivery::default(),
+            );
         }
     }
 
@@ -869,12 +871,15 @@ mod tests {
             bytes: MTU,
             packet: Packet::default(),
         }];
-        scream.on_loss(Loss {
-            now,
-            packets: &packets,
-            in_flight: 0,
-            persistent: false,
-        });
+        scream.on_loss(
+            Loss {
+                now,
+                packets: &packets,
+                in_flight: 0,
+                persistent: false,
+            },
+            &Delivery::default(),
+        );
     }
 
     /// Loss backs off once, and a loss of a packet sent before that reaction does not again

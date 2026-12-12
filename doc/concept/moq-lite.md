@@ -15,7 +15,10 @@ implement in an afternoon. The wire spec is
 Rust and TypeScript speak moq-lite 01 through 07 and moq-transport drafts 18
 through 22. Clients offer `moq-lite-07` first and fall back to older versions.
 moq-lite 07 is the version that carries
-[publisher identities](#publisher-identities).
+[publisher identities](#publisher-identities). moq-lite 08 is in progress as
+`moq-lite-08-wip`, offered only where a peer names it; its wire can change
+between any two builds, so pin it only between peers built from the same
+source.
 
 ## Terminology
 
@@ -48,7 +51,7 @@ Once that first reply is read, the reader has **synced**: a broadcast not
 announced by then is absent rather than late, so a player can say "offline"
 instead of waiting. A relay replies from what it holds now and never waits on
 its own upstreams. moq-lite 05 and later, and moq-transport with the
-[active-count](/draft/moq-active-count) extension, mark exactly where the first
+[namespace-count](/draft/moq-namespace-count) extension, mark exactly where the first
 reply ends. Older versions sync on the peer's answer, or as soon as the
 request is sent, as a best effort. Reading an origin fed by sessions, a reader
 has synced once every current session's first reply is in, so a reconnect
@@ -86,17 +89,25 @@ A relay operator can lower the [hop-path cap](/bin/relay/cluster#topology) to
 limit the detours explored after a withdrawal. It drops longer paths while
 preserving route selection among those within the cap.
 
-A broadcast exists only while it is announced, in the same process and across
-a session: one that is created but never announced can be neither discovered
-nor requested. Retracting a route stops new requests from resolving through it
+In a routed origin, a broadcast is discovered and routed through its announcements:
+one that is created but never announced is not listed or routed by the origin's route
+table. On a single session, a reader can also call `Session::consume_broadcast`
+(`session.consumeBroadcast` in JavaScript) to issue `SUBSCRIBE`, `FETCH`, and `TRACKS`
+directly without prior discovery. Use a path that stays bound to one publisher identity
+throughout the read, since direct requests name only the path. On `moq-lite-07`, the
+peer needs publish rights for that path. A Rust session with a subscribe origin grants
+those rights within its scope. A session with only a publish origin grants none, so
+the peer refuses direct requests with `Unauthorized`.
+
+Retracting a route stops new requests from resolving through it
 and leaves subscriptions already in flight alone until each track ends or its
 last subscriber leaves. A graceful session close withdraws its announcements
 and waits up to one second for them to be delivered. An abort skips that.
 
 A broadcast has no finished state. Online means announced, and offline means
 no route is left. The end of content is a track FIN: the publisher finishes
-each track, and a hang broadcast also finishes its catalog. A track that fails
-aborts instead, which subscribers see as an error, and relays as a lost route. A finished track stays servable to the subscribers it already has, including through a relay
+each track, and a hang broadcast also finishes its catalog. A track that stops
+without finishing is dropped instead, which subscribers see as an error, and relays as a lost route. A finished track stays servable to the subscribers it already has, including through a relay
 whose upstream session has since gone. How long a finished broadcast stays
 announced for late readers is the application's retention policy, such as the
 `--linger` of [`moq import`](/bin/cli), not a protocol state.
@@ -244,7 +255,9 @@ expires; under public rules or a client certificate it refuses them as
 
 A subscription or fetch that loses access resets with the `UNAUTHORIZED` stream
 code and the session stays up. A client that publishes outside its grant closes
-the session with `UNAUTHORIZED`, naming the path. A session whose last
+the session with `UNAUTHORIZED`, naming the path. A relay dialing another
+relay instead leaves that broadcast off the link and sends the rest, since
+its origin holds every publisher's broadcasts. A session whose last
 credential expires closes with `EXPIRED_AUTH_TOKEN` instead: refresh the token
 and reconnect, rather than treating the credential as invalid. Older versions
 and moq-transport have no grant; the URL token keeps working everywhere. On
@@ -415,7 +428,7 @@ across its subscribers.
 A track is timed or untimed: it declares a timescale or none, and a frame that
 doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
-moq-transport without an `ID_TIMESCALE` (or `TIMESCALE` on pre-draft-23), arrive
+moq-transport without an `ID_TIMESCALE`, arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
 out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
 without a timescale, each frame at its group's start.
@@ -429,10 +442,9 @@ moq-lite 07 sends each later one as an unsigned delta. moq-lite 05 and 06 number
 groups by sequence and carry no trusted media time, since an older publisher
 stamps an untimed track there with send times. A copy received over them keys
 each group by its sequence and drops the frame timestamps, so the track arrives
-untimed and its groups age by when they arrived. On moq-transport draft-23 and later, a timed frame's
+untimed and its groups age by when they arrived. On every moq-transport draft, a timed frame's
 timestamp is `Group ID + Object ID - TIMESTAMP_TIE` in the track's `ID_TIMESCALE`,
-and a group whose first object misses its Group ID is refused;
-earlier drafts use `TIMESCALE`, with every frame at its Group ID.
+and a group whose first object misses its Group ID is refused.
 
 A publisher may [compress](/concept/compression) a track, which pays off for
 repetitive data such as JSON and not for media. Each group's frames become one
@@ -462,6 +474,13 @@ obeys the same bound and names none of its own.
 moq-transport drops it: its `MAX_CACHE_DURATION` would also expire the newest group,
 so a hop past one keeps superseded groups only as long as its own cache allows.
 
+A moq-lite 07 relay trusts the declared max age: it serves a finished group it holds to a
+fetch or a bounded range without asking upstream while the max age keeps the group fresh,
+and refuses one as old itself once a successor or the group's own end proves it past. A
+group it holds with neither, and no live subscription that would bring a successor, expires
+by its arrival at the relay instead, at once under a max age of zero: the next read of it
+is a cache miss that asks upstream, and readers already holding it read on.
+
 Put together, a conference might use:
 
 | Track | Priority | Order | Live join max |
@@ -484,7 +503,8 @@ for a new group on tracks that opt into [refresh](#refresh) or ends with
 that reader begins, while some subscriber's ranges still admit it. A hop with no
 reader for a group keeps receiving and shedding it, so pacing never stalls an
 unwatched track or a group every subscriber passed over, and the publisher's own
-writes never wait unless it asks to. A stopped stream keeps its receive credit, so a hop stops at most as
+writes never wait unless it asks to, and then run about 2 MB past its fastest
+reader: a larger frame still goes once that reader has taken every committed one. A stopped stream keeps its receive credit, so a hop stops at most as
 many streams per connection as fit in half its connection window, and the rest
 keep receiving and shedding.
 

@@ -56,7 +56,7 @@ _Static_assert(MOQ_DECODE_START_LATEST == 1, "latest start discriminant moved");
 // matches on; if they drift, this fixture fails and the header is stale.
 #define MOQ_ERR_INVALID_POINTER -6
 #define MOQ_ERR_INVALID_CODE -15
-#define MOQ_ERR_CATALOG_NOT_FOUND -25
+#define MOQ_ERR_NOT_FOUND -8
 #define MOQ_ERR_INVALID_CONFIG -40
 
 static _Noreturn void fail(const char *fmt, ...) {
@@ -98,7 +98,7 @@ static void check_refusals(void) {
 
     // A valid request gets past validation and fails on the bogus catalog.
     moq_video_decoder_output valid = {.format = MOQ_VIDEO_PIXEL_FORMAT_RGBA, .width = 160, .height = 120};
-    if (moq_decode_video(INT32_MAX, 0, &valid, ignore_status, NULL) != MOQ_ERR_CATALOG_NOT_FOUND)
+    if (moq_decode_video(INT32_MAX, 0, &valid, ignore_status, NULL) != MOQ_ERR_NOT_FOUND)
         fail("error: valid request did not reach catalog lookup: %s\n", moq_error());
 
     fprintf(stderr, "decoder output refusals ok\n");
@@ -259,7 +259,7 @@ int main(void) {
 
     moq_video_encoder_input input = {MOQ_VIDEO_PIXEL_FORMAT_RGBA, WIDTH, HEIGHT, {30000, 1001}};
     moq_video_encoder_output output = {MOQ_VIDEO_CODEC_H264, 0, 0, MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE, NULL, 0};
-    int32_t producer = moq_encode_video((uint32_t)broadcast, &input, &output, NULL);
+    int32_t producer = moq_encode_video((uint32_t)broadcast, NULL, 0, &input, &output, NULL);
     if (producer <= 0) fail("error: moq_encode_video failed: %d (%s)\n", producer, moq_error());
 
     if (moq_encode_video_cut((uint32_t)producer) < 0)

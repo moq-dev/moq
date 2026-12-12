@@ -48,7 +48,7 @@ async fn disconnect(at: At) {
 					config.coded_width = Some(640);
 					config.coded_height = Some(480);
 				},
-				publisher.catalog.next_timestamp(),
+				None,
 			)
 			.expect("catalog update");
 	}

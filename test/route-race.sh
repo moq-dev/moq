@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 MOQ_RACE_SEED=${MOQ_RACE_SEED:-$(python3 -c 'import secrets; print(secrets.randbits(31))')}
-# With moq-dev/moq#9052's fix reverted, a round fails about once in 820 (40 to 1464 over 10 seeds),
+# A broken route claim fails a round about once in 820 (40 to 1464 over 10 seeds),
 # so 10000 rounds miss it less than once in 100,000 nights; about 2.5 minutes.
 MOQ_RACE_ROUNDS=${MOQ_RACE_ROUNDS:-10000}
 export MOQ_RACE_SEED MOQ_RACE_ROUNDS

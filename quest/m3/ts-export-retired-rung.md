@@ -18,7 +18,7 @@ the whole export when the rung was the last track reading. Every rung retires wh
 source's codec description changes, and the export subscribes to every cataloged video
 rendition, rungs included.
 
-[drop-track-abort](/quest/m2/drop-track-abort.md) deletes the public `track::Producer::abort`
+[drop-track-abort](https://github.com/moq-dev/moq/pull/10616) deletes the public `track::Producer::abort`
 the rung ends through (`rs/moq-transcode/src/rung.rs`), so after it a retired rung ends by
 `Drop`: readers see `Error::Dropped` (or `Unroutable` once the broadcast closed), which
 `follower::left` already counts as leaving (`Retry::Same`). So first write the regression test
@@ -36,14 +36,6 @@ cut (rejected: m0).
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Delete track and datagram producer abort(err)](/quest/m2/drop-track-abort.md) - changes how a retired rung ends
-
 ## Closes
 
 - [#10619](https://github.com/moq-dev/moq/issues/10619)
-
-## Related
-
-- [Fix TS export blackout, dead PMT PIDs, and SCTE-35 jitter drops](/quest/m3/ts-export-bugs/blackout-and-pmt-withdrawal.md) - withdraws a failed track's PID under `Export::survive`

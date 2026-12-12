@@ -21,7 +21,7 @@ namespace tells them apart: `media.TrackConsumer` reads what
 Exceptions:
 
 - **C++** is one flat `moq::` namespace with the layer folded into the name (`moq::MediaTrackProducer`, `moq::JsonSnapshotProducer`).
-- **C** is the hand-written libmoq ABI, grouped by direction (`moq_publish_*`, `moq_consume_*`) rather than by layer, so its rows name function prefixes. Its `moq_publish_video` and `moq_consume_video` move encoded frames (media); the codecs are `moq_encode_*` and `moq_decode_*`, which always publish to or subscribe from a broadcast, so C has no codec-only `Encoder`.
+- **C** is the hand-written libmoq ABI, grouped by direction (`moq_publish_*`, `moq_consume_*`) rather than by layer, so its rows name function prefixes. Its `moq_publish_video` and `moq_consume_video` move encoded frames (media); the codecs are `moq_encode_*` and `moq_decode_*`, which publish to or subscribe from a broadcast, and the codec-only `moq_audio_encoder_*` and `moq_video_encoder_*`.
 - **TypeScript** is a separate implementation with its own [packages](/lib/js/), so it is not mapped here.
 
 ## net
@@ -37,7 +37,6 @@ Sessions, origins, broadcasts, tracks, and groups: `Client`, `Server`,
 | Go | `moq.dev/moq` | `moq.BroadcastProducer` |
 | Kotlin | `dev.moq` | `dev.moq.BroadcastProducer` |
 | Swift | `Moq` | `BroadcastProducer` |
-| Dart | `package:moq/moq.dart` | `BroadcastProducer` |
 | C++ | `moq::` | `moq::BroadcastProducer` |
 | C | `moq_session_*`, `moq_origin_*`, `moq_publish_track_*`, `moq_consume_track_*` | `moq_publish_track` |
 
@@ -61,7 +60,6 @@ and `GroupConsumer`.
 | Go | `moq.dev/moq/media` | `media.CatalogProducer` |
 | Kotlin | `dev.moq.media` | `dev.moq.media.CatalogProducer` |
 | Swift | `Media` | `Media.CatalogProducer` |
-| Dart | `package:moq/media.dart` | `media.CatalogProducer` |
 | C++ | `moq::Media*`, plus catalog records such as `moq::Catalog` and `moq::AudioInit` | `moq::MediaCatalogProducer` |
 | C | `moq_publish_audio`, `moq_publish_video`, `moq_publish_media_*`, `moq_publish_container_*`, `moq_publish_catalog_*`, `moq_consume_audio`, `moq_consume_video`, `moq_consume_catalog_*` | `moq_publish_catalog_section` |
 
@@ -79,7 +77,6 @@ The catalog has no window mode, so a window track is not advertised there.
 | Go | `moq.dev/moq/json` | `json.SnapshotProducer` |
 | Kotlin | `dev.moq.json` | `dev.moq.json.SnapshotProducer` |
 | Swift | `Json` | `Json.SnapshotProducer` |
-| Dart | `package:moq/json.dart` | `json.SnapshotProducer` |
 | C++ | `moq::Json*` | `moq::JsonSnapshotProducer` |
 | C | `moq_publish_json_*`, `moq_consume_json_*` | `moq_publish_json_snapshot` |
 
@@ -101,9 +98,8 @@ PCM encoded and decoded inside the binding: `Producer` for a published track,
 | Go | `moq.dev/moq/audio` | `audio.Producer` |
 | Kotlin | `dev.moq.audio` | `dev.moq.audio.Producer` |
 | Swift | `Audio` | `Audio.Producer` |
-| Dart | `package:moq/audio.dart` | `audio.Producer` |
 | C++ | `moq::Audio*` | `moq::AudioProducer` |
-| C | `moq_encode_audio_*`, `moq_decode_audio_*` | `moq_encode_audio` |
+| C | `moq_encode_audio_*`, `moq_decode_audio_*`, `moq_audio_encoder_*` | `moq_encode_audio` |
 
 ## video
 
@@ -117,6 +113,5 @@ track, `Consumer` for a decoded one, and the codec-only `Encoder`.
 | Go | `moq.dev/moq/video` | `video.Producer` |
 | Kotlin | `dev.moq.video` | `dev.moq.video.Producer` |
 | Swift | `Video` | `Video.Producer` |
-| Dart | `package:moq/video.dart` | `video.Producer` |
 | C++ | `moq::Video*` | `moq::VideoProducer` |
-| C | `moq_encode_video_*`, `moq_decode_video_*` | `moq_encode_video` |
+| C | `moq_encode_video_*`, `moq_decode_video_*`, `moq_video_encoder_*` | `moq_encode_video` |

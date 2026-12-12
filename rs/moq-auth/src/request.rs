@@ -77,6 +77,15 @@ pub struct Request {
 
 	/// The verified client certificate, when one was presented.
 	pub tls: Option<Peer>,
+
+	/// The peer's identity as a transport outside X.509 verified it, such as a public
+	/// key its handshake proved, in whatever text form that transport names keys.
+	///
+	/// Verified by the transport, never client-chosen: an embedder accepting sessions on
+	/// a transport of its own sets it from that transport's handshake, and none of the
+	/// relay's own listeners do. Like [`tls`](Self::tls), it admits nothing by itself.
+	/// Absent from a relay that predates it.
+	pub identity: Option<String>,
 }
 
 impl std::fmt::Debug for Request {
@@ -99,6 +108,7 @@ impl std::fmt::Debug for Request {
 			.field("role", &self.role)
 			.field("implementation", &self.implementation)
 			.field("tls", &self.tls)
+			.field("identity", &self.identity)
 			.finish()
 	}
 }
@@ -126,6 +136,7 @@ impl Request {
 			role: None,
 			implementation: None,
 			tls: None,
+			identity: None,
 		}
 	}
 }
@@ -141,6 +152,7 @@ pub(crate) fn random_id() -> String {
 /// moq-transport) or one attached in band.
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Token {
 	/// The moq-transport Token Type, naming how [`value`](Self::value) is encoded.
 	pub kind: u64,
@@ -156,6 +168,14 @@ impl std::fmt::Debug for Token {
 }
 
 impl Token {
+	/// A credential of Token Type `kind` holding `value`.
+	pub fn new(kind: u64, value: impl Into<Vec<u8>>) -> Self {
+		Self {
+			kind,
+			value: value.into(),
+		}
+	}
+
 	/// Token Type 0: a format negotiated out of band; `moq auth serve` reads it as a JWT.
 	pub const OUT_OF_BAND: u64 = 0x0;
 	/// Token Type 1: a Common Access Token.
@@ -241,9 +261,14 @@ pub enum Transport {
 	WebTransport,
 	/// A TCP connection using qmux framing inside TLS, a `tls://` stream link.
 	Tls,
+	/// A transport the embedding application accepts sessions on itself and hands to
+	/// the relay; [`Request::identity`] names the peer it verified, if any.
+	// Numbered past `Unknown`, which keeps its released discriminant: serde needs
+	// `#[serde(other)]` on the last variant.
+	Embedded = 11,
 	/// A transport name this auth server does not recognize.
 	#[serde(other)]
-	Unknown,
+	Unknown = 10,
 }
 
 impl Transport {
@@ -260,6 +285,7 @@ impl Transport {
 			Self::Srt => "srt",
 			Self::WebRtc => "webrtc",
 			Self::WebTransport => "webtransport",
+			Self::Embedded => "embedded",
 			Self::Unknown => "unknown",
 		}
 	}
@@ -287,6 +313,7 @@ pub enum Role {
 #[serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Peer {
 	/// The first SAN DNS name, else the CN, else the fingerprint, so it is never empty.
 	///
@@ -309,6 +336,20 @@ pub struct Peer {
 	pub expires: Option<Wall>,
 	/// The issuer's distinguished name.
 	pub issuer: String,
+}
+
+impl Peer {
+	/// A peer named `name` whose leaf certificate hashes to `fingerprint`, with no chain,
+	/// expiry, or issuer yet.
+	pub fn new(name: impl Into<String>, fingerprint: impl Into<String>) -> Self {
+		Self {
+			name: name.into(),
+			fingerprint: fingerprint.into(),
+			chain: Vec::new(),
+			expires: None,
+			issuer: String::new(),
+		}
+	}
 }
 
 /// Byte totals for a session, both directions from the relay's point of view.
@@ -536,6 +577,27 @@ mod tests {
 			assert_eq!(json["transport"], text);
 			assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
 		}
+	}
+
+	/// The exact bytes `js/auth/src/contract.test.ts` parses: an embedder's session names
+	/// its transport generically and carries the identity that transport verified.
+	#[test]
+	fn an_embedded_session_carries_its_verified_identity() {
+		let mut request = Request::new("relay-1", Transport::Embedded, "/room");
+		request.id = "00ff".into();
+		request.identity = Some("ed25519:9c41".into());
+		let json = serde_json::to_string(&request).unwrap();
+		assert_eq!(
+			json,
+			r#"{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}"#
+		);
+		assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+		assert!(format!("{request:?}").contains("ed25519:9c41"));
+
+		// A relay that predates the field sends none.
+		let mut json = serde_json::to_value(&request).unwrap();
+		json.as_object_mut().unwrap().remove("identity");
+		assert_eq!(serde_json::from_value::<Request>(json).unwrap().identity, None);
 	}
 
 	#[test]

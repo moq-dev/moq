@@ -14,6 +14,12 @@ pub(crate) fn bitrate(sample_rate: u32, channels: u32) -> Result<u64, Error> {
 }
 
 pub(crate) fn frame_size(sample_rate: u32, duration: Duration) -> Result<usize, Error> {
+	// Packets are stamped in microseconds, so a shorter frame would end where it starts.
+	if duration < Duration::from_micros(1) {
+		return Err(Error::Unsupported(format!(
+			"pcm frame duration must be at least a microsecond (got {duration:?})"
+		)));
+	}
 	let samples = u128::from(sample_rate) * duration.as_nanos();
 	if samples == 0 || !samples.is_multiple_of(1_000_000_000) {
 		return Err(Error::Unsupported(format!(

@@ -11,7 +11,7 @@ const version = Version.DRAFT_07;
 const never = new Promise<void>(() => {});
 
 // A qmux session pair over an in-memory socket, the server granting `maxStreams`.
-function qmuxPair(maxStreams?: bigint): { client: WebTransport; server: WebTransport } {
+function qmuxPair(maxStreams?: number): { client: WebTransport; server: WebTransport } {
 	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
 		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
 		return {
@@ -87,7 +87,7 @@ test("a qmux group stream reports what the peer has acknowledged", async () => {
 test("an open waiting a round trip resets the lowest stream below it, one per waiting open", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const { client, server } = qmuxPair(2n);
+	const { client, server } = qmuxPair(2);
 	try {
 		const low = await openGroup(client, 1);
 		const mid = await openGroup(client, 2);
@@ -132,7 +132,7 @@ test("an open waiting a round trip resets the lowest stream below it, one per wa
 test("an open makes room only once it has waited a round trip itself", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const { client, server } = qmuxPair(1n);
+	const { client, server } = qmuxPair(1);
 	try {
 		const low = await openGroup(client, 1);
 		await low.write(new Uint8Array(16));
@@ -163,7 +163,7 @@ test("an open makes room only once it has waited a round trip itself", async () 
 test("an open ranked above an impatient one makes room for it at once", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const { client, server } = qmuxPair(2n);
+	const { client, server } = qmuxPair(2);
 	try {
 		const low = await openGroup(client, 1);
 		const mid = await openGroup(client, 2);
@@ -197,7 +197,7 @@ test("an open ranked above an impatient one makes room for it at once", async ()
 test("an RTT of 0 reads as no sample, so an open still waits 100 ms", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const { client, server } = qmuxPair(1n);
+	const { client, server } = qmuxPair(1);
 	// A transport may report a zero smoothed RTT before its first sample.
 	Object.assign(client, { getStats: async () => ({ smoothedRtt: 0 }) });
 	try {

@@ -38,8 +38,6 @@ interface Interest {
 	readonly reported: Set<Key>;
 	/** The pending close, set while nothing at or beneath the prefix is watched. */
 	linger?: () => void;
-	/** Closed on purpose, so its end is not a discovery failure. */
-	closing: boolean;
 	/** Narrower requests nothing watches any more, kept open until this one goes. */
 	readonly held: Map<Path.Valid, Interest>;
 }
@@ -179,15 +177,21 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		detach = originWire.attach(false);
 	};
 
+	/**
+	 * Forget `interest` and close its request on purpose: a request no longer in `interests`
+	 * ends with no discovery failure, and a watch arriving meanwhile opens a fresh one.
+	 */
+	const retire = (prefix: Path.Valid, interest: Interest) => {
+		interests.delete(prefix);
+		interest.linger?.();
+		interest.linger = undefined;
+		interest.announced.close();
+	};
+
 	const open = (prefix: Path.Valid) => {
 		if (exclusive) {
 			for (const [other, narrower] of interests) {
-				if (other === prefix || !Path.hasPrefix(prefix, other)) continue;
-				interests.delete(other);
-				narrower.closing = true;
-				narrower.linger?.();
-				narrower.linger = undefined;
-				narrower.announced.close();
+				if (other !== prefix && Path.hasPrefix(prefix, other)) retire(other, narrower);
 			}
 		}
 
@@ -195,7 +199,6 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		const interest: Interest = {
 			announced: conn.routes(prefix, { hidden: true, covering: true, claims: true }),
 			reported: new Set(),
-			closing: false,
 			held: new Map(),
 		};
 		interests.set(prefix, interest);
@@ -229,8 +232,10 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 
 				interest.announced.close();
 				interest.linger?.();
-				if (interests.get(prefix) === interest) interests.delete(prefix);
-				if (!dead && !interest.closing) downgrade(failure);
+				// Only `retire` forgets a live request, and `open` never replaces one at its prefix.
+				const retired = interests.get(prefix) !== interest;
+				if (!retired) interests.delete(prefix);
+				if (!dead && !retired) downgrade(failure);
 				// What this request held now settles on its own, unless it is watched again.
 				for (const [held, narrower] of interest.held) {
 					if (!dead && interests.get(held) === narrower && !beneath.has(held)) release(held, narrower);
@@ -259,13 +264,7 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 			return;
 		}
 		interest.linger?.();
-		interest.linger = after(LINGER, () => {
-			// Forgotten now rather than once its stream winds down, so a watch arriving
-			// meanwhile opens a fresh request instead of reviving this one.
-			interests.delete(prefix);
-			interest.closing = true;
-			interest.announced.close();
-		});
+		interest.linger = after(LINGER, () => retire(prefix, interest));
 	};
 
 	const unsubscribe = originWire.interests((prefix, want) => {
@@ -378,8 +377,5 @@ async function serveRequests(conn: Session, origin: OriginProducer): Promise<voi
 	}
 
 	// Session gone: withdraw our answers, waking a standby session to provide fresh ones.
-	for (const { withdraw } of answered.values()) {
-		withdraw();
-	}
-	answered.clear();
+	for (const { withdraw } of answered.values()) withdraw();
 }

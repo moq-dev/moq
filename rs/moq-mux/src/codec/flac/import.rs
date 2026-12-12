@@ -51,17 +51,11 @@ impl Import {
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
 	/// track, which keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
 	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
 		self.track.finish()
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 
 	/// Close the current group at `end`, or without declaring an end when none is known, so the
@@ -84,16 +78,12 @@ impl Import {
 		self.track.discontinuity()
 	}
 
-	/// Publish one FLAC frame, stamping `pts` or a wall clock when absent.
+	/// Publish one FLAC frame, stamping `pts` or a wall clock when absent, returning the frame's
+	/// timestamp and how long it plays, if known.
 	///
 	/// FLAC is independently decodable, so the frame is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
 	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
-	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
-		self.write(frame.into_bytes(), pts).map(|_| ())
-	}
-
-	/// [`decode`](Self::decode), returning the frame's timestamp and how long it plays, if known.
 	pub(crate) fn write(&mut self, payload: bytes::Bytes, pts: Option<moq_net::Timestamp>) -> crate::Result<Written> {
 		let timestamp = self.track.timestamp(pts)?;
 		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts

@@ -241,7 +241,7 @@ impl Token {
 	}
 
 	/// Decode and decrypt
-	fn decode(key: &dyn HandshakeTokenKey, raw_token_bytes: &[u8]) -> Option<Self> {
+	pub(crate) fn decode(key: &dyn HandshakeTokenKey, raw_token_bytes: &[u8]) -> Option<Self> {
 		// Decrypt
 
 		let nonce_slice_start = raw_token_bytes.len().checked_sub(size_of::<u128>())?;

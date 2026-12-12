@@ -60,11 +60,6 @@ const TYPE_ABSOLUTE_GROUP_END = 0x3n;
 const TYPE_ABSOLUTE_RANGE = 0x4n;
 const TYPE_NEXT_OBJECT = 0x5n;
 
-/** Whether the Range Filters exist on this draft. */
-export function hasRangeFilters(version: IetfVersion): boolean {
-	return isDraft20(version);
-}
-
 const varint = Varint.encodeLeadingOnes;
 const unvarint = Varint.decodeLeadingOnes;
 

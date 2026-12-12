@@ -111,7 +111,7 @@ export interface RouteInfo {
 	 * space, so a subscription resumes from one to another. Pass it to an origin `request` to
 	 * pin this stream.
 	 */
-	readonly identity?: Identity.Valid;
+	readonly identity: Identity.Valid;
 	/** What pulling content via this route costs; lower wins. */
 	readonly cost: Cost;
 	/**
@@ -138,6 +138,7 @@ export interface RouteInfo {
  * @internal
  */
 export function routeInfo(route: WireRoute): RouteInfo {
+	if (route.identity === undefined) throw new Error("a delivered route has an identity");
 	return {
 		identity: route.identity,
 		cost: route.cost,

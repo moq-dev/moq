@@ -36,11 +36,7 @@ fn floored(start: Option<u64>) -> Range {
 		Some(start) => moq_net::track::Start::Time(start),
 		None => moq_net::track::Start::Oldest,
 	};
-	Range {
-		start,
-		end: None,
-		..Default::default()
-	}
+	Range::from(start)
 }
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
@@ -263,13 +259,14 @@ async fn merged(version: &str) -> (Vec<(u64, usize)>, Vec<(u64, usize)>) {
 		let track = remote.track("late").unwrap();
 		async move {
 			let range = match (range.start, min) {
-				(moq_net::track::Start::Oldest, Some(min)) => Range {
-					start: moq_net::track::Start::Live {
+				(moq_net::track::Start::Oldest, Some(min)) => {
+					let mut range = range;
+					range.start = moq_net::track::Start::Live {
 						min: Some(min),
 						max: Some(BUDGET),
-					},
-					..range
-				},
+					};
+					range
+				}
 				_ => range,
 			};
 			let subscription = Subscription::default().with_ranges([range]).with_max(BUDGET);

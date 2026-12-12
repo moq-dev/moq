@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.3.11"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -19,10 +19,13 @@ bytes = { workspace = true }
 futures = { workspace = true }
 # The media max age an ingest declares by default.
 hang = { workspace = true }
+# The SRT driver's clock and timers.
+kio = { workspace = true, features = ["runtime"] }
+# Pure-Rust sans-io SRT (no libsrt / ffmpeg), driven on tokio here. SRT carries MPEG-TS,
+# demuxed by moq-mux.
+kodecs-srt = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-# Pure-Rust SRT (no libsrt / ffmpeg). SRT carries MPEG-TS, demuxed by moq-mux.
-srt-tokio = "0.4"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -30,9 +33,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
-kio = { workspace = true, features = ["runtime"] }
-srt-protocol = "0.4"
 tracing-subscriber = { workspace = true }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [lints]

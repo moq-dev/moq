@@ -36,7 +36,13 @@ export type RendererOutput = {
 	timestamp: Getter<Duration | undefined>;
 	/** Whether the canvas should currently download per the configured distance and tab focus. */
 	visible: Getter<boolean>;
-	/** Why drawing stopped, or undefined while healthy. See {@link Video.RendererOutput.error}. */
+	/**
+	 * Why drawing stopped, or undefined while healthy. Branch on its `name`:
+	 *
+	 * - `"NotSupportedError"`: `"webgpu"` was requested where WebGPU cannot render a `VideoFrame`.
+	 * - `"InvalidStateError"`: the canvas cannot be drawn to anymore, because the GPU went away with
+	 *   no replacement or the canvas already holds another kind of context. Pass a fresh canvas to recover.
+	 */
 	error: Getter<Error | undefined>;
 };
 

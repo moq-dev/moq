@@ -1,6 +1,9 @@
 ---
 name: verify-reconnect
 description: Model-check client reconnect and GOAWAY handovers (`rs/moq-net/src/reconnect.rs`, `moq_tokio::Connection`) with TLA+. Use when changing connect policy, per-dial tokens (`Dials`), predecessor drain/retirement, fallback probes, or redirect redials.
+paths:
+  - "rs/moq-net/**"
+  - "rs/moq-tokio/src/connection.rs"
 ---
 
 # Verify reconnect and GOAWAY handovers

@@ -3,7 +3,7 @@
 //!
 //! These are the parsers `moq auth serve` runs on what any client sends: the JWT in its query,
 //! and the key or key set the token selects. The bodies live here rather than in
-//! `fuzz/fuzz_targets/` because they check through private parts (verifying without the clock),
+//! the root `fuzz/` package's shims because they check through private parts (verifying without the clock),
 //! and so the tests below replay them on stable.
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for
@@ -19,7 +19,7 @@ use crate::{Claims, Key, KeyOperation, KeySet, Prefix, Rate};
 /// One fuzz target body: it returns whether the input parsed.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-auth/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[("token", token), ("jwk", jwk)];
 
 /// The signing keys, fixed so a committed input replays: one per kind of material.
@@ -92,11 +92,8 @@ fn issued() -> &'static [Issued] {
 /// The verify-only halves of the fixed keys as one set, as `moq auth serve` loads a JWK Set.
 fn set() -> &'static KeySet {
 	static SET: OnceLock<KeySet> = OnceLock::new();
-	SET.get_or_init(|| KeySet {
-		keys: keys()
-			.iter()
-			.map(|key| Arc::new(key.public().unwrap_or_else(|_| key.clone())))
-			.collect(),
+	SET.get_or_init(|| {
+		KeySet::new(keys().iter().map(|key| key.public().unwrap_or_else(|_| key.clone()))).expect("distinct kids")
 	})
 }
 
@@ -148,7 +145,7 @@ fn verify(token: &str) -> bool {
 		&& let Ok(claims) = key.verify_claims(token)
 	{
 		let index = set()
-			.keys
+			.keys()
 			.iter()
 			.position(|k| Arc::ptr_eq(k, &key))
 			.expect("from the set");
@@ -200,7 +197,7 @@ pub fn jwk(data: &[u8]) -> bool {
 		},
 		_ => match KeySet::from_str(text) {
 			Ok(set) => {
-				for key in &set.keys {
+				for key in set.keys() {
 					check_key(key);
 				}
 				for issued in issued() {

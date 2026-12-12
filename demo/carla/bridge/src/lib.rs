@@ -47,7 +47,7 @@ use parking_lot::Mutex;
 
 pub use moq_video::Size;
 pub use moq_video::frame::vulkan::{Device, Format};
-pub use source::Source;
+pub use source::{Acquired, Previous, Source};
 
 use server::Output;
 use stream::Stream;

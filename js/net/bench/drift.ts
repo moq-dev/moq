@@ -25,11 +25,14 @@ export async function run(): Promise<void> {
 								: mode === 2 && index % 2 !== 0
 									? Time.Timestamp.fromMicros(ms * 1000)
 									: Time.Timestamp.fromMillis(ms);
-						const tracks = Array.from({ length: publishers }, (_, i) =>
-							// No publisher limit: the retained history is what the readers drift over.
-							new Track.Producer(`p${i}`).accept(
-								mode !== 0 ? { timescale: Time.Timescale.MILLI, maxAge: null } : { maxAge: null },
-							),
+						const tracks = Array.from(
+							{ length: publishers },
+							(_, i) =>
+								// No publisher limit: the retained history is what the readers drift over.
+								new Track.Producer(
+									`p${i}`,
+									mode !== 0 ? { timescale: Time.Timescale.MILLI, maxAge: null } : { maxAge: null },
+								),
 						);
 						const sources: Group.Producer[] = [];
 						const consumers: Group.Consumer[] = [];

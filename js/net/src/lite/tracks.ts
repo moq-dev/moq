@@ -1,5 +1,6 @@
 import { ProtocolViolation } from "../error.ts";
 import type * as Identity from "../identity.ts";
+import type { Kind } from "../listing.ts";
 import * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
 import { decodeError } from "../util/decode_error.ts";
@@ -57,10 +58,10 @@ export class Tracks {
 }
 
 /**
- * A listed track's info on a Tracks Stream: the TRACK_INFO a Track Stream would answer, or with
- * `datagrams`, the DATAGRAMS_INFO a Datagrams Stream would.
+ * A listed track's info on a Tracks Stream: the TRACK_INFO a Track Stream would answer, or for a
+ * datagram track, the DATAGRAMS_INFO a Datagrams Stream would.
  */
-type Listed = { datagrams?: false; info: TrackInfo } | { datagrams: true; info: DatagramsInfo };
+type Listed = { type: "track"; info: TrackInfo } | { type: "datagrams"; info: DatagramsInfo };
 
 /**
  * One event the publisher sends on a Tracks Stream: TRACKS_ADD with the listed track's kind and
@@ -69,27 +70,27 @@ type Listed = { datagrams?: false; info: TrackInfo } | { datagrams: true; info: 
  */
 export type TracksEvent =
 	| ({ kind: "added"; name: string } & Listed)
-	| { kind: "removed"; name: string; datagrams?: boolean }
-	| { kind: "finished"; name: string; datagrams?: boolean }
+	| { kind: "removed"; name: string; type: Kind }
+	| { kind: "finished"; name: string; type: Kind }
 	| { kind: "synced" };
 
-async function encodeKind(w: Writer, datagrams: boolean | undefined): Promise<void> {
-	await w.u53(datagrams ? KIND_DATAGRAMS : KIND_TRACK);
+async function encodeKind(w: Writer, type: Kind): Promise<void> {
+	await w.u53(type === "datagrams" ? KIND_DATAGRAMS : KIND_TRACK);
 }
 
-/** Whether the kind read next is a datagram track; any kind but the two is malformed. */
-async function decodeKind(r: Reader): Promise<boolean> {
+/** The kind read next; any kind but the two is malformed. */
+async function decodeKind(r: Reader): Promise<Kind> {
 	const kind = await r.u53();
-	if (kind === KIND_TRACK) return false;
-	if (kind === KIND_DATAGRAMS) return true;
+	if (kind === KIND_TRACK) return "track";
+	if (kind === KIND_DATAGRAMS) return "datagrams";
 	throw decodeError(new ProtocolViolation(`unknown listed track kind: ${kind}`));
 }
 
 /** A removal's body: its kind, then its name. */
-async function decodeRemoval(r: Reader): Promise<{ name: string; datagrams?: boolean }> {
-	const datagrams = await decodeKind(r);
+async function decodeRemoval(r: Reader): Promise<{ name: string; type: Kind }> {
+	const type = await decodeKind(r);
 	const name = await r.string();
-	return datagrams ? { name, datagrams } : { name };
+	return { name, type };
 }
 
 /** Write one {@link TracksEvent}: its type, then its size-prefixed body. */
@@ -100,7 +101,7 @@ export async function encodeTracksEvent(w: Writer, event: TracksEvent, version: 
 			return Message.encode(
 				w,
 				async (w) => {
-					await encodeKind(w, event.datagrams);
+					await encodeKind(w, event.type);
 					await w.string(event.name);
 					await event.info.encode(w, version);
 				},
@@ -111,7 +112,7 @@ export async function encodeTracksEvent(w: Writer, event: TracksEvent, version: 
 			return Message.encode(
 				w,
 				async (w) => {
-					await encodeKind(w, event.datagrams);
+					await encodeKind(w, event.type);
 					await w.string(event.name);
 				},
 				{ id: event.kind === "removed" ? TRACKS_REMOVE : TRACKS_FINISH },
@@ -129,10 +130,11 @@ export async function decodeTracksEventMaybe(r: Reader, version: Version): Promi
 	switch (typ) {
 		case TRACKS_ADD:
 			return Message.decode(r, async (r): Promise<TracksEvent> => {
-				const datagrams = await decodeKind(r);
+				const type = await decodeKind(r);
 				const name = await r.string();
-				if (datagrams) return { kind: "added", name, datagrams, info: await DatagramsInfo.decode(r, version) };
-				return { kind: "added", name, info: await TrackInfo.decode(r, version) };
+				if (type === "datagrams")
+					return { kind: "added", name, type, info: await DatagramsInfo.decode(r, version) };
+				return { kind: "added", name, type, info: await TrackInfo.decode(r, version) };
 			});
 		case TRACKS_REMOVE:
 			return Message.decode(r, async (r) => ({ kind: "removed", ...(await decodeRemoval(r)) }));

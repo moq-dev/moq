@@ -76,7 +76,11 @@ fn zero_rtt_packets_are_dropped() {
 			.initial_keys(initial_header.dst_cid, Side::Client);
 		// The keys don't matter: the drop precedes decryption.
 		zero_rtt.resize(zero_rtt.len() + 32 + keys.packet.local.tag_len(), 0);
-		encoded.finish(&mut zero_rtt, &*keys.header.local, Some((0, &*keys.packet.local)));
+		encoded.finish(
+			&mut zero_rtt,
+			&*keys.header.local,
+			Some((crate::path::Id::ZERO, 0, &*keys.packet.local)),
+		);
 		// The type bits are outside header protection.
 		const TYPE_BITS: u8 = 0x30;
 		zero_rtt[0] = zero_rtt[0] & !TYPE_BITS | u8::from(LongHeaderType::ZeroRtt) & TYPE_BITS;
@@ -444,10 +448,13 @@ fn stream_above_stream_limit() {
 #[test]
 fn ack_frequency_max_ack_delay_upper_bound() {
 	const LIMIT_US: u64 = (1 << 14) * 1000;
-	// Sequence, Ack-Eliciting Threshold, Requested Max Ack Delay (us), Reordering Threshold
-	let frames = Frames::default().var(FrameType::ACK_FREQUENCY, &[0, 1, LIMIT_US - 1, 1]);
+	// Use a fresh sequence so the peer checks the delay even after an adaptive request.
+	let frames = Frames::default().var(
+		FrameType::ACK_FREQUENCY,
+		&[VarInt::MAX.into_inner(), 1, LIMIT_US - 1, 1],
+	);
 	assert_eq!(server_answer(frames), None);
-	let frames = Frames::default().var(FrameType::ACK_FREQUENCY, &[0, 1, LIMIT_US, 1]);
+	let frames = Frames::default().var(FrameType::ACK_FREQUENCY, &[VarInt::MAX.into_inner(), 1, LIMIT_US, 1]);
 	assert_eq!(server_answer(frames), Some(TransportErrorCode::PROTOCOL_VIOLATION));
 }
 

@@ -2,7 +2,7 @@
 
 ## Goal
 
-A Go, Python, Swift, Kotlin, Dart, or C++ caller that read a group's metadata can start its
+A Go, Python, Swift, Kotlin, or C++ caller that read a group's metadata can start its
 payload read at `MoqMetaGroup::index()` without reading and counting the frames before it.
 The network request still covers the whole group (`fetch_group` starts at frame zero); the
 benefit is local.
@@ -12,7 +12,7 @@ benefit is local.
 Decided 2026-12-04 (maintainer, `/quest-import`): ✅ add `MoqGroupConsumer::skip_to(index)`
 to `moq-ffi` (`rs/moq-ffi/src/consumer.rs`), mirroring Rust's public
 `group::Consumer::skip_to`, and expose it in every wrapper with a group handle (py, go,
-swift, kt, dart, and the C++ SDK's group consumer from `TrackConsumer::recv_group`) (rejected: a `frame_start` on `MoqFetchGroupOptions`, which
+swift, kt, and the C++ SDK's group consumer from `TrackConsumer::recv_group`) (rejected: a `frame_start` on `MoqFetchGroupOptions`, which
 only fetch reads could use).
 
 Decided 2026-12-03 (maintainer, [moq-dev/moq#10382](https://github.com/moq-dev/moq/pull/10382)
@@ -27,12 +27,8 @@ call in its own issue.
 
 Run `just test interop --all`, since it changes `moq-ffi`.
 
-Public API: additive in `moq-ffi`, the five wrappers, and the C++ SDK. Wire: none.
+Public API: additive in `moq-ffi`, the four wrappers, and the C++ SDK. Wire: none.
 
 ## Closes
 
 - [#10540](https://github.com/moq-dev/moq/issues/10540)
-
-## Related
-
-- [Binding metadata consumers](/quest/m3/binding-metadata-consumers.md) - binding access to group metadata

@@ -68,9 +68,8 @@ if (input.mode === "serve") {
 	await reader.u53(); // stream type
 	const header = await Group.decode(reader, version);
 	// Read through the JS ingest into a metadata copy of a millisecond track, as the Rust one is.
-	const track = new TrackProducer("test");
+	const track = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	hooks.metaTrack(track);
-	track.accept({ timescale: Timescale.MILLI, maxAge: null });
 	// A received group, as the ingest opens one before its first frame lands.
 	const group = hooks.createEmpty(track, header.key);
 	const end = await readFrames(reader, group, { scale: 1000, lengthFirst: true });

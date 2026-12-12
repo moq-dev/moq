@@ -287,7 +287,9 @@ async fn a_fetched_untimed_frame_arrives_untimed() {
 		let groups = request.requests();
 		let _track = request.accept(untimed());
 		let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
-			futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
+			futures::future::Either::Left((request, _)) => {
+				request.expect("the fetch reaches the publisher").expect("a live track")
+			}
 			futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
 		};
 		let mut group = request.accept(3, timed()).unwrap().expect("a fresh group");

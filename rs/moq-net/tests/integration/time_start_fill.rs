@@ -50,7 +50,7 @@ type Seen = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
 /// Serve [`HISTORY`] for every fill, answering a time start with the newest group at or
 /// below it when `by_time`, and key by key otherwise.
 async fn serve(requests: Requests, by_time: bool, seen: Seen) {
-	while let Ok(fill) = requests.requested_fill().await {
+	while let Ok(Some(fill)) = requests.requested_fill().await {
 		seen.lock().unwrap().push((fill.start().group, fill.floor()));
 		drop(kio::clock::sim::spawn(serve_fill(fill, by_time)));
 	}
@@ -132,11 +132,7 @@ async fn read(range: Range, by_time: bool) -> (BTreeSet<u64>, Vec<(u64, u64)>) {
 /// containing it, below the start's key.
 #[kio::test]
 async fn a_time_start_is_answered_by_the_group_containing_it() {
-	let range = Range {
-		start: moq_net::track::Start::Time(2500),
-		end: Some(4500),
-		..Default::default()
-	};
+	let range = Range::from(moq_net::track::Start::Time(2500)).with_end(4500);
 	let (read, seen) = read(range, true).await;
 	assert_eq!(read, [2000, 3000, 4000].into());
 	assert_eq!(
@@ -149,11 +145,7 @@ async fn a_time_start_is_answered_by_the_group_containing_it() {
 /// A handler serving key by key serves a time start at a group's own key as that group.
 #[kio::test]
 async fn a_time_start_at_a_key_is_served_key_by_key() {
-	let range = Range {
-		start: moq_net::track::Start::Time(2000),
-		end: Some(4500),
-		..Default::default()
-	};
+	let range = Range::from(moq_net::track::Start::Time(2000)).with_end(4500);
 	let (read, seen) = read(range, false).await;
 	assert_eq!(read, [2000, 3000, 4000].into());
 	assert_eq!(

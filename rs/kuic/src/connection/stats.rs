@@ -98,8 +98,9 @@ impl FrameStats {
 			Frame::AckFrequency(_) => self.ack_frequency += 1,
 			Frame::ImmediateAck => self.immediate_ack += 1,
 			Frame::HandshakeDone => self.handshake_done = self.handshake_done.saturating_add(1),
-			// No counter: `frame::Iter` refuses these without multipath, which no connection
-			// negotiates yet
+			// No counter until failover and the public API adds the five RFC 10069 frame counters
+			// to `FrameStats`; PATH_ACK and the `PATH_` connection ID frames count as their RFC
+			// 9000 forms above
 			Frame::PathAbandon(_)
 			| Frame::PathStatus(_)
 			| Frame::MaxPathId(_)
@@ -190,6 +191,63 @@ pub struct PathStats {
 	pub current_mtu: u16,
 }
 
+impl PathStats {
+	/// Take the RTT, window, estimate, and MTU of the 4-tuple `data` a path runs on now
+	pub(super) fn set_gauges(&mut self, data: &super::PathData) {
+		self.rtt = data.rtt.get();
+		self.min_rtt = data.rtt.min();
+		self.cwnd = data.congestion.window();
+		self.bandwidth_estimate = data.congestion.metrics().bandwidth_estimate;
+		self.current_mtu = data.mtud.current_mtu();
+	}
+
+	/// Add `other`'s counters to these, leaving the RTT, window, estimate, and MTU
+	pub(crate) fn add_counters(&mut self, other: &Self) {
+		// Named in full, so a counter added later cannot be left out of the sum unnoticed
+		let Self {
+			rtt: _,
+			min_rtt: _,
+			cwnd: _,
+			bandwidth_estimate: _,
+			congestion_events,
+			spurious_congestion_events,
+			lost_packets,
+			lost_bytes,
+			sent_packets,
+			sent_plpmtud_probes,
+			lost_plpmtud_probes,
+			sent_bandwidth_probes,
+			sent_bandwidth_probe_bytes,
+			black_holes_detected,
+			cwnd_blocked,
+			pacing_blocked,
+			current_mtu: _,
+		} = *other;
+		self.congestion_events += congestion_events;
+		self.spurious_congestion_events += spurious_congestion_events;
+		self.lost_packets += lost_packets;
+		self.lost_bytes += lost_bytes;
+		self.sent_packets += sent_packets;
+		self.sent_plpmtud_probes += sent_plpmtud_probes;
+		self.lost_plpmtud_probes += lost_plpmtud_probes;
+		self.sent_bandwidth_probes += sent_bandwidth_probes;
+		self.sent_bandwidth_probe_bytes += sent_bandwidth_probe_bytes;
+		self.black_holes_detected += black_holes_detected;
+		self.cwnd_blocked += cwnd_blocked;
+		self.pacing_blocked += pacing_blocked;
+	}
+}
+
+/// The counters a connection keeps itself, which [`Stats`] reports beside its paths' and its
+/// streams'
+#[derive(Debug, Default, Copy, Clone)]
+pub(super) struct Counters {
+	pub(super) udp_tx: UdpStats,
+	pub(super) udp_rx: UdpStats,
+	pub(super) frame_tx: FrameStats,
+	pub(super) frame_rx: FrameStats,
+}
+
 /// Connection statistics
 #[derive(Debug, Default, Copy, Clone)]
 #[non_exhaustive]
@@ -202,7 +260,9 @@ pub struct Stats {
 	pub frame_tx: FrameStats,
 	/// Statistics about frames received on a connection
 	pub frame_rx: FrameStats,
-	/// Statistics related to the current transmission path
+	/// The paths' statistics: every path's counters summed, those of paths a multipath connection
+	/// has since freed included, with the RTT, window, bandwidth estimate, and MTU of the path
+	/// carrying data
 	pub path: PathStats,
 	/// Connection-level receive flow control
 	pub credit: CreditStats,

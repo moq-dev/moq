@@ -82,5 +82,51 @@ pub(crate) use stream::build as build_stream_session;
 mod websocket;
 #[cfg(test)]
 pub(crate) use websocket::Ping;
-// Named only in `Driver<WsTransport<_>>`, so a caller can hold or wrap a WebSocket driver.
-pub use websocket::WsTransport;
+pub(crate) use websocket::WsTransport;
+
+/// Implement [`Transport`] for a newtype by forwarding every method to its only field, so a
+/// transport module can name its driver without exposing the third-party types inside it.
+macro_rules! forward {
+	($wrapper:ident) => {
+		$crate::transport::forward!(@impl [] $wrapper);
+	};
+	($wrapper:ident<$t:ident>, $($bound:tt)*) => {
+		$crate::transport::forward!(@impl [$t: $($bound)*] $wrapper<$t>);
+	};
+	(@impl [$($generics:tt)*] $wrapper:ty) => {
+		impl<$($generics)*> $crate::transport::Transport for $wrapper {
+			fn bind(&mut self, config: &$crate::Config) {
+				self.0.bind(config)
+			}
+
+			fn poll_recv(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<bytes::Bytes, $crate::Error>> {
+				self.0.poll_recv(waiter)
+			}
+
+			fn poll_ready(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<(), $crate::Error>> {
+				self.0.poll_ready(waiter)
+			}
+
+			fn send(&mut self, record: bytes::Bytes) -> Result<(), $crate::Error> {
+				self.0.send(record)
+			}
+
+			fn poll_flush(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<(), $crate::Error>> {
+				self.0.poll_flush(waiter)
+			}
+
+			fn poll_close(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<(), $crate::Error>> {
+				self.0.poll_close(waiter)
+			}
+
+			fn socket_stats(&self) -> Option<$crate::SharedSocketStats> {
+				self.0.socket_stats()
+			}
+
+			fn address(&self) -> moq_net::transport::Address {
+				self.0.address()
+			}
+		}
+	};
+}
+pub(crate) use forward;

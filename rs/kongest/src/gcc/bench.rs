@@ -2,7 +2,7 @@
 //! so its cost grows with the packets each ACK carries.
 
 use super::*;
-use crate::Acked;
+use crate::{Acked, StampSent};
 use cpu_time::ThreadTime;
 
 const PACKET: u16 = 1200;
@@ -23,7 +23,7 @@ fn measure(flight: usize, batch: usize, steady: bool) -> Duration {
         let now = base.saturating_add(Duration::from_micros(pn as u64));
         sent.push((
             now,
-            gcc.on_sent(Sent {
+            gcc.stamp_sent(Sent {
                 now,
                 bytes: PACKET,
                 in_flight: (pn as u64 + 1) * bytes,
@@ -51,16 +51,19 @@ fn measure(flight: usize, batch: usize, steady: bool) -> Duration {
             packet,
             received: Some((at - base).saturating_add(Duration::from_millis(5))),
         }));
-        gcc.on_ack(Ack {
-            now,
-            packets: &acked,
-            in_flight,
-            app_limited: false,
-            rtt: Duration::from_millis(10),
-        });
+        gcc.on_ack(
+            Ack {
+                now,
+                packets: &acked,
+                in_flight,
+                app_limited: false,
+                rtt: Duration::from_millis(10),
+            },
+            &mut Delivery::default(),
+        );
         if steady {
             for pn in first..end {
-                let packet = gcc.on_sent(Sent {
+                let packet = gcc.stamp_sent(Sent {
                     now,
                     bytes: PACKET,
                     in_flight: in_flight + (pn - first + 1) as u64 * bytes,

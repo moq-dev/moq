@@ -19,7 +19,15 @@ export async function connect(props: Moq.Connection.ConnectProps): Promise<Moq.C
 		serverCertificateHashes: [{ algorithm: "sha-256", value: Uint8Array.from(Buffer.from(hash, "hex")) }],
 	});
 	await transport.ready;
-	const connection = await Moq.Connection.connect({ ...props, transport });
+	// A supplied transport takes none of the dial's options.
+	const {
+		versions: _versions,
+		webtransport: _webtransport,
+		websocket: _websocket,
+		urlAuth: _urlAuth,
+		...rest
+	} = props;
+	const connection = await Moq.Connection.connect({ ...rest, transport });
 	if (connection.version !== version) {
 		connection.close();
 		throw new Error(`requested ${version}, negotiated ${connection.version}`);

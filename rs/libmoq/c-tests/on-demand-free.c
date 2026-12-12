@@ -1,9 +1,9 @@
 // An on-demand publisher ends a track nobody wants by freeing its handle with `*_free`. Each
 // handle that can serve one is checked both ways: freed idle, the track ends cleanly and the
-// handle is released; freed while a reader that joined since still wants the track, the broadcast
-// asks its request handler for the track again, the handler serves it with a handle of the same
-// kind, and the reader reads what that one writes. The reader joins through an origin, as a
-// remote one does.
+// handle is released; served from a request and freed while its reader still wants the track, the
+// broadcast asks its request handler for the track again, the handler serves it with a handle of
+// the same kind, and the reader reads what that one writes. The reader joins through an origin, as
+// a remote one does.
 #include <moq.h>
 
 #include <pthread.h>
@@ -84,8 +84,11 @@ typedef struct {
 #define SERVED_AT 10000000
 
 // hang's media track info: a microsecond timescale and a 30-second max age, at the kind's priority.
-#define MEDIA_INFO(prio) {prio, 30000000, false, 1000000, true, 0, false, 0, false, MOQ_COMPRESSION_NONE}
+#define MEDIA_INFO(prio) {prio, 30000000, false, 1000000, 0, false, 0, false, MOQ_COMPRESSION_NONE}
 static const moq_track_info AUDIO_INFO = MEDIA_INFO(80);
+
+// A raw track timed in microseconds, as every write here is.
+static const moq_track_info RAW_INFO = {.timescale = 1000000};
 
 // Accept `request` as a raw track with `info`, and write one frame to it.
 static int32_t serve_raw(uint32_t request, const moq_track_info *info) {
@@ -117,8 +120,8 @@ static void check_idle(const Handle *ops, uint32_t handle) {
 static uint32_t handler;
 static Queue *requests;
 
-// A handle whose reader joined is freed: the broadcast asks for the track again, and the reader
-// reads what the handle serving that request writes, past any group it already read.
+// A handle serving a request is freed while read: the broadcast asks for the track again, and the
+// reader reads what the handle serving that request writes, past any group it already read.
 static void check_wanted(const Handle *ops, uint32_t handle, const char *name, int32_t reader, Queue *frames) {
     Queue *demand = queue_new();
     int32_t watcher = ops->demand(handle, on_code, demand);
@@ -168,7 +171,7 @@ static int32_t track_demand(uint32_t track, moq_status_callback on_demand, void 
 }
 
 static int32_t serve_track(uint32_t request) {
-    return serve_raw(request, NULL);
+    return serve_raw(request, &RAW_INFO);
 }
 
 static const Handle TRACK = {moq_publish_track_free, track_demand, serve_track, moq_publish_track_finish};
@@ -181,7 +184,7 @@ static int32_t media_demand(uint32_t media, moq_status_callback on_demand, void 
     return moq_publish_media_demand(media, on_demand, user_data);
 }
 
-// A media track's renewal is accepted raw, with the info the importer published it with.
+// A media track's renewal is accepted raw, with the info the importer first served it with.
 static int32_t serve_media(uint32_t request) {
     return serve_raw(request, &AUDIO_INFO);
 }
@@ -195,17 +198,17 @@ static int32_t audio_demand(uint32_t producer, moq_status_callback on_demand, vo
 }
 
 static const moq_audio_encoder_input AUDIO_INPUT = {MOQ_AUDIO_SAMPLE_FORMAT_F32, 48000, 2};
-static const moq_audio_encoder_output AUDIO_OUTPUT = {"pcm", 3, 0, 0, 0, 0};
+static const moq_audio_encoder_output AUDIO_OUTPUT = {MOQ_AUDIO_CODEC_PCM, 0, 0, 0, 0};
 
 static int32_t encode_audio(uint32_t broadcast, const char *name) {
-    return moq_encode_audio(broadcast, name, strlen(name), &AUDIO_INPUT, &AUDIO_OUTPUT, 0);
+    return moq_encode_audio(broadcast, name, strlen(name), &AUDIO_INPUT, &AUDIO_OUTPUT, NULL);
 }
 
 // 20 ms of stereo silence.
 static float silence[960 * 2];
 
 static int32_t serve_audio(uint32_t request) {
-    int32_t producer = moq_track_request_encode_audio(request, &AUDIO_INPUT, &AUDIO_OUTPUT, 0);
+    int32_t producer = moq_track_request_encode_audio(request, &AUDIO_INPUT, &AUDIO_OUTPUT, NULL);
     CHECK(producer > 0);
     for (uint64_t i = 0; i < 3; i++) {
         moq_audio_frame frame = {{SERVED_AT + i * 20000, 1000000, true}, (const uint8_t *)silence, sizeof(silence)};
@@ -240,7 +243,7 @@ static const moq_video_encoder_output VIDEO_OUTPUT = {
 };
 
 static int32_t encode_video(uint32_t broadcast) {
-    return moq_encode_video(broadcast, &VIDEO_INPUT, &VIDEO_OUTPUT, NULL);
+    return moq_encode_video(broadcast, NULL, 0, &VIDEO_INPUT, &VIDEO_OUTPUT, NULL);
 }
 
 static int32_t serve_video(uint32_t request) {
@@ -261,21 +264,13 @@ static int32_t join(uint32_t consume, const char *name, Queue *frames) {
     return reader;
 }
 
-// The name of the first video rendition on `consume`'s catalog, once it has one.
-static void video_name(uint32_t consume, char *name, size_t size) {
-    Queue *catalogs = queue_new();
-    int32_t task = moq_consume_catalog(consume, 0, on_code, catalogs);
-    CHECK(task > 0);
-    int32_t catalog = next(catalogs);
-    CHECK(catalog > 0);
-    moq_video_config config;
-    memset(&config, 0, sizeof(config));
-    CHECK(moq_consume_video_config((uint32_t)catalog, 0, &config) == 0);
-    CHECK(config.name_len < size);
-    memcpy(name, config.name, config.name_len);
-    name[config.name_len] = 0;
-    CHECK(moq_consume_catalog_free((uint32_t)catalog) == 0);
-    CHECK(moq_consume_catalog_cancel((uint32_t)task) == 0);
+// Subscribe to `name` on `consume` as `join` does, and return the request the broadcast makes for
+// it.
+static uint32_t ask(uint32_t consume, const char *name, Queue *frames, int32_t *reader) {
+    *reader = join(consume, name, frames);
+    int32_t request = next(requests);
+    CHECK(request > 0);
+    return (uint32_t)request;
 }
 
 int main(void) {
@@ -303,29 +298,27 @@ int main(void) {
     uint32_t consume = (uint32_t)joined;
 
     // Raw tracks.
-    int32_t track = moq_publish_track(broadcast, "idle", 4, NULL);
+    int32_t track = moq_publish_track(broadcast, "idle", 4, &RAW_INFO);
     CHECK(track > 0);
     check_idle(&TRACK, (uint32_t)track);
 
+    // Only a track served from a request is asked for again, so each wanted one is served from one.
     Queue *track_frames = queue_new();
-    track = moq_publish_track(broadcast, "wanted", 6, NULL);
+    int32_t reader;
+    track = moq_track_request_accept(ask(consume, "wanted", track_frames, &reader), &RAW_INFO);
     CHECK(track > 0);
-    int32_t reader = join(consume, "wanted", track_frames);
     check_wanted(&TRACK, (uint32_t)track, "wanted", reader, track_frames);
 
-    // Media tracks, which a track request creates once the reader has asked for the name.
+    // Media tracks.
     moq_audio_init init = {MOQ_AUDIO_FORMAT_OPUS, OPUS_HEAD, sizeof(OPUS_HEAD), NULL, 0, {0}};
     int32_t media = moq_publish_audio(broadcast, &init);
     CHECK(media > 0);
     check_idle(&MEDIA, (uint32_t)media);
 
     Queue *media_frames = queue_new();
-    reader = join(consume, "requested", media_frames);
-    int32_t request = next(requests);
-    CHECK(request > 0);
-    media = moq_track_request_audio((uint32_t)request, &init);
+    media = moq_track_request_audio(ask(consume, "wanted-media", media_frames, &reader), &init);
     CHECK(media > 0);
-    check_wanted(&MEDIA, (uint32_t)media, "requested", reader, media_frames);
+    check_wanted(&MEDIA, (uint32_t)media, "wanted-media", reader, media_frames);
 
     // Encoded audio.
     int32_t audio = encode_audio(broadcast, "idle-audio");
@@ -333,31 +326,28 @@ int main(void) {
     check_idle(&AUDIO, (uint32_t)audio);
 
     Queue *audio_frames = queue_new();
-    audio = encode_audio(broadcast, "wanted-audio");
+    uint32_t request = ask(consume, "wanted-audio", audio_frames, &reader);
+    audio = moq_track_request_encode_audio(request, &AUDIO_INPUT, &AUDIO_OUTPUT, 0);
     CHECK(audio > 0);
-    reader = join(consume, "wanted-audio", audio_frames);
     check_wanted(&AUDIO, (uint32_t)audio, "wanted-audio", reader, audio_frames);
 
-    // Encoded video. A rendition is named by the catalog once the encoder has produced a keyframe,
-    // so the idle one is checked first and the other is primed before its reader asks.
+    // Encoded video, the served one writing a group the freed handle leaves for its renewal.
     int32_t video = encode_video(broadcast);
     CHECK(video > 0);
     check_idle(&VIDEO, (uint32_t)video);
 
     Queue *video_frames = queue_new();
-    video = encode_video(broadcast);
+    request = ask(consume, "wanted-video", video_frames, &reader);
+    video = moq_track_request_encode_video(request, &VIDEO_INPUT, &VIDEO_OUTPUT, NULL);
     CHECK(video > 0);
     write_video((uint32_t)video, 0);
-    char name[64];
-    video_name(consume, name, sizeof(name));
-    reader = join(consume, name, video_frames);
-    check_wanted(&VIDEO, (uint32_t)video, name, reader, video_frames);
+    check_wanted(&VIDEO, (uint32_t)video, "wanted-video", reader, video_frames);
 
     CHECK(moq_publish_requests_cancel(handler) == 0);
     CHECK(moq_consume_close(consume) == 0);
     CHECK(moq_route_free((uint32_t)route) == 0);
     CHECK(moq_publish_close(broadcast) == 0);
     CHECK(moq_origin_close((uint32_t)origin) == 0);
-    fprintf(stderr, "C *_free ends an idle track and hands a wanted one to the next request passed\n");
+    fprintf(stderr, "C *_free ends an idle track and hands a served one to the next request passed\n");
     return 0;
 }

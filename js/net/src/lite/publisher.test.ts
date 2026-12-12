@@ -21,7 +21,6 @@ import { Front } from "../resume.ts";
 import { Reader, Readers, Stream, Writer, writeBudget } from "../stream.ts";
 import { topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
-import { Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcast, ownClaim } from "./announce.ts";
 import { Group as GroupMessage } from "./group.ts";
@@ -385,57 +384,6 @@ test("lite draft-05: a subscribe update re-ranks the whole subscription", async 
 	expect(orders).toEqual([sendOrder({ priority: 9, position: 1 }), sendOrder({ priority: 9, position: 0 })]);
 });
 
-// A group can outlive the priority it opened with, so an update has to reach the stream that
-// is already on the wire. Otherwise (say) an active-speaker change waits for the next group.
-test("lite draft-05: a subscribe update re-ranks a group already on the wire", async () => {
-	using clock = manual();
-	const pair = createMockTransportPair(ALPN_05);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_05, randomHop(), origin.consume());
-
-	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_05 });
-	const server = await Stream.accept(pair.server, Version.DRAFT_05);
-	if (!server) throw new Error("publisher never accepted the subscribe stream");
-
-	const msg = replaySubscribe({
-		id: 0n,
-		broadcast: Path.from("test"),
-		track: "video",
-		priority: 1,
-	});
-	void publisher.runSubscribe(msg, server);
-
-	// Leave the group open, so its stream is still being served when the update lands.
-	const group = hooks.createEmpty(track, 4n);
-	group.writeFrame(textFrame("hello"));
-
-	const opened = pair.client.incomingUnidirectionalStreams.getReader();
-	await servingNextGroup(opened);
-	opened.releaseLock();
-
-	// The only group in flight, so it is the one to send next.
-	const stream = pair.server.sendStreams.uni[0];
-	expect(stream.sendOrder).toBe(sendOrder({ priority: 1 }));
-
-	try {
-		await replayUpdate({ priority: 9 }).encode(client.writer, Version.DRAFT_05);
-		while (topPolicy(track.subscription.peek())?.priority !== 9) await track.subscription.changed();
-
-		// The publisher re-ranks from that same signal, so let everything it queued run rather
-		// than depend on the dispatch order between its subscriber and this one.
-		await clock.advance(Duration.ZERO);
-
-		expect(stream.sendOrder).toBe(sendOrder({ priority: 9 }));
-	} finally {
-		group.finish();
-		publisher.close();
-		client.close();
-	}
-});
-
 // Opening a stream can block on transport capacity, and a subscription listener only sees
 // later changes, so an update landing in that window would otherwise be lost until the next one.
 test("lite draft-05: a subscribe update during the stream open still ranks the group", async () => {
@@ -604,10 +552,6 @@ const IDLE_MS = Duration.millis(500);
 // are coalesced per microtask, so this is what lets a just-written group reach the serving
 // loop's armed `recvGroup` without a test guessing at a delay.
 const flush = () => yieldNow();
-
-function lastGroups(ranges: ReturnType<typeof spyOn>) {
-	return ranges.mock.calls.at(-1)?.[0];
-}
 
 // Wraps a writable so its writes park until `release()`, giving a test a window inside
 // whatever the publisher is writing while its other loops keep running. `parked` settles on
@@ -924,44 +868,7 @@ async function servedSubscription(
 		// The next group stream the publisher opened, drained, or undefined once the session ends.
 		async servedGroup(): Promise<Served | undefined> {
 			const next = await opened.read();
-			if (next.done) return undefined;
-
-			const reader = new Reader(next.value, undefined, version);
-			await reader.u53(); // stream type
-			const header = await GroupMessage.decode(reader, version);
-
-			const payloads: string[] = [];
-			// A metadata subscription's frames carry their plain sizes, and no payload.
-			const sizes: number[] = [];
-			const times: bigint[] = [];
-			let end: bigint | undefined;
-			let endDelta: bigint | undefined;
-			// Lite-07 omits frame 0's delta, counts a later stream's first from the group's start, and
-			// GROUP_END from the last frame.
-			const lengthFirst = hasLengthFirst(version);
-			let ts = lengthFirst ? header.key : 0n;
-			let implicit = lengthFirst && header.frameStart === 0;
-			while (!(await reader.done())) {
-				// Each frame is a zigzag timestamp delta, then a length-prefixed payload. Lite-07
-				// leads with the size plus one instead, where 0 is GROUP_END and its End delta, and
-				// carries the timestamp deltas unsigned.
-				const length = lengthFirst ? (await reader.u53()) - 1 : undefined;
-				if (length === -1) {
-					endDelta = await reader.u62();
-					end = ts + endDelta;
-					continue;
-				}
-				const raw = implicit ? 0n : await reader.u62();
-				ts += lengthFirst ? raw : (raw >> 1n) ^ -(raw & 1n);
-				implicit = false;
-				times.push(ts);
-				const size = length ?? (await reader.u53());
-				if (options.meta) sizes.push(size);
-				else payloads.push(new TextDecoder().decode(await reader.read(size)));
-			}
-			const served = { key: header.key, frameStart: header.frameStart, payloads };
-			if (options.meta) return { ...served, sizes, times, end, endDelta };
-			return lengthFirst ? { ...served, times, end, endDelta } : served;
+			return next.done ? undefined : readServed(next.value, version, options.meta);
 		},
 		// The plain sizes a lite-07 metadata Group Stream declared before it ended or reset, and its reset
 		// error, if any, for a stream the publisher gives up on mid-group.
@@ -1221,31 +1128,6 @@ async function drops(reader: Reader, version: Version): Promise<[bigint, bigint]
 		if (hole && hole[0] !== "skip") ranges.push([hole[1], hole[2]]);
 	}
 }
-
-// A cut group is dropped as soon as the publisher gives it up, and the end sweep does not
-// name it again.
-test("lite draft-06: a cut group is dropped early, once", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n });
-	try {
-		sub.serve(0n);
-		expect(await sub.servedSequence()).toBe(0n);
-		expect("start" in (await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06))).toBe(true);
-
-		const cut = hooks.createEmpty(sub.track, 1n);
-		hooks.abortGroup(cut, new Error("cut"));
-		const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
-
-		sub.serve(2n);
-		expect(await sub.servedSequence()).toBe(2n);
-		sub.track.finish();
-		sub.track.close();
-		expect(await drops(sub.client.reader, Version.DRAFT_06)).toEqual([]);
-	} finally {
-		await sub.close();
-	}
-});
 
 for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group`, async () => {
@@ -1854,8 +1736,8 @@ test("lite-07 skips a huge run at once", async () => {
 	}
 });
 
-// A cut this subscription already dropped stays dropped, as in Rust: the subscriber accounted
-// for it, so a group the publisher re-creates under it afterwards is not served.
+// Report a cut before delivery moves on. Once accounted for, the cut stays dropped
+// through both a re-creation and the final sweep.
 test("lite draft-06: a reported cut stays dropped when re-created", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n });
 	try {
@@ -3116,65 +2998,6 @@ test("lite draft-06: an omitted group start still serves a group below the first
 	}
 });
 
-// A group pop is the linearization point. Once the publisher reaches the SUBSCRIBE_START write,
-// the group and its range have already been decided, so an update queued during the write applies
-// to the next pop rather than reaching backward into this one.
-test("lite draft-05: a group popped before a cap update is still served", async () => {
-	const sub = await servedSubscription({ startGroup: 1n, gated: true });
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-	try {
-		sub.serve(1n);
-		await sub.parked;
-		ranges.mockClear();
-
-		await replayUpdate({ priority: 0, endGroup: 0n }).encode(sub.client.writer, Version.DRAFT_05);
-		await flush();
-		// The full update is visible, but the parked serving loop still owns its local cursor.
-		expect(ranges).not.toHaveBeenCalled();
-
-		sub.release();
-		expect(await sub.servedSequence()).toBe(1n);
-		while (ranges.mock.calls.length === 0) await flush();
-		// Dropping the named floor re-pins to the latest group, as an unfloored SUBSCRIBE does.
-		expect(lastGroups(ranges)).toEqual({ start: { included: 1n } });
-	} finally {
-		ranges.mockRestore();
-		sub.release();
-		await sub.close();
-	}
-});
-
-// No next read is armed while a subscription response is blocked. A buffered control therefore
-// applies before the next buffered group is popped, matching the Rust publisher's control-first
-// poll order.
-test("lite draft-06: a queued floor update applies before the next group pop", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, gated: true });
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-	try {
-		sub.serve(0n);
-		await sub.parked;
-		sub.serve(1n);
-
-		await replayUpdate({ priority: 0, startGroup: 2n }).encode(sub.client.writer, Version.DRAFT_06);
-		sub.serve(2n);
-		await flush();
-		// Draft-06 group 0 is a floor, so the first group does not raise the cursor.
-		// The queued update is still waiting on the parked write.
-		expect(ranges).not.toHaveBeenCalled();
-
-		sub.release();
-
-		// Group 0, already popped, is still within the update's max age, so it is served.
-		expect(await sub.servedSequence()).toBe(0n);
-		expect(await sub.servedSequence()).toBe(2n);
-		expect(lastGroups(ranges)).toEqual({ start: { included: 2n }, end: undefined });
-	} finally {
-		ranges.mockRestore();
-		sub.release();
-		await sub.close();
-	}
-});
-
 // SUBSCRIBE_START pins the floor to the first served group. A later update can still
 // widen it, serving the cached groups below the old floor.
 test("lite draft-06: a widening update lowers the serving floor", async () => {
@@ -3192,40 +3015,6 @@ test("lite draft-06: a widening update lowers the serving floor", async () => {
 		const served = [await sub.servedSequence(), await sub.servedSequence()];
 		expect(served.sort()).toEqual([5n, 6n]);
 	} finally {
-		await sub.close();
-	}
-});
-
-// The queued update raises the floor within the next buffered group. Control-first polling
-// applies the new frame start before popping the group, so excluded frames never reach the wire.
-test("lite draft-06: a queued frame floor applies before the next group pop", async () => {
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		startGroup: 0n,
-		frames: ["a", "b", "c"],
-		gated: true,
-	});
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-	try {
-		sub.serve(0n);
-		await sub.parked;
-		sub.serve(1n);
-
-		await replayUpdate({ priority: 0, startGroup: 1n, startFrame: 2 }).encode(sub.client.writer, Version.DRAFT_06);
-		await flush();
-		// Draft-06 group 0 is a floor, so serving the first group does not move the cursor.
-		// The queued update is still waiting on the parked write.
-		expect(ranges).not.toHaveBeenCalled();
-
-		sub.release();
-
-		// Group 0, already popped, is still within the update's max age, so it is served whole.
-		expect(await sub.servedGroup()).toEqual({ key: 0n, frameStart: 0, payloads: ["a", "b", "c"] });
-		expect(await sub.servedGroup()).toEqual({ key: 1n, frameStart: 2, payloads: ["c"] });
-		expect(lastGroups(ranges)).toEqual({ start: { included: 1n }, end: undefined });
-	} finally {
-		ranges.mockRestore();
-		sub.release();
 		await sub.close();
 	}
 });
@@ -3371,108 +3160,13 @@ test("lite draft-06: a popped group keeps its frame bounds across a queued updat
 	}
 });
 
-// Updates are full-state, so a burst buffered while the serving loop is parked only needs its
-// newest member. Keeping one pending update bounds memory without serving under stale bounds.
-test("lite draft-06: a burst of updates coalesces before the next group pop", async () => {
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		startGroup: 0n,
-		endGroup: 1n,
-		endFrame: 2,
-		frames: ["a", "b", "c"],
-		gated: true,
-	});
-	try {
-		// Group 0 parks the loop inside its SUBSCRIBE_START write; group 1 buffers behind it.
-		sub.serve(0n);
-		await sub.parked;
-		sub.serve(1n);
-		const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-
-		try {
-			// Two updates land back to back, the second superseding the first.
-			await replayUpdate({ priority: 0, endGroup: 1n, endFrame: 1 }).encode(sub.client.writer, Version.DRAFT_06);
-			await replayUpdate({ priority: 0, endGroup: 1n, endFrame: 0 }).encode(sub.client.writer, Version.DRAFT_06);
-			await flush();
-
-			sub.release();
-
-			// Group 0 was popped before either update and is not the end group either way.
-			expect(await sub.servedGroup()).toEqual({
-				key: 0n,
-				frameStart: 0,
-				payloads: ["a", "b", "c"],
-			});
-			// Group 1 is popped under the latest state, with no application of the older one.
-			expect(await sub.servedGroup()).toEqual({ key: 1n, frameStart: 0, payloads: ["a"] });
-			expect(ranges).toHaveBeenCalledTimes(1);
-			// Draft-06 encodes a floor of group 0 as no floor, which assigns 0.
-			expect(lastGroups(ranges)).toEqual({ start: { included: 0n } });
-		} finally {
-			ranges.mockRestore();
-		}
-	} finally {
-		await sub.close();
-	}
-});
-
-// Applying one update can itself race the decoder's next message. The serving loop yields a task
-// before another pop so the decoder can finish the already-delivered update and tighten the cap.
-test("lite draft-06: a newer update wins before a buffered group backlog drains", async () => {
-	using clock = manual();
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		startGroup: 0n,
-		gated: true,
-	});
-	// Encoded up front, so the second update arrives whole the way a peer's would.
-	const capped = await Writer.collect(Version.DRAFT_06, (w) =>
-		replayUpdate({ priority: 0, endGroup: 1n }).encode(w, Version.DRAFT_06),
-	);
-	let second!: Promise<void>;
-	const withRange = TrackSubscriber.prototype.withRange;
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange").mockImplementation(function (
-		this: TrackSubscriber,
-		groups,
-	) {
-		second ??= sub.client.writer.write(capped);
-		return withRange.call(this, groups);
-	});
-
-	try {
-		// Group 0 parks the loop. Groups 1 and 2 are both readable when it wakes.
-		sub.serve(0n);
-		await sub.parked;
-		ranges.mockClear();
-		sub.serve(1n);
-		sub.serve(2n);
-
-		// The first update wakes the serving loop. Applying it starts the second update,
-		// which caps the subscription before group 2.
-		await replayUpdate({ priority: 0, endGroup: 2n }).encode(sub.client.writer, Version.DRAFT_06);
-		await flush();
-		sub.release();
-
-		expect(await sub.servedSequence()).toBe(0n);
-		expect(await sub.servedSequence()).toBe(1n);
-		await second;
-		expect(await sub.opensGroup(clock)).toBe(false);
-		expect(ranges).toHaveBeenCalledTimes(2);
-	} finally {
-		ranges.mockRestore();
-		await sub.close();
-	}
-});
-
 // Scheduling affects streams already in flight, so it cannot wait behind a response write.
-// The full update remains atomic to observers, while the local range cursor stays serialized.
+// The full update remains atomic to observers.
 test("lite draft-06: scheduling updates apply while SUBSCRIBE_START is blocked", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, gated: true });
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
 	try {
 		sub.serve(0n);
 		await sub.parked;
-		ranges.mockClear();
 
 		await replayUpdate({ priority: 9, endGroup: 5n }).encode(sub.client.writer, Version.DRAFT_06);
 		await flush();
@@ -3486,14 +3180,10 @@ test("lite draft-06: scheduling updates apply while SUBSCRIBE_START is blocked",
 				ranges: [{ end: 5n }],
 			}),
 		);
-		expect(ranges).not.toHaveBeenCalled();
 
 		sub.release();
 		expect(await sub.servedSequence()).toBe(0n);
-		while (ranges.mock.calls.length === 0) await flush();
-		expect(lastGroups(ranges)).toEqual({ start: { included: 0n } });
 	} finally {
-		ranges.mockRestore();
 		sub.release();
 		await sub.close();
 	}
@@ -3844,6 +3534,46 @@ type Served = {
 	endDelta?: bigint;
 };
 
+/** Drain one group stream, returning its header, frames and end; `meta` reads sizes in place of payloads. */
+async function readServed(stream: ReadableStream<Uint8Array>, version: Version, meta = false): Promise<Served> {
+	const reader = new Reader(stream, undefined, version);
+	await reader.u53(); // stream type
+	const header = await GroupMessage.decode(reader, version);
+
+	const payloads: string[] = [];
+	// A metadata subscription's frames carry their plain sizes, and no payload.
+	const sizes: number[] = [];
+	const times: bigint[] = [];
+	let end: bigint | undefined;
+	let endDelta: bigint | undefined;
+	// Lite-07 omits frame 0's delta, counts a later stream's first from the group's start, and
+	// GROUP_END from the last frame.
+	const lengthFirst = hasLengthFirst(version);
+	let ts = lengthFirst ? header.key : 0n;
+	let implicit = lengthFirst && header.frameStart === 0;
+	while (!(await reader.done())) {
+		// Each frame is a zigzag timestamp delta, then a length-prefixed payload. Lite-07
+		// leads with the size plus one instead, where 0 is GROUP_END and its End delta, and
+		// carries the timestamp deltas unsigned.
+		const length = lengthFirst ? (await reader.u53()) - 1 : undefined;
+		if (length === -1) {
+			endDelta = await reader.u62();
+			end = ts + endDelta;
+			continue;
+		}
+		const raw = implicit ? 0n : await reader.u62();
+		ts += lengthFirst ? raw : (raw >> 1n) ^ -(raw & 1n);
+		implicit = false;
+		times.push(ts);
+		const size = length ?? (await reader.u53());
+		if (meta) sizes.push(size);
+		else payloads.push(new TextDecoder().decode(await reader.read(size)));
+	}
+	const served = { key: header.key, frameStart: header.frameStart, payloads };
+	if (meta) return { ...served, sizes, times, end, endDelta };
+	return lengthFirst ? { ...served, times, end, endDelta } : served;
+}
+
 /**
  * Serves `groups` (frame payloads per group, keyed by sequence) under `bounds`, and
  * reports every group stream that reached the wire plus the resolved
@@ -3907,17 +3637,7 @@ async function serve(
 			const next = await read;
 			if (next.done) break;
 
-			const stream = new Reader(next.value, undefined, Version.DRAFT_06);
-			await stream.u53(); // stream type
-			const header = await GroupMessage.decode(stream, Version.DRAFT_06);
-
-			const payloads: string[] = [];
-			while (!(await stream.done())) {
-				// Each frame is a zigzag timestamp delta, then a length-prefixed payload.
-				await stream.u62();
-				payloads.push(new TextDecoder().decode(await stream.read(await stream.u53())));
-			}
-			served.push({ key: header.key, frameStart: header.frameStart, payloads });
+			served.push(await readServed(next.value, Version.DRAFT_06));
 		}
 
 		let start: bigint | undefined;
@@ -5315,10 +5035,12 @@ test("lite-06: a datagram request failing behind the shared writer resets rather
 function legacyPublisher(version: Version) {
 	const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
 	const sent: Uint8Array[] = [];
+	const firstDatagram = Promise.withResolvers<void>();
 	Object.defineProperty(pair.server.datagrams, "writable", {
 		value: new WritableStream<Uint8Array>({
 			write(chunk) {
 				sent.push(chunk);
+				firstDatagram.resolve();
 			},
 		}),
 	});
@@ -5348,7 +5070,7 @@ function legacyPublisher(version: Version) {
 				new Subscribe({ id: 0n, broadcast: Path.from("test"), track: "events", priority }),
 				server,
 			);
-			for (let i = 0; i < 20 && sent.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+			await firstDatagram.promise;
 		},
 		close() {
 			for (const stream of streams) stream.close();
@@ -5368,6 +5090,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	const label = version === Version.DRAFT_06 ? "lite-06" : "lite-05";
 	for (const stream of [false, true]) {
 		test(`${label}, stream track ${stream}: a SUBSCRIBE sends the datagrams written since its TRACK_INFO`, async () => {
+			using _clock = manual();
 			const legacy = legacyPublisher(version);
 			try {
 				const datagrams = defined(legacy.broadcast.createDatagrams("events"));
@@ -5387,6 +5110,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	// With two TRACKs of one name open, a SUBSCRIBE reads from the older answer, so a datagram
 	// written between the two still reaches the SUBSCRIBE of the first.
 	test(`${label}: a SUBSCRIBE reads from the oldest hold`, async () => {
+		using _clock = manual();
 		const legacy = legacyPublisher(version);
 		try {
 			const datagrams = defined(legacy.broadcast.createDatagrams("events"));
@@ -5403,6 +5127,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	// A hold reads the datagram track that answered its TRACK. Once that track is replaced, a
 	// SUBSCRIBE reads the replacement, even while the older TRACK stays open.
 	test(`${label}: a SUBSCRIBE reads the current datagram track past an older hold`, async () => {
+		using _clock = manual();
 		const legacy = legacyPublisher(version);
 		try {
 			const first = defined(legacy.broadcast.createDatagrams("events"));

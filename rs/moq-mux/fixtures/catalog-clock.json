@@ -1,0 +1,26 @@
+{
+	"video": {
+		"renditions": {
+			"video": {
+				"codec": "avc1.64001f",
+				"codedWidth": 1280,
+				"codedHeight": 720,
+				"container": { "kind": "legacy" }
+			}
+		}
+	},
+	"audio": {
+		"renditions": {
+			"audio": {
+				"codec": "opus",
+				"sampleRate": 48000,
+				"numberOfChannels": 2,
+				"container": { "kind": "legacy" }
+			}
+		}
+	},
+	"sync": {
+		"clock": { "wall": 1751846400000000, "timescale": 1000000 },
+		"interval": 2000
+	}
+}

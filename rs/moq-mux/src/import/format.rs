@@ -49,6 +49,67 @@ pub enum VideoFormat {
 	Vp9,
 }
 
+/// A video format whose raw byte stream delimits its own frames, so a
+/// [`TrackStream`](crate::import::TrackStream) can split it: the subset of [`VideoFormat`] that
+/// needs no length prefixes or out-of-band config record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StreamFormat {
+	/// H.264, a raw Annex B elementary stream with inline SPS/PPS.
+	H264,
+	/// H.265, a raw Annex B elementary stream with inline parameter sets.
+	H265,
+	/// AV1, a stream of OBUs.
+	Av01,
+}
+
+impl From<StreamFormat> for VideoFormat {
+	fn from(format: StreamFormat) -> Self {
+		match format {
+			StreamFormat::H264 => VideoFormat::H264,
+			StreamFormat::H265 => VideoFormat::H265,
+			StreamFormat::Av01 => VideoFormat::Av01,
+		}
+	}
+}
+
+impl TryFrom<VideoFormat> for StreamFormat {
+	type Error = crate::Error;
+
+	/// Fails with [`NotSelfDescribing`](crate::Error::NotSelfDescribing) for a format whose frame
+	/// boundaries a raw byte stream doesn't carry.
+	fn try_from(format: VideoFormat) -> Result<Self, Self::Error> {
+		match format {
+			VideoFormat::H264 => Ok(StreamFormat::H264),
+			VideoFormat::H265 => Ok(StreamFormat::H265),
+			VideoFormat::Av01 => Ok(StreamFormat::Av01),
+			format => Err(crate::Error::NotSelfDescribing(format.to_string())),
+		}
+	}
+}
+
+impl fmt::Display for StreamFormat {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		VideoFormat::from(*self).fmt(f)
+	}
+}
+
+impl FromStr for StreamFormat {
+	type Err = crate::Error;
+
+	/// Parse a video format name, refusing one that isn't self-delimiting.
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		s.parse::<VideoFormat>()?.try_into()
+	}
+}
+
+impl StreamFormat {
+	/// The suffix of a track named after this format; see [`VideoFormat::track_suffix`].
+	pub fn track_suffix(self) -> &'static str {
+		VideoFormat::from(self).track_suffix()
+	}
+}
+
 /// A container an importer can demux, which may publish more than one track.
 ///
 /// Names only the input the importer parses. Every container is demuxed into its tracks' frames;
@@ -66,6 +127,8 @@ pub enum ContainerFormat {
 	Ts,
 	/// Flash Video, as used by RTMP.
 	Flv,
+	/// Regular MP4, with its `moov` before or after its media, or fragmented.
+	Mp4,
 }
 
 /// Any format an importer handles, and the kind of import it selects.
@@ -137,6 +200,7 @@ impl FromStr for Format {
 			"vp9" | "vp09" => Format::Video(VideoFormat::Vp9),
 
 			"fmp4" | "cmaf" => Format::Container(ContainerFormat::Fmp4),
+			"mp4" => Format::Container(ContainerFormat::Mp4),
 			"mkv" | "webm" | "matroska" => Format::Container(ContainerFormat::Mkv),
 			// Not `m2ts`, which names BDAV's 192-byte packets rather than 188-byte TS.
 			"ts" | "mpegts" | "mpeg2ts" => Format::Container(ContainerFormat::Ts),
@@ -207,7 +271,7 @@ kind_format!(VideoFormat, Video,
 	Av01 => "av01", Vp8 => "vp8", Vp9 => "vp9");
 
 kind_format!(ContainerFormat, Container,
-	Fmp4 => "fmp4", Mkv => "mkv", Ts => "ts", Flv => "flv");
+	Fmp4 => "fmp4", Mkv => "mkv", Ts => "ts", Flv => "flv", Mp4 => "mp4");
 
 impl AudioFormat {
 	/// The suffix of a track named after this format, such as `.opus` in `0.opus`.
@@ -256,6 +320,7 @@ mod tests {
 			(vec!["vp8", "vp08"], "vp8"),
 			(vec!["vp9", "vp09"], "vp9"),
 			(vec!["fmp4", "cmaf"], "fmp4"),
+			(vec!["mp4"], "mp4"),
 			(vec!["mkv", "webm", "matroska"], "mkv"),
 			(vec!["ts", "mpegts", "mpeg2ts"], "ts"),
 			(vec!["opus"], "opus"),

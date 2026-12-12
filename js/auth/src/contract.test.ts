@@ -126,6 +126,22 @@ test("a SETUP token parses as the Rust vector", () => {
 	}
 });
 
+test("an embedded session parses as the Rust vector, with its verified identity", () => {
+	// What `moq_auth::Request` serializes an embedder's session to. The union lacks `embedded`
+	// until the next API-breaking release, so it reads as `unknown`, and `identity` survives.
+	const request = RequestSchema.parse(
+		JSON.parse(
+			'{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}',
+		),
+	);
+	expect(request.transport).toBe("unknown");
+	expect(request.identity).toBe("ed25519:9c41");
+
+	// A relay that predates the field sends none.
+	const older = RequestSchema.parse({ id: "1", event: "connect", node: "n", transport: "quic", path: "/" });
+	expect(older.identity).toBeUndefined();
+});
+
 test("a connect must not carry end facts", () => {
 	expect(() => RequestSchema.parse({ id: "1", event: "end", node: "n", transport: "quic", path: "/" })).toThrow();
 });
@@ -251,4 +267,12 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 	}
 	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
+});
+
+test("a refusal root reads normalized, and as absent when no path can spell it", () => {
+	expect(RefusalSchema.parse({ reason: "expired", root: "/rooms/123/" }).root).toBe("rooms/123");
+	expect(RefusalSchema.parse({ reason: "expired", root: "rooms/*" }).root).toBe("rooms/*");
+	const unspellable = RefusalSchema.parse({ reason: "expired", root: "a".repeat(4097), tier: "edge" });
+	expect(unspellable).toEqual({ reason: "expired", tier: "edge" });
+	expect(unspellable.root).toBeUndefined();
 });

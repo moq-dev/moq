@@ -4,7 +4,7 @@ import { toHop } from "../hop.ts";
 import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Stream, Writer } from "../stream.ts";
-import { Slots } from "../util/limits.ts";
+import { LIMITS, Slots } from "../util/limits.ts";
 import { Connection } from "./connection.ts";
 import { PublishNamespace } from "./publish_namespace.ts";
 import { RequestOk } from "./request.ts";
@@ -21,55 +21,43 @@ const versions = [
 
 // Both connection drivers run, while the client can inject a malformed peer stream.
 for (const [version, alpn] of versions) {
-	// "long" names a namespace past the 1024-byte close reason a browser accepts.
-	test.each(["update", "unsolicited", "long"] as const)(
-		`${alpn}: %s closes the peer session with its violation`,
-		async (kind) => {
-			const pair = createMockTransportPair(alpn);
-			const clientControl = await Stream.open(pair.client, { version });
-			const serverControl = await Stream.accept(pair.server, version);
-			if (!serverControl) throw new Error("missing control stream");
-			const server = new Connection({
-				url: new URL("https://example.com"),
-				quic: pair.server,
-				control: serverControl,
-				version,
-				client: false,
-				solicit: true,
-			});
-			const client = new Connection({
-				url: new URL("https://example.com"),
-				quic: pair.client,
-				control: clientControl,
-				version,
-				client: true,
-				solicit: true,
-			});
-			const closing = spyOn(pair.server, "close");
-			const logged = spyOn(console, "error").mockImplementation(() => {});
-			try {
-				const stream = await Stream.open(pair.client, { version });
-				if (kind === "update") await stream.writer.u62(0x02n);
-				else {
-					await stream.writer.u53(PublishNamespace.id);
-					const name = kind === "long" ? "x".repeat(2000) : "unasked";
-					await new PublishNamespace({ requestId: 0n, trackNamespace: Path.from(name) }).encode(
-						stream.writer,
-						version,
-					);
-				}
-				// The handler either ends the stream or the session before this read settles.
-				await stream.reader.u53().catch(() => undefined);
-				expect(closing.mock.calls[0]?.[0]?.closeCode).toBe(SessionCode.ProtocolViolation);
-				expect((await pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
-			} finally {
-				client.abort();
-				server.abort();
-				closing.mockRestore();
-				logged.mockRestore();
-			}
-		},
-	);
+	test(`${alpn}: an initial REQUEST_UPDATE closes the peer session with its violation`, async () => {
+		const pair = createMockTransportPair(alpn);
+		const clientControl = await Stream.open(pair.client, { version });
+		const serverControl = await Stream.accept(pair.server, version);
+		if (!serverControl) throw new Error("missing control stream");
+		const server = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.server,
+			control: serverControl,
+			version,
+			client: false,
+			solicit: true,
+		});
+		const client = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.client,
+			control: clientControl,
+			version,
+			client: true,
+			solicit: true,
+		});
+		const closing = spyOn(pair.server, "close");
+		const logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const stream = await Stream.open(pair.client, { version });
+			await stream.writer.u62(0x02n);
+			// The handler either ends the stream or the session before this read settles.
+			await stream.reader.u53().catch(() => undefined);
+			expect(closing.mock.calls[0]?.[0]?.closeCode).toBe(SessionCode.ProtocolViolation);
+			expect((await pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
+		} finally {
+			client.abort();
+			server.abort();
+			closing.mockRestore();
+			logged.mockRestore();
+		}
+	});
 
 	test(`${alpn}: a shared alias for different tracks closes with a violation`, async () => {
 		const pair = createMockTransportPair(alpn);
@@ -144,7 +132,7 @@ for (const [version, alpn] of versions) {
 			session,
 			quic: pair.server,
 			cluster: { self, peer },
-			limits: { announces: 1 },
+			limits: { ...LIMITS, announces: 1 },
 		});
 		const acquiring = spyOn(Slots.prototype, "tryAcquire");
 		try {
@@ -169,7 +157,7 @@ for (const [version, alpn] of versions) {
 				session: new NativeSession(pair.server, version, true),
 				quic: pair.server,
 				cluster: { self, peer },
-				limits: { announces: 1 },
+				limits: { ...LIMITS, announces: 1 },
 			});
 			const announced = subscriber.routes();
 			const stream = await Stream.accept(pair.client, version);
@@ -223,7 +211,7 @@ for (const [version, alpn] of versions) {
 		const subscriber = new Subscriber({
 			session: new NativeSession(pair.server, version, true),
 			quic: pair.server,
-			limits: { announces: 1 },
+			limits: { ...LIMITS, announces: 1 },
 		});
 		const announced = subscriber.routes();
 		try {

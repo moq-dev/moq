@@ -4,7 +4,7 @@ use super::*;
 use derive_more::{Display, From};
 use std::str::FromStr;
 
-/// Supported audio codec mimetypes.
+/// Supported audio codec mimetypes, (de)serialized as the codec string.
 #[derive(Debug, Clone, PartialEq, Eq, Display, From)]
 #[non_exhaustive]
 pub enum AudioCodec {
@@ -81,6 +81,8 @@ pub enum AudioCodecKind {
 	Ac3 = 6,
 	/// Dolby Digital Plus (E-AC-3).
 	Ec3 = 7,
+	/// MPEG-1/2 Audio Layer II.
+	Mp2 = 8,
 }
 
 impl AudioCodec {
@@ -95,8 +97,22 @@ impl AudioCodec {
 			// A decoder for one doesn't play the other, so selection must tell them apart.
 			Self::Ac3 => AudioCodecKind::Ac3,
 			Self::Ec3 => AudioCodecKind::Ec3,
-			Self::Mp2 | Self::Unknown(_) => AudioCodecKind::Unknown,
+			Self::Mp2 => AudioCodecKind::Mp2,
+			Self::Unknown(_) => AudioCodecKind::Unknown,
 		}
+	}
+}
+
+impl serde::Serialize for AudioCodec {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_str(self)
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for AudioCodec {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let codec = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+		codec.parse().map_err(serde::de::Error::custom)
 	}
 }
 

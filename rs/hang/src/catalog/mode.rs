@@ -1,5 +1,3 @@
-use crate::Error;
-
 use derive_more::Display;
 use std::str::FromStr;
 
@@ -36,7 +34,7 @@ pub enum Mode {
 }
 
 impl FromStr for Mode {
-	type Err = Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {

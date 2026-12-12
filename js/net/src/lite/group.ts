@@ -1,5 +1,6 @@
 import { race } from "@moq/signals";
 import { error, FrameTooLarge, StreamCode, StreamError } from "../error.ts";
+import { acceptable } from "../flate/group.ts";
 import type * as netGroup from "../group.ts";
 import { hooks } from "../internal.ts";
 import { decodePayload, receiveFrame, type WirePayload } from "../payload.ts";
@@ -8,7 +9,6 @@ import * as Time from "../time.ts";
 import { toNumber } from "../util/bigint.ts";
 import { isDecodeError } from "../util/decode_error.ts";
 import { RESERVED } from "../util/key.ts";
-import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import * as Message from "./message.ts";
 import { hasFrameBounds, type Version } from "./version.ts";
 
@@ -165,10 +165,10 @@ export function frameDecoder({
 		const delta = timescale === undefined || implicit ? 0n : c.u62();
 		const inflated = compress && !meta ? c.u53() : undefined;
 		if (!lengthFirst) size = c.u53();
-		// A compressed frame is stored whole; a plain one past a segment streams in after this,
-		// and `decodePayload` caps its size. A metadata FRAME has no payload to read.
-		if (compress && !meta && (size > MAX_FRAME_BYTES || (inflated ?? 0) > MAX_FRAME_BYTES))
-			throw new FrameTooLarge();
+		// A compressed frame is stored whole, so its slice is checked against its inflated size
+		// before any of it is read; a plain one past a segment streams in after this, and
+		// `decodePayload` caps its size. A metadata FRAME has no payload to read.
+		if (inflated !== undefined && !acceptable(size, inflated)) throw new FrameTooLarge();
 		const payload = meta ? undefined : compress ? c.read(size) : decodePayload(c, size);
 		const header = meta || undefined;
 		// Commit the delta only after the last read: an incomplete decode gets retried.

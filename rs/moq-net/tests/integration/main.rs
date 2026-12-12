@@ -23,6 +23,7 @@ mod compress;
 mod control_stats;
 mod datagram;
 mod dial_split_horizon;
+mod direct_consume;
 mod drained_claim;
 mod drop_record;
 mod egress_stats;
@@ -51,9 +52,12 @@ mod idle_cancel_refetch;
 mod idle_session;
 mod ietf_keys;
 mod implementation;
+mod ingress_timeliness;
 mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
+mod local_view;
+mod max_age_cache;
 mod mesh_sweep;
 mod mesh_withdraw;
 mod min_age_join;
@@ -108,6 +112,7 @@ mod switch_frame_cap;
 mod synced;
 mod time_keyed_start;
 mod time_start_fill;
+mod timestamp_ids;
 mod track_abort_over_session;
 mod track_info_cancel;
 mod track_stream_demand;
@@ -147,7 +152,7 @@ impl WithMax for moq_net::track::Subscription {
 					None => Start::Oldest,
 				},
 				Start::Live { min, .. } => Start::Live { min, max },
-				Start::Time(time) => Start::Time(time),
+				start => start,
 			};
 		}
 		self

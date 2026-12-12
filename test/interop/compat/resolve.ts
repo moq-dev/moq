@@ -212,7 +212,15 @@ if (import.meta.main) {
 			);
 		}
 		// Every package the clients import directly, so no range drifts between nightlies.
-		for (const name of ["@moq/net", "@moq/auth", "@moq/hang", "@moq/json", "@moq/web-transport"]) {
+		for (const name of [
+			"@moq/net",
+			"@moq/auth",
+			"@moq/hang",
+			"@moq/json",
+			"@moq/libav",
+			"@moq/web-transport",
+			"@kixelated/libavjs-webcodecs-polyfill",
+		]) {
 			const data = await registry(`https://registry.npmjs.org/${encodeURIComponent(name)}`);
 			result[name] = newest(Object.keys(data.versions).map((version) => ({ version })));
 		}

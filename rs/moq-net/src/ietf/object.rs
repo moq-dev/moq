@@ -232,7 +232,7 @@ pub(super) fn compression(data: Vec<u8>, version: Version, inflated: Option<u64>
 	if let Some(sealed) = parsed.sealed_inflated {
 		return match inflated == Some(sealed) {
 			true => serialize(&parsed.values, version),
-			false => Err(Error::Unsupported),
+			false => Err(Error::Stream(crate::StreamError::NotSupported)),
 		};
 	}
 	parsed.values.retain(|p| p.id != super::flate::INFLATED);
@@ -244,7 +244,7 @@ pub(super) fn compression(data: Vec<u8>, version: Version, inflated: Option<u64>
 	}
 	let out = serialize(&parsed.values, version)?;
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
@@ -295,7 +295,7 @@ fn decode(data: &Bytes, version: Version, framed: bool) -> Result<Decoded, Error
 		block: block(&parsed.values, version)?,
 	};
 	if properties.heap() > MAX_BLOCK as u64 {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(Decoded {
 		properties,
@@ -323,19 +323,19 @@ pub(crate) fn write(properties: &Properties, source: Option<Version>, version: V
 	}
 	let values = values(block, source)?;
 	if sealed_key(&values, source, 0x06)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	let out = serialize(values.iter().filter(|property| property.id != 0x06), version)?;
 	// Another draft's varints can be wider, so a block re-encoded for it may not fit:
 	// refused, as the receiver would refuse it.
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
 
-/// Like [`write`], additionally rewriting or stripping `TIMESTAMP_TIE` (`0x40B72`) when relaying
-/// across dense and `moq-timestamp` Object ID schemes.
+/// Like [`write`], additionally rewriting or stripping `TIMESTAMP_TIE` (`0x40B72`) for an object
+/// whose Object ID this node derived rather than relayed, so the source's tie may not hold.
 ///
 /// `tie = None` keeps the block as [`write`] does; `tie = Some(new_tie)` strips any existing
 /// mutable `TIMESTAMP_TIE` (refusing if sealed in `0x0b`) and inserts `new_tie` if `Some`.
@@ -355,10 +355,10 @@ pub(crate) fn write_with_tie(
 	let mut props = values(block, source)?;
 	let drop_delivery_timeout = has_delivery_timeout(source) != has_delivery_timeout(version);
 	if drop_delivery_timeout && sealed_key(&props, source, 0x06)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	if sealed_key(&props, source, TIMESTAMP_TIE)? || sealed_key(&props, source, PRIOR_OBJECT_ID_GAP)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	props.retain(|p| p.id != TIMESTAMP_TIE && p.id != PRIOR_OBJECT_ID_GAP && (!drop_delivery_timeout || p.id != 0x06));
 	if let Some(tie_val) = new_tie.filter(|v| *v > 0) {
@@ -370,7 +370,7 @@ pub(crate) fn write_with_tie(
 	}
 	let out = serialize(&props, version)?;
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
@@ -388,322 +388,7 @@ fn sealed_key(values: &[Property], version: Version, id: u64) -> Result<bool, Er
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const DRAFTS: [Version; 4] = [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23];
-
-	#[test]
-	fn key_six_is_opaque_on_every_draft() {
-		for version in DRAFTS {
-			for bytes in [
-				Bytes::from_static(&[0x06, 42]),
-				Bytes::from_static(&[0x0b, 2, 0x06, 42]),
-			] {
-				let decoded = read(&bytes, version).unwrap();
-				assert_eq!(
-					write(&decoded.properties, Some(version), version).unwrap(),
-					bytes,
-					"{version}"
-				);
-			}
-		}
-	}
-
-	#[test]
-	fn cached_bytes_do_not_retain_the_receive_buffer() {
-		use std::sync::{
-			Arc,
-			atomic::{AtomicBool, Ordering},
-		};
-		struct Buffer {
-			bytes: Vec<u8>,
-			dropped: Arc<AtomicBool>,
-		}
-		impl AsRef<[u8]> for Buffer {
-			fn as_ref(&self) -> &[u8] {
-				&self.bytes
-			}
-		}
-		impl Drop for Buffer {
-			fn drop(&mut self) {
-				self.dropped.store(true, Ordering::Relaxed);
-			}
-		}
-		let dropped = Arc::new(AtomicBool::new(false));
-		let mut bytes = vec![0; 65536];
-		bytes[..3].copy_from_slice(&[5, 1, 42]);
-		let received = Bytes::from_owner(Buffer {
-			bytes,
-			dropped: dropped.clone(),
-		})
-		.slice(..3);
-		let decoded = read(&received, Version::Draft22).unwrap();
-		drop(received);
-		assert!(dropped.load(Ordering::Relaxed));
-		assert_eq!(
-			listed(&decoded.properties, Version::Draft22)[0].value,
-			Value::Bytes(Bytes::from_static(&[42]))
-		);
-	}
-
-	/// Nothing reads time from an object: a Timestamp, mutable or sealed, is a property
-	/// like any other, which passes between moq-transport peers byte for byte.
-	#[test]
-	fn a_timestamp_passes_through_untouched() {
-		for version in DRAFTS {
-			for bytes in [
-				Bytes::from_static(&[0x10, 42, 0x20, 7]),
-				Bytes::from_static(&[0x0b, 2, 0x10, 42, 0x10 - 0x0b, 50]),
-			] {
-				let decoded = read(&bytes, version).unwrap();
-				assert_eq!(
-					write(&decoded.properties, Some(version), version).unwrap(),
-					bytes,
-					"{version}"
-				);
-				let status = unframed(&bytes, version).unwrap();
-				assert_eq!(write(&status, Some(version), version).unwrap(), bytes, "{version}");
-				assert!(check(&bytes, version).is_ok());
-			}
-		}
-	}
-
-	/// The Prior Group ID Gap is read wherever it is, and stays in the block, which a relay
-	/// forwards unchanged. One object may name it once.
-	#[test]
-	fn the_prior_group_id_gap_is_read_and_kept() {
-		for version in DRAFTS {
-			let outer = Bytes::from(own_properties(Some(2), None, version).unwrap());
-			let decoded = read(&outer, version).unwrap();
-			assert_eq!(decoded.group_gap, Some(2), "{version}");
-			assert_eq!(decoded.gap, None, "{version}");
-			assert_eq!(write(&decoded.properties, Some(version), version).unwrap(), outer);
-
-			let sealed = Bytes::from_static(&[0x0b, 2, 0x3c, 5]);
-			assert_eq!(read(&sealed, version).unwrap().group_gap, Some(5), "{version}");
-
-			for repeated in [&[0x3c, 1, 0, 1][..], &[0x0b, 2, 0x3c, 5, 0x3c - 0x0b, 5][..]] {
-				assert!(matches!(
-					read(&Bytes::copy_from_slice(repeated), version),
-					Err(Error::MalformedTrack)
-				));
-			}
-		}
-	}
-
-	/// Draft-22 assigns 0x06 to SUBGROUP_DELIVERY_TIMEOUT, so it cannot cross that boundary.
-	#[test]
-	fn key_six_follows_its_draft() {
-		let bytes = Bytes::from_static(&[0x06, 42, 0x1a, 7]);
-		let decoded = read(&bytes, Version::Draft22).unwrap();
-		assert_eq!(
-			write(&decoded.properties, Some(Version::Draft22), Version::Draft22).unwrap(),
-			bytes
-		);
-
-		// Between draft-18 and draft-22 neither reading survives: a mutable one is dropped.
-		let modern = Bytes::from_static(&[0x20, 7]);
-		assert_eq!(
-			write(&decoded.properties, Some(Version::Draft22), Version::Draft18).unwrap(),
-			modern
-		);
-		let legacy = read(&bytes, Version::Draft18).unwrap();
-		assert_eq!(
-			write(&legacy.properties, Some(Version::Draft18), Version::Draft22).unwrap(),
-			modern
-		);
-
-		// A sealed one is refused.
-		let sealed = Bytes::from_static(&[0x0b, 2, 0x06, 42]);
-		let decoded = read(&sealed, Version::Draft22).unwrap();
-		assert_eq!(
-			write(&decoded.properties, Some(Version::Draft22), Version::Draft22).unwrap(),
-			sealed
-		);
-		assert!(matches!(
-			write(&decoded.properties, Some(Version::Draft22), Version::Draft18),
-			Err(Error::Unsupported)
-		));
-		let legacy = read(&sealed, Version::Draft18).unwrap();
-		assert!(matches!(
-			write(&legacy.properties, Some(Version::Draft18), Version::Draft22),
-			Err(Error::Unsupported)
-		));
-	}
-
-	#[test]
-	fn immutable_lists_validate_nested_blocks_and_integer_forms() {
-		for bytes in [&[0x0b, 2, 0x0b, 0][..], &[0x0b, 0, 0, 0][..], &[0x0b, 1, 2][..]] {
-			assert!(read(&Bytes::copy_from_slice(bytes), Version::Draft22).is_err());
-		}
-		// Draft-18 permits this nonminimal seven-byte value.
-		let bytes = Bytes::from_static(&[0x0b, 8, 2, 0xfc, 0, 0, 0, 0, 0, 1]);
-		let decoded = read(&bytes, Version::Draft18).unwrap();
-		assert_eq!(
-			write(&decoded.properties, Some(Version::Draft18), Version::Draft22).unwrap(),
-			bytes
-		);
-	}
-}
+mod tests;
 
 #[cfg(test)]
-mod compression_tests {
-	use super::*;
-	#[test]
-	fn inflated_size_is_admitted_before_any_inflate() {
-		let broadcast = crate::broadcast::Info::default().produce();
-		let track = broadcast
-			.create_track(
-				"data",
-				crate::track::Info::default().with_compression(crate::track::Compression::Deflate),
-			)
-			.unwrap();
-		let group = track.append_next().unwrap();
-		let header = crate::frame::Header {
-			info: crate::frame::Info {
-				size: 1,
-				timestamp: crate::Timestamp::unscaled(group.start),
-			},
-			fields: None,
-			inflated: inflated(Some(crate::group::MAX_CACHE_BYTES + 1), true).unwrap(),
-		};
-		assert!(matches!(group.create_object(header), Err(Error::FrameTooLarge)));
-	}
-
-	fn property(id: u64, value: u64) -> Property {
-		Property {
-			id,
-			value: Value::Int(value),
-		}
-	}
-	#[test]
-	fn sizes_are_known_and_unknown_properties_survive() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let unknown = property(0x8800, 7);
-			let wire = compression(serialize([&unknown], version).unwrap(), version, Some(123)).unwrap();
-			let decoded = read(&wire.into(), version).unwrap();
-			assert_eq!(decoded.inflated, Some(123));
-			assert_eq!(listed(&decoded.properties, version), [unknown]);
-			assert_eq!(inflated(Some(0), true).unwrap(), Some(0));
-			assert!(inflated(None, true).is_err());
-			assert!(inflated(Some(0), false).is_err());
-		}
-	}
-	#[test]
-	fn a_status_cannot_declare_an_inflated_size() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let size = property(super::super::flate::INFLATED, 0);
-			for value in [
-				size.clone(),
-				Property {
-					id: 0x0b,
-					value: Value::Bytes(serialize([&size], version).unwrap().into()),
-				},
-			] {
-				let wire = serialize([&value], version).unwrap();
-				assert!(matches!(unframed(&wire.into(), version), Err(Error::MalformedTrack)));
-			}
-		}
-	}
-
-	#[test]
-	fn sealed_sizes_are_forwarded_or_refused_without_rewriting() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let sealed = Property {
-				id: 0x0b,
-				value: Value::Bytes(
-					serialize([&property(super::super::flate::INFLATED, 23)], version)
-						.unwrap()
-						.into(),
-				),
-			};
-			let wire = serialize([&sealed], version).unwrap();
-			let decoded = read(&wire.clone().into(), version).unwrap();
-			assert_eq!(decoded.inflated, Some(23));
-			assert!(super::super::flate::egress_object(&decoded.properties, Some(version), true).is_ok());
-			assert!(matches!(
-				super::super::flate::egress_object(&decoded.properties, Some(version), false),
-				Err(Error::Unsupported)
-			));
-			assert_eq!(compression(wire.clone(), version, Some(23)).unwrap(), wire);
-			assert!(matches!(
-				compression(wire.clone(), version, None),
-				Err(Error::Unsupported)
-			));
-			assert!(matches!(
-				compression(wire.clone(), version, Some(24)),
-				Err(Error::Unsupported)
-			));
-			let repeated = serialize([&sealed, &property(super::super::flate::INFLATED, 23)], version).unwrap();
-			assert!(read(&repeated.into(), version).is_err());
-		}
-	}
-
-	/// `timestamp_object_id` encodes monotonic, tied, and backwards DTS values into strictly
-	/// increasing Object IDs with an optional `TIMESTAMP_TIE (0x40B72)` property.
-	#[test]
-	fn timestamp_object_id_and_tie_roundtrip() {
-		let group = 1000u64;
-
-		// Monotonic: oid = dts - group, tie = 0.
-		let mut prior = None;
-		let mono: Vec<_> = [1000u64, 1033, 1066]
-			.into_iter()
-			.map(|dts| {
-				let pair = timestamp_object_id(group, prior, dts);
-				prior = Some(pair.0);
-				pair
-			})
-			.collect();
-		assert_eq!(mono, [(0, 0), (33, 0), (66, 0)]);
-
-		// Consecutive ties: oid increments by 1, tie tracks offset.
-		let mut prior = None;
-		let tied: Vec<_> = [1000u64, 1000, 1000]
-			.into_iter()
-			.map(|dts| {
-				let pair = timestamp_object_id(group, prior, dts);
-				prior = Some(pair.0);
-				pair
-			})
-			.collect();
-		assert_eq!(tied, [(0, 0), (1, 1), (2, 2)]);
-
-		// Backwards DTS bridging: oid increments by 1, tie absorbs the delta.
-		let mut prior = None;
-		let backwards: Vec<_> = [1000u64, 1100, 1033]
-			.into_iter()
-			.map(|dts| {
-				let pair = timestamp_object_id(group, prior, dts);
-				prior = Some(pair.0);
-				pair
-			})
-			.collect();
-		assert_eq!(backwards, [(0, 0), (100, 0), (101, 68)]);
-
-		// Roundtrip TIMESTAMP_TIE alone, with PRIOR_GROUP_ID_GAP, inside Immutable Properties,
-		// and reject duplicates.
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let tie_only = Bytes::from(own_properties(None, Some(7), version).unwrap());
-			let decoded = read(&tie_only, version).unwrap();
-			assert_eq!(decoded.group_gap, None, "{version}");
-			assert_eq!(decoded.tie, Some(7), "{version}");
-
-			let both = Bytes::from(own_properties(Some(3), Some(12), version).unwrap());
-			let decoded = read(&both, version).unwrap();
-			assert_eq!(decoded.group_gap, Some(3), "{version}");
-			assert_eq!(decoded.tie, Some(12), "{version}");
-
-			let sealed = Property {
-				id: 0x0b,
-				value: Value::Bytes(serialize([&property(TIMESTAMP_TIE, 9)], version).unwrap().into()),
-			};
-			let wire = serialize([&sealed], version).unwrap();
-			assert_eq!(read(&wire.into(), version).unwrap().tie, Some(9), "{version}");
-
-			let repeated = serialize([&sealed, &property(TIMESTAMP_TIE, 2)], version).unwrap();
-			assert!(matches!(read(&repeated.into(), version), Err(Error::MalformedTrack)));
-		}
-	}
-}
+mod compression_tests;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::ffi;
 
 // Keep these public constants as the single source for both Rust's return mapping and the
-// generated C header. -1, -11, -12, and -39 are retired and remain reserved.
+// generated C header. -1, -11, -12, -21 through -28, -32, and -39 are retired and remain reserved.
 /// The MoQ protocol operation failed.
 pub const MOQ_ERROR_MOQ: i32 = -2;
 /// The URL could not be parsed.
@@ -16,7 +16,7 @@ pub const MOQ_ERROR_CONNECT: i32 = -5;
 pub const MOQ_ERROR_INVALID_POINTER: i32 = -6;
 /// The resource handle is invalid.
 pub const MOQ_ERROR_INVALID_ID: i32 = -7;
-/// The requested resource was not found.
+/// The handle or requested resource was not found.
 pub const MOQ_ERROR_NOT_FOUND: i32 = -8;
 /// The media format is not recognized.
 pub const MOQ_ERROR_UNKNOWN_FORMAT: i32 = -9;
@@ -38,30 +38,12 @@ pub const MOQ_ERROR_HANG: i32 = -18;
 pub const MOQ_ERROR_NO_INDEX: i32 = -19;
 /// A string contains an unexpected NUL byte.
 pub const MOQ_ERROR_NUL: i32 = -20;
-/// The session handle was not found.
-pub const MOQ_ERROR_SESSION_NOT_FOUND: i32 = -21;
-/// The origin handle was not found.
-pub const MOQ_ERROR_ORIGIN_NOT_FOUND: i32 = -22;
-/// The announcement handle was not found.
-pub const MOQ_ERROR_ANNOUNCEMENT_NOT_FOUND: i32 = -23;
-/// The broadcast handle was not found.
-pub const MOQ_ERROR_BROADCAST_NOT_FOUND: i32 = -24;
-/// The catalog handle was not found.
-pub const MOQ_ERROR_CATALOG_NOT_FOUND: i32 = -25;
-/// The media handle was not found.
-pub const MOQ_ERROR_MEDIA_NOT_FOUND: i32 = -26;
-/// The track handle was not found.
-pub const MOQ_ERROR_TRACK_NOT_FOUND: i32 = -27;
-/// The frame handle was not found.
-pub const MOQ_ERROR_FRAME_NOT_FOUND: i32 = -28;
 /// Media could not be imported or exported.
 pub const MOQ_ERROR_MUX: i32 = -29;
 /// An audio codec operation failed.
 pub const MOQ_ERROR_AUDIO: i32 = -30;
 /// The importer did not consume the complete input buffer.
 pub const MOQ_ERROR_BUFFER_NOT_CONSUMED: i32 = -31;
-/// The group handle was not found.
-pub const MOQ_ERROR_GROUP_NOT_FOUND: i32 = -32;
 /// The native transport helper failed.
 pub const MOQ_ERROR_NATIVE: i32 = -33;
 /// Authorization is required or invalid.
@@ -159,18 +141,22 @@ pub enum moq_protocol_kind {
 	MOQ_PROTOCOL_KIND_UNSUPPORTED = 29,
 	/// A control request took too long to be answered; the stream counterpart to `TIMEOUT`.
 	MOQ_PROTOCOL_KIND_CONTROL_TIMEOUT = 30,
-	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	/// A peer aborted a group it could not make room for.
 	MOQ_PROTOCOL_KIND_GROUP_TOO_LARGE = 31,
 	/// The publisher declared that no group will ever exist at these starts.
 	MOQ_PROTOCOL_KIND_SKIP = 32,
 }
 
 /// What to do after a request failed, as [`crate::moq_error_retry`] answers it. Mirrors
-/// moq-net's `Retry`, moq-ffi's `MoqRetry`, and js/net's `retry`.
+/// moq-net's `Retry` and js/net's `retry`. moq-ffi's `MoqRetry` agrees except for a dial that can
+/// never work, which it still answers `SAME`.
 ///
 /// It judges the request, not the session: a session closed with any code, an unauthorized
 /// close included, answers `SAME`, since whether the session comes back is the connection's
-/// call. A dial refused as `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `NEVER`.
+/// call. A dial refused as `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `NEVER`, as
+/// does one that can never work: a URL none of the client's transports dials, a GOAWAY redirect
+/// the connection refuses, or an HTTP status the server settled on (such as `404`; `408`, `429`,
+/// `502`, `503`, and `504` answer `SAME`).
 #[repr(C)]
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,10 +442,15 @@ impl Error {
 
 	/// What to do after a request failed with this error: moq-net's `Error::retry` verdict.
 	///
-	/// A failed dial or a session not yet up asks again; any other local failure repeats on
-	/// every attempt.
+	/// A failed dial keeps moq-tokio's verdict, so one that can never work (a URL no transport
+	/// dials, a refused redirect) gives up. A session not yet up asks again; any other local
+	/// failure repeats on every attempt.
 	pub(crate) fn retry(&self) -> moq_retry {
-		match self.net().map(moq_net::Error::retry) {
+		let retry = match self {
+			Error::Connect(err) => err.downcast_ref::<moq_tokio::Error>().map(moq_tokio::Error::retry),
+			_ => self.net().map(moq_net::Error::retry),
+		};
+		match retry {
 			Some(moq_net::Retry::Same) => moq_retry::MOQ_RETRY_SAME,
 			Some(moq_net::Retry::Reroute) => moq_retry::MOQ_RETRY_REROUTE,
 			Some(_) => moq_retry::MOQ_RETRY_NEVER,
@@ -484,7 +475,6 @@ fn protocol_of_net(err: &moq_net::Error) -> Option<moq_protocol_error> {
 		moq_net::Error::Transport(_) => None,
 		moq_net::Error::Session(err) => Some(from_session(err)),
 		moq_net::Error::Stream(err) => Some(from_stream(err)),
-		moq_net::Error::App(app) => Some(from_stream(&moq_net::StreamError::App(*app))),
 		_ => None,
 	}
 }
@@ -562,14 +552,24 @@ impl ffi::ReturnCode for Error {
 		match self {
 			// A refused request's expiry has no session or stream code, so it gets its own status.
 			Error::Moq(moq_net::Error::Expired) => MOQ_ERROR_EXPIRED,
-			Error::Moq(moq_net::Error::Unsupported) => MOQ_ERROR_UNSUPPORTED,
+			Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotSupported)) => MOQ_ERROR_UNSUPPORTED,
 			Error::Moq(_) => MOQ_ERROR_MOQ,
 			Error::Url(_) => MOQ_ERROR_URL,
 			Error::Utf8(_) => MOQ_ERROR_UTF8,
 			Error::Connect(_) => MOQ_ERROR_CONNECT,
 			Error::InvalidPointer => MOQ_ERROR_INVALID_POINTER,
 			Error::InvalidId => MOQ_ERROR_INVALID_ID,
-			Error::NotFound => MOQ_ERROR_NOT_FOUND,
+			// Every missing handle shares one code; the message names which.
+			Error::NotFound
+			| Error::SessionNotFound
+			| Error::OriginNotFound
+			| Error::AnnouncementNotFound
+			| Error::BroadcastNotFound
+			| Error::CatalogNotFound
+			| Error::MediaNotFound
+			| Error::TrackNotFound
+			| Error::GroupNotFound
+			| Error::FrameNotFound => MOQ_ERROR_NOT_FOUND,
 			Error::UnknownFormat(_) => MOQ_ERROR_UNKNOWN_FORMAT,
 			Error::InitFailed(_) => MOQ_ERROR_INIT_FAILED,
 			Error::TimestampOverflow(_) => MOQ_ERROR_TIMESTAMP_OVERFLOW,
@@ -583,19 +583,10 @@ impl ffi::ReturnCode for Error {
 			Error::Hang(_) => MOQ_ERROR_HANG,
 			Error::NoIndex => MOQ_ERROR_NO_INDEX,
 			Error::NulError(_) => MOQ_ERROR_NUL,
-			Error::SessionNotFound => MOQ_ERROR_SESSION_NOT_FOUND,
-			Error::OriginNotFound => MOQ_ERROR_ORIGIN_NOT_FOUND,
-			Error::AnnouncementNotFound => MOQ_ERROR_ANNOUNCEMENT_NOT_FOUND,
-			Error::BroadcastNotFound => MOQ_ERROR_BROADCAST_NOT_FOUND,
-			Error::CatalogNotFound => MOQ_ERROR_CATALOG_NOT_FOUND,
-			Error::MediaNotFound => MOQ_ERROR_MEDIA_NOT_FOUND,
-			Error::TrackNotFound => MOQ_ERROR_TRACK_NOT_FOUND,
-			Error::FrameNotFound => MOQ_ERROR_FRAME_NOT_FOUND,
 			Error::Mux(_) => MOQ_ERROR_MUX,
 			Error::Audio(_) => MOQ_ERROR_AUDIO,
 			Error::UnsupportedConfig(_) => MOQ_ERROR_UNSUPPORTED_CONFIG,
 			Error::BufferNotConsumed => MOQ_ERROR_BUFFER_NOT_CONSUMED,
-			Error::GroupNotFound => MOQ_ERROR_GROUP_NOT_FOUND,
 			Error::Native(moq_tokio::Error::Panic) => MOQ_ERROR_PANIC,
 			Error::Native(_) => MOQ_ERROR_NATIVE,
 			Error::Unauthorized => MOQ_ERROR_UNAUTHORIZED,
@@ -716,13 +707,16 @@ mod tests {
 		assert_eq!(overflow.code(), super::MOQ_ERROR_TIMESTAMP_OVERFLOW);
 	}
 
-	/// The verdict is moq-net's wherever its error sits, a failed dial asks again, and any
-	/// other local failure repeats.
+	/// The verdict is moq-net's wherever its error sits, a dial follows moq-tokio's verdict, and
+	/// any other local failure repeats.
 	#[test]
 	fn retry_follows_moq_net() {
 		use super::moq_retry::*;
 		for (err, retry) in [
-			(super::Error::Moq(moq_net::Error::Unroutable), MOQ_RETRY_REROUTE),
+			(
+				super::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+				MOQ_RETRY_REROUTE,
+			),
 			(
 				super::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 				MOQ_RETRY_NEVER,
@@ -738,6 +732,26 @@ mod tests {
 			(
 				super::Error::Connect(std::sync::Arc::new(anyhow::anyhow!("dial"))),
 				MOQ_RETRY_SAME,
+			),
+			(
+				super::Error::Connect(std::sync::Arc::new(moq_tokio::Error::ConnectFailed.into())),
+				MOQ_RETRY_SAME,
+			),
+			(
+				super::Error::Connect(std::sync::Arc::new(
+					moq_tokio::Error::NoBackend("no enabled transport can dial this URL's scheme").into(),
+				)),
+				MOQ_RETRY_NEVER,
+			),
+			(
+				super::Error::Connect(std::sync::Arc::new(moq_tokio::Error::PinnedRedirect.into())),
+				MOQ_RETRY_NEVER,
+			),
+			(
+				super::Error::Connect(std::sync::Arc::new(
+					moq_tokio::Error::RefusedRedirect("cross-host".into()).into(),
+				)),
+				MOQ_RETRY_NEVER,
 			),
 			(super::Error::Offline, MOQ_RETRY_SAME),
 			(super::Error::InvalidPointer, MOQ_RETRY_NEVER),

@@ -26,14 +26,19 @@ const connection = new Connection({
 });
 
 const local = new Local({
-    connection,
+    origin: connection.origin,
+    bandwidth: connection.allocator,
     identity: Path.from("alice"),
     user: { name: "Alice" },
 });
 local.enabled.set(true);
 local.camera.enabled.set(true);
 
-const room = new Room({ connection, identity: Path.from("alice") });
+const room = new Room({
+    origin: connection.origin,
+    viewers: connection.viewers,
+    identity: Path.from("alice"),
+});
 ```
 
 `Local` publishes through `Publish.Broadcast`, which
@@ -49,10 +54,11 @@ On a public prefix, skip the token and dial that path directly. The conferencing
 demo at [`demo/web`](https://github.com/moq-dev/moq/tree/main/demo/web) (`meet.html`)
 does that under `anon/meet/{room}`.
 
-Each remote member owns a `Watch.Player` and starts muted. Display video with
+`room.out.remotes` maps each identity to a `Remote`, whose `out.camera` and
+`out.screen` are its live members. Each member exposes its `Watch.Player` as
+`member.player` and starts muted. Display video with
 `member.canvas.set(canvas)` and unmute with `member.muted.set(false)`;
-`member.video` and `member.audio` report the playing timestamp and receive
-stats. `Chat` adds a text chat track with a
+`member.player` reports the playing timestamps and receive stats. `Chat` adds a text chat track with a
 short retained history.
 
 Under a CSP that refuses `blob:`, host the worklets and worker as described

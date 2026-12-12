@@ -120,8 +120,9 @@ async function measure(
 ): Promise<{ ns: number; ops: number; gaps: number; warnings: number }> {
 	const delay = new Signal<Delay>({ min: HOLD, max: HOLD });
 	// Stamped like a hang publisher's media, so the transport finds its live edge at the newest group.
-	const tracks = Array.from({ length: publishers }, (_, i) =>
-		new Track.Producer(`p${i}`).accept({ timescale: Time.Timescale.MICRO, maxAge: HOLD }),
+	const tracks = Array.from(
+		{ length: publishers },
+		(_, i) => new Track.Producer(`p${i}`, { timescale: Time.Timescale.MICRO, maxAge: HOLD }),
 	);
 	const players = tracks.flatMap((track) => Array.from({ length: readers }, () => open(track, delay)));
 	let warnings = 0;

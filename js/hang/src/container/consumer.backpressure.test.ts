@@ -56,7 +56,7 @@ test("Consumer holds frames sharing a timestamp within the max buffer", async ()
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const maxBuffer = 4096;
 	const format = new Counting("data");
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format,
 		delay: { max: Duration.millis(5_000) },
@@ -91,7 +91,7 @@ test("Consumer holds many groups within the max buffer and reaches the live edge
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const maxBuffer = 8192;
 	const format = new Counting("data");
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format,
 		delay: { max: Duration.millis(100) },
@@ -126,7 +126,7 @@ test("Consumer holds many groups within the max buffer and reaches the live edge
 test("Consumer skips a stalled group once group overhead alone fills the max buffer", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const format = new Counting("data");
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format,
 		delay: { max: Duration.millis(5_000) },
@@ -153,7 +153,7 @@ test("Consumer skips a stalled group once group overhead alone fills the max buf
 test("Consumer reaches a readable group past a stalled successor once group overhead fills the max buffer", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const format = new Counting("data");
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format,
 		delay: { max: Duration.ZERO },
@@ -182,7 +182,7 @@ test("Consumer reaches a readable group past a stalled successor once group over
 
 test("Consumer admits reads completing together one at a time against the max buffer", async () => {
 	const format = new Counting("data");
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format,
 		delay: { max: Duration.millis(5_000) },
@@ -217,7 +217,7 @@ class Header extends Format {
 
 test("Consumer charges a small view of a large wire frame the wire frame", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Header("data"),
 		delay: { max: Duration.millis(5_000) },
@@ -259,7 +259,7 @@ test("Consumer charges a small view of a large wire frame the wire frame", async
 test("Consumer stamps frames the max buffer held back with when they landed, not when they decoded", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(5_000) },
@@ -294,7 +294,7 @@ test("Consumer stamps frames the max buffer held back with when they landed, not
 test("Consumer expires a hole behind a full max buffer from when the group past it landed", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(500) },
@@ -327,7 +327,7 @@ test("Consumer expires a hole behind a full max buffer from when the group past 
 for (const maxBuffer of [0, 256]) {
 	test(`Consumer moves past a stalled group with a ${maxBuffer} byte max buffer`, async () => {
 		const warn = spyOn(console, "warn").mockImplementation(() => {});
-		const track = new Track.Producer("test");
+		const track = hooks.pendingTrack("test");
 		const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 			format: new Format("data"),
 			delay: { max: Duration.millis(5_000) },
@@ -357,7 +357,7 @@ for (const maxBuffer of [0, 256]) {
 
 test("Consumer moves past a stalled backlog group below the cursor once the max buffer is full", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(5_000) },
@@ -389,7 +389,7 @@ test("Consumer moves past a stalled backlog group below the cursor once the max 
 
 test("Consumer reads what a promoted head already holds before skipping it under pressure", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(5_000) },
@@ -438,7 +438,7 @@ async function within<T>(promise: Promise<T>): Promise<T> {
 
 test("Consumer raises a malformed frame in a head promoted under pressure", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(5_000) },
@@ -471,7 +471,7 @@ test("Consumer raises a malformed frame in a head promoted under pressure", asyn
 
 test("Consumer raises a malformed group an age skip passes after the track finished", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(500) },
@@ -502,7 +502,7 @@ test("Consumer raises a malformed group an age skip passes after the track finis
 
 test("Consumer reads a finished marker group's end before skipping under pressure", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(5_000) },
@@ -542,7 +542,7 @@ test("Consumer reads a finished marker group's end before skipping under pressur
 
 test("Consumer reads a group whose frame fails to read as cut short while the reader waits", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	const track = new Track.Producer("test");
+	const track = hooks.pendingTrack("test");
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
 		delay: { max: Duration.millis(5_000) },

@@ -97,7 +97,7 @@ pub async fn run(ctx: Connection) {
 		stats,
 	} = ctx;
 
-	let url = config.client.url.clone().expect("url required");
+	let url = config.client.target.url.clone().expect("url required");
 
 	// Publish side: an origin we fill with our broadcasts and hand to the session.
 	let publish = moq_tokio::origin::spawn();
@@ -1047,7 +1047,7 @@ mod tests {
 	/// keep consuming later groups, and charge the failed one as a gap. Treating
 	/// it as terminal shrank the offered load as a run went on, so the relay was
 	/// measured under fewer subscribers than it was asked to serve.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn drain_survives_a_failed_group() {
 		// Group `n` starts at `n` milliseconds.
 		fn write_group(track: &mut track::Producer, n: u64) {
@@ -1152,7 +1152,7 @@ mod tests {
 	/// A player waits out a late group within its budget. A zero budget skips group 1
 	/// as soon as group 2 is ahead of it, which charged short groups as loss that no
 	/// player would see.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn drain_waits_for_a_late_group_within_max_delay() {
 		assert_eq!(lost_to_an_overtaken_group(Duration::from_secs(2)).await, (0, 4));
 		assert_eq!(lost_to_an_overtaken_group(Duration::ZERO).await, (1, 4));

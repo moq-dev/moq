@@ -31,7 +31,10 @@ use std::{
 	task::Poll,
 };
 
-use crate::waiter::{Waiter, WaiterList};
+use crate::{
+	order,
+	waiter::{Waiter, WaiterList},
+};
 
 /// Set in [`Channel::version`] once the channel closes.
 const CLOSED: u64 = 1;
@@ -49,6 +52,8 @@ pub(crate) struct Channel<T> {
 	/// changes, so a poll can tell its waiter is still parked without that lock.
 	value_tag: AtomicU64,
 	waiters: Mutex<Waiters>,
+	/// Part of the value lock's class for the debug lock-order checker.
+	site: order::Site,
 }
 
 // SAFETY: every field but `value` is `Send + Sync` for any `T`, and `Mutex<T>` is both
@@ -58,6 +63,29 @@ unsafe impl<T: Send> Send for Channel<T> {}
 
 // SAFETY: as above; `Mutex<T>` is `Sync` when `T: Send`.
 unsafe impl<T: Send> Sync for Channel<T> {}
+
+// Stop the solver at each handle instead of expanding the Arc or Weak proof
+// at every level of a recursive channel graph.
+macro_rules! handle_traits {
+	($handle:ident { $($field:ident),+ }) => {
+		// Destructure exhaustively so adding a field requires checking it too.
+		const _: fn(&$handle<()>) = {
+			fn check<T: Send>($handle { $($field),+ }: &$handle<T>) {
+				fn require_send_sync<F: Send + Sync>(_: &F) {}
+				$(require_send_sync($field);)+
+			}
+			check
+		};
+
+		// SAFETY: state (Arc or sync::Weak of Channel<T>) is Send + Sync
+		// when T: Send. Where present, counts (Arc<Counts>) holds only atomics.
+		unsafe impl<T: Send> Send for $handle<T> {}
+
+		// SAFETY: state and any counts have the same bound for Sync.
+		unsafe impl<T: Send> Sync for $handle<T> {}
+	};
+}
+pub(crate) use handle_traits;
 
 /// Waiters split by what they're waiting on, so an event only wakes the
 /// waiters that care about it. The big win is per-modification writes (the hot
@@ -73,19 +101,16 @@ pub(crate) struct Waiters {
 	pub consumer: WaiterList,
 }
 
-impl<T: Default> Default for Channel<T> {
-	fn default() -> Self {
-		Self::new(T::default())
-	}
-}
-
 impl<T> Channel<T> {
+	/// A channel holding `value`, its lock's class named by the caller's location in debug builds.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
 		Self {
 			value: Mutex::new(value),
 			version: AtomicU64::new(0),
 			value_tag: AtomicU64::new(0),
 			waiters: Mutex::default(),
+			site: order::Site::caller(),
 		}
 	}
 
@@ -95,9 +120,11 @@ impl<T> Channel<T> {
 	/// other handle sharing this state, or into a double panic (and an abort) from a
 	/// `Drop` that locks it.
 	pub fn read(&self) -> Ref<'_, T> {
+		let held = order::acquire::<T>(&self.site);
 		Ref {
 			value: self.value.lock().unwrap_or_else(PoisonError::into_inner),
 			channel: self,
+			held,
 		}
 	}
 
@@ -298,6 +325,7 @@ pub struct Mut<'a, T> {
 	channel: &'a Channel<T>,
 	modified: bool,
 	closing: bool,
+	held: order::Held,
 }
 
 impl<'a, T> Mut<'a, T> {
@@ -307,6 +335,7 @@ impl<'a, T> Mut<'a, T> {
 			channel: guard.channel,
 			modified: false,
 			closing: false,
+			held: guard.held,
 		}
 	}
 
@@ -353,6 +382,7 @@ impl<T> Drop for Mut<'_, T> {
 		self.channel.publish(self.closing);
 		// Release the value's lock before waking, so a woken reader doesn't block on it.
 		drop(value);
+		self.held.release();
 		self.channel.wake(self.closing);
 	}
 }
@@ -363,6 +393,7 @@ impl<T> Drop for Mut<'_, T> {
 pub struct Ref<'a, T> {
 	value: MutexGuard<'a, T>,
 	channel: &'a Channel<T>,
+	held: order::Held,
 }
 
 impl<T> Ref<'_, T> {

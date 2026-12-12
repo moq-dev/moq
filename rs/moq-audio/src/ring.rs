@@ -670,9 +670,9 @@ pub(crate) struct Consumer {
 	/// Whether the last read padded silence toward the clock, which continues
 	/// until the clock reaches the reader.
 	padding: bool,
-	/// Whether received audio has played on the clock. Until it has, nothing
-	/// trailing the clock was heard, so a join lands on it past one hop either
-	/// way rather than at the bound.
+	/// Whether received audio has played on the clock, or been snapped through
+	/// onto it. Until then, nothing trailing the clock was heard, so a join
+	/// lands on it past one hop either way rather than at the bound.
 	joined: bool,
 	/// Times [`Read::Trimmed`] was returned, ever.
 	skips: u64,
@@ -732,9 +732,7 @@ impl Consumer {
 
 		// Nothing was heard off the clock before a join, so a join snaps onto it
 		// past the hop the stretch leaves alone, whichever way it is off.
-		let clocked = self.shared.clocked.load(Ordering::Acquire);
 		let joined = self.joined;
-		self.joined |= clocked && self.prime == 0;
 		let skipped = self.skip(joined);
 		let padded = self.pad(joined, &mut output[..whole]);
 		let read = padded + self.fill(&mut output[padded..whole]);
@@ -857,6 +855,9 @@ impl Consumer {
 		if pushed == 0 {
 			return 0;
 		}
+		// Snapping through received audio lands on the clock, even if nothing is
+		// left to play: what arrives late next is the stretch's, not another snap.
+		self.join(true);
 		self.skips += 1;
 		self.trimmed += pushed as u64;
 		available - self.available()
@@ -972,6 +973,7 @@ impl Consumer {
 				debug_assert_eq!(read, frames * channels);
 				let prime = frames.min(self.prime);
 				self.prime -= prime;
+				self.join(frames > prime);
 				if self.measure {
 					self.comfort.played(&output[done + prime * channels..done + read]);
 				}
@@ -998,6 +1000,7 @@ impl Consumer {
 				}
 				break;
 			}
+			self.join(!self.staged_prime);
 			if self.measure && !self.staged_prime {
 				self.comfort.played(&output[done..done + frames * channels]);
 			}
@@ -1007,6 +1010,13 @@ impl Consumer {
 		self.shared.consumed.store(self.playhead(), Ordering::Relaxed);
 		self.shared.played.store(self.played, Ordering::Relaxed);
 		done
+	}
+
+	/// Note whether received audio just played or was snapped through, which
+	/// joins the clock once one is set: a later read must not snap again over
+	/// what was heard.
+	fn join(&mut self, received: bool) {
+		self.joined |= received && self.shared.clocked.load(Ordering::Acquire);
 	}
 
 	/// What the hop starting `elapsed` frames into this read decides: hold for
@@ -1886,6 +1896,58 @@ mod tests {
 		assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
 		assert_eq!(cons.skips(), 1);
 		assert!(cons.lag(0).0 <= 0);
+	}
+
+	/// A join that snaps through the prime plays received audio in that same
+	/// read, so a lag the next read finds is the stretch's: snapping again would
+	/// jump over audio just heard, a click right after onset.
+	#[test]
+	fn a_join_snaps_once() {
+		let rate = 48_000;
+		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
+		let base = prod.base;
+		let mut out = vec![0.0; 480 * 2];
+		for _ in 0..100 {
+			assert_eq!(prod.push(&pcm), Push::Ok);
+		}
+		let bound = Duration::from_millis(1970);
+		// Two seconds queued, the last due in one: a join a second behind.
+		prod.due(base + Duration::from_secs(1), bound);
+		let read = pull(&mut cons, &mut out, base);
+		assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
+		assert!(out.iter().any(|&sample| sample != 0.0), "the join played no audio");
+		// The writer's next anchor has the reader trailing by 16 ms, past a hop
+		// but well inside the bound.
+		prod.due(base + Duration::from_millis(984), bound);
+		assert!(cons.lag(480).0 > crate::stretch::hop(rate) as i64);
+		assert_eq!(pull(&mut cons, &mut out, base + Duration::from_millis(10)), Read::Ok);
+		assert_eq!(cons.skips(), 1, "snapped again over audio already heard");
+	}
+
+	/// A join that snaps through every received frame leaves nothing to play,
+	/// yet still lands on the clock: audio that keeps arriving a little late is
+	/// the stretch's to catch up, not snapped away packet after packet.
+	#[test]
+	fn a_join_that_drains_the_queue_still_joins() {
+		let rate = 48_000;
+		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
+		let base = prod.base;
+		let bound = Duration::from_millis(100);
+		let mut out = vec![0.0; 480 * 2];
+		// A 20 ms packet that ended 20 ms ago: the join discards all of it.
+		assert_eq!(prod.push(&pcm), Push::Ok);
+		prod.due(base - Duration::from_millis(20), bound);
+		pull(&mut cons, &mut out, base);
+		assert_eq!(cons.skips(), 1);
+		// The next packet trails by 30 ms when read: past a window, inside the bound.
+		assert_eq!(prod.push(&pcm), Push::Ok);
+		prod.due(base, bound);
+		pull(&mut cons, &mut out, base + Duration::from_millis(10));
+		assert_eq!(cons.skips(), 1, "snapped away a packet inside the bound");
+		assert!(
+			out.iter().any(|&sample| sample != 0.0),
+			"the late packet played nothing"
+		);
 	}
 
 	/// Reads are placed where they sound, so the queue holds the target less

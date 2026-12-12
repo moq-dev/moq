@@ -1,0 +1,172 @@
+# The libFuzzer harness for every crate. `just rs fuzz <target>` drives it, and nightly.yml
+# runs every target.
+#
+# Its own workspace, outside the root one: libFuzzer needs a nightly toolchain and sanitizer
+# flags, so nothing that builds the root workspace may compile it. `sh/rs/fuzz.sh` copies the
+# root `Cargo.lock` over the gitignored `Cargo.lock` here before each build, so the shared
+# dependencies resolve exactly as the root workspace pins them.
+#
+# One package, so every target shares one feature-unified build of the instrumented crates.
+# Each target is a shim in `fuzz_targets/<crate>/` calling a body in that crate's `fuzz`
+# module, where the crate's own tests replay the regressions committed under
+# `rs/<crate>/fuzz/`. Its corpus and seeds are kept there too. The `sock_cmsg` and
+# `uring_cmsg` bodies exist only on Linux, so other hosts build one target at a time.
+#
+# Cargo's default release profile is deliberate: the root's fat LTO drops the
+# sanitizer-coverage globals ASan references, and its stripping hides symbols.
+[package]
+name = "moq-fuzz"
+version = "0.0.0"
+license = "MIT OR Apache-2.0"
+publish = false
+edition = "2024"
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/kuic/packet.rs"
+
+[[bin]]
+name = "params"
+path = "fuzz_targets/kuic/params.rs"
+
+[[bin]]
+name = "streamid"
+path = "fuzz_targets/kuic/streamid.rs"
+
+[[bin]]
+name = "streams"
+path = "fuzz_targets/kuic/streams.rs"
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/kuic/frame.rs"
+
+[[bin]]
+name = "connection"
+path = "fuzz_targets/kuic/connection.rs"
+
+[[bin]]
+name = "endpoint"
+path = "fuzz_targets/kuic/endpoint.rs"
+
+[[bin]]
+name = "mux_wire"
+path = "fuzz_targets/kuic/mux_wire.rs"
+
+[[bin]]
+name = "sock_cmsg"
+path = "fuzz_targets/kuic-sock/sock_cmsg.rs"
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/moq-archive/archive.rs"
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/moq-auth/token.rs"
+
+[[bin]]
+name = "jwk"
+path = "fuzz_targets/moq-auth/jwk.rs"
+
+[[bin]]
+name = "fmp4"
+path = "fuzz_targets/moq-mux/fmp4.rs"
+
+[[bin]]
+name = "mp4"
+path = "fuzz_targets/moq-mux/mp4.rs"
+
+[[bin]]
+name = "mkv"
+path = "fuzz_targets/moq-mux/mkv.rs"
+
+[[bin]]
+name = "ts"
+path = "fuzz_targets/moq-mux/ts.rs"
+
+[[bin]]
+name = "flv"
+path = "fuzz_targets/moq-mux/flv.rs"
+
+[[bin]]
+name = "cmaf"
+path = "fuzz_targets/moq-mux/cmaf.rs"
+
+[[bin]]
+name = "annexb"
+path = "fuzz_targets/moq-mux/annexb.rs"
+
+[[bin]]
+name = "catalog"
+path = "fuzz_targets/moq-mux/catalog.rs"
+
+[[bin]]
+name = "mp4_repair"
+path = "fuzz_targets/moq-mux/mp4_repair.rs"
+
+[[bin]]
+name = "loc"
+path = "fuzz_targets/moq-mux/loc.rs"
+
+[[bin]]
+name = "lite"
+path = "fuzz_targets/moq-net/lite.rs"
+
+[[bin]]
+name = "announce"
+path = "fuzz_targets/moq-net/announce.rs"
+
+[[bin]]
+name = "ietf"
+path = "fuzz_targets/moq-net/ietf.rs"
+
+[[bin]]
+name = "varint"
+path = "fuzz_targets/moq-net/varint.rs"
+
+[[bin]]
+name = "path"
+path = "fuzz_targets/moq-net/path.rs"
+
+[[bin]]
+name = "ingest"
+path = "fuzz_targets/moq-net/ingest.rs"
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/moq-net/request.rs"
+
+[[bin]]
+name = "session_lite"
+path = "fuzz_targets/moq-net/session_lite.rs"
+
+[[bin]]
+name = "session_ietf"
+path = "fuzz_targets/moq-net/session_ietf.rs"
+
+[[bin]]
+name = "uring_cmsg"
+path = "fuzz_targets/moq-uring/uring_cmsg.rs"
+
+[[bin]]
+name = "qmux"
+path = "fuzz_targets/qmux/qmux.rs"
+
+[dependencies]
+kuic = { path = "../rs/kuic", default-features = false, features = ["fuzz"] }
+kuic-sock = { path = "../rs/kuic-sock", features = ["fuzz"] }
+# Exact: the root lockfile that seeds this one does not hold it, so nothing else pins it.
+libfuzzer-sys = "=0.4.13"
+moq-archive = { path = "../rs/moq-archive", features = ["fuzz"] }
+moq-auth = { path = "../rs/moq-auth", features = ["fuzz"] }
+moq-mux = { path = "../rs/moq-mux", features = ["fuzz"] }
+moq-net = { path = "../rs/moq-net", features = ["fuzz"] }
+moq-uring = { path = "../rs/moq-uring", default-features = false, features = ["fuzz"] }
+qmux = { path = "../rs/qmux", default-features = false, features = ["fuzz"] }

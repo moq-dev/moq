@@ -28,7 +28,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 		.with_max_age(Duration::from_secs(1));
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 	let mut import = ts::Import::new(broadcast, catalog.reserve());
-	import.decode(&CLIP[..HALF]).unwrap();
+	import.decode_at(&CLIP[..HALF], None).unwrap();
 	publication.announce().unwrap();
 	let consumer = origin.consume();
 	let resolved = consumer
@@ -47,6 +47,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 		fragment_duration: None,
 		mux_rate: None,
 		passthrough: false,
+		rtp: None,
 		output: None,
 		catalog: None,
 		select: SelectArgs::default(),
@@ -88,7 +89,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 			break;
 		}
 	}
-	import.decode(&CLIP[HALF..]).unwrap();
+	import.decode_at(&CLIP[HALF..], None).unwrap();
 	let _finished = import.finish().unwrap();
 	catalog.finish().unwrap();
 
@@ -175,7 +176,7 @@ fn written(clip: &[u8]) -> (BTreeMap<String, hang::stats::Rendition>, ts::stats:
 		moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<ts::Ext>::default());
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 	let mut import = ts::Import::new(broadcast, catalog.reserve());
-	import.decode(clip).unwrap();
+	import.decode_at(clip, None).unwrap();
 	let import = import.finish().unwrap();
 	(catalog.stats(), import.stats())
 }

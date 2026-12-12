@@ -29,6 +29,8 @@ framework:VideoToolbox
 # window/display/system-audio capture and display enumeration
 framework:ScreenCaptureKit
 framework:CoreGraphics
+# moq-audio: AAC, AC-3, E-AC-3, MP3, and FLAC decode
+framework:AudioToolbox
 
 # openh264 (the software H.264 fallback) is C++
 c++

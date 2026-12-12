@@ -53,7 +53,7 @@ async function decode(c: Case, r: Reader, v: Version): Promise<(w: Writer) => Pr
 		}
 		case "client_setup": {
 			const msg = await ClientSetup.decode(r);
-			if (c.server !== undefined) select(msg, version(c.server));
+			if (c.server !== undefined) select(msg, [version(c.server)]);
 			return (w) => msg.encode(w);
 		}
 	}

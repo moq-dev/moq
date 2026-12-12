@@ -149,7 +149,10 @@ async fn replace(version: &str, identity: Option<Identity>) {
 	let Err(err) = subscribe(&old, "meta").await else {
 		panic!("{version}: a retired handle served a request");
 	};
-	assert!(matches!(err, Error::Unroutable), "{version}: {err}");
+	assert!(
+		matches!(err, Error::Stream(moq_net::StreamError::Unroutable)),
+		"{version}: {err}"
+	);
 	// The subscription already on it keeps flowing.
 	write(&video, "video:1");
 	assert_eq!(read(&mut sticky).await, "video:1", "{version}");

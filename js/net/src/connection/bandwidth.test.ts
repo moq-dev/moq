@@ -1,9 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { type Allocator, audience, type Handle } from "../bandwidth.ts";
+import { hooks } from "../internal.ts";
 import * as Lite from "../lite/index.ts";
 import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
-import { Producer as TrackProducer } from "../track.ts";
+import { type Subscriber, Producer as TrackProducer } from "../track.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
 
@@ -24,6 +26,11 @@ async function waitUntil(pred: () => boolean, ms = 1000): Promise<void> {
 		if (now().gt(deadline)) throw new Error("timed out waiting for condition");
 		await settle();
 	}
+}
+
+/** Subscribe `track` as the connection behind `allocator` serving its peer does. */
+function readThrough(track: TrackProducer, allocator: Handle): Subscriber {
+	return hooks.subscribeIn(track, undefined, audience(allocator as Allocator));
 }
 
 const original = globalThis.WebTransport;
@@ -54,7 +61,7 @@ test("a live reservation follows the transport's send estimate after a null samp
 	globalThis.WebTransport = stub as unknown as typeof WebTransport;
 
 	const connection = new Connection({ url });
-	const track = new TrackProducer("video").accept({ priority: 60 });
+	const track = new TrackProducer("video", { priority: 60 });
 	const subscriber = track.subscribe();
 	try {
 		await clock.advance(Duration.ZERO);
@@ -92,12 +99,12 @@ test("two publishers on one connection split the estimate by priority", async ()
 		expect(allocator).toBe(second.allocator.peek());
 		if (!allocator) throw new Error("missing allocator");
 
-		const audio = new TrackProducer("audio").accept({ priority: 80 });
-		audio.subscribe();
+		const audio = new TrackProducer("audio", { priority: 80 });
+		readThrough(audio, allocator);
 		const audioShare = allocator.reserve(audio.demand(), 128_000);
 
-		const video = new TrackProducer("video").accept({ priority: 60 });
-		video.subscribe();
+		const video = new TrackProducer("video", { priority: 60 });
+		readThrough(video, allocator);
 		const videoShare = allocator.reserve(video.demand(), 4_000_000);
 
 		await waitUntil(() => audioShare.peek() !== undefined && videoShare.peek() !== undefined);
@@ -120,11 +127,11 @@ test("an idle track on a live connection claims nothing", async () => {
 		const allocator = handle.allocator.peek();
 		if (!allocator) throw new Error("missing allocator");
 
-		const watched = new TrackProducer("watched").accept({ priority: 60 });
-		watched.subscribe();
+		const watched = new TrackProducer("watched", { priority: 60 });
+		readThrough(watched, allocator);
 		const watchedShare = allocator.reserve(watched.demand(), 4_000_000);
 
-		const idle = new TrackProducer("idle").accept({ priority: 60 });
+		const idle = new TrackProducer("idle", { priority: 60 });
 		const idleShare = allocator.reserve(idle.demand(), 4_000_000);
 
 		await waitUntil(() => watchedShare.peek() === 2_000_000);
@@ -166,7 +173,7 @@ for (const kind of silent) {
 			const allocator = connection.allocator.peek();
 			if (!allocator) throw new Error("missing allocator");
 
-			const track = new TrackProducer("video").accept({ priority: 60 });
+			const track = new TrackProducer("video", { priority: 60 });
 			track.subscribe();
 			const reservation = allocator.reserve(track.demand(), 4_000_000);
 			await clock.advance(Duration.millis(350));
@@ -196,7 +203,7 @@ test("a private connection still exposes an allocator", async () => {
 		const allocator = connection.allocator.peek();
 		if (!allocator) throw new Error("missing allocator");
 
-		const track = new TrackProducer("video").accept({ priority: 60 });
+		const track = new TrackProducer("video", { priority: 60 });
 		track.subscribe();
 		const reserved = allocator.reserve(track.demand(), 4_000_000);
 

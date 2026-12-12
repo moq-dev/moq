@@ -463,11 +463,7 @@ async fn draft22_carries_time_ends_as_group_ids() {
 		seen.sort_unstable();
 		assert_eq!(seen, [2, 3, 5]);
 		reader
-			.update(initial.with_ranges([Range {
-				start: moq_net::track::Start::Time(0),
-				end: Some(2),
-				..Default::default()
-			}]))
+			.update(initial.with_ranges([Range::from(moq_net::track::Start::Time(0)).with_end(2)]))
 			.unwrap();
 		let mut got = vec![next(&mut reader).await.unwrap(), next(&mut reader).await.unwrap()];
 		got.sort_unstable();
@@ -488,11 +484,7 @@ async fn draft22_carries_time_ends_as_group_ids() {
 	// A cold copy holds none of the groups the end names.
 	let fixture = range_fixture(false).await;
 	let requested = Subscription::default()
-		.with_ranges([Range {
-			start: moq_net::track::Start::Time(0),
-			end: Some(2),
-			..Default::default()
-		}])
+		.with_ranges([Range::from(moq_net::track::Start::Time(0)).with_end(2)])
 		.with_max(None);
 	let mut reader = subscribe(&fixture.remote, requested).await;
 	let mut got = read_all(&mut reader).await;
@@ -567,11 +559,7 @@ async fn draft18_updates_narrow_then_widen() {
 			.unwrap();
 		// Group 5 is the newest, so until a later one starts it holds time 6: the narrowed
 		// range still asks from it.
-		let narrowed = Range {
-			start: moq_net::track::Start::Time(5),
-			end: Some(6),
-			..Default::default()
-		};
+		let narrowed = Range::from(moq_net::track::Start::Time(5)).with_end(6);
 		kio::clock::timeout(
 			TIMEOUT,
 			kio::wait(|waiter| {
@@ -959,9 +947,5 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 
 /// The groups keyed in `range`, as a time range: a time end is the last key it holds.
 fn keys(range: std::ops::Range<u64>) -> Range {
-	Range {
-		start: moq_net::track::Start::Time(range.start),
-		end: Some(range.end - 1),
-		..Default::default()
-	}
+	Range::from(moq_net::track::Start::Time(range.start)).with_end(range.end - 1)
 }

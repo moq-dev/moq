@@ -99,7 +99,9 @@ test("a subscriber arriving at announce time sees every rendition in its first c
 	const group = await subscriber.ordered().nextGroup();
 	// Reaching back over every group, the oldest is also the newest: nothing was published before it.
 	expect(group?.start).toBe((await subscriber.largest())?.group);
-	const catalog = (await group?.readJson()) as Catalog.Root;
+	const catalog = (await group
+		?.readFrame()
+		.then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)))) as Catalog.Root;
 	expect(Object.keys(catalog.video?.renditions ?? {})).toEqual(["video"]);
 	expect(Object.keys(catalog.audio?.renditions ?? {})).toEqual(["audio"]);
 

@@ -104,7 +104,7 @@ fn main() {
 	fs::create_dir_all(&include_dir).expect("Failed to create include directory");
 	let header = include_dir.join(format!("{}.h", LIB_NAME));
 	let config = cbindgen::Config {
-		header: Some("/* Error codes -1, -11, -12, and -39 are retired and reserved. */".into()),
+		header: Some("/* Error codes -1, -11, -12, -21 through -28, -32, and -39 are retired and reserved. */".into()),
 		// cbindgen.toml is never loaded (see its header comment), so the generated
 		// header has no include guard unless we ask for one here. Without it a
 		// project reaching moq.h down two include paths gets redefinition errors.

@@ -68,7 +68,7 @@ impl Log {
 }
 
 impl Drop for Log {
-	// Input can end through finish, abort, or an error, so the final burst summarizes on drop.
+	// Input can end through finish, a drop, or an error, so the final burst summarizes on drop.
 	fn drop(&mut self) {
 		for (&pid, burst) in &mut self.bursts {
 			burst.flush(pid);

@@ -8,7 +8,7 @@ noise. The conversion is not retained; no production key representation changes.
 At roughly 0.2% per instantiation removed, sharing BTree key and value types is
 not worth its own work.
 
-[Raw samples, type inventory, and exact candidate patch](btree-build-audit.json)
+[Raw samples, type inventory, and exact candidate patch](https://github.com/moq-dev/moq/blob/cb98f74a00/.github/btree-build-audit.json)
 preserve the measured candidate and its context.
 
 ## Method

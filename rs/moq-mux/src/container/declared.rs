@@ -362,7 +362,7 @@ mod tests {
 			profile: 100,
 			constraints: 0,
 			level,
-			inline: false,
+			in_band: false,
 		};
 		let h265: VideoCodec = "hvc1.1.6.L123.B0".parse().unwrap();
 		let vp9: VideoCodec = "vp09.00.10.08".parse().unwrap();

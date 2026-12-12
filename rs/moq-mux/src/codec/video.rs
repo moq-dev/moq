@@ -99,7 +99,7 @@ impl InBand {
 	/// Mark `config` in band if the bytes read so far carried a parameter set.
 	pub(crate) fn apply(&self, config: &mut hang::catalog::VideoConfig) {
 		match &mut config.codec {
-			hang::catalog::VideoCodec::H264(codec) => codec.inline |= self.found,
+			hang::catalog::VideoCodec::H264(codec) => codec.in_band |= self.found,
 			hang::catalog::VideoCodec::H265(codec) => codec.in_band |= self.found,
 			_ => {}
 		}

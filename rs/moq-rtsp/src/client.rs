@@ -295,10 +295,8 @@ impl Client {
 			}
 			Ok(())
 		})();
-		if let Err(err) = built {
-			ingest.abort(moq_net::Error::Transport(err.to_string()));
-			return Err(err);
-		}
+		// A failure drops every track unfinished along with the ingest.
+		built?;
 		// The catalog waits for each video rendition's first keyframe, not for this.
 		drop(reserved);
 
@@ -362,10 +360,8 @@ impl Client {
 				ingest.finish()?;
 				Ok(end)
 			}
-			Err(err) => {
-				ingest.abort(moq_net::Error::Transport(err.to_string()));
-				Err(err)
-			}
+			// Returning drops every track unfinished.
+			Err(err) => Err(err),
 		}
 	}
 }
@@ -413,16 +409,6 @@ impl Track {
 				Video::H265 { import, .. } => import.finish().map(drop),
 			},
 			Self::Aac { import, .. } => import.finish().map(drop),
-		}
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Video(video) => match *video {
-				Video::H264 { import, .. } => import.abort(err),
-				Video::H265 { import, .. } => import.abort(err),
-			},
-			Self::Aac { import, .. } => import.abort(err),
 		}
 	}
 }
@@ -1038,13 +1024,6 @@ impl Ingest {
 		}
 		result
 	}
-
-	/// End every track with `err`, so subscribers see the cause.
-	fn abort(&mut self, err: moq_net::Error) {
-		for stream in self.streams.drain(..).flatten() {
-			stream.track.abort(err.clone());
-		}
-	}
 }
 
 #[cfg(test)]
@@ -1053,6 +1032,7 @@ mod tests {
 
 	use super::*;
 	use crate::fake::{self, Media, Server};
+	use moq_mux::catalog::Stream as _;
 
 	/// Real sockets, so a wall-clock bound on every wait instead of paused time.
 	const WAIT: Duration = Duration::from_secs(10);
@@ -1194,7 +1174,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &video.codec else {
 			panic!("expected H.264, got {:?}", video.codec);
 		};
-		assert!(h264.inline, "parameter sets ride in band");
+		assert!(h264.in_band, "parameter sets ride in band");
 		assert_eq!((h264.profile, h264.level), (0x42, 0x0d));
 		assert_eq!((video.coded_width, video.coded_height), (Some(320), Some(240)));
 		let audio = snapshot.audio.renditions.values().next().unwrap();

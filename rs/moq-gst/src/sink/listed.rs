@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use moq_mux::catalog::Stream as _;
 
 use super::session::{CAT, RUNTIME};
 

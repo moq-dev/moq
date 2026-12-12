@@ -20,5 +20,4 @@ Public API: none expected. Wire: none.
 
 ## Related
 
-- [Padding probes](/quest/m5/probe-padding.md) - raises the estimate once one exists
 - [Media stats](/quest/m3/stats/README.md) - its JS stats read PROBE for the downlink

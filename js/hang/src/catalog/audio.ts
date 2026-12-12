@@ -27,6 +27,9 @@ const AudioConfigFields = z.object({
 	// Human-readable rendition name for track pickers.
 	label: z.optional(z.string()),
 
+	// The BCP-47 language tag (e.g. "en", "es-419"), if known.
+	lang: z.optional(z.string()),
+
 	// Registered WebCodecs codec string, or Hang's "pcm" extension for
 	// interleaved little-endian IEEE-754 binary32 samples.
 	codec: z.string().check(z.refine(codecValid, "malformed codec string")),

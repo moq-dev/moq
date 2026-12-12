@@ -382,7 +382,7 @@ mod tests {
 	/// A feed of a 320x240 avc3 source track named `video`, decoded in software.
 	fn feed(source: &moq_net::broadcast::Producer) -> Feed {
 		let mut config = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

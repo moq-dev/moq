@@ -19,9 +19,9 @@ const url = new URL("https://localhost:4443/test");
 
 // Listeners attached to each Once. A `then` on a pending Once holds its listener until it
 // settles, so it is never released here.
-const attached = new Map<Once<unknown>, Set<object>>();
+const attached = new Map<Once<NonNullable<unknown> | null>, Set<object>>();
 
-function attach(once: Once<unknown>): Dispose {
+function attach(once: Once<NonNullable<unknown> | null>): Dispose {
 	const token = {};
 	let set = attached.get(once);
 	if (!set) {
@@ -41,10 +41,10 @@ function pendingListeners(): number {
 	return count;
 }
 
-const proto = Once.prototype as Once<unknown>;
+const proto = Once.prototype as Once<NonNullable<unknown> | null>;
 const { subscribe, changed, then } = proto;
 const spies = [
-	spyOn(proto, "subscribe").mockImplementation(function (this: Once<unknown>, fn) {
+	spyOn(proto, "subscribe").mockImplementation(function (this: Once<NonNullable<unknown> | null>, fn) {
 		const release = attach(this);
 		const dispose = subscribe.call(this, fn);
 		return () => {
@@ -52,7 +52,10 @@ const spies = [
 			dispose();
 		};
 	}),
-	spyOn(proto, "changed").mockImplementation(function (this: Once<unknown>, fn?: (value: unknown) => void) {
+	spyOn(proto, "changed").mockImplementation(function (
+		this: Once<NonNullable<unknown> | null>,
+		fn?: (value: unknown) => void,
+	) {
 		if (!fn) {
 			attach(this);
 			return (changed as () => Promise<unknown>).call(this);
@@ -64,7 +67,11 @@ const spies = [
 			dispose();
 		};
 	} as typeof proto.changed),
-	spyOn(proto, "then").mockImplementation(function (this: Once<unknown>, onFulfilled, onRejected) {
+	spyOn(proto, "then").mockImplementation(function (
+		this: Once<NonNullable<unknown> | null>,
+		onFulfilled,
+		onRejected,
+	) {
 		if (this.peek() === undefined) attach(this);
 		return then.call(this, onFulfilled, onRejected);
 	} as typeof proto.then),

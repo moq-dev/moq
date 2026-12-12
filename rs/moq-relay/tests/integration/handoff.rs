@@ -5,12 +5,14 @@
 //! steered by a socket filter.
 #![cfg(target_os = "linux")]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use futures::FutureExt;
 use moq_net::stats::{Presence, Registry, Tier};
 use moq_relay::{Config, Relay};
+
+use crate::certificate;
 
 /// Out of reach of any test: a stall on a loaded host must not end a session or a
 /// drain the test expects to outlast it. Each wait below follows an event instead of
@@ -22,24 +24,6 @@ fn quic() -> moq_tokio::quic::Config {
 	let mut quic = moq_tokio::quic::Config::default();
 	quic.idle_timeout = Some(NEVER.into());
 	quic
-}
-
-/// A self-signed certificate on disk, which both relays load: workers refuse
-/// `listen.tls.generate`.
-fn certificate(dir: &Path) -> (PathBuf, PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
-	let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
-	params.serial_number = Some(1u64.into());
-	let cert = params.self_signed(&key).expect("self-signed cert");
-	let cert_path = dir.join("cert.pem");
-	let key_path = dir.join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).expect("write cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write key");
-	(cert_path, key_path)
 }
 
 /// The QUIC backend a relay serves on.

@@ -93,11 +93,6 @@ is_android() {
     [[ "$1" == *"-android"* || "$1" == *"-androideabi"* ]]
 }
 
-# Check if target is an iOS target
-is_ios() {
-    [[ "$1" == *"-apple-ios"* ]]
-}
-
 # Check if target can run on the host (for binding generation)
 can_run_on_host() {
     local target="$1"
@@ -201,15 +196,6 @@ generate_bindings() {
         echo "  Skipping go bindings: uniffi-bindgen-go not on PATH"
     fi
 
-    if command -v uniffi_bindgen_dart >/dev/null 2>&1; then
-        echo "  Generating dart bindings..."
-        uniffi_bindgen_dart --library "$lib_path" \
-            --config "$WORKSPACE_DIR/dart/uniffi.toml" \
-            --out-dir "$OUTPUT_DIR/bindings/dart"
-    else
-        echo "  Skipping dart bindings: uniffi_bindgen_dart not on PATH"
-    fi
-
     # C++ uses a third-party bindgen too: a fork carrying LiveKit's async support
     # ported to uniffi 0.32, which upstream has not released. Install it with:
     # cargo install --locked uniffi-bindgen-cpp --git https://github.com/kixelated/uniffi-bindgen-cpp --tag v0.11.0-kixelated.8+v0.32.2
@@ -223,7 +209,7 @@ generate_bindings() {
     fi
 
     if [[ "$ARCHIVE" == true ]]; then
-        for lang in kotlin swift python go dart cpp; do
+        for lang in kotlin swift python go cpp; do
             if [[ -d "$OUTPUT_DIR/bindings/$lang" ]]; then
                 local archive="moq-ffi-${VERSION}-${lang}.tar.gz"
                 tar -czf "$OUTPUT_DIR/$archive" -C "$OUTPUT_DIR/bindings" "$lang"
@@ -271,14 +257,6 @@ if [[ "$TARGET" == *"-windows-"* ]]; then
     cp "$TARGET_DIR/moq_ffi.dll" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/moq_ffi.dll.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
     cp "$TARGET_DIR/moq_ffi.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
-
-elif is_ios "$TARGET"; then
-    # Both, like macOS below: Swift links the staticlib, while Dart's Native
-    # Assets hook bundles the cdylib (the SDK does not implement static
-    # linking). rustc emits a PLATFORM_IOS dylib for device and simulator
-    # alike, so this is a packaging choice rather than a platform limit.
-    cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
-    cp "$TARGET_DIR/libmoq_ffi.dylib" "$PACKAGE_DIR/lib/"
 
 elif is_android "$TARGET"; then
     # Android: shared library only

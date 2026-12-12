@@ -91,7 +91,7 @@ test("a request carries an out-of-band token by value on every draft", () => {
 	expect(tokenFromRequest(raw ?? new Uint8Array())).toEqual({ kind: TOKEN_OUT_OF_BAND, value });
 });
 
-/** The same bytes `rs/moq-net/src/ietf/token.rs` asserts, so the two agree on the wire. */
+/** The same bytes `rs/moq-net/src/ietf/token/tests.rs` asserts, so the two agree on the wire. */
 test("the encoding matches the cross-language vector", () => {
 	const token: Token = { kind: 300n, value: new Uint8Array([0x00, 0xff]) };
 	const params = new SetupOptions();

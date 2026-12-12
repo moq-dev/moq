@@ -65,13 +65,23 @@ fn stale_within_two_intervals_and_live_once_healed() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, _) = connect();
 
-	let before = pings(&mut pair, client_ch);
+	// The peer answers immediately on this zero-latency path. Each probe follows
+	// the last answer by the configured interval minus up to an eighth of jitter.
+	let mut last = pair.time;
+	let mut count = pings(&mut pair, client_ch);
 	let end = pair.time.saturating_add(Duration::from_secs(20));
-	run(&mut pair, end, |pair, _| {
-		assert!(!pair.client_conn_mut(client_ch).is_stale())
+	run(&mut pair, end, |pair, at| {
+		assert!(!pair.client_conn_mut(client_ch).is_stale());
+		let sent = pings(pair, client_ch);
+		if sent != count {
+			assert_eq!(sent, count + 1);
+			let gap = at - last;
+			assert!((PROBE * 7 / 8..=PROBE).contains(&gap), "probe gap {gap:?}");
+			last = at;
+			count = sent;
+		}
 	});
-	let idle = pings(&mut pair, client_ch) - before;
-	assert!((15..=21).contains(&idle), "{idle} pings in 20 s");
+	assert!(end - last <= PROBE);
 
 	pair.to_server = collapsed();
 	pair.to_client = collapsed();
@@ -404,25 +414,23 @@ fn unacknowledged_excess(probe: bool, secs: u64) -> u64 {
 }
 
 /// A peer that keeps talking but never acknowledges draws a probe per interval for as long as
-/// it goes on, yet only the latest 32 stay tracked, so they hold at most that many PING-only
+/// it goes on, yet only the latest 32 stay tracked, so they hold at most that many probe
 /// packets past the congestion window and the sent history cannot grow without bound
 #[test]
 fn unacknowledging_peer_keeps_probes_within_the_window() {
 	let _guard = subscribe();
 	// Over 28 s probing draws about 18 probes from a peer pinging every 1.5 s.
-	let bound = unacknowledged_excess(false, 28) + 32 * PING_ONLY;
+	let bound = unacknowledged_excess(false, 28) + 32 * PROBE_SIZE;
 	let excess = unacknowledged_excess(true, 28);
 	assert!(excess <= bound, "{excess} bytes past the window, past {bound}");
 }
 
-/// The most a PING-only probe takes on the wire: a short header, a PING, padding for header
-/// protection, and the AEAD tag
-const PING_ONLY: u64 = 64;
+/// A short header, PING, IMMEDIATE_ACK, padding for header protection and the AEAD tag
+const PROBE_SIZE: u64 = 64;
 
-/// A probe past a full window carries a PING alone, never the stream data waiting behind the
-/// window, so a dead path costs a few dozen bytes per probe interval rather than a datagram each
+/// A probe past a full window requests an immediate ACK without carrying queued stream data
 #[test]
-fn full_window_probe_carries_only_a_ping() {
+fn full_window_probe_requests_feedback_without_stream_data() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
@@ -459,15 +467,16 @@ fn full_window_probe_carries_only_a_ping() {
 	let mut sizes = Vec::new();
 	while let Some(at) = conn.poll_timeout().filter(|&at| at <= until) {
 		conn.handle_timeout(at);
-		while let Some(transmit) = conn.transmit(at, 1, &mut buf) {
+		while let Some((transmit, _)) = conn.transmit(at, 1, &mut buf) {
 			sizes.push(transmit.size);
 			buf.clear();
 		}
 	}
 	let after = conn.stats().frame_tx;
 	assert!(after.ping > before.ping, "sent {sizes:?}");
+	assert_eq!(after.immediate_ack - before.immediate_ack, after.ping - before.ping);
 	assert_eq!(after.stream, before.stream, "sent {sizes:?}");
-	assert!(sizes.iter().all(|&size| size as u64 <= PING_ONLY), "sent {sizes:?}");
+	assert!(sizes.iter().all(|&size| size as u64 <= PROBE_SIZE), "sent {sizes:?}");
 }
 
 /// A send rate cap holds the probes too: a peer that answers every probe draws one per interval,
@@ -496,7 +505,7 @@ fn probes_keep_to_the_send_rate_cap() {
 	let sent = conn.stats().udp_tx.bytes - before;
 	// A full burst, the rate after it, and the ACKs of the server's own PINGs, which the cap
 	// never holds back.
-	let allowed = RATE + RATE * SECS + 2 * PING_ONLY;
+	let allowed = RATE + RATE * SECS + 2 * PROBE_SIZE;
 	assert!(sent <= allowed, "{sent} bytes in {SECS} s, past {allowed}");
 }
 
@@ -623,7 +632,8 @@ fn unprotected_packet_leaves_the_peer_stale() {
 		true,
 	)
 	.unwrap();
-	// Empty client CIDs, so a hardcoded Version Negotiation packet reaches the connection.
+	// Empty client CIDs, so a hardcoded Version Negotiation packet reaches the connection, which
+	// multipath refuses.
 	let cid_generator: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
 	let client = Endpoint::new(
 		endpoint::Config {
@@ -634,7 +644,7 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, _) = pair.connect();
+	let (client_ch, _) = pair.connect_with(one_path_client_config());
 	probe_every(&mut pair, client_ch, PROBE);
 	pair.drive();
 
@@ -675,5 +685,88 @@ fn idle_peers_probing_each_other_stay_live() {
 				"server stale at {at:?}, {latency:?}"
 			);
 		});
+	}
+}
+
+/// Idle connections a shared stall leaves hearing their peers at one instant probe on spread-out
+/// schedules afterwards, rather than in lockstep, each probing a little early, never late
+#[test]
+fn probes_spread_after_a_shared_stall() {
+	let _guard = subscribe();
+	entropy::reseed(11);
+	const CONNS: usize = 16;
+	let mut pair = Pair::default();
+	let clients: Vec<_> = (0..CONNS).map(|_| pair.connect().0).collect();
+	for &ch in &clients {
+		probe_every(&mut pair, ch, PROBE);
+	}
+	pair.drive();
+
+	// Nothing runs while the process stalls, so every probe timer comes due at once.
+	pair.time = pair.time.saturating_add(5 * PROBE);
+	let mut sent: Vec<Vec<Instant>> = vec![Vec::new(); CONNS];
+	let mut counts: Vec<u64> = clients.iter().map(|&ch| pings(&mut pair, ch)).collect();
+	let end = pair.time.saturating_add(10 * PROBE);
+	run(&mut pair, end, |pair, at| {
+		for (i, &ch) in clients.iter().enumerate() {
+			let now = pings(pair, ch);
+			if now != counts[i] {
+				sent[i].push(at);
+				counts[i] = now;
+			}
+		}
+	});
+
+	// A probe goes out an interval after its predecessor's answer, which may wait out the peer's
+	// max_ack_delay and a round trip.
+	let rtt = pair.client_conn_mut(clients[0]).stats().path.rtt;
+	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+	for times in &sent {
+		assert!(times.len() >= 9, "{times:?}");
+		for gap in times.windows(2).map(|w| w[1] - w[0]) {
+			assert!(
+				gap <= PROBE + max_ack_delay + rtt && gap >= PROBE * 7 / 8,
+				"{gap:?}: {times:?}"
+			);
+		}
+	}
+	// The first probe after the stall is the shared burst no schedule can avoid; the rest spread.
+	for k in 1..9 {
+		let at = sent.iter().map(|times| times[k]);
+		let spread = at.clone().max().unwrap() - at.min().unwrap();
+		assert!(spread >= PROBE / 16, "probe {k} bunched: {sent:?}");
+	}
+}
+
+/// Peers probing on different intervals, each jittered, keep both sides hearing each other within
+/// the shorter interval, so the idle timeout's margin holds whichever side ends up probing
+#[test]
+fn asymmetric_jittered_intervals_keep_the_idle_bound() {
+	let _guard = subscribe();
+	const IDLE: Duration = Duration::from_secs(3);
+	for (client, server) in [(500, 520), (500, 900), (900, 500)] {
+		let (client, server) = (Duration::from_millis(client), Duration::from_millis(server));
+		for seed in 0..8 {
+			entropy::reseed(seed);
+			let mut server_config = server_config();
+			server_config.transport.idle_timeout = Some(IDLE);
+			server_config.transport.limits.ping_interval = Some(server);
+			let mut client_config = client_config();
+			client_config.transport.idle_timeout = Some(IDLE);
+			client_config.transport.limits.ping_interval = Some(client);
+			let mut pair = Pair::new(Default::default(), server_config);
+			let (client_ch, server_ch) = pair.connect_with(client_config);
+			let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
+			assert!(gaps.len() >= 20, "{gaps:?}");
+			// The answer to a probe may wait out the answering side's max_ack_delay, and the next
+			// probe follows the answer, so that delay and a round trip ride on the shorter interval.
+			let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
+			let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+			let longest = gaps.iter().copied().max().unwrap();
+			assert!(
+				longest <= client.min(server) + max_ack_delay + rtt,
+				"{client:?}/{server:?} seed {seed}: {gaps:?}"
+			);
+		}
 	}
 }

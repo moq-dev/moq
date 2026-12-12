@@ -10,6 +10,8 @@ use crate::{Error, ffi, moq_client_config};
 #[derive(Clone, Default)]
 pub struct Config {
 	pub connect: moq_tokio::connect::Config,
+	/// The tokens every dial presents.
+	pub tokens: Vec<moq_net::auth::Token>,
 	pub quic: moq_tokio::quic::Config,
 	/// Dial once rather than redialing after the transport drops.
 	pub once: bool,
@@ -106,7 +108,7 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 		out.connect.version = parse_versions(&versions)?;
 	}
 	out.once = config.once;
-	out.connect.tokens = unsafe { ffi::parse_strings(config.tokens, config.tokens_len)? }
+	out.tokens = unsafe { ffi::parse_strings(config.tokens, config.tokens_len)? }
 		.into_iter()
 		.map(|token| {
 			token

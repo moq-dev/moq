@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { type Getter, Signal } from "@moq/signals";
-import type { Grant } from "./auth.ts";
-import { type AuthSession, enforceGrant } from "./auth_session.ts";
+import { type Grant, Handle } from "./auth.ts";
+import { AuthSession, enforceGrant, renewCarried } from "./auth_session.ts";
 import * as Path from "./path.ts";
 
 /** How many reactions `run` attached to each promise, by `then` on it. */
@@ -84,4 +84,30 @@ test("a session that closes during an authorization wait ends enforcement withou
 	expect(closes).toBe(0);
 	await enforcing;
 	expect(registered).toBe(0);
+});
+
+/** A token change renews what a moq-transport session's requests carry, unless its URL pinned its own. */
+test("a token change renews the carried credential unless the URL pinned it", () => {
+	const text = (session: AuthSession) => {
+		const token = session.sessionCredential.peek();
+		return token && new TextDecoder().decode(token);
+	};
+	const none = { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() };
+	const dialed = (pinned: boolean) => {
+		const handle = new Handle();
+		const session = new AuthSession({ requests: true, peerGrant: none, handle });
+		session.carry(new TextEncoder().encode("first"), pinned);
+		renewCarried(handle, "second");
+		const carried = text(session);
+		session.close();
+		return carried;
+	};
+	expect(dialed(false)).toBe("second");
+	expect(dialed(true)).toBe("first");
+
+	// moq-lite requests carry no token.
+	const lite = new AuthSession({ peerGrant: none });
+	lite.carry(new TextEncoder().encode("first"), false);
+	expect(lite.sessionCredential.peek()).toBeUndefined();
+	lite.close();
 });

@@ -19,7 +19,7 @@
 //!
 //! ```no_run
 //! # fn example(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
-//! let mut group = kuic_sock::shard::bind(addr, 4)?;
+//! let mut group = kuic_sock::shard::bind(addr, std::num::NonZeroU16::new(4).unwrap())?;
 //! let mut members = Vec::new();
 //! while let Some(member) = group.member()? {
 //!     members.push((member.shard(), member.into_inner()));
@@ -83,6 +83,7 @@
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::num::NonZeroU16;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 
@@ -178,7 +179,7 @@ pub enum Error {
 
 /// Bind a steered group of `count` sockets sharing `addr`, with no room for a
 /// successor: [`Config::bind`] with [`Config::handoff`] off.
-pub fn bind(addr: SocketAddr, count: u16) -> Result<Bound, Error> {
+pub fn bind(addr: SocketAddr, count: NonZeroU16) -> Result<Bound, Error> {
 	Config::new(addr, count).bind()
 }
 
@@ -188,8 +189,8 @@ pub fn bind(addr: SocketAddr, count: u16) -> Result<Bound, Error> {
 pub struct Config {
 	/// The address every member binds. Port `0` resolves an ephemeral port first.
 	pub addr: SocketAddr,
-	/// How many members this process serves. Zero is a group of one.
-	pub count: u16,
+	/// How many members this process serves.
+	pub count: NonZeroU16,
 	/// Also bind a second generation of `count` members for a successor to
 	#[cfg_attr(target_os = "linux", doc = "[`adopt`](Bound::adopt)")]
 	#[cfg_attr(not(target_os = "linux"), doc = "`adopt`")]
@@ -200,7 +201,7 @@ pub struct Config {
 
 impl Config {
 	/// A group of `count` members on `addr`, with no room for a successor.
-	pub fn new(addr: SocketAddr, count: u16) -> Self {
+	pub fn new(addr: SocketAddr, count: NonZeroU16) -> Self {
 		Self {
 			addr,
 			count,
@@ -235,7 +236,7 @@ impl Config {
 	/// holds it, or [`Error::Overlap`] when another group holds its lock. Neither
 	/// is retried.
 	pub fn bind(self) -> Result<Bound, Error> {
-		let count = self.count.max(1);
+		let count = self.count.get();
 		let generations = match self.handoff {
 			true => 2,
 			false => 1,
@@ -1006,6 +1007,11 @@ impl Program {
 
 #[cfg(test)]
 mod tests {
+	use std::num::NonZeroU16;
+
+	fn n(count: u16) -> NonZeroU16 {
+		NonZeroU16::new(count).unwrap()
+	}
 	thread_local! {
 		/// A test's private lock directory in place of the shared one, which every
 		/// test process on the host contends on.
@@ -1039,7 +1045,7 @@ mod tests {
 	fn an_unaddressable_group_is_refused() {
 		let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 		assert!(matches!(
-			bind(addr, MAX_SHARDS + 1),
+			bind(addr, n(MAX_SHARDS + 1)),
 			Err(Error::Count { count: 257, max: 256 })
 		));
 	}
@@ -1049,7 +1055,7 @@ mod tests {
 	#[test]
 	#[cfg(not(target_os = "linux"))]
 	fn a_group_is_refused_off_linux() {
-		let err = bind("127.0.0.1:0".parse().unwrap(), 2).expect_err("steered a group off Linux");
+		let err = bind("127.0.0.1:0".parse().unwrap(), n(2)).expect_err("steered a group off Linux");
 		assert!(matches!(err, Error::Bind { index: 0, ref source } if source.kind() == io::ErrorKind::Unsupported));
 	}
 
@@ -1060,7 +1066,7 @@ mod tests {
 	fn a_group_hands_out_every_slot_on_one_port() {
 		const COUNT: u16 = 3;
 
-		let mut group = bind("127.0.0.1:0".parse().unwrap(), COUNT).unwrap();
+		let mut group = bind("127.0.0.1:0".parse().unwrap(), n(COUNT)).unwrap();
 		assert_eq!(group.count(), COUNT);
 		let addr = group.addr();
 		assert_ne!(addr.port(), 0, "the group holds the port its first member bound");
@@ -1078,14 +1084,6 @@ mod tests {
 			assert_eq!(member.into_inner().local_addr().unwrap(), addr);
 		}
 		assert!(group.member().unwrap().is_none(), "the group cannot be resized");
-	}
-
-	/// A group of zero is a group of one: a lone member is a valid group.
-	#[test]
-	#[cfg(target_os = "linux")]
-	fn an_empty_group_holds_one_member() {
-		let group = bind("127.0.0.1:0".parse().unwrap(), 0).unwrap();
-		assert_eq!(group.count(), 1);
 	}
 
 	/// Which member received something, given every send targets exactly one.
@@ -1186,7 +1184,7 @@ mod tests {
 	fn a_connection_id_reaches_its_own_member() {
 		const COUNT: u16 = 4;
 
-		let mut group = bind("127.0.0.1:0".parse().unwrap(), COUNT).unwrap();
+		let mut group = bind("127.0.0.1:0".parse().unwrap(), n(COUNT)).unwrap();
 		let (sockets, shards) = serve(&mut group);
 		let addr = group.addr();
 
@@ -1211,7 +1209,7 @@ mod tests {
 	fn a_successor_serves_beside_its_predecessor() {
 		const COUNT: u16 = 3;
 
-		let mut config = Config::new("127.0.0.1:0".parse().unwrap(), COUNT);
+		let mut config = Config::new("127.0.0.1:0".parse().unwrap(), n(COUNT));
 		config.handoff = true;
 		let mut old = config.bind().unwrap();
 		let addr = old.addr();
@@ -1309,10 +1307,10 @@ mod tests {
 	#[test]
 	#[cfg(target_os = "linux")]
 	fn a_handoff_needs_a_second_generation() {
-		let group = bind("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+		let group = bind("127.0.0.1:0".parse().unwrap(), n(2)).unwrap();
 		assert_eq!(group.handoff().unwrap_err().kind(), io::ErrorKind::Unsupported);
 
-		let mut config = Config::new("127.0.0.1:0".parse().unwrap(), 2);
+		let mut config = Config::new("127.0.0.1:0".parse().unwrap(), n(2));
 		config.handoff = true;
 		let group = config.bind().unwrap();
 		let mut handoff = group.handoff().unwrap();
@@ -1324,7 +1322,7 @@ mod tests {
 		assert!(matches!(Bound::adopt(handoff), Err(Error::Adopt(_))));
 
 		// Two generations must both fit the byte the filter reads.
-		let mut config = Config::new("127.0.0.1:0".parse().unwrap(), MAX_SHARDS / 2 + 1);
+		let mut config = Config::new("127.0.0.1:0".parse().unwrap(), n(MAX_SHARDS / 2 + 1));
 		config.handoff = true;
 		assert!(matches!(config.bind(), Err(Error::Count { max: MAX_SHARDS, .. })));
 	}
@@ -1401,7 +1399,7 @@ mod tests {
 			IpAddr::from([127, 0, 0, 1]),
 			IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
 		] {
-			let mut config = Config::new(SocketAddr::new(host, 0), COUNT);
+			let mut config = Config::new(SocketAddr::new(host, 0), n(COUNT));
 			config.handoff = true;
 			let old = config.bind().unwrap();
 			let addr = old.addr();
@@ -1431,7 +1429,7 @@ mod tests {
 	#[test]
 	#[cfg(target_os = "linux")]
 	fn dropping_a_serving_handle_does_not_resize_the_group() {
-		let mut group = bind("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+		let mut group = bind("127.0.0.1:0".parse().unwrap(), n(2)).unwrap();
 		let first = group.member().unwrap().expect("first serving socket");
 		let second = group.member().unwrap().expect("second serving socket");
 		let shard = second.shard();
@@ -1467,17 +1465,17 @@ mod tests {
 		};
 
 		for addr in [named, "127.0.0.1:0".parse().unwrap()] {
-			let first = bind(addr, 1).expect("bind the first group");
+			let first = bind(addr, n(1)).expect("bind the first group");
 			let addr = first.addr();
 
 			assert!(
-				matches!(bind(addr, 1), Err(Error::Overlap { .. })),
+				matches!(bind(addr, n(1)), Err(Error::Overlap { .. })),
 				"a second group took a held port"
 			);
 
 			// The lock dies with the group, so the port is takeable again.
 			drop(first);
-			bind(addr, 1).expect("the released port must be takeable again");
+			bind(addr, n(1)).expect("the released port must be takeable again");
 		}
 	}
 
@@ -1495,7 +1493,7 @@ mod tests {
 				.map(|_| {
 					scope.spawn(|| {
 						for _ in 0..GROUPS {
-							bind("127.0.0.1:0".parse().unwrap(), 1).expect("an ephemeral group failed to bind");
+							bind("127.0.0.1:0".parse().unwrap(), n(1)).expect("an ephemeral group failed to bind");
 						}
 					})
 				})
@@ -1513,13 +1511,13 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	fn an_ephemeral_group_never_shares_a_held_port() {
 		let held: Vec<_> = (0..200)
-			.map(|_| bind("127.0.0.1:0".parse().unwrap(), 1).unwrap())
+			.map(|_| bind("127.0.0.1:0".parse().unwrap(), n(1)).unwrap())
 			.collect();
 		let ports: std::collections::HashSet<_> = held.iter().map(|group| group.addr().port()).collect();
 		assert_eq!(ports.len(), held.len(), "two groups drew the same port");
 
 		for _ in 0..1000 {
-			let group = bind("127.0.0.1:0".parse().unwrap(), 1).unwrap();
+			let group = bind("127.0.0.1:0".parse().unwrap(), n(1)).unwrap();
 			assert!(!ports.contains(&group.addr().port()), "joined a held group");
 		}
 	}
@@ -1536,12 +1534,12 @@ mod tests {
 		LOCK_DIR.set(Some(dir.clone()));
 
 		let held: Vec<_> = (0..200)
-			.map(|_| bind("127.0.0.2:0".parse().unwrap(), 1).unwrap())
+			.map(|_| bind("127.0.0.2:0".parse().unwrap(), n(1)).unwrap())
 			.collect();
 		let ports: std::collections::HashSet<_> = held.iter().map(|group| group.addr().port()).collect();
 
 		for _ in 0..1000 {
-			let group = bind("127.0.0.1:0".parse().unwrap(), 1).expect("an ephemeral group failed to bind");
+			let group = bind("127.0.0.1:0".parse().unwrap(), n(1)).expect("an ephemeral group failed to bind");
 			assert!(!ports.contains(&group.addr().port()), "drew a locked port");
 		}
 
@@ -1558,7 +1556,7 @@ mod tests {
 			crate::bind::udp(crate::bind::Udp::new("127.0.0.1:0".parse().unwrap()).with_reuse_port(true)).unwrap();
 		let addr = intruder.local_addr().unwrap();
 
-		let err = bind(addr, 1).expect_err("joined the intruder's group");
+		let err = bind(addr, n(1)).expect_err("joined the intruder's group");
 		assert!(matches!(err, Error::Bind { index: 0, ref source } if source.kind() == io::ErrorKind::AddrInUse));
 	}
 

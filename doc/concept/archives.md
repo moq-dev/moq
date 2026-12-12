@@ -88,12 +88,27 @@ instead of reporting it missing works too.
 With DVR pruning enabled, old superseded objects are deleted after the retention
 window and grace. Each track keeps its newest media object and any group-end
 record that follows it. Pruning runs while the recorder runs. Once it stops,
-objects stay until something else deletes them, such as a store lifecycle rule.
+objects stay until something else deletes them, such as a store lifecycle rule,
+which expires each object by its own age. A track's `.info` and newest object
+are written once, so a Rust host using such a rule sets
+`producer::Config::info_refresh` to have the recorder rewrite both, byte for
+byte, each interval while the broadcast is recorded, idle tracks such as a
+catalog included, while older objects expire on schedule. Rewrites stop once
+the broadcast ends or the recording is finished, so a finished archive expires
+too. Keep the interval, plus upload time, below the rule's window. After a
+crash, `.info` can still become eligible to expire up to one interval before
+the track's newest object, and a rule deletes in batches with no promised
+order. A server skips a track whose `.info`
+is gone and serves the rest. A restarted recorder skips one too, but fails if
+the broadcast still lists that track while its objects remain.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
-during a pause after the last frame has been stored. Use an older reader for a
-version 1 recording. See the [moq-archive rustdoc](https://docs.rs/moq-archive)
-for the storage format supported by your installed version.
+during a pause after the last frame has been stored. Readers also decode version
+3 objects, which record the groups the source declared skipped, inline and in
+sibling `.skips/` records, while producers continue writing version 2 by default
+until version 3 rolls out. Use an older reader for a version 1 recording. See the
+[moq-archive rustdoc](https://docs.rs/moq-archive) for the storage format
+supported by your installed version.
 
 ## Serve from a host
 
@@ -113,6 +128,12 @@ a pruned recording tracks what the store retains. Once `.end` appears, refreshin
 stops and tracks end as recorded. Without it, including when a recorder stopped
 early, the archive stays live. Fetching a last group without a declared end can
 wait for more frames or a boundary. Empty or unrecognized prefixes are refused.
+
+A group the recording holds nothing for reads the same live and later where
+version 3 objects bound it: skipped where the source declared it skipped, even
+when that skip was recorded after a server reported it not found, and not found
+otherwise. Where a version 2 object bounds it, a live read passes over it as
+skipped and a later read reports it not found.
 
 A time range the served track's cache can't resolve is looked up from the stored
 keys: its start reaches the stored group containing that time, however old, or

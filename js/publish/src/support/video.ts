@@ -1,11 +1,11 @@
-import * as Util from "@moq/hang/util";
+import * as Browser from "@moq/browser";
 import type { Codec } from "./index.ts";
 
 /** Whether the browser reliably distinguishes hardware from software encoding. */
 export function hardwareReliable(): boolean {
 	// Firefox before 143 reports software codecs as hardware-capable (Mozilla bug 1967793).
 	const firefoxVersion = navigator.userAgent.match(/Firefox\/(\d+)/i)?.[1];
-	return !Util.Hacks.isSafari && (firefoxVersion === undefined || Number(firefoxVersion) >= 143);
+	return !Browser.Hacks.isSafari && (firefoxVersion === undefined || Number(firefoxVersion) >= 143);
 }
 
 /** Probe the browser's software and hardware support for a video codec. */

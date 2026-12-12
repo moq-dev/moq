@@ -31,7 +31,7 @@ async fn peer() -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, moq_net::Se
 	let (send, recv) = mpsc::unbounded_channel();
 	tokio::spawn(async move {
 		while let Ok(request) = listener.accept().await {
-			let remote = request.remote_addr().unwrap();
+			let remote = request.link().remote.unwrap();
 			let session = request.ok().await.unwrap();
 			send.send((remote, session)).unwrap();
 		}
@@ -138,8 +138,8 @@ async fn fail(connection: &Connection) {
 	let state = monitor.state_changed(before).await.unwrap();
 	assert!(matches!(
 		state.phase,
-		moq_tokio::connection::Phase::Connecting { failure: Some(_) }
-			| moq_tokio::connection::Phase::Disconnected { failure: Some(_) }
+		moq_tokio::connection::Phase::Connecting { failure: Some(_), .. }
+			| moq_tokio::connection::Phase::Disconnected { failure: Some(_), .. }
 	));
 }
 

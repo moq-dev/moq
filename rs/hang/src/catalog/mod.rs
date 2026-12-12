@@ -12,6 +12,8 @@ mod consumer;
 mod container;
 mod echo;
 mod ext;
+#[cfg(test)]
+mod fields;
 mod hex;
 mod include;
 mod json;
@@ -214,6 +216,13 @@ where
 		return Err(serde::ser::Error::custom(format!(
 			"catalog entry {id} must not carry a member `version`"
 		)));
+	}
+
+	// Refuse what decoding would, so a catalog built by hand never writes an entry readers drop.
+	for (id, config) in entries {
+		config
+			.check()
+			.map_err(|err| serde::ser::Error::custom(format!("malformed entry {id}: {err}")))?;
 	}
 
 	serializer.collect_map(entries.iter().map(|(id, config)| {

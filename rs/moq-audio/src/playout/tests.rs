@@ -1,0 +1,873 @@
+//! The placement, driven through a recording fake sink on a paused clock.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use hang::catalog::{AudioCodec, AudioConfig};
+use kio::clock::Instant;
+use moq_mux::catalog::hang::Wire;
+use moq_mux::sync;
+use moq_net::frame::Frame;
+
+use super::fake::Recorder;
+use super::*;
+
+const SAMPLE_RATE: u32 = 48_000;
+/// Samples per packet.
+const PACKET: u64 = 960;
+const PACKET_DURATION: Duration = Duration::from_millis(20);
+
+/// A playout of `consumer` on `clock` into `recorder`, holding the `catalog` delay.
+fn playout(
+	consumer: decode::Consumer,
+	recorder: &Recorder,
+	clock: sync::Producer,
+	latency: Duration,
+	stretch: Duration,
+	resume: Option<Duration>,
+	catalog: Option<Duration>,
+) -> Playout<Recorder> {
+	let config = Config {
+		latency,
+		stretch,
+		resume,
+		..Default::default()
+	};
+	let playout = Playout::new(consumer, clock, recorder.clone(), config).unwrap();
+	playout.control().set_delay(catalog);
+	playout
+}
+
+/// Create `frame`'s group on `track` after a group the source lost just past the newest: the
+/// starts below it read as lost to a reader, where a created group alone would leave them to
+/// the next append to skip.
+fn create_after_loss(track: &moq_net::track::Producer, frame: moq_net::frame::Frame) -> moq_net::group::Producer {
+	let from = track.largest().map_or(0, |largest| largest.group + 1);
+	let writer = track.requests();
+	let group = writer.create_group(frame).unwrap();
+	if from < group.start {
+		let scale = track.info().timescale.expect("a timed track");
+		let lost = moq_net::Timestamp::new(from, scale).unwrap();
+		let lost = writer
+			.create_group(moq_net::frame::Frame::new(lost, bytes::Bytes::new()))
+			.unwrap();
+		writer.drop_groups(lost.start..lost.start + 1).unwrap();
+	}
+	group
+}
+
+/// A sink's underruns reach the feedback however it goes: on a fold, dropped as a cancelled
+/// track drops it mid-stall, and handed over at the track's end.
+#[tokio::test(start_paused = true)]
+async fn a_sinks_underruns_reach_the_feedback_however_it_goes() {
+	let mut recorder = Recorder::default();
+	let report = Arc::new(moq_mux::report::Received::default());
+	let underruns = || report.stats().underruns;
+	let stream = Stream::new(SAMPLE_RATE, crate::Layout::Mono);
+
+	let mut sink = Reported::new(recorder.sink(stream.clone()).unwrap(), Some(report.clone()));
+	(*sink).underruns = 1;
+	sink.fold();
+	sink.fold();
+	assert_eq!(underruns(), 1, "a fold adds only what is new");
+	(*sink).underruns = 3;
+	drop(sink);
+	assert_eq!(underruns(), 3, "a dropped sink folds what it counted since");
+
+	let mut sink = Reported::new(recorder.sink(stream.clone()).unwrap(), Some(report.clone()));
+	(*sink).underruns = 2;
+	let _sink = sink.into_inner();
+	assert_eq!(
+		underruns(),
+		5,
+		"a new sink counts from zero, and is folded when handed over"
+	);
+}
+
+/// Packets a read counted reach the feedback mid-read and when its track is cancelled, even while
+/// the gate still holds them encoded.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_reads_packets_reach_the_feedback() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(
+		track,
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+	);
+	let mut options = crate::decode::Options::new();
+	options.delay.max = Some(Duration::from_secs(1));
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, 48_000, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let report = Arc::new(moq_mux::report::Received::default());
+	let mut consumer = Reading::new(consumer, Some(report.clone()));
+	let backpressure = consumer.backpressure();
+	backpressure.set_latency(Duration::from_millis(100), Duration::from_secs(2));
+	let mut write = |index: u64| {
+		producer
+			.write(
+				moq_mux::container::Frame::new(moq_net::Timestamp::from_millis(index * 20).unwrap(), vec![0; 960 * 4])
+					.with_keyframe(true),
+			)
+			.unwrap();
+	};
+	for index in 0..3u64 {
+		write(index);
+	}
+	assert!(
+		kio::clock::timeout(Duration::from_millis(100), consumer.read())
+			.await
+			.is_err(),
+		"the gate holds every packet"
+	);
+	let counted = || {
+		let stats = report.stats();
+		assert!(stats.arrival.is_some());
+		(stats.frames, stats.bytes, stats.decoded)
+	};
+	// The receive loop folds on the report interval while a read waits, then reads again.
+	consumer.fold();
+	assert_eq!(
+		counted(),
+		(3, 3 * 960 * 4, 0),
+		"a fold mid-hold reports the held packets"
+	);
+	assert!(
+		kio::clock::timeout(Duration::from_millis(100), consumer.read())
+			.await
+			.is_err(),
+		"a cancelled read keeps the gate's packets held"
+	);
+	consumer.fold();
+	assert_eq!(
+		counted(),
+		(3, 3 * 960 * 4, 0),
+		"a read after a cancelled one counts nothing twice"
+	);
+	// A packet read since the last fold reaches the feedback when the consumer goes.
+	write(3);
+	assert!(
+		kio::clock::timeout(Duration::from_millis(100), consumer.read())
+			.await
+			.is_err()
+	);
+	drop(consumer);
+	assert_eq!(counted(), (4, 4 * 960 * 4, 0));
+}
+
+/// A replacement resumes where the rendition it replaces ended: a frame wholly before that point
+/// is dropped, one straddling it loses its head, and one past it or too far back to be a
+/// reach-back plays whole.
+#[test]
+fn a_replacement_resumes_at_the_switch() {
+	// 20 ms mono frames at 48 kHz, so a sample is one f32.
+	let stride = size_of::<f32>();
+	let frame = |ms: u64| {
+		crate::Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			Bytes::from(vec![0u8; 960 * stride]),
+		)
+	};
+	let at = Duration::from_millis(30_000);
+	let reach = Duration::from_secs(20);
+	let resume = |ms| resumed(frame(ms), at, reach, SAMPLE_RATE, stride).unwrap();
+
+	assert!(resume(29_600).is_none(), "a replayed frame played");
+	assert!(resume(29_980).is_none(), "a frame ending at the switch played");
+	let cut = resume(29_990).expect("its tail is past the switch");
+	assert_eq!(Duration::try_from(cut.timestamp).unwrap(), at);
+	assert_eq!(cut.data.len(), 480 * stride);
+	assert_eq!(resume(30_000).unwrap().data.len(), 960 * stride);
+	// Further back than any join reaches: another timeline, not a replay.
+	assert_eq!(resume(9_000).unwrap().data.len(), 960 * stride);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unfed_catalog_needs_no_silence_buffer() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let _track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, 4_000_000_000, 8),
+		"audio",
+		crate::decode::Options::new(),
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(MIN_LATENCY),
+		MIN_LATENCY,
+		Duration::ZERO,
+		None,
+		None,
+	);
+	playback.control().retire();
+	let _sink = playback.run().await.unwrap();
+}
+
+/// A replacement retired before it wrote anything hands on the switch point it inherited, so
+/// the next one on the broadcast still resumes there.
+#[tokio::test(start_paused = true)]
+async fn a_silent_replacement_keeps_the_switch_point() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let _track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		crate::decode::Options::new(),
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let at = Duration::from_secs(30);
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(MIN_LATENCY),
+		MIN_LATENCY,
+		Duration::ZERO,
+		Some(at),
+		None,
+	);
+	playback.control().retire();
+	let tail = playback.run().await.unwrap();
+	assert_eq!(tail.end, Some(at));
+}
+
+#[tokio::test]
+async fn a_quick_audio_resume_preserves_the_old_speaker_tail() {
+	tokio::time::pause();
+	let delay = Duration::from_millis(200);
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(delay),
+		max: Some(delay),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		MIN_LATENCY,
+		Duration::ZERO,
+		None,
+		None,
+	);
+	let task = tokio::spawn(async move {
+		playback.run().await.unwrap().sink.finish().await;
+	});
+	producer.write(packet(0, 0.25)).unwrap();
+	tokio::task::yield_now().await;
+	producer.discontinuity().unwrap();
+	// The resume starts after the marker: group starts only move forward.
+	producer.write(packet(1, 0.5)).unwrap();
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+	// The resume keeps the sink, which fills the declared silence with comfort noise.
+	assert_eq!(recorder.latencies(), vec![MIN_LATENCY]);
+	let played = recorder.played();
+	let old: Vec<_> = played.iter().filter(|part| part.sample == 0.25).collect();
+	let new: Vec<_> = played.iter().filter(|part| part.sample == 0.5).collect();
+	assert_eq!(
+		old.iter().map(|part| part.to - part.from).sum::<Duration>(),
+		PACKET_DURATION
+	);
+	assert_eq!(
+		new.iter().map(|part| part.to - part.from).sum::<Duration>(),
+		PACKET_DURATION
+	);
+	assert!(old.last().unwrap().to <= new.first().unwrap().from);
+}
+
+/// A video encoder delay past audio's own budget still plays audio in sync:
+/// the media waits encoded until it is due rather than sounding early.
+#[tokio::test]
+async fn audio_holds_a_shared_delay_past_its_budget() {
+	let budget = Duration::from_millis(200);
+	let encoder = Duration::from_secs(1);
+	assert_on_time(first_sound(budget, budget, None, Some(encoder)).await, encoder);
+}
+
+/// A catalog delay the sink can hold still plays audio when it is due: the
+/// sink opens on a cushion sized before the delay was known, so the first
+/// write is placed behind the rest of the lead rather than sounding early.
+#[tokio::test]
+async fn audio_holds_a_catalog_delay_within_its_budget() {
+	let jitter = Duration::from_millis(200);
+	let catalog = Duration::from_millis(150);
+	let sounded = first_sound(jitter, Duration::from_secs(1), Some(catalog), None).await;
+	assert_on_time(sounded, jitter + catalog);
+}
+
+/// A measured target past the budget the track opened with still sets the
+/// clock: the subscription follows the delay, so the budget never caps it.
+#[tokio::test]
+async fn audio_holds_a_target_past_its_opening_budget() {
+	let jitter = Duration::from_millis(300);
+	assert_on_time(
+		first_sound(jitter, Duration::from_millis(100), None, None).await,
+		jitter,
+	);
+}
+
+/// A target past the deepest delay a sink holds, such as a hostile advertised
+/// jitter's, holds the clock at that depth instead.
+#[tokio::test]
+async fn audio_caps_a_target_past_the_deepest_delay() {
+	let latency = moq_mux::container::DELAY_MAX;
+	assert_on_time(
+		first_sound(Duration::from_secs(20), Duration::from_secs(5), None, None).await,
+		latency,
+	);
+}
+
+/// A capped jitter target plus a capped catalog delay still holds the clock at
+/// one ceiling, the same the browser holds.
+#[tokio::test]
+async fn audio_caps_a_target_plus_catalog_delay_at_the_deepest_delay() {
+	let latency = moq_mux::container::DELAY_MAX;
+	let hour = Duration::from_secs(3600);
+	assert_on_time(first_sound(latency, latency, Some(hour), None).await, latency);
+}
+
+/// A target past what the sink's ring was sized for, under a budget longer
+/// still, holds the excess encoded rather than failing the sink.
+#[tokio::test]
+async fn audio_holds_a_target_past_its_ring_encoded() {
+	let jitter = Duration::from_secs(4);
+	assert_on_time(first_sound(jitter, Duration::from_secs(5), None, None).await, jitter);
+}
+
+/// A hole longer than the sink's ring holds is skipped rather than filled with
+/// silence the ring would drop along with the frame after it.
+#[tokio::test]
+async fn a_hole_past_the_ring_is_skipped() {
+	tokio::time::pause();
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut options = crate::decode::Options::new();
+	let jitter = Duration::from_millis(100);
+	// A budget past the ring the sink was sized for.
+	options.delay = crate::decode::Delay {
+		min: Some(jitter),
+		max: Some(Duration::from_secs(5)),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(jitter),
+		MIN_LATENCY,
+		Duration::from_secs(5),
+		None,
+		None,
+	);
+	let task = tokio::spawn(async move {
+		playback.run().await.unwrap().sink.finish().await;
+	});
+	for index in 0..30 {
+		producer.write(packet(index, 0.25)).unwrap();
+		kio::clock::sleep(PACKET_DURATION).await;
+	}
+	// Three seconds of packets the publisher never sent, then live again.
+	let after = 30 + 3000 / PACKET_DURATION.as_millis() as u64;
+	producer.write(packet(after, 0.5)).unwrap();
+	for index in after + 1..after + 30 {
+		kio::clock::sleep(PACKET_DURATION).await;
+		producer.write(packet(index, 0.25)).unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+	assert!(
+		recorder.played().iter().any(|part| part.sample == 0.5),
+		"the frame after the hole played"
+	);
+}
+
+fn assert_on_time(sounded: Duration, due: Duration) {
+	assert!(
+		sounded.max(due) - sounded.min(due) <= Duration::from_millis(1),
+		"audio sounded at {sounded:?}, due {due:?}"
+	);
+}
+
+/// How long after it arrives the first packet of a live track sounds, holding
+/// `min` as the jitter target within a `max` budget, plus a catalog and a video delay.
+async fn first_sound(min: Duration, max: Duration, catalog: Option<Duration>, video: Option<Duration>) -> Duration {
+	tokio::time::pause();
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(min),
+		max: Some(max),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let presentation = sync::Producer::new(min);
+	// Held for the whole test: a dropped track stops asking for its delay.
+	let _video = video.map(|video| {
+		let track = presentation.track(moq_mux::container::Kind::Video);
+		track.set_target(video);
+		track
+	});
+	let recorder = Recorder::default();
+	let playback = playout(
+		consumer,
+		&recorder,
+		presentation,
+		MIN_LATENCY,
+		Duration::ZERO,
+		None,
+		catalog,
+	);
+	let task = tokio::spawn(async move {
+		playback.run().await.unwrap().sink.finish().await;
+	});
+	let start = Instant::now();
+	// Live, then a burst the track's end releases at once.
+	for index in 0..60 {
+		producer.write(packet(index, 0.25)).unwrap();
+		kio::clock::sleep(PACKET_DURATION).await;
+	}
+	for index in 60..65 {
+		producer.write(packet(index, 0.25)).unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+	let first = recorder
+		.played()
+		.into_iter()
+		.find(|part| part.sample == 0.25)
+		.expect("played audio");
+	first.from - start
+}
+
+/// A push-to-talk mute declares its silence and sends nothing until the next
+/// press. The sink carries on through it, so the native ring fills it with
+/// comfort noise, and the next press plays one delay after it arrives.
+#[tokio::test]
+async fn a_mute_keeps_the_sink_and_the_next_press_plays_one_delay_out() {
+	mute(false).await;
+}
+
+/// A group lost after the mute's marker still leaves the next press its own
+/// utterance, rather than a hole filled with two seconds of silence.
+#[tokio::test]
+async fn a_press_after_a_lost_group_still_plays_one_delay_out() {
+	mute(true).await;
+}
+
+async fn mute(lost: bool) {
+	tokio::time::pause();
+	let delay = Duration::from_millis(300);
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track.clone(), Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(delay),
+		max: Some(delay),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		delay,
+		Duration::ZERO,
+		None,
+		None,
+	);
+	let observer = playback.observe();
+	let task = tokio::spawn(async move {
+		playback.run().await.unwrap().sink.finish().await;
+	});
+	for index in 0..10 {
+		producer.write(packet(index, 0.25)).unwrap();
+		kio::clock::sleep(PACKET_DURATION).await;
+	}
+	producer.discontinuity().unwrap();
+	// Two seconds muted, with the timeline running on through it.
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	let pressed = Instant::now();
+	for index in 110..120 {
+		let packet = packet(index, 0.5);
+		if lost && index == 110 {
+			// A group there was lost, which no append declares skipped.
+			let mut buf = bytes::BytesMut::new();
+			hang::container::Frame {
+				timestamp: packet.timestamp,
+				payload: packet.payload,
+			}
+			.encode(&mut buf)
+			.unwrap();
+			create_after_loss(&track, Frame::new(packet.timestamp, buf.freeze()))
+				.finish()
+				.unwrap();
+		} else {
+			producer.write(packet).unwrap();
+		}
+		kio::clock::sleep(PACKET_DURATION).await;
+	}
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+
+	assert_eq!(recorder.latencies(), vec![delay], "the mute replaced the sink");
+	let mut utterances = Vec::new();
+	while let Some(utterance) = observer.utterance().await {
+		utterances.push(utterance.start);
+	}
+	assert_eq!(observer.observation().utterances, 1);
+	assert_eq!(
+		utterances,
+		vec![110 * PACKET_DURATION],
+		"the press starts from its first frame"
+	);
+	let played = recorder.played();
+	let first = played.iter().find(|part| part.sample == 0.5).unwrap();
+	assert_eq!(first.utterance, 1);
+	// A local track owes nothing, so the ordered read waits for no lost group.
+	assert_eq!(first.from - pressed, delay, "{played:?}");
+	let new: Vec<_> = played.iter().filter(|part| part.sample == 0.5).collect();
+	assert_eq!(
+		new.iter().map(|part| part.to - part.from).sum::<Duration>(),
+		10 * PACKET_DURATION
+	);
+}
+
+#[tokio::test]
+async fn an_end_before_its_first_pcm_still_resumes_that_timeline() {
+	tokio::time::pause();
+	let delay = Duration::from_millis(200);
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(delay),
+		max: Some(delay),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	options.output.sample_rate = Some(SAMPLE_RATE);
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, 44_100, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		delay,
+		Duration::ZERO,
+		None,
+		None,
+	);
+	let task = tokio::spawn(async move {
+		playback.run().await.unwrap().sink.finish().await;
+	});
+	let pcm = |micros: u64, samples: usize, sample: f32| {
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			std::iter::repeat_n(sample.to_le_bytes(), samples)
+				.flatten()
+				.collect::<Vec<_>>(),
+		)
+		.with_keyframe(true)
+		.with_duration(Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()))
+	};
+	for index in 0..4 {
+		producer.write(pcm(index * 23_220, 1024, 0.25)).unwrap();
+	}
+	producer.discontinuity().unwrap();
+	// Too short for the resampler to emit anything before this encoder ends too.
+	producer.write(pcm(100_000, 64, 0.5)).unwrap();
+	producer.discontinuity().unwrap();
+	for index in 0..4 {
+		producer.write(pcm(200_000 + index * 23_220, 1024, 0.75)).unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+	let played = recorder.played();
+	let sinks = |range: std::ops::Range<f32>| {
+		played
+			.iter()
+			.filter(|part| range.contains(&part.sample))
+			.map(|part| (part.sink, part.utterance))
+			.collect::<std::collections::BTreeSet<_>>()
+	};
+	let (old, short, new) = (sinks(0.2..0.3), sinks(0.4..0.6), sinks(0.7..0.8));
+	assert!(!short.is_empty(), "the short timeline played: {played:?}");
+	assert!(old.is_disjoint(&short), "the short timeline did not resume: {played:?}");
+	assert!(short.is_disjoint(&new), "the next timeline did not resume: {played:?}");
+}
+
+#[tokio::test]
+async fn joining_a_paused_track_resumes_on_its_first_frame() {
+	tokio::time::pause();
+	let delay = Duration::from_millis(200);
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+	for index in 0..3 {
+		producer.write(packet(index, 0.25)).unwrap();
+	}
+	producer.discontinuity().unwrap();
+	// Joins at the end marker: the stopped encoder's media is already behind it.
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(delay),
+		max: Some(delay),
+	};
+	options.estimate = false;
+	options.start = crate::decode::Start::Latest;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let playback = playout(
+		consumer,
+		&recorder,
+		sync::Producer::new(delay),
+		delay,
+		Duration::ZERO,
+		None,
+		None,
+	);
+	let task = tokio::spawn(async move {
+		playback.run().await.unwrap().sink.finish().await;
+	});
+	tokio::task::yield_now().await;
+	for index in 3..6 {
+		producer.write(packet(index, 0.5)).unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+	let played = recorder.played();
+	let resumed: Vec<_> = played.iter().filter(|part| part.sample == 0.5).collect();
+	assert!(!resumed.is_empty(), "{played:?}");
+	assert!(
+		resumed.iter().all(|part| part.utterance > 0),
+		"the next utterance did not start after the declared end: {played:?}"
+	);
+}
+
+/// The `index`th packet of the broadcast, every sample set to `sample` so the
+/// recorder can tell which rendition played it.
+fn packet(index: u64, sample: f32) -> moq_mux::container::Frame {
+	let payload: Vec<u8> = std::iter::repeat_n(sample.to_le_bytes(), PACKET as usize)
+		.flatten()
+		.collect();
+	moq_mux::container::Frame::new(
+		moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
+		Bytes::from(payload),
+	)
+	.with_keyframe(true)
+}
+
+/// The latency the clock holds is the device's peak over the window: a lower
+/// reading holds until the higher one ages out, and a higher one takes over at once.
+#[test]
+fn the_output_latency_holds_its_peak_for_the_window() {
+	let start = Instant::now();
+	let at = |secs: u64| start.saturating_add(Duration::from_secs(secs));
+	let ms = Duration::from_millis;
+	let mut peak = Peak::default();
+	assert_eq!(peak.observe(None, at(0)), None);
+	assert_eq!(peak.observe(Some(ms(20)), at(0)), Some(ms(20)));
+	assert_eq!(peak.observe(Some(ms(14)), at(1)), Some(ms(20)));
+	assert_eq!(peak.observe(None, at(5)), Some(ms(20)));
+	assert_eq!(peak.observe(Some(ms(15)), at(6)), Some(ms(15)));
+	assert_eq!(peak.observe(Some(ms(40)), at(7)), Some(ms(40)));
+	// Unreported since, the last peak stands.
+	assert_eq!(peak.observe(None, at(60)), Some(ms(40)));
+}
+
+/// Where on a bus each packet of a live track starts sounding, played through a [`Mix`]
+/// whose channel trails its positions by at most `stretch`: the bus position of each
+/// change in what one mix heard, while the bus advances a block every 10 ms of the clock.
+async fn mixed(stretch: Duration) -> Vec<u64> {
+	const PACKETS: u64 = 50;
+	const BLOCK: usize = 480;
+	let delay = Duration::from_millis(200);
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = Some(moq_mux::container::Producer::new(
+		track,
+		Wire::legacy(moq_mux::container::Kind::Audio),
+	));
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(delay),
+		max: Some(delay),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+
+	let (bus, mut driver) = crate::bus::Bus::new(crate::bus::Config::default()).unwrap();
+	let strip = crate::bus::Strip::default();
+	let program = bus.mix();
+	program.route(&strip);
+	let mut reader = program.reader();
+	let start = Instant::now();
+	let config = Config {
+		latency: delay,
+		stretch,
+		..Default::default()
+	};
+	let playout = Playout::new(
+		consumer,
+		sync::Producer::new(delay),
+		Mix::new(bus, strip, start),
+		config,
+	)
+	.unwrap();
+	let task = tokio::spawn(async move { playout.run().await.unwrap().sink.finish().await });
+
+	// Every packet's samples differ from the last's, so each one's start shows.
+	let mut heard = Vec::new();
+	let mut last = 0.0;
+	let mut _finished = None;
+	for tick in 0..150u64 {
+		if tick % 2 == 0 && tick / 2 < PACKETS {
+			let producer = producer.as_mut().expect("still live");
+			producer
+				.write(packet(tick / 2, 0.1 + (tick / 2) as f32 / 100.0))
+				.unwrap();
+		}
+		if tick / 2 == PACKETS
+			&& let Some(producer) = producer.take()
+		{
+			_finished = Some(producer.finish().unwrap());
+		}
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(10 * (tick + 1)))).await;
+		driver.advance(BLOCK);
+		let std::task::Poll::Ready(Some(block)) = reader.poll_read(&kio::Waiter::noop()) else {
+			panic!("an advance publishes a block");
+		};
+		for (index, sample) in block.data.chunks(2).enumerate() {
+			if sample[0] != last {
+				last = sample[0];
+				if last != 0.0 {
+					heard.push(block.position + index as u64);
+				}
+			}
+		}
+	}
+	task.await.unwrap();
+	heard
+}
+
+/// Played into a bus, each packet sounds on the bus where the shared clock says it is due:
+/// one delay after the first arrived, then a packet's length apart.
+#[tokio::test(start_paused = true)]
+async fn a_mix_sounds_each_packet_when_it_is_due() {
+	let heard = mixed(Duration::ZERO).await;
+	let due: Vec<u64> = (0..50).map(|index| 48 * (200 + 20 * index)).collect();
+	assert_eq!(heard, due);
+}
+
+/// A channel that glides onto its positions sounds them as an exact one does while the clock
+/// holds still. Past the last packet it slows down to bridge a gap that never closes, so its
+/// tail plays stretched.
+#[tokio::test(start_paused = true)]
+async fn a_stretched_mix_sounds_each_packet_when_it_is_due() {
+	let heard = mixed(Duration::from_millis(200)).await;
+	let due: Vec<u64> = (0..50).map(|index| 48 * (200 + 20 * index)).collect();
+	assert_eq!(heard[..due.len()], due);
+	let bridged = heard[due.len()..].last().map_or(0, |last| last - due[due.len() - 1]);
+	assert!(bridged <= 48 * 40, "the last packet played {bridged} frames");
+}

@@ -67,8 +67,6 @@ pub use error::WebSocketError;
 pub use kuic::connection::mux::Version;
 pub use kuic::{Limits, LimitsError};
 pub use session::{RecvStream, SendGroup, SendStream, Session};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use socket::TcpStats;
 pub use socket::{SharedSocketStats, SocketBytes, SocketStats};
 
 /// The largest frame draft-00 accepts, header included

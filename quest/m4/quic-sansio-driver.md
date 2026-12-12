@@ -31,7 +31,7 @@ Decided with the maintainer on 2026-10-28, from
   destination, until none is left. The driver makes no calls back into the caller, and
   hands out owned bytes, since a binding can't lend a mutable buffer across a C ABI. A
   transmit into a caller's buffer, such as a GSO batch, can follow on
-  [the QUIC I/O boundary](/quest/m5/quic-io-boundary.md).
+  [slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md).
 
 Open, for whoever starts it:
 

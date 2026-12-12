@@ -1,10 +1,14 @@
 # Migrating the Go moq-ffi module
 
-## Unreleased
+## 0.4 -> 0.22
 
 ### Separate datagram tracks
 
-Generated bindings now expose separate `MoqDatagramProducer`, `MoqDatagramConsumer`, `MoqDatagramInfo`, `MoqDatagramRequest`, and `MoqDatagramRequests` types. Create or subscribe through the broadcast's datagram methods, write with `append` / `insert`, and read with `recv`; stream-track datagram methods are removed. Demand is aggregate subscriber priority, and the broadcast request handler has a separate `datagrams` queue. Regenerate and rebuild native bindings together with your wrapper.
+Generated bindings expose separate `MoqDatagramProducer`, `MoqDatagramConsumer`, `MoqDatagramInfo`, `MoqDatagramRequest`, and `MoqDatagramRequests` types. Create or subscribe through `MoqBroadcastProducer.CreateDatagrams(name, info)` and `MoqBroadcastConsumer.Datagrams(name)`, write with `MoqDatagramProducer.Write(datagram)`, and read with `Recv()`; `MoqTrackProducer.AppendDatagram` and `MoqTrackConsumer.RecvDatagram` are removed. `MoqDatagram` is `{Timestamp, Payload}` with no `Sequence`, keyed by its timestamp, so give each datagram on a track a unique one. Demand is aggregate subscriber priority, and the broadcast request handler has a separate `Datagrams()` queue. Regenerate and rebuild native bindings together with your wrapper.
+
+### `IsAuthError` is `IsAuth` ([#9920](https://github.com/moq-dev/moq/pull/9920))
+
+The hand-written `moq.IsAuthError(err)` is `moq.IsAuth(err)`. Besides `Unauthorized` and `Forbidden`, it now matches an expired or malformed token, a protocol `Unauthorized` or `Expired` session close, and a track revocation.
 
 ### Follow the core API migration guide
 

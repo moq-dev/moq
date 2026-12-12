@@ -9,40 +9,52 @@
 // Publishing isn't wired up: the raw-stream importer the other clients publish
 // with isn't exercised here, so this client only subscribes.
 import dev.moq.BroadcastConsumer
+import dev.moq.ClientConfig
+import dev.moq.ClientTls
 import dev.moq.Moq
-import dev.moq.Video
-import dev.moq.frames
-import dev.moq.updates
+import dev.moq.media.CatalogConsumer
+import dev.moq.media.ReadFrame
+import dev.moq.media.TrackConfig
+import dev.moq.media.TrackConsumer
+import dev.moq.media.Video
+import dev.moq.media.VideoRendition
+import dev.moq.media.updates
+import dev.moq.reads
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.time.Duration
 import kotlin.system.exitProcess
 
 // A catalog update that actually carries a video track. A lazy publisher may
 // announce video in a later update, not the first snapshot.
 private suspend fun videoTrack(bc: BroadcastConsumer): Pair<String, Video> =
-    bc.subscribeCatalog().use { catalog ->
-        catalog.updates()
+    CatalogConsumer.subscribe(bc, Duration.ZERO).use { catalogs ->
+        catalogs.updates()
             .mapNotNull { it.video.entries.firstOrNull() }
             .first()
             .let { it.key to it.value }
     }
 
 private suspend fun subscribe(url: String, broadcast: String) {
-    // tlsVerify = false: the smoke relay uses a self-signed cert. `use` shuts the
+    // insecure: the smoke relay uses a self-signed cert. `use` shuts the
     // session down (graceful close) on the way out.
-    Moq.connect(url, tlsVerify = false).use { moq ->
-        val announced = moq.announcedBroadcast(broadcast)
-        val bc = announced.available()
+    Moq.connect(url, ClientConfig(tls = ClientTls(insecure = true))).use { moq ->
+        // The first answer is the broadcast once it is announced, never null.
+        moq.follow(broadcast).use { following ->
+            val bc = checkNotNull(following.available())
 
-        val (name, video) = videoTrack(bc)
-        val media = bc.subscribeMedia(name, video.container, null)
+            val (id, video) = videoTrack(bc)
+            val media = TrackConsumer.subscribe(bc, TrackConfig(rendition = VideoRendition(id, video)))
 
-        // Suspends until the first non-empty frame, or throws if the flow ends.
-        val frame = media.frames().first { it.payload.isNotEmpty() }
-        System.err.println("received ${frame.payload.size} bytes from $broadcast")
+            // Suspends until the first non-empty frame, or throws if the flow ends.
+            // Gaps, encoder ends, and unknown records carry no media payload.
+            val read = media.reads().filterIsInstance<ReadFrame>().first { it.frame.payload.isNotEmpty() }
+            System.err.println("received ${read.frame.payload.size} bytes from $broadcast")
+        }
     }
 }
 

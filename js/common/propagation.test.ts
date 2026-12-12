@@ -41,12 +41,12 @@ test("rechecks only what is still missing", () =>
 		expect(checks).toEqual(["a", "b", "b", "b"]);
 	}));
 
-test("returns the specs still missing once the delays run out, after 75 s", () =>
+test("returns the specs still missing once the delays run out, after 420 s", () =>
 	withClock(async (clock) => {
 		const { checks, found } = registry({ never: Number.POSITIVE_INFINITY, late: 2 });
 		expect(await clock.drive(settle(["never", "late"], found))).toEqual(["never"]);
 		expect(checks.filter((s) => s === "never")).toHaveLength(DELAYS.length);
-		expect(now().since(Instant.ZERO).asSecs()).toBe(75);
+		expect(now().since(Instant.ZERO).asSecs()).toBe(420);
 	}));
 
 test("a spec found at once never waits", () =>

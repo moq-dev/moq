@@ -134,8 +134,11 @@ pub enum Error {
 	UrlParse(#[from] url::ParseError),
 
 	/// HTTP error while fetching a playlist or segment.
-	#[error("reqwest: {0}")]
-	Reqwest(std::sync::Arc<reqwest::Error>),
+	///
+	/// Opaque, so the HTTP client is not part of this crate's API; [`status`](Self::status) reads
+	/// the status the origin answered with.
+	#[error("http: {0}")]
+	Http(std::sync::Arc<dyn std::error::Error + Send + Sync>),
 
 	/// I/O error while reading a local playlist or segment.
 	#[error("io: {0}")]
@@ -197,7 +200,10 @@ impl Error {
 	/// through to the backoff budget.
 	pub fn status(&self) -> Option<u16> {
 		match self {
-			Self::Reqwest(err) => err.status().map(|status| status.as_u16()),
+			Self::Http(err) => err
+				.downcast_ref::<reqwest::Error>()?
+				.status()
+				.map(|status| status.as_u16()),
 			_ => None,
 		}
 	}
@@ -244,11 +250,13 @@ pub(crate) fn redact(url: &url::Url) -> url::Url {
 	url
 }
 
-impl From<reqwest::Error> for Error {
-	fn from(err: reqwest::Error) -> Self {
+impl Error {
+	/// An HTTP failure, kept opaque so the HTTP client stays out of this crate's API.
+	#[cfg(feature = "async")]
+	pub(crate) fn http(err: reqwest::Error) -> Self {
 		// reqwest prints the full URL in its error, and a playlist or segment URL
 		// routinely carries a signed token in its query.
-		Error::Reqwest(std::sync::Arc::new(err.without_url()))
+		Error::Http(std::sync::Arc::new(err.without_url()))
 	}
 }
 
@@ -281,6 +289,7 @@ mod tests {
 		assert!(!Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound)).is_denied());
 	}
 
+	#[cfg(feature = "async")]
 	#[tokio::test]
 	async fn http_error_redacts_url() {
 		// A freed port refuses the connection, so reqwest fails with the dialed URL attached.
@@ -290,10 +299,11 @@ mod tests {
 
 		// reqwest reads rustls's process default, as the importer installs it.
 		moq_crypto::provider::install_default();
-		let err: Error = reqwest::get(format!("http://user:pass@{address}/media.m3u8?jwt=secret"))
-			.await
-			.expect_err("dial a closed port")
-			.into();
+		let err = Error::http(
+			reqwest::get(format!("http://user:pass@{address}/media.m3u8?jwt=secret"))
+				.await
+				.expect_err("dial a closed port"),
+		);
 
 		let printed = format!("{err} {err:?}");
 		for secret in ["jwt", "secret", "user:pass"] {

@@ -93,6 +93,9 @@ class Client:
     ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
     and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
     (:class:`QuicConfig`). ``None`` keeps the library default throughout.
+
+    ``implementation`` names the application to the peer, such as ``"my-app/1.2"``: its product
+    tokens go ahead of this package's own.
     """
 
     def __init__(
@@ -111,6 +114,7 @@ class Client:
         websocket: WebSocketConfig | None = None,
         once: bool = False,
         backoff: Backoff | None = None,
+        implementation: str | None = None,
         publish: OriginProducer | None = None,
         consume: OriginProducer | None = None,
     ) -> None:
@@ -130,7 +134,7 @@ class Client:
             websocket=(websocket or WebSocketConfig())._ffi(),
             once=once,
             backoff=(backoff or Backoff())._ffi(),
-            implementation=_implementation(),
+            implementation=_implementation(implementation),
             publish=None if publish is None else publish._inner,
             consume=None if consume is None else consume._inner,
         )
@@ -226,6 +230,7 @@ def connect(
     websocket: WebSocketConfig | None = None,
     once: bool = False,
     backoff: Backoff | None = None,
+    implementation: str | None = None,
     publish: OriginProducer | None = None,
     consume: OriginProducer | None = None,
 ) -> Client:
@@ -250,6 +255,7 @@ def connect(
         websocket=websocket,
         once=once,
         backoff=backoff,
+        implementation=implementation,
         publish=publish,
         consume=consume,
     )

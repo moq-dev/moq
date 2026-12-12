@@ -6,6 +6,7 @@
 		"check": "bun check --no-script"
 	},
 	"dependencies": {
+		"@moq/browser": "workspace:*",
 		"@moq/clock": "workspace:*",
 		"@moq/hang": "workspace:*",
 		"@moq/json": "workspace:*",
@@ -14,6 +15,6 @@
 	},
 	"devDependencies": {
 		"tsx": "^4.23.15",
-		"typescript": "7.0.2"
+		"typescript": "7.1.1-rc"
 	}
 }

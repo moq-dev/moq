@@ -12,10 +12,7 @@ use std::time::Duration;
 
 use moq_relay::{auth, cluster, web};
 
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::timed;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -176,20 +173,6 @@ async fn anon_rules_admit_under_anon_and_refuse_elsewhere() {
 	assert_refused(url(port, "/other")).await;
 
 	relay.abort();
-}
-
-/// A public rule is a prefix: a wildcard is refused where it is parsed, naming the
-/// prefix to write instead, rather than read as a narrower or wider grant.
-#[test]
-fn a_wildcard_public_rule_is_refused() {
-	for (rule, hint) in [
-		("anon/**", "`anon` covers"),
-		("**", "the empty prefix"),
-		("*", "wildcard"),
-	] {
-		let err = rule.parse::<moq_auth::Prefix>().unwrap_err().to_string();
-		assert!(err.contains(hint), "{rule}: {err}");
-	}
 }
 
 #[tokio::test]

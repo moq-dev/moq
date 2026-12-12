@@ -177,6 +177,13 @@ function published(media: Media | undefined): unknown {
 	return "track" in source ? source.track : source;
 }
 
+// Why a source ended: its error, or the reason when it carries none. Undefined until it ends.
+function ending(source: Camera | Microphone): Error | "stopped" | "dismissed" | undefined {
+	const state = source.out.state.peek();
+	if (state.kind !== "ended") return undefined;
+	return state.reason === "error" ? state.error : state.reason;
+}
+
 function fakeTime(): Manual & Disposable {
 	const clock = new Manual();
 	const installed = clock.install();
@@ -200,14 +207,14 @@ for (const [kind, create] of [
 				enabled.set(true);
 				await settle();
 				expect(media.attempts).toBe(1);
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(ending(source)).toBeUndefined();
 				expect(source.out.source.peek()).toBeUndefined();
 
 				await time.advance(Duration.millis(Retry.DELAY.initial));
 				await settle();
 				expect(media.attempts).toBe(2);
 				expect(published(source.out.source.peek())).toBe(media.latest());
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(ending(source)).toBeUndefined();
 			} finally {
 				source.close();
 			}
@@ -229,21 +236,21 @@ for (const [kind, create] of [
 				await settle();
 				for (let i = 0; i < Retry.LIMIT; i++) {
 					expect(media.attempts).toBe(i + 1);
-					expect(source.out.error.peek()).toBeUndefined();
+					expect(ending(source)).toBeUndefined();
 					await time.fire();
 					await settle();
 				}
 				expect(media.attempts).toBe(Retry.LIMIT + 1);
 				expect(source.out.source.peek()).toBeUndefined();
-				expect(source.out.error.peek()).toBe(errors.at(-1));
+				expect(ending(source)).toBe(errors.at(-1));
 				await time.advance(Duration.millis(Retry.SETTLED));
 				await settle();
 				expect(media.attempts).toBe(Retry.LIMIT + 1);
-				expect(source.out.error.peek()).toBe(errors.at(-1));
+				expect(ending(source)).toBe(errors.at(-1));
 
 				enabled.set(false);
 				await settle();
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(source.out.state.peek()).toEqual({ kind: "off" });
 				enabled.set(true);
 				await settle();
 				expect(media.attempts).toBe(Retry.LIMIT + 2);
@@ -269,12 +276,13 @@ for (const [kind, create] of [
 				media.errors = [error];
 				enabled.set(true);
 				await settle();
-				expect(source.out.error.peek()).toBe(error);
+				const expected = error.name === "NotAllowedError" ? "dismissed" : error;
+				expect(ending(source)).toBe(expected);
 				await time.advance(Duration.millis(Retry.SETTLED));
 				await settle();
 				expect(media.attempts).toBe(1);
 				expect(source.out.source.peek()).toBeUndefined();
-				expect(source.out.error.peek()).toBe(error);
+				expect(ending(source)).toBe(expected);
 			} finally {
 				source.close();
 			}
@@ -293,7 +301,7 @@ for (const [kind, create] of [
 				enabled.set(true);
 				await settle();
 				expect(media.attempts).toBe(1);
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(ending(source)).toBeUndefined();
 				if (close) source.close();
 				else enabled.set(false);
 				await settle();
@@ -301,7 +309,7 @@ for (const [kind, create] of [
 				await settle();
 				expect(media.attempts).toBe(1);
 				expect(source.out.source.peek()).toBeUndefined();
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(ending(source)).toBeUndefined();
 			} finally {
 				source.close();
 			}
@@ -331,7 +339,7 @@ for (const [kind, create] of [
 				await time.advance(Duration.millis(Retry.SETTLED));
 				await settle();
 				expect(open).toHaveBeenCalledTimes(1);
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(ending(source)).toBeUndefined();
 				expect(source.out.source.peek()).toBeUndefined();
 			} finally {
 				source.close();
@@ -348,14 +356,14 @@ for (const [kind, create] of [
 		const source = create(enabled);
 		try {
 			await settle();
-			expect(source.out.error.peek()?.name).toBe("NotAllowedError");
+			expect(ending(source)).toBe("dismissed");
 			media.denied = false;
 			enabled.set(false);
 			await settle();
 			enabled.set(true);
 			await settle();
 			expect(enabled.peek()).toBe(true);
-			expect(source.out.error.peek()).toBeUndefined();
+			expect(ending(source)).toBeUndefined();
 			expect(source.out.source.peek()).toBeDefined();
 			expect(media.attempts).toBe(2);
 		} finally {
@@ -371,7 +379,7 @@ for (const [kind, create] of [
 		const source = create(enabled);
 		await settle();
 
-		expect(source.out.error.peek()?.name).toBe("NotAllowedError");
+		expect(ending(source)).toBe("dismissed");
 		expect(source.out.source.peek()).toBeUndefined();
 		await backoff(time);
 		expect(media.attempts).toBe(1);
@@ -379,7 +387,7 @@ for (const [kind, create] of [
 		media.denied = false;
 		enabled.set(false);
 		await settle();
-		expect(source.out.error.peek()).toBeUndefined();
+		expect(ending(source)).toBeUndefined();
 		enabled.set(true);
 		await settle();
 		expect(source.out.source.peek()).toBeDefined();
@@ -398,40 +406,40 @@ for (const [kind, create] of [
 			enabled.set(true);
 			await settle();
 			expect(published(source.out.source.peek())).toBe(media.latest());
-			expect(source.out.error.peek()).toBeUndefined();
+			expect(ending(source)).toBeUndefined();
 
 			for (let i = 0; i < Retry.LIMIT; i++) {
 				media.latest().end();
 				await settle();
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(ending(source)).toBeUndefined();
 				await time.fire();
 				await settle();
 				expect(media.attempts).toBe(i + 2);
 				expect(published(source.out.source.peek())).toBe(media.latest());
-				expect(source.out.error.peek()).toBeUndefined();
+				expect(ending(source)).toBeUndefined();
 			}
 
 			media.latest().end();
 			await settle();
 			expect(media.attempts).toBe(Retry.LIMIT + 1);
 			expect(source.out.source.peek()).toBeUndefined();
-			const error = source.out.error.peek();
+			const error = ending(source) as Error | undefined;
 			expect(error?.name).toBe("AbortError");
 			expect(error?.message).toBe("The media track ended");
 
 			await time.advance(Duration.millis(Retry.SETTLED));
 			await settle();
 			expect(media.attempts).toBe(Retry.LIMIT + 1);
-			expect(source.out.error.peek()).toBe(error);
+			expect(ending(source)).toBe(error);
 
 			enabled.set(false);
 			await settle();
-			expect(source.out.error.peek()).toBeUndefined();
+			expect(ending(source)).toBeUndefined();
 			enabled.set(true);
 			await settle();
 			expect(media.attempts).toBe(Retry.LIMIT + 2);
 			expect(published(source.out.source.peek())).toBe(media.latest());
-			expect(source.out.error.peek()).toBeUndefined();
+			expect(ending(source)).toBeUndefined();
 		} finally {
 			source.close();
 		}

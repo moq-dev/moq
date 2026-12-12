@@ -38,6 +38,17 @@ an empty-URI GOAWAY; `FailoverRedirect.cfg` and `FailoverRedirectRefused.cfg` le
 redirect ends the connection instead of reconnecting` in `@moq/net`, and the fallback from a dead redirect
 through `a redirected connection falls back to the configured URL once its target dies` there.
 
+## Coverage
+
+| Code | Model |
+| --- | --- |
+| `js/net/src/connection/reload.ts` `Reload.#connect`, `Reload.#retry`, `Reload.error` | `Connect`, `DialFails`, `Redial`, `Refused`, `Drop` (Watch); `Connected`, `DialFails`, `BackoffEnds`, `Crash`, `Recover` (Failover) |
+| `js/net/src/connection/reload.ts` `Reload.#redirect`, `Reload.#goaway` `js/net/src/connection/goaway.ts` `target`, `handover` `js/net/src/error.ts` `RefusedRedirect` | `GoawayRestart`, `GoawayTo`, `GoawayRefused`, `Replaced`, `HandoverEnds` |
+| `js/watch/src/broadcast.ts` `Broadcast.#runBroadcast`, `Broadcast.#runStatus`, `Broadcast.#runCatalog` | `Initial`, `Start`, `Stop`, `Finish`, `Expire`, `CatalogArrives` (Watch); `Initial`, `Reroute`, `PathLost`, `PathBack` (Failover) |
+| `js/hang/src/catalog/version.ts` `UnsupportedVersion` | `CatalogTooNew` |
+| `js/watch/src/player.ts` `Player.#tail` | `TailPlayed`, `Stall` |
+| `js/watch/src/ui/components/buffering-indicator.ts` `bufferingIndicator` `js/watch/src/ui/components/offline-indicator.ts` `offlineIndicator` `js/watch/src/ui/components/unsupported-indicator.ts` `unsupportedIndicator` `js/watch/src/ui/components/refused-indicator.ts` `refusedIndicator` `js/watch/src/ui/components/live-badge.ts` `liveBadge` | `Spinner`, `OfflineShown`, `UpdateShown`, `RefusedShown`, `BadgeShown`, `ConnectionShown` |
+
 ## Run
 
 ```sh

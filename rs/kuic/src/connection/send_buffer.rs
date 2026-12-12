@@ -243,6 +243,11 @@ impl SendBuffer {
 		self.offset
 	}
 
+	/// The end of the prefix transmitted at least once, retransmits aside
+	pub(super) fn sent(&self) -> u64 {
+		self.unsent
+	}
+
 	/// The end of the contiguous acknowledged prefix
 	pub(super) fn acked(&self) -> u64 {
 		self.offset - self.unacked_len as u64

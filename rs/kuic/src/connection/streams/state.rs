@@ -31,9 +31,9 @@ pub(crate) struct StreamsState {
 	pub(super) side: Side,
 	// Set of streams that are currently open, or could be immediately opened by the peer
 	pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
-	/// How each send stream whose state is gone ended, and the end of its acknowledged prefix,
-	/// until the application releases its ID
-	pub(super) ends: FxHashMap<StreamId, (End, u64)>,
+	/// How each send stream whose state is gone ended, and the ends of its acknowledged and
+	/// transmitted prefixes, until the application releases its ID
+	pub(super) ends: FxHashMap<StreamId, (End, u64, u64)>,
 	/// Receive state by stream, `None` until a frame or the application first touches it
 	pub(super) recv: FxHashMap<StreamId, Option<Box<Recv>>>,
 	pub(super) next: [u64; 2],
@@ -706,6 +706,9 @@ impl StreamsState {
 	///
 	/// Called wherever the connection is driven with a `now`: after it handles what it received
 	/// or a timeout, before it transmits, and once it closes, which ends both.
+	// Forced inline for `wire_decode[frames_16/packets_64]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	pub(crate) fn observe_credit(&mut self, now: Instant, closed: bool) {
 		// The usual case: a clear episode stays clear, and nothing is held without a holder of a
 		// spent window
@@ -1609,7 +1612,7 @@ impl StreamsState {
 		if !stream.released
 			&& let Some(end) = stream.end()
 		{
-			self.ends.insert(id, (end, stream.acked_len()));
+			self.ends.insert(id, (end, stream.acked_len(), stream.sent_len()));
 		}
 	}
 
@@ -5883,51 +5886,31 @@ mod tests {
 	}
 
 	#[test]
-	fn max_stream_data_over_stream_limit_uni() {
-		let mut server = make(Side::Server);
-		let id = StreamId::new(Side::Client, Dir::Uni, 1 << 40);
-		let result = server.received_max_stream_data(id, 1);
-		assert_eq!(result.map_err(|e| e.code), Err(TransportErrorCode::STREAM_LIMIT_ERROR),);
-	}
-
-	#[test]
-	fn max_stream_data_recv_only() {
-		let mut server = make(Side::Server);
-		let id = StreamId::new(Side::Client, Dir::Uni, 0);
-		let result = server.received_max_stream_data(id, 1);
-		assert_eq!(result.map_err(|e| e.code), Err(TransportErrorCode::STREAM_STATE_ERROR),);
-	}
-
-	#[test]
-	fn max_stream_data_local_unopened() {
-		let mut server = make(Side::Server);
-		let id = StreamId::new(Side::Server, Dir::Uni, 0);
-		let result = server.received_max_stream_data(id, 1);
-		assert_eq!(result.map_err(|e| e.code), Err(TransportErrorCode::STREAM_STATE_ERROR),);
-	}
-
-	#[test]
-	fn stop_sending_over_stream_limit_bidi() {
-		let mut server = make(Side::Server);
-		let id = StreamId::new(Side::Client, Dir::Bi, 1 << 40);
-		let result = server.received_stop_sending(id, 0u32.into());
-		assert_eq!(result.map_err(|e| e.code), Err(TransportErrorCode::STREAM_LIMIT_ERROR),);
-	}
-
-	#[test]
-	fn stop_sending_over_stream_limit_uni() {
-		let mut server = make(Side::Server);
-		let id = StreamId::new(Side::Client, Dir::Uni, 1 << 40);
-		let result = server.received_stop_sending(id, 0u32.into());
-		assert_eq!(result.map_err(|e| e.code), Err(TransportErrorCode::STREAM_LIMIT_ERROR),);
-	}
-
-	#[test]
-	fn stop_sending_recv_only() {
-		let mut server = make(Side::Server);
-		let id = StreamId::new(Side::Client, Dir::Uni, 0);
-		let result = server.received_stop_sending(id, 0u32.into());
-		assert_eq!(result.map_err(|e| e.code), Err(TransportErrorCode::STREAM_STATE_ERROR),);
+	fn stream_control_rejects_invalid_send_streams() {
+		for (id, expected) in [
+			(
+				StreamId::new(Side::Client, Dir::Uni, 1 << 40),
+				TransportErrorCode::STREAM_LIMIT_ERROR,
+			),
+			(
+				StreamId::new(Side::Client, Dir::Bi, 1 << 40),
+				TransportErrorCode::STREAM_LIMIT_ERROR,
+			),
+			(
+				StreamId::new(Side::Client, Dir::Uni, 0),
+				TransportErrorCode::STREAM_STATE_ERROR,
+			),
+			(
+				StreamId::new(Side::Server, Dir::Uni, 0),
+				TransportErrorCode::STREAM_STATE_ERROR,
+			),
+		] {
+			let mut server = make(Side::Server);
+			let result = server.received_max_stream_data(id, 1);
+			assert_eq!(result.map_err(|e| e.code), Err(expected), "MAX_STREAM_DATA {id:?}");
+			let result = server.received_stop_sending(id, 0u32.into());
+			assert_eq!(result.map_err(|e| e.code), Err(expected), "STOP_SENDING {id:?}");
+		}
 	}
 
 	#[test]
@@ -6023,14 +6006,6 @@ mod tests {
 			assert!(chunks.next(1).unwrap().is_none());
 		}
 		assert_eq!(server.max_remote[Dir::Uni as usize], MAX_STREAM_COUNT);
-	}
-
-	#[test]
-	fn stop_sending_local_unopened() {
-		let mut server = make(Side::Server);
-		let id = StreamId::new(Side::Server, Dir::Uni, 0);
-		let result = server.received_stop_sending(id, 0u32.into());
-		assert_eq!(result.map_err(|e| e.code), Err(TransportErrorCode::STREAM_STATE_ERROR),);
 	}
 
 	/// A capped peer that sends past the paced credit, as if the larger window were granted, is

@@ -194,7 +194,8 @@ impl Server {
 		self.inner.mux.local_addr()
 	}
 
-	/// Router for `server publish` (WHIP), publishing each session as `ingest` says. Mount
+	/// Router for `server publish` (WHIP), publishing each session as `ingest` says and capping
+	/// each at `rate` (see [`whip::Request::rate`]). Mount
 	/// under whichever HTTP path the deployment prefers (`/whip`, `/`, ...).
 	///
 	/// The router derives the broadcast name from the request path and performs
@@ -202,8 +203,13 @@ impl Server {
 	/// (resolving the broadcast name from a verified token), skip the router and
 	/// call [`whip::accept`] directly from your own handler. Only with the `server` feature.
 	#[cfg(feature = "server")]
-	pub fn publish_router(&self, publisher: moq_net::origin::Producer, ingest: moq_mux::Ingest) -> Router {
-		whip::router(self.clone(), publisher, ingest)
+	pub fn publish_router(
+		&self,
+		publisher: moq_net::origin::Producer,
+		ingest: moq_mux::Ingest,
+		rate: Option<moq_net::bandwidth::Limit>,
+	) -> Router {
+		whip::router(self.clone(), publisher, ingest, rate)
 	}
 
 	/// Router for `server subscribe` (WHEP). Mount under whichever HTTP path

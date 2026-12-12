@@ -154,7 +154,7 @@ Spec == Init /\ [][Next]_vars
 (* Rules.                                                                  *)
 (***************************************************************************)
 
-\* A cache only makes things faster: the relay ends a read too old only when
+\* Caching never breaks stream correctness: the relay ends a read too old only when
 \* the reader's own request would be answered too old now.
 AnswersAsUpstream == rd = "old" => StaleUnder(rb)
 

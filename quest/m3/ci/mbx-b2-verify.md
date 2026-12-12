@@ -12,9 +12,10 @@ closes this:
 - Restore plus build time on B2 (`us-east-005`) against the same jobs' last
   R2 runs (WNAM), and against the 150-210s Actions restore of the ~6 GB store
   the cache replaced, from the same commit where a quiet day gives one.
-- Each object expires 30 days after upload (`infra/mbx/lifecycle.json`), so
-  a crate no hosted job builds in that window stays cold for the next hosted
-  job. Count how often a Nightly job pays that rebuild, including when
+- Each object expires 30 days after upload (the retired `mbx-moq-dev`'s
+  `infra/mbx/lifecycle.json`; read the shared bucket's own rule from
+  kixel.quest), so a crate no hosted job builds in that window stays cold for
+  the next hosted job. Count how often a Nightly job pays that rebuild, including when
   `Cargo.lock` changed more than 8 times since the previous Nightly (see
   Plan).
 - The bucket's size and monthly download bytes after its first 30 days,
@@ -64,9 +65,16 @@ and its AGENTS.md gives the disclosure line, which the poster appends
 verbatim with its own runtime identifiers, followed by the `(Written by
 <model> with <effort>)` line. Cite only logs and behavior; no source code.
 
+Changed 2026-12-10 ([moq-dev/moq#11281](https://github.com/moq-dev/moq/pull/11281)): hosted jobs
+now trade their OIDC token for Kixel Quest's shared public bucket
+(`mbx-public`, same per-platform namespaces) instead of `mbx-moq-dev`, so
+count Nightlies only from the first scheduled one on it, and read the bucket's
+size and download bytes from kixel.quest's account rather than moq's B2
+console. The throttling and hit-rate questions below carry over unchanged.
+
 Decided 2026-10-22 (maintainer): narrowed to hosted jobs. Since
-[#6040](https://github.com/moq-dev/moq/pull/6040) the merge queue runs on the
-self-hosted `moq-queue` runner with mbx's local store, so it neither reads
+[#6040](https://github.com/moq-dev/moq/pull/6040) the merge queue runs on a
+self-hosted runner with mbx's local store, so it neither reads
 nor writes the bucket.
 
 How mbx reuses a previous Nightly: it names a Cargo build's prediction

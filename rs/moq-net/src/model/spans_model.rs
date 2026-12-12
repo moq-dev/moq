@@ -1,4 +1,4 @@
-//! Group spans and frame timestamps checked exhaustively with [`kio::model`].
+//! Group spans and frame timestamps checked exhaustively with [`kla`].
 //!
 //! A state is the history of producer calls a timed track accepted. Each step replays that
 //! history on a fresh track through the real [`track::Producer`] and [`group::Producer`] and
@@ -16,7 +16,7 @@
 //! `quest/m3/group-span-overlap.md` fixes them.
 
 use bytes::Bytes;
-use kio::model::{self, Disabled, Explore, Machine};
+use kla::{Disabled, Explore, Machine};
 
 use crate::{Timestamp, broadcast, frame::Frame, group, track};
 
@@ -158,6 +158,15 @@ impl Machine for Spans {
 }
 
 impl Explore for Spans {
+	/// Only the depth bound ends a history: every shorter one has an event left to take.
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.ops.len() >= self.depth {
+			Ok(())
+		} else {
+			Err("Deadlock")
+		}
+	}
+
 	fn events(&self, out: &mut Vec<Op>) {
 		if self.ops.len() >= self.depth {
 			return;
@@ -181,7 +190,7 @@ impl Explore for Spans {
 #[test]
 #[cfg_attr(miri, ignore = "replays tens of thousands of histories")]
 fn frames_stay_within_their_group() {
-	let stats = model::check(Spans::new(4, false)).unwrap();
+	let stats = kla::checker(Spans::new(4, false)).check().unwrap();
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -197,12 +206,14 @@ fn broken(ops: &[Op]) -> Result<(), &'static str> {
 /// Today's producers let spans overlap: a group starting at 1 finishes at 3 whether a
 /// successor starting at 2 came before or after, and a group keeps taking frames past a later
 /// group's start. The search finds each within three calls; the fix flips this to
-/// [`model::check`] passing.
+/// [`kla::Checker::check`] passing.
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of histories")]
 fn spans_overlap() {
 	for rule in ["StartOutsideSpans", "FramesBeforeSuccessor"] {
-		let found = model::find(Spans::new(3, true), |state, _| state.invariant() == Err(rule));
+		let found = kla::checker(Spans::new(3, true))
+			.find(|state, _| state.invariant() == Err(rule))
+			.unwrap();
 		assert!(found.is_some(), "{rule} holds");
 	}
 

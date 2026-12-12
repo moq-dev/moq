@@ -49,7 +49,7 @@ fn input() -> playback::Input {
 /// can take a while to start: PulseAudio's null sink, while idle, renders up
 /// to two seconds ahead and only picks a new stream up after that. Without the
 /// wait, every test here passed or failed on how that startup fell.
-async fn open() -> playback::Engine {
+pub(crate) async fn open() -> playback::Engine {
 	let engine = open_any().await;
 	let mut observer = engine.observe().expect("an observer");
 

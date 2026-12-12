@@ -29,7 +29,7 @@ fn declared_avc() -> Live {
 			profile: 100,
 			constraints: 0,
 			level: 10,
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
@@ -42,12 +42,7 @@ fn declared_avc() -> Live {
 			)
 			.unwrap(),
 		);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	})
 }
 
@@ -65,7 +60,7 @@ async fn a_declared_depth_bounds_malformed_video_by_count_and_payload() {
 					frame.payload = bytes.into();
 					live.track.write(frame).unwrap();
 				}
-				live.track.end_with(None).unwrap();
+				live.track.finish_in_place().unwrap();
 				live.catalog.finish().unwrap();
 				let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
 					.with_fragment_duration(std::time::Duration::ZERO)
@@ -99,12 +94,7 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 		let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
 		config.container = hang::catalog::Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	for start in [0, 400_000] {
 		for (index, offset) in [0, 160_000, 80_000, 40_000, 120_000].into_iter().enumerate() {
@@ -119,7 +109,7 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 		}
 		audio.write(raw_frame(start, b"audio", true)).unwrap();
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let _finished = audio.finish().unwrap();
 	live.catalog.finish().unwrap();
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
@@ -499,12 +489,7 @@ async fn export_derives_video_geometry_before_header() {
 	let mut live = Live::new(".vp8", |catalog, name| {
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	// Geometry-less startup frames must not park the source before the keyframe.
 	live.track.write(raw_frame(0, &[0x31, 0x00, 0x00], true)).unwrap();
@@ -515,7 +500,7 @@ async fn export_derives_video_geometry_before_header() {
 			true,
 		))
 		.unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
 	let header = kio::clock::timeout(std::time::Duration::from_secs(1), exporter.next())
@@ -630,7 +615,7 @@ async fn export_rejects_cmaf_track() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(640);
 		config.coded_height = Some(480);
@@ -638,12 +623,7 @@ async fn export_rejects_cmaf_track() {
 		config.container = Container::Cmaf {
 			init: Bytes::from(vec![0u8; 32]),
 		};
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
@@ -668,7 +648,7 @@ async fn export_avc3_source_synthesizes_avcc_and_length_prefixes() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(raw_frame(33_000, PSLICE_ANNEXB, false)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
@@ -961,12 +941,7 @@ fn add_aac(live: &mut Live) -> crate::container::Producer<crate::catalog::hang::
 		let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
 		config.container = hang::catalog::Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	})
 }
 
@@ -1006,7 +981,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		}
 		audio.write(raw_frame(20_000, b"old", true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
-		audio.abort(moq_net::Error::Transport("audio device lost".into()));
+		drop(audio);
 		live.track.write(video_frame(100_000, true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		let mut replacement = replacement.unwrap_or_else(|| add_aac(&mut live));
@@ -1015,15 +990,10 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			replacement.write(raw_frame(ms * 1000, b"new", true)).unwrap();
 			out.extend(drain_now(&mut exporter).await.unwrap());
 		}
-		live.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.remove(&failed);
+		live.catalog.modify(None).unwrap().audio.renditions.remove(&failed);
 		live.track.write(video_frame(300_000, true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
-		live.track.end_with(None).unwrap();
+		live.track.finish_in_place().unwrap();
 		let _finished = replacement.finish().unwrap();
 		live.catalog.finish().unwrap();
 		while let Some(chunk) = exporter.next().await.unwrap() {
@@ -1068,7 +1038,7 @@ async fn a_continued_track_wakes_the_export() {
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = Box::pin(exporter.next());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
-	live.track.abort(moq_net::Error::Transport("audio device lost".into()));
+	drop(live.track);
 	assert!(woken.take(), "the failure woke the export");
 	assert!(next.as_mut().poll(&mut cx).is_pending());
 	replacement.write(raw_frame(200_000, b"new", true)).unwrap();
@@ -1100,7 +1070,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		drain_now(&mut exporter).await.unwrap().is_empty(),
 		"the header waits on the video"
 	);
-	video.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(video);
 	live.track.write(raw_frame(20_000, b"aud", true)).unwrap();
 	let out = drain_now(&mut exporter).await.unwrap();
 	assert!(
@@ -1138,16 +1108,16 @@ async fn a_spare_rendition_fails_once_its_kind_ends_cleanly() {
 	);
 }
 
-/// With nothing else reading, a failed track still fails the export.
+/// With nothing else reading, a track dropped unfinished still fails the export.
 #[tokio::test(start_paused = true)]
-async fn the_last_failed_track_fails_the_export() {
+async fn the_last_dropped_track_fails_the_export() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
 	drain_now(&mut exporter).await.unwrap();
-	live.track.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(live.track);
 	let err = drain_now(&mut exporter).await.unwrap_err();
-	assert!(err.to_string().contains("camera lost"), "{err:?}");
+	assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err:?}");
 }
 
 /// The header's TrackEntry carries the rendition's first avcC, which a move to a track
@@ -1193,7 +1163,7 @@ async fn a_rendition_moved_to_a_cmaf_track_fails() {
 	};
 	moving
 		.catalog
-		.modify(moving.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1390,7 +1360,7 @@ async fn delay_drops_late_frames_and_drains_the_final_frame() {
 	live.track.write(raw_frame(20_000, b"expired", true)).unwrap();
 	// Sent a delay ahead: any further would be a step in its timeline, which re-acquires.
 	live.track.write(raw_frame(300_000, b"final", true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 	let final_frame = export.next().await.unwrap().unwrap();
 	assert!(final_frame.windows(5).any(|part| part == b"final"));
@@ -1409,12 +1379,7 @@ async fn decode_order_is_independent_of_cross_track_arrival_order() {
 		config.container = Container::Legacy;
 		let mut live = Live::audio(config.clone());
 		let mut other = live.add_track("other", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		});
 		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
 			.with_delay(
@@ -1452,32 +1417,20 @@ async fn reordered_video_uses_decode_deadlines_but_keeps_block_pts() {
 	use crate::container::test_util::{Live, raw_frame, video_frame};
 	use hang::catalog::{AAC, AudioConfig, Container};
 	let mut live = Live::avc3();
-	for config in live
-		.catalog
-		.modify(live.catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.values_mut()
-	{
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
 		config.jitter = Some(std::time::Duration::from_millis(120));
 	}
 	let mut audio = live.add_track("audio", |catalog, name| {
 		let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	for (index, timestamp) in [1000, 1120, 1040, 1080].into_iter().enumerate() {
 		live.track.write(video_frame(timestamp * 1000, index == 0)).unwrap();
 	}
 	audio.write(raw_frame(1_060_000, b"audio", true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let _finished = audio.finish().unwrap();
 	live.catalog.finish().unwrap();
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
@@ -1577,7 +1530,7 @@ async fn disabled_renditions_stay_out_of_the_header_and_idle_after_it() {
 	let main = live.track.name().to_string();
 	let mut other = live.add_track("other", |catalog, name| {
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -1586,16 +1539,11 @@ async fn disabled_renditions_stay_out_of_the_header_and_idle_after_it() {
 	let _disabled = live.add_track("disabled", |catalog, name| {
 		let mut config = config.clone();
 		config.enabled = false;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	let set_enabled = |live: &mut Live, enabled: bool| {
 		live.catalog
-			.modify(live.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -1636,14 +1584,7 @@ async fn stalled_presentation_time_keeps_the_export_bounded() {
 	let backward: fn(u64) -> u64 = |index| 10_000_000 - index * 10_000;
 	for (name, pts, lookahead) in [("flat", flat, jitter), ("backward", backward, deepest)] {
 		let mut live = Live::avc3();
-		for config in live
-			.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.values_mut()
-		{
+		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
 			config.jitter = Some(jitter);
 		}
 		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
@@ -1673,14 +1614,7 @@ async fn live_reordered_video_keeps_every_frame() {
 	use std::time::Duration;
 	let frame = 40_000;
 	let mut live = Live::avc3();
-	for config in live
-		.catalog
-		.modify(live.catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.values_mut()
-	{
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
 		config.jitter = Some(Duration::from_millis(120));
 	}
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
@@ -1711,7 +1645,7 @@ async fn live_reordered_video_keeps_every_frame() {
 			count(chunk.unwrap().unwrap());
 		}
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 	while let Some(chunk) = export.next().await.unwrap() {
 		count(chunk);

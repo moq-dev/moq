@@ -91,6 +91,11 @@ export function from(...paths: string[]): Valid {
 	return bounded(paths.filter((path) => path !== "").join("/"));
 }
 
+/** The UTF-8 bytes of `path`. @internal */
+export function byteLength(path: Valid): number {
+	return utf8.encode(path).length;
+}
+
 // Why `path` passes `MAX_BYTES`, or undefined when it fits.
 function longer(path: string): string | undefined {
 	// A UTF-16 unit is at most 3 UTF-8 bytes, so only a long path needs encoding to measure.

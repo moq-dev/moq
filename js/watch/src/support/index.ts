@@ -4,7 +4,7 @@
  * @module
  */
 
-import { Hacks } from "@moq/hang/util";
+import { Hacks } from "@moq/browser";
 import { Connection } from "@moq/net";
 import type { Level } from "@moq/ui";
 

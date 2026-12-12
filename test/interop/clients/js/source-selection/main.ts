@@ -24,7 +24,8 @@ const catalog = new Signals.Signal<Catalog.Root>({
 	},
 });
 const broadcast = { out: { catalog } } as unknown as Broadcast;
-const audio = new Audio.Source({ broadcast });
+const target = new Signals.Signal<Audio.Target | undefined>(undefined);
+const audio = new Audio.Source({ broadcast, target });
 const video = new Video.Source({ broadcast, target: { width: 640, height: 360, bitrate: 1000000 } });
 const effect = new Signals.Effect();
 effect.cleanup(() => {
@@ -44,3 +45,10 @@ effect.event(document.querySelector("#bad") as HTMLButtonElement, "click", () =>
 effect.event(document.querySelector("#recover") as HTMLButtonElement, "click", () =>
 	catalog.update((c) => ({ ...c, audio: { renditions: { recovered: good } } })),
 );
+effect.event(document.querySelector("#languages") as HTMLButtonElement, "click", () =>
+	catalog.update((c) => ({
+		...c,
+		audio: { renditions: { english: { ...good, lang: "en" }, spanish: { ...good, lang: "es-419" } } },
+	})),
+);
+effect.event(document.querySelector("#english") as HTMLButtonElement, "click", () => target.set({ lang: "en" }));

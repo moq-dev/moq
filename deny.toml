@@ -1,6 +1,7 @@
 # cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
 #
-# Run `just rs audit` to validate; runs nightly.
+# `just rs bans` checks the bans, which the gate runs on every Rust diff and on any
+# change here; `just rs audit` runs every check nightly.
 
 [graph]
 all-features = true
@@ -65,8 +66,6 @@ allow = [
     "ISC",
     "MIT",
     "MPL-2.0",
-    # libfuzzer-sys vendors LLVM's libFuzzer harness, which is NCSA licensed.
-    "NCSA",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
@@ -79,9 +78,39 @@ wildcards = "deny"
 # Path/workspace deps don't carry versions; that's fine for intra-workspace use.
 allow-wildcard-paths = true
 
+# Fat LTO puts every rind's assembly in one module, where two versions' labels
+# collide: a binary linking two rinds builds in debug but fails to link in release.
+[[bans.deny]]
+crate = "rind"
+deny-multiple-versions = true
+
+# kuic is the only QUIC stack we develop; sh/rs/arch.py checks direct dependencies, these the whole graph.
+[[bans.deny]]
+crate = "quinn"
+
+[[bans.deny]]
+crate = "quinn-proto"
+
+[[bans.deny]]
+crate = "quinn-udp"
+
+[[bans.deny]]
+crate = "noq"
+
+[[bans.deny]]
+crate = "noq-proto"
+
+[[bans.deny]]
+crate = "noq-udp"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
-allow-git = ["https://github.com/kixelated/uniffi-rs"]
+allow-git = [
+    # uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
+    "https://github.com/kixelated/uniffi-rs",
+    # The benches' harness, a dev-dependency at the revision of the flake's swole runner, which
+    # refuses a harness of another release.
+    "https://github.com/kixel-ai/swole",
+]

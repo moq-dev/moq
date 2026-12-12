@@ -26,6 +26,11 @@ impl<T: AsRef<Reader>> Mirror<T> where T: Into<Reader> {
 impl<T> std::fmt::Debug for Mirror<Vec<Reader>> {}
 """
 SKILL = """\
+---
+name: verify-x
+paths:
+  - "src/**"
+---
 # Verify
 
 ## Coverage
@@ -70,10 +75,14 @@ class CoverageTablesTests(unittest.TestCase):
             class Other { sync() {} }
         """,
         )
-        table = SKILL.replace(
-            "`src/lib.rs` `Reader::sync`",
-            "`lib.ts` `State` `run` `Reader.bound` `Reader.sync` `policy` `policy.bound` `policy.sync`",
-        ).replace(", `bound`", "")
+        table = (
+            SKILL.replace(
+                "`src/lib.rs` `Reader::sync`",
+                "`lib.ts` `State` `run` `Reader.bound` `Reader.sync` `policy` `policy.bound` `policy.sync`",
+            )
+            .replace(", `bound`", "")
+            .replace('"src/**"', '"**"')
+        )
         self.write(".claude/skills/verify-x/SKILL.md", table)
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -92,7 +101,7 @@ class CoverageTablesTests(unittest.TestCase):
         self.write("src/lib.rs", SOURCE.replace("fn sync", "fn resync"))
         result = self.check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("SKILL.md:7: `Reader::sync`: no `sync` defined", result.stderr)
+        self.assertIn("SKILL.md:12: `Reader::sync`: no `sync` defined", result.stderr)
 
     def test_a_rename_is_not_hidden_by_another_types_member(self):
         self.write("src/lib.rs", SOURCE.replace("pub fn sync", "pub fn resync"))
@@ -114,6 +123,16 @@ class CoverageTablesTests(unittest.TestCase):
         caller = "pub fn other(&mut self) {\n        sync();\n    }"
         self.write("src/lib.rs", SOURCE.replace("pub fn sync(&mut self) {}", caller))
         self.assertIn("`Reader::sync`: no `sync` defined", self.check().stderr)
+
+    def test_a_path_outside_the_scope_fails(self):
+        self.write(".claude/skills/verify-x/SKILL.md", SKILL.replace('"src/**"', '"src/*.ts"'))
+        result = self.check()
+        self.assertIn("SKILL.md:12: `src/lib.rs` is outside the skill's `paths:` scope", result.stderr)
+        self.assertIn("`src/other.rs` is outside", result.stderr)
+
+    def test_a_skill_without_a_scope_fails(self):
+        self.write(".claude/skills/verify-x/SKILL.md", SKILL.replace('paths:\n  - "src/**"\n', ""))
+        self.assertIn("no `paths:` frontmatter", self.check().stderr)
 
     def test_an_empty_file_fails(self):
         self.write("src/other.rs", "")

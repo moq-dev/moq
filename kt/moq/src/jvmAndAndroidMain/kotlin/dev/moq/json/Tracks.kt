@@ -31,8 +31,9 @@ typealias SnapshotConsumer = uniffi.moq.MoqJsonSnapshotConsumer
 
 /**
  * Publishes a lossless stream of JSON records on a track it takes over. Closed unfinished, it ends
- * its track cleanly while nobody reads it; once it appended a record, a reader still reading reads
- * `Dropped`.
+ * its track cleanly while nobody reads it. A log has a single incarnation, so don't close and
+ * recreate one a reader may still want under the same name: keep it while idle, or use a fresh name
+ * or broadcast.
  */
 typealias StreamProducer = uniffi.moq.MoqJsonStreamProducer
 
@@ -50,8 +51,9 @@ typealias Value = uniffi.moq.MoqJsonValue
 
 /**
  * Publishes a sliding window of JSON records, pushed at the back and popped from the front. Closed
- * unfinished, it ends its track cleanly while nobody reads it; once it pushed a record, a reader
- * still reading reads `Dropped`.
+ * unfinished, it ends its track cleanly while nobody reads it. A window has a single incarnation,
+ * so don't close and recreate one a reader may still want under the same name: keep it while idle,
+ * or use a fresh name or broadcast.
  */
 typealias WindowProducer = uniffi.moq.MoqJsonWindowProducer
 
@@ -61,7 +63,10 @@ typealias WindowConsumer = uniffi.moq.MoqJsonWindowConsumer
 /** Configures a JSON window producer. */
 typealias WindowConfig = uniffi.moq.MoqJsonWindowConfig
 
-/** One change to a window: [WindowEventPush], [WindowEventPop], or [WindowEventSkip]. */
+/**
+ * One change to a window: [WindowEventPush], [WindowEventPop], [WindowEventSkip], or
+ * [WindowEventUnknown].
+ */
 typealias WindowEvent = uniffi.moq.MoqJsonWindowEvent
 
 // Kotlin cannot reach a sealed class's subtypes through its typealias, so each
@@ -74,6 +79,9 @@ typealias WindowEventPop = uniffi.moq.MoqJsonWindowEvent.Pop
 
 /** The records in `start until end` will never be delivered to this reader. */
 typealias WindowEventSkip = uniffi.moq.MoqJsonWindowEvent.Skip
+
+/** A kind of change this version cannot name yet; skip it. */
+typealias WindowEventUnknown = uniffi.moq.MoqJsonWindowEvent.Unknown
 
 /** A [WindowEvent] and the timestamp of the frame that carried it. */
 typealias WindowTimed = uniffi.moq.MoqJsonWindowTimed

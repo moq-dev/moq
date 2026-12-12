@@ -536,14 +536,14 @@ fn a_catalog_without_the_section_is_refused() {
 /// The section describes the track for as long as the importer lives, however the track ends.
 #[tokio::test(start_paused = true)]
 async fn the_section_goes_with_the_importer() {
-	for abort in [false, true] {
+	for dropped in [false, true] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 		let mut passthrough = Passthrough::new(broadcast.clone(), catalog.reserve()).unwrap();
 		passthrough.decode(KYRION_H264).unwrap();
-		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "abort {abort}");
-		if abort {
-			passthrough.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "dropped {dropped}");
+		if dropped {
+			drop(passthrough);
 		} else {
 			let passthrough = passthrough.finish().unwrap();
 			assert!(
@@ -552,7 +552,7 @@ async fn the_section_goes_with_the_importer() {
 			);
 			drop(passthrough);
 		}
-		assert!(catalog.snapshot().ext.mpegts.passthrough.is_none(), "abort {abort}");
+		assert!(catalog.snapshot().ext.mpegts.passthrough.is_none(), "dropped {dropped}");
 	}
 }
 
@@ -577,9 +577,10 @@ async fn the_pcr_wrap_continues_the_timeline() {
 	assert!(imported.section().random_access, "a wrap is not a discontinuity");
 }
 
-/// A flagged jump forward starts a group at the break, and the count carries on by the
-/// jump, so the timeline never steps back. The break is marked whether or not the splice is also a
-/// random access point, and only a group started by the break alone gives up random access.
+/// A flagged jump forward starts a group at the break and is spliced, not carried: twenty seconds
+/// of PCR inside one broadcast would put every group before it that far behind the live edge. The
+/// break is marked whether or not the splice is also a random access point, and only a group
+/// started by the break alone gives up random access.
 #[tokio::test(start_paused = true)]
 async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 	for random_access in [false, true] {
@@ -607,7 +608,10 @@ async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 		let before = groups[jump - 1].last().unwrap().micros;
 		let after = groups[jump][0].micros;
 		assert!((11_959_000..11_960_000).contains(&before), "{before}");
-		assert!((29_999_000..30_000_000).contains(&after), "{after}");
+		assert!(
+			(before..before + 50_000).contains(&after),
+			"the jump is spliced: {after}"
+		);
 		assert!(groups[jump - 1][0].group < groups[jump][0].group);
 		assert_eq!(imported.holes, [], "random access {random_access}");
 		assert_eq!(imported.section().random_access, random_access);
@@ -615,8 +619,8 @@ async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 }
 
 /// A capture that took the catalog's clock first keeps it: the import shifts every object by one
-/// offset that lands the first at now, so the timeline still never steps back and a flagged jump
-/// still adds its step.
+/// offset that lands the first at now, so the timeline still never steps back, across a flagged
+/// jump too.
 #[tokio::test(start_paused = true)]
 async fn an_import_shifts_onto_a_clock_already_in_use() {
 	let mut mux = Mux::default();
@@ -662,12 +666,14 @@ async fn an_import_shifts_onto_a_clock_already_in_use() {
 	}
 }
 
-/// The clock steps that are not elapsed time: back with or without the flag, and forward more
-/// than ten seconds without it.
-const SPLICES: [(&str, u64, bool); 3] = [
+/// The clock steps that are not elapsed time: any the flag declares, and back or forward more than
+/// ten seconds without it.
+const SPLICES: [(&str, u64, bool); 5] = [
 	("unflagged back", 2_000 * MS, false),
 	("flagged back", 2_000 * MS, true),
 	("unflagged leap", 60_000 * MS, false),
+	("flagged leap", 60_000 * MS, true),
+	("flagged step", 13_000 * MS, true),
 ];
 
 /// A step that is not elapsed time, as a switch between two unlocked encoders makes, is spliced:
@@ -877,7 +883,13 @@ async fn a_clock_that_stops_is_refused_once_a_group_would_overflow() {
 		Ok(_) => panic!("an untimed run was accepted"),
 		Err(err) => err,
 	};
-	assert!(matches!(err, crate::Error::PcrGap { pid: 0x100, .. }), "{err:?}");
+	assert!(
+		matches!(
+			err,
+			crate::Error::Ts(crate::container::ts::Error::PcrGap { pid: 0x100, .. })
+		),
+		"{err:?}"
+	);
 }
 
 #[tokio::test(start_paused = true)]
@@ -914,13 +926,16 @@ async fn a_192_or_204_byte_source_is_refused() {
 			Ok(_) => panic!("{size}-byte packets were accepted"),
 			Err(err) => err,
 		};
-		assert!(matches!(err, crate::Error::TsPacketSize(got) if got == size), "{err:?}");
+		assert!(
+			matches!(err, crate::Error::Ts(crate::container::ts::Error::PacketSize(got)) if got == size),
+			"{err:?}"
+		);
 	}
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_cbr_source_records_its_mux_rate() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 	let imported = import(data, data.len(), None).await.unwrap();
 	let rate = imported
 		.catalog
@@ -947,10 +962,7 @@ async fn a_passthrough_without_a_rate_keeps_the_recorded_one() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 	catalog
-		.mutate(
-			|catalog| catalog.ext.mpegts.mux_rate = Some(400_000),
-			catalog.next_timestamp(),
-		)
+		.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None)
 		.unwrap();
 	let imported = import_onto(broadcast, catalog, &data, data.len(), None).await.unwrap();
 	assert!(imported.catalog.ext.mpegts.passthrough.is_some());
@@ -965,10 +977,7 @@ async fn a_vbr_passthrough_clears_a_recorded_rate() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 	catalog
-		.mutate(
-			|catalog| catalog.ext.mpegts.mux_rate = Some(400_000),
-			catalog.next_timestamp(),
-		)
+		.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None)
 		.unwrap();
 	let imported = import_onto(broadcast, catalog, data, data.len(), None).await.unwrap();
 	assert_eq!(imported.catalog.ext.mpegts.mux_rate, None);

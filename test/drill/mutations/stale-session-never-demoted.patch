@@ -4,13 +4,12 @@
 # Removes demoting a stale session's routes. The edge's link to the origin goes
 # quiet past two probe intervals, but its routes keep their rank, so the
 # subscriber sees no drain well before the link's idle timeout.
-diff --git a/rs/moq-net/src/goaway.rs b/rs/moq-net/src/goaway.rs
-index b0595b4788..202856df18 100644
---- a/rs/moq-net/src/goaway.rs
-+++ b/rs/moq-net/src/goaway.rs
-@@ -179,7 +179,9 @@ pub(crate) struct Draining {
- 
+diff --git a/rs/kixel-net/src/goaway.rs b/rs/kixel-net/src/goaway.rs
+--- a/rs/kixel-net/src/goaway.rs
++++ b/rs/kixel-net/src/goaway.rs
+@@ -190,7 +190,9 @@ pub struct Draining {
  impl Draining {
+ 	/// Create a draining signal from a `going_away` flag and optional transport `liveness`.
  	pub fn new(going_away: GoingAway, liveness: Option<kio::Consumer<crate::transport::Liveness>>) -> Self {
 -		Self { going_away, liveness }
 +		// MUTATION: staleness never demotes a route.

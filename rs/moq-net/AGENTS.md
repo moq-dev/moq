@@ -19,7 +19,3 @@ The wire layer: generic over transport and media-agnostic. Protocol state-machin
 - Parameterize public API behavior tests across supported transport versions (including through intermediate relays and mixed-version hops) rather than duplicating per-version API tests; keep per-draft tests only for wire-specific behavior that differs across drafts (such as draft-18 joining `FETCH` or draft-23 `EndOfGroup`).
 - `just rs fuzz <target>` needs nightly; commit crash inputs to `fuzz/regressions/<target>/` (replayed in `just check`).
 - Mark Miri-incompatible tests `#[cfg_attr(miri, ignore = "<why>")]`; shrink heavy workloads under `cfg(miri)`.
-
-# Verified code
-
-`src/model/time.rs` and `src/lite/group.rs` carry Verus proofs of the timestamp arithmetic, in Verus's attribute syntax like kio's log (see `rs/kio/AGENTS.md`). Only the `verify-verus/` package, which builds moq-net's sources for `just rs verify`, depends on `vstd`; keep its dependencies in step with moq-net's non-optional ones. Nightly proves it; locally, `nix develop .#verus --command just rs verify` (Linux only).

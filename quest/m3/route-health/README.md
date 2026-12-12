@@ -46,7 +46,7 @@ path, which a mesh on links that stall wants and a CDN tier does not. The
 node that would hold the standby turns it on, a relay in its configuration
 and an endpoint on its client (rejected: a standby wherever a second route
 exists). Turning it on for one broadcast, so an operator can offer it there,
-is a later decision that [failover](/quest/m3/route-health/failover.md)
+is a later decision that the standby
 leaves room for. A node that has not opted in still finds a silent death by
 the idle timeout alone and never recovers a stall on a live session.
 
@@ -61,7 +61,7 @@ Decided 2026-11-23 (maintainer, /quest-run): ✅ Kixel is the immediate user
 the 2026-11-16 deferral lacked. Its robot failover
 ([kixel-ai/kixel.ai#242](https://github.com/kixel-ai/kixel.ai/pull/242)) fixes
 a camera stuck on a silently dead LAN route through this epic's metadata
-standby and [failover](/quest/m3/route-health/failover.md).
+standby and its failover ([moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314)).
 
 Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS and lite-07 audit):
 ✅ move both the metadata wire/serving quest
@@ -71,13 +71,19 @@ API ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)) back into `m2
 (rejected: moving only the wire into `m2` and keeping the subscriber API in
 `m3`; leaving both in `m3`). `moq-hls` live and archive/VOD indexing is an
 immediate consumer, and moving both avoids breaking the C `moq_subscription`
-ABI after 0.22. [failover.md](/quest/m3/route-health/failover.md) and
-[ietf.md](/quest/m3/route-health/ietf.md) stay here in `m3`.
+ABI after 0.22. `failover.md` and `ietf.md` stay here in `m3`.
 
 Decided 2026-11-25 (maintainer, /quest-run): ✅ nothing refuses the mode: a
 relay whose upstream is lite-06 or earlier subscribes for payload and drops
-it, and moq-transport gets [an extension](/quest/m3/route-health/ietf.md)
+it, and moq-transport gets an extension (`ietf.md`)
 for the mode (rejected: a NOT_SUPPORTED refusal).
+
+Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net/README.md)):
+✅ supersedes the 2026-11-25/11-26 `ietf.md` decisions above by dropping the planned
+`moq-transport` metadata-only extension (`draft-lcurley-moq-meta`, deleted `ietf.md`);
+`moq-transport` stays edge-only and keeps the payload-and-drop fallback, while multi-hop
+routing and failover run over `kixel-00-wip` or custom `moq-lite-08-wip` routers
+(rejected: maintaining a bespoke IETF extension for metadata-only subscriptions).
 
 New on 2026-11-15, from the prior art this is closest to:
 

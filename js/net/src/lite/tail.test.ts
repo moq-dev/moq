@@ -5,9 +5,9 @@ import { ProtocolViolation, StreamCode, StreamError, toTransport } from "../erro
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
-import { Reader, Stream } from "../stream.ts";
+import { Reader, Stream, Writer } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Timescale } from "../time.ts";
 import type { Range } from "../track.ts";
@@ -19,6 +19,7 @@ import {
 	Subscribe,
 	SubscribeDrop,
 	SubscribeEnd,
+	SubscribeOld,
 	type SubscribeResponse,
 	SubscribeSkip,
 	SubscribeStart,
@@ -120,7 +121,7 @@ async function readAll(group: GroupConsumer | undefined): Promise<string[]> {
 	if (!group) throw new Error("no group");
 	const payloads: string[] = [];
 	for (;;) {
-		const frame = await group.readString();
+		const frame = await group.readFrame().then(frameText);
 		if (frame === undefined) return payloads;
 		payloads.push(frame);
 	}
@@ -184,7 +185,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		await respond({ end: new SubscribeEnd(1n) });
 		await fin();
 		const received = await reader.recvGroup();
-		expect(await received?.readString()).toBe("0.0");
+		expect(await received?.readFrame().then(frameText)).toBe("0.0");
 
 		// The FIN does not end the group: only its own stream does.
 		group.write("0.1");
@@ -203,9 +204,9 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		await fin();
 
 		const received = await reader.recvGroup();
-		expect(await received?.readString()).toBe("0.0");
+		expect(await received?.readFrame().then(frameText)).toBe("0.0");
 		group.reset();
-		await expect(received?.readString() ?? Promise.resolve()).rejects.toThrow();
+		await expect(received?.readFrame().then(frameText) ?? Promise.resolve()).rejects.toThrow();
 
 		// The track still ends cleanly: the group was accounted for, as a reset.
 		expect(await reader.recvGroup()).toBeUndefined();
@@ -240,7 +241,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			expect((await reader.recvGroup())?.start).toBe(1n);
 			let ended = false;
 			const held = reader.recvGroup().finally(() => (ended = true));
-			const orderedHeld = ordered.readString();
+			const orderedHeld = ordered.readFrame().then(frameText);
 			let orderedReady = false;
 			void orderedHeld.then(() => (orderedReady = true));
 			await settle();
@@ -253,7 +254,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			// The grace gives up on group 0, and the settled subscription ends the reader.
 			expect(await clock.drive(orderedHeld)).toBe("1.0");
 			expect(await clock.drive(held)).toBeUndefined();
-			expect(await ordered.readString()).toBeUndefined();
+			expect(await ordered.readFrame().then(frameText)).toBeUndefined();
 			expect(await reader.closed).toBeNull();
 			ordered.close();
 		} finally {
@@ -284,7 +285,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		await low.handled;
 		const late = await held;
 		expect(late?.start).toBe(0n);
-		expect(await late?.readString()).toBe("0.0");
+		expect(await late?.readFrame().then(frameText)).toBe("0.0");
 		expect(await reader.recvGroup()).toBeUndefined();
 
 		await fin();
@@ -325,13 +326,16 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		const arriving = groupStream(subscriber, 0n);
 		arriving.write("0.0");
 		const group = await reader.recvGroup();
-		expect(await group?.readString()).toBe("0.0");
+		expect(await group?.readFrame().then(frameText)).toBe("0.0");
 
 		await respond({ drop: new SubscribeDrop({ start: 0n, end: 1n }) });
-		const err = await group?.readString().then(
-			() => undefined,
-			(err: unknown) => err,
-		);
+		const err = await group
+			?.readFrame()
+			.then(frameText)
+			.then(
+				() => undefined,
+				(err: unknown) => err,
+			);
 		expect(err).toBeInstanceOf(StreamError);
 		expect((err as StreamError).code).toBe(version === Version.DRAFT_07 ? StreamCode.Cancel : StreamCode.Old);
 		expect(reader.closed.peek()).toBeUndefined();
@@ -341,7 +345,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		following.write("1.0");
 		const next = await reader.recvGroup();
 		expect(next?.start).toBe(1n);
-		expect(await next?.readString()).toBe("1.0");
+		expect(await next?.readFrame().then(frameText)).toBe("1.0");
 		subscriber.close();
 	});
 
@@ -466,6 +470,85 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			expect(await reader.closed).toBeInstanceOf(ProtocolViolation);
 		}
 	});
+});
+
+// The publisher answers a missing group on both the subscription a fetch's update lowered and the
+// fill's recovery: the recovery, asked with no max delay, says what the reader gets, whichever lands
+// first, and its own trailing SUBSCRIBE_DROP leaves the START's answer standing. Mirrors the Rust
+// `a_fill_recovery_answers_a_group_the_subscription_drops`.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"%s: a fill's recovery answers a group its subscription drops meanwhile",
+	async (version) => {
+		using clock = manual();
+		// A reader of group 2 alone, as an earlier fetch asks.
+		const { subscriber, track, reader, respond, accept } = await subscribed(version, null, { start: 2n, end: 2n });
+		await respond({ start: answer(version, 2n) });
+		const held = groupStream(subscriber, 2n);
+		held.write("2.0");
+		held.finish();
+		await held.handled;
+		expect(await readAll(await reader.recvGroup())).toEqual(["2.0"]);
+
+		const fetching = track.fetchGroup(1n).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		const opening = accept();
+		expect(await settlesWithin(opening, clock, Duration.ZERO)).toBe(true);
+		const recovery = await opening;
+		if (!recovery) throw new Error("the fill never opened a recovery");
+		expect(await recovery.reader.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(recovery.reader, version);
+
+		// The subscription's drop lands first.
+		await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
+		await settle();
+		expect(await settlesWithin(fetching, clock, Duration.ZERO)).toBe(false);
+
+		// The recovery starts past the group and names it dropped too in the same read, as a publisher
+		// holding the drop until its start does.
+		const chunks: Uint8Array[] = [];
+		const buffer = new Writer(new WritableStream({ write: (chunk) => void chunks.push(chunk.slice()) }), version);
+		await encodeSubscribeResponse(buffer, { start: answer(version, 2n) }, version);
+		await encodeSubscribeResponse(buffer, { drop: new SubscribeDrop({ start: 1n, end: 2n }) }, version);
+		await recovery.writer.write(new Uint8Array(chunks.flatMap((chunk) => [...chunk])));
+		recovery.writer.close();
+		expect(await settlesWithin(fetching, clock, Duration.ZERO)).toBe(true);
+		expect(await fetching).toMatchObject({ code: StreamCode.NotFound });
+		reader.close();
+	},
+);
+
+// A group a fill asked for is recovered on its own, so a SUBSCRIBE_OLD naming it records no drop
+// a reader settles on meanwhile, while the rest of the run is recorded. Mirrors the Rust
+// `ServeLoop::apply_response`.
+test("lite-07 SUBSCRIBE_OLD leaves a group a fill asked for to its recovery", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const budget = Duration.millis(1000);
+	// A live join reaching back to the oldest group, which settles on a drop judged under its budget.
+	const { subscriber, track, reader, respond, update } = await subscribed(version, budget, { end: 10n });
+	await respond({ start: answer(version, 0n) });
+	const newest = groupStream(subscriber, 3n);
+	newest.write("3.0");
+	newest.finish();
+	await newest.handled;
+	expect(await readAll(await reader.recvGroup())).toEqual(["3.0"]);
+
+	// A fetch of group 1 rides the subscription as a fill of its own range.
+	const fetching = track.fetchGroup(1n);
+	const asked = update();
+	expect(await settlesWithin(asked, clock, Duration.ZERO)).toBe(true);
+	await asked;
+
+	await respond({ old: new SubscribeOld({ start: 1n, end: 3n, maxAge: budget.asMillis() }) });
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toBeUndefined();
+	expect(hooks.nextSettledDrop(reader, 2n, 3n)).toMatchObject({ start: 2n, end: 3n });
+
+	// Closing the reader leaves the fetch unanswered.
+	void fetching.catch(() => {});
+	reader.close();
 });
 
 test("lite-07 settles a skipped group with SUBSCRIBE_DROP", async () => {

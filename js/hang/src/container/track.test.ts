@@ -13,7 +13,7 @@ test("trackInfo declares the media max age, null is unlimited, and a value is ke
 
 	// What a producer accepting each commits.
 	const committed = async (maxAge?: Duration | null) =>
-		(await new Track.Producer("media").accept(trackInfo({ priority: 1, maxAge })).info()).maxAge;
+		(await new Track.Producer("media", trackInfo({ priority: 1, maxAge })).info()).maxAge;
 	expect(await committed()).toEqual(Duration.millis(30_000));
 	expect(await committed(null)).toBeNull();
 	expect(await committed(Duration.millis(5000))).toEqual(Duration.millis(5000));

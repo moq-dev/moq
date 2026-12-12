@@ -22,6 +22,14 @@ impl CatalogFormat {
 	/// Matches `<Self as Default>::default()`.
 	pub const DEFAULT: Self = Self::Hang;
 
+	/// The name of the track carrying this format's catalog.
+	pub(crate) fn track(self) -> &'static str {
+		match self {
+			Self::Hang => hang::Catalog::DEFAULT_NAME,
+			Self::Msf => moq_msf::DEFAULT_NAME,
+		}
+	}
+
 	/// The filename-style suffix (including leading dot) for this format.
 	pub fn extension(self) -> &'static str {
 		match self {

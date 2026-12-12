@@ -7,9 +7,8 @@ set -euo pipefail
 #
 # The case worth having a test for is recovery. Publishing lands a branch and a
 # tag, and the patch number is derived only when the staged tree differs from
-# the mirror, so a tag that failed to land used to strand that content: the
-# retry matched HEAD, said "nothing to publish", and never asked which tag was
-# missing.
+# the mirror, so a tag that failed to land would strand that content unless
+# the retry notices which tag is missing instead of saying "nothing to publish".
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GO_DIR="$(cd "$SCRIPT_DIR/../../go" && pwd)"

@@ -237,7 +237,7 @@ export class Fixture {
 			broadcast,
 			capture: audioCapture,
 			enabled: true,
-			codec: audioCodec,
+			config: { codec: audioCodec },
 		});
 		this.#audioEncoder = audio;
 		this.#signals.cleanup(() => audio.close());
@@ -326,7 +326,7 @@ export class Fixture {
 			effect.cleanup(() => void reader.cancel().catch(() => {}));
 			effect.spawn(async () => {
 				for (;;) {
-					const next = await effect.race(reader.read());
+					const next = await effect.race([reader.read()]);
 					if (!next?.value) break;
 					captured.moved();
 				}
@@ -412,7 +412,7 @@ export class Fixture {
 
 	/** Switch the audio rendition from Opus to AAC, which re-mints its track. */
 	changeAudioCodec(): void {
-		this.#audioEncoder.codec.set("aac");
+		this.#audioEncoder.config.update((config) => ({ ...config, codec: "aac" }));
 	}
 
 	/** Rebuild the capture graph at a rate Opus carries natively, which re-mints the audio track. */
@@ -436,7 +436,7 @@ export class Fixture {
 				broadcast: this.#broadcast,
 				capture: this.#audioCapture,
 				enabled: true,
-				codec: { mime: "opus", bitrate: 64_000 },
+				config: { codec: { mime: "opus", bitrate: 64_000 } },
 			}),
 		);
 	}

@@ -1,18 +1,11 @@
 import { Cursor, type Reader, type Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import { toNumber } from "../util/bigint.ts";
-import { hasTimestampObjectIds, type IetfVersion } from "./version.ts";
-
-// Legacy timescale property (0x08), emitted on draft-18..22 for side-by-side rollout compatibility
-// with released moq-net-v0.3.24 peers (which use dense ordinal Object IDs). On draft-23+, 0x08 is
-// LOC's TIMESCALE and passes through untouched while ID_TIMESCALE (0x40B70) carries moq-timestamp.
-// Temporary migration shim: delete when draft-22 compatibility is retired.
-const LEGACY_TIMESCALE = 0x08n;
 
 // ID_TIMESCALE (0x40B70), from draft-lcurley-moq-timestamp.
 // Track scope: it declares the units of the track's Group IDs and Object IDs (`dts =
 // Group ID + Object ID - TIMESTAMP_TIE`), and its presence is what makes the track timed.
-// Distinct from LOC's TIMESCALE (0x08), which is skipped as an unknown property on draft-23+.
+// Distinct from LOC's TIMESCALE (0x08), which is skipped as an unknown property on every draft.
 const TIMESCALE = 0x40b70n;
 
 // DEFAULT_PUBLISHER_GROUP_ORDER (0x22), the publisher's delivery preference for the track.
@@ -54,20 +47,13 @@ export interface Properties {
 /// the caller must not append anything after it.
 ///
 /// Properties are serialized in ascending order by type, delta-encoded.
-export async function encode(w: Writer, properties: Properties, version: IetfVersion): Promise<void> {
+export async function encode(w: Writer, properties: Properties): Promise<void> {
 	let prevType = 0n;
-	const sparseIds = hasTimestampObjectIds(version);
 
 	if (properties.maxCacheDuration !== undefined) {
 		await w.u62(4n);
 		await w.u62(properties.maxCacheDuration);
 		prevType = 4n;
-	}
-
-	if (!sparseIds && properties.timescale !== undefined) {
-		await w.u62(LEGACY_TIMESCALE - prevType);
-		await w.u62(BigInt(properties.timescale));
-		prevType = LEGACY_TIMESCALE;
 	}
 
 	if (properties.priority !== undefined) {
@@ -85,7 +71,7 @@ export async function encode(w: Writer, properties: Properties, version: IetfVer
 		prevType = DEFAULT_PUBLISHER_GROUP_ORDER;
 	}
 
-	if (sparseIds && properties.timescale !== undefined) {
+	if (properties.timescale !== undefined) {
 		await w.u62(TIMESCALE - prevType);
 		await w.u62(BigInt(properties.timescale));
 		prevType = TIMESCALE;
@@ -100,9 +86,8 @@ export async function encode(w: Writer, properties: Properties, version: IetfVer
 ///
 /// Unlike an unknown message parameter, an unknown property is skipped rather than fatal,
 /// which is what lets a relay forward properties it does not implement.
-export async function decode(r: Reader, version: IetfVersion): Promise<Properties> {
+export async function decode(r: Reader): Promise<Properties> {
 	const properties: Properties = {};
-	const sparseIds = hasTimestampObjectIds(version);
 	// Each understood property holds one value, searched in both the top-level list and the
 	// Immutable Properties block, so a second occurrence is malformed, as in Rust.
 	const seen = new Set<bigint>();
@@ -114,8 +99,8 @@ export async function decode(r: Reader, version: IetfVersion): Promise<Propertie
 		if (abs === 4n) {
 			once(abs);
 			properties.maxCacheDuration = value;
-		} else if (abs === TIMESCALE || (!sparseIds && abs === LEGACY_TIMESCALE)) {
-			once(TIMESCALE);
+		} else if (abs === TIMESCALE) {
+			once(abs);
 			// A zero timescale is invalid; treat it as no declaration rather than
 			// failing the whole message over one property we could have ignored.
 			if (value > 0n) properties.timescale = Timescale(toNumber(value));

@@ -34,19 +34,21 @@ pub struct Limits {
 	///
 	/// Stream data and datagram payload both count. Credit already granted cannot be withdrawn,
 	/// so a lowered cap is reached once the peer spends it, and a datagram past the cap is dropped.
-	/// A cap set at construction counts the initial window as credit already granted. A QMux
-	/// connection ignores it.
+	/// A cap set at construction counts the initial window as credit already granted. The
+	/// `qmux` crate refuses a cap, since it never paces; kuic's own mux ignores one.
 	pub receive_rate: Option<Rate>,
 	/// Cap on what this side sends, counting every ack-eliciting packet, retransmissions and loss
 	/// probes included
 	///
-	/// Set at construction, it counts the handshake too. A QMux connection ignores it.
+	/// Set at construction, it counts the handshake too. The `qmux` crate refuses a cap, since it
+	/// never paces; kuic's own mux ignores one.
 	pub send_rate: Option<Rate>,
 	/// How long the peer may go unheard before a probe goes out, by default derived from the
 	/// effective idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner that
-	/// a peer went quiet: the peer counts as stale once unheard for twice it. One no shorter than
+	/// a peer went quiet: the peer counts as stale once unheard for twice it. Each QUIC connection
+	/// probes up to an eighth of it early, so idle connections don't probe in lockstep. One no shorter than
 	/// the effective idle timeout could never keep the connection up, so the derived interval
 	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.
 	pub ping_interval: Option<Duration>,

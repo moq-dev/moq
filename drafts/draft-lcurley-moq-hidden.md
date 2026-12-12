@@ -90,10 +90,9 @@ A receiver MUST close the session with a PROTOCOL_VIOLATION on any other value.
 When the peer declared the HIDDEN Setup Option:
 
 - A publisher SHOULD NOT advertise a hidden namespace in response to a SUBSCRIBE_NAMESPACE that did not opt in.
-  Because hiding is a discovery convenience rather than access control, a publisher MAY treat a trusted peer (such as another relay in its cluster) as opted in.
 - An unsolicited PUBLISH_NAMESPACE answers no prefix and is measured against the empty prefix: a publisher SHOULD NOT send one for a hidden namespace.
-- When unsolicited advertisements are live, a SUBSCRIBE_NAMESPACE is answered with only the namespaces those unsolicited advertisements omitted (that is, those hidden from the empty prefix that the subscription may see), covering both an opt-in and a prefix naming a hidden field without advertising any namespace twice.
 
+Because hiding is a discovery convenience rather than access control, a publisher MAY treat a trusted peer (such as another relay in its cluster) as opted in for both solicited and unsolicited advertisements.
 Hiding narrows discovery and nothing else: SUBSCRIBE, FETCH, and TRACK_STATUS for a track in a hidden namespace are served as usual.
 
 

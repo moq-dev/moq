@@ -17,8 +17,11 @@ Check by asking the maintainer which machines are available. As of
 2026-10-05 only part is on hand. The maintainer's desktop has an Intel Arrow
 Lake iGPU (iHD 26.1.2, `renderD128`) and an AMD RX 9070 (RADV, Mesa 26.0.8,
 `renderD129`), so it has a second render node; that check moved to
-[VA-API external images](/quest/m5/vaapi-vulkan-import.md). The
-[multi-vendor GPU quests](/quest/m5/gpu-release.md) test on it.
+[VA-API external images](/quest/m5/vaapi-vulkan-import.md) (the former
+`gpu-release.md` placeholder was deleted on 2026-12-07: `vulkan-video`
+landed on `main` in [moq-dev/moq#10840](https://github.com/moq-dev/moq/pull/10840)
+after the `0.22.0` cut and ships with the next release that includes it, and
+the Intel proof stays in that quest).
 
 Checked 2026-10-08 on that desktop: `vainfo` lists only `VAEntrypointEncSlice`
 on the iGPU (H.264, HEVC, HEVC Main10, AV1), no `EncSliceLP`, so the

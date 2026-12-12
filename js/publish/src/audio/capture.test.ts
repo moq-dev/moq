@@ -21,7 +21,7 @@ async function settle(times = 5): Promise<void> {
 // Models the WebAudio surface the audio Capture touches. The key detail is `AudioContext.close()`: on
 // Firefox and Safari it does NOT synchronously flip `.state` to "closed" (it stays "suspended"), which
 // is exactly the browser behavior the old `context.state === "closed"` guard failed to account for.
-function installFakeWebAudio() {
+function installFakeWebAudio(userAgent = "Mozilla/5.0 (X11; Linux x86_64)") {
 	// Never resolves during the test, so the spawned worklet load stays pending until teardown.
 	const addModule = () => new Promise<void>(() => {});
 	let audioWorkletNodes = 0;
@@ -61,6 +61,7 @@ function installFakeWebAudio() {
 	}
 
 	const globals: Record<string, unknown> = {
+		navigator: { userAgent },
 		document: new EventTarget(),
 		AudioContext: FakeAudioContext,
 		MediaStream: FakeMediaStream,
@@ -164,20 +165,28 @@ test("honors an explicit rate override", async () => {
 });
 
 // A device's render callback can be 43 ms long, which bursts the frames handed to the encoder. The
-// capture graph is never audible, so it renders to no device, which Chromium paces every 10 ms.
-test("renders the capture graph to no output device", async () => {
-	using webaudio = installFakeWebAudio();
+// capture graph is never audible, so it renders to no device, which Chromium paces every 10 ms, but
+// only where that keeps real time: on macOS it runs at a quarter speed.
+for (const [platform, userAgent, sinkId] of [
+	["Windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", { type: "none" }],
+	["Linux", "Mozilla/5.0 (X11; Linux x86_64)", { type: "none" }],
+	["macOS", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", undefined],
+	["Android", "Mozilla/5.0 (Linux; Android 10; K)", undefined],
+] as const) {
+	test(`picks the capture graph's output device on ${platform}`, async () => {
+		using webaudio = installFakeWebAudio(userAgent);
 
-	const capture = new Capture({
-		enabled: true,
-		source: new Signal(fakeSource()) as never,
+		const capture = new Capture({
+			enabled: true,
+			source: new Signal(fakeSource()) as never,
+		});
+		await settle();
+		capture.close();
+		await settle();
+
+		expect(webaudio.requested.at(-1)?.sinkId).toEqual(sinkId);
 	});
-	await settle();
-	capture.close();
-	await settle();
-
-	expect(webaudio.requested.at(-1)?.sinkId).toEqual({ type: "none" });
-});
+}
 
 // Regression: tweaking an encoder knob must not tear down the microphone. The capture used to take
 // the codec as an input, so it rebuilt the AudioContext on a codec change, dropping the worklet and
@@ -248,16 +257,6 @@ test("feeds every rendition off one decoded source", async () => {
 	second.close();
 	capture.close();
 	await settle();
-});
-
-// The removed `source` prop would otherwise be ignored in plain JS: the encoder would build, the
-// catalog would never appear, and the audio would just be missing.
-test("rejects the removed source prop instead of publishing nothing", async () => {
-	const { Encoder } = await import("./encoder.ts");
-
-	expect(() => new Encoder("audio", { enabled: true, source: new Signal(fakeSource()) } as never)).toThrow(
-		"moved to Audio.Capture",
-	);
 });
 
 // Models a browser that gates audio on a gesture: a context built without user activation starts
@@ -331,6 +330,7 @@ function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.res
 		MediaStreamAudioSourceNode: FakeGraphNode,
 		AudioWorkletNode: GatedWorklet,
 		navigator: {
+			userAgent: "",
 			userActivation: {
 				get hasBeenActive() {
 					return activated;
@@ -525,17 +525,22 @@ function installFailableAudioEncoder() {
 
 	class FailableAudioEncoder {
 		state: CodecState = "unconfigured";
+		#output: AudioEncoderInit["output"];
 		#error: AudioEncoderInit["error"];
 		constructor(init: AudioEncoderInit) {
+			this.#output = init.output;
 			this.#error = init.error;
 			instances.push(this);
 		}
 		configure(): void {
 			this.state = "configured";
 		}
-		encode(): void {}
+		// The input passes through unencoded with no priming, so the priming probe measures none.
+		encode(data: FakeAudioData): void {
+			this.#output({ timestamp: data.timestamp, samples: data.samples } as unknown as EncodedAudioChunk);
+		}
 		async flush(): Promise<void> {
-			// The throwaway description probe is not a live capture encoder.
+			// The throwaway priming probe is not a live capture encoder.
 			instances.splice(instances.indexOf(this), 1);
 		}
 		close(): void {
@@ -548,13 +553,55 @@ function installFailableAudioEncoder() {
 	}
 
 	class FakeAudioData {
+		readonly timestamp: number;
+		readonly sampleRate: number;
+		readonly numberOfFrames: number;
+		// The first channel.
+		readonly samples: Float32Array;
+		constructor(init: AudioDataInit) {
+			this.timestamp = init.timestamp;
+			this.sampleRate = init.sampleRate;
+			this.numberOfFrames = init.numberOfFrames;
+			this.samples = (init.data as Float32Array).slice(0, init.numberOfFrames);
+		}
+		copyTo(dest: Float32Array): void {
+			dest.set(this.samples);
+		}
 		close(): void {}
 	}
 
-	// The decoder only has to exist, or the encoder loads the Opus polyfill instead.
+	class FakeAudioDecoder {
+		state: CodecState = "unconfigured";
+		#output: AudioDecoderInit["output"];
+		#rate = 0;
+		constructor(init: AudioDecoderInit) {
+			this.#output = init.output;
+		}
+		configure(config: AudioDecoderConfig): void {
+			this.state = "configured";
+			this.#rate = config.sampleRate;
+		}
+		decode(chunk: { timestamp: number; samples: Float32Array }): void {
+			const data = new FakeAudioData({
+				format: "f32-planar",
+				sampleRate: this.#rate,
+				numberOfChannels: 1,
+				numberOfFrames: chunk.samples.length,
+				timestamp: chunk.timestamp,
+				data: Float32Array.from(chunk.samples),
+			});
+			this.#output(data as unknown as AudioData);
+		}
+		async flush(): Promise<void> {}
+		close(): void {
+			this.state = "closed";
+		}
+	}
+
+	// The decoder has to exist, or the encoder loads the Opus polyfill instead.
 	const globals: Record<string, unknown> = {
 		AudioEncoder: FailableAudioEncoder,
-		AudioDecoder: class {},
+		AudioDecoder: FakeAudioDecoder,
 		AudioData: FakeAudioData,
 	};
 	const originals = new Map<string, PropertyDescriptor | undefined>();
@@ -586,7 +633,7 @@ test("a failed encoder stays failed until the capture source changes", async () 
 	const enabled = new Signal(true);
 	const source = new Signal(fakeSource());
 	const capture = new Capture({ enabled, source: source as never });
-	const track = new Moq.Track.Producer("audio").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MILLI });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),

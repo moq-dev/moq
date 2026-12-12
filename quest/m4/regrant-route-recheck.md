@@ -31,4 +31,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Bound peer grant processing by design](/quest/m5/peer-grant-bound.md) - the cost of decoding and comparing one grant, which this builds on
-- [Cap the legacy announce interest streams](/quest/m4/announce-interest-memory.md) - the per-stream route state that this walk reads on lite-06 and older

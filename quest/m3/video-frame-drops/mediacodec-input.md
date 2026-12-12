@@ -5,9 +5,10 @@
 The MediaCodec encoder never drops a frame `encode` accepted. With frames
 in flight and no free input buffer, it collects output and asks again until
 a buffer frees, and fails the encode, naming the codec wedged, if none frees
-within the second it already gives an idle codec. A throughput drop then
-can't undo [the frame-drop setting](/quest/m3/video-frame-drops/setting.md)'s
-`Never`, which governs rate control only. Non-goal: a drop counter.
+within the second it already gives an idle codec. This is a throughput
+drop, apart from the rate-control drops `encode::FrameDrops::Never` rules
+out, which MediaCodec refuses because a vendor's CBR may still drop.
+Non-goal: a drop counter.
 
 ## Plan
 
@@ -57,6 +58,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [The frame-drop setting](/quest/m3/video-frame-drops/setting.md) - rules out the rate-control drops
-- [MediaCodec resume after flush](/quest/m3/mediacodec-resume-after-flush.md) - the same backend's input path
+- [MediaCodec resume after flush](/quest/0.22.0/mediacodec-resume-after-flush.md) - the same backend's input path
 - [#10105](https://github.com/moq-dev/moq/issues/10105) - the request, closed by the epic

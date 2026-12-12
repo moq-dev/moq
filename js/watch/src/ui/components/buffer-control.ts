@@ -131,7 +131,8 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 
 	parent.run((effect) => {
 		const delay = effect.get(watch.sync.out.delay).asMillis();
-		const pct = (delay / max) * 100;
+		// A delay can sit past the track's end: the line stops there, the label keeps it exact.
+		const pct = Math.min(100, (delay / max) * 100);
 		targetLine.style.left = `${pct}%`;
 		targetLabel.textContent = `${Math.round(delay)}ms`;
 		viz.setAttribute("aria-valuenow", delay.toString());

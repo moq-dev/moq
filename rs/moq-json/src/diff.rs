@@ -82,6 +82,14 @@ impl Scratch {
 		buffer
 	}
 
+	/// What the encoder last wrote to [`next_buffer`](Self::next_buffer).
+	pub(crate) fn written(&self) -> &[u8] {
+		match self.memo.as_ref() {
+			Some(memo) => &memo.next.doc,
+			None => &self.unmemoized,
+		}
+	}
+
 	fn buffer(&mut self, depth: usize) -> &mut Vec<u8> {
 		if self.bytes.len() <= depth {
 			self.bytes.resize_with(depth + 1, Vec::new);

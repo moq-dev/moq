@@ -18,11 +18,11 @@ function select(publish: MoqPublish, id: SourceValue) {
 	if (id === undefined) {
 		publish.source = undefined;
 		publish.muted = true;
-		publish.invisible = true;
+		publish.visible = "never";
 		return;
 	}
 	publish.source = id;
-	publish.invisible = false;
+	publish.visible = "always";
 	publish.muted = id === "screen";
 }
 

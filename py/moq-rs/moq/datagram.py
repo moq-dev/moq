@@ -47,9 +47,12 @@ class DatagramProducer:
         """Finish the track; existing consumers drain their unread datagrams."""
         self._inner.finish()
 
-    def abort(self, error_code: int) -> None:
-        """Abort the track with an application error, discarding unread datagrams."""
-        self._inner.abort(error_code)
+    def close(self) -> None:
+        """Release the track without finishing it: readers end with ``Dropped``.
+
+        Later calls raise ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
 
 
 class DatagramConsumer(_Stream[Datagram]):

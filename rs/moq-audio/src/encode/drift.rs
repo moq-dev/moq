@@ -75,7 +75,6 @@ pub(super) enum Steer {
 }
 
 impl Drift {
-	#[cfg(any(feature = "capture", test))]
 	pub(super) fn new() -> Self {
 		Self {
 			state: State::START,

@@ -104,6 +104,15 @@ mod probe {
 	use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows::core::Interface;
 
+	/// An owned reference to the COM interface a frame lends as `raw`.
+	fn borrowed<T: Interface + Clone>(raw: std::ptr::NonNull<std::ffi::c_void>) -> T {
+		let raw = raw.as_ptr();
+		// SAFETY: `raw` is a live `T` the frame holds for the length of this borrow.
+		unsafe { T::from_raw_borrowed(&raw) }
+			.expect("a COM interface is never null")
+			.clone()
+	}
+
 	/// The source stream the probe decodes, and the size it scales down to.
 	const SOURCE: Size = Size {
 		width: 320,
@@ -1043,7 +1052,7 @@ mod probe {
 		eprintln!("[crate] decode via moq_video::decode::Decoder, then scale its device");
 
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
@@ -1068,9 +1077,10 @@ mod probe {
 		};
 		eprintln!("[crate] decoded {} frames; building the scaler now", frames.len());
 
-		let device = texture.device().clone();
+		let device: ID3D11Device = borrowed(texture.device());
+		let source: ID3D11Texture2D = borrowed(texture.texture());
 		let scaler = Scaler::new(&device, SOURCE, TARGET)?;
-		let scaled = scaler.scale(&device, texture.texture(), SOURCE, TARGET)?;
+		let scaled = scaler.scale(&device, &source, SOURCE, TARGET)?;
 		report(&device, &scaled, &gradient(0))
 	}
 
@@ -1107,7 +1117,7 @@ mod probe {
 		eprintln!("[ladder] one decoder + {RUNGS} GPU-resize and hardware-encode rungs on one device");
 
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
@@ -1136,8 +1146,8 @@ mod probe {
 		let Surface::Texture(texture) = &first.surface else {
 			bail!("the decoder did not produce a GPU texture on this machine");
 		};
-		let device = texture.device().clone();
-		let source = texture.texture().clone();
+		let device: ID3D11Device = borrowed(texture.device());
+		let source: ID3D11Texture2D = borrowed(texture.texture());
 		let frames = [first];
 		eprintln!("[ladder] primed the decoder; starting live decode and the rungs");
 

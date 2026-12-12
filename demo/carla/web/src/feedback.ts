@@ -26,7 +26,7 @@ import type { Collision, DriveState } from "./schemas.ts";
 export const DIVERGENCE = 0.08;
 
 /** One axis of the request/response gap. */
-export interface Divergence {
+interface Divergence {
 	steering: number;
 	throttle: number;
 	brake: number;

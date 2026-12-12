@@ -221,20 +221,22 @@ pub enum MoqAnnounceEvent {
 		/// The announcement that went.
 		announce: MoqAnnounce,
 	},
+	/// An event this version of the bindings cannot name yet: read past it.
+	Unknown,
 }
 
 impl MoqAnnounceEvent {
-	/// The event as bindings see it, or `None` for one they have no variant for.
-	fn new(event: moq_net::announce::Event) -> Option<Self> {
+	/// The event as bindings see it.
+	fn new(event: moq_net::announce::Event) -> Self {
 		use moq_net::announce::Event;
 		match event {
-			Event::Present(announce) => Some(Self::Present {
+			Event::Present(announce) => Self::Present {
 				announce: announce.into(),
-			}),
-			Event::Absent(announce) => Some(Self::Absent {
+			},
+			Event::Absent(announce) => Self::Absent {
 				announce: announce.into(),
-			}),
-			_ => None,
+			},
+			_ => Self::Unknown,
 		}
 	}
 }
@@ -409,15 +411,17 @@ impl MoqOriginConsumer {
 		identity: Option<Arc<MoqIdentity>>,
 	) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let identity = identity.map(|identity| identity.0.clone());
+		let pinned = identity.is_some();
 		let broadcast = self
 			.driver
 			.watch(async { Ok(self.inner.request(path.as_str(), identity).await?) })
 			.await?;
-		Ok(Arc::new(MoqBroadcastConsumer::routed(
-			broadcast,
-			self.inner.clone(),
-			self.driver.clone(),
-		)))
+		// Only a stream asked for by identity holds that one; any other may be a cold on-demand
+		// claim's, which its reads follow onto the job it starts.
+		Ok(Arc::new(match pinned {
+			true => MoqBroadcastConsumer::pinned(broadcast, self.inner.clone(), self.driver.clone()),
+			false => MoqBroadcastConsumer::routed(broadcast, self.inner.clone(), self.driver.clone()),
+		}))
 	}
 }
 
@@ -655,7 +659,9 @@ impl MoqBroadcastRequest {
 		self.driver.check()?;
 		broadcast.driver.check()?;
 		self.inner.answer(|request| {
-			request.serve(&broadcast.inner);
+			// Serve the broadcast currently pinned without settling a cold provisional claim, so
+			// later reads on `broadcast` can still follow the claim onto its job.
+			request.serve(broadcast.current());
 			self.driver.check()
 		})
 	}
@@ -664,7 +670,7 @@ impl MoqBroadcastRequest {
 	pub fn reject(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner.answer(|request| {
-			request.reject(moq_net::Error::App(error_code));
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 			Ok(())
 		})
 	}
@@ -678,16 +684,8 @@ impl MoqAnnounceConsumer {
 	pub async fn next(&self) -> Result<Option<MoqAnnounceEvent>, MoqError> {
 		self.reads
 			.wait(|announced, waiter| {
-				loop {
-					match ready!(announced.poll_next(waiter)) {
-						Some(event) => {
-							if let Some(event) = MoqAnnounceEvent::new(event) {
-								return Poll::Ready(Ok(Some(event)));
-							}
-						}
-						None => return Poll::Ready(Ok(None)),
-					}
-				}
+				let event = ready!(announced.poll_next(waiter));
+				Poll::Ready(Ok(event.map(MoqAnnounceEvent::new)))
 			})
 			.await
 	}
@@ -719,7 +717,8 @@ impl MoqFollowing {
 			.wait(|following, waiter| Poll::Ready(Ok(ready!(following.poll_available(waiter))?)))
 			.await?;
 		Ok(broadcast.map(|broadcast| {
-			Arc::new(MoqBroadcastConsumer::routed(
+			// The follower hands out each identity, so reads never move off this one.
+			Arc::new(MoqBroadcastConsumer::pinned(
 				broadcast,
 				self.origin.clone(),
 				self.driver.clone(),

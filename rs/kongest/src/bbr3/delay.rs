@@ -134,6 +134,11 @@ impl Default for Detector {
 }
 
 impl Detector {
+    /// Whether at least one peer receive timestamp has arrived.
+    pub(super) fn active(&self) -> bool {
+        self.current.is_some()
+    }
+
     /// What the trend says of the queue as of the last packet.
     #[cfg(test)]
     pub(super) fn usage(&self) -> Usage {

@@ -12,7 +12,8 @@
 //! is that surface:
 //!
 //! - Linux, on a Vulkan device: an exportable image and timeline semaphore,
-//!   handed over as `Surface::Vulkan`. NVENC imports it on the same GPU.
+//!   handed over as `Surface::Vulkan`. NVENC and Vulkan Video import it on the
+//!   same GPU.
 //! - macOS and iOS, on a Metal device: an IOSurface-backed NV12 `CVPixelBuffer`
 //!   drawn into through Metal, handed over as `Surface::PixelBuffer`.
 //!   VideoToolbox reads it directly.

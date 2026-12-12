@@ -60,9 +60,13 @@ shedding it, so plain readers carry on past the shed front, and the copy sheds
 its own oldest frames past 32 MB. A plain reader that arrives after the first
 frame was shed, before any plain read started, sees `Evicted`.
 
-Each compressed frame declares its inflated size, which meets the same group
-and cache limits as a plain frame's before any inflate starts. Output that
-does not match the declared size fails the group. With
+Each compressed frame declares its inflated size, which meets the same 32 MiB
+frame cap as a plain frame's before any inflate starts. The compressed bytes
+are held only to what DEFLATE can make of that size, so a frame at the cap that
+barely compresses still crosses every hop. A receiver fails the group the
+moment inflated output passes the declared size, so a decompression bomb costs
+no more than an honest frame of that size.
+Output that does not match the declared size fails the group. With
 [stats](/bin/relay/config#stats) enabled, `moq_relay_inflated_bytes_total` on
 [`/metrics`](/bin/relay/http#get-metrics) and the `inflated`
 [counter](/concept/stats) report the bytes the relay inflated.

@@ -124,11 +124,11 @@ impl Import {
 				.map(|op| op.seq_tier)
 				.unwrap_or(false)
 			{
-				'H'
+				hang::catalog::Tier::High
 			} else {
-				'M'
+				hang::catalog::Tier::Main
 			},
-			bitdepth: seq_header.color_config.bit_depth as u8,
+			bit_depth: seq_header.color_config.bit_depth as u8,
 			mono_chrome: seq_header.color_config.mono_chrome,
 			chroma_subsampling_x: seq_header.color_config.subsampling_x,
 			chroma_subsampling_y: seq_header.color_config.subsampling_y,
@@ -151,8 +151,8 @@ impl Import {
 		let config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
 			profile: 0,
 			level: 0,
-			tier: 'M',
-			bitdepth: 8,
+			tier: hang::catalog::Tier::Main,
+			bit_depth: 8,
 			mono_chrome: false,
 			chroma_subsampling_x: true, // 4:2:0
 			chroma_subsampling_y: true,
@@ -199,17 +199,11 @@ impl Import {
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
 	/// track, which keeps it and its catalog rendition published.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
 	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
 		self.track.finish()
-	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 
 	/// Cut the current group at `end` without finishing the track.

@@ -12,7 +12,7 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-use crate::quic::driver::{ConnectionEvent, mutex::Mutex};
+use crate::quic::driver::{ConnectionEvent, VarInt, mutex::Mutex};
 
 /// What an idle queue keeps: a batch of this many events or fewer never reallocates, and the
 /// queue shrinks back to it, so a connection holds about this many events while it idles.
@@ -40,9 +40,14 @@ enum State {
 		queue: VecDeque<ConnectionEvent>,
 		/// The parked receiver, taken by the send that wakes it.
 		waker: Option<Waker>,
+		/// The first close sent, also queued, so it can stand before the receiver reaches it.
+		close: Option<(VarInt, String)>,
 	},
 	/// The sender dropped: the receiver drains `queue`, then sees the end.
-	SenderGone { queue: VecDeque<ConnectionEvent> },
+	SenderGone {
+		queue: VecDeque<ConnectionEvent>,
+		close: Option<(VarInt, String)>,
+	},
 	/// The receiver dropped: nothing will ever read, so `send` refuses and holds nothing.
 	ReceiverGone,
 }
@@ -51,6 +56,7 @@ pub(crate) fn channel() -> (Sender, Receiver) {
 	let shared = Arc::new(Mutex::new(State::Open {
 		queue: VecDeque::new(),
 		waker: None,
+		close: None,
 	}));
 	(Sender(shared.clone()), Receiver { shared, batch: 0 })
 }
@@ -61,7 +67,10 @@ impl Sender {
 		let waker = {
 			let mut state = self.0.lock();
 			match &mut *state {
-				State::Open { queue, waker } => {
+				State::Open { queue, waker, close } => {
+					if let ConnectionEvent::Close { error_code, reason } = &event {
+						close.get_or_insert_with(|| (*error_code, reason.clone()));
+					}
 					queue.push_back(event);
 					waker.take()
 				}
@@ -83,8 +92,8 @@ impl Drop for Sender {
 			return;
 		};
 		let waker = match std::mem::replace(&mut *state, State::ReceiverGone) {
-			State::Open { queue, waker } => {
-				*state = State::SenderGone { queue };
+			State::Open { queue, waker, close } => {
+				*state = State::SenderGone { queue, close };
 				waker
 			}
 			// Nothing was left to read.
@@ -103,8 +112,8 @@ impl Receiver {
 	pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<ConnectionEvent>> {
 		let mut state = self.shared.lock();
 		let (queue, waker) = match &mut *state {
-			State::Open { queue, waker } => (queue, Some(waker)),
-			State::SenderGone { queue } => (queue, None),
+			State::Open { queue, waker, .. } => (queue, Some(waker)),
+			State::SenderGone { queue, .. } => (queue, None),
 			State::ReceiverGone => unreachable!("the only receiver is alive"),
 		};
 
@@ -133,6 +142,16 @@ impl Receiver {
 	}
 }
 
+impl Receiver {
+	/// The endpoint's close, once it sent one, whether or not this receiver has reached it.
+	pub(crate) fn close(&self) -> Option<(VarInt, String)> {
+		match &*self.shared.lock() {
+			State::Open { close, .. } | State::SenderGone { close, .. } => close.clone(),
+			State::ReceiverGone => unreachable!("the only receiver is alive"),
+		}
+	}
+}
+
 impl Drop for Receiver {
 	fn drop(&mut self) {
 		if let Some(mut state) = self.shared.lock_for_drop() {
@@ -148,7 +167,6 @@ mod tests {
 	use futures::task::{ArcWake, waker};
 
 	use super::*;
-	use crate::quic::driver::VarInt;
 
 	#[derive(Default)]
 	struct Wakes(AtomicUsize);
@@ -168,7 +186,7 @@ mod tests {
 
 	fn capacity(rx: &Receiver) -> usize {
 		match &*rx.shared.lock() {
-			State::Open { queue, .. } | State::SenderGone { queue } => queue.capacity(),
+			State::Open { queue, .. } | State::SenderGone { queue, .. } => queue.capacity(),
 			State::ReceiverGone => 0,
 		}
 	}

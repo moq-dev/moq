@@ -14,10 +14,9 @@ so the code is its own model.
 
 Decided 2026-12-01 (maintainer, /quest-import of
 [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ the checker is
-`kla`, published from kixel-ai/rust2, once
-[moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) moves
-every `kio::model` check there (dropping `kio`'s `model` feature moved to
-[kio-drop-model](/quest/m3/kio-drop-model.md) on 2026-12-04); `kla::live`
+`kla`, published from kixel-ai/rust2, which every `kio::model` check here
+moved to in [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) (dropping `kio`'s `model` feature moved to
+[kio-drop-model](/quest/0.23/kio-drop-model.md) on 2026-12-04); `kla::live`
 checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five
 `SendCredit*.cfg` configs (rejected: a liveness checker built into
 `kio::model`; TLC for liveness). This supersedes the 2026-11-27 pick of kio's
@@ -56,7 +55,3 @@ Guidance from kio#26's report:
   port with the session benches; the cost is per credit event, not per frame.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`

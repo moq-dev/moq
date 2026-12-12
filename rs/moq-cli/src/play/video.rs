@@ -600,13 +600,11 @@ mod tests {
 	}
 
 	fn frame(ms: u64, keyframe: bool) -> Frame {
-		Frame {
-			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
-			decode: None,
-			duration: None,
-			keyframe,
-			payload: bytes::Bytes::from_static(b"encoded"),
-		}
+		Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			bytes::Bytes::from_static(b"encoded"),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	async fn track(frames: impl IntoIterator<Item = Frame>, delay: Duration) -> Track {

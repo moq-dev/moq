@@ -1,6 +1,6 @@
 // Subscribe-only cross-language interop client for the smoke test, built on the
 // ergonomic Swift API of the published moq-dev/moq-swift package (the `Moq`
-// module's Client/Session/BroadcastConsumer classes and AsyncSequence streams),
+// module's Client/Session classes and its `Media` AsyncSequence readers),
 // not the raw MoqFFI handles. Connect, find the video track in the catalog, and
 // exit 0 as soon as any non-empty frame arrives (1 on timeout).
 //
@@ -40,8 +40,8 @@ func warn(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .
 // A catalog update that actually carries a video track. A lazy publisher may
 // announce video in a later update, not the first snapshot. CatalogConsumer is
 // an AsyncSequence of catalog snapshots.
-func videoTrack(_ bc: BroadcastConsumer) async throws -> (String, Video) {
-    for try await update in try await bc.subscribeCatalog() {
+func videoTrack(_ bc: BroadcastConsumer) async throws -> (String, Media.Video) {
+    for try await update in try await Media.CatalogConsumer.subscribe(broadcast: bc) {
         if let first = update.video.first { return (first.key, first.value) }
     }
     throw SmokeError.noVideo
@@ -49,21 +49,25 @@ func videoTrack(_ bc: BroadcastConsumer) async throws -> (String, Video) {
 
 func subscribe(_ args: Args) async throws {
     // The smoke relay uses a self-signed cert. connect(to:) wires an auto-created
-    // origin, so session.consumer discovers announcements without touching MoqFFI.
-    let client = Client()
-    client.setTlsVerify(false)
+    // origin, so session.consume discovers announcements without touching MoqFFI.
+    let client = try Client(tls: ClientTls(insecure: true))
 
     let session = try await client.connect(to: args.url)
     defer { session.shutdown() } // graceful close
 
-    let announced = try session.consumer.announcedBroadcast(path: args.broadcast)
-    let bc = try await announced.available()
+    // The first answer is the broadcast once it is announced, never nil.
+    let following = try session.consume.follow(path: args.broadcast)
+    defer { following.cancel() }
+    guard let bc = try await following.available() else { throw SmokeError.noData }
 
-    let (name, video) = try await videoTrack(bc)
-    let media = try await bc.subscribeMedia(name: name, container: video.container)
+    let (id, video) = try await videoTrack(bc)
+    let media = try await Media.TrackConsumer.subscribe(
+        broadcast: bc, config: Media.TrackConfig(rendition: .video(id: id, config: video)))
 
     var total = 0
-    for try await frame in media {
+    for try await read in media {
+        // Gaps, encoder ends, and unknown reads carry no media payload.
+        guard case .frame(let frame) = read else { continue }
         total += frame.payload.count
         if total > 0 {
             warn("received \(total) bytes from \(args.broadcast)")

@@ -363,10 +363,16 @@ test("a first dial the peer refuses answers with its failure", async () => {
 		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
 		return pair.client;
 	} as unknown as typeof WebTransport;
-	const reload = loop(["moq-lite-06"], new Signal<readonly string[]>(["old"]));
+	const reload = loop(["moq-lite-06"], new Signal<readonly string[]>(["old", "extra"]));
 	try {
 		const err = await clock.drive(refusal(reload.answered()));
 		expect(err?.code).toBe(SessionCode.Unauthorized);
+		// The refusal answers the connection credential that dial carried, and nothing else.
+		const old = reload.watch("old").peek();
+		expect(old.verdict).toBeInstanceOf(SessionError);
+		expect((old.verdict as SessionError).code).toBe(SessionCode.Unauthorized);
+		expect(old.grant).toBeUndefined();
+		expect(reload.watch("extra").peek().verdict).toBeUndefined();
 	} finally {
 		reload.close();
 		globalThis.WebTransport = original;
@@ -378,4 +384,96 @@ test("releasing a connection that holds no loop ends its wait", async () => {
 	const waiting = connection.answered();
 	connection.close();
 	await expect(waiting).rejects.toThrow("connection closed");
+});
+
+test("each configured token reports its own verdict when another grants the same path", async () => {
+	using clock = manual();
+	const original = globalThis.WebTransport;
+	const held: Request[] = [];
+	globalThis.WebTransport = relay((token, request) => {
+		if (token === "alpha") request.reject(SessionCode.Unauthorized, "bad signature");
+		else if (token === "beta") held.push(request);
+		else request.accept(GRANT);
+	});
+	const tokens = new Signal<readonly string[]>(["connection", "alpha", "beta"]);
+	const reload = loop(["moq-lite-07"], tokens);
+	try {
+		const alpha = reload.watch("alpha");
+		const beta = reload.watch("beta");
+		const primary = reload.watch("connection");
+		const refused = await clock.drive(waitFor(alpha, (status) => status.verdict instanceof Error));
+		expect((refused.verdict as SessionError).code).toBe(SessionCode.Unauthorized);
+		expect(refused.grant).toBeUndefined();
+		await clock.drive(waitFor(primary, (status) => status.grant !== undefined));
+		expect(primary.peek().verdict).toBeNull();
+		expect(beta.peek()).toEqual({ verdict: undefined, grant: undefined });
+
+		// A revocation after a grant names the revoked token alone.
+		const issued = held[0]?.accept(GRANT);
+		await clock.drive(waitFor(beta, (status) => status.grant !== undefined));
+		expect(beta.peek().verdict).toBeNull();
+		issued?.revoke(SessionCode.Unauthorized, "revoked");
+		const revoked = await clock.drive(waitFor(beta, (status) => status.verdict instanceof Error));
+		expect((revoked.verdict as SessionError).code).toBe(SessionCode.Unauthorized);
+		expect(revoked.grant).toBeUndefined();
+		expect(primary.peek().verdict).toBeNull();
+	} finally {
+		reload.close();
+		globalThis.WebTransport = original;
+	}
+});
+
+test("a replaced token stays observable while its grant is held", async () => {
+	using clock = manual();
+	const original = globalThis.WebTransport;
+	const waiting: Request[] = [];
+	globalThis.WebTransport = relay((token, request) => {
+		if (token === "new") waiting.push(request);
+		else request.accept(GRANT);
+	});
+	const tokens = new Signal<readonly string[]>(["connection", "old"]);
+	const reload = loop(["moq-lite-07"], tokens);
+	try {
+		await clock.drive(reload.answered());
+		const old = reload.watch("old");
+		tokens.set(["connection", "new"]);
+		await clock.advance(Duration.millis(10));
+		expect(waiting.length).toBe(1);
+		expect(old.peek().verdict).toBeNull();
+		expect(old.peek().grant).toBeDefined();
+
+		waiting[0]?.accept(GRANT);
+		await clock.drive(waitFor(old, (status) => status.grant === undefined));
+		expect(old.peek().verdict).toBeUndefined();
+		expect(reload.watch("new").peek().verdict).toBeNull();
+	} finally {
+		reload.close();
+		globalThis.WebTransport = original;
+	}
+});
+
+test("a connection's token watch follows its loop", async () => {
+	using clock = manual();
+	const original = globalThis.WebTransport;
+	globalThis.WebTransport = relay((token, request) => {
+		if (token === "alpha") request.reject(SessionCode.Unauthorized, "bad signature");
+		else request.accept(GRANT);
+	});
+	const connection = new Connection({
+		url: URL_,
+		versions: ["moq-lite-07"],
+		websocket: { enabled: false },
+		tokens: ["connection", "alpha"],
+		backoff: DELAY,
+	});
+	try {
+		const alpha = connection.watch("alpha");
+		expect(alpha.peek()).toEqual({ verdict: undefined, grant: undefined });
+		const refused = await clock.drive(waitFor(alpha, (status) => status.verdict instanceof Error));
+		expect((refused.verdict as SessionError).code).toBe(SessionCode.Unauthorized);
+		await clock.drive(waitFor(connection.watch("connection"), (status) => status.verdict === null));
+	} finally {
+		connection.close();
+		globalThis.WebTransport = original;
+	}
 });

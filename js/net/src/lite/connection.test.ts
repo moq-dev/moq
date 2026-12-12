@@ -8,7 +8,7 @@ import { inspect } from "../connection/stats.ts";
 import { defined } from "../defined.test-util.ts";
 import { fromTransport, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
+import { createMockTransportPair, frameText, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
 import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { acceptBudget, Stream, Writer } from "../stream.ts";
@@ -358,8 +358,8 @@ for (const [alpn, version] of [
 			// A frame can arrive while its sender still yields on the write. Drain the setup group
 			// before a zero-delay subscription supersedes its still-unfinished sender.
 			const received = await track.nextGroup();
-			expect(await received?.readString()).toBe("first");
-			expect(await received?.readString()).toBeUndefined();
+			expect(await received?.readFrame().then(frameText)).toBe("first");
+			expect(await received?.readFrame().then(frameText)).toBeUndefined();
 			received?.close();
 
 			fin.enable();
@@ -370,7 +370,7 @@ for (const [alpn, version] of [
 			producer.close();
 			const closing = server.close();
 
-			expect(await (await track.nextGroup())?.readString()).toBe("last");
+			expect(await (await track.nextGroup())?.readFrame().then(frameText)).toBe("last");
 			await fin.reached;
 			await settle();
 			expect(closed).toBe(false);
@@ -421,15 +421,15 @@ for (const [alpn, version] of [
 				first.writeFrame(textFrame("first", Timestamp.fromMillis(Number(first.start))));
 				first.finish();
 				const received = await track.nextGroup();
-				expect(await received?.readString()).toBe("first");
-				expect(await received?.readString()).toBeUndefined();
+				expect(await received?.readFrame().then(frameText)).toBe("first");
+				expect(await received?.readFrame().then(frameText)).toBeUndefined();
 				received?.close();
 
 				fin.enable();
 				const last = hooks.appendNext(producer);
 				last.writeFrame(textFrame("last", Timestamp.fromMillis(Number(last.start))));
 				last.finish();
-				expect(await (await track.nextGroup())?.readString()).toBe("last");
+				expect(await (await track.nextGroup())?.readFrame().then(frameText)).toBe("last");
 				await fin.reached;
 				replies.enable();
 				producer.finish();
@@ -481,7 +481,7 @@ for (const [alpn, version] of [
 			const track = remote.track("video").subscribe().ordered();
 			try {
 				producer.appendGroup(textFrame("first", Timestamp.fromMillis(0))).finish();
-				expect(await (await track.nextGroup())?.readString()).toBe("first");
+				expect(await (await track.nextGroup())?.readFrame().then(frameText)).toBe("first");
 
 				const frames = Array.from({ length: 32 }, (_, i) => `frame ${i}`);
 				const at = Timestamp.fromMillis(1);
@@ -493,8 +493,8 @@ for (const [alpn, version] of [
 				await server.close();
 
 				const group = await track.nextGroup();
-				for (const frame of frames) expect(await group?.readString()).toBe(frame);
-				expect(await group?.readString()).toBeUndefined();
+				for (const frame of frames) expect(await group?.readFrame().then(frameText)).toBe(frame);
+				expect(await group?.readFrame().then(frameText)).toBeUndefined();
 				expect(await track.nextGroup()).toBeUndefined();
 			} finally {
 				yielding.mockRestore();
@@ -533,7 +533,7 @@ for (const [alpn, version] of [
 				const group = hooks.appendNext(producer);
 				group.writeFrame(textFrame("only", Timestamp.fromMillis(Number(group.start))));
 				group.finish();
-				expect(await (await track.nextGroup())?.readString()).toBe("only");
+				expect(await (await track.nextGroup())?.readFrame().then(frameText)).toBe("only");
 
 				producer.finish();
 				producer.close();
@@ -577,7 +577,7 @@ for (const [alpn, version] of [
 				const group = hooks.appendNext(producer);
 				group.writeFrame(textFrame("only", Timestamp.fromMillis(Number(group.start))));
 				group.finish();
-				expect(await (await track.nextGroup())?.readString()).toBe("only");
+				expect(await (await track.nextGroup())?.readFrame().then(frameText)).toBe("only");
 
 				producer.finish();
 				producer.close();
@@ -1401,3 +1401,73 @@ for (const [alpn, version] of [
 		}
 	});
 }
+
+test("consumeBroadcast subscribes and fetches directly without announcements on moq-lite-07", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new Producer();
+	const route = origin.route(Path.from("direct/lite"));
+	const producer = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const g0 = hooks.appendNext(producer);
+	g0.writeFrame(textFrame("direct-lite", Timestamp.fromMillis(0)));
+	g0.finish();
+
+	const server = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.server,
+		version: Version.DRAFT_07,
+		publish: origin.consume(),
+	});
+	const client = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.client,
+		version: Version.DRAFT_07,
+	});
+	try {
+		const broadcast = client.consumeBroadcast("direct/lite");
+		const fetched = await broadcast.track("video").fetchGroup(0n);
+		const frame = await fetched.readFrame();
+		expect(new TextDecoder().decode(frame?.payload)).toBe("direct-lite");
+		fetched.close();
+		broadcast.close();
+	} finally {
+		client.abort();
+		server.abort();
+		route.broadcast.close();
+		origin.close();
+	}
+});
+
+test("consumeBroadcast shares one broadcast per path, stamps its path, and ends every clone with the session", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const server = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.server,
+		version: Version.DRAFT_07,
+	});
+	const client = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.client,
+		version: Version.DRAFT_07,
+	});
+	try {
+		const first = client.consumeBroadcast("direct/shared");
+		const second = client.consumeBroadcast("direct/shared");
+		expect(first.path).toBe(Path.from("direct/shared"));
+		expect(second.path).toBe(Path.from("direct/shared"));
+		// Shared: releasing one handle leaves the broadcast open for the other.
+		first.close();
+		expect(second.closed.peek()).toBeUndefined();
+
+		const clone = second.clone();
+		second.close();
+		expect(clone.closed.peek()).toBeUndefined();
+
+		client.abort();
+		expect(await clone.closed).toBeNull();
+		// A broadcast consumed after the session ended is already over.
+		expect(await client.consumeBroadcast("direct/late").closed).toBeNull();
+	} finally {
+		client.abort();
+		server.abort();
+	}
+});

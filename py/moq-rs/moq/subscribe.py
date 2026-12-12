@@ -133,7 +133,7 @@ class TrackConsumer(_Stream[GroupConsumer]):
     def update(self, subscription: Subscription) -> None:
         """Change this subscriber's delivery preferences.
 
-        Raises on a range time the track can't serve.
+        Raises on a range time the track can't serve, and ``Cancelled`` after :meth:`cancel`.
         """
         self._inner.update(subscription._ffi())
 
@@ -147,7 +147,8 @@ class TrackConsumer(_Stream[GroupConsumer]):
         request. It returns at once when there is nothing to send: a track that does not
         refresh, a ratio the newest group is under, a track with no group yet, or a request
         already sent. It also returns when a newer group lands first. The new group arrives
-        through the normal reads, such as :meth:`next_group`.
+        through the normal reads, such as :meth:`next_group`. Raises ``Cancelled`` after
+        :meth:`cancel`.
         """
         await self._inner.refresh()
 

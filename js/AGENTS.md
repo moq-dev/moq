@@ -6,7 +6,7 @@ Read `signals/src/index.ts` before touching reactive code.
 
 - `Signal` equality is deep for plain data, identity for class instances (except clock values, by value). `set`/`update` notify on change; `mutate` and `set(v, true)` always notify.
 - `Computed` is `undefined` until first run and after `close()`. Close standalone ones; `effect.computed()` closes with its parent.
-- An `Effect` rerun waits for every `effect.spawn` task from the previous run to settle, so register `effect.cleanup` unconditionally. Use scoped helpers (`effect.interval`, `timer`, `event`, `subscribe`, `effect.race`) and nested `effect.run` over raw timers/listeners or giant effects.
+- An `Effect` rerun waits for every `effect.spawn` task from the previous run to settle, so register `effect.cleanup` unconditionally. Use scoped helpers (`effect.interval`, `timer`, `event`, `watch`, `effect.race`) and nested `effect.run` over raw timers/listeners or giant effects.
 - Terminal state is one `closed: GetPromise<Error | null>` (`undefined` open, `null` clean close, `Error` abort; check `closed.peek() !== undefined` for closed). `Once` is a thenable, not a `Promise`.
 
 # Components & Checks

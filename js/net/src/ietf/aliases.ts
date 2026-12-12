@@ -15,7 +15,7 @@ const TRACK_ALIAS_TIMEOUT = Duration.millis(1000);
  */
 const RETIRED_ALIAS_CAPACITY = 64;
 
-type Resolver<T> = PromiseWithResolvers<T>["resolve"];
+type Waiter<T> = Pick<PromiseWithResolvers<T>, "resolve" | "reject">;
 
 /**
  * The full track name an alias is bound to.
@@ -81,7 +81,7 @@ export class DuplicateTrackAlias extends Error {
 /** Resolves publisher-chosen track aliases after control/data stream reordering. @internal */
 export class TrackAliases<T> {
 	#active = new Map<bigint, { value: T; track: TrackIdentity }>();
-	#pending = new Map<bigint, Set<Resolver<T>>>();
+	#pending = new Map<bigint, Set<Waiter<T>>>();
 
 	/**
 	 * Aliases whose subscription we cancelled, with the track each served, in retirement order
@@ -100,13 +100,14 @@ export class TrackAliases<T> {
 		if (bound !== undefined) return bound.value;
 		if (this.#retired.has(alias)) throw new RetiredTrackAlias(alias);
 
-		const { promise, resolve } = Promise.withResolvers<T>();
+		const { promise, resolve, reject } = Promise.withResolvers<T>();
+		const waiter = { resolve, reject };
 		let resolvers = this.#pending.get(alias);
 		if (!resolvers) {
 			resolvers = new Set();
 			this.#pending.set(alias, resolvers);
 		}
-		resolvers.add(resolve);
+		resolvers.add(waiter);
 
 		try {
 			return await timeout(TRACK_ALIAS_TIMEOUT, promise);
@@ -114,7 +115,7 @@ export class TrackAliases<T> {
 			if (err instanceof Elapsed) throw new Error(`unknown track alias: ${alias}`);
 			throw err;
 		} finally {
-			resolvers.delete(resolve);
+			resolvers.delete(waiter);
 			if (this.#pending.get(alias) === resolvers && resolvers.size === 0) this.#pending.delete(alias);
 		}
 	}
@@ -146,7 +147,7 @@ export class TrackAliases<T> {
 		this.#active.set(alias, { value, track });
 		const resolvers = this.#pending.get(alias);
 		this.#pending.delete(alias);
-		for (const resolve of resolvers ?? []) resolve(value);
+		for (const waiter of resolvers ?? []) waiter.resolve(value);
 	}
 
 	/**
@@ -163,16 +164,33 @@ export class TrackAliases<T> {
 		const active = this.#active.get(alias);
 		if (active?.value !== value) return false;
 		this.#active.delete(alias);
+		this.#tombstone(alias, active.track);
+		return true;
+	}
 
+	/**
+	 * Retires an alias whose SUBSCRIBE_OK we refused before binding it, so groups that overtook
+	 * the answer are discarded, now and later, rather than left waiting for a binding that never
+	 * comes, or handed to whichever track the publisher reuses the alias for next.
+	 *
+	 * A live binding outranks the refusal: the publisher may share the alias with a subscription
+	 * we kept.
+	 */
+	refuse(alias: bigint, track: TrackIdentity) {
+		if (this.#active.has(alias)) return;
+		this.#tombstone(alias, track);
+		const waiters = this.#pending.get(alias);
+		this.#pending.delete(alias);
+		for (const waiter of waiters ?? []) waiter.reject(new RetiredTrackAlias(alias));
+	}
+
+	#tombstone(alias: bigint, track: TrackIdentity) {
 		this.#retired.delete(alias);
-		this.#retired.set(alias, active.track);
-
+		this.#retired.set(alias, track);
 		for (const oldest of this.#retired.keys()) {
 			if (this.#retired.size <= RETIRED_ALIAS_CAPACITY) break;
 			this.#retired.delete(oldest);
 		}
-
-		return true;
 	}
 
 	/**

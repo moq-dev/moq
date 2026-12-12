@@ -1,6 +1,6 @@
 name: Release FFI
 
-# Default-feature libraries are identical across Go, Kotlin, Swift and Dart: build
+# Default-feature libraries are identical across Go, Kotlin, Swift and C++: build
 # each target once, then preserve each package's own artifacts and publishers.
 on:
   push:
@@ -65,18 +65,6 @@ jobs:
     # write key from the `publish` Environment, which a called workflow sees
     # only through inherited secrets.
     secrets: inherit
-
-  # Dart ships every one of these targets and publishes to pub.dev from this tag run.
-  dart:
-    name: Release Dart FFI
-    needs: [native]
-    if: ${{ always() && !cancelled() }}
-    uses: ./.github/workflows/release-dart-ffi.yml
-    with:
-      reuse-native: true
-    permissions:
-      contents: write
-      id-token: write
 
   swift:
     name: Release Swift FFI
