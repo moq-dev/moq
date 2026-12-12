@@ -85,9 +85,8 @@ pub struct Config {
 	/// The newest objects are the track's latest media object and any end-only object after it,
 	/// which a [`Dvr`] also keeps. While its track is recorded, they and `.info` are rewritten
 	/// together, `.info` first, once the oldest write among them is an interval old, idle or not.
-	/// A recorder about to store an object also rewrites `.info` first once its last write is
-	/// older than the interval. A resumed track's ages are unknown, so it rewrites them as soon as
-	/// it is listed, reading each newest object back once. Before a track's clean end, and before
+	/// A resumed track's ages are unknown, so it rewrites them as soon as it is listed, reading
+	/// each newest object back once. Before a track's clean end, and before
 	/// a [`Finisher`] marks it, `.info` is rewritten if an object was stored since its last write.
 	/// Rewrites stop once the broadcast ends or a [`Finisher`] asks, so an ended archive expires on
 	/// schedule, as does a stored track this run never lists. Keep the interval, plus upload time,

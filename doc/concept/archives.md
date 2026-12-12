@@ -89,12 +89,16 @@ With DVR pruning enabled, old superseded objects are deleted after the retention
 window and grace. Each track keeps its newest media object and any group-end
 record that follows it. Pruning runs while the recorder runs. Once it stops,
 objects stay until something else deletes them, such as a store lifecycle rule,
-which expires each object by its own age. A track's `.info` is written once, so
-a Rust host using such a rule sets `producer::Config::info_refresh` to have the
-recorder rewrite it while the track stores objects and before its end. `.info`
-can still become eligible to expire up to one interval, plus the upload time of
-the object that follows it, before the track's newest object, and a rule
-deletes in batches with no promised order. A server skips a track whose `.info`
+which expires each object by its own age. A track's `.info` and newest object
+are written once, so a Rust host using such a rule sets
+`producer::Config::info_refresh` to have the recorder rewrite both, byte for
+byte, each interval while the broadcast is recorded, idle tracks such as a
+catalog included, while older objects expire on schedule. Rewrites stop once
+the broadcast ends or the recording is finished, so a finished archive expires
+too. Keep the interval, plus upload time, below the rule's window. After a
+crash, `.info` can still become eligible to expire up to one interval before
+the track's newest object, and a rule deletes in batches with no promised
+order. A server skips a track whose `.info`
 is gone and serves the rest. A restarted recorder skips one too, but fails if
 the broadcast still lists that track while its objects remain.
 
