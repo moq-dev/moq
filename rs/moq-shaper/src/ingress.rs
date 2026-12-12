@@ -1,9 +1,10 @@
-//! One-shot ingress bursts for transport tests, enabled by the `test` feature.
+//! One-shot ingress bursts and departure holds for transport tests, enabled by the `test`
+//! feature.
 
 use super::{Draw, Rate, UdpSocket};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// The direction from clients to the target, or back to clients.
 #[derive(Clone, Copy, Debug)]
@@ -80,12 +81,65 @@ pub(super) struct Released {
 	pub done: Option<oneshot::Sender<()>>,
 }
 
+/// A direction held by [`Shaper::hold`](super::Shaper::hold) until this drops.
+#[must_use = "dropping the hold releases the direction at once"]
+pub struct Hold(watch::Sender<usize>);
+
+impl Drop for Hold {
+	fn drop(&mut self) {
+		self.0.send_modify(|holds| *holds -= 1);
+	}
+}
+
+/// How many [`Hold`]s a direction has.
+#[derive(Clone)]
+pub(super) struct Gate(watch::Sender<usize>);
+
+impl Default for Gate {
+	fn default() -> Self {
+		Self(watch::Sender::new(0))
+	}
+}
+
+impl Gate {
+	pub(super) fn hold(&self) -> Hold {
+		self.0.send_modify(|holds| *holds += 1);
+		Hold(self.0.clone())
+	}
+
+	pub(super) fn watch(&self) -> Watch {
+		Watch(self.0.subscribe())
+	}
+}
+
+/// A delivery task's view of its direction's [`Gate`].
+pub(super) struct Watch(watch::Receiver<usize>);
+
+impl Watch {
+	/// Whether some [`Hold`] keeps the direction's datagrams from leaving.
+	pub(super) fn held(&self) -> bool {
+		*self.0.borrow() > 0
+	}
+
+	/// Wait for a hold to start or end.
+	pub(super) async fn changed(&mut self) {
+		// The shaper's controls keep a sender for as long as delivery runs.
+		if self.0.changed().await.is_err() {
+			std::future::pending::<()>().await;
+		}
+	}
+}
+
+/// One direction's test controls: its ingress burst and its departure gate.
 #[derive(Clone, Default)]
-pub(super) struct Control(Arc<Mutex<Option<Arc<Mutex<State>>>>>);
+pub(super) struct Control {
+	burst: Arc<Mutex<Option<Arc<Mutex<State>>>>>,
+	pub(super) gate: Gate,
+}
 
 impl Control {
 	pub(super) fn arm(&self) -> anyhow::Result<Burst> {
-		let mut active = self.0.lock().expect("ingress poisoned");
+		let mut active = self.burst.lock().expect("ingress poisoned");
 		if let Some(state) = active.as_ref() {
 			let state = state.lock().expect("ingress poisoned");
 			anyhow::ensure!(state.cancelled || state.finished, "an ingress burst is already armed");
@@ -100,7 +154,7 @@ impl Control {
 	}
 
 	pub(super) fn selected(&self, flow: u64) -> Option<Arc<Mutex<State>>> {
-		let state = self.0.lock().expect("ingress poisoned").as_ref()?.clone();
+		let state = self.burst.lock().expect("ingress poisoned").as_ref()?.clone();
 		{
 			let mut held = state.lock().expect("ingress poisoned");
 			if held.cancelled || held.done.is_none() || held.flow.is_some_and(|selected| selected != flow) {
@@ -112,7 +166,7 @@ impl Control {
 	}
 
 	pub(super) fn cancel(&self) {
-		if let Some(state) = self.0.lock().expect("ingress poisoned").take() {
+		if let Some(state) = self.burst.lock().expect("ingress poisoned").take() {
 			state.lock().expect("ingress poisoned").cancel();
 		}
 	}

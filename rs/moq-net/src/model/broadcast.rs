@@ -1248,8 +1248,14 @@ impl Consumer {
 		// Bound to *this* handle's view of the broadcast, so a catalog track resolves its
 		// relative references against the path we were handed out at rather than the one
 		// the producer was created at, and tagged with this broadcast's egress scope so its
-		// subscriptions, fetches, and groups are attributed to the same broadcast.
-		Ok(track::Consumer::lookup(key, self.info.clone(), self.clone(), current).with_stats(self.stats.clone()))
+		// subscriptions, fetches, and groups are attributed to the same broadcast. A payload
+		// lookup is also attributed to the track on the session reading it; a metadata one
+		// sends no payload, so it counts toward the broadcast alone.
+		let stats = match meta {
+			true => self.stats.clone(),
+			false => self.stats.track(name),
+		};
+		Ok(track::Consumer::lookup(key, self.info.clone(), self.clone(), current).with_stats(stats))
 	}
 
 	/// Consume the datagram track `name`, live from now.
@@ -1266,10 +1272,10 @@ impl Consumer {
 		if let Some(source) = &state.datagram_source {
 			let source = source.clone().ok_or(Error::Stream(crate::StreamError::Unroutable))?;
 			drop(state);
-			return Ok(source.datagrams(name)?.with_stats(self.stats.clone()));
+			return Ok(source.datagrams(name)?.with_stats(self.stats.track(name)));
 		}
 		if let Some(live) = state.datagrams.get(name)
-			&& let Some(consumer) = live.try_consume(self.stats.clone())
+			&& let Some(consumer) = live.try_consume(self.stats.track(name))
 		{
 			return Ok(consumer);
 		}
@@ -1279,7 +1285,7 @@ impl Consumer {
 		let request = datagram::Request::new(name.into()).homed(Home(self.state.clone()));
 		let consumer = request
 			.weak()
-			.try_consume(self.stats.clone())
+			.try_consume(self.stats.track(name))
 			.expect("a fresh request is open");
 		state.datagrams.insert(name.into(), request.weak());
 		// Requests their readers left are withdrawn, so the queue holds only what someone
@@ -1301,9 +1307,9 @@ impl Consumer {
 		if let Some(source) = &state.datagram_source {
 			let source = source.clone()?;
 			drop(state);
-			return Some(source.datagrams_live(name)?.with_stats(self.stats.clone()));
+			return Some(source.datagrams_live(name)?.with_stats(self.stats.track(name)));
 		}
-		state.datagrams.get(name)?.observe(self.stats.clone())
+		state.datagrams.get(name)?.observe(self.stats.track(name))
 	}
 
 	/// Whether datagram lookups reach a local producer or handler, rather than a session that

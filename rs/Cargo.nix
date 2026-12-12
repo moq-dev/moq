@@ -21558,6 +21558,7 @@ rec {
           {
             name = "moq-shaper";
             packageId = "moq-shaper";
+            features = [ "test" ];
           }
           {
             name = "moq-tokio";

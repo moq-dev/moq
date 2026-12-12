@@ -1147,6 +1147,21 @@ pub fn session_meter(registry: &crate::stats::Registry, tier: crate::stats::Tier
 	Meter(session.egress(Path::new(path).expect("path fits")).meter())
 }
 
+/// Build a session-local payload meter narrowed to the track `name`, as a session's egress
+/// lookup of a track hands out.
+pub fn track_meter(
+	registry: &crate::stats::Registry,
+	tier: crate::stats::Tier,
+	label: &str,
+	path: &str,
+	name: &str,
+) -> Meter {
+	let session = registry
+		.tier(tier)
+		.session(crate::stats::SessionInfo::new(Path::new(label).expect("label fits")));
+	Meter(session.egress(Path::new(path).expect("path fits")).track(name).meter())
+}
+
 /// Build the original per-path-only payload meter as the benchmark baseline.
 pub fn path_meter(registry: &crate::stats::Registry, tier: &crate::stats::Tier, path: &str) -> Meter {
 	Meter(registry.publisher_meter(Path::new(path).expect("path fits"), tier))

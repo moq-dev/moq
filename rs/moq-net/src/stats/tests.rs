@@ -1170,6 +1170,209 @@ fn distinct_contexts_are_distinct_viewers() {
 }
 
 #[test]
+fn a_track_lists_while_its_session_holds_and_uses_it() {
+	let stats = tracked_stats();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let _ingress = ctx.ingress(path.clone()).track("data").subscribe();
+	let _excluded = ctx
+		.egress(crate::Path::from_static(".stats/node"))
+		.track("data")
+		.subscribe();
+	assert!(ctx.tracks().is_empty(), "ingress and excluded paths list nothing");
+
+	// A lookup alone, as a peer asking about the track holds, lists nothing.
+	let scope = ctx.egress(path.clone()).track("data");
+	assert_eq!(ctx.track(&path, "data"), None);
+	let subscription = scope.subscribe();
+	let entry = ctx.track(&path, "data").expect("subscribed");
+	assert_eq!((entry.path.as_str(), &*entry.name), ("demo/bbb", "data"));
+	assert_eq!(
+		entry.egress,
+		TrackTraffic {
+			subscriptions: 1,
+			..Default::default()
+		}
+	);
+	assert_eq!(ctx.track(&path, "other"), None);
+	assert_eq!(ctx.tracks(), vec![entry]);
+
+	let mut meter = scope.meter().with_group();
+	meter.frames(2);
+	meter.bytes(10);
+	drop(subscription);
+	let egress = ctx.track(&path, "data").expect("sent on, and still held").egress;
+	assert_eq!(
+		egress,
+		TrackTraffic {
+			subscriptions: 0,
+			bytes: 10,
+			frames: 2,
+			groups: 1,
+			datagrams: 0,
+		}
+	);
+	drop((scope, meter));
+	assert!(ctx.tracks().is_empty());
+	let inner = ctx.inner.as_ref().expect("tagged");
+	let tracks = inner.tracks.as_ref().expect("kept apart");
+	assert!(tracks.lock().unwrap().is_empty(), "the session forgets the track");
+
+	// A later subscription starts from zero.
+	let scope = ctx.egress(path.clone()).track("data");
+	let _subscription = scope.subscribe();
+	assert_eq!(ctx.track(&path, "data").unwrap().egress.bytes, 0);
+}
+
+/// A track stays listed after its last subscription closes while the session still holds it,
+/// as to fetch from it or to finish a delivery, even before anything was sent.
+#[test]
+fn a_once_subscribed_track_lists_while_held_with_nothing_sent() {
+	let stats = tracked_stats();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let scope = ctx.egress(path.clone()).track("data");
+	drop(scope.subscribe());
+	assert_eq!(
+		ctx.track(&path, "data").map(|entry| entry.egress),
+		Some(TrackTraffic::default()),
+		"subscribed once, and still held"
+	);
+	assert_eq!(ctx.tracks().len(), 1);
+	drop(scope);
+	assert!(ctx.tracks().is_empty());
+}
+
+#[test]
+fn stream_and_datagram_readers_of_a_name_share_one_entry() {
+	let stats = tracked_stats();
+	let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let broadcast = ctx.egress(path.clone());
+	let stream = broadcast.track("audio");
+	let datagrams = broadcast.track("audio");
+
+	let _subscription = stream.subscribe();
+	let reading = datagrams.read_datagrams();
+	datagrams.meter().datagram(7);
+	let egress = ctx.track(&path, "audio").unwrap().egress;
+	assert_eq!((egress.subscriptions, egress.datagrams, egress.bytes), (2, 1, 7));
+	assert_eq!(ctx.tracks().len(), 1);
+	// A datagram reader is no subscription or viewer of the broadcast's traffic.
+	let traffic = raw();
+	assert_eq!((traffic.subscriptions_started, traffic.broadcasts_started), (1, 1));
+	assert_eq!(traffic.datagrams, 1);
+
+	drop(reading);
+	assert_eq!(ctx.track(&path, "audio").unwrap().egress.subscriptions, 1);
+}
+
+#[test]
+fn each_session_counts_its_own_tracks() {
+	let stats = tracked_stats();
+	let path = crate::Path::from_static("demo/bbb");
+	let sessions: Vec<_> = ["a", "b"]
+		.map(|label| {
+			stats
+				.tier(Tier::default())
+				.session(SessionInfo::new(crate::Path::from_static(label)))
+		})
+		.into();
+	let scopes: Vec<_> = sessions
+		.iter()
+		.map(|ctx| ctx.egress(path.clone()).track("data"))
+		.collect();
+	scopes[0].meter().bytes(3);
+	scopes[1].meter().bytes(5);
+	assert_eq!(sessions[0].track(&path, "data").unwrap().egress.bytes, 3);
+	assert_eq!(sessions[1].track(&path, "data").unwrap().egress.bytes, 5);
+}
+
+#[test]
+fn a_track_lookup_never_lists_unless_tracks_are_kept_apart() {
+	let path = crate::Path::from_static("demo/bbb");
+	for ctx in [
+		Session::default(),
+		Registry::disabled()
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("a"))),
+		test_stats()
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("a"))),
+	] {
+		let scope = ctx.egress(path.clone()).track("data");
+		let _subscription = scope.subscribe();
+		scope.meter().bytes(3);
+		assert!(scope.carried().is_none());
+		assert!(ctx.tracks().is_empty());
+	}
+}
+
+/// A registry whose sessions keep their egress tracks apart.
+fn tracked_stats() -> Registry {
+	Registry::new(Config::new().with_exclude(".stats".parse().unwrap()).with_tracks(true))
+}
+
+/// The broadcast traffic and session totals one egress workload leaves, kept apart by track
+/// or not, which must agree.
+#[test]
+fn keeping_tracks_apart_leaves_every_total_unchanged() {
+	let run = |stats: Registry| {
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let path = crate::Path::from_static("demo/bbb");
+		let broadcast = ctx.egress(path.clone());
+		let video = broadcast.track("video");
+		let audio = broadcast.track("audio");
+		let subscriptions = (video.subscribe(), audio.subscribe());
+		let reading = audio.read_datagrams();
+		let mut meter = video.meter().with_group();
+		meter.frames(3);
+		meter.bytes(30);
+		audio.meter().datagram(7);
+		let mut delegated = video.meter().with_group();
+		let mut delivery = Delivery::new(delegated.delegate());
+		delivery.frame(0, 5);
+		delivery.deliver(5);
+		drop((subscriptions, reading, meter, delegated, delivery));
+		let kept = ctx.tracks().len();
+		let traffic = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+		let presence = session_snapshot(&stats, &Tier::default(), "root").expect("session");
+		(kept, traffic, presence.sent_bytes)
+	};
+	let (kept, traffic, sent) = run(tracked_stats());
+	assert_eq!(kept, 2, "both tracks were sent on");
+	assert_eq!((traffic.bytes, traffic.datagrams, sent), (42, 1, 42));
+	assert_eq!(
+		run(test_stats()),
+		(0, traffic, sent),
+		"the default counts the same totals"
+	);
+}
+
+/// Off by default, a session holds no track map, and narrowing a lookup hands out the
+/// broadcast's own scope, so the per-track path allocates nothing.
+#[test]
+fn the_default_keeps_no_per_track_state() {
+	let ctx = test_stats()
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	assert!(ctx.inner.as_ref().expect("tagged").tracks.is_none());
+	let scope = ctx.egress(crate::Path::from_static("demo/bbb")).track("data");
+	assert!(scope.carried().is_none());
+	assert!(scope.meter().track().is_none());
+	assert!(scope.read_datagrams().0.is_none());
+}
+
+#[test]
 fn ingress_subscription_has_no_viewer() {
 	// An ingress (producer-lifetime) subscription bumps subscriptions but never
 	// the viewer refcount, which is egress-only.

@@ -103,8 +103,9 @@ chrono = "0.4"
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
-# A bufferbloated path for the receive-credit tests and benchmark.
-moq-shaper = { path = "../moq-shaper" }
+# A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
+# for the track stats test.
+moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests drive the QUIC driver directly and run sessions on the simulator. Only
 # `test-support`, so a test build keeps the features it was asked for.
 moq-tokio = { path = ".", default-features = false, features = ["test-support"] }

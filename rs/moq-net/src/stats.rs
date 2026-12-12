@@ -139,6 +139,12 @@
 //! holding the broadcast announced ([`Announced`]): its held announce guards last
 //! rose from none, so overlapping announcements keep one start.
 //!
+//! With [`Config::tracks`] on, each [`Session`] also keeps, for itself alone, the
+//! tracks it serves its peer, stream and datagram alike, and each one's egress
+//! ([`Session::tracks`], [`Session::track`]). These never enter a [`Registry`]
+//! readout, so published stats gain no per-track rows. Off (the default), a session
+//! keeps no per-track state at all.
+//!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
 //! (see [`Registry::report`]) and re-created. Downstream consumers should
@@ -1159,6 +1165,42 @@ pub struct SessionEntry {
 	pub closed: bool,
 }
 
+/// One track a [`Session`] serves its peer, as [`Session::tracks`] reads it. A stream
+/// track and a datagram track of the same name share one entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackEntry {
+	/// The absolute path of the track's broadcast.
+	pub path: Path,
+	/// The track's name within the broadcast.
+	pub name: Arc<str>,
+	/// What the session sent its peer on the track.
+	pub egress: TrackTraffic,
+}
+
+/// One track's traffic in one direction, counted as the [`Traffic`] payload counters are:
+/// bytes and frames once the transport delivered them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackTraffic {
+	/// Open subscriptions to the track: stream subscriptions, and datagram readers that add
+	/// demand. Metadata-only subscriptions and fetches count none. Zero while the session
+	/// holds the track only to fetch from it or to finish a delivery.
+	///
+	/// A lite-05/06 subscription carries a name's datagrams beside its stream track, adding
+	/// demand for a local datagram track but not for a relayed one, so the same subscription
+	/// counts two at the publishing origin and one at a relay.
+	pub subscriptions: u64,
+	/// Cumulative payload bytes, of groups and datagrams alike.
+	pub bytes: u64,
+	/// Cumulative frames of groups.
+	pub frames: u64,
+	/// Cumulative groups.
+	pub groups: u64,
+	/// Cumulative datagrams, disjoint from `groups`.
+	pub datagrams: u64,
+}
+
 /// Settings for a [`Registry`]. Construct with [`Config::new`] and chain the
 /// `with_*` setters, then hand it to [`Registry::new`].
 ///
@@ -1177,10 +1219,14 @@ pub struct Config {
 	/// relay that presents each root's stats under the root excludes that subtree
 	/// this way. Empty (the default) excludes nothing.
 	pub exclude_rooted: Prefixes,
+	/// Whether each [`Session`] keeps the tracks it serves its peer apart, for
+	/// [`Session::tracks`] and [`Session::track`]. Off (the default), sessions keep no
+	/// per-track state and count only their broadcasts and totals.
+	pub tracks: bool,
 }
 
 impl Config {
-	/// A config with default settings: nothing excluded.
+	/// A config with default settings: nothing excluded, no per-track egress.
 	pub fn new() -> Self {
 		Self::default()
 	}
@@ -1198,6 +1244,12 @@ impl Config {
 		self.exclude_rooted.insert(prefix);
 		self
 	}
+
+	/// Keep each session's egress tracks apart. See [`Self::tracks`].
+	pub fn with_tracks(mut self, tracks: bool) -> Self {
+		self.tracks = tracks;
+		self
+	}
 }
 
 /// Counter collection registry. Cheap to clone (`Arc` inside for the shared
@@ -1211,6 +1263,8 @@ pub struct Registry {
 	exclude: Prefixes,
 	/// The same, relative to the counting session's root; see [`Config::exclude_rooted`].
 	exclude_rooted: Prefixes,
+	/// Whether sessions keep their egress tracks apart; see [`Config::tracks`].
+	tracks: bool,
 	/// `None` for a disabled registry: bumps are dropped and nothing is tracked.
 	shared: Option<Arc<Shared>>,
 }
@@ -1274,10 +1328,12 @@ impl Registry {
 		let Config {
 			exclude,
 			exclude_rooted,
+			tracks,
 		} = config;
 		Self {
 			exclude,
 			exclude_rooted,
+			tracks,
 			shared: Some(Arc::new(Shared {
 				retired: Lock::default(),
 				entries: Lock::default(),
@@ -1292,6 +1348,7 @@ impl Registry {
 		Self {
 			exclude: Prefixes::new(),
 			exclude_rooted: Prefixes::new(),
+			tracks: false,
 			shared: None,
 		}
 	}
@@ -1335,7 +1392,7 @@ impl Registry {
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {
 			counters: self.entry(path, &Path::empty()).map(|entry| entry.tier(tier)),
-			traffic: None,
+			account: None,
 			side: Side::Publisher,
 			delegated: false,
 			group: false,
@@ -1653,9 +1710,14 @@ impl Handle {
 					label,
 					presence,
 				}),
+				account: Arc::new(Account {
+					traffic: traffic.clone(),
+					track: None,
+				}),
 				traffic,
 				generation: AtomicU64::new(0),
 				viewers: Mutex::new(HashMap::new()),
+				tracks: self.stats.tracks.then(Arc::default),
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
 			}))),
@@ -1820,12 +1882,17 @@ struct SessionInner {
 	current: Mutex<Current>,
 	/// This session's payload bytes, shared with the meters it hands out.
 	traffic: Arc<SessionTraffic>,
+	/// What meters not narrowed to an egress track count toward.
+	account: Arc<Account>,
 	/// Bumped on every tier or label change, so a [`Scope`] notices without taking a lock.
 	generation: AtomicU64,
 	/// Egress viewer refcount, keyed by absolute broadcast path: the first active
 	/// subscription this context opens for a broadcast bumps `broadcasts_started`, the last
 	/// to close bumps `broadcasts_ended` on the same counters, even across a tier change.
 	viewers: Mutex<HashMap<Path, Viewer>>,
+	/// The egress tracks some handle of this context holds, or `None` unless
+	/// [`Config::tracks`] asked to keep them apart.
+	tracks: Option<Arc<Tracks>>,
 	/// What this session holds against each cap right now, so a tier change can seed the
 	/// new tier's peaks with slots it still holds.
 	held: Mutex<Vec<(Cap, Weak<AtomicUsize>)>>,
@@ -1873,6 +1940,83 @@ struct Viewer {
 	counters: Arc<TierCounters>,
 }
 
+/// A [`Session`]'s egress tracks, by broadcast path and track name.
+type Tracks = Mutex<hashbrown::HashMap<TrackKey, Weak<Account>>>;
+
+/// A [`Tracks`] key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TrackKey {
+	path: Path,
+	name: Arc<str>,
+}
+
+/// A borrowed [`TrackKey`], so a lookup allocates nothing. Hashes as the key does: its fields
+/// in the same order, `&str` as `Arc<str>`.
+#[derive(Hash)]
+struct TrackRef<'a> {
+	path: &'a Path,
+	name: &'a str,
+}
+
+impl hashbrown::Equivalent<TrackKey> for TrackRef<'_> {
+	fn equivalent(&self, key: &TrackKey) -> bool {
+		*self.path == key.path && *self.name == *key.name
+	}
+}
+
+/// What a [`Meter`] counts its session's payload toward: the session's totals and, once
+/// [`Scope::track`] narrowed it, one egress track's. One pointer, so a group's meter stays small.
+struct Account {
+	traffic: Arc<SessionTraffic>,
+	track: Option<Carried>,
+}
+
+/// One egress track of a [`Session`], shared by every handle the session holds on it.
+struct Carried {
+	/// The map listing this track, which it leaves on drop.
+	tracks: Weak<Tracks>,
+	key: TrackKey,
+	subscriptions: AtomicU64,
+	/// Whether any subscription ever opened, which lists the track even after the last one
+	/// closes with nothing sent.
+	subscribed: AtomicBool,
+	bytes: AtomicU64,
+	frames: AtomicU64,
+	groups: AtomicU64,
+	datagrams: AtomicU64,
+}
+
+impl Carried {
+	/// Its entry, or `None` while nothing was ever subscribed or sent on it, such as for a
+	/// track a peer only asked about.
+	fn entry(&self) -> Option<TrackEntry> {
+		let egress = TrackTraffic {
+			subscriptions: self.subscriptions.load(Ordering::Relaxed),
+			bytes: self.bytes.load(Ordering::Relaxed),
+			frames: self.frames.load(Ordering::Relaxed),
+			groups: self.groups.load(Ordering::Relaxed),
+			datagrams: self.datagrams.load(Ordering::Relaxed),
+		};
+		let used = self.subscribed.load(Ordering::Relaxed) || egress != TrackTraffic::default();
+		used.then(|| TrackEntry {
+			path: self.key.path.clone(),
+			name: self.key.name.clone(),
+			egress,
+		})
+	}
+}
+
+impl Drop for Carried {
+	fn drop(&mut self) {
+		let Some(tracks) = self.tracks.upgrade() else { return };
+		let mut tracks = tracks.lock().unwrap_or_else(PoisonError::into_inner);
+		// A lookup after the last handle dropped may have listed a successor already.
+		if tracks.get(&self.key).is_some_and(|account| account.strong_count() == 0) {
+			tracks.remove(&self.key);
+		}
+	}
+}
+
 impl Session {
 	/// This context with the subscriptions read through it counted in `audience`.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -1913,6 +2057,40 @@ impl Session {
 		}
 		shared.wire.lock().push(Arc::downgrade(&source));
 		Wire { inner: Some(source) }
+	}
+
+	/// The track `name` of the broadcast at the absolute `path`, if this context serves it
+	/// its peer: some handle of the context holds it, and it was subscribed to or sent on.
+	/// Always `None` for an untracked path, a disabled registry, or one not configured to
+	/// keep tracks apart ([`Config::tracks`]).
+	pub fn track(&self, path: &Path, name: &str) -> Option<TrackEntry> {
+		let tracks = self.inner.as_ref()?.tracks.as_ref()?;
+		// Upgraded under the lock but read and dropped outside it, since the last drop takes it.
+		let account = {
+			let tracks = tracks.lock().unwrap_or_else(PoisonError::into_inner);
+			tracks.get(&TrackRef { path, name }).and_then(Weak::upgrade)
+		}?;
+		account.track.as_ref()?.entry()
+	}
+
+	/// The tracks this context serves its peer, in no order: each one some handle of the
+	/// context still holds that was subscribed to or sent on.
+	///
+	/// A track's entry goes once the context holds no handle on it; a later subscription
+	/// to the track starts its counters from zero. Always empty unless [`Config::tracks`]
+	/// asked to keep tracks apart.
+	pub fn tracks(&self) -> Vec<TrackEntry> {
+		let Some(tracks) = self.inner.as_ref().and_then(|inner| inner.tracks.as_ref()) else {
+			return Vec::new();
+		};
+		let accounts: Vec<Arc<Account>> = {
+			let tracks = tracks.lock().unwrap_or_else(PoisonError::into_inner);
+			tracks.values().filter_map(Weak::upgrade).collect()
+		};
+		accounts
+			.iter()
+			.filter_map(|account| account.track.as_ref()?.entry())
+			.collect()
 	}
 
 	/// Record how a transport session under this connected context ended, shared across
@@ -2071,6 +2249,7 @@ impl Session {
 			tagged: Some(Box::new(Tagged {
 				resolved: Mutex::new(resolved),
 				arrivals: matches!(side, Side::Subscriber).then(Arrivals::default),
+				track: None,
 			})),
 			side,
 			path,
@@ -2126,6 +2305,35 @@ impl SessionInner {
 			counters: self.registry.entry(path, &self.root).map(|entry| entry.tier(&tier)),
 		}
 	}
+
+	/// The counters for the track `name` of the broadcast at `path`, shared with every other
+	/// handle this context holds on it, listed in `tracks`.
+	fn carry(&self, tracks: &Arc<Tracks>, path: &Path, name: &str) -> Arc<Account> {
+		let mut map = tracks.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(account) = map.get(&TrackRef { path, name }).and_then(Weak::upgrade) {
+			return account;
+		}
+		let key = TrackKey {
+			path: path.clone(),
+			name: name.into(),
+		};
+		let account = Arc::new(Account {
+			traffic: self.traffic.clone(),
+			track: Some(Carried {
+				tracks: Arc::downgrade(tracks),
+				key: key.clone(),
+				subscriptions: AtomicU64::new(0),
+				subscribed: AtomicBool::new(false),
+				bytes: AtomicU64::new(0),
+				frames: AtomicU64::new(0),
+				groups: AtomicU64::new(0),
+				datagrams: AtomicU64::new(0),
+			}),
+		});
+		// Replaces a predecessor whose last handle is dropping, which then leaves this be.
+		map.insert(key, Arc::downgrade(&account));
+		account
+	}
 }
 
 impl Drop for SessionInner {
@@ -2164,7 +2372,7 @@ impl Drop for SessionInner {
 #[derive(Default)]
 pub(crate) struct Meter {
 	counters: Option<Arc<TierCounters>>,
-	traffic: Option<Arc<SessionTraffic>>,
+	account: Option<Arc<Account>>,
 	side: Side,
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
 	delegated: bool,
@@ -2178,7 +2386,7 @@ impl Clone for Meter {
 	fn clone(&self) -> Self {
 		Self {
 			counters: self.counters.clone(),
-			traffic: self.traffic.clone(),
+			account: self.account.clone(),
 			side: self.side,
 			delegated: self.delegated,
 			group: false,
@@ -2244,6 +2452,10 @@ impl Meter {
 		}
 	}
 
+	fn track(&self) -> Option<&Carried> {
+		self.account.as_deref()?.track.as_ref()
+	}
+
 	/// Hand the payload counts to the caller: this meter stops counting `frames`, `bytes` and
 	/// its group, and the returned one counts them for a wire writer as the transport delivers
 	/// them, the group with its first delivered frame ([`Delivery`]). The rest (`inflated`,
@@ -2271,6 +2483,9 @@ impl Meter {
 		if let Some(counters) = self.counters() {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
+		if let Some(track) = self.track() {
+			track.groups.fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	/// Bump `frames` by `n`, and `groups` by one if these are the first of its group. A reader
@@ -2290,6 +2505,14 @@ impl Meter {
 		if group {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
+		if let Some(track) = self.track() {
+			if !self.delegated {
+				track.frames.fetch_add(n, Ordering::Relaxed);
+			}
+			if group {
+				track.groups.fetch_add(1, Ordering::Relaxed);
+			}
+		}
 	}
 
 	/// Record one datagram of `n` payload bytes, which belongs to no group.
@@ -2300,6 +2523,10 @@ impl Meter {
 		if let Some(counters) = self.counters() {
 			counters.datagrams.fetch_add(1, Ordering::Relaxed);
 			counters.bytes.fetch_add(n, Ordering::Relaxed);
+		}
+		if let Some(track) = self.track() {
+			track.datagrams.fetch_add(1, Ordering::Relaxed);
+			track.bytes.fetch_add(n, Ordering::Relaxed);
 		}
 		self.session_bytes(n);
 		self.transmitted(n);
@@ -2341,15 +2568,18 @@ impl Meter {
 		if let Some(counters) = self.counters() {
 			counters.bytes.fetch_add(n, Ordering::Relaxed);
 		}
+		if let Some(track) = self.track() {
+			track.bytes.fetch_add(n, Ordering::Relaxed);
+		}
 		self.session_bytes(n);
 	}
 
 	/// Count `n` payload bytes the session sent or received.
 	fn session_bytes(&self, n: u64) {
-		if let Some(traffic) = &self.traffic {
+		if let Some(account) = &self.account {
 			match self.side {
-				Side::Publisher => &traffic.sent,
-				Side::Subscriber => &traffic.received,
+				Side::Publisher => &account.traffic.sent,
+				Side::Subscriber => &account.traffic.received,
 			}
 			.fetch_add(n, Ordering::Relaxed);
 		}
@@ -2360,10 +2590,10 @@ impl Meter {
 		if n == 0 || self.delegated || !matches!(self.side, Side::Publisher) {
 			return;
 		}
-		if let Some(traffic) = &self.traffic
-			&& traffic.wired.load(Ordering::Relaxed)
+		if let Some(account) = &self.account
+			&& account.traffic.wired.load(Ordering::Relaxed)
 		{
-			traffic.transmitted.fetch_add(n, Ordering::Relaxed);
+			account.traffic.transmitted.fetch_add(n, Ordering::Relaxed);
 		}
 	}
 }
@@ -2544,6 +2774,9 @@ struct Tagged {
 	/// On an ingress scope, when the broadcast last completed a live frame, shared by
 	/// every clone so all its tracks count one publisher's stalls.
 	arrivals: Option<Arrivals>,
+	/// The egress track [`Scope::track`] narrowed this scope to. Kept here rather than on the
+	/// scope, since only a tagged scope narrows, so every handle carrying a scope stays as small.
+	track: Option<Arc<Account>>,
 }
 
 /// A [`Scope`]'s counters and the session tier generation they belong to.
@@ -2562,6 +2795,7 @@ impl Clone for Scope {
 				Box::new(Tagged {
 					resolved: Mutex::new(tagged.resolved.lock().unwrap_or_else(PoisonError::into_inner).clone()),
 					arrivals: tagged.arrivals.clone(),
+					track: tagged.track.clone(),
 				})
 			}),
 			side: self.side,
@@ -2597,6 +2831,12 @@ impl Scope {
 	/// The counters for the session's current tier. Skips the registry unless the
 	/// tier changed since the last call, so the per-group path stays cheap.
 	fn counters(&self) -> Option<Arc<TierCounters>> {
+		self.resolved()?.counters.clone()
+	}
+
+	/// The scope's [`Resolved`], re-resolved first if the session changed tier since.
+	#[inline]
+	fn resolved(&self) -> Option<MutexGuard<'_, Resolved>> {
 		let inner = self.session.inner.as_ref()?;
 		let generation = inner.generation.load(Ordering::Acquire);
 		let mut resolved = self
@@ -2608,20 +2848,62 @@ impl Scope {
 		if resolved.generation != generation {
 			*resolved = inner.resolve(&self.path);
 		}
-		resolved.counters.clone()
+		Some(resolved)
+	}
+
+	/// This scope narrowed to the track `name`, so an egress session also counts the track's
+	/// subscriptions and payload apart. Unchanged on the ingress side, when untracked, or
+	/// unless [`Config::tracks`] asked to keep tracks apart.
+	pub(crate) fn track(&self, name: &str) -> Scope {
+		let (Some(inner), Some(tagged), Side::Publisher) = (&self.session.inner, &self.tagged, self.side) else {
+			return self.clone();
+		};
+		let Some(tracks) = &inner.tracks else {
+			return self.clone();
+		};
+		// One lock for both the clone and the exclusion check, which a retag never changes.
+		let resolved = self.resolved().expect("tagged").clone();
+		let track = resolved
+			.counters
+			.is_some()
+			.then(|| inner.carry(tracks, &self.path, name));
+		Scope {
+			session: self.session.clone(),
+			tagged: Some(Box::new(Tagged {
+				resolved: Mutex::new(resolved),
+				arrivals: tagged.arrivals.clone(),
+				track,
+			})),
+			side: self.side,
+			path: self.path.clone(),
+			billed: self.billed,
+		}
+	}
+
+	/// The egress track [`Self::track`] narrowed this scope to.
+	fn carried(&self) -> Option<&Arc<Account>> {
+		self.tagged.as_ref()?.track.as_ref()
+	}
+
+	/// A guard counting one datagram reader that adds demand among the open subscriptions of
+	/// the track this scope was narrowed to. Datagram readers count toward no [`Traffic`]
+	/// subscription or viewer, so nothing else changes.
+	pub(crate) fn read_datagrams(&self) -> Reading {
+		Reading::open(self.carried())
 	}
 
 	/// A payload [`Meter`] for a group/frame derived from this scope.
+	#[inline]
 	pub(crate) fn meter(&self) -> Meter {
 		let counters = self.counters();
 		// An excluded path counts nowhere, including its session's label.
-		let traffic = counters
+		let account = counters
 			.as_ref()
 			.and(self.session.inner.as_ref())
-			.map(|inner| inner.traffic.clone());
+			.map(|inner| self.carried().unwrap_or(&inner.account).clone());
 		Meter {
 			counters,
-			traffic,
+			account,
 			side: self.side,
 			delegated: self.billed,
 			group: false,
@@ -2661,8 +2943,8 @@ impl Scope {
 		}
 		Subscription {
 			counters,
-			side: self.side,
 			viewer,
+			_track: Reading::open(self.carried()),
 		}
 	}
 
@@ -2706,22 +2988,53 @@ impl Scope {
 #[must_use = "drop the guard to record the subscription as closed"]
 pub(crate) struct Subscription {
 	counters: Option<Arc<TierCounters>>,
-	side: Side,
-	/// `Some((session, path))` on the egress side, to release the viewer refcount.
+	/// `Some((session, path))` on the egress side, to release the viewer refcount. With
+	/// `counters`, it also tells the side: only an egress subscription opens a viewer.
 	viewer: Option<(Session, Path)>,
+	/// Counts this among its egress track's open subscriptions.
+	_track: Reading,
 }
 
 impl Drop for Subscription {
 	fn drop(&mut self) {
-		if let Some((session, path)) = &self.viewer {
-			session.viewer_close(path);
-		}
+		let side = match &self.viewer {
+			Some((session, path)) => {
+				session.viewer_close(path);
+				Side::Publisher
+			}
+			None => Side::Subscriber,
+		};
 		if let Some(counters) = &self.counters {
 			// Release pairs with the readout's Acquire load of `subscriptions_ended`.
-			self.side
-				.counters(counters)
+			side.counters(counters)
 				.subscriptions_ended
 				.fetch_add(1, Ordering::Release);
+		}
+	}
+}
+
+/// A guard counting one open subscription of an egress track, from [`Scope::subscribe`] or
+/// [`Scope::read_datagrams`].
+#[derive(Default)]
+#[must_use = "drop the guard to record the subscription as closed"]
+pub(crate) struct Reading(Option<Arc<Account>>);
+
+impl Reading {
+	/// Count one more open subscription of the track `account` carries, if it carries one.
+	fn open(account: Option<&Arc<Account>>) -> Self {
+		let account = account.filter(|account| account.track.is_some()).cloned();
+		if let Some(track) = account.as_ref().and_then(|account| account.track.as_ref()) {
+			track.subscriptions.fetch_add(1, Ordering::Relaxed);
+			track.subscribed.store(true, Ordering::Relaxed);
+		}
+		Self(account)
+	}
+}
+
+impl Drop for Reading {
+	fn drop(&mut self) {
+		if let Some(track) = self.0.as_ref().and_then(|account| account.track.as_ref()) {
+			track.subscriptions.fetch_sub(1, Ordering::Relaxed);
 		}
 	}
 }
