@@ -104,7 +104,13 @@ impl Export {
 		let Some(slot) = self.reserve()? else {
 			return Ok(None);
 		};
-		let submission = self.blit.submit(&self.device, &self.queue, texture, &slot.view);
+		let submission = match self.blit.submit(&self.device, &self.queue, texture, &slot.view) {
+			Ok(submission) => submission,
+			Err(error) => {
+				self.pool.lock().unwrap().free.push(slot);
+				return Err(error);
+			}
+		};
 		Ok(Some(Copy {
 			slot: Some(slot),
 			submission,
@@ -195,11 +201,14 @@ impl Export {
 			dimension: wgpu::TextureDimension::D2,
 			format: FORMAT,
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		};
 		// SAFETY: the resource is a 2D, single-level, single-sample BGRA8 texture
 		// of this extent on wgpu's own device, allowed as a render target, and in
-		// the common state wgpu takes an uninitialized texture to be in.
+		// the common state wgpu takes an uninitialized texture to be in. wgpu cannot lazily clear a texture it did
+		// not create, so it is marked cleared: every copy writes the whole of it
+		// before anything reads it.
 		let texture = unsafe {
 			let hal = wgpu::hal::dx12::Device::texture_from_raw(
 				resource,
@@ -213,6 +222,7 @@ impl Export {
 				hal,
 				&descriptor,
 				wgpu::TextureUses::UNINITIALIZED,
+				true,
 			)
 		};
 		Ok(Slot {

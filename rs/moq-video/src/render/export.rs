@@ -32,7 +32,7 @@
 
 use moq_net::Timestamp;
 
-use super::readback::{self, Readback, extent, finish};
+use super::readback::{self, Readback, extent, finish, submit};
 use crate::{Error, Frame, Size, Surface};
 
 #[cfg(target_os = "windows")]
@@ -348,6 +348,7 @@ pub(super) fn texture(device: &wgpu::Device, queue: &wgpu::Queue, size: Size, rg
 		dimension: wgpu::TextureDimension::D2,
 		format: wgpu::TextureFormat::Rgba8Unorm,
 		usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+		texture_binding_view_dimension: None,
 		view_formats: &[],
 	});
 	let pixels: Vec<u8> = rgba.repeat((size.width * size.height) as usize);
@@ -441,7 +442,7 @@ impl Blit {
 		queue: &wgpu::Queue,
 		source: &wgpu::Texture,
 		target: &wgpu::TextureView,
-	) -> wgpu::SubmissionIndex {
+	) -> Result<wgpu::SubmissionIndex, Error> {
 		let view = source.create_view(&Default::default());
 		let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("moq-video export"),
@@ -475,7 +476,7 @@ impl Blit {
 			pass.set_bind_group(0, &bind, &[]);
 			pass.draw(0..3, 0..1);
 		}
-		queue.submit([encoder.finish()])
+		submit(queue, [encoder.finish()])
 	}
 }
 

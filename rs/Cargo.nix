@@ -1550,7 +1550,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "serde";
@@ -1656,7 +1656,7 @@ rec {
         dependencies = [
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "serde";
@@ -3346,7 +3346,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "shlex";
@@ -3385,9 +3385,9 @@ rec {
       };
       "bit-set" = rec {
         crateName = "bit-set";
-        version = "0.10.0";
+        version = "0.11.1";
         edition = "2021";
-        sha256 = "0z8ag0syljqc5i3px4dv4j6jd19xh995pg4yvc4hy1n3dj92zv09";
+        sha256 = "0739d91jr6k2rbmbcsh26sx6srd40rcl7wkv9yj597r2wia77n2n";
         libName = "bit_set";
         authors = [
           "Alexis Beingessner <a.beingessner@gmail.com>"
@@ -3395,7 +3395,7 @@ rec {
         dependencies = [
           {
             name = "bit-vec";
-            packageId = "bit-vec";
+            packageId = "bit-vec 0.10.2";
             usesDefaultFeatures = false;
           }
         ];
@@ -3404,28 +3404,39 @@ rec {
             "dep:borsh"
             "bit-vec/borsh"
           ];
-          "borsh_std" = [ "borsh/std" ];
           "default" = [ "std" ];
           "miniserde" = [
             "dep:miniserde"
             "bit-vec/miniserde"
           ];
-          "nanoserde" = [
-            "dep:nanoserde"
-            "bit-vec/nanoserde"
-          ];
           "serde" = [
             "dep:serde"
             "bit-vec/serde"
           ];
-          "serde_std" = [
-            "std"
-            "serde/std"
-          ];
           "std" = [ "bit-vec/std" ];
         };
       };
-      "bit-vec" = rec {
+      "bit-vec 0.10.2" = rec {
+        crateName = "bit-vec";
+        version = "0.10.2";
+        edition = "2021";
+        sha256 = "1842f2ls7gd8lg12y9af6lswp3w716rxcp549kbi3r1bwzqkll3j";
+        libName = "bit_vec";
+        authors = [
+          "Alexis Beingessner <a.beingessner@gmail.com>"
+        ];
+        features = {
+          "borsh" = [ "dep:borsh" ];
+          "default" = [ "std" ];
+          "miniserde" = [ "dep:miniserde" ];
+          "serde" = [ "dep:serde" ];
+          "std" = [
+            "serde?/std"
+            "borsh?/std"
+          ];
+        };
+      };
+      "bit-vec 0.9.1" = rec {
         crateName = "bit-vec";
         version = "0.9.1";
         edition = "2021";
@@ -4405,9 +4416,9 @@ rec {
       };
       "cc" = rec {
         crateName = "cc";
-        version = "1.12.0";
+        version = "1.13.0";
         edition = "2021";
-        sha256 = "0rldgzb9pvp7gl1kvjm7cc8716qpr51dk7lswixlcb8bk3r5rr4m";
+        sha256 = "0kizvkpv2p1pcafxycf7p0lxgvjgbgyzlglghjg0vzg8k8lybd2k";
         dependencies = [
           {
             name = "find-msvc-tools";
@@ -10857,9 +10868,9 @@ rec {
       };
       "glow" = rec {
         crateName = "glow";
-        version = "0.17.0";
+        version = "0.18.0";
         edition = "2021";
-        sha256 = "1dddw6wh5lm4apn1w6ikgh92w00n33pgwy6gndmwqr1k90f8w0r9";
+        sha256 = "11hk5m3sir58y17wj8dmjhak7apqyms4dc0g6z1ia1rbpaq1hci6";
         authors = [
           "Joshua Groves <josh@joshgroves.com>"
           "Dzmitry Malyshau <kvarkus@gmail.com>"
@@ -10868,23 +10879,53 @@ rec {
           {
             name = "js-sys";
             packageId = "js-sys";
-            target = { target, features }: ("wasm32" == target."arch" or null);
+            target =
+              { target, features }:
+              (("wasm64" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+          }
+          {
+            name = "js-sys";
+            packageId = "js-sys";
+            target =
+              { target, features }:
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "slotmap";
             packageId = "slotmap";
-            target = { target, features }: ("wasm32" == target."arch" or null);
+            target =
+              { target, features }:
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wasm-bindgen";
             packageId = "wasm-bindgen";
-            target = { target, features }: ("wasm32" == target."arch" or null);
+            target =
+              { target, features }:
+              (("wasm64" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+          }
+          {
+            name = "wasm-bindgen";
+            packageId = "wasm-bindgen";
+            target =
+              { target, features }:
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "web-sys";
             packageId = "web-sys";
             rename = "web_sys";
-            target = { target, features }: ("wasm32" == target."arch" or null);
+            target =
+              { target, features }:
+              (("wasm64" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+          }
+          {
+            name = "web-sys";
+            packageId = "web-sys";
+            rename = "web_sys";
+            target =
+              { target, features }:
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
             features = [
               "Document"
               "Element"
@@ -16059,7 +16100,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "rustls";
@@ -17084,6 +17125,43 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
+      "macro_rules_attribute" = rec {
+        crateName = "macro_rules_attribute";
+        version = "0.2.3";
+        edition = "2018";
+        sha256 = "0g7dilhaav938fxgfi4fwp4bvpx2616k023680w5fyccc1nqzbmk";
+        authors = [
+          "Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "macro_rules_attribute-proc_macro";
+            packageId = "macro_rules_attribute-proc_macro";
+          }
+          {
+            name = "pastey";
+            packageId = "pastey";
+          }
+        ];
+        features = {
+          "verbose-expansions" = [ "macro_rules_attribute-proc_macro/verbose-expansions" ];
+        };
+        resolvedDefaultFeatures = [ "default" ];
+      };
+      "macro_rules_attribute-proc_macro" = rec {
+        crateName = "macro_rules_attribute-proc_macro";
+        version = "0.2.3";
+        edition = "2018";
+        sha256 = "0g5dfcskgss2w089qkh57952d1blm0zpvx2bl8q7km8jhb2s817w";
+        procMacro = true;
+        libName = "macro_rules_attribute_proc_macro";
+        libPath = "mod.rs";
+        authors = [
+          "Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>"
+        ];
+        features = {
+        };
+      };
       "matchers" = rec {
         crateName = "matchers";
         version = "0.2.0";
@@ -17201,9 +17279,9 @@ rec {
       };
       "mdns-sd" = rec {
         crateName = "mdns-sd";
-        version = "0.22.0";
+        version = "0.22.1";
         edition = "2018";
-        sha256 = "0k3n82k7zmrrbjbwk2y4q6l8wjp5w5wmygiccklvafwsb35pxbws";
+        sha256 = "1l83cchlbvlydn5ikj1i6rkym892zc9mh39p06c5bh7c0pzvr3yf";
         libName = "mdns_sd";
         authors = [
           "Han Xu <keepsimple@gmail.com>"
@@ -19861,7 +19939,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "scuffle-av1";
@@ -21254,7 +21332,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "rustls";
@@ -21730,7 +21808,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -22232,7 +22310,7 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows 0.62.2";
+            packageId = "windows 0.101.0";
             target = { target, features }: ("windows" == target."os" or null);
             features = [
               "Foundation"
@@ -22648,12 +22726,9 @@ rec {
       };
       "naga" = rec {
         crateName = "naga";
-        version = "30.0.2";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "0qyig8h0n0bifw8jyj7zdqcpwa2xl9kdmxix2kfzzh16pxid63gx";
-        authors = [
-          "gfx-rs developers"
-        ];
+        sha256 = "027mnwkhy6wiy5k3r21xqay19l0v6nny37829wfr0l6dlqb9mfhp";
         dependencies = [
           {
             name = "arrayvec";
@@ -22814,14 +22889,20 @@ rec {
       };
       "naga-types" = rec {
         crateName = "naga-types";
-        version = "30.0.2";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "0v8w4cg5wgy5d74rxywhsb0pqyb9k0d12r9mifqwywxnzrq42iql";
+        sha256 = "1hqcm2pwvq6n430xjfrchmzax99n66b1w6mdl244m7hav4lcha14";
         libName = "naga_types";
-        authors = [
-          "gfx-rs developers"
-        ];
         dependencies = [
+          {
+            name = "bytemuck";
+            packageId = "bytemuck";
+            features = [
+              "extern_crate_alloc"
+              "min_const_generics"
+              "derive"
+            ];
+          }
           {
             name = "hashbrown";
             packageId = "hashbrown 0.17.2";
@@ -22839,11 +22920,6 @@ rec {
           {
             name = "rustc-hash";
             packageId = "rustc-hash 1.1.0";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
             usesDefaultFeatures = false;
           }
         ];
@@ -41752,9 +41828,9 @@ rec {
       };
       "rcgen" = rec {
         crateName = "rcgen";
-        version = "0.14.10";
+        version = "0.14.12";
         edition = "2021";
-        sha256 = "1n4aig4zp79qidnxhsfm9rhq4jv9f5zgwa3airc19q8dgmdf0x47";
+        sha256 = "0kkjivdbygj54jj5h79q3nfq3v0k5ar2z9lqyx19paaglb148g2q";
         dependencies = [
           {
             name = "pem";
@@ -44166,11 +44242,11 @@ rec {
           "default" = [ "std" ];
         };
       };
-      "rustc-hash 2.1.3" = rec {
+      "rustc-hash 2.1.4" = rec {
         crateName = "rustc-hash";
-        version = "2.1.3";
+        version = "2.1.4";
         edition = "2021";
-        sha256 = "0bbla578m87qmf3yr55q49l97gxn7z0ha1dwqlnvwwc58ad7y7kb";
+        sha256 = "0dlkln5c9gdqciq2m6201gh5wl0x66yviv700ykldralapghshna";
         libName = "rustc_hash";
         authors = [
           "The Rust Project Developers"
@@ -46298,7 +46374,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "slab";
@@ -55987,12 +56063,9 @@ rec {
       };
       "wgpu" = rec {
         crateName = "wgpu";
-        version = "30.0.2";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "03l12dlddhb6ykf87pvhdj4bq8f66iswhrhsj83n43i5akbc6vql";
-        authors = [
-          "gfx-rs developers"
-        ];
+        sha256 = "1kxlm7vrmzzwi691sd7n1nighyn01mrnz44slvjhzhr1jhrdfyii";
         dependencies = [
           {
             name = "arrayvec";
@@ -56016,6 +56089,11 @@ rec {
             packageId = "cfg-if";
           }
           {
+            name = "concurrent-queue";
+            packageId = "concurrent-queue";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "document-features";
             packageId = "document-features";
           }
@@ -56035,7 +56113,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "log";
@@ -56046,16 +56124,6 @@ rec {
             packageId = "naga";
             optional = true;
             features = [ "termcolor" ];
-          }
-          {
-            name = "parking_lot";
-            packageId = "parking_lot";
-            optional = true;
-          }
-          {
-            name = "portable-atomic";
-            packageId = "portable-atomic";
-            target = { target, features }: (!("64" == target."has_atomic" or null));
           }
           {
             name = "profiling";
@@ -56074,12 +56142,12 @@ rec {
             optional = true;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "smallvec";
             packageId = "smallvec";
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
           }
           {
             name = "smallvec";
@@ -56097,7 +56165,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wasm-bindgen-futures";
@@ -56106,7 +56174,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "web-sys";
@@ -56115,7 +56183,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
             features = [
               "HtmlCanvasElement"
               "OffscreenCanvas"
@@ -56125,19 +56193,14 @@ rec {
             name = "wgpu-core";
             packageId = "wgpu-core";
             optional = true;
-          }
-          {
-            name = "wgpu-core";
-            packageId = "wgpu-core";
-            optional = true;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wgpu-core";
             packageId = "wgpu-core";
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
             features = [
               "renderdoc"
               "wgsl"
@@ -56155,17 +56218,26 @@ rec {
             optional = true;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+            features = [ "portable-atomic" ];
           }
           {
             name = "wgpu-hal";
             packageId = "wgpu-hal";
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            features = [ "portable-atomic" ];
           }
           {
             name = "wgpu-hal";
             packageId = "wgpu-hal";
             target = { target, features }: ("emscripten" == target."os" or null);
+            features = [ "portable-atomic" ];
+          }
+          {
+            name = "wgpu-sync";
+            packageId = "wgpu-sync";
+            usesDefaultFeatures = false;
+            features = [ "portable-atomic" ];
           }
           {
             name = "wgpu-types";
@@ -56194,7 +56266,6 @@ rec {
           "counters" = [ "wgpu-core?/counters" ];
           "default" = [
             "std"
-            "parking_lot"
             "dx12"
             "metal"
             "gles"
@@ -56221,7 +56292,6 @@ rec {
             "dep:wgpu-hal"
             "dep:smallvec"
           ];
-          "parking_lot" = [ "dep:parking_lot" ];
           "serde" = [
             "wgpu-core?/serde"
             "wgpu-types/serde"
@@ -56232,7 +56302,9 @@ rec {
           ];
           "static-dxc" = [ "wgpu-core?/static-dxc" ];
           "std" = [
+            "concurrent-queue/std"
             "raw-window-handle/std"
+            "wgpu-sync/std"
             "wgpu-types/std"
             "wgpu-core?/std"
             "js-sys?/std"
@@ -56284,7 +56356,6 @@ rec {
           "dx12"
           "gles"
           "metal"
-          "parking_lot"
           "std"
           "vulkan"
           "web"
@@ -56294,13 +56365,10 @@ rec {
       };
       "wgpu-core" = rec {
         crateName = "wgpu-core";
-        version = "30.0.1";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "050z285mdj2qxbj5gmsbac9ng6ff7ipxbzf20fi0l9xnx7y1ih0l";
+        sha256 = "09r80xakbr2p3kmrvr0aqv64m8pna6jsl6s7r512gri23szdkdkd";
         libName = "wgpu_core";
-        authors = [
-          "gfx-rs developers"
-        ];
         dependencies = [
           {
             name = "arrayvec";
@@ -56314,7 +56382,7 @@ rec {
           }
           {
             name = "bit-vec";
-            packageId = "bit-vec";
+            packageId = "bit-vec 0.10.2";
             usesDefaultFeatures = false;
           }
           {
@@ -56360,20 +56428,9 @@ rec {
             packageId = "naga-types";
           }
           {
-            name = "once_cell";
-            packageId = "once_cell";
+            name = "num-traits";
+            packageId = "num-traits";
             usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "parking_lot";
-            packageId = "parking_lot";
-          }
-          {
-            name = "portable-atomic";
-            packageId = "portable-atomic";
-            optional = true;
-            target = { target, features }: (!("64" == target."has_atomic" or null));
           }
           {
             name = "profiling";
@@ -56388,6 +56445,11 @@ rec {
           {
             name = "rustc-hash";
             packageId = "rustc-hash 1.1.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "scopeguard";
+            packageId = "scopeguard";
             usesDefaultFeatures = false;
           }
           {
@@ -56412,17 +56474,23 @@ rec {
             target = { target, features }: ("emscripten" == target."os" or null);
           }
           {
-            name = "wgpu-core-deps-windows-linux-android";
-            packageId = "wgpu-core-deps-windows-linux-android";
+            name = "wgpu-core-deps-linux-android-bsd";
+            packageId = "wgpu-core-deps-linux-android-bsd";
             optional = true;
             target =
               { target, features }:
               (
-                (target."windows" or false)
-                || ("linux" == target."os" or null)
+                ("linux" == target."os" or null)
                 || ("android" == target."os" or null)
                 || ("freebsd" == target."os" or null)
+                || ("netbsd" == target."os" or null)
               );
+          }
+          {
+            name = "wgpu-core-deps-windows";
+            packageId = "wgpu-core-deps-windows";
+            optional = true;
+            target = { target, features }: (target."windows" or false);
           }
           {
             name = "wgpu-hal";
@@ -56431,6 +56499,11 @@ rec {
           {
             name = "wgpu-naga-bridge";
             packageId = "wgpu-naga-bridge";
+          }
+          {
+            name = "wgpu-sync";
+            packageId = "wgpu-sync";
+            usesDefaultFeatures = false;
           }
           {
             name = "wgpu-types";
@@ -56448,11 +56521,15 @@ rec {
           "angle" = [ "wgpu-core-deps-apple/angle" ];
           "counters" = [ "wgpu-types/counters" ];
           "default" = [ "std" ];
-          "drm" = [ "wgpu-core-deps-windows-linux-android/drm" ];
-          "dx12" = [ "wgpu-core-deps-windows-linux-android/dx12" ];
+          "drm" = [
+            "wgpu-core-deps-windows/drm"
+            "wgpu-core-deps-linux-android-bsd/drm"
+          ];
+          "dx12" = [ "wgpu-core-deps-windows/dx12" ];
           "fragile-send-sync-non-atomic-wasm" = [ "wgpu-hal/fragile-send-sync-non-atomic-wasm" ];
           "gles" = [
-            "wgpu-core-deps-windows-linux-android/gles"
+            "wgpu-core-deps-linux-android-bsd/gles"
+            "wgpu-core-deps-windows/gles"
             "wgpu-core-deps-emscripten/gles"
           ];
           "glsl" = [ "naga/glsl-in" ];
@@ -56464,13 +56541,17 @@ rec {
             "serde/serde_derive"
           ];
           "portable-atomic" = [
-            "dep:portable-atomic"
+            "wgpu-sync/portable-atomic"
             "wgpu-hal/portable-atomic"
           ];
-          "renderdoc" = [ "wgpu-core-deps-windows-linux-android/renderdoc" ];
+          "renderdoc" = [
+            "wgpu-core-deps-linux-android-bsd/renderdoc"
+            "wgpu-core-deps-windows/renderdoc"
+          ];
           "replay" = [
             "serde"
             "naga/deserialize"
+            "std"
           ];
           "serde" = [
             "dep:serde"
@@ -56482,6 +56563,7 @@ rec {
           ];
           "spirv" = [ "naga/spv-in" ];
           "static-dxc" = [ "wgpu-hal/static-dxc" ];
+          "std" = [ "wgpu-sync/std" ];
           "strict_asserts" = [ "wgpu-types/strict_asserts" ];
           "trace" = [
             "serde"
@@ -56490,7 +56572,10 @@ rec {
             "naga/serialize"
             "wgpu-types/trace"
           ];
-          "vulkan" = [ "wgpu-core-deps-windows-linux-android/vulkan" ];
+          "vulkan" = [
+            "wgpu-core-deps-linux-android-bsd/vulkan"
+            "wgpu-core-deps-windows/vulkan"
+          ];
           "vulkan-portability" = [ "wgpu-core-deps-apple/vulkan-portability" ];
           "webgl" = [
             "wgpu-core-deps-wasm/webgl"
@@ -56498,8 +56583,9 @@ rec {
           ];
           "wgpu-core-deps-apple" = [ "dep:wgpu-core-deps-apple" ];
           "wgpu-core-deps-emscripten" = [ "dep:wgpu-core-deps-emscripten" ];
+          "wgpu-core-deps-linux-android-bsd" = [ "dep:wgpu-core-deps-linux-android-bsd" ];
           "wgpu-core-deps-wasm" = [ "dep:wgpu-core-deps-wasm" ];
-          "wgpu-core-deps-windows-linux-android" = [ "dep:wgpu-core-deps-windows-linux-android" ];
+          "wgpu-core-deps-windows" = [ "dep:wgpu-core-deps-windows" ];
           "wgsl" = [ "naga/wgsl-in" ];
         };
         resolvedDefaultFeatures = [
@@ -56513,19 +56599,17 @@ rec {
           "vulkan"
           "wgpu-core-deps-apple"
           "wgpu-core-deps-emscripten"
-          "wgpu-core-deps-windows-linux-android"
+          "wgpu-core-deps-linux-android-bsd"
+          "wgpu-core-deps-windows"
           "wgsl"
         ];
       };
       "wgpu-core-deps-apple" = rec {
         crateName = "wgpu-core-deps-apple";
-        version = "30.0.1";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "0s3brp68wfhaa3rrv181zvkd88gyi4xw7hpcn409vls0k8qks7q6";
+        sha256 = "0n2v7zx7sqnxs6w1vflz3ljdrq0haadmmlpqlhayan8r9q19xqx7";
         libName = "wgpu_core_deps_apple";
-        authors = [
-          "gfx-rs developers"
-        ];
         dependencies = [
           {
             name = "wgpu-hal";
@@ -56548,13 +56632,10 @@ rec {
       };
       "wgpu-core-deps-emscripten" = rec {
         crateName = "wgpu-core-deps-emscripten";
-        version = "30.0.1";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "11hb3wdljc4fnh88yz44x4mgq21zdb51hpyk5n84llmz9b7qd2yr";
+        sha256 = "1vld5ybrg8v5s8y9jq3wnkm8zgbiyhyzf96m1skp7276gnxakhnv";
         libName = "wgpu_core_deps_emscripten";
-        authors = [
-          "gfx-rs developers"
-        ];
         dependencies = [
           {
             name = "wgpu-hal";
@@ -56567,15 +56648,12 @@ rec {
         };
         resolvedDefaultFeatures = [ "gles" ];
       };
-      "wgpu-core-deps-windows-linux-android" = rec {
-        crateName = "wgpu-core-deps-windows-linux-android";
-        version = "30.0.1";
+      "wgpu-core-deps-linux-android-bsd" = rec {
+        crateName = "wgpu-core-deps-linux-android-bsd";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "0kq0nrzik2kqv70kyzl3y70b5akc1ps73fz4kk5q3n7nsmgid1km";
-        libName = "wgpu_core_deps_windows_linux_android";
-        authors = [
-          "gfx-rs developers"
-        ];
+        sha256 = "02sj1j25km7vsj8v6p9f55sa96bfwm8ygq4zy2y72rn2ffsg2y36";
+        libName = "wgpu_core_deps_linux_android_bsd";
         dependencies = [
           {
             name = "wgpu-hal";
@@ -56583,12 +56661,36 @@ rec {
             target =
               { target, features }:
               (
-                (target."windows" or false)
-                || ("linux" == target."os" or null)
+                ("linux" == target."os" or null)
                 || ("android" == target."os" or null)
                 || ("freebsd" == target."os" or null)
                 || ("netbsd" == target."os" or null)
               );
+          }
+        ];
+        features = {
+          "drm" = [ "wgpu-hal/drm" ];
+          "gles" = [ "wgpu-hal/gles" ];
+          "renderdoc" = [ "wgpu-hal/renderdoc" ];
+          "vulkan" = [ "wgpu-hal/vulkan" ];
+        };
+        resolvedDefaultFeatures = [
+          "gles"
+          "renderdoc"
+          "vulkan"
+        ];
+      };
+      "wgpu-core-deps-windows" = rec {
+        crateName = "wgpu-core-deps-windows";
+        version = "31.0.1";
+        edition = "2021";
+        sha256 = "1jd0nw1wwnwsxy7d597i77kmhdwgp10sjjgq0bg5znmna8avykz7";
+        libName = "wgpu_core_deps_windows";
+        dependencies = [
+          {
+            name = "wgpu-hal";
+            packageId = "wgpu-hal";
+            target = { target, features }: (target."windows" or false);
           }
         ];
         features = {
@@ -56607,13 +56709,10 @@ rec {
       };
       "wgpu-hal" = rec {
         crateName = "wgpu-hal";
-        version = "30.0.1";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "0n1gspk030pdnl9my57yzqcf8b9k5rws12v26z12ny8sarcgpdxn";
+        sha256 = "1nz2alvqlm57xqimppaa7l0nkl00ll7727qfcxdbifsp2ls5mflp";
         libName = "wgpu_hal";
-        authors = [
-          "gfx-rs developers"
-        ];
         dependencies = [
           {
             name = "android_system_properties";
@@ -56631,7 +56730,7 @@ rec {
             name = "ash";
             packageId = "ash";
             optional = true;
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
           }
           {
             name = "bit-set";
@@ -56690,7 +56789,7 @@ rec {
             packageId = "gpu-allocator";
             optional = true;
             usesDefaultFeatures = false;
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
             features = [ "hashbrown" ];
           }
           {
@@ -56708,13 +56807,13 @@ rec {
             optional = true;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "khronos-egl";
             packageId = "khronos-egl";
             optional = true;
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
             features = [ "dynamic" ];
           }
           {
@@ -56738,7 +56837,7 @@ rec {
             name = "libloading";
             packageId = "libloading 0.8.9";
             optional = true;
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
           }
           {
             name = "libloading";
@@ -56824,6 +56923,7 @@ rec {
               "MTLCommandBuffer"
               "MTLCommandEncoder"
               "MTLCommandQueue"
+              "MTLArgumentEncoder"
               "MTLComputeCommandEncoder"
               "MTLComputePass"
               "MTLComputePipeline"
@@ -56832,6 +56932,8 @@ rec {
               "MTLDevice"
               "MTLDrawable"
               "MTLEvent"
+              "MTLIndirectCommandBuffer"
+              "MTLIndirectCommandEncoder"
               "MTLLibrary"
               "MTLPipeline"
               "MTLPixelFormat"
@@ -56848,6 +56950,7 @@ rec {
               "MTLAccelerationStructureTypes"
               "MTLAccelerationStructureCommandEncoder"
               "MTLResidencySet"
+              "MTLLogState"
             ];
           }
           {
@@ -56866,37 +56969,10 @@ rec {
             ];
           }
           {
-            name = "once_cell";
-            packageId = "once_cell";
-            optional = true;
-            usesDefaultFeatures = false;
-            target = { target, features }: (target."windows" or false);
-          }
-          {
             name = "ordered-float";
             packageId = "ordered-float";
             optional = true;
             usesDefaultFeatures = false;
-          }
-          {
-            name = "parking_lot";
-            packageId = "parking_lot";
-            optional = true;
-          }
-          {
-            name = "portable-atomic";
-            packageId = "portable-atomic";
-            optional = true;
-            target =
-              { target, features }:
-              ((!("64" == target."has_atomic" or null)) || (!("ptr" == target."has_atomic" or null)));
-          }
-          {
-            name = "portable-atomic-util";
-            packageId = "portable-atomic-util";
-            optional = true;
-            target = { target, features }: (!("ptr" == target."has_atomic" or null));
-            features = [ "alloc" ];
           }
           {
             name = "profiling";
@@ -56925,13 +57001,19 @@ rec {
             name = "renderdoc-sys";
             packageId = "renderdoc-sys";
             optional = true;
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+          }
+          {
+            name = "scopeguard";
+            packageId = "scopeguard";
+            optional = true;
+            usesDefaultFeatures = false;
           }
           {
             name = "smallvec";
             packageId = "smallvec";
             optional = true;
-            target = { target, features }: (!("wasm32" == target."arch" or null));
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
             features = [ "union" ];
           }
           {
@@ -56950,7 +57032,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wayland-sys";
@@ -56970,7 +57052,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
             features = [
               "default"
               "Window"
@@ -56983,6 +57065,11 @@ rec {
           {
             name = "wgpu-naga-bridge";
             packageId = "wgpu-naga-bridge";
+          }
+          {
+            name = "wgpu-sync";
+            packageId = "wgpu-sync";
+            usesDefaultFeatures = false;
           }
           {
             name = "wgpu-types";
@@ -57035,15 +57122,13 @@ rec {
             "dep:bytemuck"
             "dep:gpu-allocator"
             "dep:libloading"
-            "dep:once_cell"
             "dep:ordered-float"
-            "dep:parking_lot"
             "dep:profiling"
             "dep:range-alloc"
             "dep:windows-core"
             "gpu-allocator/d3d12"
             "naga/hlsl-out"
-            "once_cell/std"
+            "wgpu-sync/std"
             "windows/Win32_Devices_DeviceAndDriverInstallation"
             "windows/Win32_Devices_Display"
             "windows/Win32_Graphics_Direct3D_Dxc"
@@ -57071,13 +57156,13 @@ rec {
             "dep:libloading"
             "dep:ndk-sys"
             "dep:objc2"
-            "dep:parking_lot"
             "dep:profiling"
             "dep:wasm-bindgen"
             "dep:wayland-sys"
             "dep:web-sys"
             "dep:windows-result"
             "naga/glsl-out"
+            "wgpu-sync/std"
             "wgpu-types/web"
             "windows-result/std"
             "windows/Win32_Graphics_Gdi"
@@ -57087,6 +57172,7 @@ rec {
           ];
           "metal" = [
             "naga/msl-out"
+            "wgpu-sync/std"
             "dep:arrayvec"
             "dep:block2"
             "dep:bytemuck"
@@ -57097,23 +57183,20 @@ rec {
             "dep:objc2-foundation"
             "dep:objc2-metal"
             "dep:objc2-quartz-core"
-            "dep:parking_lot"
             "dep:profiling"
             "dep:smallvec"
             "dep:raw-window-metal"
           ];
-          "portable-atomic" = [
-            "dep:portable-atomic"
-            "dep:portable-atomic-util"
-          ];
+          "portable-atomic" = [ "wgpu-sync/portable-atomic" ];
           "renderdoc" = [
             "dep:libloading"
             "dep:renderdoc-sys"
           ];
           "static-dxc" = [ "dep:mach-dxcompiler-rs" ];
-          "validation_canary" = [ "dep:parking_lot" ];
+          "validation_canary" = [ "wgpu-sync/std" ];
           "vulkan" = [
             "naga/spv-out"
+            "wgpu-sync/std"
             "dep:android_system_properties"
             "dep:arrayvec"
             "dep:ash"
@@ -57121,11 +57204,12 @@ rec {
             "dep:libc"
             "dep:libloading"
             "dep:ordered-float"
-            "dep:parking_lot"
             "dep:profiling"
             "dep:raw-window-metal"
+            "dep:scopeguard"
             "dep:smallvec"
             "dep:windows"
+            "dep:windows-core"
             "gpu-allocator/vulkan"
             "windows/Win32"
             "windows/Win32_Devices_Display"
@@ -57133,6 +57217,12 @@ rec {
             "windows/Win32_Graphics_Dxgi"
             "windows/Win32_Graphics_Dxgi_Common"
             "windows/Win32_Graphics_Gdi"
+            "windows/Win32_Graphics_Direct3D"
+            "windows/Win32_Graphics_Direct3D12"
+            "windows/Win32_Graphics_DirectComposition"
+            "windows/Win32_Security"
+            "windows/Win32_System_Threading"
+            "windows/Win32_UI_WindowsAndMessaging"
           ];
         };
         resolvedDefaultFeatures = [
@@ -57146,13 +57236,10 @@ rec {
       };
       "wgpu-naga-bridge" = rec {
         crateName = "wgpu-naga-bridge";
-        version = "30.0.1";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "10f0ap8d4sg2is02li66crjkz0la8d0mhnlwzlmsddvv25rjxxnj";
+        sha256 = "0a8jj2ivvldj1laksyzsvbamyjs2ymk9g0bmw38h6kqsfi867w64";
         libName = "wgpu_naga_bridge";
-        authors = [
-          "gfx-rs developers"
-        ];
         dependencies = [
           {
             name = "naga";
@@ -57166,15 +57253,80 @@ rec {
         ];
 
       };
+      "wgpu-sync" = rec {
+        crateName = "wgpu-sync";
+        version = "31.0.1";
+        edition = "2021";
+        sha256 = "1a0by9kw1gdnl12i0f7dmg8wjcmyfazkw0npj1k5q2im515v6s9x";
+        libName = "wgpu_sync";
+        dependencies = [
+          {
+            name = "cfg-if";
+            packageId = "cfg-if";
+          }
+          {
+            name = "lock_api";
+            packageId = "lock_api";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "once_cell";
+            packageId = "once_cell";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "race"
+            ];
+          }
+          {
+            name = "parking_lot";
+            packageId = "parking_lot";
+            optional = true;
+          }
+          {
+            name = "portable-atomic";
+            packageId = "portable-atomic";
+            optional = true;
+            target =
+              { target, features }:
+              (
+                (!("ptr" == target."has_atomic" or null))
+                || (!("64" == target."has_atomic" or null))
+                || (!("32" == target."has_atomic" or null))
+                || (!("16" == target."has_atomic" or null))
+                || (!("8" == target."has_atomic" or null))
+              );
+          }
+          {
+            name = "portable-atomic-util";
+            packageId = "portable-atomic-util";
+            optional = true;
+            target = { target, features }: (!("ptr" == target."has_atomic" or null));
+            features = [ "alloc" ];
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "portable-atomic" = [
+            "dep:portable-atomic"
+            "dep:portable-atomic-util"
+          ];
+          "std" = [
+            "dep:parking_lot"
+            "once_cell/std"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "portable-atomic"
+          "std"
+        ];
+      };
       "wgpu-types" = rec {
         crateName = "wgpu-types";
-        version = "30.0.1";
+        version = "31.0.1";
         edition = "2021";
-        sha256 = "11lj4r0178s6b808vxyxxdf8ys24kl2qnl56g31b9gfvzgqxdnlr";
+        sha256 = "0y2q2mxsagqdidj3qlkcpafjk05x03kld4v61b7h9gyzi5hfnqh8";
         libName = "wgpu_types";
-        authors = [
-          "gfx-rs developers"
-        ];
         dependencies = [
           {
             name = "bitflags";
@@ -57194,11 +57346,15 @@ rec {
             packageId = "js-sys";
             optional = true;
             usesDefaultFeatures = false;
-            target = { target, features }: ("wasm32" == target."arch" or null);
+            target = { target, features }: (builtins.elem "wasm" target."family");
           }
           {
             name = "log";
             packageId = "log";
+          }
+          {
+            name = "macro_rules_attribute";
+            packageId = "macro_rules_attribute";
           }
           {
             name = "naga-types";
@@ -57218,7 +57374,7 @@ rec {
             packageId = "web-sys";
             optional = true;
             usesDefaultFeatures = false;
-            target = { target, features }: ("wasm32" == target."arch" or null);
+            target = { target, features }: (builtins.elem "wasm" target."family");
             features = [
               "ImageBitmap"
               "ImageData"
@@ -58114,8 +58270,26 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "Foundation"
+          "Foundation_Metadata"
+          "Graphics"
+          "Graphics_Capture"
+          "Graphics_DirectX"
+          "Graphics_DirectX_Direct3D11"
+          "Security"
+          "Security_Authorization"
+          "Security_Authorization_AppCapabilityAccess"
           "Win32"
           "Win32_Foundation"
+          "Win32_Graphics"
+          "Win32_Graphics_Direct3D"
+          "Win32_Graphics_Direct3D10"
+          "Win32_Graphics_Direct3D11"
+          "Win32_Graphics_Direct3D12"
+          "Win32_Graphics_Dwm"
+          "Win32_Graphics_Dxgi"
+          "Win32_Graphics_Dxgi_Common"
+          "Win32_Graphics_Gdi"
           "Win32_Media"
           "Win32_Media_Audio"
           "Win32_Media_MediaFoundation"
@@ -58129,9 +58303,17 @@ rec {
           "Win32_System_Diagnostics"
           "Win32_System_Diagnostics_ToolHelp"
           "Win32_System_LibraryLoader"
+          "Win32_System_Ole"
           "Win32_System_Performance"
           "Win32_System_Threading"
           "Win32_System_Variant"
+          "Win32_System_WinRT"
+          "Win32_System_WinRT_Direct3D11"
+          "Win32_System_WinRT_Graphics"
+          "Win32_System_WinRT_Graphics_Capture"
+          "Win32_UI"
+          "Win32_UI_HiDpi"
+          "Win32_UI_WindowsAndMessaging"
           "default"
           "std"
         ];
@@ -58843,15 +59025,6 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
-          "Foundation"
-          "Foundation_Metadata"
-          "Graphics"
-          "Graphics_Capture"
-          "Graphics_DirectX"
-          "Graphics_DirectX_Direct3D11"
-          "Security"
-          "Security_Authorization"
-          "Security_Authorization_AppCapabilityAccess"
           "Wdk"
           "Wdk_System"
           "Wdk_System_SystemInformation"
@@ -58865,13 +59038,10 @@ rec {
           "Win32_Foundation"
           "Win32_Graphics"
           "Win32_Graphics_Direct3D"
-          "Win32_Graphics_Direct3D10"
-          "Win32_Graphics_Direct3D11"
           "Win32_Graphics_Direct3D12"
           "Win32_Graphics_Direct3D_Dxc"
           "Win32_Graphics_Direct3D_Fxc"
           "Win32_Graphics_DirectComposition"
-          "Win32_Graphics_Dwm"
           "Win32_Graphics_Dxgi"
           "Win32_Graphics_Dxgi_Common"
           "Win32_Graphics_Gdi"
@@ -58879,7 +59049,6 @@ rec {
           "Win32_Media"
           "Win32_Media_Audio"
           "Win32_Media_KernelStreaming"
-          "Win32_Media_MediaFoundation"
           "Win32_Media_Multimedia"
           "Win32_Security"
           "Win32_Security_Authorization"
@@ -58892,7 +59061,6 @@ rec {
           "Win32_System_Kernel"
           "Win32_System_LibraryLoader"
           "Win32_System_Memory"
-          "Win32_System_Ole"
           "Win32_System_Performance"
           "Win32_System_Power"
           "Win32_System_ProcessStatus"
@@ -58902,12 +59070,7 @@ rec {
           "Win32_System_SystemServices"
           "Win32_System_Threading"
           "Win32_System_Variant"
-          "Win32_System_WinRT"
-          "Win32_System_WinRT_Direct3D11"
-          "Win32_System_WinRT_Graphics"
-          "Win32_System_WinRT_Graphics_Capture"
           "Win32_UI"
-          "Win32_UI_HiDpi"
           "Win32_UI_Shell"
           "Win32_UI_Shell_PropertiesSystem"
           "Win32_UI_WindowsAndMessaging"
@@ -61999,7 +62162,6 @@ rec {
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
             features = [
               "glsl-out"
-              "hlsl-out"
               "spv-out"
               "wgsl-in"
             ];
@@ -62010,7 +62172,6 @@ rec {
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "glsl-out"
-              "hlsl-out"
               "spv-out"
               "wgsl-in"
             ];
@@ -62762,6 +62923,17 @@ rec {
             rename = "windows-26f2e2773eea2a46";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
+              "Foundation_Metadata"
+              "Graphics_Capture"
+              "Graphics_DirectX_Direct3D11"
+              "Security_Authorization_AppCapabilityAccess"
+              "Win32_Graphics_Direct3D"
+              "Win32_Graphics_Direct3D10"
+              "Win32_Graphics_Direct3D11"
+              "Win32_Graphics_Direct3D12"
+              "Win32_Graphics_Dwm"
+              "Win32_Graphics_Dxgi_Common"
+              "Win32_Graphics_Gdi"
               "Win32_Media_Audio"
               "Win32_Media_MediaFoundation"
               "Win32_Security"
@@ -62769,9 +62941,14 @@ rec {
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_ToolHelp"
               "Win32_System_LibraryLoader"
+              "Win32_System_Ole"
               "Win32_System_Performance"
               "Win32_System_Threading"
               "Win32_System_Variant"
+              "Win32_System_WinRT_Direct3D11"
+              "Win32_System_WinRT_Graphics_Capture"
+              "Win32_UI_HiDpi"
+              "Win32_UI_WindowsAndMessaging"
             ];
           }
           {
@@ -62780,29 +62957,21 @@ rec {
             rename = "windows-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
-              "Foundation_Metadata"
-              "Graphics_Capture"
-              "Graphics_DirectX_Direct3D11"
-              "Security_Authorization_AppCapabilityAccess"
               "Wdk_System_SystemInformation"
               "Wdk_System_SystemServices"
               "Wdk_System_Threading"
               "Win32_Devices_DeviceAndDriverInstallation"
               "Win32_Devices_Display"
               "Win32_Devices_Properties"
-              "Win32_Graphics_Direct3D10"
-              "Win32_Graphics_Direct3D11"
               "Win32_Graphics_Direct3D12"
               "Win32_Graphics_Direct3D_Dxc"
               "Win32_Graphics_Direct3D_Fxc"
               "Win32_Graphics_DirectComposition"
-              "Win32_Graphics_Dwm"
               "Win32_Graphics_Dxgi_Common"
               "Win32_Graphics_Gdi"
               "Win32_Graphics_OpenGL"
               "Win32_Media_Audio"
               "Win32_Media_KernelStreaming"
-              "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
               "Win32_System_Com_StructuredStorage"
@@ -62811,7 +62980,6 @@ rec {
               "Win32_System_Kernel"
               "Win32_System_LibraryLoader"
               "Win32_System_Memory"
-              "Win32_System_Ole"
               "Win32_System_Performance"
               "Win32_System_Power"
               "Win32_System_ProcessStatus"
@@ -62821,9 +62989,6 @@ rec {
               "Win32_System_SystemServices"
               "Win32_System_Threading"
               "Win32_System_Variant"
-              "Win32_System_WinRT_Direct3D11"
-              "Win32_System_WinRT_Graphics_Capture"
-              "Win32_UI_HiDpi"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
             ];
@@ -63520,7 +63685,6 @@ rec {
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
             features = [
               "glsl-out"
-              "hlsl-out"
               "spv-out"
               "wgsl-in"
             ];
@@ -63531,7 +63695,6 @@ rec {
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "glsl-out"
-              "hlsl-out"
               "spv-out"
               "wgsl-in"
             ];
@@ -64286,6 +64449,17 @@ rec {
             rename = "windows-26f2e2773eea2a46";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
+              "Foundation_Metadata"
+              "Graphics_Capture"
+              "Graphics_DirectX_Direct3D11"
+              "Security_Authorization_AppCapabilityAccess"
+              "Win32_Graphics_Direct3D"
+              "Win32_Graphics_Direct3D10"
+              "Win32_Graphics_Direct3D11"
+              "Win32_Graphics_Direct3D12"
+              "Win32_Graphics_Dwm"
+              "Win32_Graphics_Dxgi_Common"
+              "Win32_Graphics_Gdi"
               "Win32_Media_Audio"
               "Win32_Media_MediaFoundation"
               "Win32_Security"
@@ -64293,9 +64467,14 @@ rec {
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_ToolHelp"
               "Win32_System_LibraryLoader"
+              "Win32_System_Ole"
               "Win32_System_Performance"
               "Win32_System_Threading"
               "Win32_System_Variant"
+              "Win32_System_WinRT_Direct3D11"
+              "Win32_System_WinRT_Graphics_Capture"
+              "Win32_UI_HiDpi"
+              "Win32_UI_WindowsAndMessaging"
             ];
           }
           {
@@ -64304,29 +64483,21 @@ rec {
             rename = "windows-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
-              "Foundation_Metadata"
-              "Graphics_Capture"
-              "Graphics_DirectX_Direct3D11"
-              "Security_Authorization_AppCapabilityAccess"
               "Wdk_System_SystemInformation"
               "Wdk_System_SystemServices"
               "Wdk_System_Threading"
               "Win32_Devices_DeviceAndDriverInstallation"
               "Win32_Devices_Display"
               "Win32_Devices_Properties"
-              "Win32_Graphics_Direct3D10"
-              "Win32_Graphics_Direct3D11"
               "Win32_Graphics_Direct3D12"
               "Win32_Graphics_Direct3D_Dxc"
               "Win32_Graphics_Direct3D_Fxc"
               "Win32_Graphics_DirectComposition"
-              "Win32_Graphics_Dwm"
               "Win32_Graphics_Dxgi_Common"
               "Win32_Graphics_Gdi"
               "Win32_Graphics_OpenGL"
               "Win32_Media_Audio"
               "Win32_Media_KernelStreaming"
-              "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
               "Win32_System_Com_StructuredStorage"
@@ -64335,7 +64506,6 @@ rec {
               "Win32_System_Kernel"
               "Win32_System_LibraryLoader"
               "Win32_System_Memory"
-              "Win32_System_Ole"
               "Win32_System_Performance"
               "Win32_System_Power"
               "Win32_System_ProcessStatus"
@@ -64345,9 +64515,6 @@ rec {
               "Win32_System_SystemServices"
               "Win32_System_Threading"
               "Win32_System_Variant"
-              "Win32_System_WinRT_Direct3D11"
-              "Win32_System_WinRT_Graphics_Capture"
-              "Win32_UI_HiDpi"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
             ];
@@ -65240,7 +65407,7 @@ rec {
         dependencies = [
           {
             name = "bit-vec";
-            packageId = "bit-vec";
+            packageId = "bit-vec 0.9.1";
             optional = true;
             usesDefaultFeatures = false;
           }

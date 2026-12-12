@@ -176,8 +176,8 @@ impl Renderer {
 	/// The device and queue are the application's: the renderer draws into
 	/// textures that application already owns, so it never creates a device of
 	/// its own. Both handles are cheap to clone and are kept. On Linux, a device
-	/// that will be handed DMA-BUFs needs
-	/// [`wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`].
+	/// that will be handed DMA-BUFs must be Vulkan, on a driver with DMA-BUF
+	/// import; [`output`](super::output) says whether it is.
 	pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, config: Config) -> Result<Self, Error> {
 		if let Some(size) = config.size {
 			size.validate_nonzero("render output")?;
@@ -289,7 +289,7 @@ impl Renderer {
 			pass.set_bind_group(0, &bind, &[]);
 			pass.draw(0..3, 0..1);
 		}
-		let submission = self.queue.submit([encoder.finish()]);
+		let submission = super::readback::submit(&self.queue, [encoder.finish()])?;
 		if let Some(keepalive) = source.keepalive.take() {
 			#[cfg(target_os = "linux")]
 			self.completion.submit(submission, keepalive);
@@ -347,6 +347,7 @@ impl Renderer {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | self.config.usage,
+			texture_binding_view_dimension: None,
 			view_formats,
 		});
 
@@ -465,8 +466,8 @@ mod tests {
 	use super::*;
 
 	/// A GPU frame the renderer cannot import is an error that names the fix,
-	/// never a download. A DMA-BUF on a device opened without the import feature
-	/// is the case every Linux device can stage.
+	/// never a download. A DMA-BUF in a format no importer takes is the case
+	/// every Linux device can stage.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
@@ -474,26 +475,22 @@ mod tests {
 		use crate::frame::{DmaBuf, DmaBufLayout, DmaBufPlane};
 
 		let (device, queue) = gpu().await;
-		assert!(
-			!device
-				.features()
-				.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-		);
 		let mut renderer = Renderer::new(&device, &queue, Config::new()).expect("a renderer");
 
+		let p010 = crate::DrmFormat::from_bytes(*b"P010");
 		let layout = DmaBufLayout::new(
-			crate::DrmFormat::NV12,
+			p010,
 			Size::new(8, 8),
-			vec![DmaBufPlane::new(0, 8), DmaBufPlane::new(64, 8)],
+			vec![DmaBufPlane::new(0, 16), DmaBufPlane::new(128, 16)],
 		);
 		let fd = std::fs::File::open("/dev/zero").expect("open /dev/zero").into();
 		let buffer = DmaBuf::new(fd, layout, ()).expect("a well-formed DMA-BUF");
 		let error = renderer
 			.render(&Frame::new(Timestamp::ZERO, Surface::DmaBuf(buffer)))
-			.expect_err("a DMA-BUF this device cannot import");
+			.expect_err("a DMA-BUF format no importer takes");
 		assert!(
-			error.to_string().contains("VULKAN_EXTERNAL_MEMORY_DMA_BUF"),
-			"the error names the missing feature: {error}"
+			error.to_string().contains("render::output(&device)"),
+			"the error names the fix: {error}"
 		);
 
 		// The renderer is not poisoned: the next CPU frame still draws.
@@ -502,29 +499,18 @@ mod tests {
 			.expect("a CPU frame after the refusal");
 	}
 
-	/// [`output`](super::super::output) keeps GPU frames only for a device that
-	/// imports them, so a source feeding a device without the import feature
-	/// decodes to the CPU instead of handing over DMA-BUFs it would refuse.
-	///
-	/// Mesa's software driver cannot import DMA-BUFs, so the supported half
-	/// asks for the device's answer with the feature present instead of
-	/// opening a second device that has it.
+	/// [`output`](super::super::output) keeps GPU frames on a Vulkan device
+	/// whose driver imports DMA-BUFs, which wgpu enables without being asked.
+	/// Mesa's software driver has the extensions, so a default device on it
+	/// imports. wgpu offers no Vulkan device with them withheld, so the CPU half
+	/// is only the non-Vulkan case, which has no importer to ask.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
 	async fn the_output_follows_the_device() {
-		use super::super::source::output_with;
-
 		let (device, _queue) = gpu().await;
-		let import = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-		assert!(
-			!device.features().contains(import),
-			"the device was opened without import"
-		);
-		assert_eq!(super::super::output(&device), crate::Output::Cpu);
-
-		assert_eq!(output_with(&device, device.features()), crate::Output::Cpu);
-		assert_eq!(output_with(&device, device.features() | import), crate::Output::Render);
+		assert!(super::super::dmabuf::supports(&device), "the driver imports DMA-BUFs");
+		assert_eq!(super::super::output(&device), crate::Output::Render);
 	}
 
 	/// Capture packed PipeWire DMA-BUFs, import them through Vulkan, and turn
@@ -547,18 +533,14 @@ mod tests {
 			"DMA-BUF import needs Vulkan"
 		);
 
-		let external_memory = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-		assert!(
-			adapter.features().contains(external_memory),
-			"Vulkan adapter does not support DMA-BUF external memory"
-		);
 		let (device, queue) = adapter
-			.request_device(&wgpu::DeviceDescriptor {
-				required_features: external_memory,
-				..Default::default()
-			})
+			.request_device(&wgpu::DeviceDescriptor::default())
 			.await
-			.expect("a DMA-BUF-capable GPU device");
+			.expect("a GPU device");
+		assert!(
+			super::super::dmabuf::supports(&device),
+			"Vulkan driver does not support DMA-BUF import"
+		);
 		let mut renderer = Renderer::new(&device, &queue, Config::new()).expect("a renderer");
 
 		let capture = crate::capture::Config {
@@ -930,20 +912,11 @@ mod tests {
 			.await
 			.expect("a GPU adapter");
 
-		let external_memory = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-		if adapter.get_info().backend != wgpu::Backend::Vulkan || !adapter.features().contains(external_memory) {
-			return None;
-		}
-
-		Some(
-			adapter
-				.request_device(&wgpu::DeviceDescriptor {
-					required_features: external_memory,
-					..Default::default()
-				})
-				.await
-				.expect("a DMA-BUF-capable GPU device"),
-		)
+		let (device, queue) = adapter
+			.request_device(&wgpu::DeviceDescriptor::default())
+			.await
+			.expect("a GPU device");
+		super::super::dmabuf::supports(&device).then_some((device, queue))
 	}
 
 	/// Draw one DMA-BUF of `format` and `size` twice, imported and uploaded, and

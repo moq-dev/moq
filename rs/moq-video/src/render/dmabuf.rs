@@ -33,9 +33,9 @@ fn err(message: impl std::fmt::Display) -> Error {
 
 /// Alias one DMA-BUF allocation as the sampled Vulkan textures of a frame.
 pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Source, Error> {
-	if !supports(device.features()) {
+	if !supports(device) {
 		return Err(err(
-			"the wgpu device cannot import DMA-BUFs: open it on Vulkan with Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF, or decode or capture with render::output(&device)",
+			"the wgpu device cannot import DMA-BUFs: open it on a Vulkan adapter with VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier, or decode or capture with render::output(&device)",
 		));
 	}
 
@@ -75,10 +75,21 @@ pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Source, E
 	Ok(source)
 }
 
-/// Whether [`import`] runs on a device opened with `features` at all.
-pub(super) fn supports(features: wgpu::Features) -> bool {
-	// The feature is only offered on Vulkan, so it also proves the backend.
-	features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+/// Whether [`import`] runs on `device` at all: a Vulkan one that wgpu opened
+/// with the DMA-BUF import extensions, which it enables wherever supported.
+pub(super) fn supports(device: &wgpu::Device) -> bool {
+	// SAFETY: the guard only reads the enabled extensions and drops at once.
+	let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+		return false;
+	};
+	let enabled = hal.enabled_device_extensions();
+	[
+		ash::khr::external_memory_fd::NAME,
+		ash::ext::external_memory_dma_buf::NAME,
+		ash::ext::image_drm_format_modifier::NAME,
+	]
+	.iter()
+	.all(|extension| enabled.contains(extension))
 }
 
 /// Whether [`import`] takes a buffer of `format`.
@@ -259,6 +270,7 @@ unsafe fn adopt_plane(
 		dimension: wgpu::TextureDimension::D2,
 		format: plane.format,
 		usage: wgpu::TextureUsages::TEXTURE_BINDING,
+		texture_binding_view_dimension: None,
 		view_formats: &[],
 	};
 	let hal_descriptor = wgpu::hal::TextureDescriptor {
@@ -270,6 +282,7 @@ unsafe fn adopt_plane(
 		format: plane.format,
 		usage: wgpu::TextureUses::RESOURCE,
 		memory_flags: MemoryFlags::empty(),
+		texture_binding_view_dimension: None,
 		view_formats: Vec::new(),
 	};
 
@@ -292,7 +305,12 @@ unsafe fn adopt_plane(
 	// which exactly matches the public descriptor. Imported pixels are already
 	// initialized and will first be used as a sampled resource.
 	let texture = unsafe {
-		device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(texture, &descriptor, wgpu::TextureUses::RESOURCE)
+		device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+			texture,
+			&descriptor,
+			wgpu::TextureUses::RESOURCE,
+			true,
+		)
 	};
 	Ok(texture.create_view(&Default::default()))
 }

@@ -120,29 +120,16 @@ impl Cache {
 /// The [`Output`] to decode and capture with for a [`Renderer`](super::Renderer) on `device`.
 ///
 /// [`Output::Render`] when `device` can import this platform's GPU frames, and
-/// [`Output::Cpu`] when it cannot, such as wgpu's GL backend, a Linux device
-/// opened without [`wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`], or a
-/// platform with no importer.
+/// [`Output::Cpu`] when it cannot, such as wgpu's GL backend, a Linux Vulkan
+/// driver without DMA-BUF import, or a platform with no importer.
 pub fn output(device: &wgpu::Device) -> Output {
-	output_with(device, device.features())
-}
-
-/// [`output`] for `device` as if it had been opened with `features`, which
-/// lets a test cover both answers on a device that has only one of them.
-pub(super) fn output_with(device: &wgpu::Device, features: wgpu::Features) -> Output {
 	#[cfg(target_os = "linux")]
-	let imports = {
-		let _ = device;
-		super::dmabuf::supports(features)
-	};
+	let imports = super::dmabuf::supports(device);
 	#[cfg(apple)]
-	let imports = {
-		let _ = features;
-		super::metal::supports(device)
-	};
+	let imports = super::metal::supports(device);
 	#[cfg(not(any(apple, target_os = "linux")))]
 	let imports = {
-		let _ = (device, features);
+		let _ = device;
 		false
 	};
 	if imports { Output::Render } else { Output::Cpu }
@@ -198,6 +185,7 @@ impl Planes {
 				dimension: wgpu::TextureDimension::D2,
 				format: wgpu::TextureFormat::R8Unorm,
 				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+				texture_binding_view_dimension: None,
 				view_formats: &[],
 			})
 		};

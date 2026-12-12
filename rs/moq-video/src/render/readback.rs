@@ -107,7 +107,7 @@ impl Readback {
 			},
 			extent(self.size),
 		);
-		let submission = self.queue.submit([encoder.finish()]);
+		let submission = submit(&self.queue, [encoder.finish()])?;
 
 		Ok(Some(Pending {
 			device: self.device.clone(),
@@ -198,6 +198,15 @@ pub(super) fn check(texture: &wgpu::Texture, size: Size, usage: wgpu::TextureUsa
 	Ok(())
 }
 
+/// Submit `commands` to `queue`, erroring when wgpu could not start the
+/// submission at all (it reports the cause to the device's error handler).
+pub(super) fn submit(
+	queue: &wgpu::Queue,
+	commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+) -> Result<wgpu::SubmissionIndex, Error> {
+	queue.submit(commands).ok_or_else(|| err("the GPU submission failed"))
+}
+
 /// Block until `submission` has finished on the GPU.
 pub(super) fn finish(device: &wgpu::Device, submission: wgpu::SubmissionIndex) -> Result<(), Error> {
 	device
@@ -276,6 +285,7 @@ mod tests {
 			dimension: wgpu::TextureDimension::D2,
 			format: wgpu::TextureFormat::Rgba8Unorm,
 			usage: wgpu::TextureUsages::TEXTURE_BINDING,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		});
 		assert!(readback.copy(&unreadable).is_err());
