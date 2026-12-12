@@ -476,3 +476,40 @@ fn sweep() {
 	};
 	compare("audio without Startup", audio, SEEDS);
 }
+
+/// One run of a 4-BDP workload, for Callgrind to count each side of the comparison:
+///
+/// `nix run --inputs-from . swole#valgrind -- --tool=callgrind <kuic test binary> --exact
+/// tests::ack_frequency::<name> --ignored`, with the binary from
+/// `CARGO_PROFILE_RELEASE_STRIP=none cargo test -p kuic --release --lib --no-run`.
+fn once(source: Source, adaptive: bool) {
+	run(Workload {
+		source,
+		adaptive,
+		..video(4)
+	});
+}
+
+#[test]
+#[ignore = "manual: Callgrind count"]
+fn once_bulk() {
+	once(Source::Bulk { bytes: 4_000_000 }, true);
+}
+
+#[test]
+#[ignore = "manual: Callgrind count"]
+fn once_bulk_baseline() {
+	once(Source::Bulk { bytes: 4_000_000 }, false);
+}
+
+#[test]
+#[ignore = "manual: Callgrind count"]
+fn once_video() {
+	once(Source::VIDEO, true);
+}
+
+#[test]
+#[ignore = "manual: Callgrind count"]
+fn once_video_baseline() {
+	once(Source::VIDEO, false);
+}
