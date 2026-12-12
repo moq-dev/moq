@@ -1039,3 +1039,31 @@ async fn ended_routes_and_claims_give_back_their_room() {
 		assert!(capacity <= DRAINED, "{table}: {capacity}");
 	}
 }
+
+/// A peer's claim on a node limited to exact paths is filed where the origin files a producer's:
+/// at each exact path beneath it that the permit covers and the origin publishes, in the space
+/// of the origin's root.
+#[test]
+fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
+	let paths = |paths: &[&str]| paths.iter().map(|path| Path::new(*path).unwrap()).collect::<Vec<_>>();
+	let (origin, _driver) =
+		crate::origin::Producer::new(crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()));
+	let filed = |origin: &crate::origin::Producer, permit: &Permit, path: &str| {
+		let filed = super::filing(origin, origin.root(), permit, &Path::new(path).unwrap());
+		filed.iter().map(ToString::to_string).collect::<Vec<_>>()
+	};
+
+	// Only what the permit covers.
+	let exact = origin.scope_exact("", &paths(&["room", "lobby"])).unwrap();
+	assert_eq!(filed(&exact, &limited("room"), ""), ["room"]);
+	assert_eq!(filed(&exact, &Permit::default(), ""), ["lobby", "room"]);
+
+	// Between nested exact paths, at the deeper one; at an exact path, only there.
+	let nested = origin.scope_exact("t", &paths(&["room", "room/a/b"])).unwrap();
+	assert_eq!(filed(&nested, &Permit::default(), "t/room/a"), ["t/room/a/b"]);
+	assert_eq!(filed(&nested, &Permit::default(), "t/room"), ["t/room"]);
+
+	// Not at an exact path the origin no longer publishes.
+	let excluded = nested.exclude("room/a/b").unwrap();
+	assert!(filed(&excluded, &Permit::default(), "t/room/a").is_empty());
+}
