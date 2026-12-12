@@ -7896,6 +7896,43 @@ async fn refresh_joins_coalesce_upstream() {
 	assert_eq!(wanted(&h), [1, 2, 2], "every update restates the wanted group");
 }
 
+/// A refresh asked before the upstream edge is known stays unsent: no SUBSCRIBE_UPDATE can
+/// carry it yet, so its caller is not told it went out.
+#[kio::test]
+async fn a_refresh_before_the_upstream_edge_stays_unsent() {
+	let h = Harness::new(Version::Lite07);
+	let request = h._broadcast.reserve_track("refresh").unwrap();
+	let mut serving = ServeLoop::new(
+		&h.serve,
+		request,
+		track::Info::default().with_refresh(crate::track::Refresh::default().with_interval(Duration::ZERO)),
+	);
+	let track = h._broadcast.consume().track("refresh").unwrap();
+	let reader = track.subscribe(None).await.unwrap();
+	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
+	assert!(matches!(serving.sub, Sub::Active(_)), "the reader opens the upstream");
+	let established = h.wire().len();
+
+	// A group lands before SUBSCRIBE_START, so a refresh is admitted with no largest known.
+	serving.serving.set_idle();
+	let mut group = serving.serving.create_empty(group::Info { start: 0 }).unwrap();
+	group
+		.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"key"[..]))
+		.unwrap();
+	group.finish().unwrap();
+	let mut refreshing = reader.refresh();
+	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
+	assert_eq!(
+		h.wire().len(),
+		established,
+		"no SUBSCRIBE_UPDATE without a largest group"
+	);
+	assert!(
+		refreshing.poll(&kio::Waiter::noop()).is_pending(),
+		"the refresh resolves only once sent"
+	);
+}
+
 /// The copy records the narrowest live join's max age its SUBSCRIBE and each update asked,
 /// before either reaches the wire, so a group its publisher resets as too old under any of
 /// them stands only for a reader no wider (see `resume::Recover::outgrows_judging`).

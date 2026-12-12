@@ -1606,12 +1606,13 @@ impl Misses {
 		};
 
 		// Common case: `first..=top` is a single covered span not yet judged, so skip allocating sets.
+		// Without a view, `target` alone says what is owed, so the span is judged through it.
 		let single = first <= top
 			&& top < u64::MAX
 			&& awaited_empty
 			&& !has_unresolved
 			&& id.2.is_none_or(|cap| top < cap)
-			&& view.is_none_or(|cover| {
+			&& view.is_some_and(|cover| {
 				cover
 					.first(first, top)
 					.is_some_and(|run| *run.start() <= first && *run.end() >= top)

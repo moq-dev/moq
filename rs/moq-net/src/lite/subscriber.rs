@@ -7597,28 +7597,32 @@ impl ServeLoop {
 					// the same group coalesce into that one update.
 					if serve.subscriber.version.has_refresh()
 						&& let Sub::Active(active) = &mut self.sub
-						&& !flushing && let Some(wanted) = self.demand.poll_asked(waiter)
-						&& active.wanted != Some(wanted)
+						&& !flushing
 					{
-						loop {
-							let edge_waiter = match self.largest {
-								Some(_) => &kio::Waiter::noop(),
-								None => waiter,
-							};
-							match self.edge.poll_largest(edge_waiter) {
-								Poll::Ready(Some(largest)) => self.largest = Some(largest.group),
-								_ => break,
+						if self.largest.is_none() {
+							while let Poll::Ready(Some(largest)) = self.edge.poll_largest(waiter) {
+								self.largest = Some(largest.group);
 							}
 						}
-						if let Some(largest) = self.largest
-							&& wanted > largest
+						// Asking marks the refresh sent, so ask only once an update can go out. Once
+						// known, the edge is re-read only when a refresh is asked.
+						if self.largest.is_some()
+							&& let Some(wanted) = self.demand.poll_asked(waiter)
+							&& active.wanted != Some(wanted)
 						{
-							active.wanted = Some(wanted);
-							let ranges = active.live.unchanged();
-							if let Err(err) = buffer_update(active, ranges) {
-								return Poll::Ready(ServeEnd::GiveBack(err));
+							while let Poll::Ready(Some(largest)) = self.edge.poll_largest(&kio::Waiter::noop()) {
+								self.largest = Some(largest.group);
 							}
-							continue;
+							if let Some(largest) = self.largest
+								&& wanted > largest
+							{
+								active.wanted = Some(wanted);
+								let ranges = active.live.unchanged();
+								if let Err(err) = buffer_update(active, ranges) {
+									return Poll::Ready(ServeEnd::GiveBack(err));
+								}
+								continue;
+							}
 						}
 					}
 
