@@ -2776,8 +2776,11 @@ impl Cursor {
 		}
 		let edge = state.drift_edge(&self.servable);
 		let now = state.cache.pool().now_wall();
-		if copy_budgets == logical_budgets && copy_delivered.runs_eq(logical_delivered) {
-			Self::forget_past_budget_locked(
+		// Equal budgets let the logical set share the copy's gap judgments when it holds the same runs.
+		let mut mirrored = false;
+		if copy_delivered.above_gap().is_some() && !matches!(copy_budgets, Budget::Uniform(Duration::MAX)) {
+			let mirror = (copy_budgets == logical_budgets).then_some((&mut *logical_delivered, logical_terms.ranges));
+			mirrored = Self::forget_past_budget_locked(
 				&state,
 				&edge,
 				now,
@@ -2785,33 +2788,23 @@ impl Cursor {
 				kept,
 				copy_delivered,
 				copy_terms.ranges,
-				Some((logical_delivered, logical_terms.ranges)),
+				mirror,
 			);
-		} else {
-			if copy_delivered.above_gap().is_some() && !matches!(copy_budgets, Budget::Uniform(Duration::MAX)) {
-				Self::forget_past_budget_locked(
-					&state,
-					&edge,
-					now,
-					&copy_budgets,
-					kept,
-					copy_delivered,
-					copy_terms.ranges,
-					None,
-				);
-			}
-			if logical_delivered.above_gap().is_some() && !matches!(logical_budgets, Budget::Uniform(Duration::MAX)) {
-				Self::forget_past_budget_locked(
-					&state,
-					&edge,
-					now,
-					&logical_budgets,
-					kept,
-					logical_delivered,
-					logical_terms.ranges,
-					None,
-				);
-			}
+		}
+		if !mirrored
+			&& logical_delivered.above_gap().is_some()
+			&& !matches!(logical_budgets, Budget::Uniform(Duration::MAX))
+		{
+			Self::forget_past_budget_locked(
+				&state,
+				&edge,
+				now,
+				&logical_budgets,
+				kept,
+				logical_delivered,
+				logical_terms.ranges,
+				None,
+			);
 		}
 	}
 
@@ -2828,7 +2821,9 @@ impl Cursor {
 		delivered: &mut Delivered,
 		judged: Option<&Cover>,
 		mut mirror: Option<(&mut Delivered, Option<&Cover>)>,
-	) {
+	) -> bool {
+		// Whether `mirror` took every fold `delivered` did, and at least one.
+		let mut mirrored = false;
 		while let Some(oldest) = delivered.above_gap() {
 			// The gap below takes this verdict only judged under a budget at least as wide as its own.
 			let budget = budgets.max_in(delivered.floor()..oldest + 1);
@@ -2868,14 +2863,20 @@ impl Cursor {
 			if !state.drifted_through(delivered.floor()..until, delivered, edge, budget) {
 				break;
 			}
+			// Compared only once there is a fold to share, so a handout doing no work scans no runs.
+			if !mirrored && mirror.as_ref().is_some_and(|(other, _)| !delivered.runs_eq(other)) {
+				mirror = None;
+			}
 			delivered.fold_below(until, judged);
 			if let Some((other, other_judged)) = &mut mirror {
 				other.fold_below(until, *other_judged);
+				mirrored = true;
 			}
 			if until < last {
 				break;
 			}
 		}
+		mirrored
 	}
 
 	/// Hand `group` out whole from its first frame, expiring against its budget.
