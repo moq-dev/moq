@@ -142,44 +142,39 @@ impl Session {
 	}
 }
 
-/// Audio and control write at once under a video stream that took all it could, on either
-/// limit, and each tier keeps its own headroom: video leaves one and a half bases, audio one.
+/// Audio and control write at once under a video stream that took all the send window would
+/// give it, and each tier keeps its own headroom: video leaves one and a half bases, audio one.
 #[test]
-fn higher_priority_writes_under_saturated_video() {
-	for limit in LIMITS {
-		let mut s = Session::new(limit);
-		let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+fn higher_priority_writes_under_a_saturated_send_window() {
+	let mut s = Session::new(Limit::SendWindow);
+	let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
 
-		let taken = s.conn.fill(s.video, &video);
-		assert_eq!(
-			taken,
-			WINDOW - BASE * 3 / 2,
-			"{limit:?}: video leaves the tiers above it room"
-		);
-		assert_eq!(s.conn.poll(s.video, &video, 1), 0, "{limit:?}: video waits");
+	let taken = s.conn.fill(s.video, &video);
+	assert_eq!(taken, WINDOW - BASE * 3 / 2, "video leaves the tiers above it room");
+	assert_eq!(s.conn.poll(s.video, &video, 1), 0, "video waits");
 
-		assert_eq!(
-			s.conn.fill(s.audio, &audio),
-			BASE / 2,
-			"{limit:?}: audio writes at once"
-		);
-		assert_eq!(
-			s.conn.fill(s.control, &control),
-			BASE,
-			"{limit:?}: control writes at once"
-		);
-		assert_eq!(s.conn.state.write_limit(), 0, "{limit:?}: every byte is taken");
+	assert_eq!(s.conn.fill(s.audio, &audio), BASE / 2, "audio writes at once");
+	assert_eq!(s.conn.fill(s.control, &control), BASE, "control writes at once");
+	assert_eq!(s.conn.state.write_limit(), 0, "every byte is taken");
 
-		// Credit freed while only video waits is granted to it short of the headroom too.
-		drop((audio, control));
-		let audio = Counter::new();
-		s.conn.free(2 * BASE);
-		assert_eq!(video.wakes(), 1, "{limit:?}");
-		assert!(
-			s.conn.poll(s.audio, &audio, 2 * WINDOW) > 0,
-			"{limit:?}: audio still writes at once"
-		);
-	}
+	// Credit freed while only video waits is granted to it short of the headroom too.
+	drop((audio, control));
+	let audio = Counter::new();
+	s.conn.free(2 * BASE);
+	assert_eq!(video.wakes(), 1);
+	assert!(
+		s.conn.poll(s.audio, &audio, 2 * WINDOW) > 0,
+		"audio still writes at once"
+	);
+}
+
+/// The peer's credit keeps no headroom: a receiver may return credit only once a whole unit
+/// arrived, so a grouped writer under an idle higher tier may take the whole window.
+#[test]
+fn peer_credit_keeps_no_headroom() {
+	let mut s = Session::new(Limit::MaxData);
+	let video = Counter::new();
+	assert_eq!(s.conn.fill(s.video, &video), WINDOW);
 }
 
 /// Freed credit goes to the highest waiting writer, which alone is woken and holds it against a
@@ -363,10 +358,12 @@ proptest::proptest! {
 					proptest::prop_assert!(state.admission.holds_grant(ids[i]), "woke {i} without a grant");
 				}
 			}
-			if let Some(top) = state.admission.top() {
+			let free = room - state.admission.granted();
+			if let Some(top) = state.admission.top().filter(|_| free > 0) {
 				let base = state.headroom_base();
 				let headroom = top.headroom(base, |p, cap| state.pending.levels_above(p, cap));
-				proptest::prop_assert!(room - state.admission.granted() <= headroom, "credit stranded behind {top:?}");
+				let window = state.send_window - state.buffered_data - state.admission.granted();
+				proptest::prop_assert!(window <= headroom, "credit stranded behind {top:?}");
 			}
 		}
 	}

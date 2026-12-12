@@ -3,10 +3,13 @@
 //! A write takes credit the moment it is queued, and the [`Schedule`](super::schedule::Schedule)
 //! only orders bytes already admitted, so priority has to hold here too. Two rules do it:
 //!
-//! - **Headroom.** A grouped writer leaves part of the credit free for whatever might outrank
-//!   it, so a newly ready higher-priority stream is admitted at once instead of waiting for
-//!   lower-priority data to be acknowledged. Ungrouped streams, which the schedule sends before
-//!   every group, leave none.
+//! - **Headroom.** A grouped writer leaves part of the send window free for whatever might
+//!   outrank it, so a newly ready higher-priority stream is admitted at once instead of waiting
+//!   for lower-priority data to be acknowledged. Ungrouped streams, which the schedule sends
+//!   before every group, leave none. The peer's `MAX_DATA` keeps no headroom: a receiver may
+//!   release credit only once a whole unit (a frame, a group) arrived, so credit held back from
+//!   a writer whose unit needs the whole window would never come back. There only the order of
+//!   grants holds, and a higher-priority writer takes the next credit the peer gives.
 //! - **Ordered grants.** Writers that found no credit wait here in rank order. Credit that frees
 //!   up is granted top-down, each writer up to what it tried to write, and only the writers
 //!   granted something are woken. A grant is the writer's alone until it next polls, its stream
@@ -19,8 +22,8 @@ use rustc_hash::FxHashMap;
 
 use crate::StreamId;
 
-/// Divides the smaller of the send window and the peer's initial connection window into the
-/// headroom kept above a grouped writer with a single tier above it.
+/// Divides the send window into the headroom kept above a grouped writer with a single tier
+/// above it.
 const HEADROOM_SHARE: u64 = 16;
 
 /// Tiers past which a lower writer keeps no more headroom: each tier adds half the last one's,
@@ -65,9 +68,9 @@ impl Rank {
 	}
 }
 
-/// The headroom base for a send window and peer connection window.
-pub(super) fn headroom_base(send_window: u64, peer_window: u64) -> u64 {
-	send_window.min(peer_window) / HEADROOM_SHARE
+/// The headroom base for a send window.
+pub(super) fn headroom_base(send_window: u64) -> u64 {
+	send_window / HEADROOM_SHARE
 }
 
 /// Waiting writers' places in line: rank, then oldest first among equals.
@@ -138,10 +141,11 @@ pub(super) struct Admitted {
 }
 
 impl Admission {
-	/// What of `room` the writer of `id` may take now for `demand` bytes.
+	/// What of `room` the writer of `id` may take now for `demand` bytes, `window` of which is
+	/// the send window's.
 	///
 	/// The poll ends the writer's grant and its wait. It takes credit from its grant first, then
-	/// from what nobody else holds, short of the headroom above it. No waiter that outranks it
+	/// from what nobody else holds, short of the send window's headroom above it. No waiter that outranks it
 	/// needs checking: credit is granted down the line whenever it frees up, so what is left
 	/// over is what the first waiter's headroom keeps, which a lower writer's headroom covers
 	/// too.
@@ -150,27 +154,27 @@ impl Admission {
 		id: StreamId,
 		blocked: &mut Blocked,
 		room: u64,
+		window: u64,
 		demand: u64,
 		max_headroom: u64,
 		headroom: impl FnOnce() -> u64,
 	) -> Admitted {
-		let (own, shared) = match &mut self.line {
-			None => (0, room),
+		let (own, shared, window) = match &mut self.line {
+			None => (0, room, window),
 			Some(line) => {
 				let unblocked = line.unblock(id, blocked);
 				let own = line.take_grant(id);
 				self.busy -= usize::from(unblocked) + usize::from(own.is_some());
 				let free = room.saturating_sub(line.granted);
-				let own = own.unwrap_or(0);
-				let own = own.min(free);
-				(own, free - own)
+				let own = own.unwrap_or(0).min(free);
+				(own, free - own, window.saturating_sub(line.granted + own))
 			}
 		};
 		let shared = match shared {
 			0 => 0,
-			// Skip counting tiers when no headroom could reach the bytes asked for.
-			shared if shared >= demand.saturating_add(max_headroom) => shared,
-			shared => shared.saturating_sub(headroom()),
+			// Skip counting tiers when no headroom could reach the bytes this write takes.
+			shared if window >= demand.min(shared).saturating_add(max_headroom) => shared,
+			shared => shared.min(window.saturating_sub(headroom())),
 		};
 		Admitted {
 			own,

@@ -76,9 +76,6 @@ pub(crate) struct StreamsState {
 	pub(super) admission: Admission,
 	/// Connection-level flow control budget dictated by the peer
 	pub(super) max_data: u64,
-	/// The peer's initial connection window, which sizes the headroom kept for higher-priority
-	/// writers
-	pub(super) peer_window: u64,
 	/// The initial receive window
 	pub(super) receive_window: u64,
 	/// Limit on incoming data, which is transmitted through `MAX_DATA` frames
@@ -238,7 +235,6 @@ impl StreamsState {
 			waits: Waits::default(),
 			admission: Admission::default(),
 			max_data: 0,
-			peer_window: 0,
 			receive_window: receive_window.into(),
 			local_max_data: receive_window.into(),
 			window_max_data: receive_window.into(),
@@ -307,7 +303,6 @@ impl StreamsState {
 			}
 			self.max[dir as usize] = count;
 		}
-		self.peer_window = params.initial_max_data.into();
 		self.received_max_data(params.initial_max_data);
 	}
 
@@ -1300,11 +1295,14 @@ impl StreamsState {
 	fn grant_waiting(&mut self) {
 		let base = self.headroom_base();
 		loop {
-			let free = self.write_limit().saturating_sub(self.admission.granted());
+			let granted = self.admission.granted();
+			let free = self.write_limit().saturating_sub(granted);
 			let Some(rank) = self.admission.top().filter(|_| free > 0) else {
 				return;
 			};
-			let allowed = free.saturating_sub(rank.headroom(base, |p, cap| self.pending.levels_above(p, cap)));
+			let window = self.window_room().saturating_sub(granted);
+			let headroom = rank.headroom(base, |p, cap| self.pending.levels_above(p, cap));
+			let allowed = free.min(window.saturating_sub(headroom));
 			if allowed == 0 {
 				return;
 			}
@@ -1332,6 +1330,7 @@ impl StreamsState {
 	/// A writer granted credit keeps only what this write can take of it, and passes the rest on
 	/// now, so a write that fits leaves nothing of its grant to pass on after it.
 	pub(super) fn admit(&mut self, id: StreamId, room: u64, demand: u64) -> admission::Admitted {
+		let window = self.window_room();
 		let Some(stream) = self.send.get(&id).and_then(|s| s.as_deref()) else {
 			// Its state is not allocated yet, so it is ungrouped and neither waits nor holds a grant
 			let free = room.saturating_sub(self.admission.granted());
@@ -1354,6 +1353,7 @@ impl StreamsState {
 			id,
 			&mut stream.blocked,
 			room,
+			window,
 			demand,
 			admission::Rank::max_headroom(base),
 			|| rank.headroom(base, |priority, cap| pending.levels_above(priority, cap)),
@@ -1364,9 +1364,15 @@ impl StreamsState {
 		}
 	}
 
-	/// The headroom base for this connection's windows.
+	/// The headroom base for this connection's send window.
 	pub(super) fn headroom_base(&self) -> u64 {
-		admission::headroom_base(self.send_window, self.peer_window)
+		admission::headroom_base(self.send_window)
+	}
+
+	/// What the send window has room for, which is all the headroom applies to.
+	fn window_room(&self) -> u64 {
+		// `send_window` can be set after construction to something *less* than `buffered_data`
+		self.send_window.saturating_sub(self.buffered_data)
 	}
 
 	/// Queues MAX_STREAM_ID frames in `pending` if needed
