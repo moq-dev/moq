@@ -75,7 +75,6 @@ class Versions(unittest.TestCase):
             value = {
                 "python": '[project]\nname = "moq-rs"\nversion = "0.21.3"\ndependencies = ["moq-ffi ~= 0.21.0"]\n',
                 "kotlin": "moq.version=0.21.3\n",
-                "dart": "name: moq\nversion: 0.21.3\ndependencies:\n  moq_ffi: ^0.21.0\n",
                 "go": "0.21\n",
             }.get(ecosystem, "0.21.3\n")
             self.write(path, value)

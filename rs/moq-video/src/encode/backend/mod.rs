@@ -838,6 +838,7 @@ pub(crate) mod test_util {
 	/// The `max_num_reorder_frames` an H.264 Annex-B stream declares in its SPS, or
 	/// `None` if it declares no bitstream restriction and a decoder would size its
 	/// reorder buffer from the level.
+	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	pub(crate) fn declared_reorder(annexb: &[u8]) -> Option<u8> {
 		Some(sps(annexb)?.vui?.restriction?.max_num_reorder_frames)
 	}

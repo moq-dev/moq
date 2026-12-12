@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `server::Handshake::without_publisher` and `without_subscriber` clear an origin the `Server` builder set, for a session admitted for only one direction.
+
 ### Deprecated
 
 - `Versions::filter` and `Versions::select`. Use `Versions::contains` (or iterate the set) instead.

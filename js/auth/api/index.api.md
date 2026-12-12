@@ -776,6 +776,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	event: ZodMiniLiteral<"connect">;
 	host: ZodMiniOptional<ZodMiniString<string>>;
 	id: ZodMiniString<string>;
+	identity: ZodMiniOptional<ZodMiniString<string>>;
 	implementation: ZodMiniOptional<ZodMiniString<string>>;
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;
@@ -818,6 +819,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	event: ZodMiniLiteral<"attach">;
 	host: ZodMiniOptional<ZodMiniString<string>>;
 	id: ZodMiniString<string>;
+	identity: ZodMiniOptional<ZodMiniString<string>>;
 	implementation: ZodMiniOptional<ZodMiniString<string>>;
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;
@@ -860,6 +862,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	event: ZodMiniLiteral<"revalidate">;
 	host: ZodMiniOptional<ZodMiniString<string>>;
 	id: ZodMiniString<string>;
+	identity: ZodMiniOptional<ZodMiniString<string>>;
 	implementation: ZodMiniOptional<ZodMiniString<string>>;
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;
@@ -907,6 +910,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	event: ZodMiniLiteral<"end">;
 	host: ZodMiniOptional<ZodMiniString<string>>;
 	id: ZodMiniString<string>;
+	identity: ZodMiniOptional<ZodMiniString<string>>;
 	implementation: ZodMiniOptional<ZodMiniString<string>>;
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;

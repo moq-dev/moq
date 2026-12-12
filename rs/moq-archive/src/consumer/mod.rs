@@ -19,6 +19,10 @@
 //! `.end`, each track ends as recorded and refreshing stops. Without it the archive stays live,
 //! which is also how one whose producer stopped early reads.
 //!
+//! A track directory whose `.info` is gone expired, as under a store lifecycle rule that expires
+//! every object by its own age, and is skipped while every other track is served. Each refresh
+//! checks a skipped track again, serving it once its `.info` is back.
+//!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Producer) -> moq_archive::Result<()> {
 //! use object_store::memory::InMemory;
@@ -37,7 +41,7 @@ mod track;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -93,6 +97,8 @@ pub struct Consumer<S> {
 	requests: broadcast::Requests,
 	refresh: Duration,
 	tracks: HashMap<String, Track>,
+	/// Tracks skipped since a listing confirmed their `.info` gone.
+	expired: HashSet<String>,
 	/// Whether the prefix held `.end`, so every track ended and nothing is refreshed.
 	ended: bool,
 }
@@ -117,6 +123,8 @@ struct Refreshed {
 	pushes: Vec<(String, Vec<Arc<Object>>, u64)>,
 	/// Each track's clean end, if it has one, once the prefix holds `.end`.
 	ends: Option<Vec<(String, Option<End>)>>,
+	/// Every listed track still skipped for its missing `.info`.
+	expired: HashSet<String>,
 }
 
 /// A track as a refresh starts: where its listing resumes and whether its feed started.
@@ -130,8 +138,8 @@ impl<S: ObjectStore> Consumer<S> {
 	/// List `store`'s prefix and create every stored track on `broadcast`, so a host can announce
 	/// it with every track listed.
 	///
-	/// Fails with [`Error::NotFound`] when the prefix holds no track, and with [`Error::Path`]
-	/// when it holds a key the layout does not name.
+	/// Fails with [`Error::NotFound`] when the prefix holds no track with its `.info`, and with
+	/// [`Error::Path`] when it holds a key the layout does not name.
 	pub async fn open(store: Store<S>, broadcast: broadcast::Producer, config: Config) -> Result<Self> {
 		let shared = Arc::new(Shared {
 			store,
@@ -148,9 +156,10 @@ impl<S: ObjectStore> Consumer<S> {
 			broadcast,
 			refresh: config.refresh,
 			tracks: HashMap::new(),
+			expired: HashSet::new(),
 			ended: false,
 		};
-		let refreshed = refresh(consumer.shared.clone(), Vec::new()).await?;
+		let refreshed = refresh(consumer.shared.clone(), Vec::new(), HashSet::new()).await?;
 		if refreshed.added.is_empty() {
 			return Err(Error::NotFound(consumer.shared.store.prefix().to_string()));
 		}
@@ -184,11 +193,11 @@ impl<S: ObjectStore> Consumer<S> {
 		loop {
 			if refreshing.is_none() && !self.ended {
 				let snapshots = self.snapshots();
-				let (shared, period) = (self.shared.clone(), self.refresh);
+				let (shared, period, expired) = (self.shared.clone(), self.refresh, self.expired.clone());
 				refreshing = Some(
 					async move {
 						kio::clock::sleep(period).await;
-						refresh(shared, snapshots).await
+						refresh(shared, snapshots, expired).await
 					}
 					.boxed(),
 				);
@@ -242,6 +251,7 @@ impl<S: ObjectStore> Consumer<S> {
 	}
 
 	fn apply(&mut self, refreshed: Refreshed) -> Result<()> {
+		self.expired = refreshed.expired;
 		for (name, info, index) in refreshed.added {
 			let producer = self
 				.broadcast
@@ -275,8 +285,13 @@ impl<S: ObjectStore> Consumer<S> {
 }
 
 /// List the prefix for added tracks and `.end`, then each track after its newest key, and GET
-/// what each track's live feed takes next.
-async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapshot>) -> Result<Refreshed> {
+/// what each track's live feed takes next. `expired` names the tracks already confirmed to have
+/// lost their `.info`.
+async fn refresh<S: ObjectStore>(
+	shared: Arc<Shared<S>>,
+	mut tracks: Vec<Snapshot>,
+	expired: HashSet<String>,
+) -> Result<Refreshed> {
 	let store = &shared.store;
 	let prefix = store.prefix();
 	let scope = (!prefix.as_ref().is_empty()).then_some(prefix);
@@ -300,7 +315,10 @@ async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapsho
 		if tracks.iter().any(|track| track.name == name) {
 			continue;
 		}
-		let stored = index::info(store.inner(), &dir).await?;
+		let Some(stored) = index::info(store.inner(), &dir, expired.contains(&name)).await? else {
+			refreshed.expired.insert(name);
+			continue;
+		};
 		let info = track::info(&stored)?;
 		let index = Arc::new(Mutex::new(Index::new(dir, &stored)?));
 		refreshed.added.push((name.clone(), info, index.clone()));

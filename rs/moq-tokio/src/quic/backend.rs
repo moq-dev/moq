@@ -556,6 +556,15 @@ impl Client {
 }
 
 impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::InvalidDnsName | Self::InvalidScheme | Self::UnsupportedScheme(_) => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+
 	pub(crate) fn connect_error(&self) -> Option<crate::ConnectError> {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
@@ -1056,14 +1065,14 @@ mod tests {
 
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
-		tokio::spawn(async move {
+		tokio::spawn(crate::runtime::boxed(async move {
 			let (mut socket, _) = listener.accept().await.unwrap();
 			let mut buf = [0; 1024];
 			let _ = socket.read(&mut buf).await;
 			let _ = socket
 				.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
 				.await;
-		});
+		}));
 
 		let config = connect::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -1331,11 +1340,11 @@ mod tests {
 		.expect("server init");
 		let addr = server.local_addr();
 
-		let accepted = tokio::spawn(async move {
+		let accepted = tokio::spawn(crate::runtime::boxed(async move {
 			let incoming = server.accept().await.expect("no incoming connection");
 			let conn = incoming.accept().expect("accept").await.expect("handshake");
 			Controller::of(&conn)
-		});
+		}));
 
 		// tls::Connect has a private field, so it can't be built with a struct literal.
 		let mut tls_config = crate::tls::Connect::default();

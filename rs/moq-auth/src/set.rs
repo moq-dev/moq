@@ -10,7 +10,9 @@ use std::sync::Arc;
 ///
 /// No two keys share a `kid`: a token selects its key by `kid`, so a duplicate would make the
 /// verifying key depend on the order the set happens to list them in.
-#[derive(Default, Clone)]
+///
+/// `Debug` prints each key's redacted `Debug`, never its secret.
+#[derive(Default, Clone, Debug)]
 pub struct KeySet {
 	keys: Vec<Arc<Key>>,
 	// Each `kid` to its key's index in `keys`, so a lookup costs one hash however large the set and
@@ -193,6 +195,16 @@ mod tests {
 		assert!(matches!(set, Err(KeyError::DuplicateKid(kid)) if kid == "1"));
 		let set = KeySet::new([create_test_key(Some("1")), create_test_key(None), create_test_key(None)]).unwrap();
 		assert_eq!(set.keys().len(), 3);
+	}
+
+	/// A parsed set runs the same check, so a key set handed over in memory and one
+	/// read from a file refuse a repeated `kid` alike.
+	#[test]
+	fn parsing_refuses_a_duplicate_kid() {
+		let key = r#"{"kty":"oct","k":"2AJvfDJMVfWe9WMRPJP-4zCGN8F62LOy3dUr--rogR8","alg":"HS256","key_ops":["verify","sign"],"kid":"1"}"#;
+		let json = format!(r#"{{"keys":[{key},{key}]}}"#);
+		let err = KeySet::from_str(&json).unwrap_err();
+		assert!(err.to_string().contains("duplicate kid 1"), "{err}");
 	}
 
 	#[test]

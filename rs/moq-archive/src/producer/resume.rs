@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use bytes::Bytes;
 use futures::TryStreamExt;
 use moq_net::track::Position;
 use object_store::path::Path;
@@ -19,9 +20,24 @@ pub(super) struct StoredSkip {
 	pub path: Path,
 }
 
+/// One track directory as found.
+pub(super) enum Resumed {
+	/// A readable track.
+	Held(Stored),
+	/// `.info` expired, as under a lifecycle rule, while objects remain. A run listing the track
+	/// fails with [`Error::NotFound`] at this path, since a fresh `.info` cannot vouch for them.
+	Expired(Path),
+	/// `.info` and every object expired, leaving at most a stale `end` (which a returning track
+	/// deletes before creating `.info`) and/or surviving `.skips/<track>/` records whose sequence
+	/// numbers a returning track continues past.
+	Gone { stored_end: bool, next_skip: u64 },
+}
+
 /// One track as stored.
 pub(super) struct Stored {
 	pub info: Info,
+	/// `.info` exactly as stored, which a refresh rewrites.
+	pub info_bytes: Bytes,
 	/// Media objects a newer media object superseded, oldest first, with their starting group.
 	pub superseded: Vec<(u64, Path)>,
 	/// The newest media object and any end-only continuation.
@@ -38,8 +54,8 @@ pub(super) struct Stored {
 	pub end: Option<End>,
 }
 
-/// Every stored track by name, or `None` when the broadcast's `.end` says it is complete.
-pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<Option<HashMap<String, Stored>>> {
+/// Every track directory by name, or `None` when the broadcast's `.end` says it is complete.
+pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<Option<HashMap<String, Resumed>>> {
 	let prefix = store.prefix();
 	let scope = (!prefix.as_ref().is_empty()).then_some(prefix);
 	let listed = store.inner().list_with_delimiter(scope).await?;
@@ -86,23 +102,38 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 					layout::parse_skip(file_seg.as_ref())?,
 				)
 			};
-			if !tracks.contains_key(&track_name) {
-				return Err(Error::Path(entry.location.to_string()));
-			}
 			by_track.entry(track_name).or_default().push((seq, entry.location));
 		}
 		for (name, mut records) in by_track {
 			records.sort();
-			let track = tracks.get_mut(&name).expect("track existence checked above");
-			track.next_skip = records
+			let next_skip = records
 				.last()
 				.map_or(Ok(0), |(seq, _)| seq.checked_add(1).ok_or(Error::Overflow))?;
-			if dvr {
-				for (seq, path) in records {
-					let bytes = store.inner().get(&path).await?.bytes().await?;
-					let record = SkipRecord::decode(bytes)?;
-					let high = record.skips.last().ok_or(Error::Empty)?.end - 1;
-					track.skips.push(StoredSkip { seq, high, path });
+			match tracks.get_mut(&name) {
+				Some(Resumed::Held(track)) => {
+					track.next_skip = next_skip;
+					if dvr {
+						for (seq, path) in records {
+							let bytes = store.inner().get(&path).await?.bytes().await?;
+							let record = SkipRecord::decode(bytes)?;
+							let high = record.skips.last().ok_or(Error::Empty)?.end - 1;
+							track.skips.push(StoredSkip { seq, high, path });
+						}
+					}
+				}
+				Some(Resumed::Gone { next_skip: slot, .. }) => *slot = next_skip,
+				Some(Resumed::Expired(_)) => {}
+				None => {
+					// A lifecycle rule may have expired the track's directory while `.skips/<track>/`
+					// records remain; ignore them unless the track returns, in which case continue
+					// past their sequence numbers without create-only collisions.
+					tracks.insert(
+						name,
+						Resumed::Gone {
+							stored_end: false,
+							next_skip,
+						},
+					);
 				}
 			}
 		}
@@ -111,22 +142,23 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 	Ok(Some(tracks))
 }
 
-async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stored> {
+async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resumed> {
 	let entries: Vec<_> = store.inner().list(Some(dir)).try_collect().await?;
 
 	// Every key read here comes from the listing: a store may refuse, rather than report missing,
 	// a GET of a key it does not hold. `.info` is decoded first, so an archive in another format
 	// version is refused as such, whatever its other keys look like. The producer writes it before
-	// anything else of its track.
+	// anything else of its track, so only expiry or a manual delete leaves a directory without it.
 	let info_path = crate::path::push(dir, layout::TRACK_INFO)?;
-	if !entries.iter().any(|entry| entry.location == info_path) {
-		return Err(Error::NotFound(info_path.to_string()));
-	}
-	let info = Info::decode(&store.inner().get(&info_path).await?.bytes().await?)?;
-	let timed = info.timescale.is_some();
-
+	let info = match entries.iter().any(|entry| entry.location == info_path) {
+		true => {
+			let bytes = store.inner().get(&info_path).await?.bytes().await?;
+			Some((Info::decode(&bytes)?, bytes))
+		}
+		false => None,
+	};
+	let mut end_path = None;
 	let mut objects: Vec<(Start, Path)> = Vec::new();
-	let mut end = None;
 	for entry in entries {
 		// A flat listing only returns objects directly under the track; anything deeper is foreign.
 		if entry.location.prefix_match(dir).is_none_or(|parts| parts.count() != 1) {
@@ -138,10 +170,24 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 			.ok_or_else(|| Error::Path(entry.location.to_string()))?;
 		match Name::parse(filename)? {
 			Name::Info => {}
-			Name::End => end = Some(End::decode(&store.inner().get(&entry.location).await?.bytes().await?)?),
+			Name::End => end_path = Some(entry.location),
 			Name::Object(start) => objects.push((start, entry.location)),
 		}
 	}
+	let Some((info, info_bytes)) = info else {
+		return Ok(match objects.is_empty() {
+			true => Resumed::Gone {
+				stored_end: end_path.is_some(),
+				next_skip: 0,
+			},
+			false => Resumed::Expired(info_path),
+		});
+	};
+	let timed = info.timescale.is_some();
+	let end = match end_path {
+		Some(path) => Some(End::decode(&store.inner().get(&path).await?.bytes().await?)?),
+		None => None,
+	};
 	objects.sort();
 
 	let mut retained = 0;
@@ -162,8 +208,9 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 
 	let newest = objects.split_off(objects.len().saturating_sub(retained));
 	let superseded = objects.into_iter().map(|(start, path)| (start.group, path)).collect();
-	Ok(Stored {
+	Ok(Resumed::Held(Stored {
 		info,
+		info_bytes,
 		superseded,
 		newest: newest.into_iter().map(|(_, path)| path).collect(),
 		skips: Vec::new(),
@@ -171,5 +218,5 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 		flushed_high,
 		next_skip: 0,
 		end,
-	})
+	}))
 }

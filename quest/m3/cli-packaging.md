@@ -19,7 +19,7 @@ Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit), superseding the
 2026-10-26 "defaults stay lean" / `--features full` plan: ✅ turn `capture` and
 `play` (alongside `transcode`, `openh264`, `vaapi`, `nvidia`, and `v4l2` where
 the platform supports them, matching the library `capture` defaults in
-[ALSA without a load-time link](/quest/m3/capture-alsa-link.md)) **on in
+[ALSA without a load-time link](/quest/0.22.x/capture-alsa-link.md)) **on in
 `moq-cli`'s `default` features** once Linux audio and PipeWire load their system
 libraries at runtime, keeping individual opt-out flags for minimal
 `default-features = false` builds (rejected: keeping defaults lean and requiring
@@ -32,7 +32,7 @@ The individual sub-features stay, so a self-compiler can still pick a subset
 with `--no-default-features`. `vaapi` and `nvidia` load their driver libraries
 at runtime (dlopen), so they belong in `default`. On Linux the microphone pulls
 ALSA through cpal at load time, which is why turning `capture` on in `default`
-waits on [ALSA without a load-time link](/quest/m3/capture-alsa-link.md);
+waits on [ALSA without a load-time link](/quest/0.22.x/capture-alsa-link.md);
 `play` pulls winit plus a GPU stack. macOS and Windows use OS frameworks and
 add nothing.
 
@@ -69,7 +69,7 @@ encodes through rkmpp in a vendor kernel, not V4L2, so it stays on the
 follow-up): ✅ that happens through kodecs: moq-video's PipeWire capture
 moves to `kodecs-pipewire` ([moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md))
 and moq-audio's Linux hosts load at runtime
-([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)), so `default` carries
+([Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md)), so `default` carries
 PipeWire (rejected: keeping the wait on a cpal release); moq-video's comes
 with its `capture`, which it folds into.
 
@@ -83,7 +83,7 @@ and `moq-audio/capture` explicitly, and `default` enables `capture` and `play`.
 Decided 2026-11-15 (maintainer, /quest-complete): ✅ (A) wait for the cpal
 release that loads libasound at runtime (RustAudio/cpal#1421 is open; the last
 release is 0.18.2), so this stays blocked on
-[ALSA without a load-time link](/quest/m3/capture-alsa-link.md), and ✅ (D)
+[ALSA without a load-time link](/quest/0.22.x/capture-alsa-link.md), and ✅ (D)
 fork cpal, alsa, and alsa-sys only once the wait becomes a blocker (rejected:
 (B) ship on macOS and Windows first and leave Linux waiting; (C) Linux
 release binaries take libasound as a load-time requirement). Superseded
@@ -92,5 +92,5 @@ crates, so neither the cpal release nor the fork is needed.
 
 ## Required
 
-- [Audio capture without runtime system libraries](/quest/m3/capture-alsa-link.md) - the microphone path must start without system audio libraries before every distribution can ship it
+- [Audio capture without runtime system libraries](/quest/0.22.x/capture-alsa-link.md) - the microphone path must start without system audio libraries before every distribution can ship it
 - [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md) - `default` carries PipeWire once moq-video's `capture` loads libpipewire at runtime

@@ -304,8 +304,26 @@ fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Option<Pat
 	Ok((objects, end))
 }
 
-/// A track's `.info`.
-pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path) -> Result<Info> {
+/// A track's `.info`, or `None` when it expired, as under a store lifecycle rule. `expired` says
+/// an earlier call confirmed that already, so a failed GET alone keeps it so.
+///
+/// A store scoped to a prefix may refuse a GET of a missing key rather than report it missing,
+/// so only a listing of the directory that ends without `.info` confirms it gone, as in
+/// [`pruned`]; one that holds it lets the GET's error stand.
+pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path, expired: bool) -> Result<Option<Info>> {
 	let path = crate::path::push(dir, layout::TRACK_INFO)?;
-	Info::decode(&store.get(&path).await?.bytes().await?)
+	let got = match store.get(&path).await {
+		Ok(got) => got,
+		Err(_) if expired => return Ok(None),
+		Err(err) => {
+			let mut listing = store.list(Some(dir));
+			while let Some(meta) = listing.try_next().await? {
+				if meta.location == path {
+					return Err(err.into());
+				}
+			}
+			return Ok(None);
+		}
+	};
+	Ok(Some(Info::decode(&got.bytes().await?)?))
 }

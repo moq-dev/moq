@@ -140,15 +140,15 @@ module() {
 # maturin bundles rs/moq-ffi into the moq-ffi wheel, and the other bindings
 # generate from it, built by the `cargo build-ffi` alias in .cargo/config.toml.
 # Each binding's check also compiles its doc samples. Python, Kotlin, and Swift
-# render through the rs/uniffi-bindgen generator fork. kt, swift, go, cpp, and
-# obs_compile each build moq-ffi's cdylib with the same features and profile
+# render through the rs/uniffi-bindgen generator fork. kt, swift, go, and cpp
+# each build moq-ffi's cdylib with the same features and profile
 # before reading target/debug/libmoq_ffi.so. Cargo runs one build at a time per
 # target directory and leaves a fresh output untouched, so the first of those
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
-# another reads it. py and dart share target/ffi-testing (and lane=ffi_testing)
-# for their testing,openh264 builds, and carla runs its tools outside py's venv.
+# another reads it. py takes target/ffi-testing for its testing,openh264
+# build, and carla runs its tools outside py's venv.
 module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
-    tools='uv' compiles=check lane=ffi_testing
+    tools='uv' compiles=check
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
 # moq-cli builds the Rust interop clients as examples from outside its
 # crate; sh/rs/select.test.py fails when a target's directory is missing.
@@ -172,18 +172,12 @@ module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
 module cargo_nix '((^|/)(Cargo\.(toml|lock)|build\.rs)$|^rs/.*/src/(lib\.rs|main\.rs|bin/)|^rs/(Cargo\.nix|crate-hashes\.json)$|^sh/rs/cargo-nix\.sh$|^flake\.lock$)' \
     tools='nix nixfmt cargo' fix
 # The C package links libmoq's native-libs lists, and the C++ package's FFI
-# pin. Both packages format with sh/clang-format.sh and OBS's style file.
-module c '^(\.cargo/config\.toml$|c/|sh/c/|sh/clang-format\.sh$|cpp/obs/\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
+# pin. Both packages format with sh/clang-format.sh and root .clang-format.
+module c '^(\.cargo/config\.toml$|c/|sh/c/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
     tools='cargo cmake cc c++ pkg-config uniffi-bindgen-cpp clang-format' compiles=check fix
 # The package links libmoq's native-libs lists, and compiles its doc samples.
-# It shares a lane with obs_compile because both build cpp/moq/build.
-module cpp '^(\.cargo/config\.toml$|cpp/moq/|cpp/justfile$|sh/cpp/|sh/clang-format\.sh$|cpp/obs/\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
+module cpp '^(\.cargo/config\.toml$|cpp/moq/|cpp/justfile$|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
     tools='cargo cmake c++ uniffi-bindgen-cpp clang-format' compiles=check lane=cpp fix
-# The plugin and its tests call through the bindings generated from cpp/moq
-# and moq-ffi and link through libmoq's native-libs lists, and flake.nix owns
-# the libobs headers it compiles against.
-module obs_compile '^(\.cargo/config\.toml$|cpp/obs/|cpp/moq/|sh/obs/|rs/moq-ffi/|rs/libmoq/native-libs/|flake\.nix$)' \
-    tools='cargo cmake pkg-config uniffi-bindgen-cpp' compiles=check lane=cpp
 # Dependency setup uses sh/js/install.py (locked) across every entry point,
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
 # Biome lints every file type below; it also reads Markdown, but with its
@@ -229,8 +223,12 @@ module flake '(^\.cargo/|^rs/.*\.(toml|txt|ptx|in)$|^Cargo\.(toml|lock)$|^rust-t
 module bench '^bench/' \
     tools='cargo' compiles=check flake=swole
 # The CARLA demo's simulator worker and launchers. Its player is a JS
-# package, so that module covers it.
-module carla '^demo/carla/(sim/|justfile$)' \
+# package, so that module covers it. Both Python demos type-check against the
+# in-tree moq wrapper, so its changes run them too.
+module carla '^(demo/carla/(sim/|justfile$)|py/moq-rs/)' \
+    tools='uv'
+# The self-hosted Voice AI demo worker and launchers.
+module voice '^(demo/voice/|py/moq-rs/)' \
     tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
@@ -298,10 +296,6 @@ module moq_sh '^infra/moq-sh/' \
 # as does a bump of the flake-pinned validator.
 module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
     tools='quest' flake=quest
-# `obs check` compares the OBS pinned in buildspec.json, flake.nix, nixpkgs,
-# and @moq/obs, and nixpkgs moves on a flake.lock bump alone.
-module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
-    tools='clang-format cmake gersemi jq' fix
 # Ruff lints and formats every Python file under the nearest pyproject.toml.
 module python '(\.pyi?|(^|/)pyproject\.toml)$' \
     tools='ruff' fix
@@ -334,12 +328,6 @@ module nix '\.nix$' \
     tools='nixfmt' fix full='^flake\.lock$'
 module justfile '(^|/)justfile$' \
     fix full='^flake\.lock$'
-# dart pins the cdylib generate.sh builds via hooks.user_defines.moq_ffi.library
-# so the Dart build hook never invokes Cargo again. It shares target/ffi-testing
-# (and its lane) with py so both reuse one testing,openh264 dependency build
-# without racing on libmoq_ffi.so.
-module dart '^(\.cargo/config\.toml$|dart/|sh/dart/|rs/moq-ffi/|doc/lib/dart/|doc/lib/samples\.sh$)' \
-    tools='cargo dart uniffi_bindgen_dart' compiles=check lane=ffi_testing fix
 
 # CI and the local check share one selection and one lint/test dispatch.
 verb=$action
@@ -581,7 +569,6 @@ step() {
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
-        check:obs_compile) run just obs compile ;;
         check:flake)
             # Full build logs name a failing check; Nix otherwise keeps only
             # the last 25 lines.
