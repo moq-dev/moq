@@ -185,7 +185,7 @@ moq-uring = { version = "0.22.0", path = "rs/moq-uring", default-features = fals
 moq-video = { version = "0.22.0", path = "rs/moq-video", default-features = false }
 moq-webrtc = { version = "0.22.0", path = "rs/moq-webrtc" }
 mp4-atom = "0.17.1"
-naga = "30"
+naga = "31"
 nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 num_enum = "0.7"
 objc2 = "0.6.4"
@@ -253,7 +253,7 @@ usage-rs = "7.3.0"
 uuid = { version = "1.26", features = ["v7"] }
 web-transport-proto = "0.7.0"
 web-transport-trait = "0.5"
-wgpu = "30"
+wgpu = "31"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }

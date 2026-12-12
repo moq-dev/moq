@@ -294,7 +294,7 @@ objc2-screen-capture-kit = { workspace = true }
 # Security cover the `render` export's textures shared from wgpu's device, so this
 # stays on the `windows` version wgpu-hal uses: the export passes its COM types
 # across that boundary.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Metadata",
     "Graphics_Capture",
