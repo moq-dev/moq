@@ -233,6 +233,11 @@ failover handle:
   while a lone ACK spends the anti-amplification budget, validation falls
   back to the address the client left, and server-to-client data stops
   while both ends stay alive. Pre-existing on `main`, on one path too.
+- A CONNECTION_CLOSE goes out only on the data path, which moves only once
+  it is abandoned, so a close while the data path is silent and another
+  path is live is lost, and the peer waits out its own idle timeout (the
+  counted review, claude-fable-5-2). Failover sends the close on a path
+  that answers.
 
 The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the

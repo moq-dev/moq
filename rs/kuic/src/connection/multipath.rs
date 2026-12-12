@@ -1915,11 +1915,13 @@ mod tests {
 	use super::*;
 
 	/// However IDs are spent and credited back, at most the path limit stay unspent, and the walk
-	/// over them yields what checking every ID against the spent ones would, from any start
+	/// over them yields what checking every ID against the spent ones would, from any start: a
+	/// thousand schedules, each from a seed of its own a failure names
 	#[test]
 	fn unretired_matches_every_id_checked() {
-		let mut rng = rand::rng();
-		for _ in 0..1000 {
+		use rand::SeedableRng;
+		for seed in 0..1000 {
+			let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
 			let mut mp = Multipath::new(NonZeroU8::new(4).unwrap(), PathId(64), "[::1]:1".parse().unwrap(), None);
 			let mut spent = std::collections::BTreeSet::new();
 			for _ in 0..rng.random_range(0..40) {
@@ -1935,16 +1937,16 @@ mod tests {
 						spent.insert(id);
 					}
 				}
-				assert!(mp.unspent.len() <= 4);
+				assert!(mp.unspent.len() <= 4, "seed {seed}");
 			}
 			let (from, through) = (rng.random_range(0..70), PathId(rng.random_range(0..70)));
 			let naive: Vec<_> = (from..=through.0)
 				.map(PathId)
 				.filter(|&id| id <= mp.local_max && !spent.contains(&id))
 				.collect();
-			assert_eq!(mp.unretired(from, through).collect::<Vec<_>>(), naive);
+			assert_eq!(mp.unretired(from, through).collect::<Vec<_>>(), naive, "seed {seed}");
 			for id in (0..70).map(PathId) {
-				assert_eq!(mp.is_retired(id), spent.contains(&id), "{id}");
+				assert_eq!(mp.is_retired(id), spent.contains(&id), "{id}, seed {seed}");
 			}
 		}
 	}
