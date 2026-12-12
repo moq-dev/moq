@@ -179,8 +179,8 @@ export class Connection {
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
 	 * Set on an auth rejection, when a private retry window expires, or when {@link versions} names
-	 * one this build cannot offer. Cleared when a new URL or version list, or a disable/re-enable,
-	 * starts another key, not on a page hide/show.
+	 * one this build cannot offer. Cleared when the URL is cleared, the handle is disabled, or a
+	 * new URL or version list starts another key, not on a page hide/show.
 	 */
 	readonly error: Getter<Error | undefined>;
 
@@ -362,7 +362,10 @@ export class Connection {
 
 			const versions = offered(list);
 			if (versions instanceof Error) {
-				signals.run((effect) => effect.set(this.#error, versions, undefined));
+				signals.run((effect) => {
+					if (!effect.get(this.enabled) || !effect.get(href)) return;
+					effect.set(this.#error, versions, undefined);
+				});
 				return;
 			}
 
