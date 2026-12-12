@@ -13,25 +13,51 @@ use moq_net::{Timescale, group};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
-use super::Shared;
-use super::resume::Stored;
+use super::resume::Resumed;
+use super::{Held, Recorded, Shared};
 use crate::layout::{self, End, Entry, Frame, Object};
 use crate::{Error, Info, Result};
 
 /// Record each run of the track `name` reported through `queue`, until the queue closes with the
-/// broadcast's listing. Returns the last run's clean end, none when it stopped without finishing,
-/// or the stored end when no run recorded anything.
+/// broadcast's listing or a finish. Reports the last run's clean end, none when it stopped
+/// without finishing, or the stored end when no run recorded anything.
 pub(super) async fn record<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
 	name: String,
 	queue: kio::Queue<moq_net::track::Info>,
-	stored: Option<Stored>,
-) -> Result<(String, Option<End>)> {
+	stored: Option<Resumed>,
+) -> Result<Recorded> {
 	let mut track = Track::new(shared, &name, stored)?;
 	while let Some(info) = track.idle(&queue).await? {
 		track.end = track.run(&info).await?;
 	}
-	Ok((name, track.end))
+	// Whatever end the track gets next, `.info` is no older than its newest object.
+	track.refresh(Refresh::End).await?;
+	let held = track.info.is_some().then(|| Held {
+		end: track.end,
+		reached: track.reached.unwrap_or(Position::new(0, 0)),
+	});
+	Ok(Recorded { name, held })
+}
+
+/// What a `.info` rewrite precedes.
+#[derive(Clone, Copy)]
+enum Refresh {
+	/// An object, which rewrites once the last write is older than the interval.
+	Object,
+	/// The track's end, which rewrites once an object was stored since the last write.
+	End,
+}
+
+/// A track's stored properties and when they were last written.
+struct Properties {
+	info: Info,
+	/// `.info` exactly as stored, kept for a rewrite.
+	bytes: Bytes,
+	/// When `.info` was last written, unknown for one this run did not write.
+	written: Option<Instant>,
+	/// Whether an object was stored since that write, or since resuming a track holding some.
+	owed: bool,
 }
 
 struct Track<S> {
@@ -39,10 +65,14 @@ struct Track<S> {
 	name: String,
 	dir: Path,
 	/// The stored properties, once read on resume or written.
-	info: Option<Info>,
+	info: Option<Properties>,
 	timescale: Option<Timescale>,
-	/// The first position not stored yet, unknown until something is.
+	/// The first position not stored yet, unknown until something is. It moves past a group
+	/// that ended unstored, so it is where reading continues, not where storage ends.
 	next: Option<Position>,
+	/// Just past the last queued frame or group end, as resume reads it back from the newest
+	/// object. Unknown until something is.
+	reached: Option<Position>,
 	/// The object being filled.
 	object: Option<Building>,
 	/// The newest media object and its end-only continuation, kept together by DVR.
@@ -52,7 +82,8 @@ struct Track<S> {
 	/// Writes owed to the store, in order.
 	puts: Vec<(Path, Bytes)>,
 	end: Option<End>,
-	/// Whether an earlier session stored an `end` that a run continuing the track must delete.
+	/// Whether an earlier session stored an `end` that a run continuing the track must delete,
+	/// or that an expired track left behind, which goes before `.info` is created.
 	stored_end: bool,
 }
 
@@ -72,10 +103,11 @@ enum Event {
 	Frame(u64, moq_net::Result<Option<moq_net::frame::Frame>>),
 	Next(moq_net::Result<Option<group::Consumer>>),
 	Timer,
+	Finish,
 }
 
 impl<S: ObjectStore> Track<S> {
-	fn new(shared: Arc<Shared<S>>, name: &str, stored: Option<Stored>) -> Result<Self> {
+	fn new(shared: Arc<Shared<S>>, name: &str, stored: Option<Resumed>) -> Result<Self> {
 		let dir = layout::track_dir(shared.store.prefix(), name)?;
 		let mut track = Self {
 			shared,
@@ -84,6 +116,7 @@ impl<S: ObjectStore> Track<S> {
 			info: None,
 			timescale: None,
 			next: None,
+			reached: None,
 			object: None,
 			newest: Vec::new(),
 			superseded: VecDeque::new(),
@@ -91,15 +124,28 @@ impl<S: ObjectStore> Track<S> {
 			end: None,
 			stored_end: false,
 		};
-		let Some(stored) = stored else {
-			return Ok(track);
+		let stored = match stored {
+			None => return Ok(track),
+			Some(Resumed::Held(stored)) => stored,
+			// Only an `end` may survive, and it is never this track's: a refused run returns none.
+			Some(Resumed::Gone) => {
+				track.stored_end = true;
+				return Ok(track);
+			}
+			Some(Resumed::Expired(info)) => return Err(Error::NotFound(info.to_string())),
 		};
 
 		track.timescale = stored.info.timescale;
-		track.info = Some(stored.info);
+		track.info = Some(Properties {
+			info: stored.info,
+			bytes: stored.info_bytes,
+			written: None,
+			owed: stored.next.is_some(),
+		});
 		track.stored_end = stored.end.is_some();
 		track.end = stored.end;
 		track.next = stored.next;
+		track.reached = stored.next;
 		track.newest = stored.newest;
 		if track.shared.config.dvr.is_some() {
 			// Their age is unknown, so their window starts now.
@@ -110,7 +156,7 @@ impl<S: ObjectStore> Track<S> {
 	}
 
 	/// Wait for the next run, pruning meanwhile: the queued track info, which the listing keeps
-	/// to the newest, or `None` once the listing ended.
+	/// to the newest, or `None` once the listing ended or a finish closed the queue.
 	async fn idle(&mut self, queue: &kio::Queue<moq_net::track::Info>) -> Result<Option<moq_net::track::Info>> {
 		loop {
 			let mut timer = self.prune_at().map(|at| Box::pin(kio::clock::sleep_until(at)));
@@ -141,7 +187,7 @@ impl<S: ObjectStore> Track<S> {
 	/// Store the track's properties before its first object, refusing ones that changed.
 	async fn properties(&mut self, source: &moq_net::track::Info) -> Result<()> {
 		let info = Info::new(source.priority, source.timescale)?;
-		if let Some(existing) = &self.info {
+		if let Some(Properties { info: existing, .. }) = &self.info {
 			if existing.priority != info.priority {
 				return Err(Error::Priority {
 					existing: existing.priority,
@@ -155,13 +201,52 @@ impl<S: ObjectStore> Track<S> {
 				});
 			}
 		} else {
-			// A resumed `.info` is never rewritten: an overwrite would drop members a newer
-			// writer added.
+			// An expired track's surviving `end` goes first, so it never stands beside the new
+			// `.info` as this track's end.
+			if self.stored_end {
+				self.forget_end().await?;
+				self.stored_end = false;
+			}
 			let mode = self.shared.config.put_mode();
-			self.shared.store.put_info(&self.name, &info, mode).await?;
+			let now = kio::clock::now();
+			let (bytes, created) = self.shared.store.put_info(&self.name, &info, mode).await?;
+			self.info = Some(Properties {
+				info,
+				bytes,
+				// One already there was written at an unknown time.
+				written: created.then_some(now),
+				owed: false,
+			});
 		}
 		self.timescale = source.timescale;
-		self.info = Some(info);
+		Ok(())
+	}
+
+	/// Rewrite `.info` before `next` when [`Config::info_refresh`](super::Config::info_refresh)
+	/// says it is due. The rewrite is the exact stored bytes, so it keeps every member they hold,
+	/// even ones a newer writer added; `.info` never changes for a track, so it replaces nothing.
+	async fn refresh(&mut self, next: Refresh) -> Result<()> {
+		let Some(interval) = self.shared.config.info_refresh else {
+			return Ok(());
+		};
+		let Some(properties) = &mut self.info else {
+			return Ok(());
+		};
+		let now = kio::clock::now();
+		let due = match next {
+			Refresh::Object => properties
+				.written
+				.is_none_or(|written| now.saturating_duration_since(written) >= interval),
+			Refresh::End => properties.owed,
+		};
+		if !due {
+			return Ok(());
+		}
+		let path = crate::path::push(&self.dir, layout::TRACK_INFO)?;
+		let payload = PutPayload::from(properties.bytes.clone());
+		self.shared.store.inner().put(&path, payload).await?;
+		properties.written = Some(now);
+		properties.owed = false;
 		Ok(())
 	}
 
@@ -176,12 +261,23 @@ impl<S: ObjectStore> Track<S> {
 		let subscription = Subscription::default().with_ranges([range.with_order(Order::Ascending)]);
 
 		let subscribed = match self.shared.broadcast.track(&self.name) {
-			Ok(track) => track.subscribe(subscription).await,
-			Err(err) => Err(err),
+			Ok(track) => {
+				let mut subscribe = std::pin::pin!(track.subscribe(subscription));
+				kio::wait(|waiter| {
+					if self.shared.poll_finish(waiter).is_ready() {
+						return Poll::Ready(None);
+					}
+					waiter.poll_future(subscribe.as_mut()).map(Some)
+				})
+				.await
+			}
+			Err(err) => Some(Err(err)),
 		};
 		let subscriber = match subscribed {
-			Ok(subscriber) => subscriber,
-			Err(_) => {
+			// Finished before the run began, so the track stays as it was.
+			None => return Ok(self.end),
+			Some(Ok(subscriber)) => subscriber,
+			Some(Err(_)) => {
 				// The track keeps its `.info`, and a refused run that recorded nothing keeps the
 				// end the track already had.
 				self.properties(info).await?;
@@ -203,8 +299,8 @@ impl<S: ObjectStore> Track<S> {
 		let mut ordered = subscriber.ordered();
 		// The group being stored, frame by frame.
 		let mut current: Option<Box<group::Consumer>> = None;
-		// Whether the groups ended with an error.
-		let mut failed = false;
+		// Whether the groups ended with an error, or a finish stopped reading them.
+		let mut stopped = false;
 		loop {
 			self.flush_due(kio::clock::now())?;
 			self.write().await?;
@@ -216,6 +312,10 @@ impl<S: ObjectStore> Track<S> {
 				.min()
 				.map(|at| Box::pin(kio::clock::sleep_until(at)));
 			let event = kio::wait(|waiter| {
+				// Ahead of every read: nothing read after the finish is stored.
+				if self.shared.poll_finish(waiter).is_ready() {
+					return Poll::Ready(Event::Finish);
+				}
 				match current.as_mut() {
 					Some(current) => {
 						let index = current.index();
@@ -253,16 +353,17 @@ impl<S: ObjectStore> Track<S> {
 					current = Some(group);
 				}
 				Event::Next(Ok(None)) => break,
-				Event::Next(Err(_)) => {
-					failed = true;
+				Event::Next(Err(_)) | Event::Finish => {
+					stopped = true;
 					break;
 				}
 				Event::Timer => {}
 			}
 		}
 
-		// A track that stopped without finishing stores no end.
-		let end = match failed {
+		// A track that stopped without finishing stores no end. A finish marks it later, where
+		// storage reached.
+		let end = match stopped {
 			true => None,
 			false => kio::wait(|waiter| ordered.poll_finished(waiter))
 				.await
@@ -434,13 +535,19 @@ impl<S: ObjectStore> Track<S> {
 		let bytes = object.encode(self.timescale.is_some())?;
 		let path = crate::path::push(&self.dir, &object.start()?.name()?)?;
 		self.puts.push((path.clone(), bytes));
+		// What resume reads back from the newest object, so a finish now or after a restart agree.
+		self.reached = Some(object.next()?);
 		Ok(path)
 	}
 
 	/// Perform the owed writes in order.
 	async fn write(&mut self) -> Result<()> {
-		let store = self.shared.store.inner();
 		for (path, bytes) in std::mem::take(&mut self.puts) {
+			self.refresh(Refresh::Object).await?;
+			if let Some(properties) = &mut self.info {
+				properties.owed = true;
+			}
+			let store = self.shared.store.inner();
 			let payload = PutPayload::from(bytes.clone());
 			match store
 				.put_opts(&path, payload, self.shared.config.put_mode().into())

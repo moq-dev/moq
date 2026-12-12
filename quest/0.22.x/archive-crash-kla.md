@@ -32,4 +32,3 @@ Public API: none. Wire: none.
 - [Provision sealed test archive and read-only credential for invariants audit](/quest/0.22.0/invariants-test-archive.md) - real-bucket audit sampling complementing this exhaustive model
 - [Archive hole verdicts](/quest/m3/archive-hole-verdicts.md) - live vs historical hole-verdict parity
 - [Archive finish pruned newest](/quest/0.22.0/archive-finish-pruned-newest.md) - finish handling when the newest group was pruned
-- [Archive producer finish](/quest/0.22.x/archive-producer-finish.md) - producer finish and `.info` refresh

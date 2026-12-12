@@ -13,7 +13,7 @@ full-codebase audit): ✅ bundle these real low-severity OBS and Dart binding
 bugs into a compact `m3` quest (rejected: dropping low-severity bugs; also
 dropped `moq-boy` and `moq-ffi` internal lock refactors). Updated 2026-12-10
 (maintainer, `/quest-plan` feature audit): dropped the Dart `ListenOptions`
-item because Dart bindings are being deleted in [delete-dart](/quest/0.22.0/delete-dart.md).
+item because Dart bindings are being deleted in [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332).
 
 1. **`cpp/obs/src/moq-output.cpp:631-667`**: track a generation counter for
    `PresentToken` refusal callbacks so a late refusal from a superseded
