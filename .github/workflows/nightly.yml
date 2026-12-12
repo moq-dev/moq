@@ -7,15 +7,12 @@ name: Nightly
 # stays silent on the days nobody pushes. `features` is diff-independent for a
 # different reason: it compiles the workspace at feature sets that share almost
 # no artifacts with the default one, which is several minutes of duplicate work
-# that a PR gate can't justify for how rarely it catches something. `obs` is
-# diff-independent because its push-to-release counterpart can't be: obs.yml has to
-# name the paths that can break an external link to a Rust staticlib, and no
-# list of paths covers every one of them (see the comment there).
+# that a PR gate can't justify for how rarely it catches something.
 #
 # The `release-*` jobs are diff-independent because the release workflows only
 # ever run on a tag: a change that compiles under plain cargo can still break a
 # release artifact (the per-crate Nix build resolves features and filters sources itself,
-# the wheel builds in a manylinux container, the Kotlin/Swift/Go/Dart packages
+# the wheel builds in a manylinux container, the Kotlin/Swift/Go packages
 # link the FFI on every platform) and nothing notices until the tag is pushed.
 #
 # `audio-quality` is here because of what it measures. It plays twenty-eight rows of
@@ -277,18 +274,8 @@ jobs:
             uncached: true
             artifact: js-coverage
             artifact-path: target/coverage/js
-          # OBS (over moq-ffi) and libmoq's C fixtures link a Rust staticlib from
-          # outside cargo, so a stale `rs/libmoq/native-libs/*.txt` breaks them and
-          # no cargo build. No path filter lists every such input, so this
-          # diff-independent run catches the break, a day late.
-          - name: OBS
-            recipe: obs ci
-            shell: .#obs
-          # The OBS unit tests under ThreadSanitizer, against stubbed libobs, so
-          # the plain shell suffices. A loaded run of moq-output-test can take
-          # 60 to 90 s instead of about 8; the suite took 2 to 4.5 min locally.
-          - name: OBS TSan
-            recipe: obs test
+          # libmoq's C fixtures link a Rust staticlib from outside cargo, so a
+          # stale `rs/libmoq/native-libs/*.txt` breaks them and no cargo build.
           - name: libmoq C fixtures
             recipe: rs c-tests
             shell: .#rs
@@ -945,13 +932,6 @@ jobs:
   # A caller has to grant every permission a nested job declares, skipped or
   # not, so these carry the release-time grants. Nothing that runs here uses
   # them.
-  release-dart:
-    name: Release Dart
-    uses: ./.github/workflows/release-dart.yml
-    permissions:
-      contents: read
-      id-token: write
-
   release-js:
     name: Release JS
     uses: ./.github/workflows/release-js.yml
@@ -978,11 +958,10 @@ jobs:
   release-shared-ffi:
     name: Release FFI
     uses: ./.github/workflows/release-shared-ffi.yml
-    # The coordinator's Dart job declares id-token for pub.dev, and its Kotlin jobs
-    # actions: read; a caller grants every permission a nested job declares, used or not.
+    # Its Kotlin jobs declare actions: read; a caller grants every permission a
+    # nested job declares, used or not.
     permissions:
       contents: write
-      id-token: write
       actions: read
 
   release-libmoq:

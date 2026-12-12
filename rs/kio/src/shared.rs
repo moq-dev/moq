@@ -17,10 +17,24 @@ use crate::{
 /// drains, all under one lock so the dedup is a plain lookup rather than a race. It has
 /// no liveness of its own: encode "the other side is gone" as plain state (a counter or
 /// flag inside `T`, maintained by the owning handles' `Clone`/`Drop` under the same lock).
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::Shared<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::Shared<std::rc::Rc<()>>>();
+/// ```
 #[derive(Debug)]
 pub struct Shared<T> {
 	state: Arc<Channel<T>>,
 }
+
+crate::channel::handle_traits!(Shared { state });
 
 impl<T: Default> Default for Shared<T> {
 	#[cfg_attr(debug_assertions, track_caller)]

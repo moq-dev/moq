@@ -345,7 +345,7 @@ case "$action" in
         fi
         # The session driver's Send proof runs on nightly in its own target dir
         # (target/send-depth); keep it sequential so it never overlaps cargo doc.
-        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio)'; then
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio|moq-relay)'; then
             just rs send-depth || fail=1
         fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
@@ -357,7 +357,7 @@ case "$action" in
         # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
         # `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
-            KUIC_TEST_MAX_PATHS=1 just rs test --no-tests=pass "${flags[@]}" -E 'package(=kuic) & kind(lib)' || fail=1
+            KUIC_TEST_MAX_PATHS=4 just rs test --no-tests=pass "${flags[@]}" -E 'package(=kuic) & kind(lib)' || fail=1
         fi
         exit "$fail"
         ;;
@@ -411,7 +411,7 @@ case "$action" in
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
-            KUIC_TEST_MAX_PATHS=1 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
+            KUIC_TEST_MAX_PATHS=4 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
         fi
         ;;
     platform | cross)

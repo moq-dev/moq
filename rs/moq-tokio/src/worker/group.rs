@@ -595,7 +595,7 @@ impl Spawner<'_> {
 		// siblings: dropping an unpolled future drops its captures without
 		// running any of the body that would have created the guard.
 		let cancel = CancelOnDrop(shared.clone());
-		self.handle.spawn(async move {
+		self.handle.spawn(crate::runtime::boxed(async move {
 			let _cancel = cancel;
 			let mut task = task_rx.await.expect("worker stopped before spawning task");
 			match (&mut *task).await {
@@ -603,7 +603,7 @@ impl Spawner<'_> {
 				Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
 				Err(err) => panic!("worker-local task cancelled: {err}"),
 			}
-		})
+		}))
 	}
 
 	/// Build and drive a future on this worker's thread, where its QUIC driver lives.
@@ -641,14 +641,14 @@ impl Spawner<'_> {
 		});
 		let _ = self.spawn.send(spawn);
 
-		self.handle.spawn(async move {
+		self.handle.spawn(crate::runtime::boxed(async move {
 			let mut task = task_rx.await.expect("worker stopped before spawning task");
 			match (&mut *task).await {
 				Ok(output) => output,
 				Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
 				Err(err) => panic!("worker-local task cancelled: {err}"),
 			}
-		})
+		}))
 	}
 
 	/// This worker's position in the group, from zero.

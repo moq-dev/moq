@@ -36,13 +36,13 @@ Scope:
    empty payload frames would advertise size zero. Make a public opt-in on the
    broadcast request handler that serves a separate metadata copy, plus a
    public header-only group write that keeps each frame's declared size, and
-   mirror both in `js/net`. The declared-skip item from `track::Ordered` is
-   [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md).
+   mirror both in `js/net`. The declared-skip read on `track::Ordered` shipped in
+   [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362).
 2. **Container-agnostic metadata serving in `moq-archive` (`rs/moq-archive`):**
    - Keep `moq-archive` container-agnostic (depending only on `moq-net`, never
      `moq-mux` or `hang`).
    - Declared skip ranges (`SUBSCRIBE_SKIP`), the object version 3 format, and
-     its rollout come from [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md).
+     its rollout shipped in [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362).
    - Answer metadata-only subscriptions via ranged reads of the per-object
      frame-table headers and skip records, emitting the persisted frame headers,
      `GROUP_END` extents, and declared skips without downloading media payload
@@ -110,10 +110,9 @@ Scope:
 Public API: additive VOD/range playlist API in `moq-hls`; additive `moq-net`
 and `js/net` metadata serving (a metadata-copy opt-in and a header-only group
 write). Stored format: none beyond
-[archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md). Wire: none beyond
+[moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362). Wire: none beyond
 metadata subscriptions.
 
 ## Required
 
-- [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) - the declared-skip item and the v3 skip records that VOD replays
 - [archive-hole-verdicts](/quest/m3/archive-hole-verdicts.md) - replays the recorded skips, which the VOD late-skip test reads

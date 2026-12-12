@@ -21156,6 +21156,10 @@ rec {
             packageId = "tracing-subscriber";
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }

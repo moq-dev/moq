@@ -259,7 +259,7 @@ outside analysis of the XL protocol quest against `main` at `d713dad54`):
 
 - ✅ The protocol splits into three pieces that land one after another,
   each [L]: [the many-path route](https://github.com/moq-dev/moq/pull/11208),
-  then [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
+  then [the path lifecycle](https://github.com/moq-dev/moq/pull/11240),
   then [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md)
   (rejected: two pieces, the second about 4.1k lines; one XL piece of about
   5.9k lines; four or five pieces, since opening and abandoning a path
@@ -290,8 +290,8 @@ with `#[non_exhaustive]` as one breaking change, so it and paths on Linux
 phase; and the stale rule above.
 
 The remaining children, in merge order (their `Required` links say what
-waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208):
-[the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
+waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208)
+and [the path lifecycle](https://github.com/moq-dev/moq/pull/11240):
 [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md). The path lifecycle lands in

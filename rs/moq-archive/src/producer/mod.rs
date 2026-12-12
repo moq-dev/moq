@@ -44,9 +44,9 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
+use moq_net::broadcast;
 use moq_net::broadcast::{Listed, TracksEvent};
 use moq_net::track::Position;
-use moq_net::{StreamError, broadcast};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 
 use crate::layout::{self, End};
@@ -95,6 +95,8 @@ pub struct Config {
 	/// The rewrite PUTs the exact stored bytes with a plain overwrite, even when objects are
 	/// created create-only: `.info` never changes for a track, so it replaces nothing.
 	pub info_refresh: Option<Duration>,
+	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
+	version: u64,
 }
 
 impl Default for Config {
@@ -105,6 +107,7 @@ impl Default for Config {
 			dvr: None,
 			exclusive: false,
 			info_refresh: None,
+			version: layout::WRITE_VERSION,
 		}
 	}
 }
@@ -137,6 +140,13 @@ impl Config {
 	/// Set [`info_refresh`](Self::info_refresh).
 	pub fn with_info_refresh(mut self, interval: impl Into<Option<Duration>>) -> Self {
 		self.info_refresh = interval.into();
+		self
+	}
+
+	/// Override the binary object version this producer writes (test-only until v3 becomes default).
+	#[cfg(test)]
+	pub(crate) fn with_version(mut self, version: u64) -> Self {
+		self.version = version;
 		self
 	}
 
@@ -254,14 +264,14 @@ impl<S: ObjectStore> Producer<S> {
 	/// Record until the broadcast ends, or a [`Finisher`] asks, then write each track `end` and
 	/// the broadcast's `.end`.
 	///
-	/// Returns at once, recording nothing, when the prefix already holds `.end`, or when TRACKS
-	/// is refused with not found, since the path names no broadcast, unless a finish was asked
-	/// first, which still marks what the prefix holds. Any other refusal, a store failure, or a
-	/// track whose properties differ from the stored ones fails. Dropping the future stops
-	/// recording without markers, so the archive reads as still growing.
+	/// Returns at once, recording nothing, when the prefix already holds `.end`. A refused TRACKS
+	/// listing (including not found) fails the recording unless a finish was requested first,
+	/// in which case the producer seals the stored tracks. Store failures and changes to stored
+	/// track properties also fail the recording. Dropping the future stops recording without
+	/// markers, so the archive reads as still growing.
 	pub async fn run(self) -> Result<()> {
 		let shared = self.shared;
-		let Some(mut stored) = resume::load(&shared.store).await? else {
+		let Some(mut stored) = resume::load(&shared.store, shared.config.dvr.is_some()).await? else {
 			return Ok(());
 		};
 
@@ -338,10 +348,6 @@ impl<S: ObjectStore> Producer<S> {
 					for queue in queues.values() {
 						queue.close();
 					}
-				}
-				Event::Listed(Err(err)) if queues.is_empty() && StreamError::from(&err) == StreamError::NotFound => {
-					tracing::debug!(broadcast = %shared.broadcast.info().path, "not a broadcast");
-					return Ok(());
 				}
 				Event::Listed(Err(err)) => return Err(source(err)),
 				Event::Recorded(recorded) => {
