@@ -64,6 +64,29 @@ unsafe impl<T: Send> Send for Channel<T> {}
 // SAFETY: as above; `Mutex<T>` is `Sync` when `T: Send`.
 unsafe impl<T: Send> Sync for Channel<T> {}
 
+// Stop the solver at each handle instead of expanding the Arc or Weak proof
+// at every level of a recursive channel graph.
+macro_rules! handle_traits {
+	($handle:ident { $($field:ident),+ }) => {
+		// Destructure exhaustively so adding a field requires checking it too.
+		const _: fn(&$handle<()>) = {
+			fn check<T: Send>($handle { $($field),+ }: &$handle<T>) {
+				fn require_send_sync<F: Send + Sync>(_: &F) {}
+				$(require_send_sync($field);)+
+			}
+			check
+		};
+
+		// SAFETY: state (Arc or sync::Weak of Channel<T>) is Send + Sync
+		// when T: Send. Where present, counts (Arc<Counts>) holds only atomics.
+		unsafe impl<T: Send> Send for $handle<T> {}
+
+		// SAFETY: state and any counts have the same bound for Sync.
+		unsafe impl<T: Send> Sync for $handle<T> {}
+	};
+}
+pub(crate) use handle_traits;
+
 /// Waiters split by what they're waiting on, so an event only wakes the
 /// waiters that care about it. The big win is per-modification writes (the hot
 /// path) waking only `value`, leaving the long-lived `closed` and `consumer`
