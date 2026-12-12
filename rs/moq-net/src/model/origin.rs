@@ -3053,9 +3053,10 @@ impl Producer {
 			prefixes: vec![(full.clone(), 0)],
 			excluded: self.scope.excluded.clone(),
 			hidden: self.scope.hidden.clone(),
-			// A broadcast serves only its own path, which the check above found among the exact
-			// paths, so no exact limit is left for it.
-			exact: Exact(None),
+			// The broadcast's own path is one of the exact paths. Keeping the limit leaves it no
+			// claim on the paths beneath it, so a request there falls through to a broader route,
+			// as for a claim from this handle.
+			exact: self.scope.exact.clone(),
 			local: true,
 			link: self.link,
 			priority: Priority::default(),

@@ -11020,6 +11020,35 @@ async fn scope_exact_is_served_by_a_covering_claim() {
 	through.await.expect("resolves");
 }
 
+/// A broadcast from a handle limited to exact `room` shadows nothing beneath it: a request for
+/// `room/x` falls through to a broader claim, as it does past a claim from that handle.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_broadcast_lets_paths_beneath_it_fall_through() {
+	let producer = origin(1).produce();
+	let server = producer.forward("", RouteInfo::new()).unwrap();
+	let exact = producer.scope_exact("", &exact_paths(&["room"])).unwrap();
+	let room = exact.route("room", RouteOptions::default()).unwrap();
+	room.announce().unwrap();
+	let consumer = producer.consume();
+
+	let through = consumer.request("room/x", None);
+	let request = queued(&server).await;
+	assert_eq!(request.path().as_str(), "room/x");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+
+	let table = producer.shared.read();
+	let best = table.best_route(&Path::from_static("room"), Horizon::default(), &HashSet::new(), |_| {
+		true
+	});
+	assert!(
+		best.is_some_and(|entry| entry.source.is_some()),
+		"room is the broadcast's"
+	);
+}
+
 /// A producer limited to exact paths publishes only at them, and a claim it makes serves only
 /// them, wherever it is filed.
 #[kio::test]
