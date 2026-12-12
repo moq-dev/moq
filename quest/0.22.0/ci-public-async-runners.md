@@ -2,7 +2,7 @@
 
 ## Goal
 
-Move `moq`'s trusted async x86_64 Linux CI jobs—`nightly`'s x86_64 legs (`ietf-conformance`, `quic-interop`, `runner-vm`, `android`, `c`, `cpp`), the daily `smoke`, `interop`, `ts`, `video`, and `instructions` workflows, and the weekly `smoke-toolchain` workflow—from GitHub's hosted runners to the self-hosted `public-async` runners on upstream `main`, keeping releases, publishing, benchmark/timing measurement jobs, non-x86 legs, and branch/fork dispatches on hosted runners.
+Move `moq`'s trusted async x86_64 Linux CI jobs (`nightly`'s x86_64 legs: `ietf-conformance`, `quic-interop`, `runner-vm`, `android`, `c`, `cpp`; the daily `smoke`, `interop`, `ts`, `video`, and `instructions` workflows; and the weekly `smoke-toolchain` workflow) from GitHub's hosted runners to the self-hosted `public-async` runners on upstream `main`, keeping releases, publishing, benchmark/timing measurement jobs, non-x86 legs, and branch/fork dispatches on hosted runners.
 
 ## Plan
 

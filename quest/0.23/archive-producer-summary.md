@@ -10,8 +10,8 @@ Decided 2026-12-12 (maintainer, `/quest-import` of [moq-dev/moq#11412](https://g
 
 Implementation:
 1. **Opaque `producer::Summary` type:** Define `pub struct Summary` in `rs/moq-archive/src/producer/mod.rs` (re-exported if appropriate) with private storage so future fields (such as initial join points) stay additive:
-   - `pub fn end(&self, track: &str) -> Option<Position>` — returns the track's exclusive clean end position written to `<track>/end`, or `None` if the track was not held or stopped without a clean end.
-   - `pub fn tracks(&self) -> impl Iterator<Item = (&str, Option<Position>)>` — iterates over every held track's name and clean end position (avoiding a `Vec` return).
+   - `pub fn end(&self, track: &str) -> Option<Position>`: returns the track's exclusive clean end position written to `<track>/end`, or `None` if the track was not held or stopped without a clean end.
+   - `pub fn tracks(&self) -> impl Iterator<Item = (&str, Option<Position>)>`: iterates over every held track's name and clean end position (avoiding a `Vec` return).
    - Handoff helper on `producer::Config` (e.g. `Config::with_starts(self, summary: &Summary) -> Self` or `Summary::next_starts`): populates `Config::starts` from each track's clean end position so a successor starts right after what this archive stored. Document and test the group-key rule for both group-boundary ends (`end.frame == 0` -> start at `end.group`) and mid-group `Finisher` seals (`end.frame > 0` -> document clearly whether the successor starts at `end.group` or `end.group + 1` given `Config::starts` is group-granular).
 2. **Return `Result<Summary>` from `Producer::run(self)`:** Cover every completion path consistently:
    - Normal broadcast end: include each held track's clean `end` (including untouched resumed tracks that already held a stored `end`, and `None` for tracks that stopped without finishing).
