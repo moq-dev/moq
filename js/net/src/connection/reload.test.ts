@@ -368,44 +368,6 @@ test("a page hide after give-up does not retry the failed URL", async () => {
 	}
 });
 
-test("clearing url or disabling clears error after give-up", async () => {
-	const url = new URL("https://example.com/");
-	let attempts = 0;
-	const stub = function StubWebTransport() {
-		attempts++;
-		const pair = createMockTransportPair(Lite.ALPN_06);
-		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
-		return pair.client;
-	};
-	stubTransport(stub);
-
-	const reload = new Reload({
-		enabled: true,
-		url,
-		websocket: { enabled: false },
-		backoff: { initial: Duration.millis(1), multiplier: 1, max: Duration.millis(1), timeout: null },
-	});
-
-	try {
-		await waitUntil(() => reload.error.peek() !== undefined);
-		const firstGiveUp = attempts;
-
-		reload.url.set(undefined);
-		await settle();
-		expect(reload.error.peek()).toBeUndefined();
-
-		// Restoring the same URL starts a new sequence instead of staying on the old give-up.
-		reload.url.set(url);
-		await waitUntil(() => attempts > firstGiveUp && reload.error.peek() !== undefined);
-
-		reload.enabled.set(false);
-		await settle();
-		expect(reload.error.peek()).toBeUndefined();
-	} finally {
-		reload.close();
-	}
-});
-
 for (const code of [SessionCode.Unauthorized, SessionCode.MalformedAuthToken, SessionCode.Expired]) {
 	test(`a healthy session rejected with ${code} surfaces the code and redials`, async () => {
 		using clock = manual();

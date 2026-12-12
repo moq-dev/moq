@@ -525,8 +525,8 @@ export class Reload {
 		// Will retry when the tick changes.
 		effect.get(this.#tick);
 
-		const enabled = effect.get(this.enabled);
-		if (!enabled) {
+		const href = effect.get(this.enabled) ? effect.get(this.#url) : undefined;
+		if (!href) {
 			this.#resetSequence(undefined);
 			this.#redirect.set(undefined);
 			this.#error.set(undefined);
@@ -537,14 +537,6 @@ export class Reload {
 		const suspended = effect.get(this.#suspended);
 		if (suspended) {
 			this.#resetSequence(this.#sequence?.state === "gaveUp" ? this.#sequence : undefined);
-			return;
-		}
-
-		const href = effect.get(this.#url);
-		if (!href) {
-			this.#resetSequence(undefined);
-			this.#redirect.set(undefined);
-			this.#error.set(undefined);
 			return;
 		}
 		const url = new URL(href);
