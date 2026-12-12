@@ -889,7 +889,7 @@ impl<'a> Stream<'a> {
 		stream.priority = priority;
 		self.state.pending.set_stream_priority(&mut stream.slot, priority);
 		if stream.blocked == Blocked::Waiting {
-			self.state.admission.rerank(self.id, stream.rank(&self.state.pending));
+			self.state.rerank(self.id);
 		}
 		Ok(())
 	}
@@ -917,7 +917,7 @@ impl<'a> Stream<'a> {
 			.pending
 			.join(self.id, &mut stream.slot, group, stream.priority);
 		if stream.blocked == Blocked::Waiting {
-			self.state.admission.rerank(self.id, stream.rank(&self.state.pending));
+			self.state.rerank(self.id);
 		}
 		// The group levels changed, which can lower others' headroom
 		self.state.pass_credit();

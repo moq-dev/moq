@@ -296,24 +296,11 @@ impl<K: Copy, D> Schedule<K, D> {
 		levels.range(above).take(cap).count()
 	}
 
-	/// Count a group gaining its first member at `priority`.
-	fn add_level(&mut self, priority: i64) {
+	/// Count a group at `priority` gaining its first member, or with `joined` false losing its last.
+	#[inline]
+	fn count_level(&mut self, priority: i64, joined: bool) {
 		if let Some(levels) = &mut self.member_levels {
-			*levels.entry(priority).or_default() += 1;
-		}
-	}
-
-	/// Count a group at `priority` losing its last member.
-	fn remove_level(&mut self, priority: i64) {
-		let Some(levels) = &mut self.member_levels else {
-			return;
-		};
-		let btree_map::Entry::Occupied(mut level) = levels.entry(priority) else {
-			unreachable!("a group with members counts at its priority");
-		};
-		*level.get_mut() -= 1;
-		if *level.get() == 0 {
-			level.remove();
+			count_level(levels, priority, joined);
 		}
 	}
 
@@ -324,8 +311,8 @@ impl<K: Copy, D> Schedule<K, D> {
 		}
 
 		if self.groups[group].members > 0 {
-			self.remove_level(self.groups[group].priority);
-			self.add_level(priority);
+			self.count_level(self.groups[group].priority, false);
+			self.count_level(priority, true);
 		}
 		self.unindex(Some(group));
 		let ringed = self.groups[group].ring.is_some();
@@ -356,7 +343,7 @@ impl<K: Copy, D> Schedule<K, D> {
 		if let Some(group) = group {
 			self.groups[group].members += 1;
 			if self.groups[group].members == 1 {
-				self.add_level(self.groups[group].priority);
+				self.count_level(self.groups[group].priority, true);
 			}
 			self.grouped += 1;
 		}
@@ -685,7 +672,7 @@ impl<K: Copy, D> Schedule<K, D> {
 		if let Some(group) = slot.group.take() {
 			self.groups[group].members -= 1;
 			if self.groups[group].members == 0 {
-				self.remove_level(self.groups[group].priority);
+				self.count_level(self.groups[group].priority, false);
 			}
 			self.grouped -= 1;
 			self.free_group(group);
@@ -747,6 +734,21 @@ impl<K: Copy, D> Schedule<K, D> {
 	/// The round-robin neighbors of a ringed group.
 	fn link(&mut self, group: usize) -> &mut Ring {
 		self.groups[group].ring.as_mut().expect("group is ringed")
+	}
+}
+
+/// [`Schedule::count_level`] once admission asked for the levels, off the usual path.
+#[cold]
+#[inline(never)]
+fn count_level(levels: &mut BTreeMap<i64, usize>, priority: i64, joined: bool) {
+	let level = levels.entry(priority).or_default();
+	if joined {
+		*level += 1;
+		return;
+	}
+	*level -= 1;
+	if *level == 0 {
+		levels.remove(&priority);
 	}
 }
 

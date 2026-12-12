@@ -1385,6 +1385,16 @@ impl StreamsState {
 		}
 	}
 
+	/// Move the waiting writer of `id` to its rank after its priority or group changed, off the
+	/// usual path of a stream nobody waits on
+	#[cold]
+	#[inline(never)]
+	pub(super) fn rerank(&mut self, id: StreamId) {
+		if let Some(Some(stream)) = self.send.get(&id) {
+			self.admission.rerank(id, stream.rank(&self.pending));
+		}
+	}
+
 	/// Move a send group to `priority`, its waiting writers with it
 	pub(super) fn set_group_priority(&mut self, group: usize, priority: i64) {
 		let old = self.pending.group_priority(group);
