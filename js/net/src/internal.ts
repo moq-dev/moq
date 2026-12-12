@@ -2008,6 +2008,26 @@ export function* coveringPrefixes(path: Path.Valid): Generator<Path.Valid> {
 	}
 }
 
+/** Index a fixed set of scopes for claims at, above or below each one. */
+export function overlapping<T extends object>(scopes: ReadonlyMap<Path.Valid, T>) {
+	const below = new Map<Path.Valid, T[]>();
+	for (const [path, value] of scopes) {
+		for (const prefix of coveringPrefixes(path)) {
+			if (prefix === path) continue;
+			const nested = below.get(prefix);
+			if (nested) nested.push(value);
+			else below.set(prefix, [value]);
+		}
+	}
+	return function* (path: Path.Valid) {
+		for (const prefix of coveringPrefixes(path)) {
+			const value = scopes.get(prefix);
+			if (value) yield value;
+		}
+		yield* below.get(path) ?? [];
+	};
+}
+
 /**
  * Whether `route` at `prefix` is superseded among `others`: one of them carries its identity at
  * a higher epoch at the same prefix. An older incarnation of an identity is never eligible,

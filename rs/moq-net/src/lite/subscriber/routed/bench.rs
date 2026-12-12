@@ -97,7 +97,10 @@ impl ClaimBench {
 			viewers: Default::default(),
 		});
 		let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).expect("a session files");
-		routed.want(Path::empty(), subscriber.origin.snapshot(""));
+		routed.update([crate::discovery::Change::Open(
+			Path::empty(),
+			subscriber.origin.snapshot(""),
+		)]);
 		let mut this = Self {
 			routed,
 			subscriber,

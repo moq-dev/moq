@@ -2563,9 +2563,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// this node asked it for, and `changes` is well-built.
 	fn check_adopt(&self, from: N, changes: &[(Broadcast<I>, Change<A>)]) -> Result<(), Error> {
 		let peer = self.peers.get(&from).ok_or(Error::UnknownNeighbor)?;
-		// Only within what this node asked it for.
-		let asked: BTreeSet<Path> = peer.asked.keys().cloned().collect();
-		if changes.iter().any(|((path, _), _)| !within_any(path, &asked)) {
+		// A claim may arrive alone. Look up its ancestors in the live requests
+		// without copying every requested prefix for each claim.
+		if changes
+			.iter()
+			.any(|((path, _), _)| !heads(path).any(|head| peer.asked.contains_key(head)))
+		{
 			return Err(Error::Unasked);
 		}
 		if !well_built(changes) {
