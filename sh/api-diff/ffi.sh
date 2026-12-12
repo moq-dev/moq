@@ -53,8 +53,10 @@ asset() {
         mv "$staged"/* "$kept"
         rm -rf "$staged"
     fi
-    touch "$cache/$tag"
     cp "$kept" "$dest"
+    # `-c`: a concurrent run's prune may have just removed it, and a plain file in its
+    # place would fail every later run's `mkdir -p`.
+    touch -c "$cache/$tag"
 }
 
 # Strip comments without expanding includes or macros. Only GCC can: Clang has

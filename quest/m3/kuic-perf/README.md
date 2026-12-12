@@ -113,7 +113,7 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
    nix run --inputs-from . swole -- sim "$(git merge-base HEAD origin/main)" -- \
      --locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions" \
-     -p kuic --features kuic/fuzz \
+     -p kuic --features kuic/_fuzz \
      --bench endpoint --bench receive --bench sent_packets --bench streams
    ```
 

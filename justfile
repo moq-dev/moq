@@ -137,8 +137,8 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
-# Diff every published API against its last release: `just api-diff [--deny] [rust|js|ffi]...`.
-# `--deny` fails on any break, as backports into `release` must.
+# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi]...`.
+# `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.
 [positional-arguments]
 api-diff *args:
     sh/api-diff/run.sh "$@"

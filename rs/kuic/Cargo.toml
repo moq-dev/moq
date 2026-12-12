@@ -28,7 +28,7 @@ _quiesce = []
 
 # Exposes `fuzz::set_max_paths` and `fuzz::max_paths`, with which kuic's benches count connections
 # that negotiate RFC 10069 multipath while the path limit is crate-private. Private: the leading
-# `_` keeps it out of the API diff, and the public path API replaces it. Needs `fuzz`.
+# `_` keeps it out of the API diff, and the public path API replaces it. Needs `_fuzz`.
 _multipath = []
 
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection

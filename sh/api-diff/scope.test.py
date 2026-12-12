@@ -44,16 +44,18 @@ EDGES = [
     *((name, "workspace-hack", "normal") for name in ("net", "media", "relay", "qmux", "kio")),
 ]
 JS = {
-    "net": ("@moq/net", True),
-    "watch": ("@moq/watch", True),
+    "net": {"@moq/net": True},
+    "watch": {"@moq/watch": True},
     # Independently versioned, and still covered like the rest.
-    "qmux": ("@moq/qmux", True),
-    "common": ("@moq/common", False),
+    "qmux": {"@moq/qmux": True},
+    "common": {"@moq/common": False},
     # Deleted since the baseline, where it was published.
-    "gone": ("@moq/gone", True),
+    "gone": {"@moq/gone": True},
+    # Renamed in place from the published `@moq/old`; the new name isn't published yet.
+    "renamed": {"@moq/new": False, "@moq/old": True},
 }
 RUST = {"net", "media", "relay", "qmux", "kio"}
-EVERYTHING = {"rust": RUST, "js": {"@moq/net", "@moq/watch", "@moq/qmux", "@moq/gone"}, "ffi": True}
+EVERYTHING = {"rust": RUST, "js": {"@moq/net", "@moq/watch", "@moq/qmux", "@moq/gone", "@moq/old"}, "ffi": True}
 NOTHING = {"rust": set(), "js": set(), "ffi": False}
 
 
@@ -97,6 +99,8 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(pick("js/net/api/index.api.md", "js/watch/package.json")["js"], {"@moq/net", "@moq/watch"})
         self.assertEqual(pick("js/common/package.json"), NOTHING)
         self.assertEqual(pick("js/gone/package.json")["js"], {"@moq/gone"})
+        # The published name a rename drops, so its removal is diffed.
+        self.assertEqual(pick("js/renamed/package.json")["js"], {"@moq/old"})
 
     def test_js_renderer_selects_every_package(self):
         self.assertEqual(pick("js/common/api.ts"), {**NOTHING, "js": EVERYTHING["js"]})
@@ -122,7 +126,16 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(pick("flake.lock", flake=lambda: {"full"}), EVERYTHING)
 
     def test_tooling_selects_everything(self):
-        for path in ("sh/api-diff/run.sh", "sh/api-diff/breaks.awk", "rust-toolchain.toml", ".cargo/config.toml"):
+        for path in (
+            "sh/api-diff/run.sh",
+            "sh/api-diff/breaks.awk",
+            "sh/changed.sh",
+            "sh/rs/lock-seeds.py",
+            "sh/flake-inputs.py",
+            "flake.nix",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+        ):
             self.assertEqual(pick(path), EVERYTHING, path)
 
 
@@ -152,8 +165,8 @@ class RepositoryTest(unittest.TestCase):
 
     def test_published_packages_include_independently_versioned_ones(self):
         packages = scope.js_workspace("HEAD")
-        self.assertEqual(packages["qmux"], ("@moq/qmux", True))
-        self.assertFalse(packages["common"][1])
+        self.assertEqual(packages["qmux"], {"@moq/qmux": True})
+        self.assertEqual(packages["common"], {"@moq/common": False})
         published = {c["name"] for c in self.crates if c["published"] and c["lib"]}
         self.assertTrue({"kuic", "kio", "qmux", "moq-net"} <= published)
         self.assertNotIn("moq-bench", published)

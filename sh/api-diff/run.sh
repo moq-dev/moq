@@ -120,8 +120,8 @@ compare() {
 # feature heuristic has it, so a crate whose current or released version defines
 # one is documented again alone on both sides without it: in the shared builds, a
 # dependent that enables it would unify it in. A released feature `X` that the current
-# crate has made private as `_X` is left off the baseline too, so the hooks it gated
-# don't read as removed.
+# crate has made private as `_X`, and no longer defines publicly, is left off the baseline
+# too, so the hooks it gated don't read as removed.
 rust() {
     local name kinds lib id path index version features status log target private public dir result other
     local crates=() libs=() versions=() ids=() current=() baseline=()
@@ -137,7 +137,7 @@ rust() {
     local packages
     packages=$(cargo metadata --locked --no-deps --format-version 1 |
         jq -r '.packages[] | select(.publish != []) |
-            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) [\([.features | keys[] | select(startswith("_") | not)] | join(","))] \(.id)"')
+            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) \([.features | keys[] | select(startswith("_") | not)] | tojson) \(.id)"')
     while read -r name kinds lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
         [[ ",$kinds," == *,lib,* || ",$kinds," == *,rlib,* ]] || continue
@@ -165,31 +165,30 @@ rust() {
         # The highest release that is neither yanked nor a pre-release, and its features.
         version=$(jq -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
-        features=$(jq -cs --arg v "$version" --argjson private "$private" '.[] | select(.vers == $v)
-            | (.features // {}) + (.features2 // {}) | keys | map(select(("_" + .) as $p | $private | index([$p]) | not))' "$index")
+        features=$(jq -cs --arg v "$version" --argjson private "$private" --argjson public "$public" '.[] | select(.vers == $v)
+            | (.features // {}) + (.features2 // {}) | keys
+            | map(select(. as $f | ($private | index(["_" + $f]) | not) or ($public | index([$f]))))' "$index")
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
         # Either side's, so deleting a crate's last private feature still diffs it alone.
+        # It stays out of the shared builds, which would document it only to be overwritten.
         if [[ $private != "[]" || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
-            # The brackets keep an empty list one field wide.
-            public=${public#[}
-            isolated[${#crates[@]}]=${public%]}
+            isolated[${#crates[@]}]=$(jq -r 'join(",")' <<<"$public")
             isolated_released[${#crates[@]}]=$(jq -c 'map(select(startswith("_") | not))' <<<"$features")
+        else
+            current+=(-p "$id")
         fi
         crates+=("$name")
         libs+=("$lib")
         versions+=("$version")
         ids+=("$id")
-        current+=(-p "$id")
     done <<<"$packages"
 
     # The baseline resolves its own lockfile, as a consumer of those releases
     # would. A release without a library, or with another name for it, shows here.
-    local metadata unsplit
+    local metadata
     metadata=$(cargo metadata --manifest-path "$manifest" --format-version 1)
     packages=$(jq -r '.packages[] | select(.source != null) |
         "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-")"' <<<"$metadata")
-    # Whether the released moq-net still defines what moved to kixel-net (see below).
-    unsplit=$(jq '[.packages[] | select(.name == "moq-net" and .source != null) | all(.dependencies[]; .name != "kixel-net")] | any' <<<"$metadata")
     while read -r name version lib; do
         released["$name $version"]=$lib
     done <<<"$packages"
@@ -197,15 +196,20 @@ rust() {
         if [[ "${released["${crates[$i]} ${versions[$i]}"]:--}" == - ]]; then
             row "${crates[$i]}" "${versions[$i]} (no library)" new
             unset "crates[$i]"
-        else
+        elif [[ ! -v "isolated[$i]" ]]; then
             baseline+=(-p "${crates[$i]}@${versions[$i]}")
         fi
     done
 
     export RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json"
     target=$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
-    cargo doc --locked --no-deps --all-features "${current[@]}"
-    CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
+    # Without a `-p`, Cargo would document every default member.
+    if ((${#current[@]})); then
+        cargo doc --locked --no-deps --all-features "${current[@]}"
+    fi
+    if ((${#baseline[@]})); then
+        CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
+    fi
     for i in "${!isolated[@]}"; do
         # Unset above when the release has no library.
         [[ -n ${crates[$i]:-} ]] || continue
@@ -236,14 +240,17 @@ rust() {
                 result="break"
                 # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
                 # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
-                # a moq-net release with the move is published, which ends `unsplit`: 0.22.2
-                # shipped from `release` without it.
+                # a moq-net release with the move is published: 0.22.2 shipped from `release`
+                # without it.
                 # Only item-level lints fire on a crate move; member-level ones (methods,
                 # variants, fields) still read as a break. Test empty output, not `grep -q`,
                 # which exits early and lets SIGPIPE under pipefail fake a match.
                 other=$(grep -E '^--- failure ' "$log" |
                     grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
-                if [[ $name == moq-net && $unsplit == true && -z $other ]]; then
+                if [[ $name == moq-net && -z $other ]] &&
+                    jq -e --arg v "${versions[$i]}" 'any(.packages[]; .name == "moq-net" and .version == $v
+                        and .source != null and all(.dependencies[]; .name != "kixel-net"))' <<<"$metadata" >/dev/null &&
+                    only_moved "$target/doc/moq_net.json" "$log"; then
                     result=re-exported
                 fi
                 row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
@@ -256,6 +263,48 @@ rust() {
                 ;;
         esac
     done
+}
+
+# Whether every item a semver-checks `log` reports missing is one the current crate's
+# rustdoc `json` re-exports from kixel-net, by kind and name, or sits under a module it
+# re-exports, so an item removed rather than moved still breaks (see moq-net in rust()).
+# A log it finds no item in fails, so a change in its format can't pass a removal.
+only_moved() {
+    local reexported
+    reexported=$(jq -r '.paths as $paths | .index[]
+        | select(.inner.use? and (.inner.use.source | startswith("kixel_net::")))
+        | "\($paths[.inner.use.id | tostring].kind) \(.inner.use.name)"' "$1")
+    awk -v reexported="$reexported" '
+        BEGIN {
+            split("struct enum trait function module union pub_module_level_const pub_static declarative_macro", lints, " ")
+            split("struct enum trait function module union constant static macro", kinds, " ")
+            for (i in lints) kind[lints[i] "_missing"] = kinds[i]
+            n = split(reexported, lines, "\n")
+            for (i = 1; i <= n; i++) {
+                split(lines[i], f, " ")
+                moved[f[1] " " f[2]] = 1
+                if (f[1] == "module") modules[f[2]] = 1
+            }
+        }
+        /^--- failure / { lint = $3; sub(/:$/, "", lint); failed = 0; next }
+        /^Failed in:$/ { failed = 1; next }
+        failed && /^  / {
+            item = $0
+            sub(/(, previously)? in file .*/, "", item)
+            words = split(item, word, " ")
+            segments = split(word[words], segment, "::")
+            ok = (kind[lint] " " segment[segments]) in moved
+            for (i = 1; i < segments && !ok; i++) ok = segment[i] in modules
+            items++
+            if (!ok) {
+                print "api-diff: " lint " " word[words] " is not re-exported from kixel-net" > "/dev/stderr"
+                bad = 1
+            }
+            next
+        }
+        { failed = 0 }
+        END { exit bad || !items }
+    ' "$2"
 }
 
 # Each published `@moq/*` package's committed API reports against reports this
@@ -271,7 +320,8 @@ js() {
     # The baseline depends only on the base's source and this checkout's renderer and its
     # install, so a persistent runner keeps one per pair and renders again only when either
     # moves. Entries unused for 30 days go.
-    key=$(git rev-parse "$base^{commit}")-$(cat js/common/*.ts js/common/package.json package.json bun.lock sh/api-diff/run.sh | git hash-object --stdin)
+    # patches/ holds the TypeDoc patch Bun applies, which bun.lock names only by path.
+    key=$(git rev-parse "$base^{commit}")-$(cat js/common/*.ts js/common/package.json package.json bun.lock patches/* sh/api-diff/run.sh | git hash-object --stdin)
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/js
     mkdir -p "$cache" "$out/js"
     find "$cache" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} +

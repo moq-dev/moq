@@ -1,4 +1,4 @@
-"""Print the published surfaces a diff can change, for `sh/api-diff/run.sh --changed BASE`.
+"""Print the published surfaces a diff can change, for `sh/api-diff/run.sh --changed=BASE`.
 
 Usage: python3 sh/api-diff/scope.py BASE
 
@@ -32,9 +32,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Inputs every surface's result depends on: the diff itself, the Rust toolchain and
-# Cargo's config (rustdoc JSON, the `build-ffi` alias), and the renderer config.
-EVERYTHING = re.compile(r"^(sh/api-diff/|rust-toolchain\.toml$|\.cargo/)")
+# Inputs every surface's result depends on: the diff itself and the scripts that select it,
+# the Rust toolchain and Cargo's config (rustdoc JSON, the `build-ffi` alias), and the dev
+# shell's tools (cargo-semver-checks, uniffi-bindgen-cpp), which flake.nix pins and builds.
+EVERYTHING = re.compile(
+    r"^(sh/api-diff/|sh/changed\.sh$|sh/rs/lock-seeds\.py$|sh/flake-inputs\.py$|flake\.nix$|rust-toolchain\.toml$|\.cargo/)"
+)
 # flake.lock inputs that supply no tool the diff runs (sh/flake-inputs.py names them).
 TOOLLESS_INPUTS = {"quest", "swole"}
 # No library API: a crate's own targets and docs.
@@ -56,12 +59,13 @@ def select(paths, crates, edges, js_packages, lock_seeds, flake_moved):
 
     `crates` lists each workspace crate as `{name, dir, published, lib}` with `dir`
     ending in `/`; `edges` holds `(crate, dependency, kind)` triples; `js_packages`
-    maps each `js/` directory to `(name, published)`, published at either end.
+    maps each `js/` directory to `{name: published}`, holding the name it has at either
+    end (two when renamed in place) and whether that name is published there.
     `lock_seeds()` returns the crates a root manifest or lockfile change reaches, or
     `"ALL"`; `flake_moved()` returns the moved flake inputs, or `{"full"}`.
     """
     published = {c["name"] for c in crates if c["published"] and c["lib"]}
-    js_published = {name for name, live in js_packages.values() if live}
+    js_published = {name for names in js_packages.values() for name, live in names.items() if live}
     everything = {"rust": published, "js": js_published, "ffi": True}
 
     seeds, locked, js, ffi = set(), set(), set(), False
@@ -86,9 +90,7 @@ def select(paths, crates, edges, js_packages, lock_seeds, flake_moved):
             js |= js_published
             continue
         if match := JS_SURFACE.search(path):
-            name, live = js_packages.get(match[1], (None, False))
-            if live:
-                js.add(name)
+            js |= {name for name, live in js_packages.get(match[1], {}).items() if live}
             continue
         owner = next((c for c in by_depth if path.startswith(c["dir"])), None)
         if owner is None or NOT_API.search(path[len(owner["dir"]) :]):
@@ -132,14 +134,14 @@ def workspace():
 
 
 def js_workspace(base):
-    """Each `js/` directory's package name, and whether it is published at either end."""
+    """Each `js/` directory's package names at either end, and whether each is published at either."""
     found = {}
     listed = run("git", "ls-tree", "-r", "--name-only", base, "--", "js")
 
     def note(directory, manifest):
         live = bool(manifest.get("scripts", {}).get("release")) and not manifest.get("private")
-        name, was = found.get(directory, (manifest["name"], False))
-        found[directory] = (name, was or live)
+        names = found.setdefault(directory, {})
+        names[manifest["name"]] = names.get(manifest["name"], False) or live
 
     for path in sorted(ROOT.glob("js/*/package.json")):
         note(path.parent.name, json.loads(path.read_text()))
