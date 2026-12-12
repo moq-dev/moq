@@ -146,7 +146,7 @@ impl fmt::Debug for ResolvedRoute {
 /// - Return `Poll::Ready(Ok(None))` when no route currently covers the request (unroutable
 ///   or retracted).
 /// - Return `Poll::Ready(Err(err))` on an explicit refusal (such as
-///   [`StreamError::Unauthorized`] or [`StreamError::NotFound`]).
+///   [`StreamError::Unauthorized`](crate::StreamError::Unauthorized) or [`StreamError::NotFound`](crate::StreamError::NotFound)).
 pub trait RouteWatch: Send + 'static {
 	/// Poll for the initial route or the next route change.
 	fn poll_route(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<ResolvedRoute>, Error>>;
