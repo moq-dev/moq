@@ -515,13 +515,15 @@ impl<'a> Stream<'a> {
 			return Err(self.gone());
 		};
 		// Admission ends the wait, which a poll without a waiter keeps only for an earlier poll's.
-		let was_waiting = stream.blocked == Blocked::Waiting;
+		// Nothing waits on the usual path.
+		let mut was_waiting = false;
 		let Admitted { own, limit } = match !stream.slot.is_grouped() && self.state.admission.is_idle() {
 			// No writer is blocked or holds a grant, and an ungrouped stream keeps no headroom:
 			// the usual case
 			true => Admitted { own: 0, limit: room },
 			false => {
 				let base = admission::headroom_base(self.state.send_window, self.state.peer_window);
+				was_waiting = stream.blocked == Blocked::Waiting;
 				let rank = stream.rank(&self.state.pending);
 				let pending = &mut self.state.pending;
 				let demand = data.remaining() as u64;
