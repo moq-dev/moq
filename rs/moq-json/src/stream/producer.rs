@@ -46,14 +46,14 @@ impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().state.subscribe()
+		crate::state::lock(&self.inner).state.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	///
 	/// Weak, so holding it neither keeps the track open nor contends with publishing.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.lock().unwrap().state.demand()
+		crate::state::lock(&self.inner).state.demand()
 	}
 }
 
@@ -86,7 +86,7 @@ impl<T: Serialize> Producer<T> {
 	/// Returns the encoded size of the frame written.
 	pub fn append(&mut self, value: &T, at: moq_net::Timestamp) -> Result<usize> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().append(value, at)
+		crate::state::lock(&self.inner).append(value, at)
 	}
 
 	/// Finish the track, closing the group, and return the [`Finished`] log.
@@ -95,7 +95,7 @@ impl<T: Serialize> Producer<T> {
 	/// failed append already ended can't finish, so it fails with that append's cause.
 	pub fn finish(self) -> Result<Finished<T>> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().finish()?;
+		crate::state::lock(&self.inner).finish()?;
 		Ok(Finished {
 			inner: self.inner,
 			_marker: PhantomData,
@@ -123,12 +123,12 @@ impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().state.subscribe()
+		crate::state::lock(&self.inner).state.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.lock().unwrap().state.demand()
+		crate::state::lock(&self.inner).state.demand()
 	}
 }
 
@@ -159,8 +159,15 @@ impl<T: Serialize> Inner<T> {
 		let at = state.active()?.track.info().rescale(at)?;
 
 		// Encode first, so a value that can't be serialized doesn't publish an empty group that
-		// subscribers would advance into and wait on.
-		let record = match encoder.encode(value) {
+		// subscribers would advance into and wait on. A `Serialize` that panics loses the record
+		// too, so the log ends before the panic goes on: a clone recovering the lock must not
+		// carry on appending to a log with a hole in it.
+		let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder.encode(value)));
+		let encoded = encoded.unwrap_or_else(|panic| {
+			state.abort(crate::Error::Json("serializing a record panicked".into()));
+			std::panic::resume_unwind(panic)
+		});
+		let record = match encoded {
 			Ok(record) => record,
 			// Refused before encoding, so nothing is missing from the log and nothing desynced.
 			Err(err @ crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))) => {
@@ -278,6 +285,35 @@ mod tests {
 			late.poll_recv_group(&kio::Waiter::noop()),
 			std::task::Poll::Ready(Err(_))
 		));
+	}
+
+	/// A `Serialize` impl that panics under the lock loses its record as an encode error does, so it
+	/// ends the log: a later append from another clone fails rather than panicking on a poisoned
+	/// lock or carrying on past the hole.
+	#[test]
+	fn a_panicking_record_ends_the_log() {
+		struct Record(bool);
+		impl Serialize for Record {
+			fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+				assert!(self.0, "a record that panics while serializing");
+				serializer.serialize_bool(true)
+			}
+		}
+
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut producer = Producer::<Record>::new(track, Config::default());
+		producer.append(&Record(true), moq_net::Timestamp::unscaled(0)).unwrap();
+		let mut clone = producer.clone();
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let _ = producer.append(&Record(false), moq_net::Timestamp::unscaled(1));
+		}));
+		assert!(panicked.is_err());
+		assert!(producer.inner.is_poisoned());
+		assert!(clone.append(&Record(true), moq_net::Timestamp::unscaled(2)).is_err());
+		assert!(clone.finish().is_err(), "a log missing a record never finishes cleanly");
 	}
 
 	/// A first record that fails to encode releases the track while the producer is locked, and the

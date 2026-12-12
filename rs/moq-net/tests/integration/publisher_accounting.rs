@@ -1177,12 +1177,7 @@ mod parity {
 		match kla::checker(History::new(source, depth, alphabet, warm)).check() {
 			Ok(stats) => stats,
 			Err(kla::Error::Violation(violation)) => {
-				let history = &violation
-					.trace
-					.steps
-					.last()
-					.expect("the empty history reads nothing")
-					.state;
+				let history = &violation.trace.replay().finish();
 				panic!(
 					"{} after {:?}: {:#?}",
 					violation.rule,

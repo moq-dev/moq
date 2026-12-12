@@ -185,6 +185,11 @@ impl Endpoint {
 					}
 				}
 			}
+			ForgetResetToken(path) => {
+				if let Some((remote, token)) = self.held_path_meta(ch, path).and_then(|meta| meta.reset_token.take()) {
+					self.index.connection_reset_tokens.remove(remote, token, (ch, path));
+				}
+			}
 			RetirePath(path) => self.retire_path(ch, path),
 			Draining => {}
 			Drained => {
@@ -549,7 +554,7 @@ impl Endpoint {
 			});
 		}
 		ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::NewIdentifiers(
-			path, ids, now,
+			path, ids, now, num,
 		))))
 	}
 

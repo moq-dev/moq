@@ -1563,6 +1563,7 @@ impl FillGroups {
 		match self.order() {
 			Order::Ascending => {
 				let end = state
+					.cache_state()
 					.lookup
 					.range(key + 1..owed.end)
 					.find(held)
@@ -1571,6 +1572,7 @@ impl FillGroups {
 			}
 			Order::Descending => {
 				let start = state
+					.cache_state()
 					.lookup
 					.range(owed.start..key)
 					.rev()
@@ -1586,7 +1588,7 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn live_group(&self) -> Option<u64> {
 		let state = self.inner.state.read();
-		match state.upstream.feed.is_live() && !state.is_complete() {
+		match state.cache_state().upstream.feed.is_live() && !state.is_complete() {
 			true => state.latest_live(),
 			false => None,
 		}
@@ -1713,7 +1715,7 @@ impl Inner {
 			true => (front, awaiting),
 			false => (None, None),
 		};
-		if self.state.read().fill_holds.is(self.id, front, &awaiting) {
+		if self.state.read().cache_state().fill_holds.is(self.id, front, &awaiting) {
 			return;
 		}
 		if let Ok(mut state) = TrackState::modify(&self.state) {
@@ -2040,7 +2042,7 @@ impl Drop for Inner {
 		// What it held is the cache's again: a reader that has yet to take it asks again if
 		// it is evicted.
 		if !self.flight
-			&& !self.state.read().fill_holds.is(self.id, None, &None)
+			&& !self.state.read().cache_state().fill_holds.is(self.id, None, &None)
 			&& let Ok(mut state) = TrackState::modify(&self.state)
 		{
 			state.release_fill(self.id);
@@ -2070,7 +2072,7 @@ impl TrackState {
 	/// or the live feed may still deliver: a fill refused is no verdict on the feed.
 	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole) {
 		// Until the serving session resolves where the feed starts, it may deliver anything.
-		if matches!(self.upstream.start, super::FeedStart::Pending(_)) {
+		if matches!(self.cache_state().upstream.start, super::FeedStart::Pending(_)) {
 			return;
 		}
 		let now = self.cache.pool().now_wall();

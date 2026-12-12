@@ -821,6 +821,7 @@ export namespace Track {
 		readonly name: string;
 		nextGroup(): Promise<Group.Consumer | undefined>;
 		nextItem(): Promise<Track.Item | undefined>;
+		nextSkip(): Promise<Track.Skip | undefined>;
 		readFrame(): Promise<undefined | {
 			frame: number;
 			group: bigint;
@@ -829,6 +830,7 @@ export namespace Track {
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		tryNextGroup(): Group.Consumer | undefined;
 		tryNextItem(): Track.Item | undefined;
+		tryNextSkip(): Track.Skip | undefined;
 		update(options: Track.Subscription): void;
 	}
 	export interface Position {
@@ -876,6 +878,10 @@ export namespace Track {
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;
 		skipGroups(start: bigint, end: bigint): void;
+	}
+	export interface Skip {
+		end: bigint;
+		start: bigint;
 	}
 	export type Start = bigint | {
 		live: Track.Live;

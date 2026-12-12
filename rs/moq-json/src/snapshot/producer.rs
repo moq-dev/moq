@@ -15,12 +15,8 @@ use crate::{Error, Result};
 pub use super::Config;
 
 /// Take the shared publishing state, recovering if a prior guard panicked while holding it.
-///
-/// A panic under this lock is an in-flight edit being unwound. That edit is discarded (see
-/// [`Guard`]'s `Drop`) and the last value that reached the wire is still consistent, so poisoning
-/// would only turn the next `modify`/`update` into a panic during cleanup.
 fn take<T>(inner: &Mutex<Inner<T>>) -> MutexGuard<'_, Inner<T>> {
-	inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+	crate::state::lock(inner)
 }
 
 /// Publishes a JSON value over a track, choosing snapshots and deltas automatically.
@@ -178,6 +174,7 @@ impl<T: Serialize> Producer<T> {
 			value,
 			dirty: false,
 			at,
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -254,6 +251,9 @@ pub struct Guard<'a, T: Serialize> {
 	value: T,
 	dirty: bool,
 	at: moq_net::Timestamp,
+	/// Opened while the thread was already unwinding, such as in a cleanup `Drop`, so its edit is
+	/// whole and publishes.
+	unwinding: bool,
 }
 
 impl<T: Serialize> Guard<'_, T> {
@@ -302,8 +302,9 @@ impl<T: Serialize> DerefMut for Guard<'_, T> {
 impl<T: Serialize> Drop for Guard<'_, T> {
 	fn drop(&mut self) {
 		let _hold = kio::hold();
-		// The in-flight copy may be torn by a panic; keep the last value that reached the wire.
-		if !std::thread::panicking()
+		// A panic while the guard was held may tear the in-flight copy; keep the last value that
+		// reached the wire.
+		if (self.unwinding || !std::thread::panicking())
 			&& let Err(err) = self.publish()
 		{
 			tracing::error!(%err, "failed to publish JSON value on guard drop, stopping the producer");

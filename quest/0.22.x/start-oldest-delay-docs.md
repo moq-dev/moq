@@ -48,7 +48,7 @@ Guidance:
     still holds"): `doc/lib/c/index.md:139`, `doc/lib/cpp/index.md:118`,
     `doc/lib/go/index.md:132`, `doc/lib/kt/index.md:132`,
     `doc/lib/py/index.md:120`, and `doc/lib/swift/index.md:106` (Dart docs
-    dropped per [delete-dart](/quest/0.22.0/delete-dart.md)). State in each how to request an unlimited
+    dropped per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332)). State in each how to request an unlimited
     maximum delay.
 
 Public API: none (documentation and generated header comments only).

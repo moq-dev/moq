@@ -4575,7 +4575,7 @@ test.each([
 	hooks.abortGroup(first, failed);
 	if (kind === "observed") {
 		let closed: Error | null | undefined;
-		reader.closed.then((value) => {
+		void reader.closed.then((value) => {
 			closed = value;
 		});
 		await settle();
@@ -4617,7 +4617,7 @@ test.each([
 		for (const payload of ["a", "b", "c"])
 			again.writeFrame({ payload: enc.encode(payload), timestamp: Timestamp.unscaled(again.start) });
 		let closed: Error | null | undefined;
-		reader.closed.then((value) => {
+		void reader.closed.then((value) => {
 			closed = value;
 		});
 		await settle();

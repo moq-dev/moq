@@ -805,42 +805,12 @@ impl TimeStart {
 	}
 }
 
+/// Per-track cache, arrival, eviction, upstream-feed, drop-ledger, and fill state.
+///
+/// Boxed inside [`Backend::Cached`] so a front's routed logical track ([`Backend::Routed`])
+/// carries none of this state in memory.
 #[derive(Default)]
-pub(crate) struct TrackState {
-	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
-	// apart from the payload copy, which no payload reader is ever handed.
-	meta: bool,
-	// Ingress stats scope, inherited from a tagged [`broadcast::Producer`] or [`Request`].
-	// Every group written into the track meters against it, whether the publisher wrote
-	// it live or it answers a fill. Empty (no-op) for an untagged broadcast.
-	ingress: stats::Scope,
-	// The track's timeline at ingest, which the live groups metered against `ingress`
-	// sample, held while `ingress` is attached. Empty until then.
-	ingest: stats::Ingest,
-	// The publisher's properties, once known; always Some for Subscriber/Producer.
-	// Copied by value into each group it creates.
-	info: Option<Info>,
-	// How far the track got toward a live Producer. A reverse fetch may install `info`
-	// before acceptance, so the two are deliberately separate.
-	publication: Publication,
-	// Where the last producer stopped when the track was asked for again because it dropped
-	// while read, found before the groups it left open went: `resume_position` never reports
-	// less, so a renewal refused or abandoned later still resumes there.
-	handoff: Option<Position>,
-	// The renewal budget: a reader joining refills it to one renewal, and a renewal spends it.
-	// So a handler failing every time is asked again at most once per reader join, whatever
-	// the cache holds. Atomic so a join refills it under the read lock it already takes.
-	renewal_spent: AtomicBool,
-
-	// The broadcast this track belongs to. Supplies the cache pool its groups charge
-	// into and the local `cache_duration` ceiling.
-	broadcast: Arc<broadcast::Info>,
-
-	// This track's account against the shared cache pool, shared with every group it
-	// creates (see `cache::Track`). Holds the gross-write counter `charge_debt` drains,
-	// and the weak link a frame write follows back here to settle its own debt.
-	cache: Arc<cache::Track>,
-
+struct CacheState {
 	// Cached groups by key: the single source of truth for what is cached. The
 	// two orderings below hold bare keys and validate against this map, so a
 	// removed or replaced group turns their entries into discarded-on-pop hints.
@@ -889,11 +859,6 @@ pub(crate) struct TrackState {
 	// Incarnation counter for `Slot::stamp`.
 	next_stamp: u32,
 
-	// How far the track got toward its end: declared, sealed, dropped, or aborted, with
-	// what each of those phases knows. Retained independently of the cache, so an evicted
-	// last group does not lose where the track ended.
-	outcome: Outcome,
-
 	// Eviction queue, byte debt, departures, eviction inboxes, lost ledger, and cut span.
 	eviction: Eviction,
 
@@ -914,15 +879,6 @@ pub(crate) struct TrackState {
 	// only if it was cached by the count the reader last judged at.
 	cached: u64,
 
-	// Active subscriptions, under their own lock so a read-only `Consumer`
-	// registers under that lock instead of writing back into the track state.
-	// Kept here (rather than threaded through every handle) so any holder reaches it.
-	subscriptions: SubscriptionsLock,
-
-	// Demand wakes a write owes, fired once the state guard is released (see
-	// [`Self::deferred`]). A woken waker may read this track, so none fires under its lock.
-	deferred: Vec<kio::WaiterList>,
-
 	// The fills readers queued for groups they miss (see [`FillGroups`]), same reasoning: a miss
 	// queues here and a `Requests` drains.
 	fills: kio::Shared<FillState>,
@@ -933,10 +889,111 @@ pub(crate) struct TrackState {
 	// both of which pressure passes over; see [`kept`].
 	pins: kept::Pins,
 	floor: kept::Floor,
+}
 
-	// A front's logical track: read straight from its routes' copies rather than this
-	// cache, which stays empty; see [`super::resume`].
-	routes: Option<super::resume::Consumer>,
+/// Whether a track stores cached groups locally or delegates straight to a front's routes.
+enum Backend {
+	/// A local or remote cached track storing groups in memory.
+	Cached(Box<CacheState>),
+	/// A front's logical track: read straight from its routes' copies rather than a local
+	/// cache; see [`super::resume`].
+	Routed(super::resume::Consumer),
+}
+
+impl Default for Backend {
+	fn default() -> Self {
+		Self::Cached(Box::default())
+	}
+}
+
+#[derive(Default)]
+pub(crate) struct TrackState {
+	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
+	// apart from the payload copy, which no payload reader is ever handed.
+	meta: bool,
+	// Ingress stats scope, inherited from a tagged [`broadcast::Producer`] or [`Request`].
+	// Every group written into the track meters against it, whether the publisher wrote
+	// it live or it answers a fill. Empty (no-op) for an untagged broadcast.
+	ingress: stats::Scope,
+	// The track's timeline at ingest, which the live groups metered against `ingress`
+	// sample, held while `ingress` is attached. Empty until then.
+	ingest: stats::Ingest,
+	// The publisher's properties, once known; always Some for Subscriber/Producer.
+	// Copied by value into each group it creates.
+	info: Option<Info>,
+	// How far the track got toward a live Producer. A reverse fetch may install `info`
+	// before acceptance, so the two are deliberately separate.
+	publication: Publication,
+	// Where the last producer stopped when the track was asked for again because it dropped
+	// while read, found before the groups it left open went: `resume_position` never reports
+	// less, so a renewal refused or abandoned later still resumes there.
+	handoff: Option<Position>,
+	// The renewal budget: a reader joining refills it to one renewal, and a renewal spends it.
+	// So a handler failing every time is asked again at most once per reader join, whatever
+	// the cache holds. Atomic so a join refills it under the read lock it already takes.
+	renewal_spent: AtomicBool,
+
+	// The broadcast this track belongs to. Supplies the cache pool its groups charge
+	// into and the local `cache_duration` ceiling.
+	broadcast: Arc<broadcast::Info>,
+
+	// This track's account against the shared cache pool, shared with every group it
+	// creates (see `cache::Track`). Holds the gross-write counter `charge_debt` drains,
+	// and the weak link a frame write follows back here to settle its own debt.
+	cache: Arc<cache::Track>,
+
+	// How far the track got toward its end: declared, sealed, dropped, or aborted, with
+	// what each of those phases knows. Retained independently of the cache, so an evicted
+	// last group does not lose where the track ended.
+	outcome: Outcome,
+
+	// Active subscriptions, under their own lock so a read-only `Consumer`
+	// registers under that lock instead of writing back into the track state.
+	// Kept here (rather than threaded through every handle) so any holder reaches it.
+	subscriptions: SubscriptionsLock,
+
+	// Demand wakes a write owes, fired once the state guard is released (see
+	// [`Self::deferred`]). A woken waker may read this track, so none fires under its lock.
+	deferred: Vec<kio::WaiterList>,
+
+	// Cached group state or a front's routed track backend.
+	backend: Backend,
+}
+
+impl TrackState {
+	/// The front's routes if this is a routed logical track.
+	fn routes(&self) -> Option<&super::resume::Consumer> {
+		match &self.backend {
+			Backend::Routed(routes) => Some(routes),
+			Backend::Cached(_) => None,
+		}
+	}
+
+	/// The cached state if this is a cached track, or `None` for a routed logical track.
+	fn cache_ref(&self) -> Option<&CacheState> {
+		match &self.backend {
+			Backend::Cached(state) => Some(state),
+			Backend::Routed(_) => None,
+		}
+	}
+
+	/// Mutable cached state if this is a cached track, or `None` for a routed logical track.
+	fn cache_mut(&mut self) -> Option<&mut CacheState> {
+		match &mut self.backend {
+			Backend::Cached(state) => Some(state),
+			Backend::Routed(_) => None,
+		}
+	}
+
+	/// Cached state for operations that only run on a cached track.
+	fn cache_state(&self) -> &CacheState {
+		self.cache_ref().expect("cached track state")
+	}
+
+	/// Mutable cached state for operations that only run on a cached track.
+	fn cache_state_mut(&mut self) -> &mut CacheState {
+		self.cache_mut().expect("cached track state")
+	}
 }
 
 /// A live group the cache let go of; see [`Eviction::departed`].
@@ -1024,6 +1081,7 @@ pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
 use futures::FutureExt;
 pub use ordered::{Item, Ordered};
+pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
 #[cfg(all(feature = "async", any(test, feature = "fuzz")))]
 pub(crate) use producer::EdgesBench;
