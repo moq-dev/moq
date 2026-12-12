@@ -157,13 +157,13 @@ run = "just go check"
 
 [tests.c]
 tier = "pr"
-paths = ["c/", "sh/c/", "sh/clang-format.sh", "cpp/obs/.clang-format", "cpp/moq/FFI_VERSION", "cpp/moq/cmake/moq-ffi.cmake"]
+paths = ["c/", "sh/c/", "sh/clang-format.sh", ".clang-format", "cpp/moq/FFI_VERSION", "cpp/moq/cmake/moq-ffi.cmake"]
 inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just c check"
 
 [tests.cpp]
 tier = "pr"
-paths = ["cpp/moq/", "cpp/justfile", "sh/cpp/", "sh/clang-format.sh", "cpp/obs/.clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
+paths = ["cpp/moq/", "cpp/justfile", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
 inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just cpp check"
 

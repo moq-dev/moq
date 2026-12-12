@@ -276,8 +276,6 @@ for (const job of ["release-swift-lib", "release-shared-ffi", "release-js"]) {
 	assert.ok(nightly.jobs[job], `nightly must dry-run ${job}`);
 }
 
-assert.deepEqual((await workflow("obs")).on.push.branches, ["release"]);
-
 // Release FFI only runs nightly and on tags, so it builds every platform.
 const targets = JSON.parse(sharedFfi.jobs.native.with.targets);
 assert.ok(targets.some((target: string) => target.includes("-apple-")));

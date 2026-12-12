@@ -46,7 +46,6 @@
 		"js/e2ee",
 		"js/json",
 		"js/stats",
-		"js/obs",
 		"js/libav",
 		"js/browser",
 		"js/hang",

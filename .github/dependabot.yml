@@ -23,8 +23,7 @@ updates:
           - "*"
     ignore:
       # Follows quest's nixpkgs pin and moves only through quest bumps, which
-      # keeps the mbx build cache shared with quest. A standalone bump can also
-      # outrun pinned packages (OBS 33 against the 32.2.2 the obs checks pin).
+      # keeps the mbx build cache shared with quest.
       - dependency-name: "nixpkgs"
       # The swole runner here and the harness crate in Cargo.lock must stay on
       # one commit (nightly.test.py checks), and each entry bumps only its own

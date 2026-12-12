@@ -19,10 +19,6 @@ Steps:
 
 Public API: additive only (at most internal/additive Rust constructor). Wire: none.
 
-## Related
-
-- [OBS MoQ Source decodes video with moq-video](/quest/m3/obs-moq-video/source.md) - consumer walking ranked renditions
-
 ## Closes
 
 - [#10336](https://github.com/moq-dev/moq/issues/10336)

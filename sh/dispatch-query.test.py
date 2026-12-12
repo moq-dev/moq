@@ -161,7 +161,7 @@ class QueryTests(unittest.TestCase):
         self.assertIn("pinned quest check", calls)
 
     def test_biome_checks_files_outside_the_js_impact_map(self):
-        for path in ("cpp/obs/buildspec.json", "sh/gh/setup.test.ts"):
+        for path in ("cpp/moq/FFI_SHA256.json", "sh/gh/setup.test.ts"):
             with self.subTest(path=path):
                 self.change(path)
                 calls = self.run_ci()
@@ -290,7 +290,6 @@ class QueryTests(unittest.TestCase):
             "clang-format",
             "cmake",
             "dash",
-            "gersemi",
             "go",
             "gradle",
             "java",
@@ -464,7 +463,8 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("(cancelled)", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertIn("go check", calls)
-        self.assertIn("obs compile", calls)
+        # Queued behind the parked rs test in the rust lane.
+        self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
         self.assertIn("kt check", calls)
 
     def test_fail_fast_cancels_running_lanes_and_starts_no_more(self):
@@ -500,7 +500,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("ci: test rs failed", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertNotIn("go check", calls)
-        self.assertNotIn("obs compile", calls)
+        self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
 
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.
