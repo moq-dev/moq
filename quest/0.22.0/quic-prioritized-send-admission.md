@@ -6,7 +6,7 @@ When `send_window` or peer `max_data` is saturated by low-priority streams (such
 
 ## Plan
 
-Decided 2026-12-12 (maintainer, `/quest-import` of [moq-dev/moq#11407](https://github.com/moq-dev/moq/issues/11407)): ✅ promoted from `m4` to `0.22.0` alongside [State-bounded route outbox sync and no Overrun cascades](/quest/0.22.0/route-outbox-state-sync.md) because production relay mesh load showed grouped media saturating `send_window`/`max_data` can block the ungrouped Announce Stream's `poll_write` (rejected: leaving this parked in `m4`).
+Decided 2026-12-12 (maintainer, `/quest-import` of [moq-dev/moq#11407](https://github.com/moq-dev/moq/issues/11407)): ✅ promoted from `m4` to `0.22.0` alongside State-bounded route outbox sync and no Overrun cascades ([moq-dev/moq#11413](https://github.com/moq-dev/moq/pull/11413)) because production relay mesh load showed grouped media saturating `send_window`/`max_data` can block the ungrouped Announce Stream's `poll_write` (rejected: leaving this parked in `m4`).
 
 Prior decision (2026-11-26, maintainer, `/quest-plan` of the `kuic` audit): ✅ include prioritized send-buffer admission among the planned net-new features (rejected: leaving it out of this batch).
 
@@ -25,4 +25,4 @@ Public API: none expected. Wire: none.
 
 ## Related
 
-- [State-bounded route outbox sync and no Overrun cascades](/quest/0.22.0/route-outbox-state-sync.md) - sibling root fix for [moq-dev/moq#11407](https://github.com/moq-dev/moq/issues/11407) bounding route outbox memory and removing route-churn `Overrun` cascades
+- State-bounded route outbox sync and no Overrun cascades ([moq-dev/moq#11413](https://github.com/moq-dev/moq/pull/11413)) - sibling root fix for [moq-dev/moq#11407](https://github.com/moq-dev/moq/issues/11407) bounding route outbox memory and removing route-churn `Overrun` cascades
