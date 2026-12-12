@@ -131,6 +131,14 @@ struct Line {
 	seq: u64,
 }
 
+/// The credit a write could take: all of it, and what the send window has, which is all the
+/// headroom applies to.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Room {
+	pub(super) total: u64,
+	pub(super) window: u64,
+}
+
 /// What a polling writer may take: its own grant, and in all, and whether it was waiting in
 /// line before the poll ended its wait.
 #[derive(Debug, Clone, Copy, Default)]
@@ -141,8 +149,7 @@ pub(super) struct Admitted {
 }
 
 impl Admission {
-	/// What of `room` the writer of `id` may take now for `demand` bytes, `window` of which is
-	/// the send window's.
+	/// What of `room` the writer of `id` may take now for `demand` bytes.
 	///
 	/// The poll ends the writer's grant and its wait. It takes credit from its grant first, then
 	/// from what nobody else holds, short of the send window's headroom above it. No waiter that outranks it
@@ -153,21 +160,20 @@ impl Admission {
 		&mut self,
 		id: StreamId,
 		blocked: &mut Blocked,
-		room: u64,
-		window: u64,
+		room: Room,
 		demand: u64,
 		max_headroom: u64,
 		headroom: impl FnOnce() -> u64,
 	) -> Admitted {
 		let (own, shared, window) = match &mut self.line {
-			None => (0, room, window),
+			None => (0, room.total, room.window),
 			Some(line) => {
 				let unblocked = line.unblock(id, blocked);
 				let own = line.take_grant(id);
 				self.busy -= usize::from(unblocked) + usize::from(own.is_some());
-				let free = room.saturating_sub(line.granted);
+				let free = room.total.saturating_sub(line.granted);
 				let own = own.unwrap_or(0).min(free);
-				(own, free - own, window.saturating_sub(line.granted + own))
+				(own, free - own, room.window.saturating_sub(line.granted + own))
 			}
 		};
 		let shared = match shared {

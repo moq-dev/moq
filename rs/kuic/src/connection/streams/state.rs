@@ -1352,8 +1352,7 @@ impl StreamsState {
 		let admitted = self.admission.admit(
 			id,
 			&mut stream.blocked,
-			room,
-			window,
+			admission::Room { total: room, window },
 			demand,
 			admission::Rank::max_headroom(base),
 			|| rank.headroom(base, |priority, cap| pending.levels_above(priority, cap)),
