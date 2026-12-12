@@ -7,12 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `encode::Codec::Aac` encodes through the platform's AAC-LC encoder. On macOS and iOS, AudioToolbox encodes mono, stereo, 3.0, 4.0, 5.0, 5.1, and 7.1, refuses 6.1, and rounds a requested bitrate to one it encodes, which `Encoder::bitrate` and the catalog report. On Windows, Media Foundation encodes mono, stereo, or 5.1; a sample rate, layout, or bitrate outside its table is refused at construction, naming what it offers, and an unset bitrate takes the lowest offered at or above 64 kbps per channel. Other hosts refuse AAC. The AudioSpecificConfig cannot declare the encoder's priming (2112 samples on AudioToolbox, none on Media Foundation), so `encode::Producer` stamps each packet that much earlier, and a caller of `encode::Encoder` publishing packets itself does the same. Where that priming would start before zero or before the previous timeline's end, the whole timeline starts up to the delay later, rather than stacking priming packets on one timestamp.
+- `encode::Encoder::flush` on AAC through AudioToolbox drops the last 2112 samples of input and primes again from the next frame, so a `finish` right after it pads nothing.
+- The AudioToolbox decoder reads AAC channelConfiguration 7 as 7.1 with fronts, sides, and backs, as FFmpeg does.
+- PCM `encode::Config::frame_duration` must be at least a microsecond, the unit packets are stamped in.
+- `capture::Source::System`, `capture::Source::App`, and `capture::apps` work on Linux with the `pipewire` feature. System audio records the default output's monitor, following the user to another output; unlike macOS and Windows it includes this process. An application is named by its Flatpak app id or its executable's path. Every running copy of it is one application (unlike Windows, which refuses a second copy): each playback stream they and the processes they started open is mixed in as they come and go, and capture ends when the last copy exits. All Wine and Proton programs share one id, the preloader's path. The `pipewire` feature now also links the `pipewire` crate, which cpal's PipeWire host already did.
 - `encode::Producer::discontinuity` publishes the samples it holds before marking the break, as `finish` does, rather than dropping them, so a clip that ends while its source stays live keeps its last partial frame and the codec's lookahead. The next frame anchors after the flushed audio.
 - `playout::Playout` plays a decoded track on a shared `moq_mux::sync` clock, as `moq play` does, into a `bus::Bus` through `playout::Mix`, a `playback::Engine` (with `playback`), or any `playout::Output`, steered by a `playout::Control` and read through a `playout::Observer`.
 - `playback::Engine` no longer rebuilds its output after a burst of errors cpal can't classify while the stream keeps playing; it rebuilds only a stream that completes no callback for 500 ms after one. ALSA over PulseAudio reports thousands of transient `EIO`s at onset and after an underrun, which restarted the output, sometimes repeatedly, and delayed the first audio or a switch.
 - A playback sink that joins its clock by skipping through its startup silence no longer snaps again on the next device callback, which clicked about 10 ms after onset or a switch.
 - `Bus::tap` reads one source's own samples as `bus::Block`s stamped on the bus clock, as they enter the bus before the strip's sync delay, pan, gain, and mute, so a caller can time an event in that source (such as a clap, to calibrate `Strip::set_delay`). A tap that falls behind skips as a mix's `Reader` does; a source with no tap costs nothing extra.
-- `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
 - `encode::Publication::set_muted` mutes a capture publication without ending
   its track. The track declares an end, as a voice encode's pause does, so
   players stay subscribed and fill the pause with comfort noise. A buffer is
@@ -36,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hands back a partial frame it held from the previous callback.
 - `encode::Producer::discontinuity` bounds the open group where its last packet
   ends before the marker, as a voice encode's pause does.
+- `encode::Options::clock` takes an `encode::Clock`: `Host` gives an
+  application running its own capture loop the same drift correction as
+  `publish_capture`, with `Producer::new` or `Producer::requested` and each
+  buffer stamped with its capture time on the host clock, and needs no
+  `capture` feature. `Samples`, the default, advances by the sample count.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.24...moq-audio-v0.22.0) - 2026-12-06
+
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
@@ -57,11 +69,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Stamps that stay over 100 ms behind for a second, such as a suspended host,
   re-anchor so the gap lands in the PTS; over 100 ms ahead, input is dropped
   until they catch up.
-- `encode::Options::clock` takes an `encode::Clock`: `Host` gives an
-  application running its own capture loop the same drift correction as
-  `publish_capture`, with `Producer::new` or `Producer::requested` and each
-  buffer stamped with its capture time on the host clock, and needs no
-  `capture` feature. `Samples`, the default, advances by the sample count.
 - A microphone stream error capture survives, such as an overrun, marks a gap
   on the next buffer, so an encode re-anchors rather than closing over the audio
   it lost and shifting everything after it earlier.

@@ -22,7 +22,10 @@ use super::{Ablation, CLIENT, Lost, MAX_DATAGRAMS, Outgoing, Read, SERVER, SERVE
 /// The controller a kuic pair runs
 #[derive(Debug, Clone, Copy)]
 pub enum Congestion {
-	Bbr3(Ablation),
+	/// KBR, MoQ's default, with the given extension turned off
+	Kbr(Ablation),
+	/// MoQ's BBR3 (`CongestionControl::Bbr`), without KBR's RTT step-down
+	Bbr3,
 	Cubic,
 }
 
@@ -64,17 +67,21 @@ impl Pair {
 		// sends only control frames.
 		let mut server_transport = transport.clone();
 		match congestion {
-			Congestion::Bbr3(ablation) => {
-				let mut config = kongest::bbr3::Config::default();
-				match ablation {
-					Ablation::None => {}
-					Ablation::NoSkip => {
+			Congestion::Kbr(_) | Congestion::Bbr3 => {
+				let mut config = match congestion {
+					Congestion::Kbr(Ablation::None) => kongest::bbr3::Config::kbr(),
+					Congestion::Kbr(Ablation::NoSkip) => {
+						let mut config = kongest::bbr3::Config::kbr();
 						config.probe_rtt_skip(false);
+						config
 					}
-					Ablation::NoAged => {
+					Congestion::Kbr(Ablation::NoAged) => {
+						let mut config = kongest::bbr3::Config::kbr();
 						config.aged_estimate(false);
+						config
 					}
-				}
+					_ => kongest::bbr3::Config::default(),
+				};
 				server_transport.congestion = Arc::new(config.clone());
 				let entries = Arc::new(AtomicU64::new(0));
 				config.probe_rtt_entries(entries.clone());

@@ -64,6 +64,16 @@ pub struct Frame {
 	pub surface: Surface,
 }
 
+/// Prints the timestamp and size, never the pixels.
+impl std::fmt::Debug for Frame {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Frame")
+			.field("timestamp", &self.timestamp)
+			.field("size", &self.size())
+			.finish_non_exhaustive()
+	}
+}
+
 impl Frame {
 	/// A frame shown at `timestamp`.
 	pub fn new(timestamp: Timestamp, surface: Surface) -> Self {

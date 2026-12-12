@@ -804,6 +804,107 @@ impl TimeStart {
 	}
 }
 
+/// Per-track cache, arrival, eviction, upstream-feed, drop-ledger, and fill state.
+///
+/// Boxed inside [`Backend::Cached`] so a front's routed logical track ([`Backend::Routed`])
+/// carries none of this state in memory.
+#[derive(Default)]
+struct CacheState {
+	// Cached groups by key: the single source of truth for what is cached. The
+	// two orderings below hold bare keys and validate against this map, so a
+	// removed or replaced group turns their entries into discarded-on-pop hints.
+	// Ordered so an in-range subscriber can seek to its cursor instead of scanning
+	// every cached group for each delivery.
+	lookup: BTreeMap<u64, Slot>,
+	// The keys in `lookup` the live feed holds ([`Slot::visible`]): the searches for
+	// live content walk these, so fetched backfill between them costs nothing.
+	visible: BTreeSet<u64>,
+	contents: group::Contents,
+
+	// Out-of-cache copies: detached writers, shed-frame flights, re-offer holds, and lent heads.
+	copies: Copies,
+
+	// Publisher-produced groups in arrival order, walked by subscriptions; an entry
+	// only resolves while its stamp matches the slot's. Fetched backfill
+	// (`insert_group_request`) is deliberately absent: it is served by key, never
+	// replayed to arrival-order subscribers. A fetched head of a live group is the
+	// exception, served through that group's entry. Dead entries are dropped anywhere,
+	// not just at the front, so the protected live edge pins none behind it.
+	arrival: VecDeque<Arrived>,
+
+	// The position the next entry of `arrival` takes: positions only grow, so a reader's
+	// cursor stays valid as dead entries leave from anywhere.
+	next_arrival: usize,
+
+	// The highest key successfully appended to the track, which can run ahead
+	// of any cached group.
+	max_key: Option<u64>,
+
+	// The newest group the publisher produced, which fetched backfill never moves: the live
+	// edge a join measures from (see `latest_live`).
+	newest_produced: Option<u64>,
+
+	// The checked starts cached groups hold, by key (see [`group::Origin::Bound`]), so a
+	// first frame finds its neighbors without walking groups not yet stamped. Filled through
+	// the read guard a first frame holds, so it needs its own lock, never contended.
+	bounds: Mutex<BTreeMap<u64, Timestamp>>,
+
+	// The key of the newest cached group: the live edge, protected from
+	// eviction by never entering the eviction order until no producer remains.
+	// Tracked separately from `max_key`, which a reserved key can push past
+	// any cached group.
+	latest_group: Option<u64>,
+
+	// Incarnation counter for `Slot::stamp`.
+	next_stamp: u32,
+
+	// Eviction queue, byte debt, departures, eviction inboxes, lost ledger, and cut span.
+	eviction: Eviction,
+
+	// Arrival ledger and local-producer append bookkeeping.
+	production: Production,
+
+	// Upstream feed state, protocol capabilities, and range/join resolution tables.
+	upstream: Upstream,
+
+	// Drop/skip ledger, change index, expiry schedule, pool bill, and forgotten runs.
+	drops: Drops,
+
+	// How many copies the cache took in that the live feed didn't deliver: fetched backfill,
+	// and fetched heads joining a live group, which may give it a start. Neither is in the
+	// arrival ledger, so a time end parked on a gap looks again.
+	fetched: u64,
+	// Bumped as each group is cached, stamped on its slot: a reader judged a slot cached
+	// only if it was cached by the count the reader last judged at.
+	cached: u64,
+
+	// The fills readers queued for groups they miss (see [`FillGroups`]), same reasoning: a miss
+	// queues here and a `Requests` drains.
+	fills: kio::Shared<FillState>,
+	// The groups taken fills hold for their readers until taken, which eviction, shedding,
+	// and expiry pass over; see [`held`].
+	fill_holds: held::Holds,
+	// The groups consumers in this process pin, and the floor behind the live edge,
+	// both of which pressure passes over; see [`kept`].
+	pins: kept::Pins,
+	floor: kept::Floor,
+}
+
+/// Whether a track stores cached groups locally or delegates straight to a front's routes.
+enum Backend {
+	/// A local or remote cached track storing groups in memory.
+	Cached(Box<CacheState>),
+	/// A front's logical track: read straight from its routes' copies rather than a local
+	/// cache; see [`super::resume`].
+	Routed(super::resume::Consumer),
+}
+
+impl Default for Backend {
+	fn default() -> Self {
+		Self::Cached(Box::default())
+	}
+}
+
 #[derive(Default)]
 pub(crate) struct TrackState {
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
@@ -839,261 +940,11 @@ pub(crate) struct TrackState {
 	// creates (see `cache::Track`). Holds the gross-write counter `charge_debt` drains,
 	// and the weak link a frame write follows back here to settle its own debt.
 	cache: Arc<cache::Track>,
-	// The upstream publisher's Largest Object, retained even on a fetch-only copy, with the
-	// track's largest position once it was reported: anything received past that outdates it.
-	object_edge: Option<((u64, u64), Position)>,
-	// The immediate upstream speaks moq-transport, even if it sent no Track Properties.
-	moq_transport_upstream: bool,
-	// The narrowest budget any upstream subscription feeding this copy asked, `None` while none
-	// asked a live join: a group whose stream that upstream reset as too old may have been
-	// judged under it, so the verdict stands only for a reader no wider.
-	judging: Option<Duration>,
-
-	// Cached groups by key: the single source of truth for what is cached. The
-	// two orderings below hold bare keys and validate against this map, so a
-	// removed or replaced group turns their entries into discarded-on-pop hints.
-	// Ordered so an in-range subscriber can seek to its cursor instead of scanning
-	// every cached group for each delivery.
-	lookup: BTreeMap<u64, Slot>,
-	// The keys in `lookup` the live feed holds ([`Slot::visible`]): the searches for
-	// live content walk these, so fetched backfill between them costs nothing.
-	visible: BTreeSet<u64>,
-	contents: group::Contents,
-	// Copies that left `lookup`, or never entered it, while a fetch or reader may still
-	// hold them, so a teardown ends those still being written. Pruned once it doubles
-	// past `detached_kept`, the count its last prune left.
-	detached: Vec<group::Detached>,
-	detached_kept: usize,
-	// The flights of each group: copies of their own, from a frame a cached copy shed, for
-	// the readers riding them; see [`Self::board`]. Held weakly, so the last rider leaving
-	// frees one, and pruned as they are looked up.
-	flights: BTreeMap<u64, Vec<group::Detached>>,
-	// The copies of each key still arriving that another received copy waits on, once per
-	// [`Hold`], which a reader of that copy waits out when it fails; see [`successor`].
-	holds: BTreeMap<u64, Vec<group::Handle>>,
-
-	// Publisher-produced groups in arrival order, walked by subscriptions; an entry
-	// only resolves while its stamp matches the slot's. Fetched backfill
-	// (`insert_group_request`) is deliberately absent: it is served by key, never
-	// replayed to arrival-order subscribers. A fetched head of a live group is the
-	// exception, served through that group's entry. Dead entries are dropped anywhere,
-	// not just at the front, so the protected live edge pins none behind it.
-	arrival: VecDeque<Arrived>,
-
-	// Eviction order under memory pressure as (key, stamp): every cached
-	// group except the protected latest. `pay_debt` scans victims from the front;
-	// groups accessed more recently than the pool-wide average rotate to the back
-	// instead of dying, decoupling eviction order from arrival order. Entries are
-	// hints that only resolve while their stamp matches the slot's, so a re-served
-	// key can't accumulate duplicate hints that alias its replacement.
-	// Eviction is deliberately approximate: a bounded scan per write.
-	evict: VecDeque<(u64, u32)>,
-
-	// Outstanding eviction debt in bytes, accrued by writes while the shared pool
-	// is over capacity (see `cache::Pool::accrue`) and paid by aborting this
-	// track's own oldest groups. Per track, so eviction lands proportionally to
-	// what each track writes and never touches another track's cache.
-	debt: u64,
-
-	// The position the next entry of `arrival` takes: positions only grow, so a reader's
-	// cursor stays valid as dead entries leave from anywhere.
-	next_arrival: usize,
-
-	// The highest key successfully appended to the track, which can run ahead
-	// of any cached group.
-	max_key: Option<u64>,
-
-	// The newest group the publisher produced, which fetched backfill never moves: the live
-	// edge a join measures from (see `latest_live`).
-	newest_produced: Option<u64>,
-
-	// The checked starts cached groups hold, by key (see [`group::Origin::Bound`]), so a
-	// first frame finds its neighbors without walking groups not yet stamped. Filled through
-	// the read guard a first frame holds, so it needs its own lock, never contended.
-	bounds: Mutex<BTreeMap<u64, Timestamp>>,
-
-	// The frames of each group a reader already held when it asked this copy to resume that
-	// group past them, by key, which the group adopts as it arrives (see
-	// [`Consumer::lend_head`]). Filled through a read guard, so it needs its own lock. One per
-	// group, taken as that group arrives or dropped as it is given up or the track tears down,
-	// so it holds only the groups readers resumed this copy at that are still to come, each
-	// billed to the pool, which reclaims it as it would a failed copy's head.
-	lent: Mutex<Lent>,
-
-	// The key and start of the highest-key group that left the cache holding a
-	// checked start (see [`group::Origin::Bound`]). Eviction is not a key prefix, so a
-	// group above it is checked against it as well as its cached neighbors; one at or below
-	// it may have lost its lower bound. One entry, so nothing grows with the cache.
-	evicted: Option<(u64, Timestamp)>,
-	// The keys from the lowest through the highest whose live copy was given up unfinished
-	// for now and reclaimed: an end above an unresolved one never settles clean, leaving the
-	// outcome to the track's own abort or drop, as the slot would have had it stayed. A key
-	// resolves once a copy of it finishes whole or it is given up for good, which retires the
-	// low end past it while the record still shows it ([`TrackState::retire_cut`]). One span, so
-	// nothing grows with the groups given up. The cost: a key inside it that resolved and left
-	// the cache before the low end reached it, as when two cuts resolve out of key order, still
-	// holds the end, so a later track abort reports its error rather than a clean end.
-	cut: Option<ops::RangeInclusive<u64>>,
-	// The live groups the cache let go of, by key: only the lowest between two cached groups,
-	// so one at most per cached group and one below them all. It is still the immediate
-	// successor of the group below it, which a read judges by and a time start past it is
-	// not placed in (see [`Self::departed_above`]).
-	//
-	// That bound is deliberate: keeping every departure a reader's disjoint ranges might
-	// judge by would grow with eviction history rather than with the cache. A reader whose
-	// ranges skip the lowest departure in a gap judges the group below that gap by the next
-	// cached group instead, and so may find it fresh where it was stale. That needs a reader
-	// with several ranges plus a group evicted, fetched back, and evicted again between them.
-	departed: BTreeMap<u64, Departed>,
-	// The newest live group the cache let go of, by key, and its newest frame: the live edge a
-	// join measures stays where its publisher reached once the cache lets the newest group go.
-	departed_edge: Option<(u64, Timestamp)>,
-
-	// The key of the newest cached group: the live edge, protected from
-	// eviction by never entering the eviction order until no producer remains.
-	// Tracked separately from `max_key`, which a reserved key can push past
-	// any cached group.
-	latest_group: Option<u64>,
-
-	// Incarnation counter for `Slot::stamp`.
-	next_stamp: u32,
 
 	// How far the track got toward its end: declared, sealed, dropped, or aborted, with
 	// what each of those phases knows. Retained independently of the cache, so an evicted
 	// last group does not lose where the track ended.
 	outcome: Outcome,
-
-	// The keys the live feed delivered, and the drops a reclaim forgot: what a pending
-	// tail is judged by. Fetched copies never count, and eviction never touches it. A gap folds
-	// away a subscription's grace after a later arrival opened it, as the session's tail
-	// does, so this holds only the gaps still worth waiting for.
-	arrivals: Ledger,
-	// What `arrivals` bills to the pool, [`ledger::RUN_OVERHEAD`] per gap. Paying eviction
-	// debt folds its oldest gaps early, so an unbounded grace holds no more gaps than the
-	// pool would.
-	arrivals_bill: cache::Extra,
-	// The live groups the pool evicted after they arrived, which readers that had yet to take
-	// one ask for again. Kept a grace, and billed to the pool like the arrivals: paying
-	// eviction debt forgets the oldest first.
-	lost: miss::Lost,
-	// What `lost` bills to the pool, [`miss::LOST_OVERHEAD`] per eviction.
-	lost_bill: cache::Extra,
-
-	// The first key the live feed serves, as the publisher declared it (the wire's
-	// SUBSCRIBE_START). Lower groups are not waited for, though one may still arrive late
-	// or be fetched.
-	start: FeedStart,
-
-	// Whether this is a copy received from a remote publisher, and what its readers' range
-	// starts resolve against there.
-	anchors: Anchors,
-	// Whether readers ask no fills below `start`: its publisher resolved it from the
-	// budget, but neither this copy's timestamps nor a fill can judge an older group against
-	// a reader's budget. A widened budget reaches lower groups through the feed's re-offer.
-	fills_from_start: bool,
-	// Whether readers start a time at the group starting there, held or not: the wire's
-	// publisher starts one at the first group at or after it, and a copy holding part of the
-	// track cannot tell which earlier group contains the time.
-	starts_at_keys: bool,
-	// Whether readers place a live join only where the upstream answered a range asking it:
-	// a lite-07 copy, whose ranges carry each join and whose publisher reports where each
-	// starts. Another copy measures the live edge from what it holds and its upstream's Largest.
-	answers_joins: bool,
-	// Whether the copy's wire names every start: a lite-07 publisher tells each with a group,
-	// its GROUP_END, a skip, a drop, or the track's end, so no gap is given up for its age.
-	// Another copy gives up a gap once its grace passes, as nothing else may ever name it.
-	proven: bool,
-	// How readers learn where the live feed is; see [`Subscriber::knows_edge`].
-	edge: EdgeSource,
-	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the
-	// time it asked from (0 for the oldest group): a copy holding part of the track cannot tell
-	// which group contains a time it holds no group at, so a reader's time start it can't place
-	// asks its upstream with a range of its own (see [`Subscriber::asks`]). Replaced whole as
-	// the ranges change, so it holds at most one entry per time asked from.
-	time_starts: BTreeMap<u64, TimeStart>,
-	// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges
-	// asking each live join, by its lag and end: only that answer places a reader's join, the
-	// live edge being the upstream's (see [`Subscriber::joins`]). Holds only the joins its
-	// live ranges still ask.
-	join_answers: BTreeMap<(Option<Duration>, Option<u64>), JoinAnswer>,
-	// Counts changes to how a time start is placed other than by groups arriving or drops:
-	// `time_starts`, `anchors`, and `starts_at_keys`. See [`Unplaced::mark`].
-	placing: u64,
-	// Keys the upstream publisher gave up, with why: an incoming SUBSCRIBE_SKIP or
-	// SUBSCRIBE_DROP, or a producer cut. Kept apart from the cache so reclaiming a slot
-	// cannot erase a disposition a relay must forward, and as ranges so a wide one costs
-	// one entry.
-	drops: RangeMap<u64, Hole>,
-	// The keys in `drops`, whatever the reason, as coalesced runs, so whether drops cover a
-	// span is one lookup rather than a walk of every run in it.
-	dropped: RangeSet<u64>,
-	// The keys in `drops` no budget takes back, skips and final drops, as coalesced runs: a
-	// stale drop says nothing of a reader wider than the budget it was judged under.
-	gone: RangeSet<u64>,
-	// What this track's own publisher produced or dropped since its last `append_group`, which
-	// skips every key below it that never arrived and was not given up: the producer moved on.
-	// Arrivals cannot say so, since a gap folds into them once nobody waits for it, and a drop
-	// the cache let go of says nothing either. Only keys at or above `appended` are kept, so it
-	// holds the runs created or dropped since then.
-	produced: RangeSet<u64>,
-	// One past the last `append_group`: every key below it arrived, was given up, or was skipped.
-	appended: Option<u64>,
-	// The span of keys at or above `appended` this track's own publisher dropped through a fill,
-	// kept as one span rather than per run, so readers asking disjoint keys cost no state. The
-	// cache may forget those drops, so settling the head or a released handle reports what in
-	// it nothing produced or gave up not found rather than skipped: whether it existed is not
-	// known.
-	dropped_span: Option<ops::Range<u64>>,
-	// Bumped on every insert into `drops`, so a cursor rescans it only after a change.
-	drops_revision: u64,
-	// Bumped whenever a stale run leaves `drops` or another verdict replaces it, so a front's
-	// reader rechecks the received stale runs it queued only after one may be gone.
-	stale_revision: u64,
-	drops_changes: ledger::Changes,
-	// The pool tick past which each run of `drops` outlives the pool's expiry window, as of
-	// when it was last given up, rounded up to a quarter of the window so runs given up
-	// together stay one entry. Empty when the pool has no expiry.
-	drops_born: RangeMap<u64, u64>,
-	// At most the lowest tick in `drops_born`, so an expiry scan finds nothing to forget
-	// without walking it.
-	drops_oldest: Option<u64>,
-	// What `drops` and `drops_born` bill to the pool: [`RUN_OVERHEAD`] and [`BORN_OVERHEAD`]
-	// per entry. Paying
-	// eviction debt sheds the lowest runs, and the expiry scan forgets those older than the
-	// pool's window; either leaves their keys unknown again.
-	drops_bill: cache::Extra,
-	// The runs reclaimed from `drops`, for readers that judged them to judge again.
-	forgotten: miss::Forgotten,
-	// How many copies the cache took in that the live feed didn't deliver: fetched backfill,
-	// and fetched heads joining a live group, which may give it a start. Neither is in the
-	// arrival ledger, so a time end parked on a gap looks again.
-	fetched: u64,
-	// Every reader's eviction inbox. Its own lock, so a reader registers through the read
-	// guard it judges under.
-	inboxes: Mutex<miss::Inboxes>,
-	// Bumped whenever an eviction lands in an inbox, so a reader with nothing new skips
-	// its own lock.
-	evictions: u64,
-	// Bumped as each group is cached, stamped on its slot: a reader judged a slot cached
-	// only if it was cached by the count the reader last judged at.
-	cached: u64,
-
-	// Whether the cache reflects the live feed: readers get nothing from it while it does
-	// not, since how stale it is cannot be told; fetches still do. A track is live from
-	// creation, and only a session's copy goes idle: when its upstream subscription ends
-	// with the copy still held, until the route's answer shows in the cache.
-	feed: Feed,
-	// The groups a subscription upstream feeds this copy. Set only by the session, from its
-	// own state, never judged from the cache. A bounded read's holes in history the copy
-	// reached that no subscription feeds are misses at once, with nothing to wait for (see
-	// [`Self::immediate_misses`] and `Misses::judge`).
-	fed: Fed,
-	// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
-	// judges it again.
-	fed_revision: u64,
-	// The route's live feed starts past a gap after everything cached, so the cache
-	// below this group is unjudgeable for readers with a finite delay budget.
-	live_floor: Option<u64>,
 
 	// Active subscriptions, under their own lock so a read-only `Consumer`
 	// registers under that lock instead of writing back into the track state.
@@ -1104,23 +955,47 @@ pub(crate) struct TrackState {
 	// [`Self::deferred`]). A woken waker may read this track, so none fires under its lock.
 	deferred: Vec<kio::WaiterList>,
 
-	// The fills readers queued for groups they miss (see [`FillGroups`]), same reasoning: a miss
-	// queues here and a `Requests` drains.
-	fills: kio::Shared<FillState>,
-	// The groups taken fills hold for their readers until taken, which eviction, shedding,
-	// and expiry pass over; see [`held`].
-	fill_holds: held::Holds,
-	// The groups consumers in this process pin, and the floor behind the live edge,
-	// both of which pressure passes over; see [`kept`].
-	pins: kept::Pins,
-	floor: kept::Floor,
-
-	// A front's logical track: read straight from its routes' copies rather than this
-	// cache, which stays empty; see [`super::resume`].
-	routes: Option<super::resume::Consumer>,
+	// Cached group state or a front's routed track backend.
+	backend: Backend,
 }
 
-/// A live group the cache let go of; see [`TrackState::departed`].
+impl TrackState {
+	/// The front's routes if this is a routed logical track.
+	fn routes(&self) -> Option<&super::resume::Consumer> {
+		match &self.backend {
+			Backend::Routed(routes) => Some(routes),
+			Backend::Cached(_) => None,
+		}
+	}
+
+	/// The cached state if this is a cached track, or `None` for a routed logical track.
+	fn cache_ref(&self) -> Option<&CacheState> {
+		match &self.backend {
+			Backend::Cached(state) => Some(state),
+			Backend::Routed(_) => None,
+		}
+	}
+
+	/// Mutable cached state if this is a cached track, or `None` for a routed logical track.
+	fn cache_mut(&mut self) -> Option<&mut CacheState> {
+		match &mut self.backend {
+			Backend::Cached(state) => Some(state),
+			Backend::Routed(_) => None,
+		}
+	}
+
+	/// Cached state for operations that only run on a cached track.
+	fn cache_state(&self) -> &CacheState {
+		self.cache_ref().expect("cached track state")
+	}
+
+	/// Mutable cached state for operations that only run on a cached track.
+	fn cache_state_mut(&mut self) -> &mut CacheState {
+		self.cache_mut().expect("cached track state")
+	}
+}
+
+/// A live group the cache let go of; see [`Eviction::departed`].
 #[derive(Clone, Copy, Debug)]
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
@@ -1165,14 +1040,25 @@ impl Neighbors {
 }
 
 mod consumer;
+mod copies;
 mod cursor;
+mod drops;
+mod eviction;
 mod expiry;
 mod flight;
 mod ordered;
 mod producer;
+mod production;
 mod slot;
 mod state;
 mod subscriber;
+mod upstream;
+
+use copies::Copies;
+use drops::Drops;
+use eviction::Eviction;
+use production::Production;
+use upstream::Upstream;
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
@@ -1194,6 +1080,7 @@ pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
 use futures::FutureExt;
 pub use ordered::{Item, Ordered};
+pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
 #[cfg(all(feature = "async", any(test, feature = "fuzz")))]
 pub(crate) use producer::EdgesBench;

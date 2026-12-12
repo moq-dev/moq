@@ -40,6 +40,7 @@ serve = ["async", "dep:axum", "dep:tokio", "dep:tracing", "tokio/net"]
 [dependencies]
 axum = { workspace = true, optional = true }
 base64 = { workspace = true }
+hashbrown = { workspace = true, features = ["default-hasher"] }
 jsonwebtoken = { workspace = true }
 kio = { workspace = true, features = ["serde"] }
 moq-crypto = { workspace = true, optional = true }
@@ -62,9 +63,9 @@ url = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-criterion = { package = "bench-harness", path = "../bench-harness" }
 kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
 moq-auth = { path = ".", features = ["client", "serve"] }
+swole = { workspace = true }
 tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

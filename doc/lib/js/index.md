@@ -29,7 +29,7 @@ small examples. The [API reference](/lib/js/api/) covers every package; source l
 | [@moq/clock](/lib/js/clock) | Logical monotonic time, wall time, and deterministic timers. |
 | [@moq/signals](/lib/js/signals) | The reactive primitives every package exposes its state through. |
 | [@moq/json](/lib/js/json) | JSON over tracks: snapshots with merge-patch deltas, or append logs. |
-| [@moq/obs](/lib/js/api/obs) | Set up the OBS on the user's machine from a web page: a MoQ or RTMP(S) destination, live stats, and MoQ Sources. |
+| [@moq/obs](https://github.com/moq-dev/obs/tree/main/js) | Set up OBS on the user's machine from a web page: a MoQ or RTMP(S) destination, live stats, and MoQ Sources (developed in `moq-dev/obs`). |
 | [@moq/e2ee](https://github.com/moq-dev/moq/tree/main/js/e2ee) | Experimental end-to-end encryption of groups, datagrams, and track names, bound to each broadcast and publisher instance, so relays forward content they cannot read. Workspace-only until the browser components use it. |
 | [@moq/msf](/lib/js/api/msf) | The IETF MSF catalog. The LOC container is `@moq/hang/container`'s `Loc`. |
 

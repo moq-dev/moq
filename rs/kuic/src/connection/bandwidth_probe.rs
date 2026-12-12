@@ -188,6 +188,19 @@ impl BandwidthProbe {
 		probing && self.resume.is_none_or(|resume| now >= resume)
 	}
 
+	/// Start over on a path that now carries data, keeping the target
+	///
+	/// What the probe kept counts packet numbers and estimates of the path it left, which number
+	/// and estimate apart from the new one's (RFC 10069 numbers each path's packets on its own).
+	pub(super) fn move_path(&mut self) {
+		self.attempt = None;
+		self.misses = 0;
+		self.resume = None;
+		self.cursor = 0;
+		self.floor = 0;
+		self.pacing.tokens = self.pacing.capacity;
+	}
+
 	/// Count a packet of `size` bytes in flight against the target
 	pub(super) fn on_transmit(&mut self, size: u16) {
 		self.pacing.on_transmit(size);
@@ -228,7 +241,7 @@ impl<R: Route> Conn<R> {
 		}
 		let metrics = self.paths[path].data.congestion.metrics();
 		let probing = metrics.probe_inflight.is_some();
-		let space = &self.spaces[SpaceId::Data];
+		let space = &self.paths[path].spaces[SpaceId::Data];
 		let rounds = Rounds {
 			acked: space.largest_acked_packet,
 			next: space.next_packet_number,
@@ -242,7 +255,7 @@ impl<R: Route> Conn<R> {
 		let Some(inflight) = metrics.probe_inflight else {
 			return Ready::Idle;
 		};
-		if !self.find_bandwidth_probe_source() {
+		if !self.find_bandwidth_probe_source(path) {
 			return Ready::Idle;
 		}
 		// The packet that reaches the bound may cross it. Holding each one under it would leave a
@@ -274,10 +287,10 @@ impl<R: Route> Conn<R> {
 		Ready::Send
 	}
 
-	/// Move the cursor to the next in-flight packet holding STREAM data to resend, returning
-	/// whether there is one
-	fn find_bandwidth_probe_source(&mut self) -> bool {
-		let space = &self.spaces[SpaceId::Data];
+	/// Move the cursor to the next in-flight packet on `path` holding STREAM data to resend,
+	/// returning whether there is one
+	fn find_bandwidth_probe_source(&mut self, path: R::Path) -> bool {
+		let space = &self.paths[path].spaces[SpaceId::Data];
 		let probe = &mut self.bandwidth_probe;
 		let found = sources(&space.sent_packets, probe.floor, probe.cursor).find(|(_, packet)| {
 			packet
@@ -304,9 +317,18 @@ impl<R: Route> Conn<R> {
 		self.paths[R::data_path(self)].app_limited
 	}
 
+	/// The bytes the probe may send now, its credit earned up to `now` as it would be
+	#[cfg(test)]
+	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
+		let mtu = self.paths[R::data_path(self)].data.current_mtu();
+		let probe = &mut self.bandwidth_probe;
+		probe.pacing.delay(probe.target, 0, mtu, now);
+		probe.pacing.tokens
+	}
+
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
-		self.spaces[SpaceId::Data]
+		self.paths[R::data_path(self)].spaces[SpaceId::Data]
 			.sent_packets
 			.range(..)
 			.filter(|(_, packet)| packet.bandwidth_probe)

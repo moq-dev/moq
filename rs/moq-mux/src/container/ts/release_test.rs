@@ -1429,6 +1429,105 @@ async fn the_same_identity_returning_carries_on_within_the_group_it_was_reading(
 	assert_paced(&released, &[&head, &tail[taken..]]);
 	assert!(matches!(end, Some(Ok(()))), "{end:?}");
 }
+
+/// `intervals` 40 ms PCR intervals of a multiplex at a constant 940 kb/s: 25 packets each, the
+/// PCR first, the tables and a video random access point every `gop`.
+fn constant_rate(intervals: u64, gop: u64) -> Vec<u8> {
+	let mut mux = fixture::Mux::default();
+	for i in 0..intervals {
+		mux.packet(0x1ff, fixture::Flags::pcr(1_000 * fixture::MS + i * 40 * fixture::MS));
+		let mut fill = 24;
+		if i % gop == 0 {
+			fixture::program(&mut mux, 0x1ff);
+			mux.packet(0x100, fixture::ACCESS);
+			fill -= 3;
+		}
+		mux.fill(0x100, fill);
+	}
+	mux.bytes()
+}
+
+/// The RTP datagrams by sequence number a release of `imported` sends at 940 kb/s.
+async fn rtp(imported: &Imported) -> std::collections::BTreeMap<u16, Bytes> {
+	let source = crate::source::announced(&imported.consumer).await;
+	let release = Release::new(source, CatalogFormat::Hang, RECORDING)
+		.await
+		.unwrap()
+		.with_replay();
+	let (released, release) = drain(release).await;
+	let pid = release.pcr_pid().unwrap();
+	// The wall clock 22,000 PCR wraps since 1970, as the source's clock would read in 2028.
+	let wall = kio::clock::Wall::UNIX_EPOCH + Duration::from_nanos(22_000 * fixture::WRAP / 27 * 1_000);
+	let mut packetizer = super::rtp::Packetizer::new(940_000, 7).unwrap();
+	let mut sent = std::collections::BTreeMap::new();
+	for (at, frame) in &released {
+		packetizer.push(&frame.payload, pid, *at, wall).unwrap();
+		while let Some(datagram) = packetizer.pop() {
+			let sequence = u16::from_be_bytes([datagram.payload[2], datagram.payload[3]]);
+			sent.insert(sequence, datagram.payload);
+		}
+	}
+	sent
+}
+
+/// Two importers of one constant-rate multiplex, the second started 13 PCR intervals later,
+/// group it apart, and releases of each send an SMPTE ST 2022-7 receiver the same RTP datagram
+/// under every sequence number both send.
+#[tokio::test(start_paused = true)]
+async fn releases_of_independent_imports_send_the_same_rtp() {
+	let data = constant_rate(400, 10);
+	let a = rtp(&import(&data).await).await;
+	let late = import(&data[13 * 25 * 188..]).await;
+	assert_ne!(late.objects[0].payload, import(&data).await.objects[0].payload);
+	let b = rtp(&late).await;
+	assert!(b.len() > 1_000, "{} datagrams", b.len());
+	for (sequence, payload) in &b {
+		assert_eq!(Some(payload), a.get(sequence), "sequence {sequence}");
+	}
+	let (first, last) = (b.keys().next().unwrap(), b.keys().last().unwrap());
+	assert!(a.range(first..=last).all(|(sequence, _)| b.contains_key(sequence)));
+}
+
+/// A PMT that moves the clock to another PID names it for the runs read after it, not for the
+/// runs queued before it that the release returns later, so a packetizer judges each run's PCRs
+/// on the PID they ride.
+#[tokio::test(start_paused = true)]
+async fn each_run_names_the_pcr_pid_it_was_read_under() {
+	let mut mux = fixture::Mux::default();
+	for i in 0..200u64 {
+		let clock = if i < 100 { 0x1ff } else { 0x100 };
+		if i % 10 == 0 {
+			let streams: &[(u8, u16, &[u8])] = &[(0x1b, 0x100, &[]), (0x0f, 0x101, &[])];
+			mux.pat(&[(1, 0x20)])
+				.pmt_at(u8::from(i >= 100), 0x20, 1, clock, streams, 0);
+			mux.packet(0x100, fixture::ACCESS);
+		}
+		mux.packet(clock, fixture::Flags::pcr(1_000 * fixture::MS + i * 40 * fixture::MS));
+		mux.fill(0x100, 20);
+	}
+	let imported = import(&mux.bytes()).await;
+	let source = crate::source::announced(&imported.consumer).await;
+	let mut release = Release::new(source, CatalogFormat::Hang, RECORDING)
+		.await
+		.unwrap()
+		.with_replay();
+	let mut clocks = Vec::new();
+	while let Ok(next) = kio::clock::timeout(STALL, release.next()).await {
+		let Some(run) = next.unwrap() else {
+			break;
+		};
+		for packet in run.payload.as_chunks::<188>().0 {
+			if super::import::pcr(packet).is_some() {
+				let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
+				assert_eq!(release.pcr_pid(), Some(pid), "a run's PCR on {pid:#x}");
+				clocks.push(pid);
+			}
+		}
+	}
+	assert!(clocks.len() > 150, "{} PCRs", clocks.len());
+	assert!(clocks.contains(&0x1ff) && clocks.contains(&0x100));
+}
+
 #[test]
 fn an_overdue_padded_run_keeps_its_byte_time() {
 	let start = kio::clock::now();

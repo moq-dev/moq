@@ -4,7 +4,7 @@
 //!
 //! Each codec target takes raw fuzzer bytes, drives a decoder, and checks that whatever
 //! came out survives a re-encode; the session targets are described in `session`. The bodies live in the crate
-//! rather than in `fuzz/fuzz_targets/` because the `lite` and `ietf` modules are
+//! rather than in the root `fuzz/` package's shims because the `lite` and `ietf` modules are
 //! private modules, so an outside harness cannot reach a single decoder. Keeping them
 //! here also lets the tests in `src/fuzz/tests.rs` replay them on stable, which is what turns a crash
 //! the fuzzer found into a regression `just check` runs.
@@ -269,7 +269,7 @@ impl Standbys {
 	}
 }
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-net/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("lite", lite_wire),
 	("announce", announce_stream),
@@ -611,7 +611,7 @@ pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::C
 /// A fresh identity as a session mints one for a route an older wire delivered, for tests
 /// outside the crate that route one without an older session.
 pub fn minted_identity() -> crate::Identity {
-	crate::Identity::minted()
+	crate::identity::minted()
 }
 
 /// A peer's wire route: its hop ids, cost, and identity at an epoch, as a session

@@ -751,9 +751,7 @@ impl Peer {
 			path: setup.path.clone(),
 			role: setup.role,
 			// Lite-07 declares a Node ID where older versions declare a Hop ID.
-			origin: setup
-				.hop
-				.or(setup.node.and_then(|node| crate::route::node::hop(node.relay))),
+			origin: setup.hop.or(setup.node.and_then(|node| crate::route::hop(node.relay))),
 			token: setup.token.clone(),
 			implementation: setup.implementation.clone(),
 		}
@@ -1014,6 +1012,18 @@ impl Handshake {
 		self.configure(|server| server.subscribe = Some(subscribe))
 	}
 
+	/// Publish nothing to the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not read.
+	pub fn without_publisher(self) -> Self {
+		self.configure(|server| server.publish = None)
+	}
+
+	/// Subscribe to nothing from the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not publish.
+	pub fn without_subscriber(self) -> Self {
+		self.configure(|server| server.subscribe = None)
+	}
+
 	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
 	/// per-session default.
 	///
@@ -1265,9 +1275,8 @@ fn open_window(server: &Server, paused: &PausedHandshake) -> Result<(), Error> {
 	let Some(window) = server.receive_window else {
 		return Ok(());
 	};
-	let limits = crate::transport::Limits {
-		receive_window: Some(window),
-	};
+	let mut limits = crate::transport::Limits::default();
+	limits.receive_window = Some(window);
 	match paused.transport().0.set_limits(limits) {
 		Ok(()) | Err(crate::transport::LimitsError::Unsupported) => Ok(()),
 		Err(err) => Err(Error::Transport(err.to_string())),

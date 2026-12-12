@@ -87,6 +87,7 @@ fn release(claim: crate::origin::Claim, gone: node::Gone) {
 		node::Gone::Lost => claim.retire(false),
 		node::Gone::Ended => claim.retire(true),
 		node::Gone::Withdrawn => claim.withdrawn(),
+		_ => claim.retire(false),
 	}
 }
 
@@ -388,9 +389,11 @@ impl RouteMesh {
 				path,
 				identity,
 				served,
+				..
 			} => {
 				let lane = crate::origin::Lane {
 					primary: served.primary,
+					exported: served.exported,
 					priority: Some(served.priority),
 					above: u8::try_from(served.attr.above).unwrap_or(u8::MAX),
 					lifecycle: served.lifecycle,
@@ -422,11 +425,13 @@ impl RouteMesh {
 				path,
 				identity,
 				gone,
+				..
 			} => {
 				if let Some(held) = up.served.remove(&(node, path, identity)) {
 					release(held.claim, gone);
 				}
 			}
+			_ => {}
 		}
 	}
 }

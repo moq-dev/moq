@@ -27,7 +27,7 @@ Decided 2026-12-08 (maintainer, /quest-run):
   native capture at once (rejected: an opaque `HardwareBuffer` frame input on
   `MoqVideoProducer`, which costs a JNI crossing and a buffer lifetime contract
   per frame; a Kotlin-only entry point, which splits the bindings).
-  [Android screen capture](/quest/0.22.x-later/android-screen-capture.md) adds
+  [Android screen capture](/quest/0.24/android-screen-capture.md) adds
   that object.
 - ✅ MediaProjection: Rust hands Kotlin the encoder's input `Surface` (an
   `ImageReader` window through `ANativeWindow_toSurface`, via a JNI entry
@@ -41,7 +41,7 @@ Decided 2026-12-08 (maintainer, /quest-run):
   the Camera2 sensor orientation and updates the catalog when it changes
   (rejected: Rust asks the display through JNI, which needs a Context and a
   listener or timer in native code; sensor orientation only, wrong once the
-  phone turns). [Android capture rotation](/quest/0.22.x-later/android-capture-rotation.md)
+  phone turns). [Android capture rotation](/quest/0.24/android-capture-rotation.md)
   builds it.
 
 Here, the Kotlin wrapper adds the camera half over that capture object:
@@ -56,11 +56,9 @@ Mobile capture does not gate the next breaking cut.
 
 ## Required
 
-- [Android screen capture](/quest/0.22.x-later/android-screen-capture.md) - the `moq-ffi` capture object and the MediaProjection surface
-- [Android capture rotation](/quest/0.22.x-later/android-capture-rotation.md) - catalog `rotation` from the sensor and display
+- [Android screen capture](/quest/0.24/android-screen-capture.md) - the `moq-ffi` capture object and the MediaProjection surface
+- [Android capture rotation](/quest/0.24/android-capture-rotation.md) - catalog `rotation` from the sensor and display
 
 ## Related
 
-- [iOS capture](/quest/m3/mobile-capture-ios.md) - the other half of mobile, which
-  reuses an existing backend rather than adding one
-- [Android NDK dev shell](/quest/0.24.0/android-ndk-dev-shell.md) - lets agents build and lint Android locally
+- [Android NDK dev shell](/quest/0.22.0/android-ndk-dev-shell.md) - lets agents build and lint Android locally

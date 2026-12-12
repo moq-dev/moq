@@ -46,9 +46,9 @@ Guidance:
     `py/moq-rs/moq/audio.py:95`, and `py/moq-rs/moq/video.py:113`.
   - Binding guides (each currently says "A decoder reads everything the track
     still holds"): `doc/lib/c/index.md:139`, `doc/lib/cpp/index.md:118`,
-    `doc/lib/dart/index.md:177`, `doc/lib/go/index.md:132`,
-    `doc/lib/kt/index.md:132`, `doc/lib/py/index.md:120`, and
-    `doc/lib/swift/index.md:106`. State in each how to request an unlimited
+    `doc/lib/go/index.md:132`, `doc/lib/kt/index.md:132`,
+    `doc/lib/py/index.md:120`, and `doc/lib/swift/index.md:106` (Dart docs
+    dropped per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332)). State in each how to request an unlimited
     maximum delay.
 
 Public API: none (documentation and generated header comments only).

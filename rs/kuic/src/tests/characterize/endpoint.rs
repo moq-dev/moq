@@ -233,7 +233,8 @@ fn zero_length_cid_short_packet_is_dropped() {
 		cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
 		..crate::endpoint::Config::default()
 	};
-	let mut server = Endpoint::new(config.with_server(server_config()), true).unwrap();
+	// Multipath refuses zero-length CIDs
+	let mut server = Endpoint::new(config.with_server(one_path_server_config()), true).unwrap();
 	assert_eq!(answer(&mut server, Instant::ZERO, &short(&[], 100)), Answer::Nothing);
 }
 
@@ -457,7 +458,7 @@ fn cid_issuance_stops_before_the_space_is_held() {
 	let ConnectionEventInner::Other(event) = event.0 else {
 		panic!("expected identifiers");
 	};
-	let OtherEvent::NewIdentifiers(_, ids, _) = *event else {
+	let OtherEvent::NewIdentifiers(_, ids, ..) = *event else {
 		panic!("expected identifiers");
 	};
 	// 256 IDs, an eighth held in reserve

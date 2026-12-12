@@ -2,7 +2,7 @@
 
 ## Goal
 
-`MoqFill` (`rs/moq-ffi/src/producer.rs`), `rs/libmoq`, and every generated/hand-written language wrapper (C, C++, Go, Python, Kotlin, Swift, Dart) expose `refuse_groups` (matching Rust `FillGroups::refuse_groups`) so history backends can report transient storage failures without permanently dropping groups.
+`MoqFill` (`rs/moq-ffi/src/producer.rs`), `rs/libmoq`, and every retained generated/hand-written language wrapper (C, C++, Go, Python, Kotlin, Swift) expose `refuse_groups` (matching Rust `FillGroups::refuse_groups`) so history backends can report transient storage failures without permanently dropping groups.
 
 Non-goals: breaking existing `accept` / `drop_groups` signatures or wire formats.
 
@@ -14,7 +14,7 @@ Rust `FillGroups::refuse_groups` (`rs/moq-net/src/model/track/fill.rs`) already 
 
 Steps:
 - Expose `refuse_groups` on `MoqFill` in `rs/moq-ffi` (accepting a typed stream error / `MoqStreamError` consistent with `moq-ffi`'s error conventions) and `rs/libmoq`.
-- Update every binding wrapper (C, C++, Go, Python, Kotlin, Swift, Dart) and docs together per `AGENTS.md` Cross-Package Sync.
+- Update every retained binding wrapper (C, C++, Go, Python, Kotlin, Swift) and docs together per `AGENTS.md` Cross-Package Sync.
 - Add tests in Rust and wrappers verifying that refusing a fill leaves groups retryable rather than permanently dropped, and run `just test interop --all`.
 
 Public API: additive `refuse_groups` method on `MoqFill` / `libmoq` and all language wrappers. Wire: none.

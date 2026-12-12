@@ -27,16 +27,16 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
 
 [build-dependencies]
 cfg_aliases = "0.2"
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
 futures = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
 rand = { workspace = true }
+swole = { workspace = true }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

@@ -199,14 +199,16 @@ impl Grant {
 	pub fn deadline(&self) -> Option<kio::clock::Instant> {
 		// Read the instant first, so a pause between the two reads shortens the grant
 		// instead of extending it.
+		let expires = self.expires?;
 		let start = kio::clock::now();
 		let now = kio::clock::wall();
-		let remaining = self.expires?.checked_duration_since(now).unwrap_or_default();
+		let remaining = expires.checked_duration_since(now).unwrap_or_default();
 		start.checked_add(remaining)
 	}
 
 	/// Refuse a grant that admits nothing, asks to be revalidated without a bound or at
-	/// no interval, names an invalid stats tier or label, or has already expired.
+	/// no interval, names an invalid stats tier or label, names a root or mount a relay
+	/// cannot resolve, or has already expired.
 	pub fn validate(&self) -> crate::Result<()> {
 		if self.publish.path.is_empty() && self.subscribe.path.is_empty() {
 			return Err(crate::Error::UselessGrant);
@@ -222,6 +224,19 @@ impl Grant {
 		}
 		if let Some(label) = &self.label {
 			label.parse::<moq_net::Prefix>().map_err(crate::Error::InvalidLabel)?;
+		}
+		// The paths a relay resolves the session at, refused here as the relay would.
+		let path = |what: &str, path: &str| {
+			moq_net::Path::new(path)
+				.map(drop)
+				.map_err(|err| crate::Error::InvalidGrant(format!("{what} {path:?}: {err}")))
+		};
+		if let Some(root) = &self.root {
+			path("root", root)?;
+		}
+		for (at, target) in &self.mounts {
+			path("mount", at)?;
+			path("mount target", target)?;
 		}
 		if self.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
 			return Err(crate::Error::GrantExpired);
@@ -256,8 +271,8 @@ mod tests {
 
 	/// A cadence under a second is refused, so none writes as the zero the wire can't carry,
 	/// and a whole-second cadence round-trips exactly.
-	#[test]
-	fn a_subsecond_revalidate_is_refused() {
+	#[kio::test]
+	async fn a_subsecond_revalidate_is_refused() {
 		let mut grant = full();
 		for cadence in [0, 1, 400, 499, 500, 750, 999] {
 			grant.revalidate = Some(Duration::from_millis(cadence));
@@ -442,6 +457,29 @@ mod tests {
 		grant.expires = Some(now + Duration::from_secs(120));
 		grant.revalidate = Some(Duration::ZERO);
 		assert!(matches!(grant.validate(), Err(crate::Error::ShortRevalidate)));
+	}
+
+	/// A root or mount no relay can resolve is a final refusal, as the relay would answer it.
+	#[test]
+	fn validate_refuses_unresolvable_root_and_mounts() {
+		let mut grant = full();
+		grant.expires = None;
+		grant.revalidate = None;
+		grant.mounts.insert(".svc".into(), ".svc/pid".into());
+		grant.validate().unwrap();
+
+		for root in ["/room", "room/", "a//b"] {
+			let mut bad = grant.clone();
+			bad.root = Some(root.into());
+			let err = bad.validate().unwrap_err();
+			assert!(err.is_final_grant(), "{root:?}: {err}");
+		}
+		for (at, target) in [("a//b", "c"), ("c", "/d")] {
+			let mut bad = grant.clone();
+			bad.mounts.insert(at.into(), target.into());
+			let err = bad.validate().unwrap_err();
+			assert!(err.is_final_grant(), "{at:?} -> {target:?}: {err}");
+		}
 	}
 
 	#[test]

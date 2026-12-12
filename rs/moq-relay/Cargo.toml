@@ -103,7 +103,6 @@ libc = { workspace = true }
 sd-notify = { workspace = true }
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
 # An HTTP/2 client, so the admission bench can hold many requests on one connection.
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
@@ -120,6 +119,7 @@ pem = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }
+swole = { workspace = true }
 tempfile = { workspace = true }
 # Runs the tests that need a variable set or unset in a child process given it.
 test-env = { path = "../test-env" }
@@ -129,7 +129,7 @@ workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]
 # Workers built inside a runtime with a manual clock installed run on that clock.
-moq-uring = { workspace = true, features = ["_manual"] }
+moq-uring = { path = "../moq-uring", default-features = false, features = ["_manual"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Which sockets the process still holds, so the embed tests can prove a stopped
@@ -155,6 +155,11 @@ harness = false
 
 [[bench]]
 name = "session"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "relay_endpoints"
 harness = false
 required-features = ["test-support"]
 

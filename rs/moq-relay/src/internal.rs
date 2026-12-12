@@ -1328,10 +1328,10 @@ mod tests {
 		.unwrap();
 		let addr = internal.addr().unwrap();
 		let app = internal.routes();
-		let server = tokio::spawn(internal.serve(app));
+		let server = tokio::spawn(crate::task::boxed(internal.serve(app)));
 		let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
 		let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
-		let connection = tokio::spawn(connection);
+		let connection = tokio::spawn(crate::task::boxed(connection));
 		for (authority, host, origin, expected) in [
 			(addr.to_string(), None, None, StatusCode::OK),
 			("evil.example".into(), None, None, StatusCode::FORBIDDEN),
@@ -1377,7 +1377,7 @@ mod tests {
 			let app = internal
 				.routes()
 				.merge(Router::new().route("/embedder", get(async || "embedded")));
-			let server = tokio::spawn(internal.serve(app));
+			let server = tokio::spawn(crate::task::boxed(internal.serve(app)));
 			for (method, path, headers, expected) in [
 				("GET", "/sessions", format!("Host: {addr}\r\n"), 200),
 				("POST", "/sessions/revalidate", format!("Host: {addr}\r\n"), 200),
@@ -1641,7 +1641,7 @@ mod tests {
 		let app = internal
 			.routes()
 			.merge(Router::new().route("/embedder", get(async || "embedded\n")));
-		let server = tokio::spawn(internal.serve(app));
+		let server = tokio::spawn(crate::task::boxed(internal.serve(app)));
 
 		let client = reqwest::Client::new();
 		let url = format!("http://{addr}");
@@ -1851,7 +1851,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn announce_metrics_keep_retired_totals() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let producer = moq_tokio::origin::spawn().with_stats(
@@ -2122,7 +2122,7 @@ mod tests {
 
 	/// The whole `/metrics` series set for one fixture of every source, pinned so a
 	/// renamed, relabeled, or retyped series fails here rather than on a dashboard.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn metrics_series_are_pinned() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let edge = stats.tier(moq_net::stats::Tier::new(moq_net::Path::from_static("edge")));

@@ -280,8 +280,9 @@ cargo install moq-cli --no-default-features --features play,openh264
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang import capture
-moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows)
+moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows, Linux PipeWire)
 moq ... import capture --window 39193 --app-audio 'C:\Program Files\Mozilla Firefox\firefox.exe'   # one window with one app's sound (Windows)
+moq ... import capture --video off --app-audio com.valvesoftware.Steam   # one Flatpak app's sound (Linux PipeWire)
 moq ... import capture --window 39193 --audio off        # one window (macOS, Windows, X11)
 moq ... import capture --window --audio off              # system window picker (Linux Portal)
 moq ... import capture --camera 0 --width 1280 --height 720 --fps 30 --bitrate 3000000 --codec h265
@@ -325,9 +326,25 @@ On Wayland, bare `--window` and bare `--display` ask the system portal to
 choose one window or screen; there is no id to look up or supply. An explicit
 `--window <id>` or `--display <id>` still selects a native source, including
 XWayland's through their `x11:` ids, and any other id fails rather than opening
-the picker. The portal may reuse its grant when capture reopens within the same
-process; a new process shows the picker again. Bare `--window` requires a Linux
-build with `pipewire`; other builds require an explicit window id.
+the picker. Once the user picks, the portal's restore token is kept in
+`$XDG_STATE_HOME/moq/portal/screen.token` or `window.token` (under
+`~/.local/state` when unset, readable only by the user), so a later run
+reopens the same source without the picker on a compositor that keeps grants.
+Delete the file to pick again; stopping the share from the desktop clears it.
+Bare `--window` requires a Linux build with `pipewire`; other builds require an
+explicit window id.
+
+On Linux, `--system-audio` records the default output's monitor, so it follows
+a switch to another output and, unlike macOS and Windows, includes what `moq`
+itself plays. `--app-audio` takes the id `moq devices` lists for an application
+with a playback stream open: a Flatpak's app id, otherwise its executable's
+path. Every stream the application and the processes it started play is mixed
+in, including streams opened after capture starts. Unlike Windows, which
+refuses an application with a second copy running, Linux mixes every running
+copy (each sandbox of a Flatpak, or each process running the executable) and
+ends the capture when the last one exits. Wine and Proton run every Windows
+program through one preloader executable, so all of them share one id. Both
+need the `pipewire` feature and a session manager such as WirePlumber.
 
 Requires the `capture` feature, plus `openh264` on a host without a hardware
 encoder. On Linux the microphone needs the ALSA
@@ -529,6 +546,9 @@ optional TOML file (`moq auth serve auth.toml`), where flags win and
 `moq auth sessions` and
 `moq auth revalidate` list and re-check sessions on a relay's internal
 listener; a re-check asks the auth server again, and its reply is what kicks.
+Each [filter field](/bin/relay/http#get-sessions) has a flag, such as `--prefix` or
+`--identity`. Flags add to a filter already in `--internal-url`, and the relay
+refuses a field given twice.
 See [Authentication](/bin/relay/auth).
 
 ## Retention and latency
@@ -562,7 +582,8 @@ time, as RTMP and browser publishers do, trails by the video's send-ahead on
 top. A frame arriving after its deadline is dropped, and video resumes at its
 next keyframe. The delay also bounds how stale a group may get, so `--delay 0`
 writes each frame as soon as it is read and drops none as late, but still skips
-a stalled group once a newer one is ready.
+a stalled group once a newer one is ready. `export ts --passthrough --rtp` needs a
+nonzero delay to pace its datagrams by.
 FLV, MKV and RTMP refuse the released `--max-age` spelling with a migration
 message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once
@@ -578,8 +599,9 @@ re-anchored clock has settled, a track that does while the others keep sending,
 or one that keeps falling further behind, ends the export with an error, so a
 supervisor can restart it.
 
-`export ts --passthrough` writes the source's packets back out unchanged; see
-[passthrough](/bin/ts#passthrough-mode).
+`export ts --passthrough` writes the source's packets back out unchanged, or
+with `--rtp udp://HOST:PORT --rtp-rate BPS` sends them as RTP for an ST 2022-7
+pair; see [passthrough](/bin/ts#passthrough-mode).
 
 A stdout export ends when its catalog ends and its media has drained, so
 finishing only the media tracks leaves it waiting for catalog updates.
@@ -631,7 +653,7 @@ viewer could publish beneath: a segment holding `*`, or past 32 segments.
 `export --echo <name>` answers: under the catalog's `echo` path it publishes
 `<name>.echo`, reporting what each rendition the export reads has received and
 its newest arrival, until the export ends. It covers the stdout container
-exports. `play --echo <name>` also reports decoder and playout counters.
+exports and `export ts --passthrough --rtp`. `play --echo <name>` also reports decoder and playout counters.
 Both read feedback solicitations from a hang catalog.
 
 Archive imports replay the recorded tracks verbatim, including any publisher
