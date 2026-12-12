@@ -99,6 +99,11 @@ pub struct Config {
 	/// created create-only: neither `.info` nor an object ever changes for its key, so it replaces
 	/// nothing. The producer keeps each track's newest object bytes in memory for this.
 	pub info_refresh: Option<Duration>,
+	/// Where each named track starts when this prefix holds none of it: the group key its
+	/// recording begins at, skipping every earlier group, as when another archive already holds
+	/// the stream before it. A track this prefix already holds resumes where it stored instead,
+	/// and an unnamed one records every group it can reach.
+	pub starts: HashMap<String, u64>,
 	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
 	version: u64,
 }
@@ -111,6 +116,7 @@ impl Default for Config {
 			dvr: None,
 			exclusive: false,
 			info_refresh: None,
+			starts: HashMap::new(),
 			version: layout::WRITE_VERSION,
 		}
 	}
@@ -144,6 +150,12 @@ impl Config {
 	/// Set [`info_refresh`](Self::info_refresh).
 	pub fn with_info_refresh(mut self, interval: impl Into<Option<Duration>>) -> Self {
 		self.info_refresh = interval.into();
+		self
+	}
+
+	/// Start `track` at group key `group` (see [`starts`](Self::starts)).
+	pub fn with_start(mut self, track: impl Into<String>, group: u64) -> Self {
+		self.starts.insert(track.into(), group);
 		self
 	}
 

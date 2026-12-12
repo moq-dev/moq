@@ -179,7 +179,14 @@ impl<S: ObjectStore> Track<S> {
 			stored_end: false,
 		};
 		let stored = match stored {
-			None => return Ok(track),
+			// Groups before a configured start are another archive's: the subscription begins
+			// there, and an empty track ends there.
+			None => {
+				let start = track.shared.config.starts.get(name).copied().map(Position::group);
+				track.next = start;
+				track.reached = start;
+				return Ok(track);
+			}
 			Some(Resumed::Held(stored)) => stored,
 			// Only an `end` or surviving `.skips/<track>/` records may remain, and any `end` is
 			// never this track's: a refused run returns none.
