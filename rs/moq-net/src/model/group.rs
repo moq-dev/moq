@@ -3144,8 +3144,8 @@ impl Producer {
 	}
 
 	/// Resolves once a reader holds the group and the next frame, described by `frame`, fits
-	/// within 2 MiB ([`super::pace::LOCAL`]) past the end of the last frame its fastest reader
-	/// took, so a local writer buffers little that nobody has read.
+	/// within 2 MiB past the end of the last frame its fastest reader took, so a local writer
+	/// buffers little that nobody has read.
 	///
 	/// Ready once the group is closed, so the next write surfaces why. A reader that took
 	/// every committed frame is waiting on the writer, so it never holds the writer back, even

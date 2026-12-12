@@ -26132,7 +26132,10 @@ fn pool_debt_sheds_a_flight_without_its_cached_group() {
 			bytes::Bytes::from(vec![0u8; 2 * 1024 * 1024]),
 		))
 		.unwrap();
-	assert!(!producer.state.read().cache_state().lookup.contains_key(&0), "group 0 evicted");
+	assert!(
+		!producer.state.read().cache_state().lookup.contains_key(&0),
+		"group 0 evicted"
+	);
 	for index in warm..warm + 1_000 {
 		flight
 			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
@@ -26272,7 +26275,7 @@ fn read_live_frames_go_before_cold_groups_only_when_reflyable() {
 		let mut reader = live.consume();
 		write_numbered(&mut live, 0..512, Some(&mut reader));
 		assert_eq!(
-			producer.state.read().lookup.contains_key(&0),
+			producer.state.read().cache_state().lookup.contains_key(&0),
 			reflyable,
 			"reflyable={reflyable}: the cold group"
 		);
