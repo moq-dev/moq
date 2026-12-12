@@ -2,17 +2,19 @@
 
 ## Goal
 
-When a buffered `<moq-watch>` (nonzero `lookahead`) switches video renditions within one identity, subscribe the replacement rendition at the outgoing playhead's lag behind the newest received frame instead of cold-joining at `delay + lookahead`, so ABR switches mid-burst avoid downloading and decoding frames already played.
+When a buffered `<moq-watch>` (nonzero `lookahead`) switches video renditions within one identity, start the replacement rendition at the group containing the outgoing playhead instead of cold-joining at `delay + lookahead` behind the live edge, so ABR switches mid-burst avoid downloading and decoding already-played groups without skipping past the playhead or stalling the handoff.
 
 ## Plan
 
-Found in review of [moq-dev/moq#11043](https://github.com/moq-dev/moq/pull/11043), which sets every buffered `Rendition`'s `#delay` in `js/watch/src/video/decoder.ts:671` to `{ min: maxDelay, max: maxDelay }`, oldest group first. On a continuous stream that lands at the playhead, because a buffered mid-stream join plays `maxDelay` behind. Mid-burst (such as a reply written faster than real time), the playhead has moved toward `delay`, so a replacement joining at `maxDelay` first downloads and decodes already-played frames that `#late` drops while competing with the outgoing subscription. Joining at `delay` instead is worse on a continuous stream because the switch waits `lookahead` for the playhead to reach the replacement.
+Found in review of [moq-dev/moq#11043](https://github.com/moq-dev/moq/pull/11043), which joins every buffered `Rendition` in `js/watch/src/video/decoder.ts:671` at `sync.out.maxDelay` (`delay + lookahead`) behind the live edge, oldest group first. On a continuous stream that lands at the playhead, because a buffered mid-stream join plays `maxDelay` behind. Mid-burst (such as a reply written faster than real time), the playhead has moved toward `delay`, so a replacement cold-joining at `maxDelay` first downloads and decodes already-played groups while competing with the outgoing subscription.
+
+Do not implement `#11359`'s originally sketched live-edge lag (`newest_received - sync.now()`): `Container.subscription` resolves a live lag against the serving hop's live edge (`N_r`), which during a bandwidth-limited burst can be several groups ahead of the newest frame (`N_p`) the outgoing rendition has received. Joining at `N_r - (N_p - playhead)` would start ahead of the playhead by `N_r - N_p`, skipping media and stalling the handoff.
 
 Implementation guidance:
 
-- Give a replacement `Rendition` in `js/watch/src/video/decoder.ts` (one constructed with a `predecessor`) a fixed join lag `min` equal to the newest media timestamp the predecessor received minus `sync.now()`, clamped to `[sync.out.delay, sync.out.maxDelay]` and held fixed for the lifetime of that subscription (changing `min` re-resolves the join in `subscribeMedia`, `js/watch/src/media.ts:17`).
-- Keep `max` following `sync.out.maxDelay` as before, and keep cold joins (no `predecessor`, or no playhead / received timestamp yet) joining at `maxDelay`.
-- Add a unit test in `js/watch` with a burst reply on an in-process track and a rendition switch after the playhead has passed part of the burst, asserting the replacement's first decoded frame is at or past the playhead.
+- For a replacement `Rendition` in `js/watch/src/video/decoder.ts` (one with an active `predecessor` and a known playhead `sync.now()` on a timed track), anchor the replacement subscription using an absolute playhead time start (`Range.start` at the playhead's media timestamp, converted to the track's timescale) where supported, so the serving hop resolves the containing group (decoding from that group's keyframe) directly without depending on how far ahead `N_r` sits. Keep the existing live-edge `maxDelay` join for cold joins, untimed tracks, or when no playhead exists yet so playback never skips past the playhead.
+- Follow `js/hang/src/container/consumer.ts` and `js/watch/src/media.ts` boundary/update rules: `Container.subscription` preserves explicit time starts and `Container.update` retunes `max` without re-resolving an already-placed live join; verify how a time-anchored replacement interacts with `maxDelay` expiry and `subscribeMedia` updates.
+- Add a unit test in `js/watch` with a burst reply on an in-process track where the serving hop holds groups ahead of what the outgoing rendition has read, switching after the playhead passes part of the burst, and asserting both the first requested group (containing the playhead) and a smooth handoff whose first rendered frame is at or past the playhead without losing media.
 
 Public API: none. Wire: none.
 
