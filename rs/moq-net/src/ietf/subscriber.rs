@@ -3360,10 +3360,8 @@ impl kio::Task for RunRoute {
 				source.close();
 			}
 
-			let mut this = this.clone();
-			this.validity = handlers.tracks.validity().clone();
 			self.broadcasts
-				.push(RunBroadcast::new(this, requested, source, handlers, route));
+				.push(RunBroadcast::new(this.clone(), requested, source, handlers, route));
 		}
 	}
 }

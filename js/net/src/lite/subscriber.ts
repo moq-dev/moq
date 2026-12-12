@@ -2187,6 +2187,9 @@ export class Subscriber {
 		if (!hasTrackStream(this.version)) {
 			throw new Error("track info requires moq-lite-05 or newer");
 		}
+		await this.#auth?.ready(broadcast, "subscribe", { signal: hold });
+		hold?.throwIfAborted();
+		if (this.#denied(broadcast)) throw unauthorized(broadcast);
 		const deadline = new Deadline();
 		const { info, stream } = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
 		if (hold && !hold.aborted) hold.addEventListener("abort", () => stream.close(), { once: true });

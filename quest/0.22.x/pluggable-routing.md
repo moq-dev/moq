@@ -14,8 +14,9 @@ The [maintainer decision](https://github.com/moq-dev/moq/pull/11130#issuecomment
    - Ask the resolver again when its selected source closes while demand remains.
    - Carry requester context on `Request` so forwarding respects identity and node pins and excludes the ingress peer.
    - Give a session with no attached origin a private origin for its default route. Its driver must end with the session.
-3. Expose the resolver to `moq-net` and relay embedders for subscriptions, fetches, listings and datagrams. Keep proxy forwarding independent of the resolver and keep the dependency from `moq-net` to `kixel-net`. If the table cannot support these semantics, use the [poll-based Router trait](https://github.com/moq-dev/moq/blob/89a6fd694c5a3f7af8372c11f6fe4b14a0596799/rs/moq-net/src/routing.rs) from the earlier head as the fallback.
-4. Exercise refusals, route changes, requester exclusion, local-only views, and ordinary forwarding alongside custom routes. Benchmark fan-out across upstream and viewer counts. Run `just check` and `just test interop --all`.
+3. Exercise direct consumption through the private default route. Retire the separate `session::Direct` path if the table preserves sharing, authorization and session teardown without discovery.
+4. Expose the resolver to `moq-net` and relay embedders for subscriptions, fetches, listings and datagrams. Keep proxy forwarding independent of the resolver and keep the dependency from `moq-net` to `kixel-net`. If the table cannot support these semantics, use the [poll-based Router trait](https://github.com/moq-dev/moq/blob/89a6fd694c5a3f7af8372c11f6fe4b14a0596799/rs/moq-net/src/routing.rs) from the earlier head as the fallback.
+5. Exercise refusals, route changes, requester exclusion, local-only views, and ordinary forwarding alongside custom routes. Benchmark fan-out across upstream and viewer counts. Run `just check` and `just test interop --all`.
 
 ## Related
 

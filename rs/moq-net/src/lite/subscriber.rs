@@ -1280,7 +1280,6 @@ impl SubscriberDriver {
 
 	/// End every active subscription with the error that ended the session.
 	pub fn abort(&self, err: &Error) {
-		self.close_direct();
 		// Before the subscribe map, so a TRACK_INFO request dropped with this driver
 		// rejects with `err` rather than `Dropped`.
 		self.subscriber.note_end(err);

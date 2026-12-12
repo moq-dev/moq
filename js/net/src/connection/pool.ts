@@ -455,6 +455,7 @@ export class Connection {
 	/**
 	 * Consume a named broadcast directly over the currently live session without waiting for
 	 * prior announcements or discovery, or `undefined` while disconnected.
+	 * The broadcast ends with that session. Call again after reconnecting.
 	 */
 	// fallow-ignore-next-line unused-class-member
 	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined {

@@ -93,9 +93,11 @@ In a routed origin, a broadcast is discovered and routed through its announcemen
 one that is created but never announced is not listed or routed by the origin's route
 table. On a single session, a reader can also call `Session::consume_broadcast`
 (`session.consumeBroadcast` in JavaScript) to issue `SUBSCRIBE`, `FETCH`, and `TRACKS`
-directly for a named broadcast path without prior announcements or discovery (on
-`moq-lite-07`, a Rust session attaching only a publish origin grants its peer no publish
-rights, so the peer refuses these with `Unauthorized`).
+directly without prior discovery. Use a path that stays bound to one publisher identity
+throughout the read, since direct requests name only the path. On `moq-lite-07`, the
+peer needs publish rights for that path. A Rust session with a subscribe origin grants
+those rights within its scope. A session with only a publish origin grants none, so
+the peer refuses direct requests with `Unauthorized`.
 
 Retracting a route stops new requests from resolving through it
 and leaves subscriptions already in flight alone until each track ends or its

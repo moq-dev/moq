@@ -1656,6 +1656,7 @@ impl Connection {
 
 	/// Consume a named broadcast directly over the currently live session without waiting
 	/// for prior announcements or discovery. See [`moq_net::Session::consume_broadcast`].
+	/// The broadcast ends with that session. Call again after reconnecting.
 	///
 	/// Fails with [`moq_net::Error::Closed`] while no session is live.
 	pub fn consume_broadcast(

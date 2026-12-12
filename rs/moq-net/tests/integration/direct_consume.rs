@@ -132,6 +132,37 @@ async fn single_session_direct_subscribe_and_fetch_without_announcements() {
 	}
 }
 
+/// Without a subscriber origin the session itself must expire idle history.
+#[kio::test]
+async fn direct_consume_expires_idle_groups() {
+	for version in [
+		"moq-lite-06",
+		"moq-lite-07",
+		"moq-transport-18",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
+		let server = spawn_origin();
+		let route = server.route("live/cam", Default::default()).unwrap();
+		let broadcast = route.broadcast();
+		let live = broadcast.create_track("live", timed()).unwrap();
+		let mut opts = MockConnectOptions::new(version.parse().unwrap());
+		opts.server_publish = Some(server.consume());
+		let pair = connect_mock(opts).await;
+		let remote = pair.client.consume_broadcast("live/cam").unwrap();
+		let mut sub = remote.track("live").unwrap().subscribe(None).await.unwrap();
+		support::harness::subscribed(&live).await;
+		for n in 0..4 {
+			live.append_next(vec![n; 1024]).unwrap().finish().unwrap();
+			assert_eq!(read_newest(&mut sub).await, vec![n; 1024], "{version}");
+		}
+		let pool = &remote.info().pool;
+		assert!(pool.used() > pool.pinned(), "{version}");
+		kio::clock::sleep(moq_net::cache::DEFAULT_EXPIRY * 2 + Duration::from_secs(2)).await;
+		assert_eq!(pool.used(), pool.pinned(), "{version}");
+	}
+}
+
 /// A raw moq-transport-22 peer refuses SUBSCRIBE_NAMESPACE but serves a named track.
 #[kio::test]
 async fn direct_subscribe_when_peer_refuses_subscribe_namespace() {

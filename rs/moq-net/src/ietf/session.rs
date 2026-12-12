@@ -108,6 +108,12 @@ pub(crate) struct Driver {
 	park: Box<kio::Park>,
 }
 
+impl Drop for Driver {
+	fn drop(&mut self) {
+		close_direct_queue(&self.direct.queue);
+	}
+}
+
 impl Driver {
 	/// Whether withdrawals and dispatched serves have reached the peer.
 	pub(crate) fn drained(&self) -> bool {
@@ -270,7 +276,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		owed: owed.clone(),
 		peer_setup,
 		setup_read,
-		direct: Some(direct_queue),
+		direct: direct_queue,
 	};
 
 	Ok((
@@ -315,47 +321,35 @@ struct Launch {
 	owed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 	peer_setup: peer::PeerSetup,
 	setup_read: bool,
-	direct: Option<kio::Queue<crate::session::DirectRequest>>,
-}
-
-impl Drop for Launch {
-	fn drop(&mut self) {
-		if let Some(direct) = &self.direct {
-			close_direct_queue(direct);
-		}
-	}
+	direct: kio::Queue<crate::session::DirectRequest>,
 }
 
 impl Launch {
-	fn run(mut self) -> Running {
-		let direct = self.direct.take().expect("Launch::run called once");
-		let auth = self.auth.clone();
-		let runtime = self.runtime.clone();
-		let stats = self.stats.clone();
-		let session = self.session.clone();
-		let limits = self.limits;
-		let client = self.client;
-		let publish = self.publish.take();
-		let subscribe = self.subscribe.clone();
-		let self_origin = self.self_origin;
-		let peer_node = self.peer_node;
-		let cost = self.cost;
-		let version = self.version;
-		let setup = SetupParams {
-			path: self.setup.path.take(),
-			authority: self.setup.authority.take(),
-			token: self.setup.token.take(),
-			implementation: self.setup.implementation.take(),
-			extensions: self.setup.extensions,
-		};
-		let peer_setup_stream = self.peer_setup_stream.take();
-		let early_unis = std::mem::take(&mut self.early_unis);
-		let goaway = self.goaway.clone();
-		let discovery = self.discovery.take();
-		let withdrawal = self.withdrawal.clone();
-		let owed = self.owed.clone();
-		let peer_setup = self.peer_setup.clone();
-		let setup_read = self.setup_read;
+	fn run(self) -> Running {
+		let Self {
+			auth,
+			runtime,
+			stats,
+			session,
+			limits,
+			client,
+			publish,
+			subscribe,
+			self_origin,
+			peer_node,
+			cost,
+			version,
+			setup,
+			peer_setup_stream,
+			early_unis,
+			goaway,
+			discovery,
+			withdrawal,
+			owed,
+			peer_setup,
+			setup_read,
+			direct,
+		} = self;
 
 		// Released on any exit, so nothing waits on a token the session will never answer.
 		let auth_close = AuthClose(auth.clone());
@@ -569,12 +563,6 @@ struct Race {
 	subscriber: Subscriber,
 	tasks: TaskSet,
 	session: Transport,
-}
-
-impl Drop for Race {
-	fn drop(&mut self) {
-		close_direct_queue(&self.direct);
-	}
 }
 
 impl Race {

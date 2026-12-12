@@ -2822,7 +2822,8 @@ impl Producer {
 			max_hops: MAX_HOP_LIMIT,
 			root: Path::default(),
 			shared: SendCell::new(kio::Shared::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
-			pool: cache::Pool::default(),
+			// Direct session reads still cache groups, even with discovery disabled.
+			pool: Config::default().pool,
 			cache_duration: None,
 			stats: stats::Session::default(),
 			link: Link::Local,

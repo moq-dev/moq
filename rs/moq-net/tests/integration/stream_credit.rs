@@ -692,19 +692,21 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 /// A direct request queued behind the stream limit sees the session end.
 #[kio::test]
 async fn direct_consume_closing_before_credit() {
-	let mut options = MockConnectOptions::new("moq-transport-22".parse().unwrap());
-	options.transport.max_concurrent_bi_streams = Some(0);
-	let pair = connect_mock(options).await;
-	let direct = pair.client.consume_broadcast("live").unwrap();
-	let mut waiting = std::pin::pin!(direct.track("video").unwrap().subscribe(None));
-	assert!(futures::poll!(waiting.as_mut()).is_pending());
-	kio::clock::sim::yield_now().await;
-	pair.client
-		.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
-	let err = waiting.await.err().unwrap();
-	assert_eq!(
-		moq_net::SessionError::from(&err),
-		moq_net::SessionError::Cancel,
-		"{err:?}"
-	);
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
+		let mut options = MockConnectOptions::new(version.parse().unwrap());
+		options.transport.max_concurrent_bi_streams = Some(0);
+		let pair = connect_mock(options).await;
+		let direct = pair.client.consume_broadcast("live").unwrap();
+		let mut waiting = std::pin::pin!(direct.track("video").unwrap().subscribe(None));
+		assert!(futures::poll!(waiting.as_mut()).is_pending());
+		kio::clock::sim::yield_now().await;
+		pair.client
+			.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
+		let err = waiting.await.err().unwrap();
+		assert_eq!(
+			moq_net::SessionError::from(&err),
+			moq_net::SessionError::Cancel,
+			"{version}: {err:?}"
+		);
+	}
 }

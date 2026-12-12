@@ -604,9 +604,12 @@ impl Session {
 	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. This skips
 	/// discovery only: the peer still authorizes each request, and track listings fail with
 	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) on moq-lite-06 and
-	/// older. On moq-lite-07, the peer accepts them only if this session granted it publish
-	/// rights, which a session attaching a publish origin but no subscribe origin does not.
+	/// older. On moq-lite-07, the peer needs publish rights for the path. An attached
+	/// subscribe origin limits those rights to its scope. Attaching only a publish origin
+	/// grants none.
 	///
+	/// Use a path that stays bound to the same publisher identity for the duration of the
+	/// read. Direct requests name only the path, including when filling a gap in the cache.
 	/// Repeat calls for a path while a handle to it is still held share that broadcast, so
 	/// its tracks share one subscription each. The broadcast ends with the session.
 	///

@@ -1248,6 +1248,9 @@ impl MoqSession {
 	/// consumer go directly to the peer even when the peer sent no `PUBLISH_NAMESPACE` or
 	/// `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
 	///
+	/// The consumer resolves only renditions in this broadcast. Consume sibling broadcasts
+	/// separately. The consumer ends with the current session, so call again after reconnecting.
+	///
 	/// Fails with `Closed` while a reconnecting client session has no live connection, and
 	/// with the recorded close error (such as `Protocol`) once an accepted session has ended.
 	pub fn consume_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {

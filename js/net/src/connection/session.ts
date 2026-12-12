@@ -77,7 +77,8 @@ export interface Session {
 	 * Track subscriptions (`SUBSCRIBE`), fetches (`FETCH`), datagrams, and track listings
 	 * (`TRACKS`) opened on the returned consumer go directly to the peer even when the peer
 	 * sent no `PUBLISH_NAMESPACE`/`ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. Track listings
-	 * need moq-lite-07 or newer and fail on moq-transport.
+	 * need moq-lite-07 or newer and fail on moq-transport. Direct requests name only the
+	 * path, so use one that stays bound to the same publisher identity throughout the read.
 	 */
 	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
 
