@@ -1,0 +1,37 @@
+# [L] Prove moq-transcode rung, warm-session, and billing lifecycle with kla
+
+## Goal
+
+Extract and exhaustively check `moq-transcode`'s demand-driven rung serving, shared live decode feed, warm encoder and decoder pool lifecycle, retirement draining, and billing meter edges (`rs/moq-transcode/src/{rung,ladder,feed,active}.rs`) with `kla` and `kla::live` in `cargo nextest`, proving zero leaked encoder/decoder sessions, deadlock-free retirement across concurrent fetches, and truthful billing updates.
+
+Non-goals: real GPU/codec encoding, bitrate or QP tuning, video quality metrics, or standalone `.tla` specs.
+
+## Plan
+
+Decided 2026-12-11 (maintainer, `/quest-plan`):
+- ✅ Use `kla 0.4.0` (`Machine` + `kla::live`) for the concurrency, drain, and liveness lifecycle, and wait for [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257) (`feat/transcode-warm-sessions`) so warm encoders and the decoder pool are proved together rather than redone (rejected: running before `#11257` merges; waiting on `kla::history`). If `#11257` closes unmerged, drop the warm-pool transitions and prove the baseline rung, feed, and billing lifecycle.
+
+Scope:
+
+1. **Rung serving, live vs fetch, and warm-session lifecycle (`rung.rs`, `ladder.rs`, `feed.rs`)**:
+   - Model demand `used`/`unused` edges, concurrent group fetches bounded by `MAX_CONCURRENT_FETCHES`, session budgets, shared live decode `Feed` subscribers, and warm encoder/decoder pool acquire, release, idle eviction, and shutdown transitions.
+   - Prove `NoLeakedSessions` (`kla::live`: once demand ceases or the source/ladder closes, every encoder/decoder session and feed handle returns to idle or closes), `OpenGroupFinishesOnIdle` (going `unused` finishes the open live group cleanly rather than aborting it mid-group), and `FetchCapRespected`.
+2. **Resize retirement and fetch-vs-retire races (`rung.rs`, `ladder.rs`)**:
+   - Model `Retire` firing while a live group is open and fetches are queued or in flight.
+   - Prove `RetireDrainsInFlightFetches` (`kla::live`: retirement waits for accepted fetches to finish without deadlocking, refuses post-retire requests with `NotFound`, and drops the track at the group boundary).
+3. **Billing cursor and counters (`active.rs`)**:
+   - Model `active::Consumer` and `Meter` across ladder resolution, resize retirement, zero-frame rung pruning, and an in-flight fetch beating retirement to encode after the rung became unpublished.
+   - Prove `PublishedFlagTruthful`, `EncodingEdgeConsistent`, `NoUnboundedRetiredHandles`, and `CountersNeverLost` (an unpublished handle that encodes after retirement is re-reported as encoding while staying `published = false`, and handles that encoded stay retained).
+4. Include witness (`find`) or negative-control checks for every safety and liveness property. Fix small non-breaking root causes inline; file reproducible fix quests for larger ones.
+
+Public API: none. Wire: none.
+
+## Waiting
+
+- moq-dev/moq: [feat(transcode): opt-in decoder pool and warm encoders](https://github.com/moq-dev/moq/pull/11257) merges to `main` (check with `gh pr view 11257 -R moq-dev/moq --json state`; if closed unmerged, drop the warm-pool scope and proceed on baseline `moq-transcode`)
+
+## Related
+
+- [Broadcast transcoding upgrades in moq-transcode](/quest/0.22.x/transcode-broadcast/README.md) - audio rungs and codec compatibility extensions
+- [Start live transcode only on live subscribers](/quest/m4/transcode-live-on-subscribers.md) - live vs fetch demand policy
+- [Keep cold transcode rungs off the GPU](/quest/m4/transcode-cold-rungs.md) - idle resource release

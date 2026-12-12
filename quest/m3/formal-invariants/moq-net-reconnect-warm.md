@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-net`'s client reconnect/GOAWAY handover policy (`rs/moq-net/src/reconnect.rs`, `rs/moq-tokio/src/connection.rs`) and existing routing state machines (`rs/moq-net/src/route/`) are checked directly via `kla` (including fairness-based settling and eventual-delivery liveness), every unverified implicit invariant across reconnect and route state machines around `route-algebra` is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/reconnect/` (`Handover.tla`) plus `.agents/skills/verify-reconnect/` are deleted.
+`moq-net`'s client reconnect/GOAWAY handover policy (`rs/moq-net/src/reconnect.rs`, `rs/moq-tokio/src/connection.rs`) and existing routing/node state machines (`rs/kixel-net/src/route/`, `rs/kixel-net/src/{node,goaway}.rs`, previously under `rs/moq-net/src/route/`) are checked directly via `kla` (including fairness-based settling and eventual-delivery liveness), every unverified implicit invariant across reconnect and route state machines around `route-algebra` is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/reconnect/` (`Handover.tla`) plus `.agents/skills/verify-reconnect/` are deleted.
 
 Boundaries and non-goals: keep the Agda unbounded convergence proof in `rs/moq-net/verify/route-algebra/` intact; Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); coordinate with [connect-policy-state](/quest/m4/connect-policy-state.md). Warm-pull liveness and retiring `rs/moq-net/verify/warm/` (`WarmSettle.tla`) plus `.agents/skills/verify-warm/` moved to [cache-routing/select](/quest/m3/cache-routing/select.md) so this quest does not wait on the unported ranked-reader warm policy.
 
