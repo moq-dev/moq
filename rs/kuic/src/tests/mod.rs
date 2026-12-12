@@ -42,6 +42,7 @@ use util::*;
 
 mod ack_frequency;
 mod acked;
+mod admission;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;

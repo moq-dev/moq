@@ -8,7 +8,7 @@ Non-goals: breaking public API changes (keep `stats::RouteClose::Overrun` intact
 
 ## Plan
 
-Decided 2026-12-12 (maintainer, `/quest-import` of [moq-dev/moq#11407](https://github.com/moq-dev/moq/issues/11407)): ✅ fix both root causes in `0.22.0`: make `kixel-net`'s `Outbox` state-bounded and stop `RouteClose::Overrun` disconnects on route/claim churn here, and promote [Prioritized send-buffer admission and priority-ordered unblock in kuic](/quest/0.22.0/quic-prioritized-send-admission.md) from `m4` so grouped media cannot starve ungrouped control writes (rejected: Outbox fix only without `kuic` headroom; exempting `Role::Routing` from `Overrun` without bounding `Outbox`; closing without planning; matching on `SessionError::Timeout` in `moq_net::Reconnect`, which violates `AGENTS.md`'s no-error-matching rule).
+Decided 2026-12-12 (maintainer, `/quest-import` of [moq-dev/moq#11407](https://github.com/moq-dev/moq/issues/11407)): ✅ fix both root causes in `0.22.0`: make `kixel-net`'s `Outbox` state-bounded and stop `RouteClose::Overrun` disconnects on route/claim churn here, and promote prioritized send-buffer admission and priority-ordered unblock in kuic from `m4` so grouped media cannot starve ungrouped control writes (rejected: Outbox fix only without `kuic` headroom; exempting `Role::Routing` from `Overrun` without bounding `Outbox`; closing without planning; matching on `SessionError::Timeout` in `moq_net::Reconnect`, which violates `AGENTS.md`'s no-error-matching rule).
 
 Root cause verified on `main`:
 
@@ -38,5 +38,4 @@ Public API: none (keep `stats::RouteClose::Overrun` intact in `phase = "additive
 
 ## Related
 
-- [Prioritized send-buffer admission and priority-ordered unblock in kuic](/quest/0.22.0/quic-prioritized-send-admission.md) - sibling root fix preventing grouped media streams from starving ungrouped control writes on `send_window` and `max_data`
 - [JS announced coalescing](/quest/0.22.0/js-announced-coalesce.md) - analogous per-path coalescing for `@moq/net`'s route consumer

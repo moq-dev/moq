@@ -3773,7 +3773,6 @@ dependencies = [
  "cpu-time",
  "fastbloom",
  "hex-literal",
- "indexmap 2.14.2",
  "kio",
  "kongest",
  "kuic",
