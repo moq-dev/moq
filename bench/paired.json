@@ -1,458 +1,458 @@
 {
   "sources": {
     "bench-rust-uring": {
-      "commit": "3e7b3b10b334c9c48fdb8b59d7d846ccfd4c89c3",
-      "base": "dd4ff9afa2b7d8401995fdde0eeb15b91ad9bc96",
+      "commit": "d84d8960b2af6416fa5727fa2780cf976f011231",
+      "base": "3e7b3b10b334c9c48fdb8b59d7d846ccfd4c89c3",
       "threshold_pct": 10,
       "cases": [
         {
           "name": "rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[all-off]",
-          "base_ns": 10797834,
-          "current_ns": 11820000.0,
+          "base_ns": 7844393,
+          "current_ns": 7965242,
           "change": {
-            "value": 1.1094,
-            "lower": 1.031,
-            "upper": 1.207
+            "value": 1.0193,
+            "lower": 1.0058,
+            "upper": 1.0301
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[all-on]",
-          "base_ns": 3309900.0,
-          "current_ns": 3314894,
+          "base_ns": 2297300.0,
+          "current_ns": 2295550,
           "change": {
-            "value": 1.0069,
-            "lower": 0.98762,
-            "upper": 1.0223
+            "value": 0.99459,
+            "lower": 0.98097,
+            "upper": 1.007
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[no-gro]",
-          "base_ns": 4304583,
-          "current_ns": 4368554,
+          "base_ns": 2848729,
+          "current_ns": 2860454,
           "change": {
-            "value": 1.0164,
-            "lower": 1.0018,
-            "upper": 1.0344
+            "value": 0.9948,
+            "lower": 0.98258,
+            "upper": 1.0114
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[no-gso]",
-          "base_ns": 5297601,
-          "current_ns": 5345300.0,
+          "base_ns": 3725951,
+          "current_ns": 3716917,
           "change": {
-            "value": 1.0096,
-            "lower": 0.99268,
-            "upper": 1.0257
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[oneshot]",
-          "base_ns": 3758758,
-          "current_ns": 3683700.0,
-          "change": {
-            "value": 0.98126,
-            "lower": 0.96203,
-            "upper": 0.99967
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[all-off]",
-          "base_ns": 18108000.0,
-          "current_ns": 17772000.0,
-          "change": {
-            "value": 0.98374,
-            "lower": 0.94555,
-            "upper": 1.0158
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[all-on]",
-          "base_ns": 2743800.0,
-          "current_ns": 2711500.0,
-          "change": {
-            "value": 0.99335,
-            "lower": 0.97659,
-            "upper": 1.0106
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[no-gro]",
-          "base_ns": 4997092,
-          "current_ns": 4934900.0,
-          "change": {
-            "value": 0.99597,
-            "lower": 0.98257,
-            "upper": 1.0069
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[no-gso]",
-          "base_ns": 6284997,
-          "current_ns": 6262100.0,
-          "change": {
-            "value": 1.0007,
-            "lower": 0.99261,
-            "upper": 1.0153
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[oneshot]",
-          "base_ns": 3560976,
-          "current_ns": 3457800.0,
-          "change": {
-            "value": 0.96444,
-            "lower": 0.95473,
-            "upper": 0.99389
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[1024]",
-          "base_ns": 74.618,
-          "current_ns": 74.631,
-          "change": {
-            "value": 0.99995,
-            "lower": 0.99804,
-            "upper": 1.0015
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[16384]",
-          "base_ns": 88.84,
-          "current_ns": 88.481,
-          "change": {
-            "value": 0.99616,
-            "lower": 0.98839,
-            "upper": 1.0022
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[1]",
-          "base_ns": 47.778,
-          "current_ns": 47.59,
-          "change": {
-            "value": 0.99952,
-            "lower": 0.99437,
+            "value": 0.98954,
+            "lower": 0.97888,
             "upper": 1.0053
           },
           "verdict": "unchanged"
         },
         {
-          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[64]",
-          "base_ns": 59.274,
-          "current_ns": 59.676,
-          "change": {
-            "value": 1.0053,
-            "lower": 1.0014,
-            "upper": 1.0108
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-off_gso-off]",
-          "base_ns": 17323033,
-          "current_ns": 17346000.0,
-          "change": {
-            "value": 0.99965,
-            "lower": 0.99643,
-            "upper": 1.006
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-off_gso-on]",
-          "base_ns": 7643100.0,
-          "current_ns": 7672500.0,
-          "change": {
-            "value": 1.0039,
-            "lower": 0.9962,
-            "upper": 1.0154
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-on_gso-off]",
-          "base_ns": 17301587,
-          "current_ns": 17330000.0,
-          "change": {
-            "value": 1.003,
-            "lower": 0.99789,
-            "upper": 1.0083
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-on_gso-on]",
-          "base_ns": 1699400.0,
-          "current_ns": 1699000.0,
-          "change": {
-            "value": 1.0018,
-            "lower": 0.99743,
-            "upper": 1.0063
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-off_gso-off]",
-          "base_ns": 19515418,
-          "current_ns": 19491365,
-          "change": {
-            "value": 0.99777,
-            "lower": 0.99081,
-            "upper": 1.0034
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-off_gso-on]",
-          "base_ns": 9825494,
-          "current_ns": 9829122,
-          "change": {
-            "value": 0.99946,
-            "lower": 0.98957,
-            "upper": 1.0094
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-on_gso-off]",
-          "base_ns": 19530862,
-          "current_ns": 19554639,
-          "change": {
-            "value": 1.0017,
-            "lower": 0.99576,
-            "upper": 1.0087
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-on_gso-on]",
-          "base_ns": 1639900.0,
-          "current_ns": 1642994,
+          "name": "rust/uring-echo_quic/rs/moq-uring/benches/echo_quic.rs::echo_quic::udp[oneshot]",
+          "base_ns": 2636833,
+          "current_ns": 2630243,
           "change": {
             "value": 1.0008,
-            "lower": 0.99814,
-            "upper": 1.0046
+            "lower": 0.97976,
+            "upper": 1.01
           },
           "verdict": "unchanged"
         },
         {
-          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-off_gso-off]",
-          "base_ns": 17578980,
-          "current_ns": 17461088,
+          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[all-off]",
+          "base_ns": 9569233,
+          "current_ns": 9524017,
           "change": {
-            "value": 0.99581,
-            "lower": 0.98771,
-            "upper": 1.0026
+            "value": 0.99519,
+            "lower": 0.98686,
+            "upper": 1.0018
           },
           "verdict": "unchanged"
         },
         {
-          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-off_gso-on]",
-          "base_ns": 7386900.0,
-          "current_ns": 7461868,
+          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[all-on]",
+          "base_ns": 2030100.0,
+          "current_ns": 2015900.0,
           "change": {
-            "value": 1.0119,
-            "lower": 0.99483,
-            "upper": 1.0184
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-on_gso-off]",
-          "base_ns": 17520150,
-          "current_ns": 17473349,
-          "change": {
-            "value": 0.99756,
-            "lower": 0.99341,
-            "upper": 0.99994
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-on_gso-on]",
-          "base_ns": 1815970,
-          "current_ns": 1801354,
-          "change": {
-            "value": 0.98778,
-            "lower": 0.97797,
-            "upper": 0.99706
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/1]",
-          "base_ns": 38704.0,
-          "current_ns": 38771.0,
-          "change": {
-            "value": 0.99728,
-            "lower": 0.99012,
-            "upper": 1.0075
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/64]",
-          "base_ns": 2872138,
-          "current_ns": 2898419,
-          "change": {
-            "value": 1.0071,
-            "lower": 0.99146,
-            "upper": 1.0177
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/8]",
-          "base_ns": 331600.0,
-          "current_ns": 333570.0,
-          "change": {
-            "value": 1.0109,
-            "lower": 0.99649,
-            "upper": 1.021
-          },
-          "verdict": "unchanged"
-        },
-        {
-          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/1]",
-          "base_ns": 39004.0,
-          "current_ns": 39225.0,
-          "change": {
-            "value": 1.0045,
-            "lower": 0.99505,
+            "value": 0.99531,
+            "lower": 0.97572,
             "upper": 1.0126
           },
           "verdict": "unchanged"
         },
         {
-          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/64]",
-          "base_ns": 2792866,
-          "current_ns": 2785234,
+          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[no-gro]",
+          "base_ns": 3018910,
+          "current_ns": 3009119,
           "change": {
-            "value": 0.99748,
-            "lower": 0.98667,
-            "upper": 1.0161
+            "value": 0.993,
+            "lower": 0.9845,
+            "upper": 1.007
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[no-gso]",
+          "base_ns": 4206499,
+          "current_ns": 4201700.0,
+          "change": {
+            "value": 0.99312,
+            "lower": 0.98344,
+            "upper": 1.0101
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-session_lite/rs/moq-uring/benches/session_lite.rs::session_lite[oneshot]",
+          "base_ns": 2157704,
+          "current_ns": 2142501,
+          "change": {
+            "value": 0.99606,
+            "lower": 0.97889,
+            "upper": 1.0146
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[1024]",
+          "base_ns": 59.978,
+          "current_ns": 59.57,
+          "change": {
+            "value": 0.99472,
+            "lower": 0.99151,
+            "upper": 0.99633
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[16384]",
+          "base_ns": 67.275,
+          "current_ns": 67.129,
+          "change": {
+            "value": 0.99685,
+            "lower": 0.99391,
+            "upper": 0.99934
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[1]",
+          "base_ns": 48.463,
+          "current_ns": 48.346,
+          "change": {
+            "value": 0.99931,
+            "lower": 0.99596,
+            "upper": 1.0028
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-timers/rs/moq-uring/benches/timers.rs::timers::rearm[64]",
+          "base_ns": 55.095,
+          "current_ns": 54.863,
+          "change": {
+            "value": 0.99614,
+            "lower": 0.99295,
+            "upper": 0.99766
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-off_gso-off]",
+          "base_ns": 12342882,
+          "current_ns": 12350000.0,
+          "change": {
+            "value": 0.99972,
+            "lower": 0.99739,
+            "upper": 1.0051
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-off_gso-on]",
+          "base_ns": 5614400.0,
+          "current_ns": 5610447,
+          "change": {
+            "value": 0.99838,
+            "lower": 0.98807,
+            "upper": 1.006
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-on_gso-off]",
+          "base_ns": 12335000.0,
+          "current_ns": 12334000.0,
+          "change": {
+            "value": 1.001,
+            "lower": 0.99654,
+            "upper": 1.0039
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmmsg_gro-on_gso-on]",
+          "base_ns": 1288704,
+          "current_ns": 1286600.0,
+          "change": {
+            "value": 0.99868,
+            "lower": 0.99569,
+            "upper": 1.0027
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-off_gso-off]",
+          "base_ns": 13616000.0,
+          "current_ns": 13633000.0,
+          "change": {
+            "value": 0.99962,
+            "lower": 0.99051,
+            "upper": 1.0027
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-off_gso-on]",
+          "base_ns": 6960500.0,
+          "current_ns": 6963000.0,
+          "change": {
+            "value": 1.0003,
+            "lower": 0.99677,
+            "upper": 1.0051
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-on_gso-off]",
+          "base_ns": 13646314,
+          "current_ns": 13665000.0,
+          "change": {
+            "value": 1.0017,
+            "lower": 0.99846,
+            "upper": 1.0089
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_tokio/rs/moq-uring/benches/udp_tokio.rs::udp_tokio_epoll[recvmsg_gro-on_gso-on]",
+          "base_ns": 1233600.0,
+          "current_ns": 1229932,
+          "change": {
+            "value": 0.99745,
+            "lower": 0.99385,
+            "upper": 1.0019
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-off_gso-off]",
+          "base_ns": 12816761,
+          "current_ns": 12773719,
+          "change": {
+            "value": 0.99664,
+            "lower": 0.98448,
+            "upper": 1.0055
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-off_gso-on]",
+          "base_ns": 5361672,
+          "current_ns": 5358447,
+          "change": {
+            "value": 0.99871,
+            "lower": 0.99451,
+            "upper": 1.0036
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-on_gso-off]",
+          "base_ns": 12853974,
+          "current_ns": 12958700,
+          "change": {
+            "value": 1.0056,
+            "lower": 0.99323,
+            "upper": 1.018
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-udp_uring/rs/moq-uring/benches/udp_uring.rs::udp_io_uring[recvmsg-multishot_gro-on_gso-on]",
+          "base_ns": 1282508,
+          "current_ns": 1279600.0,
+          "change": {
+            "value": 0.99619,
+            "lower": 0.99178,
+            "upper": 1.0063
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/1]",
+          "base_ns": 29783.0,
+          "current_ns": 29851.0,
+          "change": {
+            "value": 1.0011,
+            "lower": 0.99802,
+            "upper": 1.0043
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/64]",
+          "base_ns": 2242640,
+          "current_ns": 2231015,
+          "change": {
+            "value": 0.99371,
+            "lower": 0.98906,
+            "upper": 1.0006
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-1/8]",
+          "base_ns": 254670.0,
+          "current_ns": 252310.0,
+          "change": {
+            "value": 0.99281,
+            "lower": 0.98327,
+            "upper": 0.99918
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/1]",
+          "base_ns": 30088.0,
+          "current_ns": 29919.0,
+          "change": {
+            "value": 0.99598,
+            "lower": 0.99169,
+            "upper": 0.99763
+          },
+          "verdict": "unchanged"
+        },
+        {
+          "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/64]",
+          "base_ns": 2220600,
+          "current_ns": 2203511,
+          "change": {
+            "value": 0.9942,
+            "lower": 0.98452,
+            "upper": 1.0053
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-256/8]",
-          "base_ns": 333330.0,
-          "current_ns": 337930.0,
+          "base_ns": 257528,
+          "current_ns": 253930.0,
           "change": {
-            "value": 1.0171,
-            "lower": 0.99881,
-            "upper": 1.0305
+            "value": 0.98595,
+            "lower": 0.978,
+            "upper": 0.99567
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-4096/1]",
-          "base_ns": 78566.0,
-          "current_ns": 77714.0,
+          "base_ns": 53686,
+          "current_ns": 51255,
           "change": {
-            "value": 0.98861,
-            "lower": 0.98416,
-            "upper": 0.99156
+            "value": 0.96415,
+            "lower": 0.95353,
+            "upper": 0.97897
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-4096/64]",
-          "base_ns": 2678300.0,
-          "current_ns": 2618044,
+          "base_ns": 2299500.0,
+          "current_ns": 2260975,
           "change": {
-            "value": 0.97544,
-            "lower": 0.086267,
-            "upper": 0.9972
+            "value": 0.98324,
+            "lower": 0.9521,
+            "upper": 0.99436
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-unreachable_dials/rs/moq-uring/benches/unreachable_dials.rs::unreachable_dials[handshakes-4096/8]",
-          "base_ns": 362175,
-          "current_ns": 352043,
+          "base_ns": 279833,
+          "current_ns": 268941,
           "change": {
-            "value": 0.96279,
-            "lower": 0.94209,
-            "upper": 0.99311
+            "value": 0.97609,
+            "lower": 0.95902,
+            "upper": 0.99189
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-0/ready-16]",
-          "base_ns": 221811,
-          "current_ns": 223670.0,
+          "base_ns": 140785,
+          "current_ns": 141453,
           "change": {
-            "value": 0.94844,
-            "lower": 0.79553,
-            "upper": 1.3874
+            "value": 1.0023,
+            "lower": 0.93711,
+            "upper": 1.0524
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-0/ready-1]",
-          "base_ns": 127830.0,
-          "current_ns": 130660,
+          "base_ns": 59650.0,
+          "current_ns": 61728,
           "change": {
-            "value": 1.0641,
-            "lower": 0.7858,
-            "upper": 1.2255
+            "value": 1.0163,
+            "lower": 0.90428,
+            "upper": 1.1613
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-256/ready-16]",
-          "base_ns": 1055556,
-          "current_ns": 1047504,
+          "base_ns": 923163,
+          "current_ns": 916819,
           "change": {
-            "value": 0.9978,
-            "lower": 0.94917,
-            "upper": 1.0711
+            "value": 0.9993,
+            "lower": 0.93951,
+            "upper": 1.0368
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-256/ready-1]",
-          "base_ns": 965974,
-          "current_ns": 978554,
+          "base_ns": 828935,
+          "current_ns": 839130.0,
           "change": {
-            "value": 1.0187,
-            "lower": 0.94875,
-            "upper": 1.0803
+            "value": 1.0135,
+            "lower": 0.98264,
+            "upper": 1.0768
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-64/ready-16]",
-          "base_ns": 443425,
-          "current_ns": 438005,
+          "base_ns": 350430,
+          "current_ns": 357963,
           "change": {
-            "value": 1.0084,
-            "lower": 0.90096,
-            "upper": 1.2927
+            "value": 1.0205,
+            "lower": 0.81278,
+            "upper": 1.0615
           },
           "verdict": "unchanged"
         },
         {
           "name": "rust/uring-web_headers/rs/moq-uring/benches/web_headers.rs::web_headers[pending-64/ready-1]",
-          "base_ns": 355415,
-          "current_ns": 367380.0,
+          "base_ns": 281180.0,
+          "current_ns": 287210.0,
           "change": {
-            "value": 1.0374,
-            "lower": 0.72872,
-            "upper": 1.2379
+            "value": 1.0052,
+            "lower": 0.76025,
+            "upper": 1.1154
           },
           "verdict": "unchanged"
         }
