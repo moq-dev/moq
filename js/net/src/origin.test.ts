@@ -4018,6 +4018,18 @@ test("an exact scope lists only its paths between nested ones", async () => {
 	origin.close();
 });
 
+// An exact listing at one of an exact scope's paths shows what could serve that path, though the
+// scope covers nothing beneath it.
+test("an exact listing at an exact path shows what serves it", async () => {
+	const origin = new Producer();
+	const room = publish(origin, Path.from("room"));
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room")]);
+	await settle();
+	expect([...(await announcedView(exact, Path.from("room"), { exact: true })).peek().keys()]).toEqual([Path.from("room")]);
+	room.close();
+	origin.close();
+});
+
 // Mirrors the Rust `scope_exact_never_keeps_a_prefix_it_dropped`: in either order, the handle keeps
 // no prefix its exact paths left nothing in, so it neither asks about one nor files a claim there.
 test("an exact scope never keeps a prefix it dropped", async () => {
