@@ -958,10 +958,7 @@ async fn deliver(
 
 	loop {
 		// A held direction waits for its release, not for what is due.
-		let next = pending
-			.peek()
-			.filter(|_| !gate.held())
-			.map(|Reverse((at, _))| *at);
+		let next = pending.peek().filter(|_| !gate.held()).map(|Reverse((at, _))| *at);
 		let wake = next.into_iter().chain(held.closes).min();
 		tokio::select! {
 			item = queue.recv() => {
@@ -1625,7 +1622,11 @@ mod tests {
 		assert!(round_trip(&client, 0).await.is_empty(), "released under a second hold");
 		drop(again);
 		let got = round_trip(&client, 0).await;
-		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the release lost or reordered datagrams");
+		assert_eq!(
+			got,
+			(0..10).collect::<Vec<_>>(),
+			"the release lost or reordered datagrams"
+		);
 		assert_eq!(round_trip(&client, 5).await, (0..5).collect::<Vec<_>>());
 	}
 

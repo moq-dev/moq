@@ -235,7 +235,12 @@ mod stats {
 				.collect()
 		}
 
-		fn items(Sweep { case: Case(sessions, tracks), .. }: Sweep) -> usize {
+		fn items(
+			Sweep {
+				case: Case(sessions, tracks),
+				..
+			}: Sweep,
+		) -> usize {
 			sessions * tracks
 		}
 

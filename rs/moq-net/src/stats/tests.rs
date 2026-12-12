@@ -1294,14 +1294,9 @@ fn a_track_lookup_never_lists_unless_tracks_are_kept_apart() {
 	}
 }
 
-
 /// A registry whose sessions keep their egress tracks apart.
 fn tracked_stats() -> Registry {
-	Registry::new(
-		Config::new()
-			.with_exclude(".stats".parse().unwrap())
-			.with_tracks(true),
-	)
+	Registry::new(Config::new().with_exclude(".stats".parse().unwrap()).with_tracks(true))
 }
 
 /// The broadcast traffic and session totals one egress workload leaves, kept apart by track
@@ -1335,7 +1330,11 @@ fn keeping_tracks_apart_leaves_every_total_unchanged() {
 	let (kept, traffic, sent) = run(tracked_stats());
 	assert_eq!(kept, 2, "both tracks were sent on");
 	assert_eq!((traffic.bytes, traffic.datagrams, sent), (42, 1, 42));
-	assert_eq!(run(test_stats()), (0, traffic, sent), "the default counts the same totals");
+	assert_eq!(
+		run(test_stats()),
+		(0, traffic, sent),
+		"the default counts the same totals"
+	);
 }
 
 /// Off by default, a session holds no track map, and narrowing a lookup hands out the

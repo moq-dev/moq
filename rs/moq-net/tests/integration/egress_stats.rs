@@ -409,8 +409,7 @@ async fn carries(version: &str, kept: bool) -> (u64, u64) {
 		return totals;
 	}
 	let expected = |size: usize| (1, size as u64, 1, 1, 0);
-	for (session, (carried, other, size)) in sessions.iter().zip([("one", "two", FRAME), ("two", "one", 2 * FRAME)])
-	{
+	for (session, (carried, other, size)) in sessions.iter().zip([("one", "two", FRAME), ("two", "one", 2 * FRAME)]) {
 		assert_eq!(egress(session, carried), Some(expected(size)), "{version}: {carried}");
 		assert_eq!(egress(session, other), None, "{version}: {other}");
 		let entries = session.tracks();

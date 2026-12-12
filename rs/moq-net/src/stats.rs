@@ -2858,7 +2858,10 @@ impl Scope {
 		};
 		// One lock for both the clone and the exclusion check, which a retag never changes.
 		let resolved = self.resolved().expect("tagged").clone();
-		let track = resolved.counters.is_some().then(|| inner.carry(tracks, &self.path, name));
+		let track = resolved
+			.counters
+			.is_some()
+			.then(|| inner.carry(tracks, &self.path, name));
 		Scope {
 			session: self.session.clone(),
 			tagged: Some(Box::new(Tagged {
@@ -2998,8 +3001,7 @@ impl Drop for Subscription {
 		};
 		if let Some(counters) = &self.counters {
 			// Release pairs with the readout's Acquire load of `subscriptions_ended`.
-			side
-				.counters(counters)
+			side.counters(counters)
 				.subscriptions_ended
 				.fetch_add(1, Ordering::Release);
 		}
