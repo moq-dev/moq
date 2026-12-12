@@ -34,12 +34,15 @@ versions stay independent per package, including Rust: `.release-plz.toml`
 sets no `version_group`, which republishes a group on every release once one
 member has a dependency the others lack.
 
-`kio`, `kio-macros`, `kongest`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` are
+`kio`, `kio-macros`, `kixel-net`, `kongest`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` are
 off the shared minor, since a generic crate's version should move with its own
 changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
-Exempt crates that ship as one library form a group in `version.json` that
-shares its own minor, with independent patches: `kuic`, `kuic-sock`, and
-`kongest` form `kuic`; `kio` and `kio-macros` form `kio`. When one member breaks,
+Crates off the shared minor that ship as one library form a Rust group in
+`version.json` (`groups.rust`) that shares its own minor, with independent
+patches: `kuic`, `kuic-sock`, and `kongest` form `kuic`; `kio` and `kio-macros`
+form `kio`. Group membership alone takes a crate off the shared minor, so
+`exemptions` lists only crates in no group, and `just version` rejects a
+grouped crate listed there too. When one member breaks,
 set the whole group's next minor on `main` before the cut (`just version --group kuic 0.2.0`); `just version` rejects a group whose minors differ.
 moq-dev/kodecs publishes `kodecs-opus` on its own version line too. New experiments start at `0.0.x`.
 A published library's normal or build dependency on an experimental package

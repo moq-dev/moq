@@ -130,9 +130,16 @@ def packages(root, metadata=None):
     return result
 
 
-def eligible(packages, exemptions):
+def exemptions(config):
+    """Packages off the shared minor: named exemptions plus every Rust version group's members."""
+    named = {(ecosystem, name) for ecosystem, names in config["exemptions"].items() for name in names}
+    groups = config.get("groups", {}).get("rust", {})
+    return named | {("rust", name) for names in groups.values() for name in names}
+
+
+def eligible(packages, config):
     known = {p.key for p in packages}
-    exempt = {(ecosystem, name) for ecosystem, names in exemptions.items() for name in names}
+    exempt = exemptions(config)
     if stale := exempt - known:
         raise ValueError(f"exemptions name missing published packages: {sorted(stale)}")
     selected = {p.key for p in packages if p.key not in exempt and version(p.current)[:2] != (0, 0)}
@@ -168,14 +175,14 @@ def lock_version(root, package):
 
 
 def check_groups(config, metadata):
-    """Each named group of exempt Rust crates shares one minor; patches stay independent."""
+    """Each named group of Rust crates shares its own minor, off the shared one; patches stay independent."""
     groups = config.get("groups", {})
     if unknown := set(groups) - {"rust"}:
         raise ValueError(f"version groups support only rust, got {sorted(unknown)}")
     groups = groups.get("rust", {})
     if not groups:
         return
-    exempt = set(config["exemptions"].get("rust", []))
+    named = set(config["exemptions"].get("rust", []))
     members = set(metadata["workspace_members"])
     versions = {p["name"]: p["version"] for p in metadata["packages"] if p["id"] in members and p["publish"] != []}
     names = [n for group in groups.values() for n in group]
@@ -183,8 +190,8 @@ def check_groups(config, metadata):
     for group, names in sorted(groups.items()):
         if missing := sorted(set(names) - set(versions)):
             errors.append(f"version group {group}: names missing or unpublished crates {missing}")
-        elif shared := sorted(set(names) - exempt):
-            errors.append(f"version group {group}: {shared} must be exempt from the shared minor")
+        elif listed := sorted(set(names) & named):
+            errors.append(f"version group {group}: drop {listed} from exemptions.rust; membership already exempts them")
         elif len({".".join(versions[n].split(".")[:2]) for n in names}) != 1:
             found = ", ".join(f"{n} {versions[n]}" for n in names)
             errors.append(f"version group {group}: members must share a minor, found {found}")
@@ -210,7 +217,7 @@ def check(root, config):
     if not re.fullmatch(r"0\.[1-9][0-9]*", minor):
         raise ValueError(f"invalid shared minor: {minor!r}")
     inventory = packages(root, metadata)
-    selected = eligible(inventory, config["exemptions"])
+    selected = eligible(inventory, config)
     errors = []
     for p in selected:
         if ".".join(map(str, version(p.current)[:2])) != minor:
@@ -250,7 +257,7 @@ def bump(root, config, target):
     if major != 0 or minor == 0 or patch != 0:
         raise ValueError("a shared cut must be 0.MINOR.0 with a nonzero minor")
     metadata = cargo_metadata(root)
-    selected = eligible(packages(root, metadata), config["exemptions"])
+    selected = eligible(packages(root, metadata), config)
     if any(version(p.current) > (major, minor, patch) for p in selected):
         raise ValueError("the cut must not downgrade any package; choose a newer minor")
     # Prepare every text edit before release-plz mutates anything. Lockfile edits
