@@ -5958,7 +5958,7 @@ mod tests {
 		assert_eq!(frames.len(), 1);
 	}
 
-	/// A finished group aborted afterwards (idle past the cache pool's expiry window)
+	/// A finished group evicted afterwards (by the cache pool under memory pressure)
 	/// keeps serving the frames it still holds: an abort only matters where a frame is
 	/// missing, so a reader that stopped short of the end drains the rest and moves on
 	/// to the next buffered group instead of ending the track.

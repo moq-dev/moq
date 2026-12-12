@@ -3351,8 +3351,9 @@ impl Finished {
 		self.handle.clone()
 	}
 
-	/// Evict the group as the cache pool does under memory pressure, for a test of a reader's
-	/// eviction handling. A reader yet to take its frames reads `Error::Stream(StreamError::Evicted)`,
+	/// Evict the group as the cache pool pays a debt, for a test of a reader's eviction
+	/// handling: forced, whatever would otherwise protect the group (a pin, the live edge, or
+	/// recent access). A reader yet to take its frames reads `Error::Stream(StreamError::Evicted)`,
 	/// or rides a flight of the group when the track has a [`track::Requests`] handler.
 	///
 	/// Behind the `test-support` feature: a test's door, not an API.
