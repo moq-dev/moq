@@ -308,6 +308,10 @@ pub struct SessionFilter {
 	/// Certificate issuer DN.
 	#[usage(long)]
 	tls_issuer: Option<String>,
+
+	/// The peer identity an embedder's transport verified, exact.
+	#[usage(long)]
+	identity: Option<String>,
 }
 
 impl SessionFilter {
@@ -349,6 +353,9 @@ impl SessionFilter {
 		if let Some(value) = &self.tls_issuer {
 			query.push(("tls.issuer", value.as_str()));
 		}
+		if let Some(value) = &self.identity {
+			query.push(("identity", value.as_str()));
+		}
 		query
 	}
 
@@ -356,13 +363,11 @@ impl SessionFilter {
 		let mut url = self.internal_url.clone();
 		let base = url.path().trim_end_matches('/');
 		url.set_path(&format!("{base}{path}"));
+		// Appended to any filter already in `--internal-url`, never replacing it: the relay
+		// refuses a field given twice, so a flag repeating one fails rather than widening.
 		let query = self.query();
 		if !query.is_empty() {
-			url.set_query(Some(
-				&url::form_urlencoded::Serializer::new(String::new())
-					.extend_pairs(query)
-					.finish(),
-			));
+			url.query_pairs_mut().extend_pairs(query);
 		}
 		url
 	}
@@ -1641,6 +1646,8 @@ link = "none"
 			"203.0.113.0/24",
 			"--tls-name",
 			"edge0",
+			"--identity",
+			"ed25519:9c41",
 		])
 		.unwrap();
 		match args.command {
@@ -1649,6 +1656,7 @@ link = "none"
 				assert_eq!(filter.prefix.as_deref(), Some("demo"));
 				assert_eq!(filter.remote.as_deref(), Some("203.0.113.0/24"));
 				assert_eq!(filter.tls_name.as_deref(), Some("edge0"));
+				assert_eq!(filter.identity.as_deref(), Some("ed25519:9c41"));
 			}
 			other => panic!("expected revalidate, got {other:?}"),
 		}
@@ -1659,6 +1667,31 @@ link = "none"
 				.command,
 			Command::Sessions(_)
 		));
+	}
+
+	/// A filter already in `--internal-url` survives the flags, so a revalidation meant
+	/// for one peer never widens to everything under `--prefix`.
+	#[test]
+	fn session_flags_add_to_the_internal_urls_filter() {
+		let filter = |args: &[&str]| match parse(args).unwrap().command {
+			Command::Sessions(filter) => filter,
+			other => panic!("expected sessions, got {other:?}"),
+		};
+		let url = filter(&[
+			"moq",
+			"auth",
+			"sessions",
+			"--internal-url",
+			"http://127.0.0.1:9101/relay/?identity=ed25519%3A9c41",
+			"--prefix",
+			"demo",
+		])
+		.url("/sessions");
+		assert_eq!(url.path(), "/relay/sessions");
+		assert_eq!(url.query(), Some("identity=ed25519%3A9c41&prefix=demo"));
+
+		let url = filter(&["moq", "auth", "sessions", "--internal-url", "http://127.0.0.1:9101"]).url("/sessions");
+		assert_eq!(url.query(), None);
 	}
 
 	#[tokio::test]
@@ -1692,6 +1725,20 @@ link = "none"
 		run(&["moq", "auth", "sessions", "--internal-url", &url, "--prefix", "demo"])
 			.await
 			.expect("sessions");
+
+		// A flag repeating a field the URL already filters on is refused, not merged away.
+		let repeated = format!("{url}/?prefix=demo");
+		run(&[
+			"moq",
+			"auth",
+			"sessions",
+			"--internal-url",
+			&repeated,
+			"--prefix",
+			"other",
+		])
+		.await
+		.expect_err("a field given twice");
 	}
 
 	#[test]

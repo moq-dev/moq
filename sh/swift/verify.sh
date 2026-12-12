@@ -120,7 +120,7 @@ EOF
 cat >"$SMOKE/Sources/Smoke/main.swift" <<'EOF'
 import Moq
 // Verify the wrapper + transitive MoqFFI binding symbols link, not just resolve.
-let client = Client()
+let client = try Client()
 client.cancel()
 print("moq-swift verify ok")
 EOF

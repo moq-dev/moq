@@ -13,12 +13,9 @@ mod py
 mod kt
 mod swift
 mod go
-mod dart
 # The C and C++ packages over moq-ffi.
 mod c
 mod cpp
-# OBS Studio plugin (C++). See doc/bin/obs.md.
-mod obs 'cpp/obs'
 # Cross-language tests (`just test interop`, `just test drill`, ...).
 mod test
 # Demos and infra.
@@ -31,6 +28,7 @@ mod gh '.github'
 # Shortcuts to avoid `demo::` prefix.
 mod boy 'demo/boy'
 mod carla 'demo/carla'
+mod voice 'demo/voice'
 mod pub 'demo/pub'
 mod relay 'demo/relay'
 mod web 'demo/web'

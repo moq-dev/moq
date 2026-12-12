@@ -36,6 +36,7 @@ pub mod shutdown;
 pub mod sim;
 mod size;
 pub mod stats;
+mod task;
 #[cfg(feature = "test-support")]
 mod test_support;
 #[cfg(uring)]

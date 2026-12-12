@@ -836,6 +836,14 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		Ok(())
 	}
 
+	/// Write `config` into the catalog and publish it as a dropped catalog [`Guard`](super::Guard)
+	/// does: a failed publish drops the catalog tracks rather than returning. Errors only when
+	/// `config` is refused before it reaches the catalog.
+	pub(crate) fn replace_on_drop(&mut self, config: C) -> crate::Result<()> {
+		drop(self.stage(config)?);
+		Ok(())
+	}
+
 	/// Write `config` into the catalog, leaving the caller to choose how the guard publishes it.
 	fn stage(&mut self, config: C) -> crate::Result<super::Guard<'_, E>> {
 		if !self.present {

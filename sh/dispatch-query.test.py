@@ -161,7 +161,7 @@ class QueryTests(unittest.TestCase):
         self.assertIn("pinned quest check", calls)
 
     def test_biome_checks_files_outside_the_js_impact_map(self):
-        for path in ("cpp/obs/buildspec.json", "sh/gh/setup.test.ts"):
+        for path in ("cpp/moq/FFI_SHA256.json", "sh/gh/setup.test.ts"):
             with self.subTest(path=path):
                 self.change(path)
                 calls = self.run_ci()
@@ -289,9 +289,7 @@ class QueryTests(unittest.TestCase):
             "cc",
             "clang-format",
             "cmake",
-            "dart",
             "dash",
-            "gersemi",
             "go",
             "gradle",
             "java",
@@ -305,7 +303,6 @@ class QueryTests(unittest.TestCase):
             "rpm",
             "ruff",
             "uniffi-bindgen-go",
-            "uniffi_bindgen_dart",
             "uv",
             "xml2rfc",
             "zig",
@@ -387,6 +384,17 @@ class QueryTests(unittest.TestCase):
                 self.assertEqual("carla bridge-check" in self.run_ci(), checked)
                 (self.repo / path).unlink()
 
+    def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
+        for path, checked in (
+            ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
+            ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
+            ("py/moq-ffi/README.md", set()),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.assertEqual({call for call in self.run_ci() if call in ("carla check", "voice check")}, checked)
+                (self.repo / path).unlink()
+
     def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
         self.stub_ci()
         shutil.copy(ROOT / "sh/text.sh", self.repo / "sh/text.sh")
@@ -455,8 +463,9 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("(cancelled)", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertIn("go check", calls)
-        self.assertIn("obs compile", calls)
-        self.assertIn("dart check", calls)
+        # Queued behind the parked rs test in the rust lane.
+        self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
+        self.assertIn("kt check", calls)
 
     def test_fail_fast_cancels_running_lanes_and_starts_no_more(self):
         # The land gate opts in: the parked lanes never finish on their own, so
@@ -491,7 +500,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("ci: test rs failed", result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
         self.assertNotIn("go check", calls)
-        self.assertNotIn("obs compile", calls)
+        self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
 
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.
@@ -517,7 +526,7 @@ class QueryTests(unittest.TestCase):
     def test_fail_fast_stops_a_serial_run_at_the_first_failure(self):
         self.stub_ci('case "$*" in "gh check") exit 4 ;; esac\n')
         self.change("js/net/src/index.ts")
-        self.change("dart/example.dart")
+        self.change("kt/Example.kt")
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
@@ -534,7 +543,7 @@ class QueryTests(unittest.TestCase):
             with self.subTest(jobs=jobs):
                 self.stub_ci('case "$*" in "js dead-code") exit 4 ;; esac\n')
                 self.change("js/net/src/index.ts")
-                self.change("dart/example.dart")
+                self.change("kt/Example.kt")
                 result = subprocess.run(
                     ["bash", "sh/dispatch.sh", "ci", "origin/main"],
                     cwd=self.repo,
@@ -547,7 +556,7 @@ class QueryTests(unittest.TestCase):
                 self.assertIn("ci: check dead_code failed", result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
                 self.assertIn("js dead-code", calls)
-                self.assertIn("dart check", calls)
+                self.assertIn("kt check", calls)
                 self.assertFalse(any(call.startswith("pinned quest test --only js-test ") for call in calls))
 
     def test_check_skips_a_memo_phase_that_passed_on_the_same_inputs(self):

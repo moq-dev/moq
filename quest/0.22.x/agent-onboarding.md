@@ -38,4 +38,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [doc.moq.dev agent resources](/quest/m3/doc-agent-ready.md) - publishes the same skill
+- [doc.moq.dev agent resources](/quest/0.22.x/doc-agent-ready.md) - publishes the same skill

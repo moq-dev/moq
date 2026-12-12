@@ -1161,14 +1161,34 @@ impl Publish {
 		children.insert(&mut self.tracks, raw, Child::Track)
 	}
 
+	/// Check that a track request still waits on an open broadcast, before opening an encoder for
+	/// it, without taking it. One whose broadcast closed is taken and rejected as
+	/// [`Self::track_request_take`] does.
+	pub(crate) fn track_request_check(&mut self, request: Id) -> Result<(), Error> {
+		let pending = self.track_request.get(request).ok_or(Error::NotFound)?;
+		if pending.children.is_closed() {
+			let TrackRequest { request, .. } = self.track_request.remove(request).ok_or(Error::NotFound)?;
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+			return Err(Error::BroadcastNotFound);
+		}
+		Ok(())
+	}
+
 	/// Take a track request to publish an encoder on, with the catalog of the broadcast it was
 	/// made on and that broadcast's children.
+	///
+	/// A request whose broadcast closed is rejected as [`Unroutable`](moq_net::StreamError::Unroutable),
+	/// as [`Self::track_request_accept`] does, so its reader learns the broadcast left.
 	pub(crate) fn track_request_take(&mut self, request: Id) -> Result<Requested, Error> {
 		let TrackRequest {
 			broadcast,
 			children,
 			request,
 		} = self.track_request.remove(request).ok_or(Error::NotFound)?;
+		if children.is_closed() {
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+			return Err(Error::BroadcastNotFound);
+		}
 		let catalog = self.catalog(broadcast)?.clone();
 		Ok(Requested {
 			request,
@@ -1184,12 +1204,11 @@ impl Publish {
 		init: import::AudioInit,
 		interval: Option<std::time::Duration>,
 	) -> Result<Id, Error> {
-		let TrackRequest {
-			broadcast,
-			children,
+		let Requested {
 			request,
-		} = self.track_request.remove(request).ok_or(Error::NotFound)?;
-		let catalog = self.catalog(broadcast)?;
+			catalog,
+			children,
+		} = self.track_request_take(request)?;
 		let track = import::Track::audio(request, catalog.reserve().with_interval(interval), init)?;
 		self.insert_media(track, children, None)
 	}
@@ -1201,12 +1220,11 @@ impl Publish {
 		init: import::VideoInit,
 		interval: Option<std::time::Duration>,
 	) -> Result<Id, Error> {
-		let TrackRequest {
-			broadcast,
-			children,
+		let Requested {
 			request,
-		} = self.track_request.remove(request).ok_or(Error::NotFound)?;
-		let catalog = self.catalog(broadcast)?;
+			catalog,
+			children,
+		} = self.track_request_take(request)?;
 		let priority = init.priority;
 		let track = import::Track::video(request, catalog.reserve().with_interval(interval), init)?;
 		self.insert_media(track, children, Some(priority))

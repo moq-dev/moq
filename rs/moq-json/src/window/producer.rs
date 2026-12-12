@@ -61,26 +61,26 @@ impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().state.subscribe()
+		crate::state::lock(&self.inner).state.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	///
 	/// Weak, so holding it neither keeps the track open nor contends with publishing.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.lock().unwrap().state.demand()
+		crate::state::lock(&self.inner).state.demand()
 	}
 
 	/// The retained checkpoint suffix, oldest first.
 	///
 	/// This is the complete window unless [`Config::checkpoint_records`] is set.
 	pub fn window(&self) -> Vec<Value> {
-		self.inner.lock().unwrap().encoder.window()
+		crate::state::lock(&self.inner).encoder.window()
 	}
 
 	/// Absolute index of the oldest retained record, and of the next to be pushed.
 	pub fn range(&self) -> std::ops::Range<u64> {
-		self.inner.lock().unwrap().encoder.range()
+		crate::state::lock(&self.inner).encoder.range()
 	}
 
 	/// Drop `count` records from the front at `at` (see [`Timed::at`](crate::Timed::at)).
@@ -89,7 +89,7 @@ impl<T> Producer<T> {
 	/// unconditionally.
 	pub fn pop(&mut self, count: u64, at: moq_net::Timestamp) -> Result<()> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().pop(count, at)
+		crate::state::lock(&self.inner).pop(count, at)
 	}
 
 	/// Close the open group, leaving the next edit to open a replacement with a header.
@@ -98,7 +98,7 @@ impl<T> Producer<T> {
 	/// cuts after its edits, so every edit so far sits in a group no later frame can extend.
 	pub fn cut(&mut self) -> Result<()> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().cut()
+		crate::state::lock(&self.inner).cut()
 	}
 
 	/// Wait for a joiner to want a fresh group, then restate the window in a header opening one.
@@ -116,7 +116,7 @@ impl<T> Producer<T> {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_refresh(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<()>> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().poll_refresh(waiter)
+		crate::state::lock(&self.inner).poll_refresh(waiter)
 	}
 
 	/// Finish the track, closing any open group, and return the [`Finished`] window.
@@ -125,7 +125,7 @@ impl<T> Producer<T> {
 	/// finish that fails gives up the open group instead, and those clones then report its cause.
 	pub fn finish(self) -> Result<Finished<T>> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().finish()?;
+		crate::state::lock(&self.inner).finish()?;
 		Ok(Finished {
 			inner: self.inner,
 			_marker: PhantomData,
@@ -137,7 +137,7 @@ impl<T: Serialize> Producer<T> {
 	/// Append a record at `at` (see [`Timed::at`](crate::Timed::at)).
 	pub fn push(&mut self, value: &T, at: moq_net::Timestamp) -> Result<()> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().push(value, at)
+		crate::state::lock(&self.inner).push(value, at)
 	}
 }
 
@@ -160,22 +160,22 @@ impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().state.subscribe()
+		crate::state::lock(&self.inner).state.subscribe()
 	}
 
 	/// The retained checkpoint suffix, oldest first; see [`Producer::window`].
 	pub fn window(&self) -> Vec<Value> {
-		self.inner.lock().unwrap().encoder.window()
+		crate::state::lock(&self.inner).encoder.window()
 	}
 
 	/// Absolute index of the oldest retained record, and of the next one; see [`Producer::range`].
 	pub fn range(&self) -> std::ops::Range<u64> {
-		self.inner.lock().unwrap().encoder.range()
+		crate::state::lock(&self.inner).encoder.range()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.lock().unwrap().state.demand()
+		crate::state::lock(&self.inner).state.demand()
 	}
 }
 

@@ -483,6 +483,9 @@ impl crate::catalog::Entry for VideoConfig {
 				return Err(crate::Error::Zero(field));
 			}
 		}
+		if self.framerate.is_some_and(|framerate| !framerate.is_finite()) {
+			return Err(crate::Error::NotFinite("framerate"));
+		}
 		if let Some(projection) = &self.projection {
 			projection.check()?;
 		}

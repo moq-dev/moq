@@ -1193,7 +1193,7 @@ impl Preferences {
 		let shaped = value.history && value.exact_bounded();
 		let reached = shaped && state.reached(&value);
 		// A logical track asks the copy serving it too, which holds what the front has not read.
-		let routes = (shaped && !reached).then(|| state.routes.clone()).flatten();
+		let routes = (shaped && !reached).then(|| state.routes().cloned()).flatten();
 		drop(state);
 		let reached = reached
 			|| routes

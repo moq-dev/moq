@@ -17,6 +17,19 @@ use std::{
 
 use crate::Producer;
 
+#[test]
+fn handles_accept_send_only_state() {
+	use std::cell::Cell;
+
+	fn require_send_sync<T: Send + Sync>() {}
+	require_send_sync::<Producer<Cell<()>>>();
+	require_send_sync::<crate::Consumer<Cell<()>>>();
+	require_send_sync::<crate::Shared<Cell<()>>>();
+	require_send_sync::<crate::Weak<Cell<()>>>();
+	require_send_sync::<crate::ProducerPassive<Cell<()>>>();
+	require_send_sync::<crate::ConsumerPassive<Cell<()>>>();
+}
+
 /// A waker that counts how many times it was woken.
 struct CountWaker(AtomicUsize);
 

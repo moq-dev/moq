@@ -259,7 +259,7 @@ enum Fold {
 impl Record {
 	/// How many runs it holds above its floor, each billed [`RUN_OVERHEAD`]: the handed-out
 	/// prefix is one run that bills nothing.
-	fn runs(&self) -> u64 {
+	pub(super) fn runs(&self) -> u64 {
 		(self.delivered.runs().saturating_sub(1)
 			+ self.skipped.runs()
 			+ self.written_off.len()
