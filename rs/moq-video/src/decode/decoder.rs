@@ -574,9 +574,17 @@ mod tests {
 	fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn backend::Backend>, expect_name: &str) {
 		assert_eq!(decoder.name(), expect_name);
 
-		let mut decoded = Vec::new();
+		// Each picture is checked and dropped as it comes: a hardware decoder's
+		// frames hold slots in a fixed queue, and it stalls once all are held.
+		let mut micros = Vec::new();
+		let mut check = |frames: Vec<Frame>| {
+			for out in frames {
+				assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
+				micros.push(out.timestamp.as_micros().unwrap());
+			}
+		};
 		let mut decode = |encoded: crate::encode::Encoded| {
-			decoded.extend(
+			check(
 				decoder
 					.decode_all(encoded.payload, encoded.timestamp, encoded.keyframe)
 					.unwrap(),
@@ -595,17 +603,12 @@ mod tests {
 		for encoded in encoder.flush_all().unwrap() {
 			decode(encoded);
 		}
-		decoded.extend(decoder.flush_all().unwrap());
-
-		assert!(!decoded.is_empty(), "decoder produced no frames");
-		for out in &decoded {
-			assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
-		}
+		check(decoder.flush_all().unwrap());
+		assert!(!micros.is_empty(), "decoder produced no frames");
 
 		// The timestamp rides through the codec and comes back on each picture,
 		// including any tail released by the drain. It returns in presentation order:
 		// strictly increasing and drawn from the values we fed.
-		let micros: Vec<u128> = decoded.iter().map(|d| d.timestamp.as_micros().unwrap()).collect();
 		assert!(
 			micros.windows(2).all(|w| w[0] < w[1]),
 			"decoded timestamps not strictly increasing: {micros:?}"
@@ -1283,6 +1286,8 @@ mod tests {
 	)]
 	#[test]
 	fn auto_prefers_hardware_over_openh264() {
+		#[cfg(target_os = "android")]
+		crate::frame::android::binder_thread_pool();
 		let hardware = if cfg!(target_os = "android") {
 			"mediacodec"
 		} else {

@@ -607,6 +607,7 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs an Android camera and the CAMERA permission"]
 	async fn encodes_the_camera_without_reading_it_back() {
+		crate::frame::android::binder_thread_pool();
 		let mut stream = capture::open(&Config::default()).await.expect("the default camera");
 		let framerate = stream.framerate().expect("the camera runs at a fixed ceiling");
 		let mut config = EncodeConfig::new(stream.width(), stream.height(), framerate);

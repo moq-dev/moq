@@ -968,6 +968,7 @@ mod tests {
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn a_qp_ceiling_requests_a_sharper_keyframe() {
 		use super::super::test_util::still_keyframe;
+		crate::frame::android::binder_thread_pool();
 
 		let at = |qp| Config {
 			backend: crate::encode::Backend::Named(NAME.into()),
@@ -987,6 +988,7 @@ mod tests {
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn ruling_out_frame_drops_falls_past_mediacodec() {
 		use crate::encode::{Backend as Choice, Encoder};
+		crate::frame::android::binder_thread_pool();
 
 		let never = |backend| Config {
 			backend,
@@ -1009,6 +1011,7 @@ mod tests {
 	#[test]
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn encodes_a_keyframe_with_parameter_sets_inline() {
+		crate::frame::android::binder_thread_pool();
 		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		let mut backend = MediaCodec::open(&config).expect("a MediaCodec encoder");
 
@@ -1031,6 +1034,7 @@ mod tests {
 	#[test]
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn encodes_again_after_a_flush() {
+		crate::frame::android::binder_thread_pool();
 		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		let mut backend = MediaCodec::open(&config).expect("a MediaCodec encoder");
 

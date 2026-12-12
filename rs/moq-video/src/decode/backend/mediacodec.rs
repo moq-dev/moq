@@ -569,6 +569,7 @@ mod tests {
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn decodes_what_the_encoder_produced() {
 		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
+		crate::frame::android::binder_thread_pool();
 
 		let size = crate::Size::new(320, 240);
 		let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
@@ -578,33 +579,48 @@ mod tests {
 		let i420 = crate::I420::new(size, vec![0x80; crate::I420::len(size).unwrap()]).unwrap();
 
 		let mut decoder = MediaCodec::open(&Codec::H264.into(), &Config::new()).expect("a MediaCodec decoder");
-		let mut frames = Vec::new();
+		// Only the first picture is kept: each one holds a slot in the decoder's
+		// queue, which stalls once a consumer holds them all.
+		let mut first = None;
+		let mut keep = |frames: Vec<Frame>| {
+			if first.is_none() {
+				first = frames.into_iter().next();
+			}
+		};
 		for index in 0..30u64 {
 			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
 			let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 			encoder.cut().unwrap();
 			for encoded in encoder.encode_all(&frame).unwrap() {
-				frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+				keep(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
 			}
 		}
 		for encoded in encoder.flush_all().unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+			keep(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
 		}
-		frames.extend(decoder.flush_all().unwrap());
+		keep(decoder.flush_all().unwrap());
 
 		// A flush drains the previous stream and leaves the same decoder reusable.
 		let timestamp = Timestamp::from_micros(1_000_000).unwrap();
 		let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 		encoder.cut().unwrap();
+		let mut after = 0;
 		for encoded in encoder.encode_all(&frame).unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+			after += decoder
+				.decode_all(encoded.payload, encoded.timestamp, true)
+				.unwrap()
+				.len();
 		}
 		for encoded in encoder.flush_all().unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+			after += decoder
+				.decode_all(encoded.payload, encoded.timestamp, true)
+				.unwrap()
+				.len();
 		}
-		frames.extend(decoder.flush_all().unwrap());
+		after += decoder.flush_all().unwrap().len();
+		assert_eq!(after, 1, "the stream after a flush decodes its one picture");
 
-		let frame = frames.first().expect("at least one decoded frame");
+		let frame = first.expect("at least one decoded frame");
 		assert_eq!(frame.size(), size);
 		assert!(
 			matches!(frame.surface, Surface::HardwareBuffer(_)),
@@ -614,8 +630,7 @@ mod tests {
 		// And it has to survive the read-back, which is the arm every CPU
 		// consumer takes and the only exercise `download_i420`'s stride walking
 		// gets. Mid-gray in, mid-gray out.
-		let frames = frames.into_iter().next().expect("checked above");
-		let i420 = frames.surface.into_i420().expect("read back to I420");
+		let i420 = frame.surface.into_i420().expect("read back to I420");
 		assert_eq!(i420.data().len(), crate::I420::len(size).unwrap());
 		let luma = i420.y();
 		assert!(
@@ -631,6 +646,7 @@ mod tests {
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn reencodes_a_hardware_buffer_without_reading_it_back() {
 		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
+		crate::frame::android::binder_thread_pool();
 
 		let size = crate::Size::new(320, 240);
 		let encoder = || {
@@ -709,17 +725,17 @@ mod tests {
 			moq_mux::codec::h264::config(&keyframe.payload).expect("a keyframe carrying its own parameter sets");
 		}
 
+		// Only the latest picture is kept, so the decoder's queue never fills.
 		let mut decoder_b = decoder();
-		let mut frames = Vec::new();
+		let mut last = None;
 		for unit in reencoded {
-			frames.extend(
-				decoder_b
-					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
-					.unwrap(),
-			);
+			let frames = decoder_b
+				.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+				.unwrap();
+			last = frames.into_iter().last().or(last);
 		}
-		frames.extend(decoder_b.flush_all().unwrap());
-		let last = frames.into_iter().last().expect("the second encode decodes");
+		last = decoder_b.flush_all().unwrap().into_iter().last().or(last);
+		let last = last.expect("the second encode decodes");
 		assert_eq!(last.size(), size);
 		let i420 = last.surface.into_i420().expect("read back to I420");
 		let mean = |rows: &[u8]| rows.iter().map(|&byte| u64::from(byte)).sum::<u64>() / rows.len() as u64;

@@ -1452,6 +1452,40 @@ pub mod android {
 		pub(crate) static DOWNLOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 	}
 
+	/// Start a binder thread pool, once, as every app process already has.
+	///
+	/// The Codec2 and camera services answer over binder callbacks, and a native
+	/// test binary has no thread to receive them, so a codec stalls once its
+	/// first buffers are out and the next synchronous call waits forever.
+	/// `binder_process.h` is not in the public NDK, so its two calls are looked up
+	/// in the device's `libbinder_ndk`.
+	#[cfg(test)]
+	pub(crate) fn binder_thread_pool() {
+		static STARTED: std::sync::Once = std::sync::Once::new();
+		STARTED.call_once(|| {
+			// SAFETY: `dlopen` and `dlsym` take NUL-terminated names, and the two
+			// symbols have these C signatures in `android/binder_process.h`.
+			unsafe {
+				let lib = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
+				assert!(!lib.is_null(), "libbinder_ndk.so did not load");
+				let symbol = |name: &std::ffi::CStr| {
+					let symbol = libc::dlsym(lib, name.as_ptr());
+					assert!(!symbol.is_null(), "libbinder_ndk.so has no {name:?}");
+					symbol
+				};
+				let set_max = std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn(u32) -> bool>(symbol(
+					c"ABinderProcess_setThreadPoolMaxThreadCount",
+				));
+				let start = std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn()>(symbol(
+					c"ABinderProcess_startThreadPool",
+				));
+				// Room for callbacks from the codecs and camera a test runs at once.
+				assert!(set_max(4), "the binder thread pool was already started");
+				start();
+			}
+		});
+	}
+
 	// SAFETY: an `AImage` is an owned handle to one buffer-queue slot, so it is not
 	// tied to the thread that acquired it. Every method here is a read
 	// (`AImage_getPlane*`) of an image nothing else can reach: its producer acquires
