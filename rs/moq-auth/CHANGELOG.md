@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `serve::Keys::Loaded` verifies against a key set the embedding process parsed itself, so a relay that also verifies tokens outside the reference policy can check them against the same keys by sharing the same `Arc<KeySet>`; a rotation reaches another verifier only if the embedder hands it the new set too. The set refuses a repeated `kid` as a parsed one does.
 - Auth requests carry `identity`, the peer a transport outside X.509 verified (a public key its handshake proved), and `Transport::Embedded` names a transport the application embedding the relay accepts sessions on itself. Both are set only by such an embedder, never by the relay's own listeners or the client. `@moq/auth` parses `identity` and, until its next API-breaking release, reads `embedded` as `unknown`. A 0.22.0 server reads `embedded` as `unknown` and ignores `identity`; an older one refuses `embedded`.
 - `lease::Reason::Reconnect` (`reconnect` on the wire) lets a decider ask a session to move to a fresh one, such as when a bound on its lifetime is reached or its credential must be presented again, rather than end it outright.
 

@@ -1401,6 +1401,20 @@ impl Request {
 		self
 	}
 
+	/// Publish nothing to the session, clearing any origin the server config set; see
+	/// [`moq_net::server::Handshake::without_publisher`].
+	pub fn without_publisher(mut self) -> Self {
+		*self.handshake = (*self.handshake).without_publisher();
+		self
+	}
+
+	/// Subscribe to nothing from the session, clearing any origin the server config set; see
+	/// [`moq_net::server::Handshake::without_subscriber`].
+	pub fn without_subscriber(mut self) -> Self {
+		*self.handshake = (*self.handshake).without_subscriber();
+		self
+	}
+
 	/// Assign the Node ID this peer's routes are attributed to; see
 	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
 	/// never from something coarser.

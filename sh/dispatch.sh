@@ -145,10 +145,10 @@ module() {
 # before reading target/debug/libmoq_ffi.so. Cargo runs one build at a time per
 # target directory and leaves a fresh output untouched, so the first of those
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
-# another reads it. py and dart share target/ffi-testing (and lane=ffi_testing)
-# for their testing,openh264 builds, and carla runs its tools outside py's venv.
+# another reads it. py takes target/ffi-testing for its testing,openh264
+# build, and carla runs its tools outside py's venv.
 module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
-    tools='uv' compiles=check lane=ffi_testing
+    tools='uv' compiles=check
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
 # moq-cli builds the Rust interop clients as examples from outside its
 # crate; sh/rs/select.test.py fails when a target's directory is missing.
@@ -229,8 +229,12 @@ module flake '(^\.cargo/|^rs/.*\.(toml|txt|ptx|in)$|^Cargo\.(toml|lock)$|^rust-t
 module bench '^bench/' \
     tools='cargo' compiles=check flake=swole
 # The CARLA demo's simulator worker and launchers. Its player is a JS
-# package, so that module covers it.
-module carla '^demo/carla/(sim/|justfile$)' \
+# package, so that module covers it. Both Python demos type-check against the
+# in-tree moq wrapper, so its changes run them too.
+module carla '^(demo/carla/(sim/|justfile$)|py/moq-rs/)' \
+    tools='uv'
+# The self-hosted Voice AI demo worker and launchers.
+module voice '^(demo/voice/|py/moq-rs/)' \
     tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
@@ -334,12 +338,6 @@ module nix '\.nix$' \
     tools='nixfmt' fix full='^flake\.lock$'
 module justfile '(^|/)justfile$' \
     fix full='^flake\.lock$'
-# dart pins the cdylib generate.sh builds via hooks.user_defines.moq_ffi.library
-# so the Dart build hook never invokes Cargo again. It shares target/ffi-testing
-# (and its lane) with py so both reuse one testing,openh264 dependency build
-# without racing on libmoq_ffi.so.
-module dart '^(\.cargo/config\.toml$|dart/|sh/dart/|rs/moq-ffi/|doc/lib/dart/|doc/lib/samples\.sh$)' \
-    tools='cargo dart uniffi_bindgen_dart' compiles=check lane=ffi_testing fix
 
 # CI and the local check share one selection and one lint/test dispatch.
 verb=$action

@@ -17,11 +17,25 @@ use crate::{
 /// through [`Mut`], all registered consumers are automatically notified.
 /// Cloning a producer increments the producer reference count. When the last
 /// producer is dropped, the channel is closed.
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::Producer<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::Producer<std::rc::Rc<()>>>();
+/// ```
 #[derive(Debug)]
 pub struct Producer<T> {
 	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
+
+crate::channel::handle_traits!(Producer { state, counts });
 
 impl<T: Default> Default for Producer<T> {
 	#[cfg_attr(debug_assertions, track_caller)]

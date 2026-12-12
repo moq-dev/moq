@@ -32,7 +32,6 @@ Public API: none (all published package names, import paths, and mirror repo lay
 
 ## Required
 
-- [Delete experimental Dart and Flutter bindings](/quest/0.22.0/delete-dart.md) - removes `dart/` first so it is not moved under `sdk/`
 - [Add targeted Rust xtask for shared relay harness and slim justfiles](/quest/0.22.0/repo-layout/xtask-harness-and-justfiles.md) - provides `rs/xtask` that reads `sdk/manifest.toml`
 
 ## Related
