@@ -5,6 +5,8 @@
 //! behind, so the outbox keeps only where each route and claim must end up, against what
 //! the peer already holds, and sends that once the session's writer is ready: a peer that
 //! falls behind reads one delta of the table, however often it changed meanwhile.
+//! Once several origins compete for the writer, let their delta finish. Further changes
+//! coalesce into the next delta so a busy origin cannot keep a withdrawal waiting forever.
 //!
 //! What it sends is what the router would have, but coalesced: each route's latest offer,
 //! and each claimant's claims as of its latest floor. A route withdrawn and offered again
@@ -76,8 +78,7 @@ struct Wired {
 struct Epoch {
 	/// The routes and claims of each forwarding node.
 	origins: BTreeMap<NodeName, Origin>,
-	/// Claims and route withdrawals in reverse send order. Invalidated by changes to either.
-	order: Vec<NodeName>,
+	phase: Phase,
 	/// Closed sessions to name, each with its far end, in the order the router named them.
 	dead: VecDeque<(Hop, NodeName)>,
 	/// Nodes that sent GOAWAY.
@@ -91,6 +92,15 @@ struct Epoch {
 	replaced: BTreeMap<Broadcast, Change>,
 	/// The markers after it: nothing queued later joins it.
 	markers: VecDeque<Marker>,
+}
+
+#[derive(Default)]
+enum Phase {
+	#[default]
+	Collecting,
+	Offering,
+	/// Claims and route withdrawals in reverse send order, fixed until sent.
+	Ordered(Vec<NodeName>),
 }
 
 enum Marker {
@@ -197,6 +207,12 @@ impl Origin {
 }
 
 impl Epoch {
+	/// Only the front epoch can be partway through sending its routes. A slow
+	/// writer therefore adds at most one extra delta between markers.
+	fn accepts_changes(&self) -> bool {
+		self.markers.is_empty() && matches!(self.phase, Phase::Collecting)
+	}
+
 	fn is_empty(&self) -> bool {
 		self.origins.is_empty()
 			&& self.dead.is_empty()
@@ -209,6 +225,11 @@ impl Epoch {
 	/// The next message of what was queued before the markers, or `None` once all of it
 	/// is sent or says nothing to the peer as `wire` stands.
 	fn next(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+		// A lone origin can still cancel its pending claims after the offer.
+		// Once origins compete, none may keep jumping ahead of the others.
+		if self.origins.len() > 1 && matches!(self.phase, Phase::Collecting) {
+			self.phase = Phase::Offering;
+		}
 		let live = |wire: &BTreeMap<NodeName, Wired>, named: &dyn Fn(&Hop) -> bool| {
 			(wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named))
 		};
@@ -225,8 +246,8 @@ impl Epoch {
 			self.drain.remove(&node);
 			return Some(Msg::Drain { node });
 		}
-		if !self.order.is_empty() {
-			return self.next_origin();
+		if let Some(msg) = self.next_origin() {
+			return Some(msg);
 		}
 		// What starts or changes, before any claim of it.
 		let offered =
@@ -253,9 +274,9 @@ impl Epoch {
 		}
 		// Claims of a route the peer does not hold say nothing to it.
 		self.origins.retain(|id, _| wire.contains_key(id));
-		self.order_origins();
-		if let Some(msg) = self.next_origin() {
-			return Some(msg);
+		if !self.origins.is_empty() {
+			self.phase = Phase::Ordered(self.order_origins());
+			return self.next_origin();
 		}
 		// A draining node a route sent here names.
 		while let Some(node) = self.drain.pop_first() {
@@ -301,11 +322,11 @@ impl Epoch {
 
 	/// Visit each replacement before the origin withdrawing its path. A floor must
 	/// describe a complete revision even if a peer saw it via a different route.
-	fn order_origins(&mut self) {
+	fn order_origins(&self) -> Vec<NodeName> {
 		if self.origins.len() <= 1 {
-			self.order.extend(self.origins.keys().copied());
-			return;
+			return self.origins.keys().copied().collect();
 		}
+		let mut order = Vec::with_capacity(self.origins.len());
 		let mut arrivals = BTreeMap::<&Path, Vec<NodeName>>::new();
 		let mut roots = Vec::new();
 		for (&id, origin) in &self.origins {
@@ -340,7 +361,7 @@ impl Epoch {
 			stack.push(visit(root));
 			while let Some((id, paths)) = stack.last_mut() {
 				let Some(path) = paths.peek() else {
-					self.order.push(*id);
+					order.push(*id);
 					stack.pop();
 					continue;
 				};
@@ -354,16 +375,20 @@ impl Epoch {
 			}
 		}
 		// Route withdrawals follow all replacement claims.
-		self.order.extend(
+		order.extend(
 			self.origins
 				.iter()
 				.filter_map(|(&id, origin)| matches!(origin.route, Route::End).then_some(id)),
 		);
-		self.order.reverse();
+		order.reverse();
+		order
 	}
 
 	fn next_origin(&mut self) -> Option<Msg> {
-		let id = self.order.pop()?;
+		let Phase::Ordered(order) = &mut self.phase else {
+			return None;
+		};
+		let id = order.pop()?;
 		let origin = self.origins.remove(&id).expect("scheduled origin");
 		if matches!(origin.route, Route::End) {
 			return Some(Msg::Route {
@@ -403,7 +428,7 @@ impl Outbox {
 
 	/// The epoch what is queued now joins.
 	fn open(&mut self) -> &mut Epoch {
-		if self.epochs.back().is_none_or(|epoch| !epoch.markers.is_empty()) {
+		if self.epochs.back().is_none_or(|epoch| !epoch.accepts_changes()) {
 			self.epochs.push_back(Epoch::default());
 		}
 		self.epochs.back_mut().expect("opened above")
@@ -462,7 +487,6 @@ impl Outbox {
 				self.seq += 1;
 				let seq = self.seq;
 				let epoch = self.open();
-				epoch.order.clear();
 				let pending = (epoch.origins.entry(origin)).or_insert_with(|| Origin::new(Route::Same, false));
 				// The router sends no claims behind a route's end until it starts again.
 				if matches!(pending.route, Route::End) {
@@ -477,7 +501,7 @@ impl Outbox {
 				// still queued in this epoch goes after it.
 				let wired = (self.wire.values()).any(|wired| !wired.ended && wired.path.contains(&hop));
 				let earlier = self.epochs.len().saturating_sub(match self.epochs.back() {
-					Some(epoch) if epoch.markers.is_empty() => 1,
+					Some(epoch) if epoch.accepts_changes() => 1,
 					_ => 0,
 				});
 				let queued = (self
@@ -523,7 +547,6 @@ impl Outbox {
 	fn route(&mut self, id: NodeName, offer: Option<Offer>, held: bool) {
 		let wired = self.wire.contains_key(&id);
 		let epoch = self.open();
-		epoch.order.clear();
 		let mut entry = match epoch.origins.entry(id) {
 			Entry::Vacant(entry) => {
 				entry.insert(match offer {

@@ -406,6 +406,85 @@ fn update(
 	queued(Msg::Claims { origin, changes, floor }, existed)
 }
 
+/// Even if the writer can only send one message per flush, a busy origin
+/// cannot keep another origin's withdrawn route alive.
+#[test]
+fn claim_churn_cannot_overtake_a_pending_withdrawal() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	outbox.flushed([queued(
+		Msg::Route {
+			origin: FAR,
+			offer: Some(offer(&[hop(7, 0), hop(1, 2)])),
+		},
+		&[false],
+	)]);
+	sent(&mut outbox);
+	outbox.flushed([update(FAR, vec![(cast("a"), live(1, false))], &[false], 1)]);
+	route(&mut outbox, None, true);
+	assert!(matches!(
+		outbox.pop(),
+		Some(Msg::Claims {
+			origin: FAR,
+			floor: 1,
+			..
+		})
+	));
+	for floor in 2..=100 {
+		outbox.flushed([update(FAR, vec![(cast("a"), live(floor, false))], &[true], floor)]);
+	}
+	assert_eq!(
+		outbox.pop(),
+		Some(Msg::Route {
+			origin: ORIGIN,
+			offer: None
+		})
+	);
+	assert!(matches!(
+		outbox.pop(),
+		Some(Msg::Claims {
+			origin: FAR,
+			floor: 100,
+			..
+		})
+	));
+	assert!(outbox.is_empty());
+}
+
+#[test]
+fn changing_offers_cannot_overtake_a_pending_withdrawal() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	let change = |session| {
+		queued(
+			Msg::Route {
+				origin: FAR,
+				offer: Some(offer(&[hop(7, 0), hop(1, session)])),
+			},
+			&[session != 2],
+		)
+	};
+	outbox.flushed([change(2), update(FAR, vec![(cast("a"), live(1, false))], &[false], 1)]);
+	route(&mut outbox, None, true);
+	assert!(matches!(
+		outbox.pop(),
+		Some(Msg::Route {
+			origin: FAR,
+			offer: Some(_)
+		})
+	));
+	outbox.flushed([change(3)]);
+	assert!(matches!(outbox.pop(), Some(Msg::Claims { origin: FAR, .. })));
+	outbox.flushed([change(4)]);
+	assert_eq!(
+		outbox.pop(),
+		Some(Msg::Route {
+			origin: ORIGIN,
+			offer: None
+		})
+	);
+	assert_eq!(outbox.pop(), Some(change(4).msg));
+	assert!(outbox.is_empty());
+}
+
 /// A moves to FAR, then unrelated changes leave both revisions mixed. FAR still
 /// has to arrive first even if its newest update came last, or the identity changed.
 #[test]
@@ -437,10 +516,14 @@ fn mixed_revisions_send_the_replacement_first() {
 			matches!(outbox.pop(), Some(Msg::Claims { origin: FAR, floor: 3, changes })
 			if changes.contains(&(replacement, live(1, false))))
 		);
-		// A new handoff while partway through a drain must reorder the remaining work.
+		// Another handoff partway through a drain preserves both orders.
 		outbox.flushed([update(FAR, vec![(cast("x"), live(1, false))], &[false], 4)]);
 		claims(&mut outbox, vec![(cast("x"), Change::Lost)], &[true], 4);
 		outbox.flushed([update(FAR, vec![(cast("c"), Change::Ended)], &[true], 5)]);
+		assert!(
+			matches!(outbox.pop(), Some(Msg::Claims { origin: ORIGIN, floor: 3, changes })
+			if changes == [(cast("a"), Change::Lost), (cast("d"), live(1, false))])
+		);
 		assert!(matches!(
 			outbox.pop(),
 			Some(Msg::Claims {
@@ -451,7 +534,7 @@ fn mixed_revisions_send_the_replacement_first() {
 		));
 		assert!(
 			matches!(outbox.pop(), Some(Msg::Claims { origin: ORIGIN, floor: 4, changes })
-			if changes == [(cast("a"), Change::Lost), (cast("d"), live(1, false)), (cast("x"), Change::Lost)])
+			if changes == [(cast("x"), Change::Lost)])
 		);
 		assert!(outbox.is_empty());
 	}
