@@ -320,8 +320,11 @@ js() {
     # The baseline depends only on the base's source and this checkout's renderer and its
     # install, so a persistent runner keeps one per pair and renders again only when either
     # moves. Entries unused for 30 days go.
-    # patches/ holds the TypeDoc patch Bun applies, which bun.lock names only by path.
-    key=$(git rev-parse "$base^{commit}")-$(cat js/common/*.ts js/common/package.json package.json bun.lock patches/* sh/api-diff/run.sh | git hash-object --stdin)
+    # patches/ holds the patches Bun applies, which bun.lock names only by path; it may be empty.
+    key=$(git rev-parse "$base^{commit}")-$(
+        shopt -s nullglob
+        cat js/common/*.ts js/common/package.json package.json bun.lock patches/* sh/api-diff/run.sh | git hash-object --stdin
+    )
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/js
     mkdir -p "$cache" "$out/js"
     find "$cache" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} +
