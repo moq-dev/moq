@@ -366,7 +366,7 @@ impl Multipath {
 }
 
 /// What only a test, the simulator, or the fuzz target asks a connection until the public path
-/// API lands (`quest/m3/quic-multipath/failover-and-api.md`)
+/// API lands (`quest/m3/quic-multipath/path-api.md`)
 #[cfg_attr(
 	not(any(test, feature = "fuzz")),
 	allow(dead_code, reason = "crate-private until the public path API lands")
