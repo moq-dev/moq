@@ -988,6 +988,47 @@ fn poll_overrun_keeps_pre_withdrawal_budget_until_withdrawal_drains() {
 	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
 }
 
+/// Singleton `Msg::Announce` messages to a scoped viewer charge 1 unit each (not 2), so
+/// replacing all 600 held identities in one batch stays within `2 * 600 + SLACK`.
+#[test]
+fn poll_overrun_does_not_double_charge_singleton_announces() {
+	let (node, _clock) = node();
+	let viewer = viewer(&node, 1);
+	let waiter = kio::Waiter::noop();
+
+	let old: Vec<Broadcast> = (0..600)
+		.map(|i| {
+			(
+				Path::new(&format!("s/{i}")).unwrap(),
+				format!("old-{i}").parse().unwrap(),
+			)
+		})
+		.collect();
+	let new: Vec<Broadcast> = (0..600)
+		.map(|i| {
+			(
+				Path::new(&format!("s/{i}")).unwrap(),
+				format!("new-{i}").parse().unwrap(),
+			)
+		})
+		.collect();
+
+	node.own_batch(old.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	while viewer.try_wire().is_some() {}
+
+	// One batch replaces all 600 identities (600 starts + 600 ends = 1,200 singleton
+	// `Msg::Announce` messages <= 2 * 600 + 1,024 = 2,224).
+	node.own_batch(
+		(new.iter().map(|b| (Filing::default(), b.clone(), live(0))))
+			.chain(old.iter().map(|b| (Filing::default(), b.clone(), Change::Ended))),
+	);
+	assert_eq!(
+		viewer.poll_overrun(&waiter),
+		Poll::Pending,
+		"1,200 singleton Announce messages must not double-charge past the 2,224 limit"
+	);
+}
+
 /// Moving A from unmarked to marked and B from marked to unmarked in one batch preserves
 /// arrival-before-departure across three floors: `me` adds B, `me_marked` adds A and
 /// removes B, then `me` removes A.
