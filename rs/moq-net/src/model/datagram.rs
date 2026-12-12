@@ -701,7 +701,7 @@ impl Consumer {
 	/// This reader counted as a lookup rather than a subscription, for one held to answer a
 	/// peer's question about the track: it still adds demand, but lists no subscription.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn as_lookup(mut self) -> Self {
+	pub(crate) fn held_for_lookup(mut self) -> Self {
 		self.reading = None;
 		self
 	}

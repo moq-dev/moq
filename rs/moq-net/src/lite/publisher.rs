@@ -2205,7 +2205,7 @@ impl Request for TrackInfoServe {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
 		match broadcast.track(track) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
-			Err(err) => Ok(Self::Datagrams(Legacy::datagrams(legacy, err)?.as_lookup())),
+			Err(err) => Ok(Self::Datagrams(Legacy::datagrams(legacy, err)?.held_for_lookup())),
 		}
 	}
 
@@ -2222,11 +2222,13 @@ impl Request for TrackInfoServe {
 		let ietf = ready!(shared.peer_setup.poll_ietf(waiter));
 		if let Self::Track(querying, legacy, _) = self {
 			match querying.poll_ok(waiter) {
-				Poll::Ready(Err(err)) => *self = Self::Datagrams(Legacy::datagrams(legacy.take(), err)?.as_lookup()),
+				Poll::Ready(Err(err)) => {
+					*self = Self::Datagrams(Legacy::datagrams(legacy.take(), err)?.held_for_lookup())
+				}
 				Poll::Ready(Ok(_)) => {}
 				Poll::Pending => {
 					if let Poll::Ready(consumer) = Legacy::poll_datagrams(legacy, waiter) {
-						*self = Self::Datagrams(consumer.as_lookup());
+						*self = Self::Datagrams(consumer.held_for_lookup());
 					}
 				}
 			}
