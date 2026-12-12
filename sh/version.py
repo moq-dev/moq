@@ -199,7 +199,9 @@ def check_groups(config, metadata, held=None):
     errors = [f"{n} is in more than one version group" for n in sorted({n for n in names if names.count(n) > 1})]
     remaining = {}
     for group, names in sorted(groups.items()):
-        if missing := sorted(set(names) - set(versions)):
+        if not names:
+            errors.append(f"version group {group}: has no members")
+        elif missing := sorted(set(names) - set(versions)):
             errors.append(f"version group {group}: names missing or unpublished crates {missing}")
         elif listed := sorted(set(names) & named):
             errors.append(f"version group {group}: drop {listed} from exemptions.rust; membership already exempts them")

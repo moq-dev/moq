@@ -351,6 +351,7 @@ class Versions(unittest.TestCase):
         self.write("version.json", json.dumps(duplicate))
         self.assertIn("drop ['grouped'] from exemptions.rust", self.check(ok=False).stderr)
         for groups, error in (
+            ({"rust": {"pair": []}}, "has no members"),
             ({"rust": {"pair": ["independent", "missing"]}}, "missing or unpublished"),
             ({"rust": {"pair": ["independent", "private"]}}, "missing or unpublished"),
             ({"rust": {"a": ["independent"], "b": ["independent"]}}, "more than one version group"),
@@ -441,6 +442,13 @@ class Versions(unittest.TestCase):
         # A repair still refuses and rolls back when an unrelated check fails.
         self.write("version.json", json.dumps({**self.config, "phase": "bogus"}))
         self.assertIn("invalid phase", self.group_cut("pair", "0.7.0", ok=False).stderr)
+        self.assertEqual(self.snapshot(), {**drifted, "version.json": (self.root / "version.json").read_bytes()})
+        # An empty group is a misconfiguration, not drift a repair may hold.
+        empty = {**self.config, "groups": {"rust": {**self.config["groups"]["rust"], "none": []}}}
+        self.write("version.json", json.dumps(empty))
+        result = self.group_cut("pair", "0.7.0", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("version group none: has no members", result.stderr)
         self.assertEqual(self.snapshot(), {**drifted, "version.json": (self.root / "version.json").read_bytes()})
         self.write("version.json", json.dumps(self.config))
         repairs = {"pair": "0.7.0", "duo": "0.4.0"}
