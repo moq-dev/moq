@@ -21,7 +21,7 @@ files.
 Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ cover Go, Kotlin,
 and C++ wrappers alongside Python and Swift when adding the field to
 `MoqOriginConfig` (per `AGENTS.md` Cross-Package Sync; Dart dropped 2026-12-10
-per [delete-dart](/quest/0.22.0/delete-dart.md)).
+per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332)).
 
 Public API: `standby` on `moq_origin_config`, `MoqOriginConfig`, and every
 language wrapper's origin constructor/config. Wire: none.

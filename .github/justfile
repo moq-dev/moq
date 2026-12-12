@@ -119,7 +119,6 @@ test changed="--all":
     job python3 sh/gh/ffi.test.py
     job bun test ./sh/gh/ffi.test.ts ./sh/gh/cpp.test.ts ./sh/gh/publish.test.ts
     job python3 sh/rs/package-rename.test.py
-    job python3 sh/dart/build.test.py
     job python3 sh/kt/gradle.test.py
     job python3 infra/maven/upload.test.py
     job python3 sh/rs/select.test.py

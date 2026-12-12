@@ -15,7 +15,7 @@ name: Nightly
 # The `release-*` jobs are diff-independent because the release workflows only
 # ever run on a tag: a change that compiles under plain cargo can still break a
 # release artifact (the per-crate Nix build resolves features and filters sources itself,
-# the wheel builds in a manylinux container, the Kotlin/Swift/Go/Dart packages
+# the wheel builds in a manylinux container, the Kotlin/Swift/Go packages
 # link the FFI on every platform) and nothing notices until the tag is pushed.
 #
 # `audio-quality` is here because of what it measures. It plays twenty-eight rows of
@@ -945,13 +945,6 @@ jobs:
   # A caller has to grant every permission a nested job declares, skipped or
   # not, so these carry the release-time grants. Nothing that runs here uses
   # them.
-  release-dart:
-    name: Release Dart
-    uses: ./.github/workflows/release-dart.yml
-    permissions:
-      contents: read
-      id-token: write
-
   release-js:
     name: Release JS
     uses: ./.github/workflows/release-js.yml
@@ -978,11 +971,10 @@ jobs:
   release-shared-ffi:
     name: Release FFI
     uses: ./.github/workflows/release-shared-ffi.yml
-    # The coordinator's Dart job declares id-token for pub.dev, and its Kotlin jobs
-    # actions: read; a caller grants every permission a nested job declares, used or not.
+    # Its Kotlin jobs declare actions: read; a caller grants every permission a
+    # nested job declares, used or not.
     permissions:
       contents: write
-      id-token: write
       actions: read
 
   release-libmoq:

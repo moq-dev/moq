@@ -30,7 +30,7 @@ Members, with minutes from Nightly [46499174170](https://github.com/moq-dev/moq/
 - Platform macOS (79) and Windows (47), X11 (10), C (6), C++ (5), Android's build (4), OBS (10), OBS TSan (12), libmoq C fixtures (11), BBB rendition alignment (8), the Firefox player's media lane (11), the Agda route proof (5), and the Verus kio log proof (1).
 - api-diff, run with the release kind (below), TS (49), Video (1), and Instructions over its range.
 - Released wire compatibility (`just test wire-compat`), moved out of `interop.yml` into a suite of its own.
-- The release dry runs: Release FFI (Shared moq-ffi, Go, Kotlin, Swift, C++ native input), Release Py FFI, Release JS, Release Swift Lib, Release Kotlin lib, libmoq, Release C, Release Cpp, moq-relay, moq-cli, moq-gst, Docker, moq.sh, and io_uring (Nightly's `rs uring`, since `uring.yml` is gone; Dart dry runs dropped per [delete-dart](/quest/0.22.0/delete-dart.md)). moq.sh lost its `workflow_call` with `release-gate.yml` and needs it back; Release Kotlin lib's dry run is covered by Release FFI's Kotlin wrapper dry run.
+- The release dry runs: Release FFI (Shared moq-ffi, Go, Kotlin, Swift, C++ native input), Release Py FFI, Release JS, Release Swift Lib, Release Kotlin lib, libmoq, Release C, Release Cpp, moq-relay, moq-cli, moq-gst, Docker, moq.sh, and io_uring (Nightly's `rs uring`, since `uring.yml` is gone; Dart dry runs dropped per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332)). moq.sh lost its `workflow_call` with `release-gate.yml` and needs it back; Release Kotlin lib's dry run is covered by Release FFI's Kotlin wrapper dry run.
 
 Not members, and why:
 
