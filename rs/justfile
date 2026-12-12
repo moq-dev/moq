@@ -442,12 +442,12 @@ media-features *args:
 test *args:
     {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
 
-# kuic's tests again with both ends negotiating multipath at a limit of one path, so each
+# kuic's tests again with both ends negotiating multipath at a limit of four paths, so each
 # single-path test also runs the many-path route; a test that cannot keeps one path and says why.
 # sh/rs/select.sh reruns its own test build's binary this way instead, compiling nothing.
 [positional-arguments]
 kuic-many *args:
-    KIO_DENY_HOST_TIMERS=1 KUIC_TEST_MAX_PATHS=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p kuic --lib "$@"
+    KIO_DENY_HOST_TIMERS=1 KUIC_TEST_MAX_PATHS=4 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p kuic --lib "$@"
 
 # Lint explicit bench and example targets in check mode without codegen, linking, or re-checking lib unit tests.
 [positional-arguments]
@@ -509,7 +509,7 @@ verify:
     cargo verus verify --locked --manifest-path rs/kio/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
     cargo verus verify --locked --manifest-path rs/moq-net/verify-verus/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
-# Run the kuic simulation's random workloads from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
+# Run the kuic simulation's random workloads and multipath schedules from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
 quic-sim:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -519,6 +519,8 @@ quic-sim:
     # Release keeps the sweep inside nextest's hang budget; the checks stay on so it still catches what a debug run would.
     export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::sim::/)'
+    # The multipath schedules, a quarter as many, as each is a whole connection over several paths: 4,096 take one test about 27 s, near nextest's slow mark. Replay a failure with the settings echoed above, or the test's own printed ones on the test alone.
+    MOQ_QUIC_CASES=$(((MOQ_QUIC_CASES + 3) / 4)) bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::path_schedules::/)'
     # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
     # SCReAMv2's queue, throughput and reaction on sim replicas of the cellular presets, beside BBR3.

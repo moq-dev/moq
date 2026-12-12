@@ -483,12 +483,16 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    first applied to the base, so rows they add count on both sides; when they
    do not apply or do not build there, those rows show as head only and
    nothing judges them. A `*_negotiated` row counts a connection that
-   negotiated multipath (at a limit of one path, on the many-path route) and is
-   held to no merge-base bound: it is paired with the one-path row of its
-   workload at the head, the row named without `_negotiated`, and may cost
-   at most 8% more than that row (the maintainer's budget, per packet and per
-   handshake at a limit of one path). A negotiated row without that one-path
-   row is refused.
+   negotiated multipath at a limit of one path, and a `*_negotiated4` row at a
+   limit of four, both on the many-path route with one path open, and is held
+   to no merge-base bound: it is paired with the one-path row of its workload
+   at the head, the row named without the suffix, and may cost at most 8% more
+   than that row (the maintainer's budget, per packet at either limit and per
+   handshake at a limit of one path), or 35% for the handshake at a limit of
+   four, which issues a connection ID and its stateless reset token for each
+   path ID either end may open (set on
+   [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717)). A
+   negotiated row without that one-path row is refused.
    `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
    server (or client) a path limit, so a count shows multipath advertised by
    one end costing a connection that stays on the one-path route nothing;
