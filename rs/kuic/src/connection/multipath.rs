@@ -109,6 +109,22 @@ pub(crate) struct PathFrameStats {
 	pub(crate) path_cids_blocked: u64,
 }
 
+impl PathFrameStats {
+	/// Count `frame` if it is one of the five counted here, as a closed connection that
+	/// processes nothing it receives still does
+	pub(super) fn record(&mut self, frame: &frame::Frame) {
+		let count = match frame {
+			frame::Frame::PathAbandon(_) => &mut self.path_abandon,
+			frame::Frame::PathStatus(_) => &mut self.path_status,
+			frame::Frame::MaxPathId(_) => &mut self.max_path_id,
+			frame::Frame::PathsBlocked(_) => &mut self.paths_blocked,
+			frame::Frame::PathCidsBlocked { .. } => &mut self.path_cids_blocked,
+			_ => return,
+		};
+		*count += 1;
+	}
+}
+
 /// The multipath frames due, with whether any is, which every packet the data path plans asks
 ///
 /// Changed only through [`Self::update`], which keeps `due` in step, so that ask costs one load.

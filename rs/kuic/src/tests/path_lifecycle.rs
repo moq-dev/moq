@@ -11,7 +11,7 @@ use std::num::NonZeroU8;
 use super::*;
 use crate::{
 	crypto::{self, KeyPair, Keys},
-	frame::{AckFrequency, NewConnectionId, PathAbandon, PathAck, RetireConnectionId},
+	frame::{self, AckFrequency, NewConnectionId, PathAbandon, PathAck, PathStatus, RetireConnectionId},
 	path::{self, Id as PathId, Local, Reason, State, Status},
 };
 
@@ -4028,6 +4028,31 @@ fn data_left_on_a_dead_available_path_goes_again_after_a_backup_blip() {
 	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), id);
 	assert_eq!(flow.read, flow.written);
 	assert!(flow.stall < Duration::from_secs(1), "delivery stalled {:?}", flow.stall);
+}
+
+/// A closed connection counts the RFC 10069 frames it receives, as it does the rest, though it
+/// processes none
+#[test]
+fn closed_counts_the_path_frames_it_receives() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).close(now, VarInt(0), String::new());
+	let mut frames = Vec::new();
+	PathStatus {
+		path: VarInt(0),
+		sequence: VarInt(1),
+		status: Status::Backup,
+	}
+	.encode(&mut frames);
+	frame::encode_max_path_id(PathId(3), &mut frames);
+	let packet = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Data, &frames);
+	pair.client.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.client.receive_only(now, pair.server.addr);
+	let (_, rx) = pair.client_conn_mut(client_ch).path_frame_stats().unwrap();
+	assert_eq!((rx.path_status, rx.max_path_id), (1, 1));
 }
 
 /// A client whose handshake completed and whose Finished the server heard, seeded with `seed`,

@@ -3396,12 +3396,13 @@ impl<R: Route> Conn<R> {
 		// an Initial ACK, so this is where its handshake backoff ends.
 		p.pto_count = 0;
 		self.set_loss_detection_timer(now, path);
-		// Paths besides path 0 may send once the handshake is confirmed, and carry data
+		// Paths besides path 0 may send once the handshake is confirmed, and carry data, as path 0
+		// answers again: its backoff just ended
 		if space_id == SpaceId::Handshake
 			&& let Some(conn) = R::many(self)
 		{
 			conn.route.others_owe = true;
-			conn.rank_paths();
+			conn.on_path_up(now, PathId::ZERO);
 		}
 	}
 
@@ -3816,6 +3817,9 @@ impl<R: Route> Conn<R> {
 					};
 
 					self.stats.frame_rx.record(&frame);
+					if let Some(conn) = R::many(self) {
+						conn.route.frame_rx.record(&frame);
+					}
 
 					if let Frame::Close(_) = frame {
 						trace!("draining");
