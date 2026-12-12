@@ -201,7 +201,7 @@ impl fmt::Debug for SingleSessionRouter {
 impl SingleSessionRouter {
 	/// Route requests directly over `session`, without keeping it open: it still closes once
 	/// the caller's own handles drop.
-	pub fn new(session: crate::Session) -> Self {
+	pub fn new(session: &crate::Session) -> Self {
 		Self {
 			session: session.direct_view(),
 			root: Path::default(),
@@ -307,6 +307,9 @@ impl RouteWatch for ImmediateWatch {
 /// [`Router`] adapter over an [`origin::Consumer`] backed by `kixel_net::route::Node` and
 /// the origin's route table.
 ///
+/// Its routes are never [`local`](ResolvedRoute::local), so a
+/// [`local`](origin::Consumer::local) view of the origin it fronts serves none of them.
+///
 /// Lives in `moq-net` so `kixel-net` never depends on `moq-net`.
 #[derive(Clone)]
 pub struct KixelRouter {
@@ -366,7 +369,7 @@ enum KixelProgress {
 	/// Nothing reported yet, so a path nothing announces answers once synced.
 	Unanswered,
 	Answered,
-	/// The backing origin failed; that was reported once and nothing changes after it.
+	/// The backing origin closed; that was reported once and nothing changes after it.
 	Ended,
 }
 
@@ -385,9 +388,10 @@ impl RouteWatch for KixelWatch {
 			}
 			Poll::Pending => return Poll::Pending,
 		};
-		self.progress = match next {
-			Ok(_) => KixelProgress::Answered,
-			Err(_) => KixelProgress::Ended,
+		// A refusal answers once and the backing origin moves on; only its close is final.
+		self.progress = match self.following.is_closed() {
+			true => KixelProgress::Ended,
+			false => KixelProgress::Answered,
 		};
 		Poll::Ready(next.map(|source| {
 			source.map(|source| {

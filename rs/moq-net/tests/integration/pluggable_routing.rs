@@ -218,7 +218,7 @@ async fn single_session_router_succeeds_when_peer_refuses_subscribe_namespace() 
 	let pair = connect_mock(opts).await;
 
 	// Client-side origin backed purely by SingleSessionRouter (zero gossip, zero discovery).
-	let client_router = Arc::new(SingleSessionRouter::new(pair.client.clone()));
+	let client_router = Arc::new(SingleSessionRouter::new(&pair.client));
 	let client_origin = spawn_origin(origin::Config::default().with_router(client_router));
 
 	let consumer = client_origin.consume();
@@ -869,8 +869,7 @@ async fn single_session_router_refuses_carried_pin() {
 	opts.client_publish = None;
 	opts.client_discovers_all = false;
 	let pair = connect_mock(opts).await;
-	let origin =
-		spawn_origin(origin::Config::default().with_router(Arc::new(SingleSessionRouter::new(pair.client.clone()))));
+	let origin = spawn_origin(origin::Config::default().with_router(Arc::new(SingleSessionRouter::new(&pair.client))));
 	let err = kio::clock::timeout(TIMEOUT, origin.consume().request("room", Some(Identity::random())))
 		.await
 		.expect("request timeout")
@@ -962,7 +961,7 @@ async fn single_session_router_excludes_peer_by_declared_hop() {
 	opts.client_subscribe = None;
 	opts.client_discovers_all = false;
 	let pair = connect_mock(opts).await;
-	assert!(router.0.set(SingleSessionRouter::new(pair.client.clone())).is_ok());
+	assert!(router.0.set(SingleSessionRouter::new(&pair.client)).is_ok());
 
 	// The upstream asks the relay for what the relay would route straight back to it.
 	let back = pair.server.consume_broadcast("loop/x").unwrap();
@@ -1082,7 +1081,7 @@ async fn single_session_router_lets_its_session_close() {
 	opts.client_subscribe = None;
 	opts.client_discovers_all = false;
 	let pair = connect_mock(opts).await;
-	assert!(router.0.set(SingleSessionRouter::new(pair.client.clone())).is_ok());
+	assert!(router.0.set(SingleSessionRouter::new(&pair.client)).is_ok());
 
 	let support::harness::MockPair { client, server, .. } = pair;
 	drop(client);
@@ -1090,4 +1089,32 @@ async fn single_session_router_lets_its_session_close() {
 		.await
 		.expect("dropping the caller's handles closes the session");
 	drop((server, relay));
+}
+
+/// A refusal on the backing origin answers once and leaves the watch following, so a route
+/// serving the path afterwards still comes through.
+#[kio::test]
+async fn kixel_watch_survives_a_refusal() {
+	let backing = spawn_origin(origin::Config::default());
+	let identity = Identity::random();
+	let options = || origin::RouteOptions::default().with_identity(identity.clone(), 0);
+	let claim = backing.claim("kixel/demo", options()).unwrap();
+	let mut watch = KixelRouter::new(backing.consume()).resolve(RouteRequest::new(Path::from_static("kixel/demo")));
+	let (refused, ()) = futures::join!(
+		kio::clock::timeout(TIMEOUT, kio::wait(|w| watch.poll_route(w))),
+		async {
+			kio::clock::timeout(TIMEOUT, claim.requested())
+				.await
+				.expect("never asked")
+				.expect("the claim closed")
+				.reject(Error::Stream(StreamError::Unroutable));
+		}
+	);
+	assert!(refused.expect("refusal timeout").is_err());
+
+	let _route = backing.route("kixel/demo", options()).unwrap();
+	let next = kio::clock::timeout(TIMEOUT, kio::wait(|w| watch.poll_route(w)))
+		.await
+		.expect("the route after a refusal never came through");
+	assert!(matches!(next, Ok(Some(_))), "{next:?}");
 }

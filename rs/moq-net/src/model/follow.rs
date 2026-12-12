@@ -304,6 +304,11 @@ impl Following {
 		}
 	}
 
+	/// Whether the origin closed, so [`Self::poll_available`] only fails from here on.
+	pub(crate) fn is_closed(&self) -> bool {
+		self.follow.announced.is_closed()
+	}
+
 	/// Poll until every source feeding the follower has synced with nothing serving the path
 	/// and nothing in flight: the path is not served, rather than not heard of yet.
 	pub(crate) fn poll_absent(&self, waiter: &kio::Waiter) -> Poll<()> {
