@@ -74,8 +74,8 @@ pub(crate) struct StreamsState {
 	/// Writers waiting for connection-level flow control or send window space, in priority order,
 	/// and the credit granted to the ones woken
 	pub(super) admission: Admission,
-	/// Acknowledged stream data freed send window since the last [`Self::end_ack_batch`]
-	credit_freed: bool,
+	/// An acknowledgement freed send window or a stream since the last [`Self::end_ack_batch`]
+	pub(super) credit_freed: bool,
 	/// Connection-level flow control budget dictated by the peer
 	pub(super) max_data: u64,
 	/// The initial receive window
@@ -1169,18 +1169,16 @@ impl StreamsState {
 		if acked {
 			self.waits.wake(id, Wait::Acked);
 		}
-		// One ACK frame acknowledges many STREAM frames: credit passes on with each, and grants age
-		// once per ACK, in `Self::credit_event`
+		// One ACK frame acknowledges many STREAM frames: the credit they free passes on once, at
+		// `Self::end_ack_batch`
 		self.credit_freed = true;
 		if let Some(held) = held {
-			self.pass_credit();
 			return held;
 		}
 
 		if let Some(stream) = freed {
 			self.send_freed(id, stream);
 		}
-		self.pass_credit();
 		self.stream_freed(id, StreamHalf::Send);
 		if !reset {
 			self.waits.wake(id, Wait::End);
@@ -1280,15 +1278,15 @@ impl StreamsState {
 	/// Hand credit to the writers blocked on the connection window, once it has room
 	///
 	/// Called once per credit event: the peer raising `MAX_DATA`, the send window changing, or an
-	/// ACK batch freeing some of it. Each also revokes grants their writers left unpolled since
-	/// the event before; room freed piecemeal within an event passes on with [`Self::pass_credit`].
+	/// ACK batch freeing some of it. Each first revokes grants their writers left unpolled since
+	/// the event before, so a grant always outlives the next event.
 	pub(super) fn unblock(&mut self) {
 		self.admission.age();
 		self.pass_credit();
 	}
 
 	/// End a batch of acknowledgements, such as one ACK frame's: one credit event however many
-	/// STREAM frames it acknowledged, so a writer woken by the first keeps its grant until it runs
+	/// STREAM frames it acknowledged, granting what they freed at once, top-down
 	pub(crate) fn end_ack_batch(&mut self) {
 		if std::mem::take(&mut self.credit_freed) {
 			self.unblock();
@@ -1741,9 +1739,10 @@ impl StreamsState {
 	/// Drop a send stream's state, keeping how it ended until the application releases its ID
 	fn send_freed(&mut self, id: StreamId, mut stream: Box<Send>) {
 		self.pending.leave(&mut stream.slot);
-		// Its grant, and room its group's level kept as headroom, pass on
+		// Its grant, and room its group's level kept as headroom, pass on at the end of the ACK
+		// batch that freed it
 		self.admission.remove(id, &mut stream.blocked);
-		self.pass_credit();
+		self.credit_freed = true;
 		if !stream.released
 			&& let Some(end) = stream.end()
 		{
@@ -2110,6 +2109,7 @@ mod tests {
 			);
 			assert_eq!(stream.write(&mut &b"blocked"[..]), Err(send::Error::Closed));
 			server.reset_acked(id, 0);
+			server.end_ack_batch();
 			assert!(server.send.is_empty());
 			assert!(server.admission.is_empty());
 		}
@@ -2467,12 +2467,14 @@ mod tests {
 			offsets: 16..23,
 			fin: false,
 		});
+		server.end_ack_batch();
 		assert_eq!(server.write_limit(), 0, "acknowledged suffix still occupies storage");
 		server.received_ack_of(frame::StreamMeta {
 			id,
 			offsets: 0..16,
 			fin: false,
 		});
+		server.end_ack_batch();
 		assert_eq!(
 			server.write_limit(),
 			0,
@@ -2483,6 +2485,7 @@ mod tests {
 			offsets: 23..24,
 			fin: false,
 		});
+		server.end_ack_batch();
 		assert_eq!(server.write_limit(), 24);
 		send::Stream {
 			id,
@@ -3947,6 +3950,7 @@ mod tests {
 			offsets: 0..larger_send_window,
 			fin: false,
 		});
+		stream.state.end_ack_batch();
 
 		assert_eq!(writer.wakes(), 2);
 
@@ -4018,6 +4022,7 @@ mod tests {
 			offsets: 0..smaller_send_window,
 			fin: false,
 		});
+		stream.state.end_ack_batch();
 
 		assert_eq!(stream.try_write(&mut &data[..]), Poll::Pending);
 
@@ -4027,6 +4032,7 @@ mod tests {
 			offsets: smaller_send_window..initial_send_window,
 			fin: false,
 		});
+		stream.state.end_ack_batch();
 
 		// This should wake the writer
 		assert_eq!(writer.wakes(), 1);

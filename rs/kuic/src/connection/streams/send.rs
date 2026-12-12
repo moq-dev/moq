@@ -500,6 +500,7 @@ impl<'a> Stream<'a> {
 	/// The bytes of `data` queued, or `None` when nothing fits, waiting in line for credit when
 	/// something can wake the writer: `waiter`, or an earlier poll's.
 	fn write_now(&mut self, data: &mut impl Buf, waiter: &kio::Waiter) -> Result<Option<usize>, Error> {
+		debug_assert!(!self.state.credit_freed, "an ACK batch was left open");
 		if self.closed {
 			// A stop still wins over the connection's end, as it does for `finish`
 			if let Ok(Some(code)) = self.stopped() {

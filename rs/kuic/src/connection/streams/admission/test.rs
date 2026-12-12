@@ -344,6 +344,31 @@ fn one_ack_of_many_frames_keeps_priority() {
 	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), WINDOW - 4 * BASE);
 }
 
+/// A grant an ACK hands out outlives the next ACK, as the driver may handle both before the
+/// writer runs, and lapses only at the one after.
+#[test]
+fn a_grant_outlives_the_next_ack() {
+	let mut s = Session::new(Limit::SendWindow);
+	let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+	s.conn.fill(s.video, &video);
+	s.conn.fill(s.audio, &audio);
+	s.conn.fill(s.control, &control);
+	let mut frames = s.conn.send_all();
+	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), 0);
+	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), 0);
+	let rest = frames.split_off(frames.len() / 2);
+
+	s.conn.ack(frames);
+	assert_eq!((control.wakes(), audio.wakes()), (1, 0));
+	s.conn.ack(rest);
+	assert!(
+		s.conn.state.admission.holds_grant(s.control),
+		"the next ACK keeps control's grant"
+	);
+	assert_eq!(audio.wakes(), 0, "control, still short, takes that ACK's credit too");
+	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), WINDOW);
+}
+
 /// A waiting writer moves in line when its stream priority changes.
 #[test]
 fn stream_priority_moves_a_waiting_writer() {

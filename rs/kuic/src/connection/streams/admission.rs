@@ -357,10 +357,13 @@ impl Admission {
 
 	/// Contract the place table after a burst of writers came and went.
 	pub(super) fn shrink(&mut self) {
-		if let Some(line) = &mut self.line
-			&& line.places.capacity() > line.places.len().saturating_mul(4)
-		{
-			line.places.shrink_to_fit();
+		if let Some(line) = &mut self.line {
+			if line.places.capacity() > line.places.len().saturating_mul(4) {
+				line.places.shrink_to_fit();
+			}
+			if line.grants.capacity() > line.grants.len().saturating_mul(4) {
+				line.grants.shrink_to_fit();
+			}
 		}
 	}
 
