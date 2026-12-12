@@ -406,11 +406,12 @@ impl Outbox {
 		self.epochs.back_mut().expect("opened above")
 	}
 
-	/// Whether a route the peer holds, live, or one queued to it names a hop `named`.
-	fn names(&self, named: impl Fn(&Hop) -> bool) -> bool {
-		let wired = (self.wire.values()).any(|wired| !wired.ended && wired.path.iter().any(&named));
+	/// Whether a live route the peer holds or one queued to it names this node.
+	fn names(&self, node: NodeName) -> bool {
+		let named = |hop: &Hop| hop.node == node;
+		let wired = (self.wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named));
 		let queued = (self.epochs.iter().flat_map(|epoch| epoch.origins.values())).any(|origin| match &origin.route {
-			Route::Offer(offer) | Route::Reset(offer) => offer.path.iter().any(&named),
+			Route::Offer(offer) | Route::Reset(offer) => offer.path.iter().any(named),
 			Route::Same | Route::End => false,
 		});
 		wired || queued
@@ -497,7 +498,7 @@ impl Outbox {
 				}
 			}
 			Msg::Drain { node } => {
-				if self.names(|hop| hop.node == node) {
+				if self.names(node) {
 					self.open().drain.insert(node);
 				}
 			}
@@ -526,32 +527,42 @@ impl Outbox {
 	fn route(&mut self, id: NodeName, offer: Option<Offer>, held: bool) {
 		let wired = self.wire.contains_key(&id);
 		let epoch = self.open();
-		match (epoch.origins.entry(id), offer) {
-			(Entry::Vacant(entry), Some(offer)) => {
-				entry.insert(Origin::new(Route::Offer(offer), !held));
+		let mut entry = match epoch.origins.entry(id) {
+			Entry::Vacant(entry) => {
+				entry.insert(match offer {
+					Some(offer) => Origin::new(Route::Offer(offer), !held),
+					None => Origin::new(Route::End, true),
+				});
+				return;
 			}
-			(Entry::Vacant(entry), None) => {
-				let mut origin = Origin::new(Route::End, true);
-				origin.clear();
-				entry.insert(origin);
-			}
-			(Entry::Occupied(mut entry), Some(offer)) => {
-				let origin = entry.get_mut();
-				origin.route = match std::mem::take(&mut origin.route) {
+			Entry::Occupied(entry) => entry,
+		};
+		let origin = entry.get_mut();
+		let previous = std::mem::take(&mut origin.route);
+		match offer {
+			Some(offer) => {
+				origin.route = match previous {
 					Route::End | Route::Reset(_) => Route::Reset(offer),
 					Route::Same | Route::Offer(_) => Route::Offer(offer),
 				};
 			}
-			(Entry::Occupied(mut entry), None) => {
-				let origin = entry.get_mut();
-				// A route that started in this epoch and never reached the peer.
-				let started = matches!(origin.route, Route::Offer(_)) && origin.fresh && !wired;
-				match started {
-					true => _ = entry.remove(),
-					false => {
-						origin.route = Route::End;
-						origin.clear();
-					}
+			// A route that started in this epoch and never reached the peer.
+			None if matches!(previous, Route::Offer(_)) && origin.fresh && !wired => {
+				entry.remove();
+			}
+			None => {
+				origin.route = Route::End;
+				origin.clear();
+			}
+		}
+		// A queued offer can be the last route naming a draining node. Forget its
+		// notice now: a slow peer may never pop any of these short-lived routes.
+		if !epoch.drain.is_empty()
+			&& let Route::Offer(old) | Route::Reset(old) = previous
+		{
+			for hop in old.path.iter() {
+				if self.open().drain.contains(&hop.node) && !self.names(hop.node) {
+					self.open().drain.remove(&hop.node);
 				}
 			}
 		}

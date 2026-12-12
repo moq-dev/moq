@@ -146,17 +146,27 @@ fn a_dead_naming_no_route_the_peer_holds_is_never_queued() {
 #[test]
 fn a_drain_follows_the_route_that_names_it() {
 	let mut outbox = eager();
-	let path = offer(&[hop(9, 0), hop(1, 1)]);
-	route(&mut outbox, Some(path.clone()), false);
-	outbox.flushed([queued(Msg::Drain { node: hop(9, 0).node }, &[])]);
+	let shared = hop(5, 1);
+	let path = offer(&[hop(7, 0), shared, hop(1, 2)]);
+	route(&mut outbox, Some(offer(&[hop(9, 0), shared, hop(1, 2)])), false);
+	outbox.flushed([queued(
+		Msg::Route {
+			origin: FAR,
+			offer: Some(path.clone()),
+		},
+		&[false],
+	)]);
+	outbox.flushed([queued(Msg::Drain { node: shared.node }, &[])]);
+	// Losing one route through the draining relay leaves the notice for the other.
+	route(&mut outbox, None, true);
 	assert_eq!(
 		sent(&mut outbox),
 		[
 			Msg::Route {
-				origin: ORIGIN,
+				origin: FAR,
 				offer: Some(path)
 			},
-			Msg::Drain { node: hop(9, 0).node },
+			Msg::Drain { node: shared.node },
 		]
 	);
 }

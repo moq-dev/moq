@@ -1191,6 +1191,47 @@ fn unread_scoped_churn_stays_bounded_and_converges() {
 	assert_eq!(shown(mirror.router.shown()), shown(state.router.shown()));
 }
 
+fn pump((near, away): &(Stream, Stream)) {
+	loop {
+		let mut moved = false;
+		while let Some(msg) = away.try_wire() {
+			near.recv(msg).unwrap();
+			moved = true;
+		}
+		near.flush();
+		while let Some(msg) = near.try_wire() {
+			away.recv(msg).unwrap();
+			moved = true;
+		}
+		away.flush();
+		if !moved {
+			break;
+		}
+	}
+}
+
+/// Each relay goes away before its first route reaches the slow neighbour.
+#[test]
+fn unread_routing_departed_relays_leave_no_notices() {
+	let (node, clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	mirror.read_all();
+	for relay in 3..(3 + 3 * RAW as u64) {
+		let far = Node::new(id(relay), true, clock.clone());
+		far.own_batch([(Filing::default(), cast("feed"), live(relay))]);
+		let near = node.connect(relay, port(Role::Routing(far.me()))).unwrap();
+		let away = far.connect(relay, port(Role::Routing(node.me()))).unwrap();
+		let session = (near, away);
+		pump(&session);
+		session.0.goaway();
+		pump(&session);
+		drop(session);
+	}
+	let pending = mirror.stream.pending();
+	assert!(pending <= RAW, "{pending} pending with no live relays");
+	mirror.read_all();
+}
+
 /// A routing neighbour that stops reading while a neighbour behind this node reconnects
 /// and churns its claims is left a bounded delta: no closed session or draining node it
 /// never held a route through, and once it reads, it takes every message and ends with
@@ -1208,24 +1249,6 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 		let near = node.connect(tag, port(Role::Routing(id(3)))).unwrap();
 		let away = far.connect(tag, port(Role::Routing(id(1)))).unwrap();
 		(near, away)
-	};
-	let pump = |(near, away): &(Stream, Stream)| {
-		loop {
-			let mut moved = false;
-			while let Some(msg) = away.try_wire() {
-				near.recv(msg).unwrap();
-				moved = true;
-			}
-			near.flush();
-			while let Some(msg) = near.try_wire() {
-				away.recv(msg).unwrap();
-				moved = true;
-			}
-			away.flush();
-			if !moved {
-				break;
-			}
-		}
 	};
 
 	// Each copy the neighbour holds of the far node's claims matches them.
