@@ -406,3 +406,136 @@ fn benchmark_relay_event_work() {
 		}
 	}
 }
+
+/// The same watch lifecycle with different fanout. Two clients share an edge
+/// before the rest spread around the ring. Start with routes established by a
+/// sibling prefix, so the first idle publication measures incremental traffic.
+/// Check the clients' views, leaving the amount of relay gossip a measurement.
+fn discovery(relays: usize, claims: usize, viewers: usize, report: bool) {
+	let publisher = relays;
+	let client = |i| publisher + 1 + i;
+	let edge = |i: usize| 1 + i.saturating_sub(1) % (relays - 1);
+	let mut sim = RelaySim::new(relays + 1 + viewers, relay::debounce(HOP));
+	if report {
+		sim.unchecked();
+	}
+	for relay in 0..relays {
+		sim.link(relay, (relay + 1) % relays, 1, Tie::Peer);
+	}
+	sim.client(publisher);
+	sim.publish(publisher, 1);
+	sim.link(publisher, 0, 1, Tie::Peer);
+	for i in 0..viewers {
+		sim.client(client(i));
+		sim.link(client(i), edge(i), 1, Tie::Peer);
+	}
+	sim.claim(publisher, "pid2/live", true);
+	quiesce(&mut sim);
+	sim.mesh = Stats::default();
+
+	let mut watching = 0..0;
+	let mut visible = BTreeSet::new();
+	let mut phase = |name: &str, sim: &mut RelaySim, watch: std::ops::Range<usize>| {
+		for i in watch.clone().filter(|i| !watching.contains(i)) {
+			sim.ask(client(i), edge(i), "pid");
+		}
+		for i in watching.clone().filter(|i| !watch.contains(i)) {
+			sim.edit(
+				client(i),
+				edge(i),
+				relay::Edit {
+					remove: vec![p("pid")],
+					add: Vec::new(),
+				},
+			);
+			// Removing a prefix drops its snapshot locally, without ENDs.
+			visible.retain(|(to, _, _)| *to != client(i));
+		}
+		watching = watch.clone();
+		quiesce(sim);
+		let mut delivered = 0;
+		for told in sim.told.drain(..).filter(|t| t.to > publisher) {
+			let key = (told.to, told.claim, told.id);
+			assert!(watch.contains(&(told.to - client(0))), "{name}: unrequested {key:?}");
+			assert_eq!(key.1.parts().next(), Some("pid"), "{name}: sibling {key:?}");
+			match told.change {
+				relay::Change::Live(claim) => {
+					assert!(!claim.unavailable, "{name}: {key:?}");
+					visible.insert(key);
+				}
+				relay::Change::Ended => assert!(visible.remove(&key), "{name}: unknown {key:?}"),
+				relay::Change::Lost => panic!("{name}: lost {key:?} with every session open"),
+			}
+			delivered += 1;
+		}
+		let mut expected = BTreeSet::new();
+		for i in watch.clone() {
+			for (path, id) in sim.claims(publisher).keys() {
+				if path.parts().next() == Some("pid") {
+					expected.insert((client(i), path.clone(), *id));
+				}
+			}
+		}
+		assert_eq!(visible, expected, "{name}");
+		let traffic = std::mem::take(&mut sim.mesh);
+		if report {
+			let idle_items: usize = (1..relays)
+				.filter(|node| !watch.clone().any(|i| edge(i) == *node))
+				.map(|node| {
+					sim.router(node)
+						.unwrap()
+						.shown()
+						.keys()
+						.filter(|(_, path)| path.parts().next() == Some("pid"))
+						.count()
+				})
+				.sum();
+			println!(
+				"{relays},{claims},{viewers},{name},{},{},{},{},{},{delivered},{idle_items}",
+				watch.len(),
+				traffic.interest_msgs,
+				traffic.route_msgs,
+				traffic.claim_msgs,
+				traffic.claim_items
+			);
+		}
+	};
+
+	for i in 0..claims {
+		sim.claim(publisher, &format!("pid/{i}"), true);
+	}
+	phase("idle", &mut sim, 0..0);
+	phase("snapshot", &mut sim, 0..viewers);
+	sim.claim(publisher, "pid2/live", false);
+	phase("sibling", &mut sim, 0..viewers);
+	sim.claim(publisher, "pid/0", false);
+	phase("withdraw", &mut sim, 0..viewers);
+	phase("leave_one", &mut sim, 1..viewers);
+	sim.claim(publisher, "pid/new", true);
+	phase("live", &mut sim, 1..viewers);
+	phase("leave_all", &mut sim, 0..0);
+	sim.claim(publisher, "pid/new", false);
+	sim.claim(publisher, "pid/late", true);
+	phase("idle_again", &mut sim, 0..0);
+	phase("rewatch", &mut sim, 0..1);
+}
+
+#[test]
+fn prefix_watch_tracks_only_current_demand() {
+	discovery(5, 3, 4, false);
+}
+
+#[test]
+#[ignore = "a benchmark; run nightly by just test route-bench"]
+fn benchmark_prefix_discovery() {
+	println!(
+		"relays,claims,viewers,phase,watching,mesh_interest,mesh_routes,mesh_batches,mesh_items,viewer_items,idle_items"
+	);
+	for relays in [4, 8, 16] {
+		for claims in [1, 8, 32] {
+			for viewers in [1, 2, relays] {
+				discovery(relays, claims, viewers, true);
+			}
+		}
+	}
+}

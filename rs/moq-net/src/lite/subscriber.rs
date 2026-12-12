@@ -1326,40 +1326,40 @@ impl SubscriberDriver {
 
 	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		loop {
-			while let Poll::Ready(change) = self.discovery.poll(waiter) {
-				match (change, &mut self.routes) {
-					(crate::discovery::Change::Open(prefix, snapshot), Some((tasks, key))) => {
-						if let Some(mut routes) = tasks.remove(*key) {
-							routes.want(prefix, snapshot);
-							*key = tasks.insert(routes);
-						}
-					}
-					(crate::discovery::Change::Close(prefix), Some((tasks, key))) => {
-						if let Some(mut routes) = tasks.remove(*key) {
-							routes.unwant(&prefix);
-							*key = tasks.insert(routes);
-						}
-					}
-					(crate::discovery::Change::Open(prefix, snapshot), None) => {
-						let machine = AnnouncePrefix::new(self.subscriber.clone(), prefix.clone(), snapshot);
-						self.prefixes.insert(prefix, self.announces.insert(machine));
-					}
-					// Dropping the machine resets its stream, which the peer reads as the
-					// request ending, and retracts every route it reported.
-					(crate::discovery::Change::Close(prefix), None) => {
-						if let Some(key) = self.prefixes.remove(&prefix) {
-							self.announces.remove(key);
-						}
-					}
+			let mut changes = std::iter::from_fn(|| match self.discovery.poll(waiter) {
+				Poll::Ready(change) => Some(change),
+				Poll::Pending => None,
+			});
+			if let Some((tasks, key)) = &mut self.routes {
+				// An edit occupies the stream until its answer. Fold everything
+				// already ready into it so siblings need no extra round trip.
+				if let Some(first) = changes.next()
+					&& let Some(mut routes) = tasks.remove(*key)
+				{
+					routes.update(std::iter::once(first).chain(changes));
+					*key = tasks.insert(routes);
 				}
-			}
-			if let Some((tasks, _)) = &mut self.routes {
 				let mut failed = None;
 				let _ = tasks.poll_each(waiter, |_, err| {
 					failed.get_or_insert(err);
 				});
 				if let Some(err) = failed {
 					return Poll::Ready(Err(err));
+				}
+			} else {
+				for change in changes {
+					match change {
+						crate::discovery::Change::Open(prefix, snapshot) => {
+							let machine = AnnouncePrefix::new(self.subscriber.clone(), prefix.clone(), snapshot);
+							self.prefixes.insert(prefix, self.announces.insert(machine));
+						}
+						// Dropping the machine resets its stream and retracts its routes.
+						crate::discovery::Change::Close(prefix) => {
+							if let Some(key) = self.prefixes.remove(&prefix) {
+								self.announces.remove(key);
+							}
+						}
+					}
 				}
 			}
 			let mut ended = Vec::new();
