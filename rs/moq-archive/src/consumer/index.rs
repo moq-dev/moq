@@ -23,8 +23,6 @@ pub(super) type Listing = (Start, Path);
 pub(super) struct Listed {
 	/// The objects new since the cursor, oldest first.
 	pub objects: Vec<Listing>,
-	/// The skip-only records found in the listing, oldest first.
-	pub skips: Vec<(u64, Path)>,
 	/// The track's `end`, when asked for.
 	pub end: Option<End>,
 }
@@ -40,8 +38,6 @@ pub(super) struct Index {
 	pub timescale: Option<Timescale>,
 	/// Each object's key. A group's sequence is its start, so these sort by time too.
 	objects: BTreeMap<Start, Path>,
-	/// Each skip-only record's key, in monotonic sequence order.
-	skips: BTreeMap<u64, Path>,
 	/// `.info`, which a listing of the whole directory starts after.
 	origin: Path,
 	/// The newest key the live feed took, which the next listing starts after.
@@ -49,8 +45,6 @@ pub(super) struct Index {
 	/// The newest start ever indexed. Only objects after it are added, so one dropped up to it,
 	/// because the store pruned it or a read found it gone, never comes back from a stale listing.
 	known: Option<Start>,
-	/// The newest skip-only sequence ever indexed.
-	known_skip: Option<u64>,
 	/// How many objects the last whole listing left, and how many listings added since.
 	listed: usize,
 	added: usize,
@@ -63,11 +57,9 @@ impl Index {
 			dir,
 			timescale: info.timescale,
 			objects: BTreeMap::new(),
-			skips: BTreeMap::new(),
 			cursor: origin.clone(),
 			origin,
 			known: None,
-			known_skip: None,
 			listed: 0,
 			added: 0,
 		})
@@ -77,12 +69,6 @@ impl Index {
 	#[cfg(test)]
 	pub fn len(&self) -> usize {
 		self.objects.len()
-	}
-
-	/// The indexed skip-only records, in sequence order.
-	#[cfg(test)]
-	pub fn skips(&self) -> Vec<(u64, Path)> {
-		self.skips.iter().map(|(&seq, path)| (seq, path.clone())).collect()
 	}
 
 	pub fn timed(&self) -> bool {
@@ -98,22 +84,6 @@ impl Index {
 				self.added += 1;
 			}
 		}
-	}
-
-	/// Reconcile the indexed skip-only records against a listing that started below `skip-*`,
-	/// returning the records newly indexed.
-	fn reconcile_skips(&mut self, through: Option<u64>, found: &[(u64, Path)]) -> Vec<(u64, Path)> {
-		self.skips
-			.retain(|seq, _| Some(*seq) > through || found.binary_search_by_key(seq, |(s, _)| *s).is_ok());
-		let mut added = Vec::new();
-		for (seq, path) in found {
-			if Some(*seq) > self.known_skip {
-				self.skips.insert(*seq, path.clone());
-				self.known_skip = Some(*seq);
-				added.push((*seq, path.clone()));
-			}
-		}
-		added
 	}
 
 	/// The newest start ever indexed, when the next refresh should list the whole directory,
@@ -199,14 +169,14 @@ impl Index {
 /// `end` is set. When the index is due, the listing covers the whole directory, dropping what
 /// the store pruned.
 pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end: bool) -> Result<Listed> {
-	let (dir, from, cursor, through, through_skip) = {
+	let (dir, from, cursor, through) = {
 		let index = index.lock().unwrap();
 		let through = index.due();
 		let from = match through {
 			Some(_) => index.origin.clone(),
 			None => index.cursor.clone(),
 		};
-		(index.dir.clone(), from, index.cursor.clone(), through, index.known_skip)
+		(index.dir.clone(), from, index.cursor.clone(), through)
 	};
 	let mut listed = list(store, &dir, &from, end).await?;
 	let mut index = index.lock().unwrap();
@@ -215,9 +185,6 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 		listed.objects.retain(|(_, path)| *path > cursor);
 	}
 	index.add(&listed.objects);
-	// Both `origin` (`.info`) and any media object `cursor` sort before `skip-*`, so every
-	// listing sees the full set of current skip-only records.
-	listed.skips = index.reconcile_skips(through_skip, &listed.skips);
 	if let Some((_, path)) = listed.objects.last() {
 		index.cursor = path.clone();
 	}
@@ -244,7 +211,7 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 /// Retention prunes the oldest objects first, so the failed one is usually the oldest indexed,
 /// whose confirming listing covers the whole directory and reconciles it too.
 pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, failed: Start) -> Result<bool> {
-	let (dir, offset, path, origin, through, through_skip) = {
+	let (dir, offset, path, origin, through) = {
 		let index = index.lock().unwrap();
 		let Some(path) = index.objects.get(&failed) else {
 			return Ok(true);
@@ -259,7 +226,6 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 			path.clone(),
 			index.origin.clone(),
 			index.known,
-			index.known_skip,
 		)
 	};
 	// Object stores promise no listing order, so only the listing's end shows it gone.
@@ -272,35 +238,26 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 		metas.push(meta);
 	}
 
-	let (listed, through, through_skip) = match offset == origin {
-		true => {
-			let parsed = parse(&dir, metas)?;
-			(Ok((parsed.objects, parsed.skips)), through, through_skip)
-		}
+	let (listed, through) = match offset == origin {
+		true => (Ok(parse(&dir, metas)?.0), through),
 		false => {
-			let (through, through_skip) = {
+			let through = {
 				let mut index = index.lock().unwrap();
 				if index.objects.remove(&failed).is_none() {
 					return Ok(true);
 				}
-				(index.known, index.known_skip)
+				index.known
 			};
 			(
-				list(store, &dir, &origin, false)
-					.await
-					.map(|listed| (listed.objects, listed.skips)),
+				list(store, &dir, &origin, false).await.map(|listed| listed.objects),
 				through,
-				through_skip,
 			)
 		}
 	};
 	let mut index = index.lock().unwrap();
 	index.objects.remove(&failed);
 	match listed {
-		Ok((objects, skips)) => {
-			index.reconcile(through, &objects);
-			index.reconcile_skips(through_skip, &skips);
-		}
+		Ok(objects) => index.reconcile(through, &objects),
 		// It is gone either way; the next read that finds another gone lists again.
 		Err(err) => tracing::warn!(%dir, %err, "archived track is unavailable to list"),
 	}
@@ -308,18 +265,14 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 }
 
 /// List a track's directory after `cursor`, refusing anything the layout does not name, and
-/// read its `end` when `end` is set. `.info` sorts before every object key and `end` and `skip-*`
-/// sort after, so listing after `.info` lists everything else. Object stores promise no listing
-/// order, so it is sorted here.
+/// read its `end` when `end` is set. `.info` sorts before every object key and `end` sorts after,
+/// so listing after `.info` lists everything else. Object stores promise no listing order, so it
+/// is sorted here.
 pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, end: bool) -> Result<Listed> {
 	let metas: Vec<_> = store.list_with_offset(Some(dir), cursor).try_collect().await?;
-	let parsed = parse(dir, metas)?;
-	let mut listed = Listed {
-		objects: parsed.objects,
-		skips: parsed.skips,
-		end: None,
-	};
-	if end && let Some(path) = parsed.end {
+	let (objects, end_path) = parse(dir, metas)?;
+	let mut listed = Listed { objects, end: None };
+	if end && let Some(path) = end_path {
 		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
 		// one stopped without finishing.
 		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
@@ -327,17 +280,10 @@ pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, e
 	Ok(listed)
 }
 
-struct Parsed {
-	objects: Vec<Listing>,
-	skips: Vec<(u64, Path)>,
-	end: Option<Path>,
-}
-
-/// Sort a listing of a track's directory into its objects, oldest first, its skip-only records,
-/// oldest first, and its `end` key, refusing anything the layout does not name.
-fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<Parsed> {
+/// Sort a listing of a track's directory into its objects, oldest first, and its `end` key,
+/// refusing anything the layout does not name.
+fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Option<Path>)> {
 	let mut objects = Vec::new();
-	let mut skips = Vec::new();
 	let mut end = None;
 	for meta in metas {
 		// A listing is recursive; anything deeper than the track's own entries is foreign.
@@ -352,12 +298,10 @@ fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<Parsed> {
 			Name::Info => {}
 			Name::End => end = Some(meta.location),
 			Name::Object(start) => objects.push(((start.group, start.frame), meta.location)),
-			Name::Skip(seq) => skips.push((seq, meta.location)),
 		}
 	}
 	objects.sort();
-	skips.sort();
-	Ok(Parsed { objects, skips, end })
+	Ok((objects, end))
 }
 
 /// A track's `.info`.

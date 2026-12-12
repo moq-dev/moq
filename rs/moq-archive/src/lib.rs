@@ -24,11 +24,13 @@
 //!   archive's replay ends it cleanly just past its newest stored group. A later run that
 //!   continues the track deletes it first. It sorts after every object key, and DVR pruning never
 //!   deletes it.
-//! - `<track>/skip-<seq>`: a write-once skip-only record, keyed by a 19-digit zero-padded sequence
-//!   number that sorts after `end`. A v3 writer flushes one per flush interval (or at track end)
-//!   when upstream skip ranges cannot ride inline on a media object: trailing skips with no
-//!   following group yet, late skips whose neighboring media objects already flushed, and skips
-//!   below a resumed continuation object.
+//! - `.skips/<track>/<seq>`: a write-once skip-only record, keyed by a 19-digit zero-padded
+//!   sequence number in a sibling directory beside the tracks (since `<track>` percent-encodes
+//!   `.` to `%2E`, `.skips` never collides with any track name, and `<track>/` stays media-only
+//!   so live refreshes list only new media objects). A v3 writer flushes one per flush interval
+//!   (or at track end) when upstream skip ranges cannot ride inline on a media object: trailing
+//!   skips with no following group yet, late skips whose neighboring media objects already
+//!   flushed, and skips below a resumed continuation object.
 //! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
 //!   track's `end`; without it the archive is still growing, or its producer stopped early.
 //!
@@ -88,7 +90,7 @@
 //! Track `.info` version 2 is independent of the binary object version. JSON readers ignore
 //! unknown members, so writers can add members that readers can safely skip.
 //! Additions to the binary layout take a new per-object version. Readers decode versions `2..=3`
-//! (and `skip-<seq>` records at version 3) and reject versions outside that range with
+//! (and `.skips/<track>/<seq>` records at version 3) and reject versions outside that range with
 //! [`Error::Version`]. Producers default to [`VERSION`] (`2`) until readers supporting version 3
 //! have deployed.
 //!

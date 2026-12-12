@@ -178,7 +178,7 @@ impl<S: ObjectStore> Producer<S> {
 	/// future stops recording without markers, so the archive reads as still growing.
 	pub async fn run(self) -> Result<()> {
 		let shared = self.shared;
-		let Some(mut stored) = resume::load(&shared.store).await? else {
+		let Some(mut stored) = resume::load(&shared.store, shared.config.dvr.is_some()).await? else {
 			return Ok(());
 		};
 

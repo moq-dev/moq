@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::TryStreamExt;
 use kio::clock::{sleep, timeout};
 use moq_net::track::{Order, Position, Subscription};
 use moq_net::{Timescale, Timestamp, broadcast, track};
@@ -42,16 +43,16 @@ impl Archive {
 		};
 		let name = object.start().unwrap().name().unwrap();
 		let path = crate::path::push(&self.dir(track), &name).unwrap();
-		let bytes = object.encode(timed).unwrap();
+		let bytes = object.encode(2, timed).unwrap();
 		self.store.inner().put(&path, bytes.into()).await.unwrap();
 	}
 
-	/// Store one skip-only record under `skip-<seq>`.
+	/// Store one skip-only record under `.skips/<track>/<19-digit-seq>`.
 	async fn skip_record(&self, track: &str, seq: u64, skips: Vec<std::ops::Range<u64>>) {
 		let record = SkipRecord { skips };
-		let name = layout::skip_name(seq).unwrap();
-		let path = crate::path::push(&self.dir(track), &name).unwrap();
-		let bytes = record.encode().unwrap();
+		let dir = layout::track_skips_dir(self.store.prefix(), track).unwrap();
+		let path = crate::path::push(&dir, &layout::skip_name(seq).unwrap()).unwrap();
+		let bytes = record.encode(3).unwrap();
 		self.store.inner().put(&path, bytes.into()).await.unwrap();
 	}
 
@@ -1569,11 +1570,11 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 	assert!(retained.iter().all(|count| *count <= 5), "{retained:?}");
 }
 
-/// A consumer decodes v3 media objects and skip-only records end-to-end, keeps skip-only records
-/// out of media lookups, discovers new skip records on refresh, drops pruned ones, and rejects
-/// unsupported skip-record versions.
+/// A consumer decodes v3 media objects, ignores sibling `.skips/` during broadcast discovery,
+/// keeps `<track>/` media-only so live refreshes do not re-list skip records, and refuses a
+/// foreign `skip-*` key inside `<track>/`.
 #[tokio::test(start_paused = true)]
-async fn consumer_serves_v3_objects_and_indexes_skip_records() {
+async fn consumer_serves_v3_objects_and_keeps_media_listing_skip_free() {
 	let store = Store::new(Mock::memory(), "rec");
 	let source = broadcast::Info::new().produce();
 	let mut video = source
@@ -1615,49 +1616,45 @@ async fn consumer_serves_v3_objects_and_indexes_skip_records() {
 	let broadcast = broadcast::Info::new().produce();
 	let (indexes, _run) = open(&store, &broadcast, Config::default().with_cache(0)).await;
 	assert_eq!(indexes["video"].lock().unwrap().len(), 2);
-	assert_eq!(indexes["video"].lock().unwrap().skips().len(), 1);
 	assert_eq!(
 		read_range(&broadcast, "video", moq_net::track::Range::ALL).await,
 		[1000, 2000]
 	);
 
-	// Live discovery and pruning reconciliation of skip-only records on a growing archive.
+	// Skip-only records live under `.skips/<track>/`, so incremental media listing returns zero
+	// keys even when many skip records exist.
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![timed(0, 0..1)]).await;
-	archive.skip_record("video", 0, std::iter::once(1..5).collect()).await;
+	for seq in 0..20 {
+		archive
+			.skip_record("video", seq, std::iter::once(seq + 1..seq + 2).collect())
+			.await;
+	}
 	let broadcast = broadcast::Info::new().produce();
 	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
 	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
-	assert_eq!(indexes["video"].lock().unwrap().skips().len(), 1);
-
-	// Add a second skip-only record and prune the first; refresh reconciles both.
-	archive.skip_record("video", 1, std::iter::once(5..10).collect()).await;
-	let first_skip = crate::path::push(&archive.dir("video"), &layout::skip_name(0).unwrap()).unwrap();
-	archive.store.inner().delete(&first_skip).await.unwrap();
-	sleep(REFRESH + Duration::from_millis(10)).await;
-	assert_eq!(
-		indexes["video"]
-			.lock()
-			.unwrap()
-			.skips()
-			.into_iter()
-			.map(|(seq, _)| seq)
-			.collect::<Vec<_>>(),
-		vec![1]
-	);
-	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
-	let indexed = indexes["video"].lock().unwrap().skips();
-	let raw = archive
+	let dir = archive.dir("video");
+	let newest = indexes["video"].lock().unwrap().newest().unwrap().1;
+	let listed_after_media: Vec<_> = archive
 		.store
 		.inner()
-		.get(&indexed[0].1)
-		.await
-		.unwrap()
-		.bytes()
+		.list_with_offset(Some(&dir), &newest)
+		.try_collect()
 		.await
 		.unwrap();
-	assert_eq!(SkipRecord::decode(raw).unwrap().skips, vec![5..10]);
+	assert!(listed_after_media.is_empty());
+
+	// A foreign `skip-*` key inside `<track>/` is rejected rather than mixed with media.
+	let bogus = Archive::new();
+	bogus.track("video", 0, true).await;
+	bogus.raw("video/skip-0000000000000000000", b"\x03\x01\x00\x00").await;
+	let broadcast = broadcast::Info::new().produce();
+	let err = Consumer::open(bogus.store, broadcast, Config::default())
+		.await
+		.err()
+		.unwrap();
+	assert!(matches!(err, Error::Path(_)), "{err:?}");
 }
 
 /// A completed track that only recorded skips and no media objects opens and finishes cleanly.
@@ -1672,7 +1669,6 @@ async fn consumer_opens_skip_only_track_without_media() {
 	let broadcast = broadcast::Info::new().produce();
 	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
 	assert_eq!(indexes["empty"].lock().unwrap().len(), 0);
-	assert_eq!(indexes["empty"].lock().unwrap().skips().len(), 1);
 	assert_eq!(
 		read_range(&broadcast, "empty", moq_net::track::Range::ALL).await,
 		Vec::<u64>::new()

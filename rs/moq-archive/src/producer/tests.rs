@@ -103,7 +103,7 @@ async fn objects(store: &Store<Mock>, track: &str, timed: bool) -> BTreeMap<Stri
 		let Some(name) = key.strip_prefix(&dir) else {
 			continue;
 		};
-		if name == layout::TRACK_INFO || name == layout::TRACK_END || name.starts_with(layout::SKIP_PREFIX) {
+		if name == layout::TRACK_INFO || name == layout::TRACK_END {
 			continue;
 		}
 		let object = Object::decode(get(store, &key).await.unwrap(), timed).unwrap();
@@ -112,17 +112,14 @@ async fn objects(store: &Store<Mock>, track: &str, timed: bool) -> BTreeMap<Stri
 	objects
 }
 
-/// A track's skip-only records by key name, in key order.
+/// A track's skip-only records under `.skips/<track>/` by key name, in key order.
 async fn skip_records(store: &Store<Mock>, track: &str) -> BTreeMap<String, SkipRecord> {
-	let dir = format!("{}/", crate::path::encode_track(track).unwrap());
+	let dir = format!("{}/{}/", layout::SKIPS_DIR, crate::path::encode_track(track).unwrap());
 	let mut records = BTreeMap::new();
 	for key in keys(store).await {
 		let Some(name) = key.strip_prefix(&dir) else {
 			continue;
 		};
-		if !name.starts_with(layout::SKIP_PREFIX) {
-			continue;
-		}
 		let record = SkipRecord::decode(get(store, &key).await.unwrap()).unwrap();
 		records.insert(name.to_string(), record);
 	}
@@ -1439,10 +1436,10 @@ async fn v3_restart_continues_skip_sequence_without_conflict() {
 	assert_eq!(records[&layout::skip_name(1).unwrap()].skips, vec![1..20]);
 }
 
-/// DVR keeps the newest media object and newest trailing skip-only record while idle, then prunes
-/// superseded skip-only records (both trailing and late) after `window + grace`.
+/// DVR ties each skip-only record's retention to the media timeline it covers rather than
+/// superseding it at write time or on unrelated media closes.
 #[tokio::test(start_paused = true)]
-async fn v3_dvr_prunes_old_skip_records_without_superseding_media() {
+async fn v3_dvr_ties_skip_retention_to_media_timeline() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
@@ -1456,40 +1453,166 @@ async fn v3_dvr_prunes_old_skip_records_without_superseding_media() {
 	let task = spawn(&store, &broadcast, cfg);
 	subscribed(&video).await;
 
+	// Flush M0 at group 0.
 	req_group(&req, &[(0, "a")]);
 	settle().await;
 	sleep(SECOND).await;
-	req.skip_groups(1..50);
+	assert_eq!(objects(&store, "video", true).await.len(), 1);
+
+	// Trailing skip 500..900 (high = 899) flushes as skip record 0.
+	req.skip_groups(500..900);
+	settle().await;
+	sleep(SECOND).await;
+	assert_eq!(
+		skip_records(&store, "video").await.keys().cloned().collect::<Vec<_>>(),
+		[layout::skip_name(0).unwrap()]
+	);
+
+	// Media M1 (group 100) closes (superseding M0 at last=0) and does NOT pass high=899.
+	// Skip record 0 must stay retained even well past window + grace.
+	req.drop_groups(1..100).unwrap();
+	req_group(&req, &[(100, "b")]);
+	settle().await;
+	sleep(SECOND).await;
+	sleep(5 * SECOND).await;
+	assert_eq!(
+		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
+		[key(100, 0)]
+	);
+	assert_eq!(
+		skip_records(&store, "video").await.keys().cloned().collect::<Vec<_>>(),
+		[layout::skip_name(0).unwrap()]
+	);
+
+	// Media M2 (group 1500) closes (superseding M1 at last=100); M2 is now `newest`, covering the
+	// hole 500..900 right before M2, so skip record 0 is STILL not superseded!
+	req.drop_groups(101..500).unwrap();
+	req.drop_groups(900..1500).unwrap();
+	req_group(&req, &[(1500, "c")]);
 	settle().await;
 	sleep(SECOND).await;
 
-	// Idle well past window + grace: both newest media object and newest trailing skip stay.
+	// A late skip 200..400 (high = 399) arrives while M2 (last=1500) is `newest` and flushes as
+	// skip record 1. Neither record 0 nor record 1 is superseded while M2 stays `newest`!
+	req.skip_groups(200..400);
+	settle().await;
+	sleep(SECOND).await;
 	sleep(5 * SECOND).await;
-	assert_eq!(objects(&store, "video", true).await.len(), 1);
-	assert_eq!(skip_records(&store, "video").await.len(), 1);
+	assert_eq!(
+		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
+		[key(1500, 0)]
+	);
+	assert_eq!(
+		skip_records(&store, "video").await.keys().cloned().collect::<Vec<_>>(),
+		[layout::skip_name(0).unwrap(), layout::skip_name(1).unwrap()]
+	);
 
-	// A newer media object supersedes both the old media object and the old trailing skip.
-	req.drop_groups(50..1000).unwrap();
+	// Media M3 (group 3000) closes, superseding M2 (last = 1500 > 899 and > 399).
+	// After window + grace, M2 and skip record 0 are pruned, while skip record 1 stays as the
+	// highest-sequence high-water mark so `next_skip` cannot wrap.
+	req.drop_groups(1501..3000).unwrap();
+	req_group(&req, &[(3000, "d")]);
+	settle().await;
+	sleep(SECOND).await;
+	sleep(4 * SECOND).await;
+	assert_eq!(
+		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
+		[key(3000, 0)]
+	);
+	assert_eq!(
+		skip_records(&store, "video").await.keys().cloned().collect::<Vec<_>>(),
+		[layout::skip_name(1).unwrap()]
+	);
+
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+}
+
+/// DVR retains the highest-sequence skip-only record after pruning older ones, so restarting the
+/// producer continues `next_skip` monotonically and never reuses sequence 0.
+#[tokio::test(start_paused = true)]
+async fn v3_dvr_retains_highest_skip_sequence_across_pruning_and_restart() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let dvr = Dvr::new(2 * SECOND, SECOND);
+	let cfg = config()
+		.with_duration(SECOND)
+		.with_flush(SECOND)
+		.with_dvr(dvr)
+		.with_version(3);
+	let task = spawn(&store, &broadcast, cfg.clone());
+	subscribed(&video).await;
+
+	// Produce three skip-only records (0, 1, 2), each followed by media that later supersedes it.
+	req_group(&req, &[(0, "a")]);
+	settle().await;
+	sleep(SECOND).await;
+	req.skip_groups(1..10);
+	settle().await;
+	sleep(SECOND).await;
+
+	req.drop_groups(10..1000).unwrap();
 	req_group(&req, &[(1000, "b")]);
 	settle().await;
 	sleep(SECOND).await;
-	sleep(3 * SECOND).await;
-	assert_eq!(
-		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
-		[key(1000, 0)]
-	);
-	assert!(skip_records(&store, "video").await.is_empty());
-
-	// A late skip below the newest media object is pruned after window + grace without touching media.
-	req.skip_groups(100..200);
+	req.skip_groups(1001..1010);
 	settle().await;
 	sleep(SECOND).await;
-	assert_eq!(skip_records(&store, "video").await.len(), 1);
-	sleep(3 * SECOND).await;
-	assert!(skip_records(&store, "video").await.is_empty());
+
+	req.drop_groups(1010..2000).unwrap();
+	req_group(&req, &[(2000, "c")]);
+	settle().await;
+	sleep(SECOND).await;
+	req.skip_groups(2001..2010);
+	settle().await;
+	sleep(SECOND).await;
+
+	// Media at 3000 and 4000 supersede all earlier media including the object past 2010.
+	req.drop_groups(2010..3000).unwrap();
+	req_group(&req, &[(3000, "d")]);
+	settle().await;
+	sleep(SECOND).await;
+	req.drop_groups(3001..4000).unwrap();
+	req_group(&req, &[(4000, "e")]);
+	settle().await;
+	sleep(SECOND).await;
+
+	// Wait past DVR window + grace: skip records 0 and 1 are pruned, while record 2 stays as the
+	// sequence high-water mark.
+	sleep(5 * SECOND).await;
 	assert_eq!(
-		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
-		[key(1000, 0)]
+		skip_records(&store, "video").await.keys().cloned().collect::<Vec<_>>(),
+		[layout::skip_name(2).unwrap()]
+	);
+
+	// Restart the producer on the same prefix.
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+
+	let task = spawn(&store, &broadcast, cfg);
+	settle().await;
+	req.skip_groups(4001..4050);
+	settle().await;
+	sleep(SECOND).await;
+
+	// New skip record takes sequence 3 (never wrapping to 0), and once newer media supersedes the
+	// resumed `newest` (4000), old record 2 is pruned after the DVR window while record 3 stays.
+	assert!(
+		skip_records(&store, "video")
+			.await
+			.contains_key(&layout::skip_name(3).unwrap())
+	);
+	req.drop_groups(4050..5000).unwrap();
+	req_group(&req, &[(5000, "f")]);
+	settle().await;
+	sleep(SECOND).await;
+	sleep(5 * SECOND).await;
+	assert_eq!(
+		skip_records(&store, "video").await.keys().cloned().collect::<Vec<_>>(),
+		[layout::skip_name(3).unwrap()]
 	);
 
 	let _video = video.finish().unwrap();

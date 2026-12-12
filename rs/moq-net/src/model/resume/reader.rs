@@ -817,45 +817,80 @@ impl Reader {
 		logical_closed: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<std::ops::Range<u64>>> {
-		self.sync(waiter);
-		let _ = self.poll_serving(waiter);
-		let generation = self.route.state.read().generation;
-		let _ = self.route.poll_changed(generation, waiter);
-		self.window();
-		let fin = self.declared.and_then(|end| end.final_key()).unwrap_or(u64::MAX);
-		let (start, end) = self.groups;
-		let span = start..end.unwrap_or(u64::MAX).min(fin).max(start);
-		let held = self.window.held().clone();
-		let rescan = skips.front_view.as_ref() != Some(&(span.clone(), held.clone()));
-		if rescan {
-			skips.queued.clear();
-			skips.front_view = Some((span.clone(), held));
+		loop {
+			self.sync(waiter);
+			let _ = self.poll_serving(waiter);
+			self.learn_end(Some(waiter));
+			// Verify `self.generation` still matches the route before checking terminal state or
+			// scanning skip sources; a concurrent route move loops to sync the new copy first.
+			let route_ended = {
+				let route = self.route.state.read();
+				let generation = match &route.phase {
+					Phase::Finished {
+						last: (generation, _), ..
+					} => *generation,
+					_ => route.generation,
+				};
+				if self.generation != Some(generation) {
+					drop(route);
+					continue;
+				}
+				self.route.state.is_closed() || route.phase.terminal()
+			};
+			if !self.window.is_settled() {
+				for copy in &mut self.copies {
+					if let Sub::Ready(sub) = &mut copy.sub {
+						sub.poll_place_anchors(waiter);
+					}
+				}
+			}
+			self.window();
+			let fin = self.declared.and_then(|end| end.final_key()).unwrap_or(u64::MAX);
+			let (start, end) = self.groups;
+			let span = start..end.unwrap_or(u64::MAX).min(fin).max(start);
+			let held = self.window.held().clone();
+			let rescan = {
+				let track::SkipSource::Resume { seen, view } = &mut skips.source else {
+					unreachable!("resumed subscriber uses resume skip cursor")
+				};
+				let rescan = view.as_ref() != Some(&(span.clone(), held.clone()));
+				if rescan {
+					skips.queued.clear();
+					*view = Some((span.clone(), held));
+					for copy in &mut self.copies {
+						copy.skips_seen = track::SkipsSeen::default();
+					}
+				}
+				let harvested = self.route.skips.since(seen, rescan, &span, waiter);
+				for run in harvested.iter() {
+					track::queue_skips(&mut skips.queued, &skips.reported, run.clone(), &span, &self.window);
+				}
+				rescan
+			};
+			let _ = rescan;
+			let mut all_copies_closed = true;
 			for copy in &mut self.copies {
-				copy.skips_seen = track::SkipsSeen::default();
+				let runs = copy.track.skips_since(&mut copy.skips_seen, span.end, waiter);
+				for run in runs.iter() {
+					skips.queue(run.clone(), &span, &self.window);
+				}
+				if copy.track.poll_closed(waiter).is_pending() {
+					all_copies_closed = false;
+				}
 			}
-		}
-		let harvested = self.route.skips.since(&mut skips.seen, rescan, &span, waiter);
-		for run in harvested.iter() {
-			skips.queue(run.clone(), &span, &self.window);
-		}
-		let mut all_copies_closed = true;
-		for copy in &mut self.copies {
-			let runs = copy.track.skips_since(&mut copy.skips_seen, span.end, waiter);
-			for run in runs.iter() {
-				skips.queue(run.clone(), &span, &self.window);
+			if let Some(run) = skips.pop() {
+				return Poll::Ready(Some(run));
 			}
-			if copy.track.poll_closed(waiter).is_pending() {
-				all_copies_closed = false;
+			// Register for route changes past `self.generation`; if the route already moved (or
+			// concluded) since `sync`, re-sync before returning `None` or parking.
+			if self.poll_moved(route_ended, waiter) {
+				continue;
 			}
-		}
-		if let Some(run) = skips.pop() {
-			return Poll::Ready(Some(run));
-		}
-		let route_ended = self.route.state.is_closed() || self.route.state.read().phase.terminal();
-		let terminal = logical_closed || (route_ended && all_copies_closed);
-		match terminal {
-			true => Poll::Ready(None),
-			false => Poll::Pending,
+			let terminal = logical_closed || (route_ended && all_copies_closed);
+			return match terminal {
+				true => Poll::Ready(None),
+				false => Poll::Pending,
+			};
 		}
 	}
 

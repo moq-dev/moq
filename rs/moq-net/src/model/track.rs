@@ -1022,8 +1022,8 @@ pub(super) use flight::{
 pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
 use futures::FutureExt;
-pub(super) use ordered::SkipCursor;
 pub use ordered::{Item, Ordered};
+pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
 #[cfg(all(feature = "async", any(test, feature = "fuzz")))]
 pub(crate) use producer::EdgesBench;

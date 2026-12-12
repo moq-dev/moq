@@ -23,19 +23,29 @@ pub(crate) const WRITE_VERSION: u64 = VERSION;
 
 /// The broadcast's completion marker, beside its track segments.
 pub(crate) const BROADCAST_END: &str = ".end";
+/// Sibling directory under the broadcast prefix holding per-track skip-only records.
+pub(crate) const SKIPS_DIR: &str = ".skips";
 /// A track's properties, which sort before every object key.
 pub(crate) const TRACK_INFO: &str = ".info";
 /// A track's completion marker, which sorts after every object key.
 pub(crate) const TRACK_END: &str = "end";
-/// Prefix of a track's skip-only records, which sort after `end`.
-pub(crate) const SKIP_PREFIX: &str = "skip-";
 
 /// A track's directory under a broadcast prefix: its name as one canonical segment.
 pub(crate) fn track_dir(prefix: &Path, track: &str) -> Result<Path> {
 	push(prefix, &encode_track(track)?)
 }
 
-/// What one entry under a track's directory is.
+/// The broadcast's sibling skip-record directory (`<prefix>/.skips`).
+pub(crate) fn skips_root(prefix: &Path) -> Result<Path> {
+	push(prefix, SKIPS_DIR)
+}
+
+/// A track's skip-only record directory (`<prefix>/.skips/<track>`).
+pub(crate) fn track_skips_dir(prefix: &Path, track: &str) -> Result<Path> {
+	push(&skips_root(prefix)?, &encode_track(track)?)
+}
+
+/// What one entry under a track's media directory is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Name {
 	/// `.info`
@@ -44,27 +54,27 @@ pub(crate) enum Name {
 	End,
 	/// An object, named by where its content starts.
 	Object(Start),
-	/// A skip-only record, named by its monotonic sequence number.
-	Skip(u64),
 }
 
 impl Name {
-	/// Parse the last segment of a key under a track's directory, refusing anything else.
+	/// Parse the last segment of a key under a track's media directory, refusing anything else.
 	pub(crate) fn parse(name: &str) -> Result<Self> {
 		match name {
 			TRACK_INFO => Ok(Self::Info),
 			TRACK_END => Ok(Self::End),
-			name => match name.strip_prefix(SKIP_PREFIX) {
-				Some(seq) => Ok(Self::Skip(parse_id(seq).ok_or_else(|| Error::Path(name.to_string()))??)),
-				None => Ok(Self::Object(Start::parse(name)?)),
-			},
+			name => Ok(Self::Object(Start::parse(name)?)),
 		}
 	}
 }
 
-/// `skip-<seq>`, zero-padded so skip-only records sort in write order after `end`.
+/// `<seq>`, 19-digit zero-padded so skip-only records under `.skips/<track>/` sort in write order.
 pub(crate) fn skip_name(seq: u64) -> Result<String> {
-	Ok(format!("{SKIP_PREFIX}{}", id(seq)?))
+	id(seq)
+}
+
+/// Parse one skip-only record filename under `.skips/<track>/`, refusing anything else.
+pub(crate) fn parse_skip(name: &str) -> Result<u64> {
+	parse_id(name).ok_or_else(|| Error::Path(name.to_string()))?
 }
 
 /// Decode a track directory's segment back into its name, refusing a non-canonical one.
@@ -232,13 +242,16 @@ impl Object {
 	}
 
 	/// The version, first frame index, entry table, optional v3 skip table, and payloads in order.
-	pub(crate) fn encode(&self, timed: bool) -> Result<Bytes> {
+	pub(crate) fn encode(&self, version: u64, timed: bool) -> Result<Bytes> {
+		if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
+			return Err(Error::Version(version));
+		}
+		match (version, &self.skips) {
+			(2, None) | (3, Some(_)) => {}
+			_ => return Err(Error::Version(version)),
+		}
 		self.validate(timed)?;
 
-		let version = match self.skips {
-			None => MIN_VERSION,
-			Some(_) => MAX_VERSION,
-		};
 		let mut table = BytesMut::new();
 		write(&mut table, version)?;
 		write(&mut table, self.frame_start)?;
@@ -422,18 +435,17 @@ pub(crate) struct SkipRecord {
 }
 
 impl SkipRecord {
-	pub(crate) fn encode(&self) -> Result<Bytes> {
+	pub(crate) fn encode(&self, version: u64) -> Result<Bytes> {
+		if !(3..=MAX_VERSION).contains(&version) {
+			return Err(Error::Version(version));
+		}
 		self.validate()?;
 		let mut buf = BytesMut::new();
-		write(&mut buf, MAX_VERSION)?;
+		write(&mut buf, version)?;
 		encode_skips(&mut buf, &self.skips)?;
 		Ok(buf.freeze())
 	}
 
-	#[cfg_attr(
-		not(any(test, feature = "fuzz")),
-		allow(dead_code, reason = "skip-only record replay lands in archive-hole-verdicts")
-	)]
 	pub(crate) fn decode(mut buf: impl Buf) -> Result<Self> {
 		let version = read(&mut buf)?;
 		if !(3..=MAX_VERSION).contains(&version) {
@@ -511,16 +523,35 @@ impl SkipSet {
 		}
 	}
 
-	pub(crate) fn take_below(&mut self, limit: u64) -> Vec<ops::Range<u64>> {
+	pub(crate) fn take_range(&mut self, range: ops::Range<u64>) -> Vec<ops::Range<u64>> {
+		if range.start >= range.end {
+			return Vec::new();
+		}
 		let mut taken = Vec::new();
-		let keys: Vec<u64> = self.runs.range(..limit).map(|(&start, _)| start).collect();
+		if let Some((&start, &end)) = self.runs.range(..range.start).next_back()
+			&& end > range.start
+		{
+			self.runs.remove(&start);
+			self.runs.insert(start, range.start);
+			if end > range.end {
+				taken.push(range.start..range.end);
+				self.runs.insert(range.end, end);
+				return taken;
+			}
+			taken.push(range.start..end);
+		}
+		let keys: Vec<u64> = self
+			.runs
+			.range(range.start..range.end)
+			.map(|(&start, _)| start)
+			.collect();
 		for start in keys {
 			let end = self.runs.remove(&start).expect("key came from map");
-			if end <= limit {
+			if end <= range.end {
 				taken.push(start..end);
 			} else {
-				taken.push(start..limit);
-				self.runs.insert(limit, end);
+				taken.push(start..range.end);
+				self.runs.insert(range.end, end);
 			}
 		}
 		taken
@@ -644,9 +675,20 @@ mod tests {
 		assert_eq!(Name::parse(&name).unwrap(), Name::Object(start));
 
 		let skip = skip_name(ID_MAX).unwrap();
-		assert_eq!(Name::parse(&skip).unwrap(), Name::Skip(ID_MAX));
-		assert!(skip.as_str() > TRACK_END);
+		assert_eq!(parse_skip(&skip).unwrap(), ID_MAX);
 		assert!(skip_name(0).unwrap() < skip_name(1).unwrap());
+		for bad_skip in [
+			"",
+			"7",
+			"000000000000000000x",
+			"0009007199254740992",
+			"skip-0000000000000000000",
+		] {
+			assert!(
+				matches!(parse_skip(bad_skip), Err(Error::Path(_)) | Err(Error::Id(_))),
+				"{bad_skip}"
+			);
+		}
 
 		assert_eq!(Name::parse(".info").unwrap(), Name::Info);
 		assert_eq!(Name::parse("end").unwrap(), Name::End);
@@ -658,10 +700,7 @@ mod tests {
 			"0009007199254740992-0000000000000000000",
 			// Main builds before the format shipped added the first frame's timestamp.
 			"0000000000000000007-0000000000000000002-0000000000000000009",
-			"skip-",
-			"skip-7",
-			"skip-000000000000000000x",
-			"skip-0009007199254740992",
+			"skip-0000000000000000000",
 		] {
 			assert!(
 				matches!(Name::parse(bad), Err(Error::Path(_)) | Err(Error::Id(_))),
@@ -705,7 +744,7 @@ mod tests {
 			],
 			skips: None,
 		};
-		let bytes = object.encode(true).unwrap();
+		let bytes = object.encode(2, true).unwrap();
 		assert_eq!(Object::decode(bytes.clone(), true).unwrap(), object);
 		assert!(Object::decode(bytes, false).is_err());
 		assert_eq!(object.start().unwrap(), Start { group: 3, frame: 4 });
@@ -731,11 +770,12 @@ mod tests {
 			}],
 			skips: None,
 		};
-		let bytes = object.encode(false).unwrap();
+		let bytes = object.encode(2, false).unwrap();
 		// Version, frame start, one entry: sequence 2, no end, two frame lengths, then payloads.
 		assert_eq!(bytes.as_ref(), &[VERSION as u8, 0, 1, 2, 0, 2, 1, 2, b'x', b'y', b'z']);
 		assert_eq!(Object::decode(bytes.clone(), false).unwrap(), object);
-		assert!(matches!(object.encode(true), Err(Error::Timing)));
+		assert!(matches!(object.encode(2, true), Err(Error::Timing)));
+		assert!(matches!(object.encode(3, false), Err(Error::Version(3))));
 	}
 
 	#[test]
@@ -750,16 +790,16 @@ mod tests {
 			skips: None,
 		};
 		for timed in [false, true] {
-			let bytes = object.encode(timed).unwrap();
+			let bytes = object.encode(2, timed).unwrap();
 			assert_eq!(bytes.as_ref(), &[2, 3, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
 			assert_eq!(Object::decode(bytes, timed).unwrap(), object);
 		}
 		assert_eq!(object.start().unwrap(), Start { group: 7, frame: 3 });
 		assert_eq!(object.next().unwrap(), Position::group(8));
 		object.entries[0].end = Some(u64::MAX);
-		assert_eq!(Object::decode(object.encode(true).unwrap(), true).unwrap(), object);
+		assert_eq!(Object::decode(object.encode(2, true).unwrap(), true).unwrap(), object);
 		object.entries[0].end = Some(6);
-		assert!(object.encode(true).is_err());
+		assert!(object.encode(2, true).is_err());
 		assert!(Object::decode(&[2, 3, 1, 7, 2, 12, 0][..], true).is_err());
 		assert!(Object::decode(&[2, 0, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0][..], true).is_err());
 	}
@@ -767,7 +807,7 @@ mod tests {
 	#[test]
 	fn malformed_objects_are_refused() {
 		let empty = Object::default();
-		assert!(matches!(empty.encode(true), Err(Error::Empty)));
+		assert!(matches!(empty.encode(2, true), Err(Error::Empty)));
 
 		let descending = Object {
 			frame_start: 0,
@@ -785,7 +825,7 @@ mod tests {
 			],
 			skips: None,
 		};
-		assert!(matches!(descending.encode(false), Err(Error::Sequence)));
+		assert!(matches!(descending.encode(2, false), Err(Error::Sequence)));
 
 		let no_frames = Object {
 			frame_start: 0,
@@ -796,7 +836,7 @@ mod tests {
 			}],
 			skips: None,
 		};
-		assert!(matches!(no_frames.encode(false), Err(Error::Table)));
+		assert!(matches!(no_frames.encode(2, false), Err(Error::Table)));
 
 		let good = Object {
 			frame_start: 0,
@@ -807,7 +847,7 @@ mod tests {
 			}],
 			skips: None,
 		}
-		.encode(false)
+		.encode(2, false)
 		.unwrap();
 		// Truncated payload, trailing bytes, and an absurd count.
 		assert!(Object::decode(&good[..good.len() - 1], false).is_err());
@@ -836,10 +876,10 @@ mod tests {
 			}],
 			skips: None,
 		};
-		let at_max = past.encode(false).unwrap();
+		let at_max = past.encode(2, false).unwrap();
 		assert_eq!(Object::decode(at_max, false).unwrap(), past);
 		past.frame_start = ID_MAX + 1;
-		assert!(matches!(past.encode(false), Err(Error::Id(_))));
+		assert!(matches!(past.encode(2, false), Err(Error::Id(_))));
 		let mut table = BytesMut::new();
 		for value in [VERSION, ID_MAX + 1, 1, 1, 0, 1, 3] {
 			write(&mut table, value).unwrap();
@@ -866,7 +906,8 @@ mod tests {
 			],
 			skips: Some(vec![0..2, 3..5, 7..10]),
 		};
-		let bytes = object.encode(false).unwrap();
+		let bytes = object.encode(3, false).unwrap();
+		assert!(matches!(object.encode(2, false), Err(Error::Version(2))));
 		// Version 3, frame_start 0, 2 entries, then skip table (3 runs), then payloads "abb".
 		assert_eq!(bytes[0], 3);
 		assert_eq!(&bytes[bytes.len() - 3..], b"abb");
@@ -882,7 +923,7 @@ mod tests {
 			}],
 			skips: Some(Vec::new()),
 		};
-		let bytes = empty_skips.encode(false).unwrap();
+		let bytes = empty_skips.encode(3, false).unwrap();
 		assert_eq!(bytes.as_ref(), &[3, 0, 1, 0, 0, 1, 1, 0, b'x']);
 		assert_eq!(Object::decode(bytes, false).unwrap(), empty_skips);
 
@@ -903,12 +944,12 @@ mod tests {
 			],
 			skips: Some(std::iter::once(5..8).collect()),
 		};
-		let bytes = continuation.encode(false).unwrap();
+		let bytes = continuation.encode(3, false).unwrap();
 		assert_eq!(Object::decode(bytes, false).unwrap(), continuation);
 		continuation.skips = Some(std::iter::once(0..3).collect());
-		assert!(matches!(continuation.encode(false), Err(Error::Sequence)));
+		assert!(matches!(continuation.encode(3, false), Err(Error::Sequence)));
 		continuation.skips = Some(std::iter::once(3..4).collect());
-		assert!(matches!(continuation.encode(false), Err(Error::Sequence)));
+		assert!(matches!(continuation.encode(3, false), Err(Error::Sequence)));
 
 		// Invalid inline skip tables are refused.
 		let invalid_cases = [
@@ -921,7 +962,7 @@ mod tests {
 		for bad in invalid_cases {
 			let mut candidate = object.clone();
 			candidate.skips = Some(bad);
-			assert!(candidate.encode(false).is_err());
+			assert!(candidate.encode(3, false).is_err());
 		}
 	}
 
@@ -930,15 +971,16 @@ mod tests {
 		let record = SkipRecord {
 			skips: vec![0..1, 2..5, ID_MAX..ID_MAX + 1],
 		};
-		let bytes = record.encode().unwrap();
+		let bytes = record.encode(3).unwrap();
 		assert_eq!(bytes[0], 3);
 		assert_eq!(SkipRecord::decode(bytes.clone()).unwrap(), record);
+		assert!(matches!(record.encode(2), Err(Error::Version(2))));
 
 		// Trailing bytes, empty record, and unsupported versions are refused.
 		let mut trailing = bytes.to_vec();
 		trailing.push(0);
 		assert!(matches!(SkipRecord::decode(&trailing[..]), Err(Error::Table)));
-		assert!(matches!(SkipRecord::default().encode(), Err(Error::Empty)));
+		assert!(matches!(SkipRecord::default().encode(3), Err(Error::Empty)));
 		assert!(matches!(SkipRecord::decode(&[3, 0][..]), Err(Error::Empty)));
 		for version in [1, 2, 4] {
 			assert!(matches!(
@@ -950,7 +992,7 @@ mod tests {
 			SkipRecord {
 				skips: std::iter::once(ID_MAX + 1..ID_MAX + 2).collect(),
 			}
-			.encode(),
+			.encode(3),
 			Err(Error::Id(_))
 		));
 	}
@@ -967,8 +1009,8 @@ mod tests {
 		set.remove(4..6);
 		assert_eq!(set.clone().into_vec(), vec![2..4, 6..10, 12..15]);
 
-		assert_eq!(set.take_below(8), vec![2..4, 6..8]);
-		assert_eq!(set.into_vec(), vec![8..10, 12..15]);
+		assert_eq!(set.take_range(3..8), vec![3..4, 6..8]);
+		assert_eq!(set.into_vec(), vec![2..3, 8..10, 12..15]);
 	}
 
 	/// An end position past the format's IDs is refused, so replaying it can't overflow.

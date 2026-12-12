@@ -13,10 +13,10 @@ Split out of [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178), tra
 Today `Live::push` (`rs/moq-archive/src/consumer/track.rs`) calls `skip_groups(next..entry.sequence)` for holes during live replay, while `serve_stored` calls `drop_groups(gap..found.sequence)` (`NotFound`) for the exact same holes on historical fills because `rs/moq-archive/src/layout.rs` stores only entries and no skip runs.
 
 Steps:
-- Answer strictly from the skips [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362) persists (maintainer, [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006#issuecomment-7501164358)): `Skipped` only for recorded skips, `NotFound` for every other hole, live and historical alike, for holes whose upper object is v3. A hole below a v2 object keeps today's answers (live `Skipped`, historical `NotFound`), including the hole between the last v2 and first v3 object of a track recorded across the flip.
+- Answer strictly from the skips [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362) persists (maintainer, [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006#issuecomment-7501164358)): `Skipped` only for recorded skips (inline in v3 media objects and in sibling `.skips/<track>/<seq>` skip-only records), `NotFound` for every other hole, live and historical alike, for holes whose upper object is v3. A hole below a v2 object keeps today's answers (live `Skipped`, historical `NotFound`), including the hole between the last v2 and first v3 object of a track recorded across the flip.
 - Add integration tests verifying live replay and historical reads return identical gap verdicts for both skipped and missing runs in v3 objects, and that v2 objects keep their two existing verdicts unchanged.
 
-Public API: none. Wire and stored format: none beyond archive-skip-ranges.
+Public API: none. Stored format: none beyond [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362). Wire: none.
 
 Decided 2026-12-08 (maintainer, /quest-run): strict only on v3 objects. v3 objects answer strictly; v2 objects keep today's answers (live `Skipped`, historical `NotFound`), so no existing recording regresses. Rejected: strict everywhere (regresses timed-track replays of every v2 archive); land with the v3 default flip.
 

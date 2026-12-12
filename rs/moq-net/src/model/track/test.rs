@@ -27264,3 +27264,147 @@ async fn ordered_next_skip_follows_front_route_switches_and_wakes() {
 	drop(logical);
 	assert_eq!(ordered.next_skip().await, None);
 }
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_alone_resolves_time_start_via_fill() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	write_group(&producer, 20);
+	requests.skip_groups(11..15);
+
+	let from = Subscription::default()
+		.with_ranges([Range {
+			start: Start::Time(15),
+			end: None,
+			order: Order::Ascending,
+			..Default::default()
+		}])
+		.with_max(None);
+	let mut ordered = producer.subscribe(from).ordered();
+	let (flag, waiter) = Flag::waiter();
+	let noop = kio::Waiter::noop();
+
+	// Polling only `poll_next_skip` (never reading media) must still drive `look_up` and request
+	// the time-start fill instead of stalling forever on skips below `15`.
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
+		panic!("poll_next_skip must request the time-start fill");
+	};
+	assert!(fill.is_time_start());
+	assert_eq!(fill.start().group, 15);
+
+	// Answering with an open group below `15` moves the lookup to its probe stage; finishing the
+	// group places the anchor at `10` and wakes the parked `poll_next_skip` waiter.
+	let mut group = fill.accept(10, None).unwrap().expect("fresh group");
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+		.unwrap();
+	drop(fill);
+	assert!(flag.take(), "fill answer wakes poll_next_skip");
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+
+	group.finish().unwrap();
+	assert!(flag.take(), "placing the probed group wakes poll_next_skip");
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(11..15)));
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
+	enum Place {
+		Frame,
+		Finish,
+		FinishAt,
+	}
+	for place in [Place::Frame, Place::Finish, Place::FinishAt] {
+		let producer = track_producer("test", Info::timed());
+		producer.received();
+		producer.anchored();
+		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
+			.unwrap();
+		// Skip keys strictly below 1500 (unplaced until group 1000 places Start::Time(1500)) and
+		// drop 1500 so `1001..=1500` is all given up without producing a skip at >= 1500.
+		producer.skip_groups(1001..1500);
+		producer.requests().drop_groups(1500..1501).unwrap();
+
+		let from = Subscription::default()
+			.with_ranges([Range {
+				start: Start::Time(1500),
+				end: None,
+				order: Order::Ascending,
+				..Default::default()
+			}])
+			.with_max(None);
+		let mut ordered = producer.subscribe(from).ordered();
+		let (flag, waiter) = Flag::waiter();
+
+		// Calling only `poll_next_skip` must register placement wakeups on the already-open group.
+		assert!(ordered.poll_next_skip(&waiter).is_pending());
+		flag.take();
+
+		let _finished = match place {
+			Place::Frame => {
+				group
+					.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
+					.unwrap();
+				None
+			}
+			Place::Finish => Some(group.finish().unwrap()),
+			Place::FinishAt => Some(group.finish_at(1001).unwrap()),
+		};
+		assert!(flag.take(), "placing the time anchor wakes poll_next_skip");
+		assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(1001..1500)));
+		assert!(ordered.poll_next_skip(&waiter).is_pending());
+	}
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_front_wakes_on_route_switch_without_media_reads() {
+	let routes = super::super::resume::Producer::new();
+	let logical = Request::new(Arc::new(broadcast::Info::default()), "video")
+		.routes(routes.consume())
+		.accept(Info::timed());
+
+	let track1 = track_producer("video", Info::timed());
+	track1.received();
+	let req1 = track1.requests();
+	routes.serve(track1.consume());
+
+	let mut ordered = logical
+		.consume()
+		.subscribe(Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]))
+		.now_or_never()
+		.unwrap()
+		.unwrap()
+		.ordered();
+	let (flag, waiter) = Flag::waiter();
+
+	// Park strictly on `poll_next_skip` with no skips on route 1.
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+
+	// Switching to route 2 must wake the parked skip reader (registered against `self.generation`).
+	let track2 = track_producer("video", Info::timed());
+	track2.received();
+	let req2 = track2.requests();
+	req2.skip_groups(5..8);
+	routes.serve(track2.consume());
+	assert!(flag.take(), "route switch wakes parked poll_next_skip");
+
+	// Even if route 1 and route 2 close and the front concludes right away, `poll_next_skip` must
+	// sync route 2 and deliver `5..8` before returning `None`.
+	drop(req1);
+	drop(req2);
+	drop(track1);
+	drop(track2);
+	drop(routes);
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(5..8)));
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(None));
+}

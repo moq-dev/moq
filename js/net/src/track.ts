@@ -137,14 +137,9 @@ export interface Skip {
 // What an ordered skip read found: a skip run, or idle/done.
 type SkipRecv = ({ kind: "skip" } & Skip) | { kind: "idle" } | { kind: "done" };
 
-// Opt-in cursor for {@link Ordered.nextSkip}, decoupled from `#reported`/`#floor` so late skips
-// overriding earlier gaps are still reported. Mirrors the Rust `SkipCursor`.
-class SkipCursor implements SkipRunCursor {
-	seen = 0;
-	scanned?: { start: bigint; end?: bigint; revision: number; final?: bigint };
-	routeSeen = 0;
-	frontView?: string;
-	copies = new WeakMap<Subscriber, SkipsSeenState>();
+// Shared queue and bounded reported-run set for {@link Ordered.nextSkip}, decoupled from
+// `#reported`/`#floor` so late skips overriding earlier gaps are still reported.
+class SkipQueue {
 	queued: Run[] = [];
 	reported = new Runs<Run>(() => true);
 
@@ -168,6 +163,19 @@ class SkipCursor implements SkipRunCursor {
 		}
 		return run;
 	}
+}
+
+// Opt-in skip-run cursor for a plain subscriber. Mirrors the Rust `SkipSource::Plain`.
+class PlainSkipCursor extends SkipQueue {
+	seen = 0;
+	scanned?: { start: bigint; end?: bigint; revision: number; final?: bigint };
+}
+
+// Opt-in skip-run cursor for a front/resumed subscriber. Mirrors the Rust `SkipSource::Resume`.
+class ResumeSkipCursor extends SkipQueue implements SkipRunCursor {
+	routeSeen = 0;
+	frontView?: string;
+	copies = new WeakMap<Subscriber, SkipsSeenState>();
 }
 
 // What an ordered read found: an item, or the same idle, end, and error as a group read.
@@ -4401,7 +4409,7 @@ export class Subscriber {
 	// What an ordered read owes before its next group; unset before its first read. See #tryItem.
 	#items?: Items;
 	// Opt-in skip-run cursor for {@link Ordered.nextSkip}; unset until first polled.
-	#skipCursor?: SkipCursor;
+	#skipCursor?: PlainSkipCursor | ResumeSkipCursor;
 	// The group the frame-level helpers are currently draining, acquired through the
 	// key cursor so frame reads and {@link Ordered.nextGroup} share one floor.
 	#frameGroup?: GroupConsumer;
@@ -5551,9 +5559,12 @@ export class Subscriber {
 		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
-		const looked = this.#lookUp();
-		const placed = this.#window.settle(latest, this.#holdings());
-		if (placed || looked) this.#moved();
+		let moved = this.#lookUp();
+		if (this.#window.settle(latest, this.#holdings())) {
+			moved = true;
+			if (this.#window.lookups().length > 0) this.#lookUp();
+		}
+		if (moved) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();
 		return this.#refusal;
@@ -7931,9 +7942,12 @@ export class Subscriber {
 	}
 
 	#trySkipRecv(): SkipRecv {
-		if (!this.#skipCursor) this.#skipCursor = new SkipCursor();
+		if (this.#resume) {
+			if (!(this.#skipCursor instanceof ResumeSkipCursor)) this.#skipCursor = new ResumeSkipCursor();
+			return this.#resume.trySkipRun(this.#skipCursor);
+		}
+		if (!(this.#skipCursor instanceof PlainSkipCursor)) this.#skipCursor = new PlainSkipCursor();
 		const skips = this.#skipCursor;
-		if (this.#resume) return this.#resume.trySkipRun(skips);
 		this.#settle();
 		const { start, end } = this.#cursor.peek();
 		const final = this.#finalKey();

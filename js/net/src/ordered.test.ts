@@ -1287,3 +1287,45 @@ test("nextSkip clips to ranges and wakes when widened", async () => {
 	requests.close();
 	producer.close();
 });
+
+test("nextSkip alone resolves Start::Time via fill handler and received open group", async () => {
+	// Part 1: fill lookup driven solely by `nextSkip()`.
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	put(producer, 20n);
+	requests.skipGroups(11n, 15n);
+
+	const ordered = producer.subscribe({ ranges: [{ start: 15n, order: "ascending" }] }).ordered();
+	expect(ordered.tryNextSkip()).toBeUndefined();
+	const firstSkip = ordered.nextSkip();
+	const fill = await requests.requestedFill();
+	expect(fill).toBeDefined();
+	expect(fill?.start).toBe(15n);
+	expect(fill?.floor).toBe(0n);
+	const group = fill?.accept(10n);
+	expect(group).toBeDefined();
+	group?.writeFrame(textFrame("x", Timestamp.fromMillis(10)));
+	fill?.close();
+	group?.finish();
+	expect(await firstSkip).toEqual({ start: 11n, end: 15n });
+	requests.close();
+	producer.close();
+
+	// Part 2: received wire copy with an already-open group at 1000 placing Start::Time(1500).
+	const received = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(received);
+	const recvReq = received.requests();
+	const open = hooks.createEmpty(received, 1000n);
+	open.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+	recvReq.skipGroups(1001n, 1500n);
+	recvReq.dropGroups(1500n, 1501n);
+
+	const recvOrdered = received.subscribe({ ranges: [{ start: 1500n, order: "ascending" }] }).ordered();
+	expect(recvOrdered.tryNextSkip()).toBeUndefined();
+	const pending = recvOrdered.nextSkip();
+	open.writeFrame(textFrame("y", Timestamp.fromMillis(1600)));
+	expect(await pending).toEqual({ start: 1001n, end: 1500n });
+	open.finish();
+	recvReq.close();
+	received.close();
+});
