@@ -14,8 +14,8 @@ async function producerUrl(stdout: ReadableStream<Uint8Array>): Promise<string> 
 	throw new Error("Producer exited before listening");
 }
 
-const target = process.env.CARGO_TARGET_DIR ?? resolve(import.meta.dir, "..", "..", "target");
-const binary = process.env.PRODUCER_BIN ?? `${target}/release/moq-demo-relay-free`;
+const target = process.env.CARGO_TARGET_DIR ?? resolve(import.meta.dir, "target");
+const binary = process.env.PRODUCER_BIN ?? `${target}/debug/moq-demo-relay-free`;
 const web = await createViteServer({ server: { host: "127.0.0.1", port: 0 } });
 const producer = Bun.spawn([binary, "0"], {
 	stdout: "pipe",
@@ -28,7 +28,8 @@ try {
 	assert(viewerUrl, "Vite did not report a local viewer URL");
 	const url = new URL(viewerUrl);
 	url.searchParams.set("producer", endpoint);
-	const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
+	const executablePath = process.env.CHROME_PATH;
+	const browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chromium" });
 	try {
 		const page = await browser.newPage();
 		page.on("pageerror", (error) => console.error(error));
@@ -131,6 +132,17 @@ try {
 		const latency = await page.locator("#latency").textContent();
 		assert.match(latency ?? "", /^\d+(\.\d+)? ms$/);
 		console.log(`WASD, arrow keys, and mouse round trips passed. Latest input-to-canvas ${latency}`);
+		await page.close();
+
+		const unsupported = await browser.newPage();
+		await unsupported.addInitScript(() => {
+			VideoDecoder.isConfigSupported = async (config) => ({ supported: false, config });
+		});
+		await unsupported.goto(url.href);
+		await unsupported.waitForFunction(
+			() => document.querySelector("#status")?.textContent === "no supported video renditions",
+		);
+		console.log("Viewer reports unsupported video decoding.");
 	} finally {
 		await browser.close();
 	}

@@ -152,7 +152,10 @@ async fn read_control(
 			break broadcast;
 		}
 	};
-	let mut track = moq_json::snapshot::Consumer::<Control>::new(broadcast.track("control")?, Default::default());
+	// A snapshot carries eight key codes, two pointer coordinates, and a sequence number.
+	let mut config = moq_json::snapshot::consumer::Config::default();
+	config.max_size = Some(1024);
+	let mut track = moq_json::snapshot::Consumer::<Control>::new(broadcast.track("control")?, config);
 	while let Some(sample) = track.latest().await? {
 		sender.send_if_modified(|current| {
 			if sample.value.sequence <= current.0.sequence {
@@ -252,6 +255,9 @@ async fn publish_video(
 		if report_rate || report_frame {
 			timing.update(&samples, timestamp)?;
 		}
+		// Rendering past the frame interval can leave the next tick immediately ready.
+		// Give the session driver a turn even when the encoder also writes without waiting.
+		tokio::task::yield_now().await;
 	}
 }
 

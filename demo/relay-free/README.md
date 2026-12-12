@@ -42,9 +42,20 @@ After rebuilding the demo, restart any previous producer before testing the
 browser panel. If the timing track is unavailable, the page still shows the
 locally measured stages.
 
-`scene.rs` comes from the CPU grid prototype. The producer's renderer interface
-lets another backend generate frames and indicate when it applied input while
-the MoQ session, software encoder, and browser stay shared.
+## Connect a model backend
+
+The producer instantiates `Grid` from the CPU scene in `scene.rs`. To use a
+world model, implement the `Renderer` trait in `src/main.rs` for an adapter
+to the inference runtime, then pass that adapter to the producer's
+`publish_video` loop in place of `Grid`. Feed the received controls and frame
+interval to the model, write its packed RGB output into the provided pixel buffer,
+and return whether those controls affected the picture so the input marker
+stays correlated with the displayed result. The producer loop applies the
+marker and handles H.264 encoding, MoQ publishing, and timing.
+
+The current binary selects the grid in code. A runtime-selectable integration
+would load the model once at startup when its backend is configured and use
+the grid by default. Keep slow inference off the session's async executor.
 
 Install Playwright Chromium with `bunx playwright install chromium`, then run
 `just relay-free smoke` from the root to test the local keyboard and mouse loop.

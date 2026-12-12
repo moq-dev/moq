@@ -69,9 +69,20 @@ async function main() {
 		origin: incoming,
 		name: Moq.Path.from("world.hang"),
 		delay: "instant",
-		video: { canvas, backend: "2d", visible: "always" },
-		onVideoTiming: (sample) => remember(decodeTiming, sample.timestamp, sample),
+		video: { canvas, backend: "2d", visible: "always", measureTiming: true },
 	});
+
+	const stopDecodeTiming = player.video.out.frameTiming.subscribe((sample) => {
+		if (sample) remember(decodeTiming, sample.timestamp, sample);
+	});
+
+	let ready = false;
+	const playbackErrors = [player.video.source.out.error, player.video.out.error, player.renderer.out.error];
+	const updateStatus = () => {
+		const error = playbackErrors.map((signal) => signal.peek()).find((error) => error !== undefined);
+		status.textContent = error ? error.message : ready ? "Connected" : "Connecting…";
+	};
+	const stopPlaybackErrors = playbackErrors.map((signal) => signal.watch(updateStatus));
 
 	const events = new AbortController();
 	const pending = new Map<number, number>();
@@ -80,7 +91,6 @@ async function main() {
 	let pointerY = 0;
 	let lastSample = 0;
 	let lastSentMicros = 0;
-	let ready = false;
 	let measured: { sequence: number; timestamp: number; totalMs: number; browserMs?: number } | undefined;
 	let timingTrack: Json.Snapshot.Consumer<TimingSnapshot> | undefined;
 
@@ -149,8 +159,8 @@ async function main() {
 	const stopWatching = player.renderer.out.timestamp.subscribe((timestamp) => {
 		if (!timestamp) return;
 		if (!ready) {
-			status.textContent = "Connected";
 			ready = true;
+			updateStatus();
 		}
 		const paintedAt = Watch.Clock.now();
 		const applied = readMarker(context);
@@ -241,6 +251,8 @@ async function main() {
 		timingTrack = undefined;
 		track?.close();
 		stopWatching();
+		stopDecodeTiming();
+		for (const stop of stopPlaybackErrors) stop();
 		player.close();
 		outgoing.close();
 		incoming.close();

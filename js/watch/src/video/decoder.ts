@@ -64,17 +64,17 @@ export type DecoderProps = Inputs<DecoderInput> & {
 	source: Source;
 	/** Shared playback clock. */
 	sync: Sync;
-	/** Observe local timings for pictures offered to the renderer. */
-	onFrameTiming?: (timing: FrameTiming) => void;
+	/** Collect timing for pictures offered to the renderer. Defaults to false. */
+	measureTiming?: boolean;
 };
 
 /** Monotonic playback timestamps, keyed by the frame's presentation timestamp in microseconds. */
 export interface FrameTiming {
-	timestamp: number;
-	arrived: Instant;
-	submitted: Instant;
-	decoded: Instant;
-	ready: Instant;
+	readonly timestamp: number;
+	readonly arrived: Instant;
+	readonly submitted: Instant;
+	readonly decoded: Instant;
+	readonly ready: Instant;
 }
 
 /** Cumulative video statistics since the decoder started. */
@@ -125,6 +125,9 @@ export type DecoderOutput = {
 	// The timestamp of the current frame.
 	timestamp: Getter<Duration | undefined>;
 
+	/** Timing for the current frame when measurement is enabled. */
+	frameTiming: Getter<FrameTiming | undefined>;
+
 	// The display size of the video in pixels, ideally sourced from the catalog.
 	display: Getter<{ width: number; height: number } | undefined>;
 
@@ -156,11 +159,14 @@ export class Decoder {
 	readonly sync: Sync;
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
-	readonly #onFrameTiming?: DecoderProps["onFrameTiming"];
+	readonly #measureTiming: boolean;
+	// Publish timing from the same state as the frame it describes.
+	readonly #picture = new Signal<{ frame: VideoFrame; timing?: FrameTiming } | undefined>(undefined);
 
 	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
-		frame: new Signal<VideoFrame | undefined>(undefined),
+		frame: new Derived([this.#picture], (picture) => picture?.frame),
+		frameTiming: new Derived([this.#picture], (picture) => picture?.timing),
 		interlaced: new Signal<boolean>(false),
 		timestamp: new Signal<Duration | undefined>(undefined),
 		display: new Signal<{ width: number; height: number } | undefined>(undefined),
@@ -192,8 +198,8 @@ export class Decoder {
 	#tally = new Tally();
 
 	#clearCurrentFrame(): void {
-		this.#out.frame.update((prev) => {
-			prev?.close();
+		this.#picture.update((prev) => {
+			prev?.frame.close();
 			return undefined;
 		});
 		this.#out.timestamp.set(undefined);
@@ -207,7 +213,7 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
-		this.#onFrameTiming = props.onFrameTiming;
+		this.#measureTiming = props.measureTiming ?? false;
 		// "auto" holds the arrival estimate plus the active rendition's catalog `delay`, floored at the
 		// catalog requirement. The estimate cancels any offset between tracks, so the delay is added
 		// back. The audio frame term has no video counterpart: the rendition jitter already covers a
@@ -373,7 +379,7 @@ export class Decoder {
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
-			measureTiming: this.#onFrameTiming !== undefined,
+			measureTiming: this.#measureTiming,
 		});
 		this.#selection.set({ kind: "selected", rendition });
 		// Whether the rendition is still waiting to replace the active one: neither promoted nor failed.
@@ -448,19 +454,18 @@ export class Decoder {
 		// Clone the frame so we own it independently of the Rendition.
 		// proxy() would share the same reference, allowing the source to close our frame.
 		effect.run((inner) => {
-			const frame = inner.get(active.frame);
-			if (!frame) return; // A promoted track holds the previous picture until its first frame.
+			const picture = inner.get(active.picture);
+			if (!picture) return; // A promoted track holds the previous picture until its first frame.
 			if (active.error.peek()) return;
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
+			const { frame, timing } = picture;
 			this.#out.timestamp.set(Duration.micros(frame.timestamp));
 			this.#out.interlaced.set(active.config.interlaced);
-			const timing = active.frameTiming;
-			if (timing?.timestamp === frame.timestamp) this.#onFrameTiming?.({ ...timing, ready: now() });
-			this.#out.frame.update((prev) => {
-				prev?.close();
-				return frame.clone();
+			this.#picture.update((prev) => {
+				prev?.frame.close();
+				return { frame: frame.clone(), timing: timing && { ...timing, ready: now() } };
 			});
 		});
 		effect.proxy(this.#out.buffered, active.buffered);
@@ -620,8 +625,7 @@ class Rendition {
 	tally: Tally;
 	key: Key;
 	timestamp = new Signal<Duration | undefined>(undefined);
-	frame = new Signal<VideoFrame | undefined>(undefined);
-	frameTiming?: Omit<FrameTiming, "ready">;
+	picture = new Signal<{ frame: VideoFrame; timing?: Omit<FrameTiming, "ready"> } | undefined>(undefined);
 
 	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
 	// Its subscription and its consumer take the same delay.
@@ -765,10 +769,9 @@ class Rendition {
 
 					// Render something while we wait for the sync to catch up, unless the frame is
 					// already off the timeline: WebCodecs can hold a picture past a reset or a skip.
-					const poster = this.frame.peek() === undefined && this.clock.presentable(timestamp);
+					const poster = this.picture.peek() === undefined && this.clock.presentable(timestamp);
 					if (poster) {
-						this.frameTiming = frameTiming;
-						this.frame.set(frame.clone());
+						this.picture.set({ frame: frame.clone(), timing: frameTiming });
 					}
 
 					// Resolves at once when the delay is "instant". Closing the track releases it.
@@ -789,10 +792,9 @@ class Rendition {
 					// Trim the decode buffer as frames are rendered
 					this.#trimBuffered(timestamp);
 
-					this.frameTiming = frameTiming;
-					this.frame.update((prev) => {
-						prev?.close();
-						return frame.clone(); // avoid closing the frame here
+					this.picture.update((prev) => {
+						prev?.frame.close();
+						return { frame: frame.clone(), timing: frameTiming };
 					});
 				} finally {
 					frame.close();
@@ -1153,8 +1155,8 @@ class Rendition {
 	close(): void {
 		this.#signals.close();
 
-		this.frame.update((prev) => {
-			prev?.close();
+		this.picture.update((prev) => {
+			prev?.frame.close();
 			return undefined;
 		});
 	}

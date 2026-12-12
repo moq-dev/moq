@@ -376,6 +376,20 @@ class QueryTests(unittest.TestCase):
                 self.assertEqual("carla bridge-check" in self.run_ci(), checked)
                 (self.repo / path).unlink()
 
+    def test_relay_free_checks_follow_producer_and_viewer_changes(self):
+        for path, rust, smoke in (
+            ("demo/relay-free/src/main.rs", True, True),
+            ("rs/deep/src/lib.rs", True, True),
+            ("rs/other/src/lib.rs", False, False),
+            ("js/watch/src/video/decoder.ts", False, True),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                self.assertEqual("relay-free rust-check" in calls, rust)
+                self.assertEqual("relay-free smoke" in calls, smoke)
+                (self.repo / path).unlink()
+
     def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
         self.stub_ci()
         shutil.copy(ROOT / "sh/text.sh", self.repo / "sh/text.sh")

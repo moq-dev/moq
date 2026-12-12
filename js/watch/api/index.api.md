@@ -180,7 +180,9 @@ export type PlayerInput = {
 	};
 };
 
-export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & { [K in "video" | "audio" | "text" | "viewer"]?: Signals.Inputs<PlayerInput[K]> };
+export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & { [K in "audio" | "text" | "viewer"]?: Signals.Inputs<PlayerInput[K]> } & {
+	video?: Signals.Inputs<PlayerInput["video"]> & Pick<Video.DecoderProps, "measureTiming">;
+};
 
 export * as Signals from "@moq/signals";
 
@@ -270,14 +272,23 @@ export namespace Video {
 		} | undefined>;
 		ended: Signals.Getter<boolean>;
 		error: Signals.Getter<Error | undefined>;
+		frameTiming: Signals.Getter<Video.FrameTiming | undefined>;
 		stalled: Signals.Getter<boolean>;
 		stats: Signals.Getter<Video.Stats | undefined>;
 		timestamp: Signals.Getter<Clock.Duration | undefined>;
 	};
 	export type DecoderProps = Signals.Inputs<Video.DecoderInput> & {
+		measureTiming?: boolean;
 		source: Video.Source;
 		sync: Sync;
 	};
+	export interface FrameTiming {
+		readonly arrived: Clock.Instant;
+		readonly decoded: Clock.Instant;
+		readonly ready: Clock.Instant;
+		readonly submitted: Clock.Instant;
+		readonly timestamp: number;
+	}
 	export class Renderer {
 		constructor(props: Video.RendererProps);
 		close(): void;

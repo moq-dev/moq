@@ -201,14 +201,20 @@ module carla '^demo/carla/(sim/|justfile$)' \
 # API changes compile it while other rs/ changes skip it.
 module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|rs/)' \
     tools='cargo jq' compiles='check fix' fix memo
-# Reads the bridge's manifest and the root workspace's, so it needs cargo and
-# runs only after setup. Dev-dependencies of the crates it reaches never build
-# into it, so they are left out.
-carla_bridge_scope() {
-    local crates
+# The relay-free producer and its transitive checkout dependencies.
+module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$)|rs/)' \
+    tools='cargo clippy-driver jq' compiles='check fix' fix
+# Keep the browser build alongside JS checks that recreate package dist directories.
+module relay_free_smoke '^(\.cargo/config\.toml$|Cargo\.toml$|rust-toolchain\.toml$|demo/relay-free/|sh/js/|js/|package\.json$|bun\.lock$|flake\.(nix|lock)$|rs/)' \
+    tools='cargo jq bun uv' lane=js_dist compiles=check
+# Standalone demo workspaces use only their own path dependencies and the
+# transitive non-dev path dependencies of those crates. Replace the trailing
+# rs/ alternative in each demo selector with those dependency roots.
+demo_scope() {
+    local pattern=$1 manifest=$2 crates
     crates=$(
         {
-            cargo metadata --no-deps --format-version 1 --manifest-path demo/carla/bridge/Cargo.toml
+            cargo metadata --no-deps --format-version 1 --manifest-path "$manifest"
             cargo metadata --no-deps --format-version 1
         } | jq -rs '
             (.[1].workspace_root + "/") as $root
@@ -218,10 +224,10 @@ carla_bridge_scope() {
             tr '\n' '|'
     )
     [[ -n "$crates" ]] || {
-        echo "error: found no rs/ crates under the CARLA bridge" >&2
+        echo "error: found no rs/ crates for $manifest" >&2
         exit 1
     }
-    echo "^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|(${crates%|})/)"
+    echo "${pattern%rs/)}(${crates%|})/)"
 }
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
@@ -357,9 +363,16 @@ for module in "${modules[@]}"; do
     if ((${#absent[@]} == 0)); then
         # A query keeps every rs/ path: any rs/ change already selects rs,
         # which reports the same need and Rust cache.
-        if [[ "$module" == carla_bridge && -z "$all" ]]; then
-            pattern=$(carla_bridge_scope)
-            grep -qE "$pattern" "$changed" || continue
+        if [[ -z "$all" ]]; then
+            case "$module" in
+                carla_bridge) manifest=demo/carla/bridge/Cargo.toml ;;
+                relay_free_rust | relay_free_smoke) manifest=demo/relay-free/Cargo.toml ;;
+                *) manifest= ;;
+            esac
+            if [[ -n "$manifest" ]]; then
+                pattern=$(demo_scope "$pattern" "$manifest")
+                grep -qE "$pattern" "$changed" || continue
+            fi
         fi
         selected+=("$module")
     elif [[ -n "${CI_STRICT:-}" ]]; then
@@ -454,6 +467,8 @@ step() {
         # phase enforces the other clippy checks in its existing build.
         check:rs) run just rs lint-changed "$rs_list" ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
+        check:relay_free_rust) run just relay-free rust-check ;;
+        check:relay_free_smoke) run just relay-free smoke ;;
         check:carla_bridge) run just carla bridge-check ;;
         check:bench)
             run python3 bench/compare.test.py
@@ -526,6 +541,7 @@ step() {
         test:js) run just js test-changed "$js_list" ;;
         test:py) run just py test ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
+        fix:relay_free_rust) run just relay-free rust-fix ;;
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;
         fix:js) run just js fix-changed "$js_list" ;;

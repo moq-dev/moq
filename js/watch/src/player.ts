@@ -90,10 +90,9 @@ export type PlayerInput = {
  * each media kind nest under its own key.
  */
 export type PlayerProps = Inputs<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & {
-	[K in "video" | "audio" | "text" | "viewer"]?: Inputs<PlayerInput[K]>;
+	[K in "audio" | "text" | "viewer"]?: Inputs<PlayerInput[K]>;
 } & {
-	/** Observe local timings for decoded video pictures offered to the renderer. */
-	onVideoTiming?: Video.DecoderProps["onFrameTiming"];
+	video?: Inputs<PlayerInput["video"]> & Pick<Video.DecoderProps, "measureTiming">;
 };
 
 /** Owns the broadcast, synchronized media pipelines, and their download policy. */
@@ -193,7 +192,7 @@ export class Player {
 			sync: this.sync,
 			enabled: this.#videoEnabled,
 			priority: this.in.video.priority,
-			onFrameTiming: props.onVideoTiming,
+			measureTiming: props.video?.measureTiming,
 		});
 		this.audio = new Audio.Decoder({
 			source: audioSource,
