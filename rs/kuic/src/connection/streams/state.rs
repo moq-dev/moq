@@ -6,12 +6,12 @@ use std::{
 };
 
 use bytes::BufMut;
-use indexmap::IndexSet;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace};
 
 use super::{
 	Next, Reader, Recv, Retransmits, Schedule, Send, SendState, StreamHalf, ThinRetransmits,
+	admission::{self, Admission},
 	lease::Rank,
 	send::{End, Error, Stop},
 };
@@ -71,12 +71,14 @@ pub(crate) struct StreamsState {
 
 	/// The waiters on the streams and the connection, woken as their state changes
 	pub(crate) waits: Waits,
-	/// Streams blocked on connection-level flow control or stream window space
-	///
-	/// Deduplicated waiters with constant-time removal. Cancellation may change wake order.
-	pub(super) connection_blocked: IndexSet<StreamId, FxBuildHasher>,
+	/// Writers waiting for connection-level flow control or send window space, in priority order,
+	/// and the credit granted to the ones woken
+	pub(super) admission: Admission,
 	/// Connection-level flow control budget dictated by the peer
 	pub(super) max_data: u64,
+	/// The peer's initial connection window, which sizes the headroom kept for higher-priority
+	/// writers
+	peer_window: u64,
 	/// The initial receive window
 	pub(super) receive_window: u64,
 	/// Limit on incoming data, which is transmitted through `MAX_DATA` frames
@@ -234,8 +236,9 @@ impl StreamsState {
 			send_streams: 0,
 			pending: Schedule::new(),
 			waits: Waits::default(),
-			connection_blocked: IndexSet::default(),
+			admission: Admission::default(),
 			max_data: 0,
+			peer_window: 0,
 			receive_window: receive_window.into(),
 			local_max_data: receive_window.into(),
 			window_max_data: receive_window.into(),
@@ -304,6 +307,7 @@ impl StreamsState {
 			}
 			self.max[dir as usize] = count;
 		}
+		self.peer_window = params.initial_max_data.into();
 		self.received_max_data(params.initial_max_data);
 	}
 
@@ -598,7 +602,7 @@ impl StreamsState {
 		};
 		let stream = stream_opt.get_or_insert_with(|| Send::new(max_send_data));
 
-		self.connection_blocked.swap_remove(&id);
+		self.admission.remove(id);
 		// A stream a quiesce stopped is reset by the quiesce, which the peer's stop replaces: it
 		// reads nothing more, so it is reset now, keeping nothing.
 		let quiesced = match stream.stopped {
@@ -726,7 +730,7 @@ impl StreamsState {
 	// function, `receive_lease_counted::read/streams_1[packets_2]` runs 0.12% more instructions;
 	// `#[inline(never)]` here saved under 0.1%, so the compiler keeps the choice)
 	fn accrue_credit(&mut self, now: Instant, closed: bool) {
-		let waiting = !closed && self.data_sent == self.max_data && !self.connection_blocked.is_empty();
+		let waiting = !closed && self.data_sent == self.max_data && !self.admission.is_empty();
 		let stalls = &mut self.send_stalls;
 		if let Episode::Since(since) = stalls.episode {
 			stalls.total += now.saturating_duration_since(since);
@@ -1243,18 +1247,18 @@ impl StreamsState {
 		Ok(())
 	}
 
-	/// Wake the writer of a stream whose flow control limit just rose past what it has written
+	/// Wake the writer of a stream whose flow control limit just rose past what it has written,
+	/// once it is its turn for connection credit
 	fn send_unblocked(&mut self, id: StreamId) {
 		let stream = self.send.get(&id).and_then(|s| s.as_ref()).unwrap();
 		if !stream.is_writable() || stream.peer_stopped() {
 			return;
 		}
-		if self.write_limit() > 0 {
-			self.waits.wake(id, Wait::Write);
-			return;
-		}
-		// Still blocked on the connection window, so wait in the list that wakes when it relaxes
-		self.connection_blocked.insert(id);
+		let rank = admission::Rank::new(self.pending.slot_priority(&stream.slot), stream.priority);
+		// What it tried to write is unknown, but the new stream credit bounds it.
+		let demand = stream.max_data - stream.offset();
+		self.admission.wait(id, rank, demand);
+		self.pass_credit();
 	}
 
 	/// Whether the local send buffer prevents the application from writing more data.
@@ -1269,25 +1273,54 @@ impl StreamsState {
 			.min(self.send_window.saturating_sub(self.buffered_data))
 	}
 
-	/// Wake the writers blocked on the connection window, once it has room
+	/// Hand credit to the writers blocked on the connection window, once it has room
 	///
 	/// Called wherever the room grows: the peer raising `MAX_DATA`, or buffered data leaving the
-	/// send window.
+	/// send window. Each such event also revokes grants their writers left unpolled since the
+	/// event before.
 	pub(super) fn unblock(&mut self) {
-		if self.write_limit() == 0 {
+		self.admission.age();
+		self.pass_credit();
+	}
+
+	/// Grant the credit nobody holds to the waiting writers, highest rank first, waking each
+	///
+	/// Stops at the first writer the headroom above it leaves nothing, since every writer behind
+	/// it keeps at least as much.
+	pub(super) fn pass_credit(&mut self) {
+		if self.admission.is_empty() {
 			return;
 		}
-		while let Some(id) = self.connection_blocked.pop() {
+		let base = self.headroom_base();
+		loop {
+			let free = self.write_limit().saturating_sub(self.admission.granted());
+			let Some(rank) = self.admission.top().filter(|_| free > 0) else {
+				return;
+			};
+			let allowed = free.saturating_sub(rank.headroom(base, |p, cap| self.pending.levels_above(p, cap)));
+			if allowed == 0 {
+				return;
+			}
+			let (id, demand) = self.admission.pop().expect("a writer is waiting");
 			let Some(stream) = self.send.get(&id).and_then(|s| s.as_ref()) else {
 				continue;
 			};
-
 			// If it's no longer sensible to write to a stream (even to detect an error) then don't
-			// report it.
-			if stream.is_writable() && !stream.peer_stopped() && stream.max_data > stream.offset() {
+			// report it. A writer nobody polls for any more waits again on its next poll.
+			if stream.is_writable()
+				&& !stream.peer_stopped()
+				&& stream.max_data > stream.offset()
+				&& self.waits.is_waiting(id, Wait::Write)
+			{
+				self.admission.grant(id, demand.min(allowed));
 				self.waits.wake(id, Wait::Write);
 			}
 		}
+	}
+
+	/// The headroom base for this connection's windows.
+	pub(super) fn headroom_base(&self) -> u64 {
+		admission::headroom_base(self.send_window, self.peer_window)
 	}
 
 	/// Queues MAX_STREAM_ID frames in `pending` if needed
@@ -1649,13 +1682,14 @@ impl StreamsState {
 		}
 		self.waits.wake_ended();
 		if half == StreamHalf::Send {
-			self.connection_blocked.swap_remove(&id);
+			let granted = self.admission.remove(id);
 			self.send_streams -= 1;
 			if self.send.capacity() > self.send.len().saturating_mul(4) {
 				self.send.shrink_to_fit();
 			}
-			if self.connection_blocked.capacity() > self.connection_blocked.len().saturating_mul(4) {
-				self.connection_blocked.shrink_to_fit();
+			self.admission.shrink();
+			if granted {
+				self.pass_credit();
 			}
 		} else {
 			// Contract geometrically, so a surviving stream cannot pin a burst's empty slots and
@@ -1970,16 +2004,16 @@ mod tests {
 			};
 			assert_eq!(stream.try_write(&mut &b"blocked"[..]), Poll::Pending);
 			assert_eq!(stream.try_write(&mut &b"blocked"[..]), Poll::Pending);
-			assert_eq!(stream.state.connection_blocked.len(), 1);
+			assert_eq!(stream.state.admission.len(), 1);
 			stream.reset(0u32.into()).unwrap();
 			assert!(
-				stream.state.connection_blocked.is_empty(),
+				stream.state.admission.is_empty(),
 				"reset writer no longer waits for credit"
 			);
 			assert_eq!(stream.write(&mut &b"blocked"[..]), Err(send::Error::Closed));
 			server.reset_acked(id, 0);
 			assert!(server.send.is_empty());
-			assert!(server.connection_blocked.is_empty());
+			assert!(server.admission.is_empty());
 		}
 		assert_eq!(server.write_limit(), 0);
 	}
@@ -2014,7 +2048,7 @@ mod tests {
 			fin: true,
 		});
 		assert!(server.send.is_empty());
-		assert!(server.connection_blocked.is_empty());
+		assert!(server.admission.is_empty());
 		assert_eq!(server.write_limit(), 0);
 	}
 
@@ -2074,7 +2108,7 @@ mod tests {
 			stream.closed = true;
 			assert_eq!(stream.write(&mut &b"closed"[..]), Err(send::Error::Stopped(code)));
 			stream.closed = false;
-			assert!(stream.state.connection_blocked.is_empty());
+			assert!(stream.state.admission.is_empty());
 			assert_eq!(stream.state.write_limit(), 0);
 			assert_eq!(stream.state.send[&holder].as_ref().unwrap().pending.buffered(), 1);
 		}
@@ -2134,12 +2168,12 @@ mod tests {
 		let wakes = |writers: &[Counter]| writers.iter().map(Counter::wakes).collect::<Vec<_>>();
 		let before = wakes(&writers);
 		assert_eq!(before[3], 0);
-		assert_eq!(server.connection_blocked.len(), 1);
+		assert_eq!(server.admission.len(), 1);
 		server.received_max_data(1024u32.into());
 		let mut expected = before;
 		expected[3] = 1;
 		assert_eq!(wakes(&writers), expected, "only the live writer wakes");
-		assert!(server.connection_blocked.is_empty());
+		assert!(server.admission.is_empty());
 	}
 
 	/// A write blocked on the peer's credit starts one episode per limit, timed from the first
@@ -4390,7 +4424,7 @@ mod tests {
 		let mut stream = send::Stream::new(second, &mut server, &mut pending, false);
 		assert_eq!(stream.write(&mut &b""[..]), Ok(0));
 		assert!(!pending.data_blocked);
-		assert!(server.connection_blocked.is_empty());
+		assert!(server.admission.is_empty());
 	}
 
 	#[test]

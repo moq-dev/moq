@@ -16076,10 +16076,6 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "indexmap";
-            packageId = "indexmap 2.14.2";
-          }
-          {
             name = "kio";
             packageId = "kio";
           }

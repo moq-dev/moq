@@ -6,7 +6,7 @@ use bytes::Buf;
 use thiserror::Error;
 use tracing::trace;
 
-use super::{StreamsState, schedule::Slot};
+use super::{StreamsState, admission::Rank, schedule::Slot};
 use crate::connection::{ConnectionTag, send_buffer::SendBuffer, spaces::Retransmits, waits::Wait};
 use crate::{StreamId, VarInt, frame};
 
@@ -496,19 +496,37 @@ impl<'a> Stream<'a> {
 			return Ok(None);
 		}
 
-		let limit = self.state.write_limit();
+		let room = self.state.write_limit();
+		let base = self.state.headroom_base();
 		let max_data = self.state.max_send_data(self.id);
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
 			return Err(self.gone());
 		};
+		let rank = Rank::new(self.state.pending.slot_priority(&stream.slot), stream.priority);
+		let demand = data.remaining() as u64;
+		let pending = &self.state.pending;
+		let limit = self
+			.state
+			.admission
+			.admit(self.id, room, demand, Rank::max_headroom(base), || {
+				rank.headroom(base, |priority, cap| pending.levels_above(priority, cap))
+			});
 		let was_pending = stream.is_pending();
-		let Some(written) = stream.write(data, limit)? else {
+		let written = match stream.write(data, limit) {
+			Ok(written) => written,
+			Err(e) => {
+				// The poll ended any grant, which a stream that cannot write passes on
+				self.state.pass_credit();
+				return Err(e);
+			}
+		};
+		let Some(written) = written else {
 			if limit == 0 {
 				trace!(
 					stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
 					"write blocked by connection-level flow control or send window"
 				);
-				self.state.connection_blocked.insert(self.id);
+				self.state.admission.wait(self.id, rank, demand);
 				// Only report the peer's limit, not our own send window.
 				if self.state.data_sent == self.state.max_data {
 					// A new episode wakes a transmit to date it, even with no new DATA_BLOCKED.
@@ -522,23 +540,28 @@ impl<'a> Stream<'a> {
 						self.state.waits.wake_transmit();
 					}
 				}
-			} else if stream.data_blocked_limit != Some(stream.max_data) {
-				stream.data_blocked_limit = Some(stream.max_data);
-				self.pending.stream_data_blocked.insert(self.id);
-				self.state.waits.wake_transmit();
+			} else {
+				if stream.data_blocked_limit != Some(stream.max_data) {
+					stream.data_blocked_limit = Some(stream.max_data);
+					self.pending.stream_data_blocked.insert(self.id);
+					self.state.waits.wake_transmit();
+				}
+				// Blocked on its own stream credit, so a grant it held passes on
+				self.state.pass_credit();
 			}
 			return Ok(None);
 		};
-		if written == 0 {
-			return Ok(Some(0));
+		if written > 0 {
+			self.state.data_sent += written as u64;
+			self.state.buffered_data += written as u64;
+			trace!(stream = %self.id, "wrote {} bytes", written);
+			if !was_pending {
+				self.state.pending.push(self.id, &mut stream.slot, stream.priority);
+			}
+			self.state.waits.wake_transmit();
 		}
-		self.state.data_sent += written as u64;
-		self.state.buffered_data += written as u64;
-		trace!(stream = %self.id, "wrote {} bytes", written);
-		if !was_pending {
-			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
-		}
-		self.state.waits.wake_transmit();
+		// What the writer left of the credit it was granted passes on
+		self.state.pass_credit();
 		Ok(Some(written))
 	}
 
@@ -638,9 +661,11 @@ impl<'a> Stream<'a> {
 		};
 		let was_pending = stream.is_pending();
 		stream.finish()?;
-		self.state.connection_blocked.swap_remove(&self.id);
 		if !was_pending {
 			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
+		}
+		if self.state.admission.remove(self.id) {
+			self.state.pass_credit();
 		}
 		// A writer waiting on it learns it is closed.
 		self.state.waits.wake(self.id, Wait::Write);
@@ -797,7 +822,7 @@ impl<'a> Stream<'a> {
 		// credit based on the final offset communicated in the RESET_STREAM frame we send.
 		let buffered = stream.pending.buffered();
 		let send = stream.reset(error_code, reliable_size, ahead);
-		self.state.connection_blocked.swap_remove(&self.id);
+		self.state.admission.remove(self.id);
 		self.state.buffered_data -= buffered - stream.pending.buffered();
 		// The reset may drop the last of what the peer had yet to acknowledge, which a quiesce
 		// waits for, as a peer's earlier STOP_SENDING has it.

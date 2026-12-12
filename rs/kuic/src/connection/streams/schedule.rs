@@ -192,6 +192,8 @@ pub(super) struct Schedule<K, D> {
 	streams: usize,
 	/// Datagrams [`Self::defer_datagram`] took out of line until [`Self::restore`].
 	deferred: Vec<(Option<usize>, Key, Item<K, D>)>,
+	/// How many groups at each priority some stream names.
+	member_levels: BTreeMap<i64, usize>,
 }
 
 impl<K: Copy, D> Schedule<K, D> {
@@ -207,6 +209,7 @@ impl<K: Copy, D> Schedule<K, D> {
 			frames: BTreeMap::new(),
 			streams: 0,
 			deferred: Vec::new(),
+			member_levels: BTreeMap::new(),
 		}
 	}
 
@@ -261,12 +264,44 @@ impl<K: Copy, D> Schedule<K, D> {
 		self.groups[group].priority
 	}
 
+	/// The priority of the group a stream belongs to, or `None` while ungrouped.
+	pub(super) fn slot_priority(&self, slot: &Slot) -> Option<i64> {
+		slot.group.map(|group| self.groups[group].priority)
+	}
+
+	/// How many distinct priorities above `priority` have a group some stream names, up to `cap`.
+	pub(super) fn levels_above(&self, priority: i64, cap: usize) -> usize {
+		use std::ops::Bound::{Excluded, Unbounded};
+		self.member_levels
+			.range((Excluded(priority), Unbounded))
+			.take(cap)
+			.count()
+	}
+
+	fn add_level(&mut self, priority: i64) {
+		*self.member_levels.entry(priority).or_default() += 1;
+	}
+
+	fn remove_level(&mut self, priority: i64) {
+		let btree_map::Entry::Occupied(mut level) = self.member_levels.entry(priority) else {
+			unreachable!("a named group's level is counted");
+		};
+		*level.get_mut() -= 1;
+		if *level.get() == 0 {
+			level.remove();
+		}
+	}
+
 	/// Move a group to another priority level, keeping its credit.
 	pub(super) fn set_group_priority(&mut self, group: usize, priority: i64) {
 		if self.groups[group].priority == priority {
 			return;
 		}
 
+		if self.groups[group].members > 0 {
+			self.remove_level(self.groups[group].priority);
+			self.add_level(priority);
+		}
 		self.unindex(Some(group));
 		let ringed = self.groups[group].ring.is_some();
 		if ringed {
@@ -295,6 +330,9 @@ impl<K: Copy, D> Schedule<K, D> {
 		slot.group = group;
 		if let Some(group) = group {
 			self.groups[group].members += 1;
+			if self.groups[group].members == 1 {
+				self.add_level(self.groups[group].priority);
+			}
 		}
 		if queued {
 			self.push(id, slot, priority);
@@ -620,6 +658,9 @@ impl<K: Copy, D> Schedule<K, D> {
 	fn release(&mut self, slot: &mut Slot) {
 		if let Some(group) = slot.group.take() {
 			self.groups[group].members -= 1;
+			if self.groups[group].members == 0 {
+				self.remove_level(self.groups[group].priority);
+			}
 			self.free_group(group);
 		}
 	}
