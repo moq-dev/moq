@@ -195,6 +195,10 @@ pub(super) struct Schedule<K, D> {
 	deferred: Vec<(Option<usize>, Key, Item<K, D>)>,
 	/// How many groups some stream names at each priority, counted only once admission first
 	/// asks, as a connection short of send credit does, so the rest never pay for it.
+	#[expect(
+		clippy::box_collection,
+		reason = "a connection that never asks holds one pointer, inside its layout budget"
+	)]
 	member_levels: Option<Box<BTreeMap<i64, usize>>>,
 	/// Streams that name a group.
 	grouped: u32,
