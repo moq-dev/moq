@@ -1265,7 +1265,6 @@ impl Consumer {
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no handler
 	/// would serve a request for it.
 	pub fn datagrams(&self, name: &str) -> Result<datagram::Consumer, Error> {
-		let stats = self.stats.track(name);
 		let mut state = self.state.lock();
 		if state.closing {
 			return Err(Error::Stream(crate::StreamError::Unroutable));
@@ -1273,10 +1272,10 @@ impl Consumer {
 		if let Some(source) = &state.datagram_source {
 			let source = source.clone().ok_or(Error::Stream(crate::StreamError::Unroutable))?;
 			drop(state);
-			return Ok(source.datagrams(name)?.with_stats(stats));
+			return Ok(source.datagrams(name)?.with_stats(self.stats.track(name)));
 		}
 		if let Some(live) = state.datagrams.get(name)
-			&& let Some(consumer) = live.try_consume(stats.clone())
+			&& let Some(consumer) = live.try_consume(self.stats.track(name))
 		{
 			return Ok(consumer);
 		}
@@ -1284,7 +1283,10 @@ impl Consumer {
 			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 		let request = datagram::Request::new(name.into()).homed(Home(self.state.clone()));
-		let consumer = request.weak().try_consume(stats).expect("a fresh request is open");
+		let consumer = request
+			.weak()
+			.try_consume(self.stats.track(name))
+			.expect("a fresh request is open");
 		state.datagrams.insert(name.into(), request.weak());
 		// Requests their readers left are withdrawn, so the queue holds only what someone
 		// still waits for, however long a handler goes without taking any.
