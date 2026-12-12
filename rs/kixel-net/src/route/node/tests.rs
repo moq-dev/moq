@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use super::outbox::RAW;
 use super::*;
 use crate::route::relay::{Edit, Hop, Offer, Role};
 
@@ -1050,7 +1051,13 @@ impl Mirror {
 
 	/// A scoped neighbour asking for everything, and asked for nothing.
 	fn scoped(node: &Node, tag: u64, peer_id: u64) -> Self {
-		Self::new(node, tag, peer_id, Role::Scoped(Vec::new()), Role::Scoped(vec![Path::empty()]))
+		Self::new(
+			node,
+			tag,
+			peer_id,
+			Role::Scoped(Vec::new()),
+			Role::Scoped(vec![Path::empty()]),
+		)
 	}
 
 	/// What the neighbour asks `node` for reaches it.
@@ -1131,7 +1138,7 @@ fn unread_routing_churn_stays_bounded_and_converges() {
 		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
 		// Each claim is pending at most once per identity, beside each identity's route.
 		let pending = mirror.stream.pending();
-		assert!(pending <= 2 * (LIVE + 1), "round {round}: {pending} pending");
+		assert!(pending <= 2 * (LIVE + 1) + RAW, "round {round}: {pending} pending");
 		// It reads nothing for a long while, then now and then a little.
 		if round >= 1_000 && rng.below(10) == 0 {
 			mirror.read(rng.below(4) as usize);
@@ -1169,7 +1176,7 @@ fn unread_scoped_churn_stays_bounded_and_converges() {
 		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
 		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
 		let pending = mirror.stream.pending();
-		assert!(pending <= LIVE, "round {round}: {pending} pending");
+		assert!(pending <= LIVE + RAW, "round {round}: {pending} pending");
 		if round >= 1_000 && rng.below(10) == 0 {
 			mirror.read(rng.below(4) as usize);
 		}
@@ -1221,12 +1228,29 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 		}
 	};
 
+	// Each copy the neighbour holds of the far node's claims matches them.
+	let converged = |mirror: &Mirror| {
+		let far_id = far.me();
+		let state = far.lock();
+		for origin in [far_id, NodeName { marked: true, ..far_id }] {
+			let (_, claims) = state.router.own_as(origin);
+			let copies: Vec<_> = (mirror.router.copies().into_iter())
+				.filter(|(id, _, _)| *id == origin)
+				.map(|(_, _, items)| items.clone())
+				.collect();
+			assert!(claims.is_empty() || !copies.is_empty(), "{origin:?}: no copy");
+			for copy in copies {
+				assert_eq!(copy, claims, "{origin:?}");
+			}
+		}
+	};
+
 	const LIVE: usize = 20;
 	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("far/{i}"))).collect();
 	let mut rng = Rng(13);
 	let mut session = link(100);
 	pump(&session);
-	for round in 0..300 {
+	for round in 0..600 {
 		churn(&far, &mut rng, &names, round);
 		pump(&session);
 		match rng.below(6) {
@@ -1244,9 +1268,18 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 		}
 		// The far node's two identities, each a route and its claims, and a notice or two.
 		let pending = mirror.stream.pending();
-		assert!(pending <= 2 * (LIVE + 1) + 4, "round {round}: {pending} pending");
-		if round >= 150 && rng.below(8) == 0 {
-			mirror.read(rng.below(6) as usize);
+		assert!(pending <= 2 * (LIVE + 1) + 4 + RAW, "round {round}: {pending} pending");
+		// It reads nothing for a while, then a little now and then, then keeps up only
+		// at times, so what is queued is sent now as queued and now coalesced.
+		match round {
+			..150 => {}
+			150..300 if rng.below(8) == 0 => mirror.read(rng.below(6) as usize),
+			150..300 => {}
+			_ if rng.below(3) == 0 => {
+				mirror.read_all();
+				converged(&mirror);
+			}
+			_ => {}
 		}
 	}
 	mirror.read_all();
@@ -1257,18 +1290,5 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 		mirror.drain,
 		mirror.ended
 	);
-	let far_id = far.me();
-	let far_marked = NodeName { marked: true, ..far_id };
-	let state = far.lock();
-	for origin in [far_id, far_marked] {
-		let (_, claims) = state.router.own_as(origin);
-		let copies: Vec<_> = (mirror.router.copies().into_iter())
-			.filter(|(id, _, _)| *id == origin)
-			.map(|(_, _, items)| items.clone())
-			.collect();
-		assert!(claims.is_empty() || !copies.is_empty(), "{origin:?}: no copy");
-		for copy in copies {
-			assert_eq!(copy, claims, "{origin:?}");
-		}
-	}
+	converged(&mirror);
 }

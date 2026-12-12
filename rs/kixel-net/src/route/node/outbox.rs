@@ -13,6 +13,10 @@
 //! what was queued before one goes before it. Within that, a closed session (`Dead`) goes
 //! first, while the routes it names stand at the peer, then what starts, then what
 //! changes, then what goes, so a claim moving between claimants arrives before it leaves.
+//!
+//! A peer that keeps up never meets any of that: what the router queues waits as queued
+//! while the outbox holds nothing coalesced, until a later flush brings it past [`RAW`]
+//! changes, when all of it is coalesced until sent.
 
 use std::{
 	collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
@@ -27,12 +31,22 @@ use crate::route::{
 	relay::{Edit, Hop, NodeName, Offer, Queued, precedence},
 };
 
+/// How many changes later flushes may add to what waits as queued before the outbox
+/// coalesces it: a peer reading a little behind is still sent each change as queued.
+pub(super) const RAW: usize = 64;
+
 /// What a session has yet to act on.
 #[derive(Default)]
 pub(super) struct Outbox {
 	/// Edits of what this node asks the peer for, oldest first. They answer nothing the
 	/// peer asked, so they order with nothing else sent.
 	asks: VecDeque<Edit>,
+	/// What the router queued, as it queued it, while `epochs` is empty.
+	raw: VecDeque<Queued<crate::Identity, super::Attr>>,
+	/// The flush of the router `raw` last took a message from.
+	flush: u64,
+	/// How many changes `raw` holds.
+	weight: usize,
 	/// What it has yet to send, cut at each marker, oldest first.
 	epochs: VecDeque<Epoch>,
 	/// The route of each forwarding node the peer holds from this node, as sent.
@@ -42,6 +56,9 @@ pub(super) struct Outbox {
 	pub serve: VecDeque<Output>,
 	/// The session is leaving: it sends nothing more.
 	muted: bool,
+	/// Coalesce everything, as if the peer had fallen behind.
+	#[cfg(test)]
+	eager: bool,
 }
 
 /// A route the peer holds.
@@ -70,7 +87,9 @@ struct Epoch {
 
 enum Marker {
 	/// An `Edited`, which drops every route at both sides when `cleared`.
-	Edited { cleared: bool },
+	Edited {
+		cleared: bool,
+	},
 	Synced(Path),
 }
 
@@ -191,7 +210,9 @@ impl Origin {
 			let held: Vec<bool> = existed.iter().map(|existed| *existed && !self.fresh).collect();
 			let gone = |((_, change), held): (&(Broadcast, Change), &bool)| !held && !matches!(change, Change::Live(_));
 			if !changes.iter().zip(&held).any(gone) {
-				self.lives = (changes.iter()).filter(|(_, change)| matches!(change, Change::Live(_))).count();
+				self.lives = (changes.iter())
+					.filter(|(_, change)| matches!(change, Change::Live(_)))
+					.count();
 				self.claims = Claims::One(changes, held);
 				return;
 			}
@@ -241,7 +262,10 @@ impl Origin {
 		let Claims::Many(claims) = claims else {
 			unreachable!("returned above")
 		};
-		claims.into_iter().map(|(broadcast, pending)| (broadcast, pending.change)).collect()
+		claims
+			.into_iter()
+			.map(|(broadcast, pending)| (broadcast, pending.change))
+			.collect()
 	}
 
 	/// Whether it has nothing left to send.
@@ -282,12 +306,16 @@ impl Epoch {
 			return Some(Msg::Drain { node });
 		}
 		// What starts or changes, before any claim of it.
-		let offered = (self.origins.iter_mut()).find(|(_, origin)| matches!(origin.route, Route::Offer(_) | Route::Reset(_)));
+		let offered =
+			(self.origins.iter_mut()).find(|(_, origin)| matches!(origin.route, Route::Offer(_) | Route::Reset(_)));
 		if let Some((&id, origin)) = offered {
 			let msg = match std::mem::take(&mut origin.route) {
 				Route::Reset(offer) if wire.remove(&id).is_some() => {
 					origin.route = Route::Offer(offer);
-					Msg::Route { origin: id, offer: None }
+					Msg::Route {
+						origin: id,
+						offer: None,
+					}
 				}
 				Route::Reset(offer) | Route::Offer(offer) => {
 					let path = offer.path.clone();
@@ -319,7 +347,10 @@ impl Epoch {
 		// What goes, once what replaces it arrived.
 		while let Some((id, _)) = self.origins.pop_first() {
 			if wire.remove(&id).is_some() {
-				return Some(Msg::Route { origin: id, offer: None });
+				return Some(Msg::Route {
+					origin: id,
+					offer: None,
+				});
 			}
 		}
 		// A draining node a route sent here names.
@@ -372,7 +403,11 @@ impl Epoch {
 			if origin.idle() {
 				self.origins.remove(&id);
 			}
-			return Some(Msg::Claims { origin: id, changes, floor });
+			return Some(Msg::Claims {
+				origin: id,
+				changes,
+				floor,
+			});
 		}
 		let id = first(&|origin| origin.lives > 0).or_else(|| first(&|_| true))?;
 		let origin = self.origins.get_mut(&id).expect("found above");
@@ -382,14 +417,18 @@ impl Epoch {
 		if origin.idle() {
 			self.origins.remove(&id);
 		}
-		Some(Msg::Claims { origin: id, changes, floor })
+		Some(Msg::Claims {
+			origin: id,
+			changes,
+			floor,
+		})
 	}
 }
 
 impl Outbox {
 	/// Whether nothing is left to send.
 	pub fn is_empty(&self) -> bool {
-		self.asks.is_empty() && self.epochs.is_empty()
+		self.asks.is_empty() && self.raw.is_empty() && self.epochs.is_empty()
 	}
 
 	/// Drop the epochs at either end left with nothing to send, so none is ever held.
@@ -421,16 +460,38 @@ impl Outbox {
 		wired || queued
 	}
 
-	/// Take what the router queued for the peer.
-	pub fn push(&mut self, queued: Queued<crate::Identity, super::Attr>) {
-		self.queue(queued);
+	/// Take what the router queued for the peer, in its `flush`th flush.
+	pub fn push(&mut self, queued: Queued<crate::Identity, super::Attr>, flush: u64) {
+		if self.muted {
+			return;
+		}
+		if let Msg::Ask(edit) = queued.msg {
+			self.asks.push_back(edit);
+			return;
+		}
+		#[cfg(test)]
+		let eager = self.eager;
+		#[cfg(not(test))]
+		let eager = false;
+		// The peer read nearly everything before this flush: what it reads next is this, as
+		// queued.
+		let weight = weight(&queued.msg);
+		let room = self.raw.is_empty() || self.flush == flush || self.weight + weight <= RAW;
+		if !eager && self.epochs.is_empty() && room {
+			self.flush = flush;
+			self.weight += weight;
+			self.raw.push_back(queued);
+			return;
+		}
+		// The peer fell behind: coalesce what it has yet to read, and what follows until sent.
+		self.weight = 0;
+		for queued in std::mem::take(&mut self.raw).into_iter().chain([queued]) {
+			self.queue(queued);
+		}
 		self.trim();
 	}
 
 	fn queue(&mut self, queued: Queued<crate::Identity, super::Attr>) {
-		if self.muted {
-			return;
-		}
 		let Queued { msg, existed, cleared } = queued;
 		match msg {
 			Msg::Ask(edit) => self.asks.push_back(edit),
@@ -458,9 +519,14 @@ impl Outbox {
 					Some(epoch) if epoch.markers.is_empty() => 1,
 					_ => 0,
 				});
-				let queued = (self.epochs.iter().take(earlier).flat_map(|epoch| epoch.origins.values())).any(|origin| {
-					matches!(&origin.route, Route::Offer(offer) | Route::Reset(offer) if offer.path.contains(&hop))
-				});
+				let queued = (self
+					.epochs
+					.iter()
+					.take(earlier)
+					.flat_map(|epoch| epoch.origins.values()))
+				.any(
+					|origin| matches!(&origin.route, Route::Offer(offer) | Route::Reset(offer) if offer.path.contains(&hop)),
+				);
 				let dead = &mut self.open().dead;
 				if (wired || queued) && !dead.iter().any(|(named, _)| *named == hop) {
 					dead.push_back((hop, far));
@@ -537,6 +603,16 @@ impl Outbox {
 		if let Some(edit) = self.asks.pop_front() {
 			return Some(Msg::Ask(edit));
 		}
+		if let Some(Queued {
+			msg,
+			existed: _,
+			cleared,
+		}) = self.raw.pop_front()
+		{
+			self.weight -= weight(&msg);
+			self.sent(&msg, cleared);
+			return Some(msg);
+		}
 		while let Some(epoch) = self.epochs.front_mut() {
 			if let Some(msg) = epoch.next(&mut self.wire) {
 				return Some(msg);
@@ -555,10 +631,33 @@ impl Outbox {
 		None
 	}
 
+	/// Track what the peer holds once `msg`, sent as the router queued it, reaches it.
+	fn sent(&mut self, msg: &Msg, cleared: bool) {
+		match msg {
+			Msg::Route {
+				origin,
+				offer: Some(offer),
+			} => {
+				let path = offer.path.clone();
+				self.wire.insert(*origin, Wired { path, ended: false });
+			}
+			Msg::Route { origin, offer: None } => _ = self.wire.remove(origin),
+			Msg::Dead { hop, .. } => {
+				for wired in self.wire.values_mut() {
+					wired.ended |= wired.path.contains(hop);
+				}
+			}
+			Msg::Edited if cleared => self.wire.clear(),
+			_ => {}
+		}
+	}
+
 	/// The session is leaving: nothing more is sent.
 	pub fn mute(&mut self) {
 		self.muted = true;
 		self.asks.clear();
+		self.raw.clear();
+		self.weight = 0;
 		self.epochs.clear();
 		self.wire.clear();
 	}
@@ -568,9 +667,22 @@ impl Outbox {
 	pub fn pending(&self) -> usize {
 		let epoch = |epoch: &Epoch| {
 			let origins: usize = epoch.origins.values().map(|origin| 1 + origin.claims.len()).sum();
-			origins + epoch.dead.len() + epoch.drain.len() + epoch.arrive.len() + epoch.depart.len() + epoch.markers.len()
+			origins
+				+ epoch.dead.len()
+				+ epoch.drain.len()
+				+ epoch.arrive.len()
+				+ epoch.depart.len()
+				+ epoch.markers.len()
 		};
-		self.asks.len() + self.epochs.iter().map(epoch).sum::<usize>()
+		self.asks.len() + self.weight + self.epochs.iter().map(epoch).sum::<usize>()
+	}
+}
+
+/// How many changes `msg` carries.
+fn weight(msg: &Msg) -> usize {
+	match msg {
+		Msg::Claims { changes, .. } | Msg::Announce { changes } => 1 + changes.len(),
+		_ => 1,
 	}
 }
 

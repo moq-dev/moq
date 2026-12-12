@@ -248,6 +248,9 @@ struct State {
 	/// The next [`Served::lifecycle`].
 	next_lifecycle: u64,
 	queues: HashMap<Key, kio::Shared<Outbox>>,
+	/// How many times the router's output went to the queues, so each tells one flush from
+	/// the next.
+	flushes: u64,
 	/// Each session's own key, by the tag every stream of the session shares.
 	tags: HashMap<u64, Key>,
 	/// The mounts of each session's own key.
@@ -395,6 +398,7 @@ impl Node {
 				next_key: OWN.end,
 				next_lifecycle: 0,
 				queues: HashMap::new(),
+				flushes: 0,
 				tags: HashMap::new(),
 				mounts: HashMap::new(),
 				lanes: BTreeMap::new(),
@@ -910,9 +914,10 @@ impl State {
 	/// Queue what the router has to say, and bring what the origin serves in line with
 	/// what its reader shows.
 	fn flush(&mut self, node: &Node) {
+		self.flushes += 1;
 		for (to, queued) in self.router.queued() {
 			if let Some(queue) = self.queues.get(&to) {
-				queue.lock().push(queued);
+				queue.lock().push(queued, self.flushes);
 			}
 		}
 		let ended: BTreeSet<Broadcast> = (self.router.events().into_iter())

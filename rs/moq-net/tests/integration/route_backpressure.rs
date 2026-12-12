@@ -113,6 +113,9 @@ async fn a_silent_routing_peer_still_stalls_out() {
 	churn(&a, &pair).await;
 	assert_eq!(pair.client_transport.close_reason(), None);
 	kio::clock::sleep(Duration::from_secs(15)).await;
-	let (_, reason) = pair.client_transport.close_reason().expect("`A` closed the stalled link");
+	let (_, reason) = pair
+		.client_transport
+		.close_reason()
+		.expect("`A` closed the stalled link");
 	assert_eq!(reason, "announce stream stalled");
 }
