@@ -28,8 +28,8 @@ sample of job timings:
 Public repositories are not billed, but the org is capped at 60 concurrent
 hosted jobs and 5 macOS jobs (Team plan), and that macOS cap is the queue.
 In the sample, macOS spend came from Platform on PRs (about a third),
-OBS (a quarter), Nightly's release tarballs, Swift, and the Release Dart FFI
-dry run on PRs (five macOS builds per run). On Linux the PR Check and Test
+OBS (a quarter), Nightly's release tarballs, and Swift (a since-deleted Release
+Dart FFI dry run also took five macOS builds per run). On Linux the PR Check and Test
 jobs and the `cache.yml` warm dominate. A branch's PR Check runs a median 2
 and a p90 5 times before it merges.
 

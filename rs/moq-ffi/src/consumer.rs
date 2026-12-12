@@ -20,9 +20,9 @@ fn raw_frame(frame: moq_net::frame::Frame) -> MoqFrame {
 /// where it starts, and how late it may fall.
 ///
 /// [`moq_subscription_defaults`] carries moq-net's default: no `min` and a zero `max`. Uniffi
-/// can't default a duration, so Kotlin and Swift name both fields, the Python, Go, and Dart
-/// wrappers leave an omitted `min` unstated and default an omitted `max` to zero, and a bare C or
-/// C++ record leaves both unset.
+/// can't default a duration, so Kotlin and Swift name both fields, the Python and Go wrappers
+/// leave an omitted `min` unstated and default an omitted `max` to zero, and a bare C or C++
+/// record leaves both unset.
 #[derive(Clone, Copy, Debug, uniffi::Record)]
 pub struct MoqDelay {
 	/// The target latency: the playout or jitter-buffer delay held behind the live edge, or null

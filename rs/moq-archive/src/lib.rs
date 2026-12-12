@@ -33,6 +33,17 @@
 //! producer is the prefix's only writer sets [`producer::Config::exclusive`] to write them with
 //! plain PUTs instead.
 //!
+//! A host finishes a producer early with a [`producer::Finisher`]: the prefix then reads exactly
+//! like one whose broadcast ended, each track's `end` just past its last stored frame or group
+//! end, mid-group if need be.
+//!
+//! Under a store lifecycle rule that expires every object by its own age, a track's `.info`,
+//! written once, would expire first while newer objects of its track remain.
+//! [`producer::Config::info_refresh`] rewrites it, byte for byte, while the track stores objects,
+//! so it lives about as long as the track's media. A [`Consumer`] skips any track directory whose
+//! `.info` is gone, serving the rest, and a producer's resume skips one too unless that run lists
+//! the track while objects remain.
+//!
 //! `<track>` is the track name percent-encoded as one segment: everything but `A-Z a-z 0-9 _ -`
 //! is escaped with uppercase hex, so a name holding `/` stays one segment and none starts with
 //! `.`. A reader refuses a segment that is not in this canonical form.
