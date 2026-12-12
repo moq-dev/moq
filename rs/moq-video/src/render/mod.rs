@@ -34,8 +34,8 @@
 // `PixelBuffer` is deliberately not a doc link: the variant is Apple-only, so a
 // link to it fails the `-D warnings` rustdoc build on every other platform.
 //!
-//! Linux callers open the device on Vulkan, where wgpu enables DMA-BUF import
-//! wherever the driver supports it. A CPU
+//! Linux callers open the device with [`request_device`], which enables
+//! [`wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`] for that import. A CPU
 //! frame is uploaded as planes. Any other GPU surface, and any import that
 //! fails, is an error rather than a download, so a frame's path is settled
 //! where it is produced: decode or capture with [`output`] of the device to

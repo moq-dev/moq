@@ -253,7 +253,7 @@ usage-rs = "7.3.0"
 uuid = { version = "1.26", features = ["v7"] }
 web-transport-proto = "0.7.0"
 web-transport-trait = "0.5"
-wgpu = "31"
+wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
-use super::{err, extent, finish, submit};
+use super::{err, extent, finish};
 use crate::frame::vulkan::{self, Completion, Format, Handles, Image, Memory, Slot, Timeline, ash_contract};
 use crate::{Error, Size, Surface};
 
@@ -303,8 +303,8 @@ impl Export {
 				.transpose()?;
 			Ok(acquire.into_iter().chain([encoder.finish(), release.finish()]))
 		})();
-		let submission = match commands.and_then(|commands| submit(&self.queue, commands)) {
-			Ok(submission) => submission,
+		let submission = match commands {
+			Ok(commands) => self.queue.submit(commands),
 			Err(error) => {
 				self.pool.lock().unwrap().free.push(slot);
 				return Err(error);
@@ -457,7 +457,6 @@ impl Export {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage,
-			texture_binding_view_dimension: None,
 			view_formats: &[],
 		};
 		let hal_descriptor = wgpu::hal::TextureDescriptor {
@@ -469,7 +468,6 @@ impl Export {
 			format,
 			usage: wgpu::TextureUses::COPY_DST | wgpu::TextureUses::RESOURCE | wgpu::TextureUses::STORAGE_WRITE_ONLY,
 			memory_flags: wgpu::hal::MemoryFlags::empty(),
-			texture_binding_view_dimension: None,
 			view_formats: Vec::new(),
 		};
 		let (image, memory, semaphore) = cleanup.release();
@@ -490,15 +488,12 @@ impl Export {
 		};
 		drop(hal);
 		// SAFETY: as above; the image starts in `UNDEFINED`, which is the
-		// uninitialized state. wgpu cannot lazily clear a texture it did
-		// not create, so it is marked cleared: every copy writes the whole of it
-		// before anything reads it.
+		// uninitialized state.
 		let texture = unsafe {
 			self.device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
 				texture,
 				&descriptor,
 				wgpu::TextureUses::UNINITIALIZED,
-				true,
 			)
 		};
 		let target = Target {
@@ -840,7 +835,6 @@ mod tests {
 				usage: wgpu::TextureUsages::COPY_DST
 					| wgpu::TextureUsages::TEXTURE_BINDING
 					| wgpu::TextureUsages::STORAGE_BINDING,
-				texture_binding_view_dimension: None,
 				view_formats: &[],
 			};
 			let hal = device.as_hal::<wgpu::hal::api::Vulkan>().unwrap();
@@ -857,7 +851,6 @@ mod tests {
 						| wgpu::TextureUses::RESOURCE
 						| wgpu::TextureUses::STORAGE_WRITE_ONLY,
 					memory_flags: wgpu::hal::MemoryFlags::empty(),
-					texture_binding_view_dimension: None,
 					view_formats: Vec::new(),
 				},
 				None,
@@ -870,7 +863,6 @@ mod tests {
 				hal_texture,
 				&descriptor,
 				wgpu::TextureUses::STORAGE_WRITE_ONLY,
-				true,
 			);
 
 			// The contract has no `TRANSFER_SRC`, so copy it with the exporter's own

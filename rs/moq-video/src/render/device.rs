@@ -5,19 +5,25 @@ use crate::Error;
 /// Open `adapter`'s device as `descriptor` asks, plus what this module's
 /// zero-copy paths need where the adapter has it.
 ///
-/// On Linux that is the Vulkan extension that shares a timeline semaphore,
-/// which [`Exporter`](super::export::Exporter) hands an encoder and wgpu does not
-/// enable on its own. Elsewhere this is [`wgpu::Adapter::request_device`].
+/// On Linux that is DMA-BUF import for [`Renderer`](super::Renderer), and the
+/// Vulkan extension that shares a timeline semaphore, which
+/// [`Exporter`](super::export::Exporter) hands an encoder. wgpu enables neither on its
+/// own. Elsewhere this is [`wgpu::Adapter::request_device`].
 pub async fn request_device(
 	adapter: &wgpu::Adapter,
 	descriptor: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(wgpu::Device, wgpu::Queue), Error> {
+	#[cfg_attr(not(target_os = "linux"), allow(unused_mut, reason = "only Linux adds to it"))]
+	let mut descriptor = descriptor.clone();
 	#[cfg(target_os = "linux")]
-	if let Some(opened) = vulkan(adapter, descriptor)? {
-		return Ok(opened);
+	{
+		descriptor.required_features |= adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+		if let Some(opened) = vulkan(adapter, &descriptor)? {
+			return Ok(opened);
+		}
 	}
 	adapter
-		.request_device(descriptor)
+		.request_device(&descriptor)
 		.await
 		.map_err(|e| Error::render(anyhow::Error::new(e).context("open the GPU")))
 }

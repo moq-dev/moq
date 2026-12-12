@@ -3383,7 +3383,49 @@ rec {
           "runtime"
         ];
       };
-      "bit-set" = rec {
+      "bit-set 0.10.0" = rec {
+        crateName = "bit-set";
+        version = "0.10.0";
+        edition = "2021";
+        sha256 = "0z8ag0syljqc5i3px4dv4j6jd19xh995pg4yvc4hy1n3dj92zv09";
+        libName = "bit_set";
+        authors = [
+          "Alexis Beingessner <a.beingessner@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "bit-vec";
+            packageId = "bit-vec 0.9.1";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "borsh" = [
+            "dep:borsh"
+            "bit-vec/borsh"
+          ];
+          "borsh_std" = [ "borsh/std" ];
+          "default" = [ "std" ];
+          "miniserde" = [
+            "dep:miniserde"
+            "bit-vec/miniserde"
+          ];
+          "nanoserde" = [
+            "dep:nanoserde"
+            "bit-vec/nanoserde"
+          ];
+          "serde" = [
+            "dep:serde"
+            "bit-vec/serde"
+          ];
+          "serde_std" = [
+            "std"
+            "serde/std"
+          ];
+          "std" = [ "bit-vec/std" ];
+        };
+      };
+      "bit-set 0.11.1" = rec {
         crateName = "bit-set";
         version = "0.11.1";
         edition = "2021";
@@ -10868,9 +10910,9 @@ rec {
       };
       "glow" = rec {
         crateName = "glow";
-        version = "0.18.0";
+        version = "0.17.0";
         edition = "2021";
-        sha256 = "11hk5m3sir58y17wj8dmjhak7apqyms4dc0g6z1ia1rbpaq1hci6";
+        sha256 = "1dddw6wh5lm4apn1w6ikgh92w00n33pgwy6gndmwqr1k90f8w0r9";
         authors = [
           "Joshua Groves <josh@joshgroves.com>"
           "Dzmitry Malyshau <kvarkus@gmail.com>"
@@ -10879,53 +10921,23 @@ rec {
           {
             name = "js-sys";
             packageId = "js-sys";
-            target =
-              { target, features }:
-              (("wasm64" == target."arch" or null) && (!("emscripten" == target."os" or null)));
-          }
-          {
-            name = "js-sys";
-            packageId = "js-sys";
-            target =
-              { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+            target = { target, features }: ("wasm32" == target."arch" or null);
           }
           {
             name = "slotmap";
             packageId = "slotmap";
-            target =
-              { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+            target = { target, features }: ("wasm32" == target."arch" or null);
           }
           {
             name = "wasm-bindgen";
             packageId = "wasm-bindgen";
-            target =
-              { target, features }:
-              (("wasm64" == target."arch" or null) && (!("emscripten" == target."os" or null)));
-          }
-          {
-            name = "wasm-bindgen";
-            packageId = "wasm-bindgen";
-            target =
-              { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+            target = { target, features }: ("wasm32" == target."arch" or null);
           }
           {
             name = "web-sys";
             packageId = "web-sys";
             rename = "web_sys";
-            target =
-              { target, features }:
-              (("wasm64" == target."arch" or null) && (!("emscripten" == target."os" or null)));
-          }
-          {
-            name = "web-sys";
-            packageId = "web-sys";
-            rename = "web_sys";
-            target =
-              { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+            target = { target, features }: ("wasm32" == target."arch" or null);
             features = [
               "Document"
               "Element"
@@ -17125,43 +17137,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "macro_rules_attribute" = rec {
-        crateName = "macro_rules_attribute";
-        version = "0.2.3";
-        edition = "2018";
-        sha256 = "0g7dilhaav938fxgfi4fwp4bvpx2616k023680w5fyccc1nqzbmk";
-        authors = [
-          "Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "macro_rules_attribute-proc_macro";
-            packageId = "macro_rules_attribute-proc_macro";
-          }
-          {
-            name = "pastey";
-            packageId = "pastey";
-          }
-        ];
-        features = {
-          "verbose-expansions" = [ "macro_rules_attribute-proc_macro/verbose-expansions" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
-      };
-      "macro_rules_attribute-proc_macro" = rec {
-        crateName = "macro_rules_attribute-proc_macro";
-        version = "0.2.3";
-        edition = "2018";
-        sha256 = "0g5dfcskgss2w089qkh57952d1blm0zpvx2bl8q7km8jhb2s817w";
-        procMacro = true;
-        libName = "macro_rules_attribute_proc_macro";
-        libPath = "mod.rs";
-        authors = [
-          "Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>"
-        ];
-        features = {
-        };
-      };
       "matchers" = rec {
         crateName = "matchers";
         version = "0.2.0";
@@ -22147,7 +22122,7 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 31.0.1";
             optional = true;
             target = { target, features }: ("linux" == target."os" or null);
             features = [
@@ -22724,11 +22699,14 @@ rec {
         ];
 
       };
-      "naga" = rec {
+      "naga 30.0.2" = rec {
         crateName = "naga";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "027mnwkhy6wiy5k3r21xqay19l0v6nny37829wfr0l6dlqb9mfhp";
+        sha256 = "0qyig8h0n0bifw8jyj7zdqcpwa2xl9kdmxix2kfzzh16pxid63gx";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "arrayvec";
@@ -22737,7 +22715,7 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set";
+            packageId = "bit-set 0.10.0";
             usesDefaultFeatures = false;
           }
           {
@@ -22784,7 +22762,7 @@ rec {
           }
           {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
             name = "num-traits";
@@ -22887,7 +22865,217 @@ rec {
           "wgsl-out"
         ];
       };
-      "naga-types" = rec {
+      "naga 31.0.1" = rec {
+        crateName = "naga";
+        version = "31.0.1";
+        edition = "2021";
+        sha256 = "027mnwkhy6wiy5k3r21xqay19l0v6nny37829wfr0l6dlqb9mfhp";
+        dependencies = [
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "bit-set";
+            packageId = "bit-set 0.11.1";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "cfg-if";
+            packageId = "cfg-if";
+          }
+          {
+            name = "codespan-reporting";
+            packageId = "codespan-reporting";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "half";
+            packageId = "half";
+            usesDefaultFeatures = false;
+            features = [ "num-traits" ];
+          }
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [
+              "default-hasher"
+              "inline-more"
+            ];
+          }
+          {
+            name = "indexmap";
+            packageId = "indexmap 2.14.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "libm";
+            packageId = "libm";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "log";
+            packageId = "log";
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types 31.0.1";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "once_cell";
+            packageId = "once_cell";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "race"
+            ];
+          }
+          {
+            name = "rustc-hash";
+            packageId = "rustc-hash 1.1.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "spirv";
+            packageId = "spirv";
+            optional = true;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "unicode-ident";
+            packageId = "unicode-ident";
+            optional = true;
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "cfg_aliases";
+            packageId = "cfg_aliases";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [
+              "default-hasher"
+              "inline-more"
+              "serde"
+            ];
+          }
+          {
+            name = "spirv";
+            packageId = "spirv";
+          }
+        ];
+        features = {
+          "arbitrary" = [
+            "dep:arbitrary"
+            "bitflags/arbitrary"
+            "half/arbitrary"
+            "half/std"
+            "naga-types/arbitrary"
+          ];
+          "deserialize" = [
+            "dep:serde"
+            "bitflags/serde"
+            "half/serde"
+            "hashbrown/serde"
+            "naga-types/deserialize"
+          ];
+          "glsl-in" = [ "dep:pp-rs" ];
+          "serialize" = [
+            "dep:serde"
+            "bitflags/serde"
+            "half/serde"
+            "hashbrown/serde"
+            "naga-types/serialize"
+          ];
+          "spv-in" = [
+            "dep:petgraph"
+            "petgraph/graphmap"
+            "dep:spirv"
+          ];
+          "spv-out" = [ "dep:spirv" ];
+          "stderr" = [ "codespan-reporting/std" ];
+          "termcolor" = [ "codespan-reporting/termcolor" ];
+          "wgsl-in" = [ "dep:unicode-ident" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "spv-out"
+          "wgsl-in"
+        ];
+      };
+      "naga-types 30.0.2" = rec {
+        crateName = "naga-types";
+        version = "30.0.2";
+        edition = "2021";
+        sha256 = "0v8w4cg5wgy5d74rxywhsb0pqyb9k0d12r9mifqwywxnzrq42iql";
+        libName = "naga_types";
+        authors = [
+          "gfx-rs developers"
+        ];
+        dependencies = [
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [
+              "default-hasher"
+              "inline-more"
+            ];
+          }
+          {
+            name = "indexmap";
+            packageId = "indexmap 2.14.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "rustc-hash";
+            packageId = "rustc-hash 1.1.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "arbitrary" = [
+            "dep:arbitrary"
+            "std"
+            "indexmap/arbitrary"
+          ];
+          "deserialize" = [
+            "dep:serde"
+            "indexmap/serde"
+          ];
+          "serialize" = [
+            "dep:serde"
+            "indexmap/serde"
+          ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "naga-types 31.0.1" = rec {
         crateName = "naga-types";
         version = "31.0.1";
         edition = "2021";
@@ -22938,7 +23126,6 @@ rec {
             "indexmap/serde"
           ];
         };
-        resolvedDefaultFeatures = [ "std" ];
       };
       "nasm-rs" = rec {
         crateName = "nasm-rs";
@@ -56063,9 +56250,12 @@ rec {
       };
       "wgpu" = rec {
         crateName = "wgpu";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "1kxlm7vrmzzwi691sd7n1nighyn01mrnz44slvjhzhr1jhrdfyii";
+        sha256 = "03l12dlddhb6ykf87pvhdj4bq8f66iswhrhsj83n43i5akbc6vql";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "arrayvec";
@@ -56089,11 +56279,6 @@ rec {
             packageId = "cfg-if";
           }
           {
-            name = "concurrent-queue";
-            packageId = "concurrent-queue";
-            usesDefaultFeatures = false;
-          }
-          {
             name = "document-features";
             packageId = "document-features";
           }
@@ -56113,7 +56298,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
           }
           {
             name = "log";
@@ -56121,9 +56306,19 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
             optional = true;
             features = [ "termcolor" ];
+          }
+          {
+            name = "parking_lot";
+            packageId = "parking_lot";
+            optional = true;
+          }
+          {
+            name = "portable-atomic";
+            packageId = "portable-atomic";
+            target = { target, features }: (!("64" == target."has_atomic" or null));
           }
           {
             name = "profiling";
@@ -56142,12 +56337,12 @@ rec {
             optional = true;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
           }
           {
             name = "smallvec";
             packageId = "smallvec";
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            target = { target, features }: (!("wasm32" == target."arch" or null));
           }
           {
             name = "smallvec";
@@ -56165,7 +56360,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wasm-bindgen-futures";
@@ -56174,7 +56369,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
           }
           {
             name = "web-sys";
@@ -56183,7 +56378,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
             features = [
               "HtmlCanvasElement"
               "OffscreenCanvas"
@@ -56193,14 +56388,19 @@ rec {
             name = "wgpu-core";
             packageId = "wgpu-core";
             optional = true;
-            target =
-              { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wgpu-core";
             packageId = "wgpu-core";
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            optional = true;
+            target =
+              { target, features }:
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
+          }
+          {
+            name = "wgpu-core";
+            packageId = "wgpu-core";
+            target = { target, features }: (!("wasm32" == target."arch" or null));
             features = [
               "renderdoc"
               "wgsl"
@@ -56218,26 +56418,17 @@ rec {
             optional = true;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
-            features = [ "portable-atomic" ];
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wgpu-hal";
             packageId = "wgpu-hal";
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
-            features = [ "portable-atomic" ];
+            target = { target, features }: (!("wasm32" == target."arch" or null));
           }
           {
             name = "wgpu-hal";
             packageId = "wgpu-hal";
             target = { target, features }: ("emscripten" == target."os" or null);
-            features = [ "portable-atomic" ];
-          }
-          {
-            name = "wgpu-sync";
-            packageId = "wgpu-sync";
-            usesDefaultFeatures = false;
-            features = [ "portable-atomic" ];
           }
           {
             name = "wgpu-types";
@@ -56266,6 +56457,7 @@ rec {
           "counters" = [ "wgpu-core?/counters" ];
           "default" = [
             "std"
+            "parking_lot"
             "dx12"
             "metal"
             "gles"
@@ -56292,6 +56484,7 @@ rec {
             "dep:wgpu-hal"
             "dep:smallvec"
           ];
+          "parking_lot" = [ "dep:parking_lot" ];
           "serde" = [
             "wgpu-core?/serde"
             "wgpu-types/serde"
@@ -56302,9 +56495,7 @@ rec {
           ];
           "static-dxc" = [ "wgpu-core?/static-dxc" ];
           "std" = [
-            "concurrent-queue/std"
             "raw-window-handle/std"
-            "wgpu-sync/std"
             "wgpu-types/std"
             "wgpu-core?/std"
             "js-sys?/std"
@@ -56356,6 +56547,7 @@ rec {
           "dx12"
           "gles"
           "metal"
+          "parking_lot"
           "std"
           "vulkan"
           "web"
@@ -56365,10 +56557,13 @@ rec {
       };
       "wgpu-core" = rec {
         crateName = "wgpu-core";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "09r80xakbr2p3kmrvr0aqv64m8pna6jsl6s7r512gri23szdkdkd";
+        sha256 = "06igqs7814jm479g5paq4fzvid9a9cl8bdch031hiwlrxsi1srmd";
         libName = "wgpu_core";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "arrayvec";
@@ -56377,12 +56572,12 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set";
+            packageId = "bit-set 0.10.0";
             usesDefaultFeatures = false;
           }
           {
             name = "bit-vec";
-            packageId = "bit-vec 0.10.2";
+            packageId = "bit-vec 0.9.1";
             usesDefaultFeatures = false;
           }
           {
@@ -56421,16 +56616,27 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
           }
           {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
-            name = "num-traits";
-            packageId = "num-traits";
+            name = "once_cell";
+            packageId = "once_cell";
             usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "parking_lot";
+            packageId = "parking_lot";
+          }
+          {
+            name = "portable-atomic";
+            packageId = "portable-atomic";
+            optional = true;
+            target = { target, features }: (!("64" == target."has_atomic" or null));
           }
           {
             name = "profiling";
@@ -56445,11 +56651,6 @@ rec {
           {
             name = "rustc-hash";
             packageId = "rustc-hash 1.1.0";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "scopeguard";
-            packageId = "scopeguard";
             usesDefaultFeatures = false;
           }
           {
@@ -56474,23 +56675,17 @@ rec {
             target = { target, features }: ("emscripten" == target."os" or null);
           }
           {
-            name = "wgpu-core-deps-linux-android-bsd";
-            packageId = "wgpu-core-deps-linux-android-bsd";
+            name = "wgpu-core-deps-windows-linux-android";
+            packageId = "wgpu-core-deps-windows-linux-android";
             optional = true;
             target =
               { target, features }:
               (
-                ("linux" == target."os" or null)
+                (target."windows" or false)
+                || ("linux" == target."os" or null)
                 || ("android" == target."os" or null)
                 || ("freebsd" == target."os" or null)
-                || ("netbsd" == target."os" or null)
               );
-          }
-          {
-            name = "wgpu-core-deps-windows";
-            packageId = "wgpu-core-deps-windows";
-            optional = true;
-            target = { target, features }: (target."windows" or false);
           }
           {
             name = "wgpu-hal";
@@ -56499,11 +56694,6 @@ rec {
           {
             name = "wgpu-naga-bridge";
             packageId = "wgpu-naga-bridge";
-          }
-          {
-            name = "wgpu-sync";
-            packageId = "wgpu-sync";
-            usesDefaultFeatures = false;
           }
           {
             name = "wgpu-types";
@@ -56521,15 +56711,11 @@ rec {
           "angle" = [ "wgpu-core-deps-apple/angle" ];
           "counters" = [ "wgpu-types/counters" ];
           "default" = [ "std" ];
-          "drm" = [
-            "wgpu-core-deps-windows/drm"
-            "wgpu-core-deps-linux-android-bsd/drm"
-          ];
-          "dx12" = [ "wgpu-core-deps-windows/dx12" ];
+          "drm" = [ "wgpu-core-deps-windows-linux-android/drm" ];
+          "dx12" = [ "wgpu-core-deps-windows-linux-android/dx12" ];
           "fragile-send-sync-non-atomic-wasm" = [ "wgpu-hal/fragile-send-sync-non-atomic-wasm" ];
           "gles" = [
-            "wgpu-core-deps-linux-android-bsd/gles"
-            "wgpu-core-deps-windows/gles"
+            "wgpu-core-deps-windows-linux-android/gles"
             "wgpu-core-deps-emscripten/gles"
           ];
           "glsl" = [ "naga/glsl-in" ];
@@ -56541,17 +56727,13 @@ rec {
             "serde/serde_derive"
           ];
           "portable-atomic" = [
-            "wgpu-sync/portable-atomic"
+            "dep:portable-atomic"
             "wgpu-hal/portable-atomic"
           ];
-          "renderdoc" = [
-            "wgpu-core-deps-linux-android-bsd/renderdoc"
-            "wgpu-core-deps-windows/renderdoc"
-          ];
+          "renderdoc" = [ "wgpu-core-deps-windows-linux-android/renderdoc" ];
           "replay" = [
             "serde"
             "naga/deserialize"
-            "std"
           ];
           "serde" = [
             "dep:serde"
@@ -56563,7 +56745,6 @@ rec {
           ];
           "spirv" = [ "naga/spv-in" ];
           "static-dxc" = [ "wgpu-hal/static-dxc" ];
-          "std" = [ "wgpu-sync/std" ];
           "strict_asserts" = [ "wgpu-types/strict_asserts" ];
           "trace" = [
             "serde"
@@ -56572,10 +56753,7 @@ rec {
             "naga/serialize"
             "wgpu-types/trace"
           ];
-          "vulkan" = [
-            "wgpu-core-deps-linux-android-bsd/vulkan"
-            "wgpu-core-deps-windows/vulkan"
-          ];
+          "vulkan" = [ "wgpu-core-deps-windows-linux-android/vulkan" ];
           "vulkan-portability" = [ "wgpu-core-deps-apple/vulkan-portability" ];
           "webgl" = [
             "wgpu-core-deps-wasm/webgl"
@@ -56583,9 +56761,8 @@ rec {
           ];
           "wgpu-core-deps-apple" = [ "dep:wgpu-core-deps-apple" ];
           "wgpu-core-deps-emscripten" = [ "dep:wgpu-core-deps-emscripten" ];
-          "wgpu-core-deps-linux-android-bsd" = [ "dep:wgpu-core-deps-linux-android-bsd" ];
           "wgpu-core-deps-wasm" = [ "dep:wgpu-core-deps-wasm" ];
-          "wgpu-core-deps-windows" = [ "dep:wgpu-core-deps-windows" ];
+          "wgpu-core-deps-windows-linux-android" = [ "dep:wgpu-core-deps-windows-linux-android" ];
           "wgsl" = [ "naga/wgsl-in" ];
         };
         resolvedDefaultFeatures = [
@@ -56599,17 +56776,19 @@ rec {
           "vulkan"
           "wgpu-core-deps-apple"
           "wgpu-core-deps-emscripten"
-          "wgpu-core-deps-linux-android-bsd"
-          "wgpu-core-deps-windows"
+          "wgpu-core-deps-windows-linux-android"
           "wgsl"
         ];
       };
       "wgpu-core-deps-apple" = rec {
         crateName = "wgpu-core-deps-apple";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0n2v7zx7sqnxs6w1vflz3ljdrq0haadmmlpqlhayan8r9q19xqx7";
+        sha256 = "05nzakbhzypl00bsmzgfxmc8qhmpyvd00wsjxzlzyfg0mqj2ygvx";
         libName = "wgpu_core_deps_apple";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "wgpu-hal";
@@ -56632,10 +56811,13 @@ rec {
       };
       "wgpu-core-deps-emscripten" = rec {
         crateName = "wgpu-core-deps-emscripten";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "1vld5ybrg8v5s8y9jq3wnkm8zgbiyhyzf96m1skp7276gnxakhnv";
+        sha256 = "1l856p539k0i54x2ky394lgsq4smcwz2kpwn9zffjni1pn9z1k2m";
         libName = "wgpu_core_deps_emscripten";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "wgpu-hal";
@@ -56648,12 +56830,15 @@ rec {
         };
         resolvedDefaultFeatures = [ "gles" ];
       };
-      "wgpu-core-deps-linux-android-bsd" = rec {
-        crateName = "wgpu-core-deps-linux-android-bsd";
-        version = "31.0.1";
+      "wgpu-core-deps-windows-linux-android" = rec {
+        crateName = "wgpu-core-deps-windows-linux-android";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "02sj1j25km7vsj8v6p9f55sa96bfwm8ygq4zy2y72rn2ffsg2y36";
-        libName = "wgpu_core_deps_linux_android_bsd";
+        sha256 = "1p1bbx0w9gxd23ih16jnxb7yq0agds749i6c9r2msb1nla7v0c8k";
+        libName = "wgpu_core_deps_windows_linux_android";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "wgpu-hal";
@@ -56661,36 +56846,12 @@ rec {
             target =
               { target, features }:
               (
-                ("linux" == target."os" or null)
+                (target."windows" or false)
+                || ("linux" == target."os" or null)
                 || ("android" == target."os" or null)
                 || ("freebsd" == target."os" or null)
                 || ("netbsd" == target."os" or null)
               );
-          }
-        ];
-        features = {
-          "drm" = [ "wgpu-hal/drm" ];
-          "gles" = [ "wgpu-hal/gles" ];
-          "renderdoc" = [ "wgpu-hal/renderdoc" ];
-          "vulkan" = [ "wgpu-hal/vulkan" ];
-        };
-        resolvedDefaultFeatures = [
-          "gles"
-          "renderdoc"
-          "vulkan"
-        ];
-      };
-      "wgpu-core-deps-windows" = rec {
-        crateName = "wgpu-core-deps-windows";
-        version = "31.0.1";
-        edition = "2021";
-        sha256 = "1jd0nw1wwnwsxy7d597i77kmhdwgp10sjjgq0bg5znmna8avykz7";
-        libName = "wgpu_core_deps_windows";
-        dependencies = [
-          {
-            name = "wgpu-hal";
-            packageId = "wgpu-hal";
-            target = { target, features }: (target."windows" or false);
           }
         ];
         features = {
@@ -56709,10 +56870,13 @@ rec {
       };
       "wgpu-hal" = rec {
         crateName = "wgpu-hal";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "1nz2alvqlm57xqimppaa7l0nkl00ll7727qfcxdbifsp2ls5mflp";
+        sha256 = "1zqki18jldyziliiidgs0n44kyla0bhrvc7xm90y2n1n8pz54x55";
         libName = "wgpu_hal";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "android_system_properties";
@@ -56730,11 +56894,11 @@ rec {
             name = "ash";
             packageId = "ash";
             optional = true;
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            target = { target, features }: (!("wasm32" == target."arch" or null));
           }
           {
             name = "bit-set";
-            packageId = "bit-set";
+            packageId = "bit-set 0.10.0";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: (target."windows" or false);
@@ -56789,7 +56953,7 @@ rec {
             packageId = "gpu-allocator";
             optional = true;
             usesDefaultFeatures = false;
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            target = { target, features }: (!("wasm32" == target."arch" or null));
             features = [ "hashbrown" ];
           }
           {
@@ -56807,13 +56971,13 @@ rec {
             optional = true;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
           }
           {
             name = "khronos-egl";
             packageId = "khronos-egl";
             optional = true;
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            target = { target, features }: (!("wasm32" == target."arch" or null));
             features = [ "dynamic" ];
           }
           {
@@ -56837,7 +57001,7 @@ rec {
             name = "libloading";
             packageId = "libloading 0.8.9";
             optional = true;
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            target = { target, features }: (!("wasm32" == target."arch" or null));
           }
           {
             name = "libloading";
@@ -56851,11 +57015,11 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
           }
           {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
             name = "ndk-sys";
@@ -56923,7 +57087,6 @@ rec {
               "MTLCommandBuffer"
               "MTLCommandEncoder"
               "MTLCommandQueue"
-              "MTLArgumentEncoder"
               "MTLComputeCommandEncoder"
               "MTLComputePass"
               "MTLComputePipeline"
@@ -56932,8 +57095,6 @@ rec {
               "MTLDevice"
               "MTLDrawable"
               "MTLEvent"
-              "MTLIndirectCommandBuffer"
-              "MTLIndirectCommandEncoder"
               "MTLLibrary"
               "MTLPipeline"
               "MTLPixelFormat"
@@ -56950,7 +57111,6 @@ rec {
               "MTLAccelerationStructureTypes"
               "MTLAccelerationStructureCommandEncoder"
               "MTLResidencySet"
-              "MTLLogState"
             ];
           }
           {
@@ -56969,10 +57129,37 @@ rec {
             ];
           }
           {
+            name = "once_cell";
+            packageId = "once_cell";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: (target."windows" or false);
+          }
+          {
             name = "ordered-float";
             packageId = "ordered-float";
             optional = true;
             usesDefaultFeatures = false;
+          }
+          {
+            name = "parking_lot";
+            packageId = "parking_lot";
+            optional = true;
+          }
+          {
+            name = "portable-atomic";
+            packageId = "portable-atomic";
+            optional = true;
+            target =
+              { target, features }:
+              ((!("64" == target."has_atomic" or null)) || (!("ptr" == target."has_atomic" or null)));
+          }
+          {
+            name = "portable-atomic-util";
+            packageId = "portable-atomic-util";
+            optional = true;
+            target = { target, features }: (!("ptr" == target."has_atomic" or null));
+            features = [ "alloc" ];
           }
           {
             name = "profiling";
@@ -57001,19 +57188,13 @@ rec {
             name = "renderdoc-sys";
             packageId = "renderdoc-sys";
             optional = true;
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
-          }
-          {
-            name = "scopeguard";
-            packageId = "scopeguard";
-            optional = true;
-            usesDefaultFeatures = false;
+            target = { target, features }: (!("wasm32" == target."arch" or null));
           }
           {
             name = "smallvec";
             packageId = "smallvec";
             optional = true;
-            target = { target, features }: (!(builtins.elem "wasm" target."family"));
+            target = { target, features }: (!("wasm32" == target."arch" or null));
             features = [ "union" ];
           }
           {
@@ -57032,7 +57213,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
           }
           {
             name = "wayland-sys";
@@ -57052,7 +57233,7 @@ rec {
             usesDefaultFeatures = false;
             target =
               { target, features }:
-              ((builtins.elem "wasm" target."family") && (!("emscripten" == target."os" or null)));
+              (("wasm32" == target."arch" or null) && (!("emscripten" == target."os" or null)));
             features = [
               "default"
               "Window"
@@ -57065,11 +57246,6 @@ rec {
           {
             name = "wgpu-naga-bridge";
             packageId = "wgpu-naga-bridge";
-          }
-          {
-            name = "wgpu-sync";
-            packageId = "wgpu-sync";
-            usesDefaultFeatures = false;
           }
           {
             name = "wgpu-types";
@@ -57107,7 +57283,7 @@ rec {
         devDependencies = [
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
             features = [
               "wgsl-in"
               "termcolor"
@@ -57122,13 +57298,15 @@ rec {
             "dep:bytemuck"
             "dep:gpu-allocator"
             "dep:libloading"
+            "dep:once_cell"
             "dep:ordered-float"
+            "dep:parking_lot"
             "dep:profiling"
             "dep:range-alloc"
             "dep:windows-core"
             "gpu-allocator/d3d12"
             "naga/hlsl-out"
-            "wgpu-sync/std"
+            "once_cell/std"
             "windows/Win32_Devices_DeviceAndDriverInstallation"
             "windows/Win32_Devices_Display"
             "windows/Win32_Graphics_Direct3D_Dxc"
@@ -57156,13 +57334,13 @@ rec {
             "dep:libloading"
             "dep:ndk-sys"
             "dep:objc2"
+            "dep:parking_lot"
             "dep:profiling"
             "dep:wasm-bindgen"
             "dep:wayland-sys"
             "dep:web-sys"
             "dep:windows-result"
             "naga/glsl-out"
-            "wgpu-sync/std"
             "wgpu-types/web"
             "windows-result/std"
             "windows/Win32_Graphics_Gdi"
@@ -57172,7 +57350,6 @@ rec {
           ];
           "metal" = [
             "naga/msl-out"
-            "wgpu-sync/std"
             "dep:arrayvec"
             "dep:block2"
             "dep:bytemuck"
@@ -57183,20 +57360,23 @@ rec {
             "dep:objc2-foundation"
             "dep:objc2-metal"
             "dep:objc2-quartz-core"
+            "dep:parking_lot"
             "dep:profiling"
             "dep:smallvec"
             "dep:raw-window-metal"
           ];
-          "portable-atomic" = [ "wgpu-sync/portable-atomic" ];
+          "portable-atomic" = [
+            "dep:portable-atomic"
+            "dep:portable-atomic-util"
+          ];
           "renderdoc" = [
             "dep:libloading"
             "dep:renderdoc-sys"
           ];
           "static-dxc" = [ "dep:mach-dxcompiler-rs" ];
-          "validation_canary" = [ "wgpu-sync/std" ];
+          "validation_canary" = [ "dep:parking_lot" ];
           "vulkan" = [
             "naga/spv-out"
-            "wgpu-sync/std"
             "dep:android_system_properties"
             "dep:arrayvec"
             "dep:ash"
@@ -57204,12 +57384,11 @@ rec {
             "dep:libc"
             "dep:libloading"
             "dep:ordered-float"
+            "dep:parking_lot"
             "dep:profiling"
             "dep:raw-window-metal"
-            "dep:scopeguard"
             "dep:smallvec"
             "dep:windows"
-            "dep:windows-core"
             "gpu-allocator/vulkan"
             "windows/Win32"
             "windows/Win32_Devices_Display"
@@ -57217,12 +57396,6 @@ rec {
             "windows/Win32_Graphics_Dxgi"
             "windows/Win32_Graphics_Dxgi_Common"
             "windows/Win32_Graphics_Gdi"
-            "windows/Win32_Graphics_Direct3D"
-            "windows/Win32_Graphics_Direct3D12"
-            "windows/Win32_Graphics_DirectComposition"
-            "windows/Win32_Security"
-            "windows/Win32_System_Threading"
-            "windows/Win32_UI_WindowsAndMessaging"
           ];
         };
         resolvedDefaultFeatures = [
@@ -57236,14 +57409,17 @@ rec {
       };
       "wgpu-naga-bridge" = rec {
         crateName = "wgpu-naga-bridge";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0a8jj2ivvldj1laksyzsvbamyjs2ymk9g0bmw38h6kqsfi867w64";
+        sha256 = "17w66nvvhx7vp4lz8r97mpxjvwv4xjwd4b4ymi0cvmxad2njx9j4";
         libName = "wgpu_naga_bridge";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
           }
           {
             name = "wgpu-types";
@@ -57253,80 +57429,15 @@ rec {
         ];
 
       };
-      "wgpu-sync" = rec {
-        crateName = "wgpu-sync";
-        version = "31.0.1";
-        edition = "2021";
-        sha256 = "1a0by9kw1gdnl12i0f7dmg8wjcmyfazkw0npj1k5q2im515v6s9x";
-        libName = "wgpu_sync";
-        dependencies = [
-          {
-            name = "cfg-if";
-            packageId = "cfg-if";
-          }
-          {
-            name = "lock_api";
-            packageId = "lock_api";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "once_cell";
-            packageId = "once_cell";
-            usesDefaultFeatures = false;
-            features = [
-              "alloc"
-              "race"
-            ];
-          }
-          {
-            name = "parking_lot";
-            packageId = "parking_lot";
-            optional = true;
-          }
-          {
-            name = "portable-atomic";
-            packageId = "portable-atomic";
-            optional = true;
-            target =
-              { target, features }:
-              (
-                (!("ptr" == target."has_atomic" or null))
-                || (!("64" == target."has_atomic" or null))
-                || (!("32" == target."has_atomic" or null))
-                || (!("16" == target."has_atomic" or null))
-                || (!("8" == target."has_atomic" or null))
-              );
-          }
-          {
-            name = "portable-atomic-util";
-            packageId = "portable-atomic-util";
-            optional = true;
-            target = { target, features }: (!("ptr" == target."has_atomic" or null));
-            features = [ "alloc" ];
-          }
-        ];
-        features = {
-          "default" = [ "std" ];
-          "portable-atomic" = [
-            "dep:portable-atomic"
-            "dep:portable-atomic-util"
-          ];
-          "std" = [
-            "dep:parking_lot"
-            "once_cell/std"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "portable-atomic"
-          "std"
-        ];
-      };
       "wgpu-types" = rec {
         crateName = "wgpu-types";
-        version = "31.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0y2q2mxsagqdidj3qlkcpafjk05x03kld4v61b7h9gyzi5hfnqh8";
+        sha256 = "1rjrhq2nf2bskj8aajxg6kq2cwdjmwrkypn2p2gvfnhgsl5yxxm9";
         libName = "wgpu_types";
+        authors = [
+          "gfx-rs developers"
+        ];
         dependencies = [
           {
             name = "bitflags";
@@ -57346,19 +57457,15 @@ rec {
             packageId = "js-sys";
             optional = true;
             usesDefaultFeatures = false;
-            target = { target, features }: (builtins.elem "wasm" target."family");
+            target = { target, features }: ("wasm32" == target."arch" or null);
           }
           {
             name = "log";
             packageId = "log";
           }
           {
-            name = "macro_rules_attribute";
-            packageId = "macro_rules_attribute";
-          }
-          {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
             name = "raw-window-handle";
@@ -57374,7 +57481,7 @@ rec {
             packageId = "web-sys";
             optional = true;
             usesDefaultFeatures = false;
-            target = { target, features }: (builtins.elem "wasm" target."family");
+            target = { target, features }: ("wasm32" == target."arch" or null);
             features = [
               "ImageBitmap"
               "ImageData"
@@ -61627,16 +61734,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -62148,40 +62245,6 @@ rec {
               "net"
               "os-ext"
             ];
-          }
-          {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "std" ];
           }
           {
             name = "nom";
@@ -63122,16 +63185,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -63667,40 +63720,6 @@ rec {
               "net"
               "os-ext"
             ];
-          }
-          {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "std" ];
           }
           {
             name = "nom";

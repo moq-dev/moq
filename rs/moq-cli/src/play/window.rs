@@ -495,7 +495,7 @@ impl Display {
 			.get_default_config(&adapter, size.width.max(1), size.height.max(1))
 			.context("the graphics adapter cannot present to this window")?;
 		let caps = surface.get_capabilities(&adapter);
-		if let Some(format) = caps.formats.iter().copied().find(|format| !format.has_srgb_suffix()) {
+		if let Some(format) = caps.formats.iter().copied().find(|format| !format.is_srgb()) {
 			config.format = format;
 		}
 		config.desired_maximum_frame_latency = 1;

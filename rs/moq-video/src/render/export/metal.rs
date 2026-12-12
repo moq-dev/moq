@@ -20,7 +20,7 @@ use objc2_core_video::{
 use objc2_metal::{MTLPixelFormat, MTLTexture, MTLTextureType, MTLTextureUsage};
 
 use super::nv12::Nv12;
-use super::{Exporter, err, extent, finish, submit};
+use super::{Exporter, err, extent, finish};
 use crate::frame::apple::PixelBuffer;
 use crate::render::metal::{Keepalive, texture_cache};
 use crate::{Color, Error, Size, Surface};
@@ -117,7 +117,7 @@ impl Export {
 		let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
 		self.nv12
 			.encode(&self.device, &mut encoder, texture, &view(&luma), &view(&chroma));
-		let submission = submit(&self.queue, [encoder.finish()])?;
+		let submission = self.queue.submit([encoder.finish()]);
 
 		let mut buffer = PixelBuffer::new(buffer, self.size.width, self.size.height);
 		buffer.color = Some(self.color);
@@ -199,16 +199,13 @@ impl Export {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-			texture_binding_view_dimension: None,
 			view_formats: &[],
 		};
 		// SAFETY: CoreVideo made `raw` on this device's MTLDevice as a 2D,
 		// single-level, single-layer texture of this format and extent, drawable
 		// per the cache's usage (checked when the export opened). The drop
 		// callback holds the CoreVideo wrapper, and through it the pixel buffer,
-		// for as long as wgpu keeps the texture. wgpu cannot lazily clear a texture it did
-		// not create, so it is marked cleared: every copy writes the whole of it
-		// before anything reads it.
+		// for as long as wgpu keeps the texture.
 		let texture = unsafe {
 			let hal = wgpu::hal::metal::Device::texture_from_raw(
 				raw,
@@ -227,7 +224,6 @@ impl Export {
 				hal,
 				&descriptor,
 				wgpu::TextureUses::UNINITIALIZED,
-				true,
 			)
 		};
 		Ok(texture)
