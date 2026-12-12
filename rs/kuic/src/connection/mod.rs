@@ -843,8 +843,9 @@ impl<R: Route> Conn<R> {
 			false => SendableFrames::empty(),
 		};
 
-		// Iterate over all spaces and find data to send
-		let mut space_idx = 0;
+		// A delayed ACK can wake the sender with just the data space left. Skip
+		// packet sizing and send checks for the spaces this path no longer holds.
+		let mut space_idx = if has_handshake { 0 } else { SpaceId::Data as usize };
 		let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
 		// This loop will potentially spend multiple iterations in the same `SpaceId`,
 		// so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
