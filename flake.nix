@@ -719,9 +719,11 @@
               ++ infraDeps
               ++ packagingDeps
               ++ lintDeps
-              # Installer tests use dash; bench-profile uses perf and jeprof.
+              # Installer tests use dash.
               ++ [ pkgs.dash ]
+              # bench/run.sh uses setsid and taskset for builds, perf and jeprof for profiling.
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.util-linux
                 pkgs.perf
                 pkgs.jemalloc
               ];
