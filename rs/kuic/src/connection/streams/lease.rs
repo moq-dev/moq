@@ -124,23 +124,19 @@ impl Leased {
 		freed
 	}
 
-	/// Lease the contiguous prefix of `assembler`, copied out of the datagram buffers it arrived in.
+	/// Lease `read`, copied out of the datagram buffers it arrived in.
 	///
 	/// Credit counts the leased bytes, but a slice keeps its whole receive buffer alive, so a
 	/// peer splitting a unit into tiny frames would otherwise hold many buffers per byte of
 	/// credit, whether the reader waits on them, parks, or takes them. Absorbing each smaller
 	/// predecessor keeps a slowly arriving unit to few chunks while copying each byte only a
 	/// logarithmic number of times.
-	fn fill(&mut self, assembler: &mut Assembler) -> u64 {
-		self.ready = false;
-		self.want = None;
-		self.filled = true;
-		// Size the copy in place so a read needs no temporary list of packet slices.
-		let len = assembler.contiguous_end() - assembler.bytes_read();
+	fn extend(&mut self, read: &[Bytes]) {
+		let len: usize = read.iter().map(Bytes::len).sum();
 		if len == 0 {
-			return 0;
+			return;
 		}
-		let (mut start, mut size) = (self.chunks.len(), len as usize);
+		let (mut start, mut size) = (self.chunks.len(), len);
 		while start > 0 && self.chunks[start - 1].len() <= size {
 			start -= 1;
 			size += self.chunks[start].len();
@@ -149,14 +145,12 @@ impl Leased {
 		for chunk in self.chunks.drain(start..) {
 			buf.extend_from_slice(&chunk);
 		}
-		while let Some(chunk) = assembler.read(usize::MAX) {
-			buf.extend_from_slice(&chunk);
+		for chunk in read {
+			buf.extend_from_slice(chunk);
 		}
-		debug_assert_eq!(buf.len(), size);
 		self.chunks.push_back(buf.freeze());
-		self.len += len;
-		self.held += len;
-		len
+		self.len += len as u64;
+		self.held += len as u64;
 	}
 
 	pub(super) fn rank(&self, id: StreamId) -> Rank {
@@ -178,6 +172,21 @@ impl Leased {
 	/// eviction off, and without any it holds no credit.
 	fn rank_once(&mut self, id: StreamId) -> Option<Rank> {
 		(self.filled && !std::mem::replace(&mut self.ranked, true)).then(|| self.rank(id))
+	}
+
+	/// Move what `assembler` holds in order into the lease, returning how many bytes.
+	fn fill(&mut self, assembler: &mut Assembler) -> u64 {
+		self.ready = false;
+		self.want = None;
+		self.filled = true;
+		// Keep short reads inline while still batching larger reads into one copy.
+		let mut read = tinyvec::TinyVec::<[Bytes; 4]>::new();
+		while let Some(chunk) = assembler.read(usize::MAX) {
+			read.push(chunk);
+		}
+		let len = self.len;
+		self.extend(&read);
+		self.len - len
 	}
 
 	/// Discard the leased bytes for an eviction, returning how many. Bytes out in a [`Lease`]
@@ -830,7 +839,7 @@ impl StreamsState {
 		let leased = recv.lease.evict();
 		self.evicted_held += recv.lease.held;
 		// The peer hears of it when the application stops the stream with its own code.
-		let has_gaps = recv.assembler.contiguous_end() < recv.end;
+		let has_gaps = !recv.assembler.is_contiguous_to(recv.end);
 		let (unread, _) = recv.stop().expect("a candidate is not stopped");
 		recv.reader = Reader::Evicted { has_gaps };
 		self.held -= leased;

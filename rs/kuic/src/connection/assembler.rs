@@ -188,16 +188,19 @@ impl Assembler {
 		end.saturating_sub(self.bytes_read)
 	}
 
-	/// The offset just past the bytes available to read, counting overlaps only once.
-	pub(super) fn contiguous_end(&self) -> u64 {
+	/// Whether every byte from `bytes_read` up to `end` is buffered without gaps.
+	pub(super) fn is_contiguous_to(&self, end: u64) -> bool {
 		let mut cursor = self.bytes_read;
 		for buffer in &self.data {
 			if buffer.offset > cursor {
-				break;
+				return false;
 			}
 			cursor = cursor.max(buffer.end());
+			if cursor >= end {
+				return true;
+			}
 		}
-		cursor
+		cursor >= end
 	}
 
 	/// Discard buffered data at or past `end`
