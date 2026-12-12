@@ -3,7 +3,7 @@
 # media smoke exercises the Docker Hub channel alongside cargo/brew/apt/nix.
 #
 # smoke.sh points RELAY_BIN at this script and invokes it with the relay config
-# path. We bind-mount that file's directory and use host networking so the relay
+# path. We bind-mount that file (read-only) and use host networking so the relay
 # binds the ports the orchestrator (curl on 127.0.0.1) and the moq containers
 # reach -- the committed smoke.toml's 127.0.0.1 listeners work unchanged.
 #

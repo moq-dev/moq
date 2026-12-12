@@ -860,7 +860,7 @@ run_subscriber() {
             # moqsrc exposes the broadcast's video as a Sometimes pad (video_%u,
             # ANY caps); gst-launch links it to filesink once it appears. Name the
             # pad: a bare `moqsrc ! filesink` links whichever pad appears first,
-            # and a browser publisher's audio pad often wins, leaving video
+            # and the (muted) browser publisher's audio pad often wins, leaving video
             # unlinked and moqsrc dropping it. We pipe
             # the raw frames to stdout and grab one byte, the same "bytes moved"
             # bar (and the same head -c 1 early-exit idiom) as the rust subscriber
