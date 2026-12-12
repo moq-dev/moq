@@ -23,6 +23,12 @@ impl Request {
 	}
 }
 
+/// The most recent request outlives its packet, even after acknowledgement or loss.
+struct Latest {
+	sequence: VarInt,
+	request: Request,
+}
+
 /// State associated to ACK frequency
 pub(super) struct AckFrequencyState {
 	//
@@ -38,9 +44,8 @@ pub(super) struct AckFrequencyState {
 	///
 	/// The peer may have received it, so it binds until a later frame is acknowledged.
 	lost: Option<(u64, Duration)>,
-	next_outgoing_sequence_number: VarInt,
-	/// What the newest frame sent asked for, which the peer holds once it arrives
-	requested: Option<Request>,
+	/// Only senders that leave initial discovery need to remember a request.
+	latest: Option<Box<Latest>>,
 	pub(super) peer_max_ack_delay: Duration,
 
 	//
@@ -55,8 +60,7 @@ impl AckFrequencyState {
 		Self {
 			in_flight: VecDeque::new(),
 			lost: None,
-			next_outgoing_sequence_number: VarInt(0),
-			requested: None,
+			latest: None,
 			peer_max_ack_delay: default_max_ack_delay,
 
 			last_ack_frequency_frame: None,
@@ -66,8 +70,8 @@ impl AckFrequencyState {
 
 	/// A new controller inherits the last request even when hysteresis suppresses an update.
 	pub(super) fn sync_controller(&self, path: &mut PathData) {
-		if let Some(request) = self.requested {
-			request.apply(path);
+		if let Some(latest) = &self.latest {
+			latest.request.apply(path);
 		}
 	}
 
@@ -111,15 +115,6 @@ impl AckFrequencyState {
 			.fold(self.peer_max_ack_delay, Ord::max)
 	}
 
-	/// Returns the next sequence number for an ACK_FREQUENCY frame
-	pub(super) fn next_sequence_number(&mut self) -> VarInt {
-		assert!(self.next_outgoing_sequence_number <= VarInt::MAX);
-
-		let seq = self.next_outgoing_sequence_number;
-		self.next_outgoing_sequence_number.0 += 1;
-		seq
-	}
-
 	/// What to ask of the peer now, given the path the frame leaves on, or `None` to leave it on
 	/// RFC 9000's defaults
 	///
@@ -148,12 +143,12 @@ impl AckFrequencyState {
 		}
 		// Keep dense feedback during initial discovery. Once the peer has a request,
 		// even a fresh controller after migration adapts the policy it inherited.
-		if self.requested.is_none() && path.congestion.in_startup() {
+		if self.latest.is_none() && path.congestion.in_startup() {
 			return None;
 		}
 		let ack_eliciting_threshold = match path.congestion.window() / (4 * u64::from(path.mtud.current_mtu())) {
 			packets @ 2.. => packets.min(MAX_THRESHOLD),
-			_ => self.requested.map(|_| 2)?,
+			_ => self.latest.as_ref().map(|_| 2)?,
 		};
 		Some(Request {
 			ack_eliciting_threshold,
@@ -176,15 +171,16 @@ impl AckFrequencyState {
 	) -> bool {
 		// A lost frame already queued its retransmission. Before the first send,
 		// a change of data path can put a queued request back behind the Startup gate.
-		if pending && self.requested.is_some() {
+		if pending && self.latest.is_some() {
 			return true;
 		}
 		let Some(desired) = self.request(path, config, peer_params) else {
 			return false;
 		};
-		let Some(current) = self.requested else {
+		let Some(latest) = &self.latest else {
 			return true;
 		};
+		let current = latest.request;
 		let (from, to) = (current.ack_eliciting_threshold, desired.ack_eliciting_threshold);
 		let error = (desired.max_ack_delay.as_secs_f32() / current.max_ack_delay.as_secs_f32()) - 1.0;
 		desired.reordering_threshold != current.reordering_threshold
@@ -192,12 +188,26 @@ impl AckFrequencyState {
 			|| error.abs() > MAX_DELAY_ERROR
 	}
 
-	/// Notifies the [`AckFrequencyState`] that a packet containing an ACK_FREQUENCY frame was sent
-	/// as packet `pn` on `path`, with `sequence`
-	pub(super) fn ack_frequency_sent(&mut self, path: PathId, pn: u64, sequence: VarInt, request: Request) {
+	/// Record the request carried by packet `pn` on `path` and return its sequence number.
+	pub(super) fn ack_frequency_sent(&mut self, path: PathId, pn: u64, request: Request) -> VarInt {
+		let sequence = match &mut self.latest {
+			Some(latest) => {
+				latest.sequence =
+					VarInt::from_u64(latest.sequence.into_inner() + 1).expect("ACK_FREQUENCY sequence exhausted");
+				latest.request = request;
+				latest.sequence
+			}
+			None => {
+				self.latest = Some(Box::new(Latest {
+					sequence: VarInt(0),
+					request,
+				}));
+				VarInt(0)
+			}
+		};
 		self.in_flight
 			.push_back((path, pn, sequence.into_inner(), request.max_ack_delay));
-		self.requested = Some(request);
+		sequence
 	}
 
 	/// Notifies the [`AckFrequencyState`] that the 1-RTT packet `pn` on `path`, which may have

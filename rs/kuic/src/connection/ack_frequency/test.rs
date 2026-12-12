@@ -96,7 +96,7 @@ fn request_grows_back_with_the_rtt() {
 	let mut state = AckFrequencyState::new(Duration::from_millis(100));
 	let short = state.candidate_max_ack_delay(Duration::from_millis(30), &config, &params);
 	assert_eq!(short, Duration::from_millis(30));
-	state.ack_frequency_sent(PathId::ZERO, 1, VarInt(0), delay(short));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 1, delay(short)), VarInt(0));
 	state.on_acked(PathId::ZERO, 1);
 	let long = state.candidate_max_ack_delay(Duration::from_millis(300), &config, &params);
 	assert_eq!(long, Duration::from_millis(100));
@@ -108,8 +108,8 @@ fn request_grows_back_with_the_rtt() {
 fn pto_counts_every_unacknowledged_request() {
 	let ms = Duration::from_millis;
 	let mut state = AckFrequencyState::new(ms(25));
-	state.ack_frequency_sent(PathId::ZERO, 1, VarInt(0), delay(ms(100)));
-	state.ack_frequency_sent(PathId::ZERO, 2, VarInt(1), delay(ms(40)));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 1, delay(ms(100))), VarInt(0));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 2, delay(ms(40))), VarInt(1));
 	assert_eq!(state.max_ack_delay_for_pto(), ms(100));
 	// The newer request settles the older one
 	state.on_acked(PathId::ZERO, 2);
@@ -119,9 +119,9 @@ fn pto_counts_every_unacknowledged_request() {
 	assert_eq!(state.peer_max_ack_delay, ms(40));
 
 	// A lost request may still have arrived
-	state.ack_frequency_sent(PathId::ZERO, 3, VarInt(2), delay(ms(200)));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 3, delay(ms(200))), VarInt(2));
 	state.on_lost(PathId::ZERO, 3);
-	state.ack_frequency_sent(PathId::ZERO, 4, VarInt(3), delay(ms(30)));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 4, delay(ms(30))), VarInt(3));
 	assert_eq!(state.max_ack_delay_for_pto(), ms(200));
 	state.on_acked(PathId::ZERO, 4);
 	assert_eq!(state.max_ack_delay_for_pto(), ms(30));
@@ -134,8 +134,8 @@ fn paths_number_packets_apart() {
 	let ms = Duration::from_millis;
 	let other = PathId(1);
 	let mut state = AckFrequencyState::new(ms(25));
-	state.ack_frequency_sent(PathId::ZERO, 7, VarInt(0), delay(ms(100)));
-	state.ack_frequency_sent(other, 7, VarInt(1), delay(ms(40)));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 7, delay(ms(100))), VarInt(0));
+	assert_eq!(state.ack_frequency_sent(other, 7, delay(ms(40))), VarInt(1));
 
 	// The other path's packet 7 settles only its own frame and those sent before it
 	state.on_acked(other, 7);
@@ -147,8 +147,8 @@ fn paths_number_packets_apart() {
 
 	// A frame lost on path 0 with a higher packet number than one acknowledged later on the
 	// other path is still the older request, so that acknowledgement voids it
-	state.ack_frequency_sent(PathId::ZERO, 9, VarInt(2), delay(ms(200)));
-	state.ack_frequency_sent(other, 3, VarInt(3), delay(ms(30)));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 9, delay(ms(200))), VarInt(2));
+	assert_eq!(state.ack_frequency_sent(other, 3, delay(ms(30))), VarInt(3));
 	state.on_lost(PathId::ZERO, 9);
 	assert_eq!(state.max_ack_delay_for_pto(), ms(200));
 	// Losing path 0's packet 3 leaves the other path's packet 3 in flight
@@ -160,8 +160,8 @@ fn paths_number_packets_apart() {
 
 	// Acknowledging the older frame first leaves the newer one, with the same packet number on
 	// the other path, in flight
-	state.ack_frequency_sent(PathId::ZERO, 11, VarInt(4), delay(ms(50)));
-	state.ack_frequency_sent(other, 11, VarInt(5), delay(ms(60)));
+	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 11, delay(ms(50))), VarInt(4));
+	assert_eq!(state.ack_frequency_sent(other, 11, delay(ms(60))), VarInt(5));
 	state.on_acked(PathId::ZERO, 11);
 	assert_eq!(state.peer_max_ack_delay, ms(50));
 	assert_eq!(state.max_ack_delay_for_pto(), ms(60));

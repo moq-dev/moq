@@ -4814,7 +4814,7 @@ impl<R: Route> Conn<R> {
 				self.ack_frequency
 					.request(&p.data, self.config.ack_frequency.as_ref(), &self.peer_params)
 		{
-			let sequence_number = self.ack_frequency.next_sequence_number();
+			let sequence_number = self.ack_frequency.ack_frequency_sent(R::id(path), pn, request);
 			trace!(?request, "ACK_FREQUENCY");
 
 			// Each field is bounded well below 2^62: the thresholds by the configured VarInts,
@@ -4829,8 +4829,6 @@ impl<R: Route> Conn<R> {
 
 			sent.retransmits.get_or_create().ack_frequency = true;
 
-			self.ack_frequency
-				.ack_frequency_sent(R::id(path), pn, sequence_number, request);
 			ack_frequency_update = Some(request);
 			self.stats.frame_tx.ack_frequency += 1;
 		}
