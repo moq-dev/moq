@@ -157,8 +157,9 @@ pub struct Producer {
 ///
 /// Opening a codec, a hardware one above all, can take long enough that a caller serializing
 /// its publishes behind a lock should not hold it meanwhile. Open here first, then
-/// [`publish`](Self::publish) or serve a [`requested`](Self::requested) track under the lock;
-/// neither waits on the codec.
+/// [`publish`](Self::publish) or serve a [`requested`](Self::requested) track under the lock.
+/// Success never waits on the codec. On failure, dropping the encoder can wait for its worker
+/// to shut down while the caller still holds the lock.
 pub struct Opened {
 	track: Option<String>,
 	config: Config,

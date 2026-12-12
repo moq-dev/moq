@@ -14,15 +14,13 @@ js/stats' `BucketReader` (`js/stats/src/consumer.ts`) instead closes at once on 
 
 ## Plan
 
+✅ [Maintainer decision](https://github.com/moq-dev/moq/pull/11003#issuecomment-7637509542): implement **drain then fail** in this follow-up. Both Rust and js/stats must read the current run and every queued run to the end, in order, then return the listing error as the terminal result. Change both readers in the same PR so slow readers keep each run's final counters.
+
+Rejected replacing the current run with each newer run and failing immediately on a listing error in [the audit PR](https://github.com/moq-dev/moq/pull/11003). That can skip final counters.
+
 - Model the Rust listing as one enum (such as `Live(Tracks)`, `Ended`, `Failed(err)`) and queue pending runs in order, clearing one only on `Removed`.
 - Change only behavior, not `BucketConsumer`'s signatures, so this stays patch-safe.
-- Test that a slow reader sees each run's last frame, and that a listing error ends the reader under the chosen contract.
-
-## Waiting
-
-- Maintainer: Which contract should both bucket readers share when a listing fails or a newer run appears while one is still being read?
-  - Drain then fail (Recommended) - Read the current and queued runs to their ends, then return the listing error as the terminal result. js/stats' `BucketReader` adopts the same rule in the same PR. No run's final counters are lost.
-  - Supersede and close - Rust matches js/stats as shipped: a newer run replaces the current one, and a listing failure ends the reader at once. This is simpler, but a run's last counters can be skipped.
+- Test in both languages that a slow reader sees each run's last frame before it receives the terminal listing error.
 
 ## Related
 
