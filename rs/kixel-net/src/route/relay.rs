@@ -629,6 +629,9 @@ struct Peer<I, A> {
 	port: Port,
 	/// How this node numbers the session in the hops of the routes it learns there.
 	session: u64,
+	/// The local transport session shared by independent streams. This stays
+	/// separate from the sequence number carried on routing hops.
+	tag: Option<u64>,
 	/// It sent GOAWAY.
 	draining: bool,
 	/// It went unheard for twice its PING interval, until it is heard again.
@@ -678,6 +681,8 @@ struct Gone<N, A> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Source<N> {
 	peer: N,
+	/// The session survives in a lost claim even after the watch that supplied it closes.
+	tag: Option<u64>,
 	/// Its port is [`Port::local`], kept past the session so a claim it left behind is
 	/// still known for one that entered here.
 	local: bool,
@@ -1099,6 +1104,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// A session to `peer` opened. This node asks it at once, and answers nothing until it
 	/// asks in turn.
 	pub fn connect(&mut self, peer: N, port: Port) -> Result<(), Error> {
+		self.connect_tagged(peer, port, None)
+	}
+
+	pub(super) fn connect_tagged(&mut self, peer: N, port: Port, tag: Option<u64>) -> Result<(), Error> {
 		// An endpoint forwards nothing, so nothing loops through a free link to one.
 		if port.cost == 0 && port.role != Role::Endpoint {
 			return Err(Error::ZeroCost);
@@ -1120,6 +1129,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			Peer {
 				port,
 				session: self.sessions,
+				tag,
 				draining: false,
 				stale: false,
 				answering: false,
@@ -2696,8 +2706,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 				match cheapest {
 					Some((claim, peer)) => {
-						let local = self.peers.get(&peer).is_some_and(|state| state.port.local);
-						self.sources.insert(broadcast.clone(), Source { peer, local });
+						let giver = self.peers.get(&peer);
+						let local = giver.is_some_and(|giver| giver.port.local);
+						let tag = giver.and_then(|giver| giver.tag);
+						self.sources.insert(broadcast.clone(), Source { peer, tag, local });
 						let (owner, other, held_owner, held_other) = match claim.marked {
 							true => (self.me_marked, self.me, held_marked, held_me),
 							false => (self.me, self.me_marked, held_me, held_marked),
@@ -3372,7 +3384,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let source = self.sources.get(&(from.clone(), identity.clone()));
 			source.filter(|_| self.is_self(origin)).copied()
 		};
-		let source = |origin: NodeName, from: &Path| given(origin, from).is_some_and(|source| source.peer == peer);
+		let tag = self.peers[&peer].tag;
+		let same = |source: Source<N>| source.peer == peer || (tag.is_some() && source.tag == tag);
+		let source = |origin: NodeName, from: &Path| given(origin, from).is_some_and(same);
 		let port = &self.peers[&peer].port;
 		// What a local view is not shown: a claim that entered the origin elsewhere. It
 		// resolves among the rest, so a better-ranked copy from elsewhere hides nothing.
@@ -3406,7 +3420,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					None => {
 						let (from, gone) =
 							(tier.iter()).find_map(|(from, _)| Some((from, self.gone.get(from)?.get(identity)?)))?;
-						if gone.source.is_some_and(|source| source.peer == peer) || hidden(gone.source) {
+						if gone.source.is_some_and(same) || hidden(gone.source) {
 							return None;
 						}
 						(from, gone.claim.clone())
