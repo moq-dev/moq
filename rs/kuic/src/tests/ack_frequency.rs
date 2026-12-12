@@ -491,25 +491,25 @@ fn once(source: Source, adaptive: bool) {
 }
 
 #[test]
-#[ignore = "manual: Callgrind count"]
+#[ignore = "nightly: just rs quic-sim"]
 fn once_bulk() {
 	once(Source::Bulk { bytes: 4_000_000 }, true);
 }
 
 #[test]
-#[ignore = "manual: Callgrind count"]
+#[ignore = "nightly: just rs quic-sim"]
 fn once_bulk_baseline() {
 	once(Source::Bulk { bytes: 4_000_000 }, false);
 }
 
 #[test]
-#[ignore = "manual: Callgrind count"]
+#[ignore = "nightly: just rs quic-sim"]
 fn once_video() {
 	once(Source::VIDEO, true);
 }
 
 #[test]
-#[ignore = "manual: Callgrind count"]
+#[ignore = "nightly: just rs quic-sim"]
 fn once_video_baseline() {
 	once(Source::VIDEO, false);
 }

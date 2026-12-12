@@ -523,8 +523,8 @@ quic-sim:
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
     # Forward delay against RTT as a queue-growth signal, deterministic in the simulation.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::receive_ts::/)'
-    # Adaptive ACK_FREQUENCY against the sender without it, over bufferbloated paths of 1 to 16 BDPs and 10 to 200 ms RTTs: ACK packets, frame delay, and bulk transfer time.
-    RUST_LOG=info bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(=tests::ack_frequency::sweep)'
+    # Adaptive ACK_FREQUENCY against the sender without it, over bufferbloated paths of 1 to 16 BDPs and 10 to 200 ms RTTs: ACK packets, frame delay, and bulk transfer time. The single runs are Callgrind's entry points.
+    RUST_LOG=info bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::ack_frequency::(sweep|once_)/)'
     # A hundred bulk transfers on one relay connection, past its live-edge budget: the highest-priority ones arrive losslessly. The merge gate runs three.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-relay --features test-support --test integration --run-ignored only -E 'test(/^quic_sim::many_/)'
     # Each realtime congestion controller against BBR3 over sim replicas of the cellular presets: queueing delay, throughput, reaction to the drop, and share beside CUBIC.
