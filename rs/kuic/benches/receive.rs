@@ -287,7 +287,10 @@ fn receive_lease_counted_negotiated4((case, pair, data): &mut (Ingest, Pair, Byt
 }
 
 /// `receive_lease_counted` on a connection that negotiated multipath at a limit of four paths, on
-/// path 0, with a second path open as an idle backup, which sends only its keep-alive probes.
+/// path 0, with a second path open as an idle backup that carries no data: the row counts what
+/// holding it costs the data path's packets, as the idle path sends nothing while it counts, its
+/// counted rounds spanning about 445 ms of virtual time against the idle path's 9 s keep-alive
+/// interval with the bench's idle timeout off.
 #[bench(
 	args = counted_leases(),
 	setup = lease_warmed_negotiated4_backup,

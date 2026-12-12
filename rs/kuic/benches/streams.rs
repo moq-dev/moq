@@ -595,7 +595,8 @@ fn send_write_counted_negotiated4((case, pair): &mut (WriteSize, Pair)) {
 }
 
 /// `send_write_counted` on a connection that negotiated multipath at a limit of four paths, on
-/// path 0, with a second path open as an idle backup, which sends only its keep-alive probes.
+/// path 0, with a second path open as an idle backup that carries no data: the row counts what
+/// holding it costs the data path's sends, which pass over it.
 #[bench(
 	args = write_counted_cases(),
 	setup = write_warmed_negotiated4_backup,

@@ -18,6 +18,14 @@ builds. Add the case to `cases.toml` with its peer pinned by digest, as the
 others are, and teach `run_endpoint.sh` to open the second path from a
 second local address the runner's network gives the client.
 
+Test, not copy, how each peer acknowledges an idle backup. noq-proto
+acknowledges a path only in packets it sends data in, so an idle backup it
+sends nothing on hears no acknowledgement from it, and kuic's per-path idle
+timer abandons a working backup it never hears from. The case holds an idle
+backup open past kuic's path idle timeout against each peer and records
+whether it survives; kuic implements RFC 10069 and tunes its own behavior,
+so a peer's choice there is a finding to weigh, not a behavior to match.
+
 ## Waiting
 
 - Maintainer: which peer does the multipath case run against?

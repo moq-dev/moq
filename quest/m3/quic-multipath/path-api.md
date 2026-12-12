@@ -51,8 +51,10 @@ behavior:
 - Delete the private `_multipath` feature (its entry in
   `rs/kuic/Cargo.toml`, kuic's own dev-dependency features, `rs/Cargo.nix`,
   and the `max_paths` doc and `rs/justfile` comment that name it) with
-  `fuzz::set_max_paths` and `fuzz::max_paths`, so the benches use the public
-  field and `Connection::max_paths`, and the test-only accessors the public
+  `fuzz::set_max_paths`, `fuzz::max_paths`, `fuzz::open_path`, and
+  `fuzz::live_paths`, so the benches use the public field,
+  `Connection::max_paths`, and the public path methods, and the test-only
+  accessors the public
   methods replace (`Connection::set_path_status` and `path_frame_stats`
   under `cfg(any(test, feature = "fuzz"))`).
 
@@ -72,6 +74,10 @@ Decided 2026-12-12 (maintainer, on
   held, and `max_paths`'s doc says to set 3 or more (rejected: reserving a
   slot, which breaks the limit's memory and `initial_max_path_id` contract
   and a limit of two).
+- ✅ The five RFC 10069 frame counters stay in the many-path route's
+  `PathFrameStats` and are copied into the public `FrameStats` at
+  `Conn::stats()` time, zeros on a one-path connection (rejected: storing
+  them in `FrameStats` itself, which grows every connection by 80 B).
 
 Verify: `just api-diff` lists the additions and `Transmit`'s break alone;
 `cargo doc -D warnings`; both kuic suites, plain and through
