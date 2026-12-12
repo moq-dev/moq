@@ -211,8 +211,7 @@ function deliver(held: Held): void {
 
 /** A fake {@link WebTransport} backed by in-memory streams, paired with a peer. */
 export class MockTransport implements WebTransport {
-	/** First byte and payload size in the same order as sendStreams.uni. */
-	readonly uniWrites: Written[] = [];
+	#uniWrites?: Written[];
 	readonly protocol: string;
 	readonly ready: Promise<undefined>;
 	readonly closed: Promise<WebTransportCloseInfo>;
@@ -430,6 +429,12 @@ export class MockTransport implements WebTransport {
 		return local;
 	}
 
+	/** Record the first byte and payload size of outgoing uni streams opened from now on. */
+	recordUniWrites(): readonly Written[] {
+		this.#uniWrites ??= [];
+		return this.#uniWrites;
+	}
+
 	async createUnidirectionalStream(options?: WebTransportSendStreamOptions): Promise<WritableStream<Uint8Array>> {
 		const peer = this.#peer;
 		if (!peer) throw new Error("no peer");
@@ -439,8 +444,11 @@ export class MockTransport implements WebTransport {
 			held = { queue: [] };
 			this.#heldUnis.push(held);
 		}
-		const written = { bytes: 0 };
-		this.uniWrites.push(written);
+		let written: Written | undefined;
+		if (this.#uniWrites) {
+			written = { bytes: 0 };
+			this.#uniWrites.push(written);
+		}
 		const c2s = newStream(this.#streams, held, this.#latency, written);
 
 		// Record before handing the peer its end, so a peer that waits for the stream to arrive

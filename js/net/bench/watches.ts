@@ -24,7 +24,7 @@ try {
 	console.log("protocol,shape,prefixes,readers_per_prefix,size_bytes,simulated_40ms_rtt_ms,settle_ms");
 	for (const prefixes of [1, 64, 1024]) {
 		for (const shape of ["empty", "live", "parent"] as const) {
-			for (const readers of shape === "empty" ? [1, 8, 32] : [1]) {
+			for (const readers of [1, 8, 32]) {
 				const config = { shape, prefixes, readers };
 				const { ms: simulated } = await run({ ...config, simulate: true });
 				const { bytes } = await run(config);

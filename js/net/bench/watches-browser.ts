@@ -29,6 +29,7 @@ async function burst({ shape, prefixes, readers, simulate }: Case) {
 	const origin = new Producer();
 	if (shape === "live") for (const path of paths) origin.route(path);
 	const pair = createMockTransportPair(ALPN_07, simulate ? { latency: Duration.millis(20) } : undefined);
+	const outgoing = [pair.client.recordUniWrites(), pair.server.recordUniWrites()];
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
 		accept({ url, transport: pair.server, versions: [ALPN_07], publish: origin.consume() }),
@@ -52,8 +53,8 @@ async function burst({ shape, prefixes, readers, simulate }: Case) {
 		if (watches.some((watch) => !watch.synced.peek() || watch.closed.peek() !== undefined))
 			throw new Error("expected every watch to be live and synced");
 		// The other streams carry setup, probes and other session traffic.
-		const streams = [pair.client, pair.server].map((side) => {
-			const writes = side.uniWrites.filter((stream) => stream.first === DataType.Announce);
+		const streams = outgoing.map((side) => {
+			const writes = side.filter((stream) => stream.first === DataType.Announce);
 			if (writes.length !== 1) throw new Error("expected one Announce Stream per direction");
 			return writes[0].bytes;
 		});

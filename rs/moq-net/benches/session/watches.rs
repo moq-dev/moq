@@ -1,4 +1,4 @@
-//! Empty discovery snapshots, one claim per watch, and a parent covering the burst.
+//! Empty discovery snapshots, one claim per prefix, and a parent covering the burst.
 //! Stream credit is unlimited. Every sample starts with a fresh session so a
 //! previous sample's lingering watches cannot answer the next one.
 
@@ -37,19 +37,14 @@ impl fmt::Display for Case {
 pub(crate) fn cases() -> Vec<Case> {
 	let mut cases = Vec::new();
 	for prefixes in [1, 64, 1024] {
-		for readers in [1, 8, 32] {
-			cases.push(Case {
-				prefixes,
-				readers,
-				shape: Shape::Empty,
-			});
-		}
-		for shape in [Shape::Live, Shape::Parent] {
-			cases.push(Case {
-				prefixes,
-				readers: 1,
-				shape,
-			});
+		for shape in [Shape::Empty, Shape::Live, Shape::Parent] {
+			for readers in [1, 8, 32] {
+				cases.push(Case {
+					prefixes,
+					readers,
+					shape,
+				});
+			}
 		}
 	}
 	cases
