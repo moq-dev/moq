@@ -628,14 +628,14 @@ mod tests {
 			std::fs::remove_file(key).unwrap();
 		}
 
-		let accept = tokio::spawn(async move {
+		let accept = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.unwrap();
 			let identity = request.peer_identity();
 			let sni = request.link().server_name.clone();
 			assert_eq!(request.authority(), sni.as_deref());
 			let session = request.ok().await.unwrap();
 			(server, identity, sni, session)
-		});
+		}));
 		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url))
 			.await
 			.expect("dial timed out");
@@ -657,14 +657,14 @@ mod tests {
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
-		let accept = tokio::spawn(async move {
+		let accept = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.unwrap();
 			assert_eq!(request.transport(), crate::Transport::Tls);
 			assert_eq!(request.path(), "/room");
 			assert_eq!(request.query(), Some("jwt=credential"));
 			let session = request.ok().await.unwrap();
 			(server, session)
-		});
+		}));
 
 		let dial = |insecure: bool| {
 			let mut config = crate::connect::Config::default();
@@ -703,7 +703,9 @@ mod tests {
 			.with_protocols(["moq-test"]);
 		let addr = listener.local_addr().expect("local addr");
 
-		let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
+		let accept = tokio::spawn(crate::runtime::boxed(async move {
+			listener.accept().await.expect("accept")
+		}));
 
 		let blackhole: net::SocketAddr = "192.0.2.1:9".parse().unwrap();
 		let candidates = crate::resolve::Candidates::fixed([blackhole, addr]);
@@ -735,7 +737,9 @@ mod tests {
 			.expect("bind listener")
 			.with_protocols(["moq-test"]);
 		let addr = listener.local_addr().expect("local addr");
-		let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
+		let accept = tokio::spawn(crate::runtime::boxed(async move {
+			listener.accept().await.expect("accept")
+		}));
 		let candidates = crate::resolve::Candidates::fixed([addr]);
 		let client = connect_addrs(candidates, &["moq-test"], &crate::qmux_default(), Duration::ZERO)
 			.await

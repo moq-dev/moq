@@ -643,8 +643,8 @@ mod tests {
 			qmux::Session::accept(stream(server), config())
 		)
 		.unwrap();
-		tokio::spawn(client_driver);
-		tokio::spawn(server_driver);
+		tokio::spawn(crate::task::boxed(client_driver));
+		tokio::spawn(crate::task::boxed(server_driver));
 		(client, server)
 	}
 
@@ -668,7 +668,7 @@ mod tests {
 				.connect(now, client)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::clock::run(driver));
+			tokio::spawn(crate::task::boxed(moq_net::clock::run(driver)));
 			session
 		};
 		let server = async {
@@ -683,7 +683,7 @@ mod tests {
 				.preparing(request.auth(), request.requests(), request.role())
 				.unwrap();
 			let (session, driver) = request.ok().await.unwrap();
-			tokio::spawn(moq_net::clock::run(driver));
+			tokio::spawn(crate::task::boxed(moq_net::clock::run(driver)));
 			(session, lease)
 		};
 		let (client, (session, lease)) = tokio::join!(client, server);
@@ -692,12 +692,12 @@ mod tests {
 
 	async fn sessions(lease: super::super::Lease) -> (moq_net::Session, tokio::task::JoinHandle<lease::Reason>) {
 		let (client, session, mut lease) = connect(lease).await;
-		let server = tokio::spawn(async move {
+		let server = tokio::spawn(crate::task::boxed(async move {
 			let reason = lease.ended().await;
 			session.abort(super::super::error(&reason));
 			lease.close(reason.clone(), Default::default());
 			reason
-		});
+		}));
 		(client, server)
 	}
 
@@ -806,7 +806,7 @@ mod tests {
 			.with_publisher(origin.consume());
 		let connecting = async {
 			let (session, driver) = client.connect(now, client_transport).await.unwrap();
-			(session, tokio::spawn(moq_net::clock::run(driver)))
+			(session, tokio::spawn(crate::task::boxed(moq_net::clock::run(driver))))
 		};
 		let refusing = async {
 			let mut request = moq_net::Server::new()
@@ -1056,12 +1056,12 @@ mod tests {
 		});
 		let (client, session, mut lease) = connect(lease.unwrap()).await;
 		let (close, closing) = tokio::sync::oneshot::channel::<()>();
-		let server = tokio::spawn(async move {
+		let server = tokio::spawn(crate::task::boxed(async move {
 			tokio::select! {
 				reason = lease.ended() => panic!("the replacement did not keep the session: {reason}"),
 				_ = closing => lease.close_session(&moq_net::Error::Session(moq_net::SessionError::Cancel), Default::default()),
 			}
-		});
+		}));
 
 		let auth = client.auth();
 		let (token, ()) = tokio::join!(added(&auth, "replacement"), async {
@@ -1118,7 +1118,7 @@ mod tests {
 	/// Present `token` in the background, as a peer whose credit allows it.
 	fn present(client: &moq_net::Session, token: &'static str) -> tokio::task::JoinHandle<Result<(), moq_net::Error>> {
 		let auth = client.auth();
-		tokio::spawn(async move { added(&auth, token).await.map(drop) })
+		tokio::spawn(crate::task::boxed(async move { added(&auth, token).await.map(drop) }))
 	}
 
 	/// A token past the verification limit waits for a slot rather than being refused,
@@ -1267,7 +1267,12 @@ mod tests {
 		let mut routes = received.consume().routes();
 		let (client, session, lease) = connect_origins(lease, published.clone(), received).await;
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
-		let supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		let supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
 		let _route = published.route("a/cam", Default::default()).unwrap();
 		let announced = routes.next().await.expect("the broadcast is announced");
 		assert_eq!(announced.kind, moq_net::origin::RouteKind::Start);
@@ -1299,7 +1304,12 @@ mod tests {
 		let (lease, mut admissions) = paced(consumer, None).await;
 		let (client, session, lease) = connect(lease).await;
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
-		let supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		let supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
 		let auth = client.auth();
 		let (token, ()) = tokio::join!(added(&auth, "attached"), async {
 			admissions
@@ -1327,7 +1337,12 @@ mod tests {
 		let (lease, mut admissions) = paced(consumer, None).await;
 		let (client, session, lease) = connect(lease).await;
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
-		let mut supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		let mut supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
 		let auth = client.auth();
 		let (attached, consumer) = lease::Producer::new(grant("a", 3000));
 		let (token, ()) = tokio::join!(added(&auth, "attached"), async {
@@ -1357,7 +1372,12 @@ mod tests {
 		let lease = super::super::Lease::new("/room", consumer).unwrap();
 		let (client, session, lease) = connect(lease).await;
 		let (trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
-		let mut supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		let mut supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
 		producer.revoke(lease::Reason::Reconnect);
 		let draining = client.draining();
 		kio::wait(|waiter| draining.poll(waiter))
@@ -1381,7 +1401,12 @@ mod tests {
 		let (replacement, consumer) = lease::Producer::new(grant("a", 3000));
 		let (owner, _registry, client, session, lease, _token) = renewed(&clock, consumer).await;
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
-		let mut supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		let mut supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
 		assert_eq!(owner.revoke(lease::Reason::Reconnect), lease::Reason::Reconnect);
 		let draining = client.draining();
 		assert!(
@@ -1413,12 +1438,12 @@ mod tests {
 		for _ in 0..16 {
 			let (owner, registry, client, session, lease, _token) =
 				renewed(&clock, lease::Consumer::fixed(grant("a", 3000))).await;
-			let supervising = tokio::spawn(crate::connection::supervise(
+			let supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
 				session,
 				lease,
 				crate::shutdown::Observer::disabled().serve(),
 				None,
-			));
+			)));
 			tokio::task::yield_now().await;
 			client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			assert!(

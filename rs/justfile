@@ -535,7 +535,7 @@ rung-disable:
     just rs test -p moq-ffi --lib --run-ignored only --no-capture -E 'test(/^test::rung::/)'
 
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
-# flake's pinned nightly. `just ci` (CI_STRICT) runs it when moq-net is selected; Nightly runs it too.
+# flake's pinned nightly. `just ci` (CI_STRICT) runs it when sh/rs/select.sh selects it; Nightly runs it too.
 send-depth:
     bash sh/rs/send-depth.sh
 

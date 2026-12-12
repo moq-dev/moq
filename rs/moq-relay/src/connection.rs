@@ -1,5 +1,7 @@
 use crate::{auth, cluster, incoming::Incoming, refusals::RefusalKind};
 
+use std::pin::Pin;
+
 use futures::FutureExt as _;
 use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
@@ -81,13 +83,13 @@ impl Connection {
 	/// ends only this connection, as an error.
 	pub fn run(self) -> impl std::future::Future<Output = ()> + Send {
 		// Picked before the task is built, so the task never holds the admission request:
-		// [`Serving::run`] boxes it into the startup future, freed once the session starts.
+		// [`Serving::begin`] boxes it into the startup future, freed once the session starts.
 		let Self(request) = self;
 		match request {
 			#[cfg(not(feature = "test-support"))]
-			Request::Tokio(serving) => serving.run(),
+			Request::Tokio(serving) => run_tokio(serving),
 			#[cfg(feature = "test-support")]
-			Request::Tokio(serving) => futures::future::Either::Left(serving.run()),
+			Request::Tokio(serving) => futures::future::Either::Left(run_tokio(serving)),
 			#[cfg(feature = "test-support")]
 			Request::Accepted(serving) => futures::future::Either::Right(serving.run()),
 		}
@@ -101,6 +103,14 @@ impl Connection {
 			Request::Accepted(serving) => Request::Accepted(serving.map(lifecycle)),
 		})
 	}
+}
+
+/// [`Serving::run`], with the startup erased to `dyn Send`: proving the whole connection
+/// task `Send` in one piece exceeds rustc's recursion limit.
+fn run_tokio(serving: Serving<moq_tokio::server::Request>) -> impl std::future::Future<Output = ()> + Send {
+	let (lifecycle, shared, start) = serving.begin();
+	let start: Pin<Box<dyn std::future::Future<Output = anyhow::Result<Supervision>> + Send>> = start;
+	lifecycle.start_then_serve(shared, start)
 }
 
 /// A [`Connection`] over any [`Incoming`] request, including an io_uring worker's.
@@ -137,20 +147,29 @@ impl<R: Incoming> Serving<R> {
 		self
 	}
 
-	/// See [`Connection::run`].
+	/// See [`Connection::run`]; the tokio path takes [`run_tokio`] instead.
+	#[cfg(any(uring, feature = "test-support"))]
 	pub(crate) fn run(self) -> impl std::future::Future<Output = ()> {
+		let (lifecycle, shared, start) = self.begin();
+		lifecycle.start_then_serve(shared, start)
+	}
+
+	/// Split into the lifecycle, the runtime to serve on, and the boxed startup.
+	///
+	/// Boxed before the task is built, so it is freed once the session starts: the task holds
+	/// what it captures, and any future it awaits inline, for the connection's whole life,
+	/// and starting takes several times the memory serving does.
+	fn begin(
+		self,
+	) -> (
+		Lifecycle,
+		Option<tokio::runtime::Handle>,
+		Pin<Box<impl std::future::Future<Output = anyhow::Result<Supervision>>>>,
+	) {
 		let Self { request, lifecycle } = self;
 		let shared = request.shared().cloned();
-		// Boxed before the task is built, so it is freed once the session starts: the task holds
-		// what it captures, and any future it awaits inline, for the connection's whole life,
-		// and starting takes several times the memory serving does.
 		let start = Box::pin(Self::start(request, lifecycle.clone()));
-		async move {
-			match lifecycle.isolate(start).await {
-				Ok(supervision) => lifecycle.serve(shared.as_ref(), supervision).await,
-				Err(err) => lifecycle.closed(Err(err)),
-			}
-		}
+		(lifecycle, shared, start)
 	}
 
 	/// Admit the request and answer its SETUP, returning the session's supervision.
@@ -303,13 +322,26 @@ impl Lifecycle {
 		self
 	}
 
+	/// Start the session, then serve it on `shared` when given.
+	async fn start_then_serve<F>(self, shared: Option<tokio::runtime::Handle>, start: Pin<Box<F>>)
+	where
+		F: std::future::Future<Output = anyhow::Result<Supervision>> + ?Sized,
+	{
+		match self.isolate(start).await {
+			Ok(supervision) => self.serve(shared.as_ref(), supervision).await,
+			Err(err) => self.closed(Err(err)),
+		}
+	}
+
 	/// Supervise a started session, on `runtime` when given, then log its close there: a
 	/// worker stopped at shutdown drops its tasks, and the close line with them.
 	async fn serve(&self, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
 		match runtime {
 			Some(runtime) => {
 				let lifecycle = self.clone();
-				runtime.spawn(async move { lifecycle.run(supervision).await }.with_current_subscriber());
+				runtime.spawn(crate::task::boxed(
+					async move { lifecycle.run(supervision).await }.with_current_subscriber(),
+				));
 			}
 			None => self.run(supervision).await,
 		}
@@ -374,11 +406,11 @@ impl Lifecycle {
 			}
 		}
 
-		let task = runtime.spawn(
+		let task = runtime.spawn(crate::task::boxed(
 			moq_tokio::panic::isolate(task)
 				.instrument(self.span.clone())
 				.with_current_subscriber(),
-		);
+		));
 		let _abort = AbortOnDrop(task.abort_handle());
 		task.await
 			.context("connection task failed")?
