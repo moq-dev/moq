@@ -363,13 +363,8 @@ impl Running {
 							self.stall.armed = None;
 						}
 						Poll::Pending => {
-							// A reader that keeps reading a trickle while its routes fail faster
-							// is cut off too, before the node holds every failure for it.
-							if self.answer.poll_overrun(waiter).is_ready() {
-								subscriber.origin.stats().route_closed(RouteClose::Overrun);
-								self.stall.close("announce stream fell behind");
-								return Poll::Ready(Err(Error::Timeout));
-							}
+							// What the node has yet to send stays as large as what changed, however
+							// slowly the peer reads, so only a peer that stops reading is cut off.
 							if self.stall.poll(self.writer.written(), waiter).is_ready() {
 								subscriber.origin.stats().route_closed(RouteClose::Stalled);
 								return Poll::Ready(Err(Error::Timeout));

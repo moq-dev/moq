@@ -568,6 +568,29 @@ pub enum Msg<I, A> {
 	Synced(Path),
 }
 
+/// A message [`Router::queued`] has for a neighbour, with what a sender that coalesces
+/// it needs to know of the state the messages queued ahead of it leave the neighbour in.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
+pub(super) struct Queued<I, A> {
+	pub msg: Msg<I, A>,
+	/// Whether the neighbour held each change's claim before it, for a [`Msg::Claims`]
+	/// or [`Msg::Announce`], or the route before it, for a [`Msg::Route`]. Empty otherwise.
+	pub existed: Vec<bool>,
+	/// An [`Msg::Edited`] at which both sides drop every route.
+	pub cleared: bool,
+}
+
+impl<I, A> Queued<I, A> {
+	fn new(msg: Msg<I, A>) -> Self {
+		Self {
+			msg,
+			existed: Vec::new(),
+			cleared: false,
+		}
+	}
+}
+
 /// What a neighbour is to this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Hash))]
@@ -933,7 +956,7 @@ pub struct Router<N, I, A> {
 	dropped: BTreeMap<Broadcast<I>, Vec<Gone<N, A>>>,
 	deadlines: BTreeSet<(Instant, Broadcast<I>)>,
 	reader: Reader<A, I>,
-	out: Vec<(N, Msg<I, A>)>,
+	out: Vec<(N, Queued<I, A>)>,
 	/// What changed since [`Self::changes`] last took it, once a caller follows it.
 	log: Option<Changes<I>>,
 	/// Routes, claims, hops, and neighbours visited, for per-change work checks.
@@ -1040,8 +1063,19 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// What to send, with every route as it stands now: a burst of input is read first.
 	pub fn drain(&mut self) -> Vec<(N, Msg<I, A>)> {
+		(self.queued().into_iter())
+			.map(|(peer, queued)| (peer, queued.msg))
+			.collect()
+	}
+
+	/// [`Self::drain`], with what a sender that coalesces each message needs.
+	pub(super) fn queued(&mut self) -> Vec<(N, Queued<I, A>)> {
 		self.advertise();
 		std::mem::take(&mut self.out)
+	}
+
+	fn send(&mut self, peer: N, msg: Msg<I, A>) {
+		self.out.push((peer, Queued::new(msg)));
 	}
 
 	/// Take the reader events, in order.
@@ -1145,7 +1179,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			.expect("just connected")
 			.asking
 			.push_back(edit.clone());
-		self.out.push((peer, Msg::Ask(edit)));
+		self.send(peer, Msg::Ask(edit));
 		Ok(())
 	}
 
@@ -1177,7 +1211,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			set.insert(prefix.clone());
 		}
 		state.asking.push_back(edit.clone());
-		self.out.push((peer, Msg::Ask(edit)));
+		self.send(peer, Msg::Ask(edit));
 		Ok(())
 	}
 
@@ -1241,6 +1275,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// How many routes and claims `peer` holds of what this node sent it: what a neighbour
 	/// that lost everything would be sent again.
+	#[cfg(test)]
 	pub fn held(&self, peer: N) -> usize {
 		let Some(state) = self.peers.get(&peer) else {
 			return 0;
@@ -1399,7 +1434,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if routing && !is_empty && !whole {
 			return Err(Error::Partial);
 		}
-		self.out.push((peer, Msg::Edited));
+		let queued = Queued {
+			cleared: routing && !was_empty && is_empty,
+			..Queued::new(Msg::Edited)
+		};
+		self.out.push((peer, queued));
 		let state = self.peers.get_mut(&peer).expect("a neighbour");
 		for prefix in &edit.remove {
 			state.asks.remove(prefix);
@@ -1477,7 +1516,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		for prefix in added {
-			self.out.push((peer, Msg::Synced(prefix)));
+			self.send(peer, Msg::Synced(prefix));
 		}
 		self.done();
 		Ok(())
@@ -1723,7 +1762,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			self.visit();
 			let sent = (self.peers.get_mut(&peer)).and_then(|state| state.sent.remove(&origin));
 			self.unsend(peer, origin, sent.flatten().as_ref());
-			self.out.push((peer, Msg::Route { origin, offer: None }));
+			let queued = Queued {
+				existed: vec![true],
+				..Queued::new(Msg::Route { origin, offer: None })
+			};
+			self.out.push((peer, queued));
 		}
 	}
 
@@ -1847,7 +1890,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				touched.extend(routes.copied());
 			}
 			for peer in tell {
-				self.out.push((peer, Msg::Dead { hop, far }));
+				self.send(peer, Msg::Dead { hop, far });
 				let origins = self.tx_hops[&hop][&peer].clone();
 				for origin in origins {
 					let sent = (self.peers.get_mut(&peer))
@@ -1874,7 +1917,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			.copied()
 			.collect();
 		for peer in tell {
-			self.out.push((peer, Msg::Drain { node }));
+			self.send(peer, Msg::Drain { node });
 		}
 		self.unnamed.1.insert(node);
 		self.forget();
@@ -1997,7 +2040,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			for origin in origins {
 				self.advertise_to(origin, peer);
 			}
-			self.out.push((peer, Msg::Synced(Path::empty())));
+			self.send(peer, Msg::Synced(Path::empty()));
 		}
 		self.advertise_stale(None);
 	}
@@ -2054,16 +2097,24 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		let started = fresh && offer.is_some();
-		self.out.push((peer, Msg::Route { origin, offer }));
+		let queued = Queued {
+			existed: vec![!fresh],
+			..Queued::new(Msg::Route { origin, offer })
+		};
+		self.out.push((peer, queued));
 		// A route that starts brings the claims as they stand, even none: the floor alone
 		// outranks an older copy of what was withdrawn.
 		if started && let Some(known) = self.known.get(&origin) {
 			self.count(known.items.len());
-			let changes = (known.items.iter())
+			let changes: Vec<_> = (known.items.iter())
 				.map(|(broadcast, claim)| (broadcast.clone(), Change::Live(claim.clone())))
 				.collect();
 			let floor = known.floor;
-			self.out.push((peer, Msg::Claims { origin, changes, floor }));
+			let queued = Queued {
+				existed: vec![false; changes.len()],
+				..Queued::new(Msg::Claims { origin, changes, floor })
+			};
+			self.out.push((peer, queued));
 		}
 	}
 
@@ -2199,16 +2250,23 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let mut ended = Vec::new();
 		// What each claim this message lost was a copy of, and at which epoch.
 		let mut gone = Vec::new();
+		// Whether each claim was known before its change, as every neighbour sent `origin`'s
+		// claims holds it.
+		let mut existed = Vec::with_capacity(changes.len());
 		for (broadcast, change) in &changes {
 			match change {
 				Change::Live(claim) => {
-					if known.items.insert(broadcast.clone(), claim.clone()).is_none() {
+					let was = known.items.insert(broadcast.clone(), claim.clone());
+					existed.push(was.is_some());
+					if was.is_none() {
 						claimed.push(broadcast.clone());
 					}
 					self.ended.remove(broadcast);
 				}
 				Change::Ended | Change::Lost => {
-					if let Some(claim) = known.items.remove(broadcast) {
+					let was = known.items.remove(broadcast);
+					existed.push(was.is_some());
+					if let Some(claim) = was {
 						unclaimed.push(broadcast.clone());
 						match change {
 							Change::Ended => ended.push((broadcast.clone(), of(&claim, origin), claim.item.epoch())),
@@ -2238,8 +2296,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// Even with nothing changed: the floor alone outranks an older copy elsewhere.
 		for &peer in self.sent_to.get(&origin).into_iter().flatten() {
 			self.visit();
-			let changes = changes.clone();
-			self.out.push((peer, Msg::Claims { origin, changes, floor }));
+			let queued = Queued {
+				existed: existed.clone(),
+				..Queued::new(Msg::Claims {
+					origin,
+					changes: changes.clone(),
+					floor,
+				})
+			};
+			self.out.push((peer, queued));
 		}
 		// The late end of a copy already held back says nothing new.
 		let ended: Vec<(Broadcast<I>, Of, u64)> = (ended.into_iter())
@@ -3307,6 +3372,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let now = self.shown_to(peer, path, identity);
 		let state = self.peers.get_mut(&peer).expect("a neighbour");
 		let told = state.told.get(path).and_then(|told| told.get(identity));
+		let existed = told.is_some();
 		if told.map(|told| &told.claim) == now.as_ref().map(|now| &now.claim) {
 			// The same claim, perhaps standing for another: nothing to say.
 			if let Some(now) = now {
@@ -3339,7 +3405,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		};
 		let changes = vec![((path.clone(), identity.clone()), change)];
-		self.out.push((peer, Msg::Announce { changes }));
+		let queued = Queued {
+			existed: vec![existed],
+			..Queued::new(Msg::Announce { changes })
+		};
+		self.out.push((peer, queued));
 	}
 
 	/// What `peer` is told of `identity` at `path`: what this node's reader shows of the

@@ -1,0 +1,248 @@
+use super::*;
+use crate::route::node::Attr;
+
+const ORIGIN: NodeName = NodeName { relay: 9, marked: false };
+const FAR: NodeName = NodeName { relay: 7, marked: false };
+
+fn hop(relay: u64, session: u64) -> Hop {
+	Hop {
+		node: NodeName { relay, marked: false },
+		session,
+	}
+}
+
+fn offer(path: &[Hop]) -> Offer {
+	Offer {
+		path: path.into(),
+		draining: false,
+		priority: 0,
+		cost: path.len() as u64,
+		marked: false,
+	}
+}
+
+fn cast(path: &str) -> Broadcast {
+	(Path::new(path).unwrap(), "i".parse().unwrap())
+}
+
+fn live(epoch: u64, unavailable: bool) -> Change {
+	Change::Live(Claim {
+		item: Attr { epoch, above: 0 },
+		cost: 0,
+		priority: 0,
+		draining: false,
+		unavailable,
+		chain: Vec::new(),
+		marked: false,
+	})
+}
+
+fn queued(msg: Msg, existed: &[bool]) -> Queued<crate::Identity, Attr> {
+	Queued {
+		msg,
+		existed: existed.to_vec(),
+		cleared: false,
+	}
+}
+
+fn route(outbox: &mut Outbox, offer: Option<Offer>, existed: bool) {
+	outbox.push(queued(Msg::Route { origin: ORIGIN, offer }, &[existed]));
+}
+
+fn claims(outbox: &mut Outbox, changes: Vec<(Broadcast, Change)>, existed: &[bool], floor: Rev) {
+	let changes = Msg::Claims {
+		origin: ORIGIN,
+		changes,
+		floor,
+	};
+	outbox.push(queued(changes, existed));
+}
+
+fn sent(outbox: &mut Outbox) -> Vec<Msg> {
+	std::iter::from_fn(|| outbox.pop()).collect()
+}
+
+/// An outbox whose peer holds the route `path` to [`ORIGIN`], and its claims of `held`.
+fn holding(path: &[Hop], held: &[&str]) -> Outbox {
+	let mut outbox = Outbox::default();
+	route(&mut outbox, Some(offer(path)), false);
+	let changes: Vec<_> = held.iter().map(|path| (cast(path), live(1, false))).collect();
+	let existed = vec![false; changes.len()];
+	claims(&mut outbox, changes, &existed, 1);
+	sent(&mut outbox);
+	outbox
+}
+
+#[test]
+fn a_second_dead_on_a_route_the_first_ended_is_dropped() {
+	let path = [hop(9, 0), hop(5, 1), hop(1, 2)];
+	let mut outbox = holding(&path, &[]);
+	// The first names a session the route crosses; the router offers it again around it,
+	// then names another session the route it held crossed.
+	outbox.push(queued(Msg::Dead { hop: path[1], far: FAR }, &[]));
+	let around = offer(&[hop(9, 0), hop(6, 1), hop(1, 3)]);
+	route(&mut outbox, Some(around.clone()), true);
+	outbox.push(queued(Msg::Dead { hop: path[2], far: FAR }, &[]));
+	let msgs = sent(&mut outbox);
+	assert_eq!(
+		msgs,
+		[
+			Msg::Dead { hop: path[1], far: FAR },
+			Msg::Route {
+				origin: ORIGIN,
+				offer: Some(around)
+			},
+		]
+	);
+	assert!(outbox.is_empty());
+}
+
+#[test]
+fn a_dead_naming_no_route_the_peer_holds_is_never_queued() {
+	let mut outbox = Outbox::default();
+	// The route naming it is still queued, so it would reach the peer after the notice.
+	route(&mut outbox, Some(offer(&[hop(9, 0), hop(1, 1)])), false);
+	outbox.push(queued(Msg::Dead { hop: hop(1, 1), far: FAR }, &[]));
+	outbox.push(queued(Msg::Dead { hop: hop(4, 4), far: FAR }, &[]));
+	assert_eq!(outbox.pending(), 1, "only the route");
+}
+
+#[test]
+fn a_drain_follows_the_route_that_names_it() {
+	let mut outbox = Outbox::default();
+	let path = offer(&[hop(9, 0), hop(1, 1)]);
+	route(&mut outbox, Some(path.clone()), false);
+	outbox.push(queued(Msg::Drain { node: hop(9, 0).node }, &[]));
+	assert_eq!(
+		sent(&mut outbox),
+		[
+			Msg::Route {
+				origin: ORIGIN,
+				offer: Some(path)
+			},
+			Msg::Drain { node: hop(9, 0).node },
+		]
+	);
+}
+
+/// However its floor compares, a route withdrawn and offered again ends at the peer first,
+/// so the peer drops its copy as the router assumed, and the new copy starts from it.
+#[test]
+fn a_withdrawn_route_offered_again_ends_first() {
+	let path = [hop(9, 0), hop(1, 1)];
+	for floor in [0, 1, 5] {
+		let mut outbox = holding(&path, &["a"]);
+		route(&mut outbox, None, true);
+		let again = offer(&path);
+		route(&mut outbox, Some(again.clone()), false);
+		claims(&mut outbox, vec![(cast("b"), live(2, false))], &[false], floor);
+		assert_eq!(
+			sent(&mut outbox),
+			[
+				Msg::Route {
+					origin: ORIGIN,
+					offer: None
+				},
+				Msg::Route {
+					origin: ORIGIN,
+					offer: Some(again)
+				},
+				Msg::Claims {
+					origin: ORIGIN,
+					changes: vec![(cast("b"), live(2, false))],
+					floor
+				},
+			],
+			"floor {floor}"
+		);
+	}
+}
+
+#[test]
+fn a_route_that_never_reached_the_peer_is_never_sent() {
+	let mut outbox = Outbox::default();
+	route(&mut outbox, Some(offer(&[hop(9, 0), hop(1, 1)])), false);
+	claims(&mut outbox, vec![(cast("a"), live(1, false))], &[false], 1);
+	route(&mut outbox, None, true);
+	assert!(outbox.is_empty());
+	assert_eq!(sent(&mut outbox), []);
+}
+
+/// Changes that cancel out still carry the floor, which outranks an older copy; with no
+/// new floor nothing is sent.
+#[test]
+fn cancelled_claims_still_advance_the_floor() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &[]);
+	claims(&mut outbox, vec![(cast("a"), live(1, false))], &[false], 2);
+	claims(&mut outbox, vec![(cast("a"), Change::Ended)], &[true], 3);
+	assert_eq!(
+		sent(&mut outbox),
+		[Msg::Claims {
+			origin: ORIGIN,
+			changes: Vec::new(),
+			floor: 3
+		}]
+	);
+	assert_eq!(sent(&mut outbox), []);
+}
+
+/// A claim that ended, started again, then was lost is lost to the peer, never ended.
+#[test]
+fn the_latest_removal_reason_wins() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	claims(&mut outbox, vec![(cast("a"), Change::Ended)], &[true], 2);
+	claims(&mut outbox, vec![(cast("a"), live(2, false))], &[false], 3);
+	claims(&mut outbox, vec![(cast("a"), Change::Lost)], &[true], 4);
+	assert_eq!(
+		sent(&mut outbox),
+		[Msg::Claims {
+			origin: ORIGIN,
+			changes: vec![(cast("a"), Change::Lost)],
+			floor: 4
+		}]
+	);
+}
+
+/// What was queued before a marker goes before it, and nothing after it joins it.
+#[test]
+fn markers_keep_their_place() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &[]);
+	claims(&mut outbox, vec![(cast("a"), live(1, false))], &[false], 2);
+	outbox.push(queued(Msg::Edited, &[]));
+	claims(&mut outbox, vec![(cast("a"), live(2, false))], &[true], 3);
+	outbox.push(queued(Msg::Synced(Path::empty()), &[]));
+	let claim = |epoch, floor| Msg::Claims {
+		origin: ORIGIN,
+		changes: vec![(cast("a"), live(epoch, false))],
+		floor,
+	};
+	assert_eq!(
+		sent(&mut outbox),
+		[
+			claim(1, 2),
+			Msg::Edited,
+			claim(2, 3),
+			Msg::Synced(Path::empty())
+		]
+	);
+}
+
+/// A run first announced while available and then unavailable is told available first,
+/// since a neighbour never takes a run it was first told unavailable.
+#[test]
+fn a_run_is_told_available_before_unavailable() {
+	let mut outbox = Outbox::default();
+	let announce = |outbox: &mut Outbox, change, existed| {
+		let changes = vec![(cast("a"), change)];
+		outbox.push(queued(Msg::Announce { changes }, &[existed]));
+	};
+	announce(&mut outbox, live(1, false), false);
+	announce(&mut outbox, live(1, true), true);
+	let told = |change| Msg::Announce {
+		changes: vec![(cast("a"), change)],
+	};
+	assert_eq!(sent(&mut outbox), [told(live(1, false)), told(live(1, true))]);
+	// A new run first seen unavailable is sent as it is: the neighbour lets the old one go.
+	announce(&mut outbox, live(2, true), true);
+	assert_eq!(sent(&mut outbox), [told(live(2, true))]);
+}
