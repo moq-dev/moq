@@ -6067,6 +6067,82 @@ fn track_request_accepted_after_the_broadcast_closes_is_refused() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// An encoder serving a track request after its broadcast closed refuses it, as a raw accept
+/// does, and its subscriber sees the publisher leave rather than a track that never carries frames.
+#[test]
+fn track_request_encoded_after_the_broadcast_closes_is_refused() {
+	let audio_input = moq_audio_encoder_input {
+		format: moq_audio_sample_format::MOQ_AUDIO_SAMPLE_FORMAT_F32 as u32,
+		sample_rate: 48_000,
+		channels: 1,
+	};
+	let audio_output = moq_audio_encoder_output {
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
+		sample_rate: 0,
+		channels: 0,
+		bitrate: 0,
+		frame_duration_us: 0,
+	};
+	let video_input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: moq_video_frame_rate {
+			numerator: 30,
+			denominator: 1,
+		},
+	};
+	let video_output = moq_video_encoder_output {
+		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+		bitrate: 0,
+		join_us: 0,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
+		encoder: std::ptr::null(),
+		encoder_len: 0,
+	};
+	type Encode<'a> = &'a dyn Fn(u32) -> i32;
+	let encoders: [(&[u8], Encode); 2] = [
+		(b"encode-closed/audio", &|request| unsafe {
+			moq_track_request_encode_audio(request, &audio_input, &audio_output, std::ptr::null())
+		}),
+		(b"encode-closed/video", &|request| unsafe {
+			moq_track_request_encode_video(request, &video_input, &video_output, std::ptr::null())
+		}),
+	];
+	for (path, encode) in encoders {
+		let origin = id(moq_origin_create());
+		let broadcast = publish_broadcast(origin, path);
+		let request_cb = Callback::new();
+		let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
+
+		let consume = consume_local(broadcast);
+		let frame_cb = ProtocolCallback::new();
+		let media = b"media";
+		id(unsafe {
+			moq_consume_track(
+				consume,
+				media.as_ptr() as *const c_char,
+				media.len(),
+				std::ptr::null(),
+				Some(protocol_callback),
+				frame_cb.ptr,
+			)
+		});
+
+		let request = id(request_cb.recv());
+		assert_eq!(moq_publish_close(broadcast), 0);
+		assert_eq!(encode(request), MOQ_ERROR_NOT_FOUND);
+		// `Unroutable`, which sends the subscriber to another route, not the encoder's `NotFound`.
+		let (code, protocol) = frame_cb.recv();
+		assert!(code < 0, "the subscription ended, got {code}");
+		let protocol = protocol.expect("the close carries its protocol code");
+		assert_eq!(protocol.kind, moq_protocol_kind::MOQ_PROTOCOL_KIND_UNROUTABLE as u32);
+		assert_eq!(request_cb.recv_terminal(), 0);
+		assert_eq!(moq_consume_close(consume), 0);
+		assert_eq!(moq_origin_close(origin), 0);
+	}
+}
+
 /// Fetch one group of a published track from Rust, since the C ABI has no fetch consumer yet,
 /// delivering the consumer's index at resolve and the first frame's payload, or the fetch error.
 fn fetch_group(
@@ -10963,14 +11039,14 @@ struct AuthServer {
 }
 
 impl AuthServer {
-	/// Listen over TCP for `version`, accepting no session until the first `admit`.
+	/// Bind over TCP for `version`, starting the handshake on the first `admit`.
 	fn new(version: &str) -> Self {
 		let version: moq_net::Version = version.parse().unwrap();
 		let mut config = moq_tokio::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.version = vec![version];
 		let mut listener = crate::ffi::RUNTIME
-			.block_on(async { config.init(Default::default()).unwrap().listen().await })
+			.block_on(async { config.init(Default::default()).unwrap().bind().await })
 			.unwrap();
 		let addr = listener.tcp_local_addr().unwrap().to_string();
 		let (admit, mut admits) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -11218,7 +11294,7 @@ fn a_credential_rides_every_reconnect() {
 #[test]
 fn freeing_a_credential_offline_cancels_it() {
 	let server = AuthServer::new("moq-lite-07");
-	// Nothing answers SETUP yet, so the session stays offline.
+	// The server cannot finish the transport handshake before its first admit.
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 
 	let cancelled = mint(client, b"cancelled");

@@ -305,10 +305,10 @@ impl Indexed {
 				self.groups.insert(entry.key, entry.stamp);
 			}
 		}
-		self.taken = state.next_arrival;
+		self.taken = state.cache_state().next_arrival;
 		// A live entry is a visible slot, so past twice their count most entries are stale,
 		// and a prune costs each entry it drops one lookup.
-		if self.groups.len() > 2 * state.visible.len().max(LIVE_BATCH) {
+		if self.groups.len() > 2 * state.cache_state().visible.len().max(LIVE_BATCH) {
 			self.groups.retain(|key, stamp| current(state, *key, *stamp).is_some());
 		}
 	}
@@ -342,6 +342,7 @@ impl Indexed {
 /// The live slot at `key`, if it is still the incarnation stamped `stamp`.
 pub(super) fn current(state: &TrackState, key: u64, stamp: u32) -> Option<&Slot> {
 	state
+		.cache_state()
 		.lookup
 		.get(&key)
 		.filter(|slot| slot.stamp == stamp && slot.visible)
@@ -1133,7 +1134,7 @@ impl DropCursor {
 		if let Some(settling) = settling {
 			let within = settling.start.max(span.start)..settling.end.min(span.end);
 			if !within.is_empty() {
-				for (run, _) in state.drops.map.overlapping(&within) {
+				for (run, _) in state.cache_state().drops.map.overlapping(&within) {
 					let start = run.start.max(span.start);
 					if settling.contains(&start) {
 						grown.push(start..run.end.min(span.end));
@@ -1160,8 +1161,20 @@ impl DropCursor {
 		if let Some(drift) = within.drift {
 			self.drift = Some((drift.budget.clone(), drift.coverage.clone()));
 		}
-		let scan = (span.clone(), within.revision, self.drift.clone());
 		let rescan = std::mem::take(&mut record.rescan);
+		let revision = state.cache_state().drops.changes.revision();
+		if !rescan
+			&& self.seen == revision
+			&& record.pending.is_empty()
+			&& self
+				.scanned
+				.as_ref()
+				.is_some_and(|(old_span, old_revision, old_drift)| {
+					old_span == span && *old_revision == within.revision && old_drift == &self.drift
+				}) {
+			return None;
+		}
+		let scan = (span.clone(), within.revision, self.drift.clone());
 		let grown = match &self.scanned {
 			_ if rescan => None,
 			Some(scanned) if *scanned == scan => Some(Vec::new()),
@@ -1172,7 +1185,13 @@ impl DropCursor {
 		self.missable = window.missable_groups().cloned();
 		self.groups = window.groups().cloned();
 		let changed: Vec<ops::Range<u64>> = match grown {
-			Some(grown) => state.drops.changes.since(self.seen).chain(grown).collect(),
+			Some(grown) => state
+				.cache_state()
+				.drops
+				.changes
+				.since(self.seen)
+				.chain(grown)
+				.collect(),
 			None => {
 				let received: Vec<_> = record
 					.pending
@@ -1186,7 +1205,7 @@ impl DropCursor {
 				vec![span.clone()]
 			}
 		};
-		self.seen = state.drops.changes.revision();
+		self.seen = revision;
 		for changed in changed {
 			let changed = changed.start.max(span.start)..changed.end.min(span.end);
 			if changed.is_empty() {
@@ -1201,7 +1220,7 @@ impl DropCursor {
 			for run in received {
 				record.pending.remove(run);
 			}
-			for (dropped, hole) in state.drops.map.overlapping(&changed) {
+			for (dropped, hole) in state.cache_state().drops.map.overlapping(&changed) {
 				let run = dropped.start.max(changed.start)..dropped.end.min(changed.end);
 				// A received stale run that does not settle this reader is unknown to it.
 				let settled = match &self.drift {
@@ -1231,6 +1250,7 @@ impl DropCursor {
 			let range = match pending.received {
 				true => {
 					let Some((held, _)) = state
+						.cache_state()
 						.drops
 						.map
 						.overlapping(&range)
@@ -1475,7 +1495,7 @@ impl Cursor {
 	pub(super) fn late(&mut self, below: u64) -> Vec<u64> {
 		let state = self.state.read();
 		let from = self.late;
-		self.late = state.next_arrival;
+		self.late = state.cache_state().next_arrival;
 		state
 			.arrivals_from(from)
 			.map(|entry| entry.key)
@@ -1557,7 +1577,7 @@ impl Cursor {
 		}
 		let state = self.state.read();
 		// A failed read waits on no time start until its ranges change.
-		let times = match state.upstream.anchors == Anchors::Wire && self.filter.refused.is_none() {
+		let times = match state.cache_state().upstream.anchors == Anchors::Wire && self.filter.refused.is_none() {
 			true => times.collect(),
 			false => Vec::new(),
 		};
@@ -1749,6 +1769,7 @@ impl Cursor {
 			// A received stale run that does not settle this reader is unknown to it, so it
 			// still wants those groups.
 			for (run, _) in state
+				.cache_state()
 				.drops
 				.map
 				.overlapping(&gap)
@@ -1921,10 +1942,11 @@ impl Cursor {
 			let cached = {
 				let state = self.state.read();
 				state
+					.cache_state()
 					.lookup
 					.first_key_value()
 					.map(|(first, _)| *first)
-					.zip(state.lookup.last_key_value().map(|(last, _)| *last))
+					.zip(state.cache_state().lookup.last_key_value().map(|(last, _)| *last))
 			};
 			let gained = match cached {
 				Some((first, last)) => admitted.gained(&self.filter.admitted, first, last)?,
@@ -2011,7 +2033,7 @@ impl Cursor {
 				false => self.filter.owed.last(),
 			}
 			.cloned()?;
-			let mut slots = state.lookup.range(run.clone()).map(|(_, slot)| slot);
+			let mut slots = state.cache_state().lookup.range(run.clone()).map(|(_, slot)| slot);
 			let found = match ascending {
 				true => slots.find(|slot| slot.is_walked()),
 				false => slots.rev().find(|slot| slot.is_walked()),
@@ -2021,7 +2043,12 @@ impl Cursor {
 			// to judge again.
 			let mut pass = |span: ops::RangeInclusive<u64>| {
 				if let Some(misses) = &mut self.misses {
-					for (&key, _) in state.lookup.range(span.clone()).filter(|(_, slot)| slot.is_abandoned()) {
+					for (&key, _) in state
+						.cache_state()
+						.lookup
+						.range(span.clone())
+						.filter(|(_, slot)| slot.is_abandoned())
+					{
 						misses.reopen(key..key.saturating_add(1));
 					}
 				}
@@ -2067,7 +2094,7 @@ impl Cursor {
 		}
 		let (key, taken, rank) = best?;
 		let consumer = match taken {
-			Taken::Owed | Taken::Filled => state.lookup.get(&key)?.serving().consume(),
+			Taken::Owed | Taken::Filled => state.cache_state().lookup.get(&key)?.serving().consume(),
 			Taken::Head => self.heads.as_ref()?.filled.get(&key)?.clone(),
 		};
 		Some((consumer, taken, rank))
@@ -2094,13 +2121,14 @@ impl Cursor {
 				let keys: Box<dyn Iterator<Item = u64>> = match ascending {
 					true => Box::new(runs.flat_map(move |owed| {
 						state
+							.cache_state()
 							.lookup
 							.range(clip(owed))
 							.filter(|(_, slot)| slot.is_walked())
 							.map(|(key, _)| *key)
 					})),
 					false => Box::new(runs.rev().flat_map(move |owed| {
-						(state.lookup.range(clip(owed)).rev())
+						(state.cache_state().lookup.range(clip(owed)).rev())
 							.filter(|(_, slot)| slot.is_walked())
 							.map(|(key, _)| *key)
 					})),
@@ -2118,8 +2146,14 @@ impl Cursor {
 			true => Box::new(filled),
 			false => Box::new(filled.rev()),
 		};
-		let filled = (filled.filter(|key| state.lookup.get(key).is_some_and(|slot| slot.serves_end())))
-			.map(|key| (key, Taken::Filled));
+		let filled = (filled.filter(|key| {
+			state
+				.cache_state()
+				.lookup
+				.get(key)
+				.is_some_and(|slot| slot.serves_end())
+		}))
+		.map(|key| (key, Taken::Filled));
 		let heads = (self.heads.as_ref())
 			.map(|heads| heads.filled.range(run.clone()).map(|(key, _)| *key))
 			.into_iter()
@@ -2153,13 +2187,14 @@ impl Cursor {
 	pub(super) fn lowest_unread(&self, from: u64) -> Option<group::Consumer> {
 		let state = self.state.read();
 		let owed = (self.filter.owed.overlapping(&(from..=u64::MAX))).find_map(|run| {
-			let mut slots = state.lookup.range((*run.start()).max(from)..=*run.end());
+			let mut slots = state.cache_state().lookup.range((*run.start()).max(from)..=*run.end());
 			slots.find(|(_, slot)| slot.is_walked()).map(|(_, slot)| slot.serving())
 		});
 		// An answered group evicted or aborted since is passed over, as `next_filled` prunes it.
 		let filled = (self.misses.as_ref()).and_then(|misses| {
 			misses.filled_from(from).find_map(|key| {
 				state
+					.cache_state()
 					.lookup
 					.get(&key)
 					.filter(|slot| slot.serves_end())
@@ -2195,12 +2230,14 @@ impl Cursor {
 		let state = self.state.read();
 		// A fill's answer counts too: a widening hands it back to the fills (see `reowe`).
 		let refills = self.misses.is_some();
-		self.record
-			.skipped
-			.prune(state.lookup.len() + state.eviction.lost.len(), |run| {
-				!(state.lookup.range(run.clone())).any(|(_, slot)| slot.is_walked() || (refills && slot.serves_end()))
-					&& !state.eviction.lost.holds(run.clone())
-			});
+		self.record.skipped.prune(
+			state.cache_state().lookup.len() + state.cache_state().eviction.lost.len(),
+			|run| {
+				!(state.cache_state().lookup.range(run.clone()))
+					.any(|(_, slot)| slot.is_walked() || (refills && slot.serves_end()))
+					&& !state.cache_state().eviction.lost.holds(run.clone())
+			},
+		);
 	}
 
 	/// Owe again the groups this cursor skipped as stale under a budget narrower than
@@ -2234,7 +2271,7 @@ impl Cursor {
 			// A fill's answer is no live-feed slot, which is all the owed set reads: it goes
 			// back to the fills answered.
 			if let Some(misses) = &mut self.misses {
-				for (key, slot) in state.lookup.range(owed.clone()) {
+				for (key, slot) in state.cache_state().lookup.range(owed.clone()) {
 					if !slot.visible && slot.serves_end() {
 						misses.refill(*key);
 					}
@@ -2372,7 +2409,7 @@ impl Cursor {
 	/// has no clock to give it up.
 	pub(super) fn unanswered(&self, state: &TrackState, groups: ops::Range<u64>) -> Option<u64> {
 		let window = &self.filter.window;
-		match state.upstream.anchors.received() {
+		match state.cache_state().upstream.anchors.received() {
 			true => state.owed(groups, window),
 			false => (self.record.untold(groups).iter()).find_map(|run| state.owed(run.clone(), window)),
 		}
@@ -2400,7 +2437,7 @@ impl Cursor {
 		let window = &self.filter.window;
 		self.poll(waiter, |state| {
 			// Nothing cached since the walk began leaves nothing to find: no rescan per candidate.
-			if state.cached > seen
+			if state.cache_state().cached > seen
 				&& state
 					.walk(groups.start, self.end_key, window)
 					.take_while(|slot| slot.group.start < groups.end)
@@ -2409,7 +2446,9 @@ impl Cursor {
 				return Poll::Ready(Ok(true));
 			}
 			// An unjudgeable old gap cannot stand in for a fresh gap above the floor.
-			let floor = groups.start.max(drift.budget.floor(state.upstream.live_floor));
+			let floor = groups
+				.start
+				.max(drift.budget.floor(state.cache_state().upstream.live_floor));
 			if floor >= groups.end {
 				return Poll::Ready(Ok(false));
 			}
@@ -2423,7 +2462,12 @@ impl Cursor {
 					continue;
 				}
 				// The ledger may stop owing it before the budget gives up on it.
-				if let Some(folds) = state.production.arrivals.folds_at(owed, state.arrival_grace()) {
+				if let Some(folds) = state
+					.cache_state()
+					.production
+					.arrivals
+					.folds_at(owed, state.arrival_grace())
+				{
 					state.cache.watch_wall(folds, waiter);
 				}
 				// Parked on the track too: the group landing, its drop, or a group landing
@@ -2456,12 +2500,14 @@ impl Cursor {
 			.poll(waiter, |state| {
 				waited.borrow_mut().clear();
 				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times.start.max(drift.budget.floor(state.upstream.live_floor));
+				let floor = times
+					.start
+					.max(drift.budget.floor(state.cache_state().upstream.live_floor));
 				let grace = state.arrival_grace();
 				for time in window.unresolved_in(floor..times.end) {
 					// With every key from the floor through the time accounted for, a group still
 					// to come containing it lies below the floor, which the read never hands out.
-					let unaccounted = match state.upstream.anchors.received() {
+					let unaccounted = match state.cache_state().upstream.anchors.received() {
 						true => state.unaccounted(floor..time.saturating_add(1), drift, grace, self.misses.as_deref()),
 						false => Some(None),
 					};
@@ -2545,7 +2591,7 @@ impl Cursor {
 		if key < self.floor() || !self.admits(key) {
 			return;
 		}
-		let arrived = (self.state.read().lookup.get(&key)).is_none_or(Slot::is_walked);
+		let arrived = (self.state.read().cache_state().lookup.get(&key)).is_none_or(Slot::is_walked);
 		match &mut self.misses {
 			Some(misses) if !arrived => misses.refill(key),
 			misses => {
@@ -2751,7 +2797,7 @@ impl Cursor {
 			return false;
 		}
 		let asking = &asking(&self.subscription, self.key_order);
-		let fills = self.state.read().fills.clone();
+		let fills = self.state.read().cache_state().fills.clone();
 		let asked: BTreeSet<(u64, u64)> = self
 			.filter
 			.lookups
@@ -2764,7 +2810,7 @@ impl Cursor {
 			}
 			let join = fills.lock().time_start(&fills, time, floor, *asking);
 			// The group the floor is past: the one just below it, or a whole one ending there.
-			let below = (self.state.read().lookup.range(..floor).next_back())
+			let below = (self.state.read().cache_state().lookup.range(..floor).next_back())
 				.filter(|(key, slot)| key.checked_add(1) == Some(floor) || slot.end() == Some(floor))
 				.map(|(&key, slot)| (key, slot.serving().clone()));
 			self.filter.lookups.push(Lookup {
@@ -2979,7 +3025,7 @@ impl Cursor {
 		let (mut lost, mut given_up) = (RangeSet::new(), Vec::new());
 		let group = misses.next_filled(&self.state.read(), order, &mut lost, &mut given_up);
 		if !lost.is_empty() {
-			let fills = self.state.read().fills.clone();
+			let fills = self.state.read().cache_state().fills.clone();
 			let asking = asking(&self.subscription, self.key_order);
 			misses.ask(&self.state, &fills, &lost, &asking, &mut given_up);
 		}
@@ -3250,12 +3296,19 @@ impl Cursor {
 	/// group at O(1) per arrival amortized.
 	pub(super) fn prune_owed(&mut self) {
 		let state = self.state.read();
-		if self.filter.owed.len() <= state.lookup.len().saturating_mul(2) || !state.serves_bounded(&self.filter.window)
+		if self.filter.owed.len() <= state.cache_state().lookup.len().saturating_mul(2)
+			|| !state.serves_bounded(&self.filter.window)
 		{
 			return;
 		}
 		let gone: Vec<_> = (self.filter.owed.iter())
-			.filter(|run| !state.lookup.range((*run).clone()).any(|(_, slot)| slot.is_walked()))
+			.filter(|run| {
+				!state
+					.cache_state()
+					.lookup
+					.range((*run).clone())
+					.any(|(_, slot)| slot.is_walked())
+			})
 			.cloned()
 			.collect();
 		drop(state);
@@ -3402,7 +3455,7 @@ impl Cursor {
 				})
 				.map(|(key, stale)| {
 					// An evicted headless copy counts as a group of unknown size.
-					let content = match state.lookup.get(&key) {
+					let content = match state.cache_state().lookup.get(&key) {
 						Some(slot) => slot.group.consume().content(),
 						None => stats::Content {
 							groups: 1,
@@ -3534,7 +3587,7 @@ impl Cursor {
 			let polled = self.poll(waiter, |state| {
 				state
 					.poll_next_in_range(floor, end, window)
-					.map_ok(|group| (group, state.cached))
+					.map_ok(|group| (group, state.cache_state().cached))
 			});
 			// A moved window moved the servable edge `drift` was judged against. A feed found ended
 			// settles the window first and starts over from the next key, as the arrival read does:

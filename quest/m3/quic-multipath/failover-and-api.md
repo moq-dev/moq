@@ -25,7 +25,7 @@ sending on several paths at once is
 
 The last of the three pieces the multipath protocol split into on
 2026-12-09 (maintainer; see
-[the many-path route](/quest/m3/quic-multipath/many-route.md)), rebuilt
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)), rebuilt
 fresh from `main` with
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)'s head
 `540565525` as the reference. It finishes what
@@ -69,9 +69,22 @@ Lift from `540565525`:
   `ConfigError::Multipath` (the many-path route) and the four abandon codes
   with `From<TransportErrorCode> for VarInt` (the path lifecycle). Path IDs
   from the API convert at the boundary, so none aliases path 0. Delete the
-  many-path route's `#[cfg(feature = "fuzz")]` setter and getter, so the
-  benches use the public field and `Connection::max_paths`, and every
+  many-path route's `fuzz::set_max_paths` and `fuzz::max_paths`, so the
+  benches use the public field and `Connection::max_paths`, with the private
+  `_multipath` feature that gates them (its entry in `rs/kuic/Cargo.toml`,
+  kuic's own dev-dependency features, `rs/Cargo.nix`, and the `max_paths`
+  doc and `rs/justfile` comment that name it), and every
   `#[allow(dead_code)]` left in `frame.rs`.
+- Before `max_paths` turns public, cache the TLS provider's `multipath()`
+  answer per provider rather than per config: a server asks it once per
+  endpoint, but a client asks it once per `client::Config`, so one that
+  builds a config per dial pays the probe (about 248K instructions) on
+  every dial. `endpoint_tls::handshake` reads +6.23% (server advertising
+  a limit) and +6.15% (client) for that probe on the many-path route,
+  which the maintainer accepted there on 2026-12-09 on the condition that
+  this piece caches it
+  ([moq-dev/moq#11208](https://github.com/moq-dev/moq/pull/11208); rejected:
+  caching it in the many-path route).
 - `rs/kuic/README.md`: roles and failover in the Multipath section, the
   in-process noq-proto check and what it covers, and a Carried changes
   entry for the first-PTO resend.
@@ -143,9 +156,11 @@ handshake before the many-path route's fixes); hold the `*_negotiated` rows,
 which `bench/kuic.py` compares with their paired one-path rows at the head
 rather than the merge-base (the many-path route), to the budget the
 maintainer set from
-[the many-path route](/quest/m3/quic-multipath/many-route.md)'s and the
-path lifecycle's counts (measure first, decided 2026-12-09), and keep the
-rows in the counted suites so the series holds it. The maintainer's 2026-12-01
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)'s and the
+path lifecycle's counts (measure first, decided 2026-12-09): 8% per packet and 8% per
+handshake at a limit of one path (rejected: 6% per packet and per
+handshake), and the path lifecycle's figure at four. Keep the rows in the
+counted suites so the series holds it. The maintainer's 2026-12-01
 decision calls this a first pass that later optimization drives down; this
 piece's PR files that pass as the quest guide's Follow-ups say (the
 reference drafted it as `quest/m4/quic-multipath-cost.md`).
@@ -184,6 +199,54 @@ guide's Follow-ups say, to start after that driver lands (the reference
 drafted `quest/m3/quic-multipath/interop.md`, and the maintainer left the
 choice of picoquic as its peer open on 2026-11-29).
 
+Left to this piece by the path lifecycle's bug hunts
+(https://github.com/moq-dev/moq/pull/11240), each a case its ranking and
+failover handle:
+
+- Crossing abandons close an honest connection with `NO_VIABLE_PATH`.
+  `on_path_idle` counts a validated but silent path as live, so in a total
+  outage each end keeps the path it heard last; when those differ and the
+  links heal just before the idle timeout, each receives PATH_ABANDON for
+  its last path and closes. Two applications abandoning different paths
+  at once do the same. Failover keeps the last path heard open until
+  another is heard, or ranks the path the peer still uses first.
+- An abandon ahead of the peer's validation closes an honest connection
+  with `NO_VIABLE_PATH` too (the round-4 outside review, claude-fable-5-2,
+  in under 0.1% of lossy honest runs): a client abandons path 0 once it
+  sees path 1 live, while the server still validates path 1, and the
+  server's validation then fails, leaving it no path. Failover should not
+  abandon the path it leaves until the peer has validated the one it moves
+  to.
+- `open_path` returns `Limit` when every slot is held by dead or draining
+  paths: one dead open path and abandoned paths waiting on a PATH_ABANDON
+  that cannot get through leave a client unable to open a path on a
+  healthy network. A double failure; consider a path ID held spare for
+  failover.
+- Handshake CRYPTO goes out only on the data path, so ranking a path but 0
+  first before the handshake is confirmed stalls it (only the test-only
+  `set_data_path` can today): ranking keeps path 0 the data path until
+  confirmation.
+- The data path can sit in the rebinding stall that
+  `quest/0.22.0/kuic-rebinding-challenge-stall.md` fixes (on
+  https://github.com/moq-dev/moq/pull/11248): after a client rebinds and
+  sends only small packets, the server's PATH_CHALLENGE waits on the pacer
+  while a lone ACK spends the anti-amplification budget, validation falls
+  back to the address the client left, and server-to-client data stops
+  while both ends stay alive. Pre-existing on `main`, on one path too.
+- A CONNECTION_CLOSE goes out only on the data path, which moves only once
+  it is abandoned, so a close while the data path is silent and another
+  path is live is lost, and the peer waits out its own idle timeout (the
+  counted review, claude-fable-5-2). Failover sends the close on a path
+  that answers.
+- With two paths open and none abandoned, every 1-RTT packet still calls
+  the `#[cold]` `populate_abandoned_acks` twice and every transmit goes
+  through the `#[cold]` `transmit_paths`, which the `*_negotiated4` rows,
+  holding one path open, cannot show (the counted review). Before the path
+  API publishes, gate the abandoned-path ACK calls on an abandoned path
+  existing, keep `transmit_paths` for every open path (it carries their
+  challenges and frames, so a gated one could not validate a new path),
+  and count a row with two paths open to measure what it costs.
+
 The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the
 property test and fuzz target, and the negotiated budget.
@@ -200,10 +263,6 @@ change.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind
-
-## Required
-
-- [kuic opens, validates, and abandons extra paths](/quest/m3/quic-multipath/path-lifecycle.md) - several paths with their own IDs, validation, and abandonment
 
 ## Related
 

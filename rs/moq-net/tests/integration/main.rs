@@ -23,6 +23,7 @@ mod compress;
 mod control_stats;
 mod datagram;
 mod dial_split_horizon;
+mod direct_consume;
 mod drained_claim;
 mod drop_record;
 mod egress_stats;

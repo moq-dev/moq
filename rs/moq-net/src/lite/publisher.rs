@@ -699,14 +699,11 @@ impl AuthServe {
 
 	fn write(stream: &mut Stream<Transport, Version>, reply: crate::auth::Reply) -> Result<bool, Error> {
 		let msg = match reply {
-			crate::auth::Reply::Grant(grant) => {
-				let now = kio::clock::wall();
-				lite::AuthReply::Ok(lite::AuthOk {
-					publish: grant.publish,
-					subscribe: grant.subscribe,
-					expires: grant.expires.map(|at| at.saturating_duration_since(now)),
-				})
-			}
+			crate::auth::Reply::Grant(grant) => lite::AuthReply::Ok(lite::AuthOk {
+				publish: grant.publish,
+				subscribe: grant.subscribe,
+				expires: grant.expires.map(|at| at.saturating_duration_since(kio::clock::wall())),
+			}),
 			crate::auth::Reply::Refuse { code, reason } => lite::AuthReply::Error(lite::AuthError {
 				code: crate::lite::error::to_session_code(&code).into(),
 				reason,
@@ -1364,6 +1361,7 @@ impl AnnounceRun {
 			// Filtered on the way out; the peer never saw it.
 			return Ok(());
 		};
+		crate::util::shrink(&mut self.live);
 		tracing::debug!(route = %absolute, "unannounce");
 		match advertised.id {
 			Some(id) => {

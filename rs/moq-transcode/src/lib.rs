@@ -90,11 +90,16 @@ impl Transcoder {
 	///
 	/// Synchronous, and everything a consumer can race is in place by the time
 	/// it returns, so announce `output` after this rather than before.
+	///
+	/// Fails on quantizer bounds no encoder opens with (see [`Encoder::qp`]), before
+	/// registering anything on `output`.
 	pub fn new(
 		source: moq_net::broadcast::Consumer,
 		mut output: moq_net::broadcast::Producer,
 		config: Config,
 	) -> Result<Self, Error> {
+		config.encoder.qp.validate()?;
+
 		// The catalog starts empty and fills in during `run`, exactly like a
 		// media importer that hasn't seen parameter sets yet.
 		let derived = catalog::Derived::new(&mut output, config.source.clone())?;
@@ -293,6 +298,12 @@ impl Moving {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(not(target_os = "linux"))]
+	mod hardware;
+	#[cfg(all(target_os = "linux", feature = "nvidia"))]
+	#[path = "hardware.rs"]
+	mod nvidia;
+
 	use moq_net::frame::Frame;
 
 	use super::*;
@@ -321,6 +332,23 @@ mod tests {
 		);
 		drop(output);
 		assert!(consumer.is_closed());
+	}
+
+	/// Quantizer bounds no encoder opens with fail the constructor, rather than every
+	/// rung's encoder once a source arrives.
+	#[test]
+	fn a_qp_floor_above_its_ceiling_is_refused() {
+		let source = moq_net::broadcast::Info::new().produce();
+		let output = moq_net::broadcast::Info::new().produce();
+		let mut config = Config::default();
+		config.encoder.qp = moq_video::encode::Qp::default().with_min(30).with_max(20);
+		let err = Transcoder::new(source.consume(), output, config)
+			.err()
+			.expect("refused");
+		assert!(
+			matches!(err, Error::Video(moq_video::Error::UnsupportedConfig(_))),
+			"{err:?}"
+		);
 	}
 
 	/// A live source broadcast, whose producers keep its tracks open.
@@ -765,63 +793,6 @@ mod tests {
 		live_groups(config, &["video/120p", "video/60p"]).await;
 	}
 
-	/// The multi-rung live path on real hardware: one shared NVDEC session
-	/// decodes the source, the GPU box filter resizes per rung, and each rung's
-	/// NVENC session encodes the CUDA frame in place. Skips without a GPU.
-	#[cfg_attr(
-		target_os = "windows",
-		ignore = "explicit live-DXVA GPU probe; VideoProcessorBlt can hang on affected drivers"
-	)]
-	#[tokio::test(start_paused = true)]
-	async fn live_multi_rung_hardware() {
-		if !hardware_available() {
-			eprintln!("skipping: no hardware decoder + encoder available");
-			return;
-		}
-		// 180p and 120p: NVENC rejects tiny frames (80x60 is below its minimum
-		// encode resolution), so the hardware ladder stays a bit larger than the
-		// software test's.
-		let config = Config {
-			ladder: Ladder::new([
-				Rung::new(180, moq_net::bandwidth::Rate::from_bps(200_000)),
-				Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
-			])
-			.unwrap(),
-			encoder: crate::Encoder {
-				backend: moq_video::encode::Backend::Hardware,
-				..Default::default()
-			},
-			decoder: crate::Decoder {
-				backend: moq_video::decode::Backend::Hardware,
-				..Default::default()
-			},
-			source: None,
-			..Default::default()
-		};
-		live_groups(config, &["video/180p", "video/120p"]).await;
-	}
-
-	/// Whether a hardware decoder AND encoder are usable here (e.g. a Linux box
-	/// with the NVIDIA driver). Probed through the public API so the hardware
-	/// test skips cleanly on GPU-less CI.
-	fn hardware_available() -> bool {
-		let mut encode = moq_video::encode::Config::new(160, 120, moq_video::FrameRate::new(30, 1).unwrap());
-		encode.backend = moq_video::encode::Backend::Hardware;
-		if moq_video::encode::Encoder::new(&encode).is_err() {
-			return false;
-		}
-
-		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			in_band: true,
-			profile: 0x42,
-			constraints: 0,
-			level: 30,
-		});
-		let mut decode = moq_video::decode::Config::new();
-		decode.backend = moq_video::decode::Backend::Hardware;
-		moq_video::decode::Decoder::new(&video, &decode).is_ok()
-	}
-
 	#[cfg(feature = "vaapi")]
 	fn vaapi_decoder_available() -> bool {
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
@@ -905,62 +876,6 @@ mod tests {
 			..Default::default()
 		};
 		live_groups(config, &["video/120p"]).await;
-	}
-
-	/// The GPU pipeline end to end: hardware decode (NVDEC, scaling in the
-	/// decoder) into hardware encode (NVENC, consuming the CUDA frame in place).
-	/// Skips on machines without both; on a Linux + NVIDIA box this is the
-	/// zero-copy transcode path under the real broadcast plumbing.
-	#[cfg_attr(
-		target_os = "windows",
-		ignore = "explicit live-DXVA GPU probe; VideoProcessorBlt can hang on affected drivers"
-	)]
-	#[tokio::test]
-	async fn end_to_end_hardware() {
-		if !hardware_available() {
-			eprintln!("skipping: no hardware decoder + encoder available");
-			return;
-		}
-
-		let source = source_broadcast(2, 5);
-		let config = Config {
-			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: crate::Encoder {
-				backend: moq_video::encode::Backend::Hardware,
-				..Default::default()
-			},
-			decoder: crate::Decoder {
-				backend: moq_video::decode::Backend::Hardware,
-				..Default::default()
-			},
-			source: None,
-			..Default::default()
-		};
-
-		let output = moq_net::broadcast::Info::default().produce();
-		let consumer = output.consume();
-		let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
-
-		// Fetch a specific group: runs a one-shot pipeline to completion, so all
-		// 5 source frames must come through the GPU path.
-		let track = loop {
-			match consumer.track("video/120p") {
-				Ok(track) => break track,
-				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
-				Err(err) => panic!("rung track: {err}"),
-			}
-		};
-		let mut fetched = track.fetch_group(0, None).await.unwrap();
-		let payload = fetched.read_frame().await.unwrap().unwrap();
-		let frame = hang::container::Frame::decode(payload.payload).unwrap();
-		assert!(
-			frame.payload.starts_with(&[0, 0, 0, 1]) || frame.payload.starts_with(&[0, 0, 1]),
-			"hardware rung output is not Annex-B"
-		);
-		while fetched.read_frame().await.unwrap().is_some() {}
-		assert_eq!(fetched.frame_count(), 5, "hardware transcode dropped frames");
-
-		transcoder.abort();
 	}
 
 	/// Serving encoders share the session budget: a rung's live encoder holds one while it

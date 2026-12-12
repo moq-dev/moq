@@ -799,6 +799,29 @@ export class Subscriber {
 		return this.#consumes.get(path, identity) ?? this.#createConsume(path, identity);
 	}
 
+	/** Consume a named broadcast directly over this session without coupling to announcement state. */
+	consumeDirect(path: Path.Valid): broadcast.Consumer {
+		const consumer = new ConsumeBroadcast();
+		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
+		void this.#refuseListing(wireOf(consumer).lister());
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requested();
+				if (!request) break;
+				this.#streamSources.set(request, consumer);
+				void this.#runSubscribe(path, request, undefined);
+			}
+		})();
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requestedDatagrams();
+				if (!request) return;
+				void this.#runDatagram(consumer, request, undefined);
+			}
+		})();
+		return consumer;
+	}
+
 	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
 		const consumer = new ConsumeBroadcast();
 		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.

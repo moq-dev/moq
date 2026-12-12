@@ -285,6 +285,7 @@ impl Server {
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
+				direct: start.direct,
 			},
 		))
 	}
@@ -848,6 +849,7 @@ impl PausedIetf {
 			peer_implementation: peer_implementation.clone(),
 		})?;
 		tracing::debug!(?version, "connected");
+		let direct = protocol.direct();
 		Ok(Session::new(
 			runtime,
 			session,
@@ -866,6 +868,7 @@ impl PausedIetf {
 				viewers: Default::default(),
 				peer_implementation,
 				datagrams_unrouted: None,
+				direct,
 			},
 		))
 	}
@@ -1010,6 +1013,18 @@ impl Handshake {
 	/// Subscribe to the connected client. Overrides any value from the [`Server`] builder.
 	pub fn with_subscriber(self, subscribe: origin::Producer) -> Self {
 		self.configure(|server| server.subscribe = Some(subscribe))
+	}
+
+	/// Publish nothing to the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not read.
+	pub fn without_publisher(self) -> Self {
+		self.configure(|server| server.publish = None)
+	}
+
+	/// Subscribe to nothing from the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not publish.
+	pub fn without_subscriber(self) -> Self {
+		self.configure(|server| server.subscribe = None)
 	}
 
 	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh

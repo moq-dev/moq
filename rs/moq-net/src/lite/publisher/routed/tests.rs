@@ -881,3 +881,67 @@ async fn the_relays_own_claims_win_its_excluded_prefix() {
 	// The publisher's claim serves nothing, so only the relay's own broadcast answers.
 	origin.consume().request(".stats/node", None).await.unwrap();
 }
+
+/// Claims announced in a burst, then withdrawn: the answer gives back the room it grew for
+/// them, rather than holding it for as long as the session lives.
+const BURST: usize = 1024;
+
+/// Far below room for the whole burst, whatever the table rounds to.
+const DRAINED: usize = BURST / 8;
+
+/// Announce [`BURST`] claims on `origin`, answer `answer`'s peer with them, then withdraw
+/// them and answer again.
+fn burst(origin: &origin::Producer, answer: &mut Answer, writer: &mut Writer, peer: &mut Peer) {
+	let claims: Vec<_> = (0..BURST)
+		.map(|i| origin.announce(format!("live/{i}"), origin::RouteInfo::new()).unwrap())
+		.collect();
+	origin.route_node();
+	let starts = sent(answer, writer, peer);
+	let starts = starts
+		.iter()
+		.filter(|msg| matches!(msg, AnnounceBroadcast::Start { .. }));
+	assert_eq!(starts.count(), BURST);
+
+	drop(claims);
+	origin.route_node();
+	let ends = sent(answer, writer, peer);
+	let ends = ends.iter().filter(|msg| matches!(msg, AnnounceBroadcast::End { .. }));
+	assert_eq!(ends.count(), BURST);
+}
+
+#[test]
+fn withdrawn_claims_give_back_their_room() {
+	let origin = Hop::new(1).unwrap().produce();
+	let mut answer = Answer::alone(origin.consume());
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+	sent(&mut answer, &mut writer, &mut peer);
+	burst(&origin, &mut answer, &mut writer, &mut peer);
+	assert!(answer.live.capacity() <= DRAINED, "{}", answer.live.capacity());
+}
+
+/// The same for a routing peer, sent the claims under the node's route.
+#[test]
+fn withdrawn_routed_claims_give_back_their_room() {
+	let origin = Hop::new(1).unwrap().produce();
+	let port = crate::route::relay::Port {
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		role: crate::route::relay::Role::Routing(crate::route::NodeName {
+			relay: 7,
+			marked: false,
+		}),
+	};
+	let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
+	let mut answer = Answer::new(origin.consume(), crate::auth::Link::new(false), Arc::new(main), true);
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), true)]).unwrap();
+	sent(&mut answer, &mut writer, &mut peer);
+	burst(&origin, &mut answer, &mut writer, &mut peer);
+	let sent: Vec<usize> = answer.routes.values().map(|sent| sent.claims.capacity()).collect();
+	assert!(!sent.is_empty(), "the node's own route stays");
+	assert!(sent.iter().all(|capacity| *capacity <= DRAINED), "{sent:?}");
+}

@@ -51,10 +51,10 @@ env:
 jobs:
   windows:
     name: Windows
-    # OBS uses the Visual Studio 17 2022 CMake generator.
-    runs-on: windows-2022
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
     # The suites run serially; the full macOS suite measured 43 min without a Rust cache.
     timeout-minutes: 90
     steps:
@@ -71,9 +71,6 @@ jobs:
       # Nightly writes these platforms; pushes to `release` read.
       - name: Rust cache
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - uses: ./.github/actions/uniffi-bindgen
         with:
           generator: cpp
@@ -90,7 +87,8 @@ jobs:
       # build mbx just recorded and names why each compilation missed. It only
       # explains, so its own failure does not fail the job.
       - name: Explain Rust cache misses
-        if: ${{ !cancelled() && steps.compile.outcome != 'skipped' }}
+        # A fork builds without mbx (see rust-cache), so it has nothing to explain.
+        if: ${{ !cancelled() && steps.compile.outcome != 'skipped' && github.repository_owner == 'moq-dev' }}
         continue-on-error: true
         shell: bash
         run: mbx analyze
@@ -106,16 +104,13 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just cpp check
-      - name: OBS
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        shell: bash
-        run: just obs package --target x86_64-pc-windows-msvc --output "$RUNNER_TEMP/obs"
 
   macos:
     name: macOS
     runs-on: macos-latest
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,9 +124,6 @@ jobs:
         uses: ./.github/actions/nextest
       - name: Rust cache
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - uses: ./.github/actions/uniffi-bindgen
         with:
           generator: cpp
@@ -160,9 +152,6 @@ jobs:
         run: |
           just swift bench
           test -s target/bench/ffi/swift.json
-      - name: OBS
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: just obs package --target aarch64-apple-darwin --output "$RUNNER_TEMP/obs"
       - name: Installer fixtures
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just infra moq-sh test

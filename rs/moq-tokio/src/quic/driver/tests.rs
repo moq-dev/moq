@@ -48,19 +48,9 @@ async fn handshake_timeout() {
 	let client = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
 	let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
-	// Avoid NoRootAnchors error
-	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let mut roots = RootCertStore::empty();
-	roots.add(cert.cert.into()).unwrap();
+	let roots = EndpointFactory::new().roots();
 
-	let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+	let mut client_config = client::Config::with_root_certificates(roots).unwrap();
 	// Make the configured deadline longer than the three-probe minimum at the initial RTT.
 	const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 	client_config.transport.handshake_timeout = HANDSHAKE_TIMEOUT;
@@ -88,28 +78,18 @@ async fn handshake_timeout() {
 async fn close_endpoint() {
 	let _guard = subscribe();
 
-	// Avoid NoRootAnchors error
-	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let mut roots = RootCertStore::empty();
-	roots.add(cert.cert.into()).unwrap();
+	let roots = EndpointFactory::new().roots();
 
 	let endpoint = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-	endpoint.set_default_client_config(client::Config::with_root_certificates(Arc::new(roots)).unwrap());
+	endpoint.set_default_client_config(client::Config::with_root_certificates(roots).unwrap());
 
 	let conn = endpoint
 		.dial(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234), "localhost")
 		.unwrap();
 
-	tokio::spawn(async move {
+	tokio::spawn(crate::runtime::boxed(async move {
 		let _ = conn.await;
-	});
+	}));
 
 	let conn = endpoint
 		.dial(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234), "localhost")
@@ -131,20 +111,10 @@ async fn close_endpoint() {
 async fn driver_panic_fails_connecting() {
 	let _guard = subscribe();
 
-	// Avoid NoRootAnchors error
-	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let mut roots = RootCertStore::empty();
-	roots.add(cert.cert.into()).unwrap();
+	let roots = EndpointFactory::new().roots();
 
 	let endpoint = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-	endpoint.set_default_client_config(client::Config::with_root_certificates(Arc::new(roots)).unwrap());
+	endpoint.set_default_client_config(client::Config::with_root_certificates(roots).unwrap());
 
 	// Nothing answers here, and the dead driver can't time the handshake out.
 	let connecting = endpoint
@@ -219,7 +189,7 @@ async fn ip_blocking() {
 	let client_2 = endpoint_factory.endpoint();
 	let server = endpoint_factory.endpoint();
 	let server_addr = server.local_addr();
-	let server_task = tokio::spawn(async move {
+	let server_task = tokio::spawn(crate::runtime::boxed(async move {
 		loop {
 			let accepting = server.accept().await.unwrap();
 			if accepting.remote_address() == client_1_addr {
@@ -228,7 +198,7 @@ async fn ip_blocking() {
 				accepting.accept().expect("accept").await.expect("connection");
 			}
 		}
-	});
+	}));
 	tokio::join!(
 		async move {
 			let e = client_1
@@ -308,17 +278,21 @@ impl EndpointFactory {
 		server_config
 	}
 
+	fn roots(&self) -> Arc<RootCertStore> {
+		let mut roots = RootCertStore::empty();
+		roots.add(self.cert.cert.der().clone()).unwrap();
+		Arc::new(roots)
+	}
+
 	fn endpoint_with_config(&self, transport_config: transport::Config) -> Endpoint {
 		let server_config = self.server_config(transport_config.clone());
 
-		let mut roots = RootCertStore::empty();
-		roots.add(self.cert.cert.der().clone()).unwrap();
 		let endpoint = Endpoint::new(
 			self.endpoint_config.clone().with_server(server_config),
 			UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
 		)
 		.unwrap();
-		let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		let mut client_config = client::Config::with_root_certificates(self.roots()).unwrap();
 		client_config.transport = transport_config;
 		endpoint.set_default_client_config(client_config);
 
@@ -557,14 +531,14 @@ fn blocked_handshake_with_socket(
 	let (client, server, blocker) = blocking_server_pair(server_alpn, client_alpn, server_socket);
 	let server_addr = server.local_addr();
 
-	let accept = tokio::spawn({
+	let accept = tokio::spawn(crate::runtime::boxed({
 		let server = server.clone();
 		async move { accept_with_blocked_start_session(server).await }
-	});
-	let connect = tokio::spawn({
+	}));
+	let connect = tokio::spawn(crate::runtime::boxed({
 		let client = client.clone();
 		async move { client.dial(server_addr, "localhost").unwrap().await }
-	});
+	}));
 
 	BlockedHandshake {
 		client,
@@ -889,11 +863,11 @@ fn run_echo(args: EchoArgs) {
 			}
 
 			let new_conn = incoming.accept().expect("accept").await.unwrap();
-			tokio::spawn(async move {
+			tokio::spawn(crate::runtime::boxed(async move {
 				while let Ok(stream) = new_conn.accept_bi().await {
-					tokio::spawn(echo(stream));
+					tokio::spawn(crate::runtime::boxed(echo(stream)));
 				}
-			});
+			}));
 			server.wait_idle().await;
 		});
 
@@ -1047,7 +1021,7 @@ async fn rebind_recv() {
 	let write_recv = write_send.clone();
 	let connected_send = Arc::new(tokio::sync::Notify::new());
 	let connected_recv = connected_send.clone();
-	let server = tokio::spawn(async move {
+	let server = tokio::spawn(crate::runtime::boxed(async move {
 		let connection = server.accept().await.unwrap().accept().unwrap().await.unwrap();
 		info!("got conn");
 		connected_send.notify_one();
@@ -1057,7 +1031,7 @@ async fn rebind_recv() {
 		let stream = stream.finish();
 		// Wait for the stream to be closed, one way or another.
 		_ = stream.closed().await;
-	});
+	}));
 
 	let connection = {
 		let _guard = tracing::error_span!("client").entered();
@@ -1380,7 +1354,7 @@ async fn remote_address_follows_migration() {
 	let trigger_migration = Arc::new(tokio::sync::Notify::new());
 	let trigger_migration_clone = trigger_migration.clone();
 
-	let server_task = tokio::spawn(async move {
+	let server_task = tokio::spawn(crate::runtime::boxed(async move {
 		let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
 		let old_remote = conn.remote_address();
 
@@ -1401,7 +1375,7 @@ async fn remote_address_follows_migration() {
 		let addr_b = conn.remote_address();
 		assert_eq!(addr_b.port(), 23_003);
 		assert_ne!(addr_a, addr_b);
-	});
+	}));
 
 	let client_conn = client.dial(server_addr, "localhost").unwrap().await.unwrap();
 
@@ -1476,7 +1450,7 @@ async fn forwarded_packets_reach_their_owner() {
 	let back = tokio::net::UdpSocket::bind(localhost).await.unwrap();
 	let back_addr = back.local_addr().unwrap();
 	let target = Arc::new(Mutex::new(servers[0].local_addr()));
-	let front_task = tokio::spawn({
+	let front_task = tokio::spawn(crate::runtime::boxed({
 		let target = target.clone();
 		async move {
 			let (mut up, mut down) = ([0; 1500], [0; 1500]);
@@ -1496,10 +1470,10 @@ async fn forwarded_packets_reach_their_owner() {
 				}
 			}
 		}
-	});
+	}));
 
 	let owner = servers[0].clone();
-	let server_task = tokio::spawn(async move {
+	let server_task = tokio::spawn(crate::runtime::boxed(async move {
 		let conn = owner.accept().await.unwrap().accept().unwrap().await.unwrap();
 		loop {
 			let Ok(stream) = conn.accept_bi().await else { break };
@@ -1508,7 +1482,7 @@ async fn forwarded_packets_reach_their_owner() {
 			assert_eq!(conn.remote_address(), back_addr);
 			echo(stream).await;
 		}
-	});
+	}));
 
 	let client = factory.endpoint();
 	let conn = client.dial(front_addr, "localhost").unwrap().await.unwrap();
@@ -1911,52 +1885,35 @@ async fn stream_stop_survives_freed_reset() {
 	assert_eq!(stopped, Ok(Ok(Some(5u32.into()))));
 }
 
-/// A local reset resolves `closed`, though no stream event reports it
-#[tokio::test]
-async fn stream_reset_resolves_stopped() {
-	let _guard = subscribe();
-	let endpoint = endpoint();
-	let (conn, _server) = connect_self(&endpoint).await;
-	let mut send = conn.open_uni(Default::default()).await.unwrap();
-	send.write_all(&b"hello"[..]).await.unwrap();
-	let stopped = send.closed();
-	send.reset(7u32.into());
-	let stopped = timeout(Duration::from_secs(10), stopped).await;
-	assert_eq!(stopped, Ok(Ok(None)));
-}
-
-#[tokio::test]
-async fn stream_reset_at_resolves_stopped() {
-	let _guard = subscribe();
-	let endpoint = endpoint();
-	let (conn, _server) = connect_self(&endpoint).await;
-	let mut send = conn.open_uni(Default::default()).await.unwrap();
-	send.write_all(&b"he"[..]).await.unwrap();
-	let offset = send.offset();
-	send.write_all(&b"llo"[..]).await.unwrap();
-	let stopped = send.closed();
-	send.reset_at(offset, 7u32.into());
-	let stopped = timeout(Duration::from_secs(10), stopped).await;
-	assert_eq!(stopped, Ok(Ok(None)));
-}
-
-/// `closed` futures made before a reset resolve on it, whether or not they were polled yet
+/// A local reset resolves `closed` without a stream event, even for a pending waiter.
 #[tokio::test]
 async fn stream_stopped_pending_across_reset() {
 	let _guard = subscribe();
 	let endpoint = endpoint();
 	let (conn, _server) = connect_self(&endpoint).await;
-	let mut send = conn.open_uni(Default::default()).await.unwrap();
-	send.write_all(&b"hello"[..]).await.unwrap();
-	let unpolled = send.closed();
-	let polled = tokio::spawn(send.closed());
-	tokio::task::yield_now().await;
-	assert!(!polled.is_finished());
-	send.reset(7u32.into());
-	let polled = timeout(Duration::from_secs(10), polled).await;
-	assert_eq!(polled.expect("polled never resolved").unwrap(), Ok(None));
-	let unpolled = timeout(Duration::from_secs(10), unpolled).await;
-	assert_eq!(unpolled, Ok(Ok(None)));
+	for partial in [false, true] {
+		let mut send = conn.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"he"[..]).await.unwrap();
+		let offset = send.offset();
+		send.write_all(&b"llo"[..]).await.unwrap();
+		let unpolled = send.closed();
+		let polled = tokio::spawn(crate::runtime::boxed(send.closed()));
+		tokio::task::yield_now().await;
+		assert!(!polled.is_finished());
+		if partial {
+			send.reset_at(offset, 7u32.into());
+		} else {
+			send.reset(7u32.into());
+		}
+		let polled = timeout(Duration::from_secs(10), polled).await;
+		assert_eq!(
+			polled.expect("polled never resolved").unwrap(),
+			Ok(None),
+			"partial: {partial}"
+		);
+		let unpolled = timeout(Duration::from_secs(10), unpolled).await;
+		assert_eq!(unpolled, Ok(Ok(None)), "partial: {partial}");
+	}
 }
 
 /// A `closed` future outliving its stream resolves on the drop reset
@@ -2007,7 +1964,7 @@ async fn dropped_read_leaves_no_waiter() {
 		let server_address = server.local_addr();
 		let client = endpoint_factory.endpoint();
 
-		let server_task = tokio::spawn(async move {
+		let server_task = tokio::spawn(crate::runtime::boxed(async move {
 			let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
 			let mut stream = conn.accept_uni().await.unwrap();
 
@@ -2036,7 +1993,7 @@ async fn dropped_read_leaves_no_waiter() {
 				conn.close(0u32.into(), "done");
 				assert_eq!(wake_counter.wakes(), 0, "no wakeups should have occurred");
 			}
-		});
+		}));
 
 		let conn = client.dial(server_address, "localhost").unwrap().await.unwrap();
 		let mut stream = conn.open_uni(Default::default()).await.unwrap();
@@ -2279,10 +2236,10 @@ async fn leases_spend_the_connection_window() {
 	})
 	.unwrap();
 	let mut send = client.open_uni(Default::default()).await.unwrap();
-	let writer = tokio::spawn(async move {
+	let writer = tokio::spawn(crate::runtime::boxed(async move {
 		send.write_all(&[7; WINDOW + 500][..]).await.unwrap();
 		send.finish();
-	});
+	}));
 
 	let mut recv = server.accept_uni().await.unwrap();
 	assert_eq!(leased(&mut recv, WINDOW).await, WINDOW);
@@ -2327,14 +2284,14 @@ async fn stuck_window_evicts_the_lower_priority() {
 	let low_id = streams[0].id();
 	let writers = streams.map(|mut send| {
 		let id = send.id();
-		let writer = tokio::spawn(async move {
+		let writer = tokio::spawn(crate::runtime::boxed(async move {
 			// Keep the low stream open: an acknowledged FIN wins over a later STOP_SENDING.
 			if send.write_all(&[7; WINDOW][..]).await.is_ok() && id != low_id {
 				send.finish().closed().await.unwrap()
 			} else {
 				send.closed().await.unwrap()
 			}
-		});
+		}));
 		(id, writer)
 	});
 

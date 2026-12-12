@@ -11,7 +11,7 @@ every capture build carries it (including `moq-cli`'s default build once
 [Ship capture and playback](/quest/m3/cli-packaging.md), which also waits on
 Linux audio loading at runtime, turns `capture` on there), and `pipewire` stays as an alias for `capture`.
 Non-goal: moq-audio's PipeWire host
-([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)).
+([Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md)).
 
 ## Plan
 
@@ -64,4 +64,4 @@ Public API: additive. `capture` gains PipeWire sources, and `pipewire` becomes a
 
 ## Related
 
-- [Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md) - moq-audio's PipeWire host on the same crate
+- [Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md) - moq-audio's PipeWire host on the same crate

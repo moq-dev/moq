@@ -30,10 +30,11 @@ shallow bugs and replays the corpus; it rarely reaches deep states, and the
 session targets' coverage still climbs when their run ends.
 
 - The OSS-Fuzz project files (`project.yaml`, `Dockerfile`, `build.sh`) live
-  in google/oss-fuzz. The build script calls `cargo fuzz build` per crate
-  with the same profile overrides `sh/rs/fuzz.sh` sets, so keep those in one
-  place both can use.
-- Seed each target from `fuzz/regressions/` and the generated seeds.
+  in google/oss-fuzz. The build script runs `cargo fuzz build --fuzz-dir fuzz`
+  on the one `fuzz/` package after copying the root `Cargo.lock` to
+  `fuzz/Cargo.lock`, as `sh/rs/fuzz.sh` does, so keep that in one place both
+  can use.
+- Seed each target from its crate's `rs/<crate>/fuzz/regressions/` and the generated seeds.
 - Enable every target in Nightly's matrix; say which, if any, OSS-Fuzz's
   toolchain cannot build.
 - Add ClusterFuzzLite or OSS-Fuzz's CIFuzz action to PRs only if it stays

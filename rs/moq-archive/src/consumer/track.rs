@@ -813,6 +813,7 @@ mod tests {
 			&[Arc::new(Object {
 				frame_start: 0,
 				entries: vec![entry],
+				skips: None,
 			})],
 			0,
 		)

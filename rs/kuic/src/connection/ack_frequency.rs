@@ -1,10 +1,33 @@
 use std::collections::VecDeque;
 
+use super::paths::PathData;
 use crate::Duration;
 use crate::frame::AckFrequency;
 use crate::path::Id as PathId;
 use crate::transport_parameters::TransportParameters;
 use crate::{TIMER_GRANULARITY, TransportError, VarInt, transport::ack_frequency};
+
+/// What an ACK_FREQUENCY frame asks of the peer
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Request {
+	pub(super) ack_eliciting_threshold: u64,
+	pub(super) max_ack_delay: Duration,
+	pub(super) reordering_threshold: u64,
+}
+
+impl Request {
+	/// Keep the controller's offload budget in step with the peer's ACK policy.
+	pub(super) fn apply(self, path: &mut PathData) {
+		path.congestion
+			.on_ack_frequency_update(self.ack_eliciting_threshold, self.max_ack_delay);
+	}
+}
+
+/// The most recent request outlives its packet, even after acknowledgement or loss.
+struct Latest {
+	sequence: VarInt,
+	request: Request,
+}
 
 /// State associated to ACK frequency
 pub(super) struct AckFrequencyState {
@@ -21,7 +44,8 @@ pub(super) struct AckFrequencyState {
 	///
 	/// The peer may have received it, so it binds until a later frame is acknowledged.
 	lost: Option<(u64, Duration)>,
-	next_outgoing_sequence_number: VarInt,
+	/// Only senders that leave initial discovery need to remember a request.
+	latest: Option<Box<Latest>>,
 	pub(super) peer_max_ack_delay: Duration,
 
 	//
@@ -36,11 +60,18 @@ impl AckFrequencyState {
 		Self {
 			in_flight: VecDeque::new(),
 			lost: None,
-			next_outgoing_sequence_number: VarInt(0),
+			latest: None,
 			peer_max_ack_delay: default_max_ack_delay,
 
 			last_ack_frequency_frame: None,
 			max_ack_delay: default_max_ack_delay,
+		}
+	}
+
+	/// A new controller inherits the last request even when hysteresis suppresses an update.
+	pub(super) fn sync_controller(&self, path: &mut PathData) {
+		if let Some(latest) = &self.latest {
+			latest.request.apply(path);
 		}
 	}
 
@@ -84,52 +115,108 @@ impl AckFrequencyState {
 			.fold(self.peer_max_ack_delay, Ord::max)
 	}
 
-	/// Returns the next sequence number for an ACK_FREQUENCY frame
-	pub(super) fn next_sequence_number(&mut self) -> VarInt {
-		assert!(self.next_outgoing_sequence_number <= VarInt::MAX);
-
-		let seq = self.next_outgoing_sequence_number;
-		self.next_outgoing_sequence_number.0 += 1;
-		seq
+	/// What to ask of the peer now, given the path the frame leaves on, or `None` to leave it on
+	/// RFC 9000's defaults
+	///
+	/// Unless a test pins the request, target roughly four ACKs per congestion window
+	/// (draft-ietf-quic-ack-frequency-14 section 8). A small window keeps the peer's default
+	/// until the first request, then targets 2. A threshold of 1 would make quicly ACK every
+	/// packet. Match the path's packet threshold so a gap elicits feedback at loss detection.
+	pub(super) fn request(
+		&self,
+		path: &PathData,
+		config: Option<&ack_frequency::Config>,
+		peer_params: &TransportParameters,
+	) -> Option<Request> {
+		let rtt = path.rtt.get();
+		let reordering = u64::from(path.reordering);
+		if let Some(config) = config {
+			return Some(Request {
+				ack_eliciting_threshold: config.ack_eliciting_threshold.into_inner(),
+				max_ack_delay: self.candidate_max_ack_delay(rtt, config, peer_params),
+				// 0 asks the peer to ignore reordering, which a path's packet threshold never raises
+				reordering_threshold: match config.reordering_threshold.into_inner() {
+					0 => 0,
+					configured => configured.max(reordering),
+				},
+			});
+		}
+		// Keep dense feedback during initial discovery. Once the peer has a request,
+		// even a fresh controller after migration adapts the policy it inherited.
+		if self.latest.is_none() && path.congestion.in_startup() {
+			return None;
+		}
+		let ack_eliciting_threshold = match path.congestion.window() / (4 * u64::from(path.mtud.current_mtu())) {
+			packets @ 2.. => packets.min(MAX_THRESHOLD),
+			_ => self.latest.as_ref().map(|_| 2)?,
+		};
+		Some(Request {
+			ack_eliciting_threshold,
+			max_ack_delay: adaptive_max_ack_delay(rtt, peer_params),
+			reordering_threshold: reordering,
+		})
 	}
 
-	/// Returns true if we should send an ACK_FREQUENCY frame
+	/// Whether to send the peer a new [`Self::request`]
+	///
+	/// An adaptive request changes with hysteresis, so the peer is not sent a frame every round
+	/// trip: the threshold must move by 2, or the delay by more than
+	/// [`MAX_DELAY_ERROR`]. Any change of the Reordering Threshold is sent.
 	pub(super) fn should_send_ack_frequency(
 		&self,
-		rtt: Duration,
-		config: &ack_frequency::Config,
+		pending: bool,
+		path: &PathData,
+		config: Option<&ack_frequency::Config>,
 		peer_params: &TransportParameters,
 	) -> bool {
-		if self.next_outgoing_sequence_number.0 == 0 {
-			// Always send at startup
+		// A lost frame already queued its retransmission. Before the first send,
+		// a change of data path can put a queued request back behind the Startup gate.
+		if pending && self.latest.is_some() {
 			return true;
 		}
-		let current = self
-			.in_flight
-			.back()
-			.map_or(self.peer_max_ack_delay, |&(_, _, _, pending)| pending);
-		let desired = self.candidate_max_ack_delay(rtt, config, peer_params);
-		let error = (desired.as_secs_f32() / current.as_secs_f32()) - 1.0;
-		error.abs() > MAX_RTT_ERROR
+		let Some(desired) = self.request(path, config, peer_params) else {
+			return false;
+		};
+		let Some(latest) = &self.latest else {
+			return true;
+		};
+		let current = latest.request;
+		let (from, to) = (current.ack_eliciting_threshold, desired.ack_eliciting_threshold);
+		let error = (desired.max_ack_delay.as_secs_f32() / current.max_ack_delay.as_secs_f32()) - 1.0;
+		desired.reordering_threshold != current.reordering_threshold
+			|| from.abs_diff(to) >= 2
+			|| error.abs() > MAX_DELAY_ERROR
 	}
 
-	/// Notifies the [`AckFrequencyState`] that a packet containing an ACK_FREQUENCY frame was sent
-	/// as packet `pn` on `path`, with `sequence`
-	pub(super) fn ack_frequency_sent(
-		&mut self,
-		path: PathId,
-		pn: u64,
-		sequence: VarInt,
-		requested_max_ack_delay: Duration,
-	) {
+	/// Record the request carried by packet `pn` on `path` and return its sequence number.
+	pub(super) fn ack_frequency_sent(&mut self, path: PathId, pn: u64, request: Request) -> VarInt {
+		let sequence = match &mut self.latest {
+			Some(latest) => {
+				latest.sequence =
+					VarInt::from_u64(latest.sequence.into_inner() + 1).expect("ACK_FREQUENCY sequence exhausted");
+				latest.request = request;
+				latest.sequence
+			}
+			None => {
+				self.latest = Some(Box::new(Latest {
+					sequence: VarInt(0),
+					request,
+				}));
+				VarInt(0)
+			}
+		};
 		self.in_flight
-			.push_back((path, pn, sequence.into_inner(), requested_max_ack_delay));
+			.push_back((path, pn, sequence.into_inner(), request.max_ack_delay));
+		sequence
 	}
 
 	/// Notifies the [`AckFrequencyState`] that the 1-RTT packet `pn` on `path`, which may have
 	/// carried an ACK_FREQUENCY frame, was acknowledged
 	///
 	/// The peer ignores a frame older than one it has seen, so every older request is void.
+	// Forced inline for `wire_ack[packets_256/ranges_1]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	pub(super) fn on_acked(&mut self, path: PathId, pn: u64) {
 		// Absent when a newer frame was acknowledged first
 		let Some(i) = self
@@ -161,6 +248,14 @@ impl AckFrequencyState {
 		self.lost = Some(self.lost.map_or((sequence, delay), |(lost, longest)| {
 			(lost.max(sequence), longest.max(delay))
 		}));
+	}
+
+	/// Forget the frames in flight on `path`, which is gone, as if they were lost: the peer may
+	/// have received them
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		while let Some(&(_, pn, ..)) = self.in_flight.iter().find(|&&(p, ..)| p == path) {
+			self.on_lost(path, pn);
+		}
 	}
 
 	/// Notifies the [`AckFrequencyState`] that an ACK_FREQUENCY frame was received
@@ -203,9 +298,12 @@ impl AckFrequencyState {
 }
 
 /// Maximum proportion difference between the most recently requested max ACK delay and the
-/// currently desired one before a new request is sent, when the peer supports the ACK frequency
-/// extension and an explicit max ACK delay is not configured.
-const MAX_RTT_ERROR: f32 = 0.2;
+/// currently desired one before a new request is sent
+const MAX_DELAY_ERROR: f32 = 0.25;
+
+/// The highest adaptive Ack-Eliciting Threshold, as QUICHE and mvfst cap theirs: past it, fewer
+/// ACKs save little and each one carries a larger burst of the sender's clock
+const MAX_THRESHOLD: u64 = 10;
 
 /// Exclusive upper bound on a Requested Max Ack Delay, as for the `max_ack_delay` transport
 /// parameter
@@ -216,168 +314,18 @@ const MAX_ACK_DELAY_LIMIT: Duration = Duration::from_millis(1 << 14);
 // Keep in sync with `ack_frequency::Config::max_ack_delay` documentation
 const MIN_AUTOMATIC_ACK_DELAY: Duration = Duration::from_millis(25);
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::Side;
-
-	#[test]
-	fn peer_min_ack_delay_can_exceed_rtt() {
-		let params = TransportParameters {
-			min_ack_delay: Some(100_000u32.into()),
-			max_ack_delay: 100u32.into(),
-			..TransportParameters::default()
-		};
-		let mut encoded = Vec::new();
-		params.write(&mut encoded);
-		let params = TransportParameters::read(Side::Client, &mut encoded.as_slice())
-			.expect("peer parameters must pass wire-level validation");
-		let state = AckFrequencyState::new(Duration::from_millis(100));
-		let delay = state.candidate_max_ack_delay(Duration::from_millis(5), &ack_frequency::Config::default(), &params);
-		assert_eq!(delay, Duration::from_millis(100));
-	}
-
-	#[test]
-	fn peer_min_ack_delay_can_exceed_rtt_with_large_max() {
-		let params = TransportParameters {
-			min_ack_delay: Some(100_000u32.into()),
-			max_ack_delay: 200u32.into(),
-			..TransportParameters::default()
-		};
-		let mut encoded = Vec::new();
-		params.write(&mut encoded);
-		let params = TransportParameters::read(Side::Client, &mut encoded.as_slice())
-			.expect("peer parameters must pass wire-level validation");
-		let state = AckFrequencyState::new(Duration::from_millis(100));
-		let delay = state.candidate_max_ack_delay(Duration::from_millis(5), &ack_frequency::Config::default(), &params);
-		assert_eq!(delay, Duration::from_millis(100));
-	}
-
-	/// A configured delay on a long RTT is requested just below the protocol limit
-	#[test]
-	fn configured_max_ack_delay_stays_below_limit() {
-		let state = AckFrequencyState::new(Duration::from_millis(25));
-		let config = ack_frequency::Config {
-			max_ack_delay: Some(MAX_ACK_DELAY_LIMIT),
-			..ack_frequency::Config::default()
-		};
-		let delay = state.candidate_max_ack_delay(MAX_ACK_DELAY_LIMIT * 2, &config, &TransportParameters::default());
-		assert_eq!(delay, MAX_ACK_DELAY_LIMIT - Duration::from_micros(1));
-	}
-
-	/// Against quicly's max_ack_delay and min_ack_delay, both 25 ms, the request is never below
-	/// 25 ms, and a longer configured delay is still capped at the RTT
-	#[test]
-	fn peer_min_ack_delay_of_25ms() {
-		let params = TransportParameters {
-			min_ack_delay: Some(25_000u32.into()),
-			max_ack_delay: 25u32.into(),
-			..TransportParameters::default()
-		};
-		let state = AckFrequencyState::new(Duration::from_millis(25));
-		let ms = Duration::from_millis;
-		for (configured, rtt, requested) in [
-			(None, 0, 25),
-			(None, 200, 25),
-			(Some(1), 0, 25),
-			(Some(1), 200, 25),
-			(Some(100), 0, 25),
-			(Some(100), 50, 50),
-			(Some(100), 200, 100),
-		] {
-			let config = ack_frequency::Config {
-				max_ack_delay: configured.map(ms),
-				..ack_frequency::Config::default()
-			};
-			let delay = state.candidate_max_ack_delay(ms(rtt), &config, &params);
-			assert_eq!(delay, ms(requested), "configured {configured:?} ms, RTT {rtt} ms");
-		}
-	}
-
-	/// Without a configured delay, a request starts from the peer's `max_ack_delay` transport
-	/// parameter, not the delay last requested, so a request shrunk by a short RTT grows back with
-	/// a longer one
-	#[test]
-	fn request_grows_back_with_the_rtt() {
-		let params = TransportParameters {
-			max_ack_delay: 100u32.into(),
-			..TransportParameters::default()
-		};
-		let config = ack_frequency::Config::default();
-		let mut state = AckFrequencyState::new(Duration::from_millis(100));
-		let short = state.candidate_max_ack_delay(Duration::from_millis(30), &config, &params);
-		assert_eq!(short, Duration::from_millis(30));
-		state.ack_frequency_sent(PathId::ZERO, 1, VarInt(0), short);
-		state.on_acked(PathId::ZERO, 1);
-		let long = state.candidate_max_ack_delay(Duration::from_millis(300), &config, &params);
-		assert_eq!(long, Duration::from_millis(100));
-	}
-
-	/// The PTO counts every delay the peer may be using: the one acknowledged last and each
-	/// requested since, sent or lost, until a later request is acknowledged
-	#[test]
-	fn pto_counts_every_unacknowledged_request() {
-		let ms = Duration::from_millis;
-		let mut state = AckFrequencyState::new(ms(25));
-		state.ack_frequency_sent(PathId::ZERO, 1, VarInt(0), ms(100));
-		state.ack_frequency_sent(PathId::ZERO, 2, VarInt(1), ms(40));
-		assert_eq!(state.max_ack_delay_for_pto(), ms(100));
-		// The newer request settles the older one
-		state.on_acked(PathId::ZERO, 2);
-		assert_eq!(state.peer_max_ack_delay, ms(40));
-		assert_eq!(state.max_ack_delay_for_pto(), ms(40));
-		state.on_acked(PathId::ZERO, 1);
-		assert_eq!(state.peer_max_ack_delay, ms(40));
-
-		// A lost request may still have arrived
-		state.ack_frequency_sent(PathId::ZERO, 3, VarInt(2), ms(200));
-		state.on_lost(PathId::ZERO, 3);
-		state.ack_frequency_sent(PathId::ZERO, 4, VarInt(3), ms(30));
-		assert_eq!(state.max_ack_delay_for_pto(), ms(200));
-		state.on_acked(PathId::ZERO, 4);
-		assert_eq!(state.max_ack_delay_for_pto(), ms(30));
-	}
-
-	/// Each path numbers its packets from zero, so a frame is found by its path as well as its
-	/// packet number, and frames are ordered by their sequence numbers, not their packet numbers
-	#[test]
-	fn paths_number_packets_apart() {
-		let ms = Duration::from_millis;
-		let other = PathId(1);
-		let mut state = AckFrequencyState::new(ms(25));
-		state.ack_frequency_sent(PathId::ZERO, 7, VarInt(0), ms(100));
-		state.ack_frequency_sent(other, 7, VarInt(1), ms(40));
-
-		// The other path's packet 7 settles only its own frame and those sent before it
-		state.on_acked(other, 7);
-		assert_eq!(state.peer_max_ack_delay, ms(40));
-		assert_eq!(state.max_ack_delay_for_pto(), ms(40));
-		// Path 0's packet 7 carried the older frame, already void
-		state.on_acked(PathId::ZERO, 7);
-		assert_eq!(state.peer_max_ack_delay, ms(40));
-
-		// A frame lost on path 0 with a higher packet number than one acknowledged later on the
-		// other path is still the older request, so that acknowledgement voids it
-		state.ack_frequency_sent(PathId::ZERO, 9, VarInt(2), ms(200));
-		state.ack_frequency_sent(other, 3, VarInt(3), ms(30));
-		state.on_lost(PathId::ZERO, 9);
-		assert_eq!(state.max_ack_delay_for_pto(), ms(200));
-		// Losing path 0's packet 3 leaves the other path's packet 3 in flight
-		state.on_lost(PathId::ZERO, 3);
-		assert_eq!(state.max_ack_delay_for_pto(), ms(200));
-		state.on_acked(other, 3);
-		assert_eq!(state.peer_max_ack_delay, ms(30));
-		assert_eq!(state.max_ack_delay_for_pto(), ms(30));
-
-		// Acknowledging the older frame first leaves the newer one, with the same packet number on
-		// the other path, in flight
-		state.ack_frequency_sent(PathId::ZERO, 11, VarInt(4), ms(50));
-		state.ack_frequency_sent(other, 11, VarInt(5), ms(60));
-		state.on_acked(PathId::ZERO, 11);
-		assert_eq!(state.peer_max_ack_delay, ms(50));
-		assert_eq!(state.max_ack_delay_for_pto(), ms(60));
-		state.on_acked(other, 11);
-		assert_eq!(state.peer_max_ack_delay, ms(60));
-		assert_eq!(state.max_ack_delay_for_pto(), ms(60));
-	}
+/// The adaptive request's `max_ack_delay`: a quarter RTT, so a sparse flow still hears back
+/// several times a round trip, but never below [`MIN_AUTOMATIC_ACK_DELAY`], which keeps a 50 pps
+/// audio flow at one ACK per two packets, nor above the peer's own `max_ack_delay` unless its
+/// `min_ack_delay` demands it
+fn adaptive_max_ack_delay(rtt: Duration, peer_params: &TransportParameters) -> Duration {
+	let min_ack_delay = Duration::from_micros(peer_params.min_ack_delay.map_or(0, |x| x.into()));
+	let peer_max_ack_delay = Duration::from_millis(peer_params.max_ack_delay.into_inner());
+	Ord::max(
+		min_ack_delay,
+		Ord::min(peer_max_ack_delay, Ord::max(MIN_AUTOMATIC_ACK_DELAY, rtt / 4)),
+	)
 }
+
+#[cfg(test)]
+mod test;

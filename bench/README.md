@@ -482,7 +482,22 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
    first applied to the base, so rows they add count on both sides; when they
    do not apply or do not build there, those rows show as head only and
-   nothing judges them.
+   nothing judges them. A `*_negotiated` row counts a connection that
+   negotiated multipath at a limit of one path, and a `*_negotiated4` row at a
+   limit of four, both on the many-path route with one path open, and is held
+   to no merge-base bound: it is paired with the one-path row of its workload
+   at the head, the row named without the suffix, and may cost at most 8% more
+   than that row (the maintainer's budget, per packet at either limit and per
+   handshake at a limit of one path), or 35% for the handshake at a limit of
+   four, which issues a connection ID and its stateless reset token for each
+   path ID either end may open (set on
+   [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717)). A
+   negotiated row without that one-path row is refused.
+   `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
+   server (or client) a path limit, so a count shows multipath advertised by
+   one end costing a connection that stays on the one-path route nothing;
+   `1` negotiates it on every row, which `bench/kuic.py` refuses, since no
+   one-path row is then left to compare with.
 2. **Code size** (`compare`): each side's benches build natively from a
    worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
    (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each
@@ -500,7 +515,10 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    goes first. swole's harness runs no single row outside swole
    ([kixel-ai/swole#276](https://github.com/kixel-ai/swole/issues/276)), so each
    run calls every row of its target once after its setup, and its count
-   compares only as a ratio between copies. That yields user-space cycles
+   compares only as a ratio between copies. Across the change that added the
+   `*_negotiated` rows ([moq-dev/moq#11208](https://github.com/moq-dev/moq/pull/11208)),
+   such as a pre-release pass against a release without it, only the head
+   runs them, so those ratios compare a different mix of rows there. That yields user-space cycles
    and AMD's instruction-cache refills (`ic_cache_fill_l2` plus
    `ic_cache_fill_sys`) per instruction, with branch misses,
    `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.
@@ -660,7 +678,7 @@ metrics retain absolute deltas when their percentage ratio is undefined.
 
 Each wrapper carries a runner of the binding benchmark, which measures what the
 binding adds over Rust: `just go bench`, `just py bench`, `just kt bench`,
-`just cpp bench`, `just dart bench`, and `just swift bench` (macOS), beside the
+`just cpp bench`, and `just swift bench` (macOS), beside the
 Rust baselines in `rs/moq-ffi/src/bench.rs`. Every runner runs the same
 in-process rounds with no network: each publisher writes one group from the
 driving thread while every subscriber reads it on its own task, and a round
@@ -1039,8 +1057,9 @@ for that until A/A runs on the hosted runner measure how far it reaches.
 The table page shows tonight's comparison above the trend: regressions,
 faster benchmarks, those measured on one side only, and the rest.
 `bench/paired.json` on the site holds every benchmark. A dispatched Nightly's
-`bench-base` input compares against another revision; its own commit gives an
-A/A run.
+`bench-base` input compares against another revision in `main`'s history (the
+job refuses any other, since it holds an OIDC token); its own commit on `main`
+gives an A/A run.
 
 Reproduce a paired group locally against any revision; `previous-nightly`
 resolves the last scheduled Nightly's commit through `gh`:
@@ -1138,6 +1157,13 @@ comparison's base as a second observation of that commit (`just gh
 benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of
 its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full Nightly
 writes about 0.87 MiB, so the step fails rather than upload more.
+
+## JS edit loop
+
+`quest gate python3 bench/js-loop.py` times `sh/js/workspace.py check` and `test`
+(wall and child CPU) after a one-line `@moq/net` edit that keeps its declarations,
+one that changes them, and one from a clean build, restoring the file after each
+sample. `--actions`, `--scenarios` and `--samples` narrow a run.
 
 ## Local check capacity
 

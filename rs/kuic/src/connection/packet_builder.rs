@@ -83,10 +83,11 @@ impl<P: Copy> PacketBuilder<P> {
 			}
 		}
 
-		let numbers = &mut conn.paths[path].spaces[space_id];
+		let p = &mut conn.paths[path];
+		let numbers = &mut p.spaces[space_id];
 		let next = numbers.next_packet_number;
 		let exact_number = match space_id {
-			SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, numbers),
+			SpaceId::Data => p.packet_number_filter.allocate(&mut conn.rng, numbers),
 			_ => numbers.get_tx_number(),
 		};
 		// A skipped packet number counts toward the key phase as one sent does
@@ -181,7 +182,11 @@ impl<P: Copy> PacketBuilder<P> {
 		// The datagram might already have a larger minimum size than the caller is requesting, if
 		// e.g. we're coalescing packets and have populated more than `min_size` bytes with packets
 		// already.
-		self.min_size = Ord::max(self.min_size, self.datagram_start + (min_size as usize) - self.tag_len);
+		// A size below the tag asks for no padding at all, rather than wrapping around
+		self.min_size = Ord::max(
+			self.min_size,
+			self.datagram_start + usize::from(min_size).saturating_sub(self.tag_len),
+		);
 	}
 
 	pub(super) fn finish_and_track<R: Route<Path = P>>(
@@ -248,7 +253,10 @@ impl<P: Copy> PacketBuilder<P> {
 				conn.permit_idle_reset = false;
 			}
 			conn.set_loss_detection_timer(now, path);
-			conn.bandwidth_probe.on_transmit(size);
+			// The probe paces only the data path, which alone resends data to probe
+			if R::id(path) == R::id(R::data_path(conn)) {
+				conn.bandwidth_probe.on_transmit(size);
+			}
 			if sent.bandwidth_probe {
 				let stats = &mut conn.paths[path].stats;
 				stats.sent_bandwidth_probes += 1;

@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-ffi`, `libmoq`, and all language wrappers (Python, Kotlin, Swift, Go, Dart, C/C++, OBS) expose the audio decoder's resolved native output sample rate and channel layout additively, so callers leaving output format unset play at the right speed and channels even when decoded output differs from the catalog. Non-goals: breaking existing binding APIs or C structs during `phase = "additive"`.
+`moq-ffi`, `libmoq`, and all retained language wrappers (Python, Kotlin, Swift, Go, and C/C++) expose the audio decoder's resolved native output sample rate and channel layout additively, so callers leaving output format unset play at the right speed and channels even when decoded output differs from the catalog. Non-goals: breaking existing binding APIs or C structs during `phase = "additive"`.
 
 ## Plan
 
@@ -12,7 +12,7 @@ Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10934](https://g
 
 - Mirror `moq_audio::decode::Consumer::sample_rate()` and `layout()` on `MoqAudioConsumer` (`rs/moq-ffi/src/audio.rs`, alongside `delay()`).
 - In `libmoq` (`rs/libmoq/src/audio.rs:378-419`), a C caller may retain a delivered `read_id` and process its samples after the terminal callback (after the consumer handle has been removed). Store the resolved `(sample_rate, channels)` alongside `(read, delay)` in `State::lock().audio.reads` and expose an additive `libmoq` format query keyed by `read_id` (valid until `read_free`, preserving `moq_audio_read`'s existing C struct layout) in addition to consumer-level getters if useful.
-- Propagate the new getters across every wrapper per Cross-Package Sync: Python (`py/moq-rs`), Kotlin, Swift, Go, Dart, C/C++, and the OBS plugin.
+- Propagate the new getters across every retained wrapper per Cross-Package Sync: Python (`py/moq-rs`), Kotlin, Swift, Go, and C/C++.
 - Test cross-platform with an AAC-LC fixture whose catalog `sample_rate` or `channel_count` disagrees with its `AudioSpecificConfig` (since `symphonia` resolves the true rate/channels from the config at `rs/moq-audio/src/decode/backend/symphonia.rs:50-51`, whereas `Consumer` fixes its output rate at open and `symphonia` decodes in-band SBR at the core rate), plus config-signaled HE-AAC on platform backends once merged.
 - Run `just test interop --all` as required for `moq-ffi` changes.
 

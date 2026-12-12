@@ -49,4 +49,4 @@ waits table (entries live only while a waiter is), and `kongest::Lost`
 
 ## Related
 
-- [kuic moves a negotiated connection onto the many-path route](/quest/m3/quic-multipath/many-route.md) - puts the many-path route's spaces behind `Route::Spaces` with the handshake pair boxed on path 0 (`NumberSpaces::end_handshake`, which the one-path route leaves a no-op): the same seam, so whichever lands second builds on the first's type
+- [kuic moves a negotiated connection onto the many-path route](https://github.com/moq-dev/moq/pull/11208) - puts the many-path route's spaces behind `Route::Spaces` with the handshake pair boxed on path 0 (`NumberSpaces::end_handshake`, which the one-path route leaves a no-op): the same seam, so whichever lands second builds on the first's type

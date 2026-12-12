@@ -13,12 +13,9 @@ mod py
 mod kt
 mod swift
 mod go
-mod dart
 # The C and C++ packages over moq-ffi.
 mod c
 mod cpp
-# OBS Studio plugin (C++). See doc/bin/obs.md.
-mod obs 'cpp/obs'
 # Cross-language tests (`just test interop`, `just test drill`, ...).
 mod test
 # Demos and infra.
@@ -31,10 +28,9 @@ mod gh '.github'
 # Shortcuts to avoid `demo::` prefix.
 mod boy 'demo/boy'
 mod carla 'demo/carla'
+mod voice 'demo/voice'
 mod pub 'demo/pub'
 mod relay 'demo/relay'
-mod sub 'demo/sub'
-mod vr 'demo/vr'
 mod web 'demo/web'
 
 # Run the demo by default.
@@ -132,6 +128,7 @@ check $BASE="":
 # failed module.
 
 # Run the landing worker's Linux gate over the branch diff against BASE.
+# Local runs skip unchanged Rust phases on matching CI_STRICT; CHECK_RERUN=1 forces a rerun.
 ci $BASE="":
     CI_STRICT=1 NEXTEST_PROFILE=ci sh/dispatch.sh ci "$BASE"
 
@@ -150,15 +147,15 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file; exclusions live in biome.jsonc.
+# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
     sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
-biome-fix:
+biome-fix *args:
     uv run --no-project python sh/js/install.py update
-    sh/js/biome.sh --write
+    sh/js/biome.sh --write {{ args }}
 
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":

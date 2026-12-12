@@ -32,6 +32,8 @@ pub(crate) struct SessionStart {
 	/// Counts the datagrams the subscriber could route to no datagram track, on a version
 	/// with datagrams.
 	pub datagrams_unrouted: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+	/// Direct single-session broadcast handle served by the subscriber driver.
+	pub direct: crate::session::Direct,
 }
 
 /// Server: reads the peer's single SETUP message off its Setup Stream before starting
@@ -278,10 +280,15 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let routing = our_setup.node.is_some();
 
 	// What the peer's connection credential earns by default: publishing what our
-	// subscribe half accepts, and subscribing to what our publish half serves. A
-	// missing half grants nothing.
+	// subscribe half accepts (or anything in single-session mode with neither origin
+	// attached, so direct `Session::consume_broadcast` requests are authorized), and
+	// subscribing to what our publish half serves. A missing half otherwise grants nothing.
 	let mut peer_grant = crate::auth::Grant::default();
-	peer_grant.publish = subscribe.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
+	peer_grant.publish = match (&publish, &subscribe) {
+		(_, Some(origin)) => origin.allowed(),
+		(None, None) => crate::Prefixes::all(),
+		(Some(_), None) => Default::default(),
+	};
 	peer_grant.subscribe = publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
 
 	// Always run both loops so inbound control (Subscribe/Announce/Probe/Goaway)
@@ -290,9 +297,11 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// (and answers the peer's announce-interest with an empty set), and an empty
 	// subscribe origin issues no ANNOUNCE_PLEASE.
 	let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
+	let collect = subscribe.is_none();
 	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
 	// Budgets of its own, so what the peer publishes crowds out no other session.
 	let subscribe = subscribe.with_own_budgets(limits.live_edges);
+	let direct_params = subscribe.direct_params();
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
@@ -384,6 +393,14 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		viewers,
 	});
 	let datagrams_unrouted = version.has_datagrams().then(|| subscriber.datagrams_unrouted.clone());
+	let direct = crate::session::Direct {
+		queue: subscriber.direct.clone(),
+		params: direct_params,
+		kinds: version.has_datagram_tracks(),
+		meta: version.has_meta(),
+		live: Default::default(),
+		collect,
+	};
 
 	// SendSetup only logs a failure, so refuse a SETUP that cannot encode (one past the
 	// size bound, such as a long implementation or path) here rather than leave the peer waiting.
@@ -429,6 +446,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		credential: setup_token,
 		peer_implementation,
 		datagrams_unrouted,
+		direct,
 	})
 }
 
@@ -479,6 +497,7 @@ impl Driver {
 
 	/// Close the transport over the protocol's result `res`, which ends the session.
 	fn end(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+		self.subscriber.close_direct();
 		self.auth.handle.close(match &res {
 			Ok(()) => Error::Stream(crate::StreamError::Cancel),
 			Err(err) => err.clone(),
@@ -568,7 +587,7 @@ struct Present {
 	handle: crate::auth::Link,
 	tokens: kio::Tasks<PresentToken>,
 	/// Set by a token whose peer broke the protocol, which ends the session.
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	/// Whether the first poll decided who answers the peer's tokens.
 	started: bool,
 	/// The connection's own credential, held for the life of the session.
@@ -614,7 +633,7 @@ struct PresentToken {
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	id: u64,
 	/// Its place in line for the peer's stream credit while a request stream opens.
 	open: crate::transport::open::Open,
@@ -743,10 +762,9 @@ impl PresentToken {
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
-							let now = kio::clock::wall();
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
-							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
+							let expires = match ok.expires.map(|expires| kio::clock::wall().checked_add(expires)) {
 								Some(None) => return Poll::Ready(Error::ProtocolViolation),
 								expires => expires.flatten(),
 							};

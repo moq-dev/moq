@@ -4,6 +4,8 @@ import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
 import type { Audience } from "../bandwidth.ts";
+import type * as Broadcast from "../broadcast.ts";
+import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import type { Carried } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
@@ -97,6 +99,9 @@ export class Connection implements Session {
 
 	// Module for distributing tracks.
 	#subscriber: Subscriber;
+
+	// Broadcasts consumed directly, shared per path and ended with the session.
+	#direct = new DirectBroadcasts();
 
 	// The Hop IDs this session declared; see {@link Cluster}.
 	#cluster?: Cluster.Hops;
@@ -253,12 +258,19 @@ export class Connection implements Session {
 			auth: this.#auth,
 		});
 
+		void this.closed.then(() => this.#direct.end());
 		void this.#run(early);
 	}
 
 	/** Snapshot the transport's counters; see {@link Session.stats}. */
 	async stats(): Promise<Stats> {
 		return transportStats(this.#quic);
+	}
+
+	/** Consume a named broadcast directly over this session without discovery; see {@link Session.consumeBroadcast}. */
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer {
+		const valid = Path.from(path);
+		return this.#direct.consume(valid, () => this.#subscriber.consumeDirect(valid));
 	}
 
 	/** Withdraw announcements and wait up to one second for delivery before closing. */

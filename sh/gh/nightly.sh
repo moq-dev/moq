@@ -31,9 +31,19 @@ if [[ -n ${BENCH_BASE:-} ]]; then
     if [[ $BENCH_BASE == previous-nightly ]]; then
         BENCH_BASE=$(bash "$(dirname "${BASH_SOURCE[0]}")/previous-nightly.sh") || exit 1
     fi
-    # A shallow CI checkout has only its own commit. Fetching a branch name only updates
-    # FETCH_HEAD, so the base is passed on as the commit it resolved to.
-    if ! base=$(git rev-parse --verify --quiet "$BENCH_BASE^{commit}"); then
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+        # Nightly builds and runs the base in a job holding `id-token: write`, whose OIDC token
+        # Kixel Quest's cache exchanges trust for a protected-`main` run, so only main's reviewed
+        # history may run there. Its full checkout already holds that history, so the base
+        # resolves without a fetch, which a crafted refspec could aim at origin/main itself.
+        if ! base=$(git rev-parse --verify --quiet "$BENCH_BASE^{commit}") ||
+            ! git merge-base --is-ancestor "$base" refs/remotes/origin/main; then
+            echo "nightly: BENCH_BASE $BENCH_BASE is not in origin/main's history" >&2
+            exit 1
+        fi
+    elif ! base=$(git rev-parse --verify --quiet "$BENCH_BASE^{commit}"); then
+        # A shallow local checkout may lack the base. Fetching a branch name only updates
+        # FETCH_HEAD, so the base is passed on as the commit it resolved to.
         git fetch --no-tags --depth=1 origin "$BENCH_BASE"
         base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
     fi
@@ -163,7 +173,7 @@ case "$1" in
             --bench streams --bench receive --bench endpoint --bench wire
         ;;
     rust-relay)
-        swole relay -p moq-relay --features test-support --bench session
+        swole relay -p moq-relay --features test-support --bench session --bench relay_endpoints
         ;;
     # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
     # outgrew one hour, so it splits in two of about equal build time: rust-extra's
@@ -232,10 +242,10 @@ case "$1" in
         rm -rf "$MOQ_BENCH_DIR"
         run just rs test -p moq-ffi --cargo-profile release -E 'test(bench::benchmark_ffi) | test(bench::benchmark_background)' --run-ignored only
         run just go bench -benchtime="${MOQ_BENCH_SECONDS}s"
-        for runner in py kt cpp dart; do
+        for runner in py kt cpp; do
             run just "$runner" bench
         done
-        for result in rust-ffi rust-net rust-background go python kotlin cpp dart; do
+        for result in rust-ffi rust-net rust-background go python kotlin cpp; do
             if [[ ! -s $MOQ_BENCH_DIR/$result.json ]]; then failed+=("no $MOQ_BENCH_DIR/$result.json"); fi
         done
         ;;

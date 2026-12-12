@@ -538,6 +538,51 @@ fn send_write_counted((case, pair): &mut (WriteSize, Pair)) {
 	}
 }
 
+/// [`write_warmed`] on a connection that negotiated multipath at a limit of one path.
+fn write_warmed_negotiated(case: WriteSize) -> (WriteSize, Pair) {
+	write_warmed_paths(case, 1)
+}
+
+/// [`write_warmed`] on a connection that negotiated multipath at a limit of four paths.
+fn write_warmed_negotiated4(case: WriteSize) -> (WriteSize, Pair) {
+	write_warmed_paths(case, 4)
+}
+
+/// [`write_warmed`] on a connection that negotiated multipath at a limit of `paths` paths.
+fn write_warmed_paths(case: WriteSize, paths: u8) -> (WriteSize, Pair) {
+	let mut pair = Pair::new(Setup::negotiated(paths));
+	for _ in 0..WRITE_WARM {
+		send(&mut pair, 1, 1, WRITE_BYTES / case.size, case.size);
+	}
+	(case, pair)
+}
+
+/// `send_write_counted` on a connection that negotiated multipath, which runs the many-path route
+/// on path 0.
+#[bench(
+	args = write_counted_cases(),
+	setup = write_warmed_negotiated,
+	bytes = |case: WriteSize| WRITE_COUNTED * case.bytes()
+)]
+fn send_write_counted_negotiated((case, pair): &mut (WriteSize, Pair)) {
+	for _ in 0..WRITE_COUNTED {
+		send(pair, 1, 1, WRITE_BYTES / case.size, case.size);
+	}
+}
+
+/// `send_write_counted` on a connection that negotiated multipath at a limit of four paths, on
+/// path 0.
+#[bench(
+	args = write_counted_cases(),
+	setup = write_warmed_negotiated4,
+	bytes = |case: WriteSize| WRITE_COUNTED * case.bytes()
+)]
+fn send_write_counted_negotiated4((case, pair): &mut (WriteSize, Pair)) {
+	for _ in 0..WRITE_COUNTED {
+		send(pair, 1, 1, WRITE_BYTES / case.size, case.size);
+	}
+}
+
 /// Writers kept blocked against writers that block and reset each call.
 #[derive(Clone, Copy)]
 struct Blocked {
