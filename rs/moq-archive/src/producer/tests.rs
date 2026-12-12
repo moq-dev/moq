@@ -227,7 +227,11 @@ async fn a_started_track_skips_the_groups_before_its_start() {
 	finished(task).await;
 
 	let frames = |objects: BTreeMap<String, Object>| -> Vec<String> {
-		contents(&objects).into_iter().flatten().flat_map(|(_, frames)| frames).collect()
+		contents(&objects)
+			.into_iter()
+			.flatten()
+			.flat_map(|(_, frames)| frames)
+			.collect()
 	};
 	assert_eq!(frames(objects(&store, "video", true).await), ["2000/v", "3000/v"]);
 	assert_eq!(
@@ -235,7 +239,10 @@ async fn a_started_track_skips_the_groups_before_its_start() {
 		["0/a", "1000/a", "2000/a", "3000/a"]
 	);
 	assert!(objects(&store, "idle", true).await.is_empty());
-	assert_eq!(end(&store, "idle").await, Some(End::Finish(At { group: 7000, frame: 0 })));
+	assert_eq!(
+		end(&store, "idle").await,
+		Some(End::Finish(At { group: 7000, frame: 0 }))
+	);
 }
 
 /// A group created below one already stored is a gap, and never stalls the groups after it: the
