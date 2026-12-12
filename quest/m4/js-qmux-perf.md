@@ -17,11 +17,11 @@ Work items (report before/after `js/qmux/bench/` numbers):
 3. **O(1) scheduling and datagrams (`scheduler.ts`)**: Replace the O(N) ready-stream scan in `#pickStream` and `Array.shift()` on `#datagrams` with O(1) structures (priority bucket/heap or queue + ring buffer).
 4. **Drop redundant native `WebSocketStream` receive `TransformStream`**: Remove the `event.readable.pipeThrough(new TransformStream(...))` wrapper in `web-socket-stream.ts:365-371` by using an internal transport type for `Session` (keeping exported `WebSocketStreamLike` / `WebSocketStreamOpenEvent` types unchanged) and relying on the `ArrayBuffer` normalization already performed in `js/qmux/src/session.ts` (noted in `audit-perf.md:113`).
 5. **Credit replenishment threshold & upload send-buffer cap** (added 2026-12-06, maintainer, `/quest-plan` of the latency audit: ✅ tune WS fallback and fix `js/qmux` credit and `sendBufferSize`, rejected: skipping QMux credit/buffer tuning):
-   - Replenish `MAX_DATA` and `MAX_STREAM_DATA` in `js/qmux/src/credit.ts:16-20, 259` once the grantable increase (newly consumed bytes) reaches `window / 8` (i.e. remaining credit `<= 7/8` of `window`, matching `kuic`'s `diff >= threshold` in `rs/kuic/src/connection/streams/recv.rs:298`, rather than waiting until half the window is consumed), so high-BDP paths do not stall mid-flight.
-   - Raise `DEFAULT_SEND_BUFFER_SIZE` in `js/qmux/src/session.ts:544` from `64 KiB` (which caps Safari/WebSocket uploads at ~5.2 Mbps on a 100 ms RTT link) to `256 KiB` to `1 MiB` (or expose/pass a tuned default from `js/net/src/connection/connect.ts:631-643`), benchmarking throughput vs `sendOrder` preemption latency under bufferbloat.
+   - Replenish `MAX_DATA` and `MAX_STREAM_DATA` in `js/qmux/src/credit.ts:16-20, 259` once the grantable increase (newly consumed bytes) reaches `window / 8` (i.e. remaining credit `<= 7/8` of `window`, matching `kuic`'s `diff >= threshold` in `rs/kuic/src/connection/streams/recv.rs:299`, rather than waiting until half the window is consumed), so high-BDP paths do not stall mid-flight.
+   - Raise `DEFAULT_SEND_BUFFER_SIZE` in `js/qmux/src/session.ts:544` from `64 KiB` (which caps Safari/WebSocket uploads at ~5.2 Mbps on a 100 ms RTT link) to `256 KiB` to `1 MiB` (or expose/pass a tuned default from `js/net/src/connection/connect.ts:630-642`), benchmarking throughput vs `sendOrder` preemption latency under bufferbloat.
 
 Public API: none. Wire: none (multi-frame records and credit cadence are standard `qmux-01/02`).
 
 ## Related
 
-- [Cut JS WebSocket fallback delay, serialized getStats(), and uncoalesced stream writes](/quest/m4/js-connect-and-write-latency.md) - companion JS connection startup and stream write latency work
+- [Cut JS WebSocket fallback delay, serialized getStats(), and uncoalesced stream writes](/quest/0.22.x/js-connect-and-write-latency.md) - companion JS connection startup and stream write latency work
