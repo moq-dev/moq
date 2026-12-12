@@ -2,12 +2,13 @@
 
 ## Goal
 
-A relay discovers candidates per broadcast Instance and pulls each track
-from the cheapest eligible copy. A neighbour can share a live feed when
-it already carries that track for independent demand. Where a skip link
-allows it, a join bypasses a PoP with no such demand. Drones with their
+A relay discovers candidates per broadcast Instance and shares a live
+track when it confirms a cheaper copy serving independent demand. It can
+miss a saving. Delivery must still work over the cold route. Where a skip
+link allows it, a join bypasses a PoP with no such demand. Drones with their
 own uplinks pull one copy over one uplink, edges that prefer different cores
-share one copy between regions, and no link carries a group twice. Routing
+share one copy between regions, and no link carries a group twice in the
+settled tree. Account for temporary copies during joins and moves. Routing
 converges once demand and topology stop changing, and a broadcast nobody
 reads costs no message of its own.
 
@@ -75,7 +76,8 @@ This README's own work, once its child lands:
 - End-to-end tests over real sessions, time mocked. A chain of three relays
   plus a skip link. A cold broadcast takes the skip, a reader of the same
   track on the skipped relay makes the far relay join it, and that reader
-  leaving sends it back even if a different track stays live. Count
+  leaving sends it back even if a different track stays live. Lose the
+  shortcut and verify delivery over the remaining path. Count
   metered transfers before, during and after the move as described in
   [warm selection](/quest/m3/cache-routing/select.md).
   Two LAN relays with their own uplinks and readers on both pull one copy
