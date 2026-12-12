@@ -23,7 +23,7 @@ each quest's breaking status and prerequisites before placing):
 - Promote to `0.22.x` (patch-safe additive features/hardening needed by
   `moq.pro` `m2`-`m3` or `kixel.ai` `m2`): `relay-handoff-routes.md`,
   `archive-dvr.md` (if patch-safe), `gpu-health.md`, `capture-cursor.md`,
-  `capture-portal-session.md`, `hang-thumbnail.md`, `quic-deadline.md`,
+  `capture-portal-session.md`, `quic-deadline.md`,
   `quic-multipath-redundancy.md`, plus any `perf/` / `relay-fast-path/` /
   `qmux-consolidation/` items that belong in `0.22.x` hardening/perf rather
   than `0.24`.
