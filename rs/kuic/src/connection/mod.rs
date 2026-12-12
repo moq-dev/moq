@@ -721,16 +721,6 @@ impl<R: Route> Conn<R> {
 				.next()
 				.is_some();
 
-		// Check whether we need to send an ACK_FREQUENCY frame
-		// A lost frame already queued its retransmission, which this must not clear
-		if self.highest_space == SpaceId::Data && self.peer_supports_ack_frequency() {
-			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
-				&self.paths[path].data,
-				self.config.ack_frequency.as_ref(),
-				&self.peer_params,
-			);
-		}
-
 		// Reserving capacity can provide more capacity than we asked for. However, we are not
 		// allowed to write more than `segment_size`. Therefore the maximum capacity is tracked
 		// separately.
@@ -1759,6 +1749,8 @@ impl<R: Route> Conn<R> {
 			match timer {
 				PathTimer::LossDetection => {
 					self.on_loss_detection_timeout(now, path);
+					// A loss shrinks the window the request derives from
+					self.check_ack_frequency(path);
 
 					let p = &mut self.paths[path];
 					self.qlog
@@ -2089,6 +2081,20 @@ impl<R: Route> Conn<R> {
 		space: SpaceId,
 		ack: frame::Ack,
 	) -> Result<(), TransportError> {
+		self.process_ack(now, path, space, ack)?;
+		// An ACK moves what the request derives from: the path's RTT, window, Startup, and
+		// reordering threshold
+		self.check_ack_frequency(path);
+		Ok(())
+	}
+
+	fn process_ack(
+		&mut self,
+		now: Instant,
+		path: R::Path,
+		space: SpaceId,
+		ack: frame::Ack,
+	) -> Result<(), TransportError> {
 		if ack.largest >= self.paths[path].spaces[space].next_packet_number {
 			return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
 		}
@@ -2361,6 +2367,21 @@ impl<R: Route> Conn<R> {
 			&& !p.heard_since_sent;
 		p.pto_count = p.pto_count.saturating_add(1);
 		self.set_loss_detection_timer(now, path);
+	}
+
+	/// Queue an ACK_FREQUENCY frame if `path`'s state has moved the request the peer should hold
+	///
+	/// Called where that state changes, an ACK, a loss detection timeout, or a new 4-tuple, rather
+	/// than on every transmit.
+	fn check_ack_frequency(&mut self, path: R::Path) {
+		if self.highest_space == SpaceId::Data && self.peer_supports_ack_frequency() {
+			// A lost frame already queued its retransmission, which this must not clear
+			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
+				&self.paths[path].data,
+				self.config.ack_frequency.as_ref(),
+				&self.peer_params,
+			);
+		}
 	}
 
 	/// Act on a peer's packet showing handshake CRYPTO went missing, now rather than at a PTO
@@ -4236,7 +4257,10 @@ impl<R: Route> Conn<R> {
 		let p = &mut self.paths[path];
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
-		mem::replace(&mut p.data, data)
+		let prev = mem::replace(&mut p.data, data);
+		// The new 4-tuple's controller may have reset to Startup
+		self.check_ack_frequency(path);
+		prev
 	}
 
 	pub fn local_address_changed(&mut self) {
