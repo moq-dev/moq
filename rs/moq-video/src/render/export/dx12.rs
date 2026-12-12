@@ -217,6 +217,7 @@ impl Export {
 				extent(self.size),
 				1,
 				1,
+				None,
 			);
 			self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
 				hal,

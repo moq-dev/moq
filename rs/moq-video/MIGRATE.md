@@ -122,7 +122,7 @@ CPU frames (`Surface::I420`) upload as before.
 Decode and capture with `render::output(&device)` (`decode::Config::output`, `capture::Config::output`) to receive only frames the renderer on that device draws.
 It picks `Output::Render`, which keeps the surfaces this platform imports on the GPU and downloads the rest, for a device that can import, and `Output::Cpu` for one that cannot (wgpu's GL backend, or a Linux device without DMA-BUF import).
 Either errors on a surface with no download, such as a non-NV12 pixel buffer.
-On Linux, open the device on Vulkan (wgpu enables DMA-BUF import wherever the driver supports it), or `render::output` picks the CPU.
+On Linux, open the device with `wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF` where the adapter has it, or `render::output` picks the CPU.
 To force the CPU path that `zero_copy: false` gave, decode or capture with `Output::Cpu`.
 
 ### Native frame imports use platform and format roles
