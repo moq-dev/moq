@@ -6,7 +6,7 @@ use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
-	spaces::{NumberSpace, PacketNumberFilter, PathFrames, SentPacket},
+	spaces::{NumberSpace, NumberSpaces, PacketNumberFilter, PathFrames, SentPacket},
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
@@ -390,6 +390,27 @@ impl<R: Route> Path<R> {
 		self.route.is_open()
 	}
 
+	/// Whether it has any of its own frames to send while it carries no data: its
+	/// acknowledgements, probes, challenges, and responses, which is all `Conn::transmit_on` sends
+	/// on such a path, so an idle one is passed over, as a backup is between its keep-alive probes
+	#[inline]
+	pub(super) fn owes_own_frames(&self) -> bool {
+		let numbers = &self.spaces[SpaceId::Data];
+		self.keep_alive_probe
+			|| numbers.loss_probes > 0
+			|| numbers.ping_pending
+			|| numbers.immediate_ack_pending
+			|| numbers.pending_acks.can_send()
+			|| !self.responses.is_empty()
+			|| self.data.challenge.is_some_and(|challenge| challenge.pending)
+			|| self
+				.prev
+				.as_deref()
+				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
+			// Only path 0 holds the handshake's spaces, until it is confirmed
+			|| self.spaces.has(SpaceId::Initial)
+	}
+
 	/// The 4-tuple a packet sent on `generation` counts against: the previous one if it went
 	/// there, otherwise the current one
 	pub(super) fn sent_data(&mut self, generation: u64) -> &mut PathData {
@@ -583,6 +604,17 @@ impl<T> PathMap<T> {
 	/// The lowest ID held above `id`, which need not be held itself
 	pub(super) fn after(&self, id: PathId) -> Option<PathId> {
 		self.ids().find(|&p| p > id)
+	}
+
+	/// The lowest ID above `above`, or of all without it, whose value `f` picks, in one pass
+	#[inline]
+	pub(super) fn find(&self, above: Option<PathId>, mut f: impl FnMut(PathId, &T) -> bool) -> Option<PathId> {
+		let past = |id: PathId| above.is_none_or(|above| id > above);
+		let (first, x) = &self.first;
+		if past(*first) && f(*first, x) {
+			return Some(*first);
+		}
+		self.rest.iter().find(|(id, x)| past(*id) && f(*id, x)).map(|(id, _)| *id)
 	}
 
 	/// Insert `value` for `id`, which must be absent

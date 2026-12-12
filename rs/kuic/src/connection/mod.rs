@@ -611,9 +611,11 @@ impl<R: Route> Conn<R> {
 			conn.drop_stale_frames();
 		}
 		let data = R::choose_data_path(self);
-		// A lone path is open, as the last open path is never abandoned, and is path 0 until the
-		// handshake is confirmed, before which path 0 is never abandoned either
-		if self.paths.len() == 1 {
+		// The data path can send: it is open, as the last open path is never abandoned and data
+		// moves off one that is, and is path 0 until the handshake is confirmed. The others go
+		// first while one may owe frames of its own.
+		if self.paths.len() == 1 || !R::others_may_owe(self) {
+			debug_assert!(self.owing_path(data, None).is_none(), "a path owes frames nothing flagged");
 			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
@@ -644,21 +646,44 @@ impl<R: Route> Conn<R> {
 		buf: &mut Vec<u8>,
 	) -> Option<(Transmit, Option<crate::path::Local>)> {
 		// Each path's pacer keeps its own deadline, so the order they send in moves none
-		let mut next = Some(self.paths.lowest());
+		let mut next = self.owing_path(data, None);
+		if next.is_none()
+			&& let Some(conn) = R::many(self)
+		{
+			conn.route.others_owe = false;
+		}
 		while let Some(path) = next {
-			next = self.paths.after(path);
-			if path == data || !self.sends_on(path) {
-				continue;
-			}
 			if let Some(transmit) = self.transmit_on::<false>(now, path, max_datagrams, buf) {
 				return Some((transmit, R::local_handle(self, path)));
 			}
+			next = self.owing_path(data, Some(path));
 		}
 		let transmit = match self.sends_on(data) {
 			true => self.transmit_on::<true>(now, data, max_datagrams, buf),
 			false => None,
 		};
 		Some((transmit?, R::local_handle(self, data)))
+	}
+
+	/// The lowest path above `above`, or of all without it, besides `data`, that may send and owes
+	/// frames of its own
+	fn owing_path(&self, data: R::Path, above: Option<R::Path>) -> Option<R::Path> {
+		// Only path 0 sends before the handshake is confirmed (see `Self::sends_on`)
+		let confirmed = self.spaces[SpaceId::Handshake].crypto.is_none();
+		self.paths.find(above, |path, p| {
+			path != data && p.is_open() && (confirmed || path == R::ZERO) && p.owes_own_frames()
+		})
+	}
+
+	/// Note that `path` may owe frames of its own now, unless it carries data, which sends them
+	/// anyway (`ManyState::others_owe`)
+	#[inline]
+	fn may_owe(&mut self, path: R::Path) {
+		if let Some(conn) = R::many(self)
+			&& R::id(path) != conn.route.data_path
+		{
+			conn.route.others_owe = true;
+		}
 	}
 
 	/// The packets to transmit now on `path`, which carries the connection's data,
@@ -676,35 +701,36 @@ impl<R: Route> Conn<R> {
 			false => 1,
 			true => max_datagrams,
 		};
+		let data = &self.paths[path].data;
+		let mtu = data.current_mtu();
 		// `C.send_quantum` bounds one aggregate scheduled and transmitted together as a unit,
 		// which for a GSO batch is its datagram count. Controllers that don't compute one leave
 		// the batch bounded only by what the caller offered.
 		// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3>
-		let max_datagrams = match self.paths[path].data.congestion.burst() {
+		let max_datagrams = match data.congestion.burst() {
 			Some(send_quantum) => {
-				let datagrams = send_quantum / u64::from(self.paths[path].data.current_mtu());
+				let datagrams = send_quantum / u64::from(mtu);
 				max_datagrams.min(usize::try_from(datagrams).unwrap_or(usize::MAX).max(1))
 			}
 			None => max_datagrams,
 		};
 		// Rechecked per call since MTU discovery can grow the segments. A lone datagram above the
 		// limit is left to the socket: only an IPv6 path configured past it can carry one.
-		let max_datagrams =
-			max_datagrams.min((MAX_TRANSMIT_SIZE / usize::from(self.paths[path].data.current_mtu())).max(1));
+		let max_datagrams = max_datagrams.min((MAX_TRANSMIT_SIZE / usize::from(mtu)).max(1));
 
 		let mut num_datagrams = 0;
 		// Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
 		// packets, this can be earlier than the start of the current QUIC packet.
 		let mut datagram_start = 0;
-		let mut segment_size = usize::from(self.paths[path].data.current_mtu());
+		let mut segment_size = usize::from(mtu);
 		// No datagram may outgrow what the anti-amplification limit has left (RFC 9000 §8.1). A
 		// smaller one still goes out, so a path MTU past the whole budget cannot stall the
 		// handshake.
-		if let Some(budget) = self.paths[path].data.anti_amplification_budget() {
+		if let Some(budget) = data.anti_amplification_budget() {
 			segment_size = segment_size.min(usize::try_from(budget).unwrap_or(usize::MAX));
 		}
 		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
-		let min_mtu = Ord::min(self.config.min_mtu, self.paths[path].data.current_mtu());
+		let min_mtu = Ord::min(self.config.min_mtu, mtu);
 
 		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
 		// previous path still owes stays unsent. Each is asked for here, inline, before its sender
@@ -733,19 +759,17 @@ impl<R: Route> Conn<R> {
 		// If we need to send a probe, make sure we have something to send.
 		let has_handshake = self.paths[path].spaces.has(SpaceId::Initial);
 		for space in SpaceId::iter().filter(|&space| has_handshake || space == SpaceId::Data) {
+			// Only a probe timeout leaves one to send, which every other call skips
+			if self.paths[path].spaces[space].loss_probes == 0 {
+				continue;
+			}
 			if space != SpaceId::Data {
 				let pending = &mut self.spaces[space].pending;
 				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, DATA, &mut self.streams);
 				continue;
 			}
 
-			let p = &self.paths[path];
-			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-			let room = Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(
-				path,
-				dst_cid.len(),
-				pn,
-			));
+			let room = self.room_1rtt(path, dst_cid.len(), Ord::min(segment_size, usize::from(min_mtu)));
 			let has_ack_eliciting_data = self.can_send_1rtt::<DATA>(path, room);
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
@@ -759,10 +783,7 @@ impl<R: Route> Conn<R> {
 			);
 			// A probe takes its frames from old packets, some maybe for paths gone since, the last
 			// path left too, whose packets went out while others were held
-			if DATA
-				&& self.paths[path].spaces[space].loss_probes > 0
-				&& let Some(conn) = R::many(self)
-			{
+			if DATA && let Some(conn) = R::many(self) {
 				conn.drop_stale_probe_frames(R::id(path), room);
 			}
 		}
@@ -867,9 +888,7 @@ impl<R: Route> Conn<R> {
 			// handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
 			// don't account for coalesced packets potentially occupying space because frames can
 			// always spill into the next datagram.
-			let p = &self.paths[path];
-			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
+			let frame_space_1rtt = self.room_1rtt(path, dst_cid.len(), segment_size);
 
 			// Is there data or a close message to send in this space?
 			let mut can_send = self.space_can_send::<DATA>(path, space_id, frame_space_1rtt);
@@ -910,14 +929,8 @@ impl<R: Route> Conn<R> {
 				continue;
 			}
 
-			let numbers = &self.paths[path].spaces[space_id];
-			let mut ack_eliciting = (DATA && !self.spaces[space_id].pending.is_empty(&self.streams))
-				|| numbers.ping_pending
-				|| numbers.immediate_ack_pending;
-			if space_id == SpaceId::Data {
-				ack_eliciting |=
-					self.can_send_1rtt::<DATA>(path, frame_space_1rtt) || bandwidth_probe || route_due.other;
-			}
+			// What the space has besides ACKs is all ack-eliciting, as is a bandwidth probe
+			let mut ack_eliciting = can_send.other || bandwidth_probe;
 			// ACKs due now go out alone when a limit holds back the data they would ride with:
 			// an ACK-only packet is not congestion controlled (RFC 9002 §7), and holding it stalls
 			// the peer's own sending.
@@ -1145,10 +1158,7 @@ impl<R: Route> Conn<R> {
 							// The number the next segment takes, which the iteration peeked too: read
 							// again rather than keep that one live across the iteration, where it
 							// costs the send loop a spill on every packet
-							let p = &self.paths[path];
-							let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-							let frame_space_1rtt =
-								segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
+							let frame_space_1rtt = self.room_1rtt(path, dst_cid.len(), segment_size);
 							let can_send = self.space_can_send::<DATA>(path, space_id, frame_space_1rtt);
 							// What was planned must still fit, or it waits for the next batch at full
 							// size rather than leave the segment to ACKs and a PING; ACKs alone, as a
@@ -1522,8 +1532,10 @@ impl<R: Route> Conn<R> {
 		// anti-amplification check above, and until a migrated path is validated, its budget is
 		// needed for PATH_CHALLENGE. One still challenged again after a short challenge has not
 		// shown it carries `min_mtu`, let alone more. Whatever held this call's data back holds
-		// the probe too.
-		if buf.is_empty()
+		// the probe too. Only the path carrying data probes: a backup stays idle but for its
+		// keep-alive, and a path that takes the data starts probing then.
+		if DATA
+			&& buf.is_empty()
 			&& self.state.is_established()
 			&& self.paths[path].data.validated
 			&& self.paths[path].data.challenge.is_none()
@@ -1568,18 +1580,16 @@ impl<R: Route> Conn<R> {
 		}
 
 		trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
-		self.paths[path].data.total_sent = self.paths[path].data.total_sent.saturating_add(buf.len() as u64);
+		let data = &mut self.paths[path].data;
+		data.total_sent = data.total_sent.saturating_add(buf.len() as u64);
+		let (remote, sending_ecn) = (data.remote, data.sending_ecn);
 
 		self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
 
 		Some(Transmit {
-			remote: self.paths[path].data.remote,
+			remote,
 			size: buf.len(),
-			ecn: if self.paths[path].data.sending_ecn {
-				Some(EcnCodepoint::Ect0)
-			} else {
-				None
-			},
+			ecn: if sending_ecn { Some(EcnCodepoint::Ect0) } else { None },
 			segment_size: match num_datagrams {
 				1 => None,
 				_ => Some(segment_size),
@@ -1765,6 +1775,8 @@ impl<R: Route> Conn<R> {
 			Self::freed_path_datagram(path);
 			return None;
 		}
+		// Its packets may leave it owing acknowledgements, or a response
+		self.may_owe(path);
 		// If this packet could initiate a migration and we're a client or a server that forbids
 		// migration, drop the datagram. This could be relaxed to heuristically permit
 		// NAT-rebinding-like migration.
@@ -1970,6 +1982,8 @@ impl<R: Route> Conn<R> {
 		if self.paths[path].next_timeout().is_none_or(|at| at > now) {
 			return;
 		}
+		// Its timers may leave it owing a probe, a challenge, or acknowledgements
+		self.may_owe(path);
 		for timer in PathTimer::VALUES {
 			// A timer may abandon the path, or close the connection
 			let Some(p) = self.paths.get_mut(path) else {
@@ -3319,6 +3333,12 @@ impl<R: Route> Conn<R> {
 			}
 		}
 		self.spaces[space_id].discard();
+		// Paths besides path 0 may send once the handshake is confirmed
+		if space_id == SpaceId::Handshake
+			&& let Some(conn) = R::many(self)
+		{
+			conn.route.others_owe = true;
+		}
 		// Only path 0 ran the handshake
 		let path = R::ZERO;
 		let p = &mut self.paths[path];
@@ -4833,7 +4853,7 @@ impl<R: Route> Conn<R> {
 		if DATA
 			&& space_id == SpaceId::Data
 			&& let Some(conn) = R::many(self)
-			&& conn.paths.len() > 1
+			&& conn.route.abandoned > 0
 		{
 			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
 			conn.populate_abandoned_acks(now, buf, max_size - reserve, true);
@@ -5078,7 +5098,7 @@ impl<R: Route> Conn<R> {
 			&& any_frames_sent
 			&& space_id == SpaceId::Data
 			&& let Some(conn) = R::many(self)
-			&& conn.paths.len() > 1
+			&& conn.route.abandoned > 0
 		{
 			conn.populate_abandoned_acks(now, buf, max_size, false);
 		}
@@ -5183,9 +5203,7 @@ impl<R: Route> Conn<R> {
 
 	/// The room for frames in a 1-RTT packet on `path` of `size` bytes, given its header and tag
 	fn room_1rtt(&self, path: R::Path, cid_len: usize, size: usize) -> usize {
-		let p = &self.paths[path];
-		let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-		size.saturating_sub(self.predict_1rtt_overhead(path, cid_len, pn))
+		size.saturating_sub(self.predict_1rtt_overhead(path, cid_len))
 	}
 
 	/// Whether a packet of ACKs alone on `path` with `room` bytes of frames carries one of the
@@ -5196,7 +5214,7 @@ impl<R: Route> Conn<R> {
 	fn acks_fit_alone<const DATA: bool>(&self, now: Instant, path: R::Path, room: usize) -> bool {
 		let numbers = &self.paths[path].spaces[SpaceId::Data];
 		(numbers.pending_acks.can_send() && self.ack_fits(now, path, SpaceId::Data, room))
-			|| (DATA && R::many_ref(self).is_some_and(|conn| conn.abandoned_acks_fit(now, room)))
+			|| (DATA && R::many_ref(self).is_some_and(|conn| conn.route.abandoned > 0 && conn.abandoned_acks_fit(now, room)))
 	}
 
 	/// Write an ACK, or a PATH_ACK of `path`, of the most of `ranges`, the newest, that end by
@@ -5766,11 +5784,13 @@ impl<R: Route> Conn<R> {
 	///
 	/// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
 	/// frames. Changes if the length of the remote connection ID changes, which is expected to be
-	/// rare. Also changes unpredictably with `pn`'s encoding, which follows `path`'s latency and
-	/// packet loss.
-	fn predict_1rtt_overhead(&self, path: R::Path, cid_len: usize, pn: u64) -> usize {
-		let largest_acked = self.paths[path].spaces[SpaceId::Data].largest_acked_packet;
-		let pn_len = PacketNumber::new(pn, largest_acked.unwrap_or(0)).len();
+	/// rare. Also changes unpredictably with the encoding of `path`'s next packet number, which
+	/// follows its latency and packet loss.
+	fn predict_1rtt_overhead(&self, path: R::Path, cid_len: usize) -> usize {
+		let p = &self.paths[path];
+		let numbers = &p.spaces[SpaceId::Data];
+		let pn = p.packet_number_filter.peek(numbers);
+		let pn_len = PacketNumber::new(pn, numbers.largest_acked_packet.unwrap_or(0)).len();
 		self.spaces[SpaceId::Data].overhead_1rtt(cid_len, pn_len)
 	}
 

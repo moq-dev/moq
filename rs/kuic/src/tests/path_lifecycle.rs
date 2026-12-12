@@ -1771,9 +1771,10 @@ fn bandwidth_probe_paces_only_the_data_path() {
 	assert_eq!(client.bandwidth_probe_credit(now), credit, "charged path 1's packet");
 }
 
-/// Once the data moves to another path, the bandwidth probe resends what is in flight there at
-/// once: nothing it counted on the path it left, whose packet numbers and estimates are that
-/// path's own, holds it back
+/// Once the data moves to another path, the bandwidth probe resends what is in flight there as
+/// soon as that path's controller probes: nothing it counted on the path it left, whose packet
+/// numbers and estimates are that path's own, holds it back. Path 1 carried only its own frames
+/// until then, so its controller warms up on the media it now carries.
 #[test]
 fn bandwidth_probe_follows_the_data_path() {
 	let _guard = subscribe();
@@ -1796,20 +1797,18 @@ fn bandwidth_probe_follows_the_data_path() {
 	// The data moves to path 1, whose packet numbers are far below path 0's
 	let now = pair.time;
 	let client = pair.client_conn_mut(client_ch);
+	// Each packet takes the path's next number, skipped ones aside, so path 0's last is past this
+	let left_at = client.path_stats(PathId::ZERO).unwrap().sent_packets;
 	client.abandon_path(now, PathId::ZERO).unwrap();
 	assert_eq!(client.data_path_id(), id);
+	media(&mut pair, client_ch, server_ch, s, Duration::from_millis(200));
+	let client = pair.client_conn_mut(client_ch);
 	assert!(
-		client.congestion_state().metrics().probe_inflight.is_some(),
-		"path 1 probes"
+		client.path_stats(id).unwrap().sent_bandwidth_probes > 0,
+		"resent nothing in flight on path 1"
 	);
-	pair.client_send(client_ch, s).write(&mut &[0xab; 1000][..]).unwrap();
-	pair.drive_client();
-	let probes = pair
-		.client_conn_mut(client_ch)
-		.path_stats(id)
-		.unwrap()
-		.sent_bandwidth_probes;
-	assert!(probes > 0, "resent nothing in flight on path 1");
+	let (newest, _) = client.newest_sent(id).unwrap();
+	assert!(newest < left_at, "path 1 numbered past path 0, so the check proves nothing");
 }
 
 /// The server's next key update, which it starts as soon as it may with path 1 carrying its data,

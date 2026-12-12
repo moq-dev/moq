@@ -56,6 +56,14 @@ pub(crate) struct ManyState {
 	/// Who waits for a path event, which [`Conn::report`], freeing a path, and losing the
 	/// connection wake
 	pub(super) path_waiters: WaiterList,
+	/// How many abandoned paths are held, waiting to be freed, whose acknowledgements the data path
+	/// sends: while none is, a packet asks nothing about them
+	pub(super) abandoned: u8,
+	/// Whether a path besides the data path may owe frames of its own ([`Path::owes_own_frames`]):
+	/// set by whatever can leave one owing them (a datagram or a timer on it, a new path, data
+	/// moving, the handshake's confirmation) and cleared once a transmit finds none does, so while
+	/// it is clear a transmit passes over the others, as it does an idle backup
+	pub(super) others_owe: bool,
 }
 
 impl Default for ManyState {
@@ -65,6 +73,8 @@ impl Default for ManyState {
 			multipath: None,
 			pending: Pending::default(),
 			path_waiters: WaiterList::new(),
+			abandoned: 0,
+			others_owe: false,
 		}
 	}
 }
@@ -449,10 +459,8 @@ impl Conn<Many> {
 	pub(crate) fn set_data_path(&mut self, id: PathId) {
 		assert!(self.paths.get(id).is_some_and(|p| p.is_open()), "{id} is not open");
 		if id != self.route.data_path {
-			self.bandwidth_probe.move_path();
+			self.switch_data_path(id);
 		}
-		self.route.data_path = id;
-		self.streams.waits.wake_transmit();
 	}
 }
 
@@ -487,16 +495,23 @@ impl Conn<Many> {
 			.or_else(|| paths.ids().find(|&id| paths[id].is_open()))
 			.unwrap_or(current);
 		if chosen != current {
-			debug!(from = %current, to = %chosen, "moving data to another path");
-			self.route.data_path = chosen;
-			// The new path may carry smaller datagrams than were queued for the old one, and
-			// numbers its packets apart from the old one, which the probe counted
-			self.datagrams().drop_oversized();
-			self.bandwidth_probe.move_path();
-			// What waited on the old path may go on the new one now
-			self.streams.waits.wake_transmit();
+			self.switch_data_path(chosen);
 		}
 		chosen
+	}
+
+	/// Carry data on `to`, an open path, from now on
+	fn switch_data_path(&mut self, to: PathId) {
+		debug!(from = %self.route.data_path, to = %to, "moving data to another path");
+		self.route.data_path = to;
+		// The path data left sends only its own frames now, which it may owe
+		self.route.others_owe = true;
+		// The new path may carry smaller datagrams than were queued for the old one, and
+		// numbers its packets apart from the old one, which the probe counted
+		self.datagrams().drop_oversized();
+		self.bandwidth_probe.move_path();
+		// What waited on the old path may go on the new one now
+		self.streams.waits.wake_transmit();
 	}
 
 	/// Handle a datagram whose first packet named a connection ID of `path`, other than path 0,
@@ -668,6 +683,8 @@ impl Conn<Many> {
 		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
 		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);
+		// It owes its challenge, or the response to the peer's
+		self.route.others_owe = true;
 		let limit = self.peer_params.issue_cids_limit();
 		if let Some(cids) = self.cids.get_mut(id)
 			&& let more = cids.local.room(limit)
@@ -727,6 +744,7 @@ impl Conn<Many> {
 			p.timers.set(PathTimer::MaxAckDelay, at);
 		}
 		// The peer's PATH_ABANDON, when it came first, starts the wait for its late packets now
+		self.route.abandoned += 1;
 		p.route.lifecycle = Lifecycle::Abandoned {
 			reason,
 			closing: match reason {
@@ -810,6 +828,12 @@ impl Conn<Many> {
 		let Lifecycle::Abandoned { reason, .. } = p.route.lifecycle else {
 			unreachable!("only an abandoned path is freed");
 		};
+		self.route.abandoned -= 1;
+		debug_assert_eq!(
+			usize::from(self.route.abandoned),
+			self.paths.fold(0, |held, p| held + usize::from(!p.is_open())),
+			"abandoned paths miscounted"
+		);
 		self.ack_frequency.forget_path(path);
 		if let Some(mp) = &mut self.route.multipath {
 			mp.freed_stats.add_counters(&p.stats);
@@ -1202,11 +1226,17 @@ impl Conn<Many> {
 	}
 
 	/// Whether an abandoned path's acknowledgements are due now, which the data path sends
+	#[inline]
 	pub(super) fn abandoned_acks_due(&self) -> bool {
-		self.paths.len() > 1
-			&& self.paths.fold(false, |due, p| {
-				due || (!p.is_open() && p.spaces[SpaceId::Data].pending_acks.can_send())
-			})
+		self.route.abandoned > 0 && self.abandoned_acks_due_now()
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn abandoned_acks_due_now(&self) -> bool {
+		self.paths.fold(false, |due, p| {
+			due || (!p.is_open() && p.spaces[SpaceId::Data].pending_acks.can_send())
+		})
 	}
 
 	/// Write the abandoned paths' PATH_ACKs into a data path's packet, as they send nothing more
@@ -1801,6 +1831,7 @@ impl<R: Route> Conn<R> {
 		self.paths[path].spaces[SpaceId::Data]
 			.pending_acks
 			.spread(count, due, now);
+		self.may_owe(path);
 	}
 
 	/// The newest packet path `id` sent, and the STREAM bytes it carried
@@ -1839,6 +1870,7 @@ impl<R: Route> Conn<R> {
 			ce: 1 << 40,
 		};
 		numbers.pending_acks.widest(Instant::ZERO);
+		self.may_owe(path);
 	}
 
 	/// Leave path `id`'s anti-amplification limit `budget` more bytes to send
@@ -1885,6 +1917,7 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn queue_keep_alive_probe(&mut self, id: PathId) {
 		let path = R::path(id).expect("a path the route names");
 		self.paths[path].keep_alive_probe = true;
+		self.may_owe(path);
 	}
 
 	/// When path `id`'s keep-alive timer fires, if it is set
