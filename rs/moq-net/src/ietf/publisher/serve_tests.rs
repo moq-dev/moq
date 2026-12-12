@@ -2297,11 +2297,12 @@ async fn track_status_narrowed_while_answering_is_reset() {
 			.unwrap();
 		let mark = session.log.writes.lock().unwrap().len();
 		// The request stream stops taking writes, so the answer parks on it.
-		let Ok(mut writable) = bi.write() else {
-			panic!("request stream gate closed");
-		};
-		*writable = false;
-		drop(writable);
+		{
+			let Ok(mut writable) = bi.write() else {
+				panic!("request stream gate closed");
+			};
+			*writable = false;
+		}
 		let mut answer = std::pin::pin!(publisher.clone().run_track_status_stream(
 			stream,
 			ietf::TrackStatus {
@@ -2324,11 +2325,12 @@ async fn track_status_narrowed_while_answering_is_reset() {
 			grant.expires = None;
 			grant
 		});
-		let Ok(mut writable) = bi.write() else {
-			panic!("request stream gate closed");
-		};
-		*writable = true;
-		drop(writable);
+		{
+			let Ok(mut writable) = bi.write() else {
+				panic!("request stream gate closed");
+			};
+			*writable = true;
+		}
 		let res = kio::clock::timeout(std::time::Duration::from_secs(1), answer)
 			.await
 			.unwrap_or_else(|_| panic!("{version}: still answering after the grant narrowed"));
@@ -3489,11 +3491,12 @@ async fn a_fill_ranks_as_the_group_it_fills() {
 	assert!(futures::poll!(fill.as_mut()).is_pending());
 	assert_eq!(h.log.priorities(), [252, 253], "the queue moved it up");
 
-	let Ok(mut current) = priority.write() else {
-		unreachable!("this test holds the producer")
-	};
-	*current = i8::MAX;
-	drop(current);
+	{
+		let Ok(mut current) = priority.write() else {
+			unreachable!("this test holds the producer")
+		};
+		*current = i8::MAX;
+	}
 	assert!(futures::poll!(fill.as_mut()).is_pending());
 	assert_eq!(
 		h.log.priorities(),
@@ -4392,11 +4395,12 @@ async fn a_kept_join_ends_with_its_token_while_publish_done_waits() {
 	}
 
 	// The request stream takes nothing more, so PUBLISH_DONE parks.
-	let Ok(mut writable) = bi.write() else {
-		panic!("request stream gate closed");
-	};
-	*writable = false;
-	drop(writable);
+	{
+		let Ok(mut writable) = bi.write() else {
+			panic!("request stream gate closed");
+		};
+		*writable = false;
+	}
 	let _track = track.finish().unwrap();
 	for _ in 0..50 {
 		assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
@@ -6783,11 +6787,12 @@ async fn a_joining_fetch_narrowed_while_responding_stops() {
 			"{version}: {res:?}"
 		);
 
-		let Ok(mut open) = credit.write() else {
-			panic!("credit gate closed");
-		};
-		*open = true;
-		drop(open);
+		{
+			let Ok(mut open) = credit.write() else {
+				panic!("credit gate closed");
+			};
+			*open = true;
+		}
 		let _ = futures::poll!(subscription.as_mut());
 		settle().await;
 		assert_eq!(
@@ -6945,11 +6950,12 @@ async fn a_joining_fetch_outlives_its_subscription_but_not_its_token() {
 			}
 		}
 
-		let Ok(mut open) = credit.write() else {
-			panic!("credit gate closed");
-		};
-		*open = true;
-		drop(open);
+		{
+			let Ok(mut open) = credit.write() else {
+				panic!("credit gate closed");
+			};
+			*open = true;
+		}
 		let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
 			.await
 			.unwrap_or_else(|_| panic!("{version} {end:?}: the fetch never ended"));
@@ -7112,11 +7118,12 @@ async fn revoked_while(version: Version, parked: Parked) {
 			settle().await;
 		}
 		assert!(!subscribed(), "{version}: held upstream until the peer could be told");
-		let Ok(mut writable) = bi.write() else {
-			panic!("request stream gate closed");
-		};
-		*writable = true;
-		drop(writable);
+		{
+			let Ok(mut writable) = bi.write() else {
+				panic!("request stream gate closed");
+			};
+			*writable = true;
+		}
 	}
 	let _ = kio::clock::timeout(std::time::Duration::from_secs(1), subscription.as_mut())
 		.await

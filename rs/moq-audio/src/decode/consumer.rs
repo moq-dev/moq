@@ -3769,7 +3769,7 @@ mod tests {
 	/// resampler hands back what it was holding from before the gap as its own
 	/// frame, and the audio after it is stamped from the packet that carried it
 	/// rather than rewound over samples that no longer exist.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_missing_packet_leaves_a_hole() {
 		const FRAMES: usize = 1024;
 		// Packets at sample 0 and sample 2048: the one at 1024 never arrived.
@@ -3804,7 +3804,7 @@ mod tests {
 	/// The jump is still a jump, and the resampler is holding samples from before
 	/// it. Deriving their stamp by counting back from the packet drags them forward
 	/// by the whole jump; reading it off the packet they arrived with does not.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_jump_inside_the_slack_leaves_the_held_samples_alone() {
 		// 441 frames at 44.1 kHz is 10 ms, half of the 20 ms chunk, so the first
 		// packet is held whole and the second is what completes the chunk.
@@ -3825,7 +3825,7 @@ mod tests {
 		assert_eq!(read[0].0, 0, "held samples moved with the jump: {read:?}");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_jump_after_a_full_chunk_uses_the_new_packet_timestamp() {
 		let stamps = [
 			Timestamp::from_micros(0).unwrap(),
@@ -3929,7 +3929,7 @@ mod tests {
 	///
 	/// PCM stands in for AAC, which needs an encoder this crate doesn't have: the
 	/// arithmetic that matters is the packet length and the millisecond stamps.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn millisecond_stamps_are_not_a_gap() {
 		const FRAMES: u64 = 1024;
 		const PACKETS: u64 = 32;

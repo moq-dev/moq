@@ -9,13 +9,14 @@ use rustls::{
 	self,
 	client::danger::ServerCertVerifier,
 	pki_types::{CertificateDer, PrivateKeyDer, ServerName},
-	quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+	quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version},
 };
 
 use crate::{
 	ConnectionId, Side, TransportError, TransportErrorCode,
 	crypto::{self, CryptoError, HandshakeData, HeaderKey, KeyPair, Keys},
 	endpoint::ConnectError,
+	packet::SpaceId,
 	path,
 	transport_parameters::TransportParameters,
 };
@@ -109,7 +110,7 @@ impl crypto::Session for TlsSession {
 		}
 	}
 
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
 		let Tls::Live {
 			inner,
 			got_handshake_data,
@@ -121,7 +122,13 @@ impl crypto::Session for TlsSession {
 				"TLS message after the handshake".into(),
 			));
 		};
-		inner.read_hs(buf).map_err(|e| {
+		let space = match space {
+			SpaceId::Initial => Space::Initial,
+			SpaceId::Handshake => Space::Handshake,
+			SpaceId::Data => Space::ApplicationData,
+		};
+		// rustls refuses a handshake message split across spaces, which RFC 9001 section 4.1.3 forbids.
+		inner.read_hs_in_space(buf, space).map_err(|e| {
 			if let Some(alert) = inner.alert() {
 				TransportError {
 					code: TransportErrorCode::crypto(alert.into()),
@@ -635,17 +642,26 @@ mod tests {
 		.unwrap();
 		let mut server = rustls::quic::ServerConnection::new(server, Version::V1, Vec::new()).unwrap();
 		let early_keys = client.zero_rtt_keys().is_some();
+		// Each side's flight goes in the space it wrote it in; a key change applies to the next.
+		let advance = |space, change| match change {
+			None => space,
+			Some(KeyChange::Handshake { .. }) => Space::Handshake,
+			Some(KeyChange::OneRtt { .. }) => Space::ApplicationData,
+		};
+		let (mut client_space, mut server_space) = (Space::Initial, Space::Initial);
 		loop {
 			let mut to_server = Vec::new();
-			let _ = client.write_hs(&mut to_server);
+			let change = client.write_hs(&mut to_server);
 			if !to_server.is_empty() {
-				server.read_hs(&to_server).unwrap();
+				server.read_hs_in_space(&to_server, client_space).unwrap();
 			}
+			client_space = advance(client_space, change);
 			let mut to_client = Vec::new();
-			let _ = server.write_hs(&mut to_client);
+			let change = server.write_hs(&mut to_client);
 			if !to_client.is_empty() {
-				client.read_hs(&to_client).unwrap();
+				client.read_hs_in_space(&to_client, server_space).unwrap();
 			}
+			server_space = advance(server_space, change);
 			if to_server.is_empty() && to_client.is_empty() {
 				break;
 			}
@@ -698,6 +714,51 @@ mod tests {
 			handshake(wrapped_client.inner, wrapped_server.inner),
 			(rustls::HandshakeKind::Resumed, false, false)
 		);
+	}
+
+	/// A ClientHello split across packet number spaces is refused with TLS's unexpected-message
+	/// alert, as RFC 9001 section 4.1.3 requires, while the same bytes in one space are read.
+	#[test]
+	fn handshake_message_split_across_spaces_is_refused() {
+		let identity = identity();
+		let cert = identity.cert.der().clone();
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(cert.clone()).unwrap();
+		let client = rustls::ClientConfig::builder_with_provider(moq_crypto::provider::provider())
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		let client = Arc::new(QuicClientConfig::new(Arc::new(client)));
+		let server = QuicServerConfig::inner(
+			vec![cert],
+			PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+		let server = Arc::new(QuicServerConfig::new(Arc::new(server)));
+		let params = TransportParameters::default();
+
+		let mut session =
+			crypto::ClientConfig::start_session(client, crate::Version::V1, "localhost", &params).unwrap();
+		let mut hello = Vec::new();
+		assert!(session.write_handshake(&mut hello).is_none());
+		let (first, rest) = hello.split_at(hello.len() / 2);
+
+		let start = || crypto::ServerConfig::start_session(server.clone(), crate::Version::V1, &params).unwrap();
+		let mut whole = start();
+		assert!(!whole.read_handshake(SpaceId::Initial, first).unwrap());
+		assert!(whole.read_handshake(SpaceId::Initial, rest).unwrap());
+
+		for space in [SpaceId::Handshake, SpaceId::Data] {
+			let mut split = start();
+			assert!(!split.read_handshake(SpaceId::Initial, first).unwrap());
+			let err = split.read_handshake(space, rest).unwrap_err();
+			assert_eq!(
+				err.code,
+				TransportErrorCode::crypto(rustls::AlertDescription::UnexpectedMessage.into()),
+				"{space:?}"
+			);
+		}
 	}
 
 	/// A provider without the Initial suite fails each connection instead of borrowing

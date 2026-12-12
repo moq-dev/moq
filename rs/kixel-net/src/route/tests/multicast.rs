@@ -8,13 +8,14 @@
 //! only the readers' debounce reads.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::Hash;
 
 use kio::clock::Instant;
 
 use crate::route::prefix::within;
 use crate::route::relay::{self, Claim, Msg, Next, NodeName, Port, Role};
 
-use super::bakeoff::{Failure, Row, carries, fail, shapes};
+use super::bakeoff::{Failure, Row, carries, fail, fail_only, shapes};
 use super::compare::{Arm, Chan, Faults, Held, Lab, Mesh, Net, Sent, churn, run, tally};
 use super::multi::{self, Seen, Tie};
 use super::*;
@@ -219,10 +220,10 @@ impl RelaySim {
 		for spot in &self.spots {
 			match spot {
 				Spot::Relay(router) => router.fingerprint(hasher),
-				Spot::Endpoint { id, claims, asked } => digest(hasher, &(id, claims, asked)),
+				Spot::Endpoint { id, claims, asked } => (id, claims, asked).hash(hasher),
 			}
 		}
-		digest(hasher, &(&self.restarts, &self.up, &self.queues, &self.held));
+		(&self.restarts, &self.up, &self.queues, &self.held).hash(hasher);
 	}
 
 	pub fn router(&self, node: Node) -> Option<&Router> {
@@ -778,7 +779,9 @@ fn the_router_settles_after_churn() {
 
 /// Every failure on every shape of the bake-off: it settles, every relay with a path
 /// routes to its publisher, no reader sees an end the publisher never made or a life it
-/// had seen end, and nothing waits on another node once it settles.
+/// had seen end, nothing waits on another node once it settles, and a failure that brings
+/// nothing back never shows a reader a claim start again (the gate's only check that the
+/// debounce outlasts a failure).
 #[test]
 fn the_router_carries_every_failure_on_every_shape() {
 	carries(Arm::RELAY, 9);
@@ -789,40 +792,22 @@ fn the_router_carries_every_failure_on_every_shape() {
 #[ignore = "a sweep; run nightly by just test route-sweep"]
 fn sweep_the_router_carries_every_failure_at_32_relays() {
 	carries(Arm::RELAY, 32);
-	assert_eq!(flaps(Arm::RELAY, 32), Vec::<String>::new());
-}
-
-/// Each failure on each shape at `relays` that showed a reader a claim start again, though
-/// it brings nothing back, with how many times.
-fn flaps(arm: Arm, relays: usize) -> Vec<String> {
-	let mut out = Vec::new();
-	for shape in shapes(relays, 2) {
-		for (failure, row) in fail(arm, &shape.mesh, relays > 16) {
-			let returns = matches!(failure, Failure::Heal | Failure::Restart);
-			if !returns && row.cost.sent.starts > 0 {
-				out.push(format!(
-					"{} on {}: {}",
-					failure.as_str(),
-					shape.name,
-					row.cost.sent.starts
-				));
-			}
-		}
-	}
-	out
 }
 
 /// The readers' debounce, a hop for each node a route may cross, outlasts the hunting a
-/// failure causes: a failure that brings nothing back never shows a reader a claim start
-/// again, only unavailable for a while. Without it a reader lets go and takes the claim
-/// back on most failures, and on every relay when a publisher moves.
+/// failure causes: [`carries`] checks a failure that brings nothing back never shows a
+/// reader a claim start again, only unavailable for a while. Without it a reader lets go
+/// and takes the claim back on most failures, and on every relay when a publisher moves.
 #[test]
 fn the_debounce_outlasts_a_failure() {
-	assert_eq!(flaps(Arm::RELAY, 9), Vec::<String>::new());
-	let undebounced = flaps(Arm::Relay(Duration::ZERO), 9);
+	let undebounced = Arm::Relay(Duration::ZERO);
+	let restarted = shapes(9, 2).iter().any(|shape| {
+		(fail_only(undebounced, &shape.mesh, false, Some(&[Failure::Move])).iter())
+			.any(|(_, row)| row.cost.sent.starts > 0)
+	});
 	assert!(
-		undebounced.iter().any(|flap| flap.starts_with(Failure::Move.as_str())),
-		"{undebounced:?}"
+		restarted,
+		"without a debounce, no move showed a reader a claim start again"
 	);
 }
 

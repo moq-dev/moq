@@ -28,7 +28,7 @@ use crate::{
 	frame::{self, Frame},
 	packet::{FixedLengthConnectionIdParser, PartialDecode},
 	recv,
-	sim::Rules,
+	sim::{Clock, Rules},
 	transport,
 };
 
@@ -361,6 +361,8 @@ struct Pair {
 	sent: HashMap<(Side, StreamId), Sent>,
 	/// What crosses between the sides.
 	wire: Wire,
+	/// The ambient clock while either side runs, so the tokens they stamp replay.
+	clock: Clock,
 }
 
 /// Everything that watches the datagrams either side sends.
@@ -406,8 +408,10 @@ impl Pair {
 	}
 
 	fn with_variant(variant: Variant) -> Self {
+		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
 		let mut pair = Self {
-			now: Instant::ZERO.saturating_add(Duration::from_secs(1)),
+			now,
+			clock: Clock::new(now),
 			client: Peer::new(Side::Client, 4433, variant),
 			server: Peer::new(Side::Server, 4434, variant),
 			sent: HashMap::new(),
@@ -505,6 +509,7 @@ impl Pair {
 	/// Hand up to `count` queued datagrams to `side`'s endpoint.
 	fn deliver(&mut self, side: Side, count: usize) {
 		let now = self.now;
+		let _clock = self.clock.enter(now);
 		let (peer, other, wire) = self.split(side);
 		let mut buf = Vec::new();
 		for _ in 0..count {
@@ -566,6 +571,7 @@ impl Pair {
 	/// whatever it transmits, and consume what it reports.
 	fn poll(&mut self, side: Side) {
 		let now = self.now;
+		let _clock = self.clock.enter(now);
 		let (peer, other, wire) = self.split(side);
 		let from = peer.addr;
 		let Some((ch, conn)) = &mut peer.conn else {

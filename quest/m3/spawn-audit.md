@@ -37,8 +37,10 @@ server, client), moq-relay (web, shutdown, uring), moq-mux's container
 consumer, moq-hls's server (its path follower and each
 broadcaster's driver), moq-rtmp, moq-rtsp, moq-srt, moq-webrtc, moq-transcode,
 moq-video's encode producer, moq-cli's play path, moq-bench, and qmux's
-transport. Recount with `rg 'tokio::spawn|spawn_local|task::spawn'` outside
-tests, benches, and binaries before starting.
+transport. `sh/rs/spawn.allow` lists the remaining ones per file, and
+`sh/rs/spawn.py` (`just rs check`) fails until each converted spawn lowers its
+count there. It matches only `tokio::`/`task::` spawn calls, so also recount
+runtime-handle spawns (`handle.spawn(..)`) before starting.
 
 Convert where an owner already polls the work; report the rest. Split per
 crate group if the PR gets large, keeping one problem per PR.

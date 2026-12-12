@@ -341,6 +341,7 @@ impl super::WeakEntry for Weak {
 /// Clones share the track. The track ends on [`Self::finish`], or the last producer dropping,
 /// which consumers see as [`Error::Dropped`], or [`StreamError::Unroutable`](crate::StreamError::Unroutable) once its broadcast
 /// closed.
+#[must_use = "dropping the last unfinished datagram producer ends its readers with `Dropped`; call `finish()` when done"]
 pub struct Producer {
 	name: Arc<str>,
 	info: Info,

@@ -147,7 +147,27 @@ pub struct Https {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
+
+	/// Consult this resolver first on every handshake; when it returns `None`, the
+	/// certificates from `cert` and `key` answer by SNI as usual.
+	///
+	/// The HTTPS counterpart of [`moq_tokio::tls::Listen::resolver`], with the same
+	/// semantics: a resolver alone is enough to serve, client authentication still
+	/// follows `root`, and fingerprints cover only the certificate files. Not
+	/// settable from the CLI or a config file.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 }
+
+// The released `Https` and `Config` were unwind safe. A resolver is not
+// necessarily `RefUnwindSafe`, but these are plain settings: nothing here reads
+// the resolver, rustls only calls it through a TLS config built later, so a
+// panic caught around them cannot leave them half-updated.
+impl std::panic::UnwindSafe for Https {}
+impl std::panic::RefUnwindSafe for Https {}
+impl std::panic::UnwindSafe for Config {}
+impl std::panic::RefUnwindSafe for Config {}
 
 /// Shared state passed to all web handler routes. An internal detail: callers
 /// build a [`Web`] from its parts via [`Builder`] rather than constructing this.
@@ -196,7 +216,8 @@ pub struct Builder {
 impl Builder {
 	/// Start from the web server's parts. `certificates` is the relay's TLS
 	/// certificate handle (e.g. `server.certificates()`), whose fingerprints are
-	/// served at `/certificate.sha256`.
+	/// served at `/certificate.sha256`. Certificates a resolver serves are not
+	/// covered.
 	pub fn new(
 		auth: auth::Auth,
 		cluster: cluster::Cluster,
@@ -334,13 +355,13 @@ impl Web {
 				("--web-https-cert", !https.cert.is_empty()),
 				("--web-https-key", !https.key.is_empty()),
 				("--web-https-root", !https.root.is_empty()),
+				("web::Https::resolver", https.resolver.is_some()),
 			] {
 				anyhow::ensure!(!set, "{flag} requires --web-https-listen");
 			}
 		}
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			let (serve, tls) =
-				build_https_config(&self.config.https.cert, &self.config.https.key, &self.config.https.root)?;
+			let (serve, tls) = build_https_config(&self.config.https)?;
 			self.https_tls = Some((RustlsConfig::from_config(tls), serve));
 		}
 		if let Some(listen) = self.config.http.listen
@@ -602,25 +623,23 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 /// The policy reloads the certificate, key, and root files in place, so the config
 /// serves each rotation without a rebuild. TLS version is left at the rustls default
 /// (1.2 + 1.3) so older clients can still hit the HTTPS API; the QUIC server
-/// separately forces 1.3.
-fn build_https_config(
-	cert: &[PathBuf],
-	key: &[PathBuf],
-	root: &[PathBuf],
-) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
+/// separately forces 1.3. A [`resolver`](Https::resolver), when set, answers each
+/// handshake before the files do.
+fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
 	anyhow::ensure!(
-		!cert.is_empty(),
+		!https.cert.is_empty() || https.resolver.is_some(),
 		"web.https.cert must include at least one certificate when web.https.listen is configured"
 	);
 	anyhow::ensure!(
-		cert.len() == key.len(),
+		https.cert.len() == https.key.len(),
 		"web.https.cert and web.https.key must have the same number of entries"
 	);
 
 	let mut tls = moq_tokio::tls::Listen::default();
-	tls.cert = cert.to_vec();
-	tls.key = key.to_vec();
-	tls.root = root.to_vec();
+	tls.cert = https.cert.clone();
+	tls.key = https.key.clone();
+	tls.root = https.root.clone();
+	tls.resolver = https.resolver.clone();
 
 	let serve = tls.load().context("failed to load https TLS")?;
 	let config = serve
@@ -1948,9 +1967,86 @@ mod tests {
 			(vec![cert], vec![key], vec![]),
 			(vec![cert_a, cert_b], vec![key_a, key_b], vec![]),
 		] {
-			let (_, config) = build_https_config(&certs, &keys, &roots).expect("build_https_config");
+			let https = Https {
+				cert: certs,
+				key: keys,
+				root: roots,
+				..Default::default()
+			};
+			let (_, config) = build_https_config(&https).expect("build_https_config");
 			assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
 		}
+	}
+
+	/// A resolver next to certificate files answers the names it manages, and the
+	/// files answer the rest; a resolver alone serves too.
+	#[tokio::test]
+	async fn https_resolver_serves_next_to_files() {
+		use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+		/// Serves its certificate to the one name it manages.
+		#[derive(Debug)]
+		struct Managed(Arc<rustls::sign::CertifiedKey>);
+		impl rustls::server::ResolvesServerCert for Managed {
+			fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				(hello.server_name() == Some("moq.pro")).then(|| self.0.clone())
+			}
+		}
+
+		let dir = TempDir::new().unwrap();
+		let (file_ca, cert, key) = make_certs(&dir);
+		let (managed_ca, managed_cert, managed_key) = make_named_certs(&dir, "pro", "moq.pro");
+		let leaf = |path: &PathBuf| CertificateDer::pem_file_iter(path).unwrap().next().unwrap().unwrap();
+		let chain = CertificateDer::pem_file_iter(&managed_cert)
+			.unwrap()
+			.collect::<Result<Vec<_>, _>>()
+			.unwrap();
+		let managed_key = PrivateKeyDer::from_pem_file(&managed_key).unwrap();
+		let managed = rustls::sign::CertifiedKey::from_der(chain, managed_key, &moq_tokio::crypto::provider()).unwrap();
+		let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(Managed(Arc::new(managed)));
+
+		let mut roots = rustls::RootCertStore::empty();
+		for ca in [&file_ca, &managed_ca] {
+			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
+				roots.add(cert.unwrap()).unwrap();
+			}
+		}
+		let client = rustls::ClientConfig::builder()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+		let served = async |config: Arc<rustls::ServerConfig>, name: &'static str| {
+			let (client, server) = tokio::io::duplex(16 * 1024);
+			let acceptor = tokio_rustls::TlsAcceptor::from(config);
+			let (client, server) = tokio::join!(
+				connector.connect(name.try_into().unwrap(), client),
+				acceptor.accept(server)
+			);
+			server.unwrap();
+			client.unwrap().get_ref().1.peer_certificates().unwrap()[0].clone()
+		};
+
+		let both = Https {
+			cert: vec![cert.clone()],
+			key: vec![key],
+			resolver: Some(resolver.clone()),
+			..Default::default()
+		};
+		let (serve, config) = build_https_config(&both).unwrap();
+		assert_eq!(
+			serve.certificates().fingerprints().len(),
+			1,
+			"only the file has a fingerprint"
+		);
+		assert_eq!(served(config.clone(), "moq.pro").await, leaf(&managed_cert));
+		assert_eq!(served(config, "localhost").await, leaf(&cert));
+
+		let alone = Https {
+			resolver: Some(resolver),
+			..Default::default()
+		};
+		let (serve, config) = build_https_config(&alone).unwrap();
+		assert!(serve.certificates().fingerprints().is_empty());
+		assert_eq!(served(config, "moq.pro").await, leaf(&managed_cert));
 	}
 
 	/// A missing or empty root file, no cert pair, or unpaired lists are hard errors,
@@ -1968,8 +2064,16 @@ mod tests {
 			("no cert pair", vec![], vec![], vec![]),
 			("unpaired", vec![cert], vec![], vec![]),
 		] {
-			assert!(build_https_config(&certs, &keys, &roots).is_err(), "{name}");
+			let https = Https {
+				cert: certs,
+				key: keys,
+				root: roots,
+				..Default::default()
+			};
+			assert!(build_https_config(&https).is_err(), "{name}");
 		}
+		let error = build_https_config(&Https::default()).unwrap_err().to_string();
+		assert!(error.contains("web.https.cert must include"), "{error}");
 	}
 
 	/// With no WebSocket route to read them, the capture is skipped.
@@ -2118,6 +2222,7 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn server_name_is_the_sni_never_the_host() {
+		kio::clock::host_time();
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -2533,11 +2638,23 @@ mod tests {
 	/// not ignored.
 	#[tokio::test]
 	async fn https_settings_require_the_https_listener() {
+		/// Resolves no certificate: only whether one is set matters here.
+		#[derive(Debug)]
+		struct NoCertificate;
+		impl rustls::server::ResolvesServerCert for NoCertificate {
+			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				None
+			}
+		}
+
 		type Set = fn(&mut Https);
-		let cases: [(&str, Set); 3] = [
+		let cases: [(&str, Set); 4] = [
 			("--web-https-cert", |https| https.cert = vec!["cert.pem".into()]),
 			("--web-https-key", |https| https.key = vec!["key.pem".into()]),
 			("--web-https-root", |https| https.root = vec!["ca.pem".into()]),
+			("web::Https::resolver", |https| {
+				https.resolver = Some(Arc::new(NoCertificate))
+			}),
 		];
 		let dir = TempDir::new().unwrap();
 		let (_, cert, _) = make_certs(&dir);
@@ -3124,7 +3241,12 @@ mod tests {
 			use rustls::pki_types::{CertificateDer, pem::PemObject};
 			let dir = TempDir::new().unwrap();
 			let (ca, cert, key) = make_certs(&dir);
-			let (serve, tls) = build_https_config(&[cert], &[key], &[]).unwrap();
+			let https = Https {
+				cert: vec![cert],
+				key: vec![key],
+				..Default::default()
+			};
+			let (serve, tls) = build_https_config(&https).unwrap();
 			let mut roots = rustls::RootCertStore::empty();
 			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
 				roots.add(cert.unwrap()).unwrap();

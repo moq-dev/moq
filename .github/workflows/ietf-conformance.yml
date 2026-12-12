@@ -9,7 +9,9 @@ on:
 jobs:
   moxygen:
     runs-on: ubuntu-24.04
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,9 +23,6 @@ jobs:
           filter: blob:none
       - uses: ./.github/actions/nix
       - uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - name: Pinned Moxygen through the relay under the conformance profile
         run: nix develop --command just test ietf-conformance
         env:

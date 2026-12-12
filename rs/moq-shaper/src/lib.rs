@@ -414,6 +414,9 @@ impl From<Config> for Setup {
 pub struct Counters {
 	/// Datagrams received.
 	pub packets: u64,
+	/// Bytes of the datagrams received: UDP payload, so every transport header above UDP.
+	/// Left out of the text line, which `test/audio-quality` parses.
+	pub bytes: u64,
 	/// Datagrams dropped by `loss`.
 	pub lost: u64,
 	/// Datagrams dropped because the rate limit's queue was full.
@@ -682,6 +685,7 @@ const DOWN: usize = 1;
 #[derive(Default)]
 struct Tally {
 	packets: AtomicU64,
+	bytes: AtomicU64,
 	lost: AtomicU64,
 	overflowed: AtomicU64,
 	throttled: AtomicU64,
@@ -706,6 +710,7 @@ impl Tally {
 	fn snapshot(&self) -> Counters {
 		Counters {
 			packets: self.packets.load(Ordering::Relaxed),
+			bytes: self.bytes.load(Ordering::Relaxed),
 			lost: self.lost.load(Ordering::Relaxed),
 			overflowed: self.overflowed.load(Ordering::Relaxed),
 			throttled: self.throttled.load(Ordering::Relaxed),
@@ -805,6 +810,7 @@ async fn run(
 			}
 		};
 		let datagram = buf[..size].to_vec();
+		tally[UP].bytes.fetch_add(size as u64, Ordering::Relaxed);
 		let mut up = flow.up.lock().expect("link poisoned");
 		up.push(now, datagram, &flow.upstream, to, &tally[UP]);
 	}
@@ -879,6 +885,7 @@ async fn reply(
 			continue;
 		}
 		let datagram = buf[..size].to_vec();
+		tally[DOWN].bytes.fetch_add(size as u64, Ordering::Relaxed);
 		let mut down = link.lock().expect("link poisoned");
 		down.push(Instant::now(), datagram, &listen, client, &tally[DOWN]);
 	}

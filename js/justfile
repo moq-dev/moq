@@ -17,9 +17,9 @@ install mode:
 # `build` runs here rather than as its own gate: the per-package `check` script
 # is `bun check --no-script`, which never runs declaration emit, so the errors that only
 # surface when emitting a `.d.ts` (TS4023 and friends) pass `check` and then
-# break an npm publish. It costs about 20s for every package.
+# break an npm publish.
 #
-# `common/deps.ts` runs first and cheaply: bundlers resolve an undeclared
+# `common/deps.ts` runs alongside the rest: bundlers resolve an undeclared
 # workspace import through hoisting, so nothing else in `check` notices one.
 # doc/ is in scope, so the binding pages' stats fields are checked here too.
 #

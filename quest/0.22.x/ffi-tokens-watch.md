@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-ffi` (`MoqTokens`) and every binding wrapper (Python, Go, Swift, Kotlin, Dart, C, C++) expose per-token verdicts (`watch` / `TokenStatus { verdict, grant }`) mirroring Rust (`moq_net::auth::Tokens::watch`) and JS (`Connection.watch`) from [moq-dev/moq#10353](https://github.com/moq-dev/moq/pull/10353).
+`moq-ffi` (`MoqTokens`) and every retained binding wrapper (Python, Go, Swift, Kotlin, C, C++) expose per-token verdicts (`watch` / `TokenStatus { verdict, grant }`) mirroring Rust (`moq_net::auth::Tokens::watch`) and JS (`Connection.watch`) from [moq-dev/moq#10353](https://github.com/moq-dev/moq/pull/10353).
 
 Non-goals: changing Rust or JS token verdict semantics.
 
@@ -14,10 +14,10 @@ Today `rs/moq-ffi/src/session.rs:730-759` exposes `MoqTokens::set` and `answered
 
 Steps:
 - Add `MoqTokens::watch` and `MoqTokenStatus { verdict, grant }` (or matching UniFFI handle/record) in `rs/moq-ffi/src/`.
-- Update every binding wrapper and generated layer together: Python (`py/moq-ffi` + `py/moq-rs`), Go (`go/wrapper.Tokens` + generated bindings), Swift, Kotlin, Dart, C, and C++ (plus `rs/libmoq` if still active).
+- Update every retained binding wrapper and generated layer together: Python (`py/moq-ffi` + `py/moq-rs`), Go (`go/wrapper.Tokens` + generated bindings), Swift, Kotlin, C, and C++ (plus `rs/libmoq` if still active).
 - Add tests covering refusal and revocation identification across bindings, and run `just test interop --all`.
 
-Public API: additive across `moq-ffi` and all 7 binding wrappers. Wire: none.
+Public API: additive across `moq-ffi` and all retained binding wrappers. Wire: none.
 
 ## Closes
 

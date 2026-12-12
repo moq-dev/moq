@@ -165,6 +165,13 @@ impl Refresh {
 		if !this.valid(&initial.grant) {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		}
+		// A gateway's transport took the caps the lease was built with, so a grant that
+		// changed them since reaches it here rather than with the window.
+		if let Some(pacer @ Pacer::Gateway(_)) = &this.pacer
+			&& caps != lease.caps
+		{
+			pacer.pace(caps);
+		}
 		this.insert(initial);
 		this.authorize();
 		Ok(this)
@@ -911,6 +918,26 @@ mod tests {
 			admissions.next().await.unwrap().grant(initial);
 		});
 		(lease.unwrap(), admissions)
+	}
+
+	/// A gateway lease whose grant changed its caps after the lease applied them, while
+	/// the session's SETUP was pending, holds the transport to the new caps from the start.
+	#[tokio::test(start_paused = true)]
+	async fn a_gateway_cap_changed_before_setup_reaches_its_transport() {
+		use moq_net::bandwidth::{Cap, Limit, Rate};
+		let mut publish = Limit::default();
+		let limits = super::super::Limits {
+			publish: Some(publish.clone()),
+			..Default::default()
+		};
+		let (producer, consumer) = lease::Producer::new(capped("a", Some(8_000), None));
+		let lease = super::super::Lease::gateway("/room", consumer, limits).unwrap();
+		assert_eq!(publish.get(), Some(Cap::new(Rate::from_bps(8_000))));
+
+		producer.update(capped("a", Some(4_000), None));
+		let (_client, _session, lease) = connect(lease).await;
+		assert_eq!(publish.get(), Some(Cap::new(Rate::from_bps(4_000))));
+		assert_eq!(lease.caps(), Caps::of(&capped("a", Some(4_000), None)));
 	}
 
 	/// In-band tokens join the caps: the highest holds, an uncapped grant lifts it, and a

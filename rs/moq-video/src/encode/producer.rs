@@ -596,7 +596,8 @@ impl Producer {
 			return;
 		}
 		tracing::info!(track = %demand.name(), "video moved to a new track");
-		self.reservation = Arc::new(self.allocator.reserve(&demand, *self.ceiling.read()));
+		let ceiling = *self.ceiling.read();
+		self.reservation = Arc::new(self.allocator.reserve(&demand, ceiling));
 		self.demand = demand;
 		if let Some(grant) = self.grant.as_mut() {
 			let mut moved = rate::Grant::new(self.reservation.consume(), grant.policy().clone());
@@ -633,7 +634,9 @@ impl Producer {
 		// Each target is one the grant would not hand out again without a new grant, a deadline,
 		// or a failure, all of which leave it pending until the next write.
 		loop {
-			let policy = policy(*self.ceiling.read(), self.lower.as_ref());
+			// Copied out first, so this rung's lock is released before the lower rung's is taken.
+			let ceiling = *self.ceiling.read();
+			let policy = policy(ceiling, self.lower.as_ref());
 			let Some(grant) = self.grant.as_mut() else { return };
 			grant.set_policy(policy);
 			let target = match grant.poll_next(&noop) {

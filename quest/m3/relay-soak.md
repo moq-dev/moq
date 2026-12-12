@@ -11,7 +11,7 @@ names which one grew and attaches its samples.
 ## Plan
 
 Decided 2026-11-13 (maintainer, /quest-plan on what testing to add): nothing runs a relay for long. The
-[simulated soak](/quest/m3/cluster-fault-schedules.md) catches a table that
+[simulated soak](/quest/0.22.x/cluster-fault-schedules.md) catches a table that
 never shrinks; this catches what it cannot see: the allocator, descriptors,
 real sockets, and io_uring.
 

@@ -1610,7 +1610,7 @@ mod tests {
 	/// keeps serving the next caller.
 	#[tokio::test]
 	async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
-		use kodecs_srt::caller::{Connect, ConnectionResult};
+		use kodecs_srt::caller::{ConclusionStep, Connect, InductionStep};
 		use kodecs_srt::packet::Packet;
 		use kodecs_srt::settings::ConnInitSettings;
 
@@ -1639,14 +1639,13 @@ mod tests {
 		for (extension, body, expected) in cases {
 			let settings = ConnInitSettings::try_from(options(LATENCY)).unwrap();
 			let stream_id = "#!::r=feature,m=publish".parse().unwrap();
-			let mut connect = Connect::new(addr, socket.local_addr().unwrap().ip(), settings, Some(stream_id));
-			let ConnectionResult::SendPacket((induction, _)) = connect.handle_tick() else {
-				panic!("the caller sent no induction");
-			};
+			let connect = Connect::new(addr, socket.local_addr().unwrap().ip(), settings, Some(stream_id));
+			let (connect, (induction, _)) = connect.start();
 			let mut datagram = Vec::new();
 			induction.serialize(&mut datagram);
 			let answer = exchange(&socket, addr, &datagram).await;
-			let ConnectionResult::SendPacket((conclusion, _)) = connect.handle_packet(Ok((answer, addr)), now) else {
+			let InductionStep::Concluding(connect, (conclusion, _)) = connect.handle_packet(Ok((answer, addr)), now)
+			else {
 				panic!("the caller sent no conclusion");
 			};
 			datagram.clear();
@@ -1656,7 +1655,7 @@ mod tests {
 			datagram.extend_from_slice(body);
 			let answer = exchange(&socket, addr, &datagram).await;
 			match connect.handle_packet(Ok((answer, addr)), now) {
-				ConnectionResult::Reject(_, ConnectionReject::Rejected(reason)) => {
+				ConclusionStep::Rejected(ConnectionReject::Rejected(reason)) => {
 					assert_eq!(reason, RejectReason::Core(expected), "extension {extension}")
 				}
 				other => panic!("extension {extension} was not refused: {other:?}"),

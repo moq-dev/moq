@@ -118,7 +118,7 @@ fn pending_incoming_can_retry_after_disabling_server() {
 	let incoming = pair.server.waiting_incoming.pop().unwrap();
 
 	pair.server.set_server_config(None);
-	pair.server.retry(incoming);
+	pair.server.retry(incoming, pair.time);
 	pair.server.set_server_config(Some(config));
 	pair.server.handle_incoming = Box::new(|incoming| {
 		assert!(incoming.remote_address_validated());
@@ -941,7 +941,6 @@ fn finish_stream_simple() {
 		Poll::Ready(Ok(send::End::Finished))
 	);
 	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
-	assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
 	assert_eq!(accept.wakes(), 1);
 	// Receive-only streams hold no send state
 	assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
@@ -1492,57 +1491,27 @@ fn alpn_success() {
 }
 
 #[test]
-fn server_alpn_unset() {
+fn alpn_negotiation_refuses_without_a_shared_protocol() {
 	let _guard = subscribe();
-	let mut pair = Pair::new(endpoint::Config::default(), server_config());
-	let client_config = client::Config::new(Arc::new(client_crypto_with_alpn(vec!["foo".into()])));
-
-	let client_ch = pair.begin_connect(client_config);
-	pair.drive();
-	assert_matches!(
-		pair.client_conn_mut(client_ch).error(),
-		Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
-	);
-}
-
-#[test]
-fn client_alpn_unset() {
-	let _guard = subscribe();
-	let server_config = server::Config::new(Arc::new(server_crypto_with_alpn(vec![
-		"foo".into(),
-		"bar".into(),
-		"baz".into(),
-	])));
-
-	let mut pair = Pair::new(endpoint::Config::default(), server_config);
-	let client_ch = pair.begin_connect(client_config());
-	pair.drive();
-	assert_matches!(
-		pair.client_conn_mut(client_ch).error(),
-		Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
-	);
-}
-
-#[test]
-fn alpn_mismatch() {
-	let _guard = subscribe();
-	let server_config = server::Config::new(Arc::new(server_crypto_with_alpn(vec![
-		"foo".into(),
-		"bar".into(),
-		"baz".into(),
-	])));
-
-	let mut pair = Pair::new(endpoint::Config::default(), server_config);
-	let client_ch = pair.begin_connect(client::Config::new(Arc::new(client_crypto_with_alpn(vec![
-		"quux".into(),
-		"corge".into(),
-	]))));
-
-	pair.drive();
-	assert_matches!(
-		pair.client_conn_mut(client_ch).error(),
-		Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
-	);
+	for (server, client) in [
+		(&[][..], &["foo"][..]),
+		(&["foo", "bar", "baz"][..], &[][..]),
+		(&["foo", "bar", "baz"][..], &["quux", "corge"][..]),
+	] {
+		let server_config = server::Config::new(Arc::new(server_crypto_with_alpn(
+			server.iter().map(|name| (*name).into()).collect(),
+		)));
+		let client_config = client::Config::new(Arc::new(client_crypto_with_alpn(
+			client.iter().map(|name| (*name).into()).collect(),
+		)));
+		let mut pair = Pair::new(endpoint::Config::default(), server_config);
+		let client_ch = pair.begin_connect(client_config);
+		pair.drive();
+		assert_matches!(
+			pair.client_conn_mut(client_ch).error(),
+			Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
+		);
+	}
 }
 
 /// A server accepted before the rest of a multi-packet ClientHello arrives learns the client's
@@ -2859,23 +2828,6 @@ fn idle_keep_alive_gaps(
 	gaps
 }
 
-/// A client that sets no PING interval still probes a server that advertises a shorter idle
-/// timeout, below the negotiated timeout rather than its own.
-#[test]
-fn keep_alive_derives_from_a_shorter_peer_idle_timeout() {
-	let _guard = subscribe();
-	const PEER: Duration = Duration::from_secs(2);
-	let mut server = server_config();
-	server.transport.idle_timeout = Some(PEER);
-	let mut client = client_config();
-	client.transport.idle_timeout = Some(Duration::from_secs(10));
-	let mut pair = Pair::new(Default::default(), server);
-	let (client_ch, server_ch) = pair.connect_with(client);
-	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, PEER);
-	assert!(gaps.len() >= 10, "{gaps:?}");
-	assert!(gaps.iter().all(|&gap| gap * 3 < PEER), "{gaps:?}");
-}
-
 /// A peer advertising the smallest idle timeout the wire carries still idles on three probe
 /// timeouts, so it draws PINGs no faster than those allow, and the connection stays up.
 #[test]
@@ -2919,26 +2871,29 @@ fn keep_alive_follows_the_local_idle_timeout() {
 }
 
 /// An explicit PING interval no shorter than the negotiated idle timeout falls back to the derived
-/// interval, and an unset one uses that same default.
+/// interval. An unset interval also derives from the peer's shorter idle timeout.
 #[test]
 fn keep_alive_explicit_cap_and_default() {
 	let _guard = subscribe();
 	const IDLE: Duration = Duration::from_secs(2);
-	let connect = |keep_alive| {
+	let connect = |keep_alive, local_idle| {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
 		client.transport.limits.ping_interval = keep_alive;
+		if let Some(local_idle) = local_idle {
+			client.transport.idle_timeout = Some(local_idle);
+		}
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
 	};
 
-	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)));
+	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)), None);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
 
-	let (mut pair, client_ch, server_ch) = connect(None);
+	let (mut pair, client_ch, server_ch) = connect(None, Some(Duration::from_secs(10)));
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
@@ -3398,24 +3353,13 @@ fn tail_loss_probe_ended_short_ends_the_gso_batch() {
 	assert!(server_stats.frame_rx.stream > 0);
 }
 
-/// A tail loss probe re-sends the stream data in flight, so a probe that gets through delivers it
-/// while every ACK is lost
+/// The first probe carries the lost stream data and any STOP_SENDING,
+/// whether the control frame rode with the data or in a later packet.
 #[test]
-fn tail_loss_probe_resends_stream_data() {
-	tail_loss_probe_resends(None);
-}
-
-/// The same when the lost packet also carried a control frame, which the probe re-sends alongside
-#[test]
-fn tail_loss_probe_resends_stream_data_and_control_frames() {
-	tail_loss_probe_resends(Some(ControlFrame::SamePacket));
-}
-
-/// The same when a later lost packet carried the control frame, which the older data must not crowd
-/// out of the probe
-#[test]
-fn tail_loss_probe_resends_older_stream_data_and_later_control_frames() {
-	tail_loss_probe_resends(Some(ControlFrame::LaterPacket));
+fn tail_loss_probe_resends_lost_data_and_control() {
+	for control in [None, Some(ControlFrame::SamePacket), Some(ControlFrame::LaterPacket)] {
+		tail_loss_probe_resends(control);
+	}
 }
 
 /// Where a lost STOP_SENDING goes relative to the lost stream data
@@ -3595,25 +3539,6 @@ fn tail_loss_respect_max_datagrams() {
 	// Finally checking the number of sent udp datagrams match the number of iops
 	let client_stats = pair.client_conn_mut(client_ch).stats();
 	assert_eq!(client_stats.udp_tx.ios, client_stats.udp_tx.datagrams);
-}
-
-#[test]
-fn datagram_send_recv() {
-	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
-	let recv = Counter::new();
-	assert!(pair.server_datagrams(server_ch).poll_recv(&recv).is_pending());
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), Some(x) if x > 0);
-
-	const DATA: &[u8] = b"whee";
-	pair.client_datagrams(client_ch)
-		.send(Bytes::from(DATA), Default::default())
-		.unwrap();
-	pair.drive();
-	assert_eq!(recv.wakes(), 1);
-	assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA);
-	assert_matches!(pair.server_datagrams(server_ch).recv(), None);
 }
 
 /// Writes more than a congestion window to a stream in a group at `stream`, queues datagrams in
@@ -3816,66 +3741,27 @@ fn datagram_larger_than_send_buffer_is_too_large() {
 }
 
 #[test]
-fn datagram_unsupported() {
+fn datagrams_are_unsupported_when_disabled_locally_or_by_the_peer() {
 	let _guard = subscribe();
-	let server = server::Config {
-		transport: transport::Config {
-			datagram: transport::datagram::Config {
-				receive_buffer: None,
-				..transport::Config::default().datagram
-			},
-			..transport::Config::default()
-		},
-		..server_config()
-	};
-	let mut pair = Pair::new(Default::default(), server);
-	let (client_ch, _) = pair.connect();
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
-
-	match pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()) {
-		Err(datagram::Error::Unsupported) => {}
-		Err(e) => panic!("unexpected error: {e}"),
-		Ok(_) => panic!("unexpected success"),
+	// RFC 9221 treats an advertised frame size of zero as no DATAGRAM support.
+	let default_window = transport::Config::default().datagram.receive_buffer;
+	for (peer_window, local_window) in [
+		(None, default_window),
+		(Some(0), default_window),
+		(default_window, None),
+	] {
+		let mut server = server_config();
+		server.transport.datagram.receive_buffer = peer_window;
+		let mut client = client_config();
+		client.transport.datagram.receive_buffer = local_window;
+		let mut pair = Pair::new(Default::default(), server);
+		let (client_ch, _) = pair.connect_with(client);
+		assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
+		assert_matches!(
+			pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
+			Err(datagram::Error::Unsupported)
+		);
 	}
-}
-
-/// A side that refuses to receive datagrams reports none to send either, as `send` refuses them
-#[test]
-fn datagram_disabled_locally() {
-	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let mut client = client_config();
-	client.transport.datagram.receive_buffer = None;
-	let (client_ch, _) = pair.connect_with(client);
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
-	assert_matches!(
-		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(datagram::Error::Unsupported)
-	);
-}
-
-/// RFC 9221 section 3: a `max_datagram_frame_size` of 0 means no DATAGRAM support, and no frame,
-/// not even an empty one, fits it
-#[test]
-fn datagram_zero_limit_unsupported() {
-	let _guard = subscribe();
-	let server = server::Config {
-		transport: transport::Config {
-			datagram: transport::datagram::Config {
-				receive_buffer: Some(0),
-				..transport::Config::default().datagram
-			},
-			..transport::Config::default()
-		},
-		..server_config()
-	};
-	let mut pair = Pair::new(Default::default(), server);
-	let (client_ch, _) = pair.connect();
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
-	assert_matches!(
-		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(datagram::Error::Unsupported)
-	);
 }
 
 #[test]

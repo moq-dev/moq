@@ -21,5 +21,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [OBS audio-candidate tests](/quest/m3/obs-audio-candidate-timeouts.md) - sibling `moq-source-test.cpp` audio timeouts from `#10588`
+- [OBS audio-candidate tests](/quest/0.22.0/obs-audio-candidate-timeouts.md) - sibling `moq-source-test.cpp` audio timeouts from `#10588`
 - [Audio decoder resume trim](/quest/m4/audio-decoder-resume-trim.md) - planned move of OBS resume trim into `moq-audio`

@@ -18,10 +18,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10012](https://github.com/moq-dev/moq/pull/10012) (`quest/m3/jitter-lag-step.md`) merges to `main`. Check with `gh pr view 10012 -R moq-dev/moq --json state` (`MERGED`).
-
 ## Closes
 
 - [#11116](https://github.com/moq-dev/moq/issues/11116)

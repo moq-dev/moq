@@ -155,6 +155,8 @@ winit = { version = "0.30.13", optional = true }
 sd-notify = { workspace = true }
 
 [dev-dependencies]
+# Runs the test binary as `moq` when a process test spawns it (`src/integration`).
+ctor = "1.0.14"
 # `test_relay` stands up a real relay for the `fetch` and `announced` tests to read through.
 moq-relay = { path = "../moq-relay", default-features = false, features = ["test-support"] }
 # The scripted RTSP server `import rtsp` pulls from.

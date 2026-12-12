@@ -12,3 +12,10 @@ disallowed-methods = [
     { path = "tokio::time::timeout", reason = "use the ambient clock: kio::clock::timeout()" },
     { path = "tokio::time::interval", reason = "use the ambient clock: kio::clock::interval()" },
 ]
+
+# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s and a channel's.
+await-holding-invalid-types = [
+    { path = "kio::LockGuard", reason = "release kio's lock before awaiting" },
+    { path = "kio::Ref", reason = "release the channel's lock before awaiting" },
+    { path = "kio::Mut", reason = "release the channel's lock before awaiting" },
+]

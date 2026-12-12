@@ -24,11 +24,9 @@ pub struct Producer<T> {
 }
 
 impl<T: Default> Default for Producer<T> {
+	#[cfg_attr(debug_assertions, track_caller)]
 	fn default() -> Self {
-		Self {
-			state: Arc::default(),
-			counts: Arc::new(Counts::default()),
-		}
+		Self::new(T::default())
 	}
 }
 
@@ -50,6 +48,7 @@ impl<T> Producer<T> {
 	pub const HEAP: usize = crate::arc_heap::<Channel<T>>() + crate::arc_heap::<Counts>();
 
 	/// Create a new producer with the given initial value.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
 		Self {
 			state: Arc::new(Channel::new(value)),

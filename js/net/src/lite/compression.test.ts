@@ -98,13 +98,17 @@ function stored(payload: Uint8Array, block: number): Uint8Array {
 // A frame at the plain cap that DEFLATE cannot shrink is a slice past the cap, which a peer still
 // takes: lite-07 forwards the slice as received, and lite-06 gets it inflated. The slice is built
 // from stored blocks, as zlib emits for noise, since deflating 32 MiB here would take seconds.
-for (const downstream of [ALPN_06, ALPN_07]) {
-	test(`a compressed frame at the cap whose slice passes it crosses ${downstream}`, async () => {
-		const MAX = 32 * 1024 * 1024;
-		const plain = Uint8Array.from({ length: MAX }, (_, index) => index % 251);
-		// zlib's stored blocks at its default memory level: 16 KiB each.
-		const slice = stored(plain, 16 * 1024);
-		expect(slice.length).toBeGreaterThan(MAX);
+test("a compressed frame at the cap whose slice passes it crosses lite-06 and lite-07", async () => {
+	const MAX = 32 * 1024 * 1024;
+	const plain = new Uint8Array(MAX);
+	plain.set(Uint8Array.from({ length: 251 }, (_, index) => index));
+	for (let length = 251; length < plain.length; length *= 2) {
+		plain.copyWithin(length, 0, length);
+	}
+	// zlib's stored blocks at its default memory level: 16 KiB each.
+	const slice = stored(plain, 16 * 1024);
+	expect(slice.length).toBeGreaterThan(MAX);
+	for (const downstream of [ALPN_06, ALPN_07]) {
 		const source = new Producer();
 		const destination = new Producer();
 		const route = source.route(Path.from("compressed"), { hidden: true });
@@ -133,5 +137,5 @@ for (const downstream of [ALPN_06, ALPN_07]) {
 			for (const origin of [source, destination]) origin.close();
 			for (const peer of peers) peer.abort();
 		}
-	});
-}
+	}
+});

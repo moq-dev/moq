@@ -7,6 +7,9 @@
 //! origin with one announce cursor, as a relay always has. A peer may stack its claims at
 //! one path with fresh identities (`shared`) or spread them (`distinct`); either way the
 //! cost of a message should not grow with the claims held, up to `Limits::announces`.
+//! `rooted` reads the stacked claims through a second cursor rooted at their path, as a
+//! lite-06 session's is, which presents them all at its root; `rooted_covered` adds one claim
+//! at a prefix covering that path, which the rooted cursor ranks them against too.
 //!
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
@@ -55,26 +58,31 @@ impl fmt::Display for Held {
 }
 
 fn held() -> Vec<Held> {
-	[("shared", ClaimShape::Shared), ("distinct", ClaimShape::Distinct)]
-		.into_iter()
-		.flat_map(|(name, shape)| {
-			let claims = CLAIMS.map(|claims| Held {
-				name,
-				shape,
-				claims,
-				bytes: BYTES[0],
-				sweep: Sweep::Claims,
-			});
-			let bytes = BYTES.map(|bytes| Held {
-				name,
-				shape,
-				claims: HELD,
-				bytes,
-				sweep: Sweep::Bytes,
-			});
-			claims.into_iter().chain(bytes)
-		})
-		.collect()
+	[
+		("shared", ClaimShape::Shared),
+		("distinct", ClaimShape::Distinct),
+		("rooted", ClaimShape::Rooted),
+		("rooted_covered", ClaimShape::RootedCovered),
+	]
+	.into_iter()
+	.flat_map(|(name, shape)| {
+		let claims = CLAIMS.map(|claims| Held {
+			name,
+			shape,
+			claims,
+			bytes: BYTES[0],
+			sweep: Sweep::Claims,
+		});
+		let bytes = BYTES.map(|bytes| Held {
+			name,
+			shape,
+			claims: HELD,
+			bytes,
+			sweep: Sweep::Bytes,
+		});
+		claims.into_iter().chain(bytes)
+	})
+	.collect()
 }
 
 fn claim_bench(held: Held) -> ClaimBench {

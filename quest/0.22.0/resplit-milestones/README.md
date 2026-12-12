@@ -1,13 +1,13 @@
-# Re-split legacy m1-m5 quests into version-named milestones
+# Re-split legacy m3-m5 quests into version-named milestones
 
 ## Goal
 
-Every quest from legacy `m1`, `m3`, `m4`, and `m5` is classified by release
+Every quest from legacy `m3`, `m4`, and `m5` is classified by release
 compatibility and kind into `0`, `0.22.0`, `0.22.x`, `0.23`, `0.24`, or
 `parked`, `parked` carries its steady-state `Required` gate on
 `/quest/0.24/cycle-cut.md`, all live non-quest path references stay valid, and
-empty legacy `m1`, `m3`, `m4`, and `m5` directories are retired with `quest rm`
-(`m0` and `m2` are already retired).
+empty legacy `m3`, `m4`, and `m5` directories are retired with `quest rm`
+(`m0`, `m1`, and `m2` are already retired).
 
 Non-goals: changing code or `version.json`, closing or preempting open claim
 PRs, or modifying `moq.pro` or `kixel.ai` quest trees.
@@ -22,10 +22,15 @@ Classify each quest by **release compatibility** first (per
 1. **`0`**: release blockers, red release-check suites, `kuic` landing-count
    regressions, and urgent fixes that cannot wait for their milestone, breaking
    or not.
-2. **`0.22.0`** (patch-safe fixes: no public API break and no wire change):
+2. **`0.22.0`** (patch-safe fixes, development velocity, and release ports: no
+   public API break and no wire change):
    - Bug fixes and regressions in shipped code (such as `ts-import-bugs`,
      `ts-export-bugs`, PSI cache eviction, keep-alive jitter, and shipped crash
      or protocol fixes).
+   - Development velocity and test/CI confidence (`ci/`, `interop-green/`,
+     `test-flakes-N`, local dev-loops, test pruning, and test-harness
+     guardrails; also move `quest/0.22.x/test-flakes-6/` into `0.22.0` once
+     [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges).
    - Post-`0.22.0` release wrap-up, recurring on-demand cut, and `release`
      backport ports.
 3. **`0.22.x`** (patch-safe additive: no public API break and no wire change):
@@ -44,15 +49,13 @@ Classify each quest by **release compatibility** first (per
    - Active correctness, formal verification (`formal-invariants`, `kla`,
      Kani/TSan), fuzzing, simulation (`sim-adversarial-sweep`,
      `cluster-fault-schedules`, `kuic-cc-sim`), UX quality (`video-quality`,
-     `video-frame-drops`), agent guardrails, signal-only flake tracking
-     (`interop-green`, `test-flakes-N`), `cut-gate/`, CI cost (`ci`), recurring
-     audits, and relay/transport performance work.
+     `video-frame-drops`), agent guardrails, `cut-gate/`, recurring audits, and
+     relay/transport performance work.
 4. **`0.23`** (all breaking changes: API, CLI, config, env-var, binding, and
    wire):
    - Breaking API changes (`ffi-exporter`, `c/`, `embedder-slots` breaking
-     children `cid-generator` and `external-sockets`,
-     `gateway-import-export-align`, `error-matches`, `moq-tokio-bin-split`,
-     `kio-drop-model`, and breaking fixes or removals).
+     children `cid-generator` and `external-sockets`, `error-matches`,
+     `moq-tokio-bin-split`, `kio-drop-model`, and breaking fixes or removals).
    - Wire-changing and combined API+wire work (`kixel-net` for `kixel-01-wip`
      and `moq-lite-08-wip`, `unbounded-groups`, `session-handover`, and any
      catalog or container format break).
@@ -73,15 +76,15 @@ Classify each quest by **release compatibility** first (per
   an epic cleanly splits into a patch-safe part and a breaking part, as with
   `embedder-slots/drain-exempt` vs `cid-generator` and `external-sockets`).
 - **Prerequisite clamping:** `quest check` rejects any `Required` link pointing
-  to a later milestone (`0 < 0.22.0 < 0.22.x < 0.23 < 0.24 < m1..m5 < parked`).
+  to a later milestone (`0 < 0.22.0 < 0.22.x < 0.23 < 0.24 < m3..m5 < parked`).
   Every moved quest must land no earlier than its latest `Required`
-  prerequisite. Because legacy `m1`/`m3`/`m4` sort after `0.24`, skip any quest
-  whose `Required` target is still in `m1`/`m3`/`m4` (either claimed by an open
+  prerequisite. Because legacy `m3`/`m4` sort after `0.24`, skip any quest
+  whose `Required` target is still in `m3`/`m4` (either claimed by an open
   PR or owned by another unmerged batch) and leave it for the closing sweep
   below.
 - **Claimed quests:** `quest mv` refuses quests claimed by an open PR. Skip
   currently claimed quests (and any epic holding a claimed child) and leave them
-  in `m1`/`m3` for the closing sweep once their PRs merge or release.
+  in `m3` for the closing sweep once their PRs merge or release.
 - **Non-quest references:** if a moved quest is named in
   `sh/gh/test-inventory.allow` (`vaapi-render-tests.md`, `gpu-ci.md`,
   `video-hardware.md`, `carla-bridge.md`), update its path there in the same PR
@@ -90,15 +93,17 @@ Classify each quest by **release compatibility** first (per
 
 ### Closing work (this README, after all child batches merge)
 
-1. Sweep any quests still left in `quest/m1/`, `quest/m3/`, `quest/m4/`, and
+1. Sweep any quests still left in `quest/m3/`, `quest/m4/`, and
    `quest/m5/` (previously skipped due to open claim PRs or cross-batch
-   `Required` dependencies) using the rubric above. If any legacy quest is still
+   `Required` dependencies), plus `quest/0.22.x/test-flakes-6/` into `0.22.0`
+   once [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges,
+   using the rubric above. If any legacy quest is still
    actively claimed by an open PR, record a `## Waiting` item on that PR or
    finish moving all unclaimed quests first.
 2. Confirm `quest/0.23/` holds at least one quest (the `## Required` chain
    already blocks `0.23` on `0.22.0` and `0.22.x`, and `0.24` on `0.23`) and
    `/quest/0.24/cycle-cut.md` exists, then replace `quest/parked/README.md`'s
-   temporary `## Parked` section with `## Required` pointing to
+   temporary `## Waiting` section with `## Required` pointing to
    `/quest/0.24/cycle-cut.md`.
 3. Run `git grep 'quest/m[0-5]/'` across the whole repository and
    `git grep -E '\bm0\b' -- quest/` and update:
@@ -113,7 +118,7 @@ Classify each quest by **release compatibility** first (per
    leaving only historical commit-pinned blob URLs, dated historical decision
    entries, changelogs, and unit-test fixtures (`sh/changed.test.py`,
    `sh/dispatch-query.test.py`, `sh/gh/test-inventory.test.py`).
-4. Retire empty legacy milestones `m1`, `m3`, `m4`, and `m5` with `quest rm`
-   (once no open PR claims remain on them; `m0` and `m2` are already retired),
-   and remove the legacy drain note from [quest/README.md](/quest/README.md).
+4. Retire empty legacy milestones `m3`, `m4`, and `m5` with `quest rm`
+   (once no open PR claims remain on them; `m0`, `m1`, and `m2` are already
+   retired), and remove the legacy drain note from [quest/README.md](/quest/README.md).
 5. Run `quest check` and `just check`.

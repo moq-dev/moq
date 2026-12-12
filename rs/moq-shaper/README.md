@@ -171,6 +171,7 @@ shape only the uplink and keep a plain delay on the way back, so the acknowledgm
 | Counter | Meaning |
 | --- | --- |
 | `packets` | Datagrams received. |
+| `bytes` | UDP payload bytes of the datagrams received, including those `loss` or a full queue then drops (report only). |
 | `lost` | Datagrams dropped by `loss`. |
 | `overflowed` | Datagrams dropped because the rate limit's queue was full. |
 | `throttled` | Datagrams that waited for the rate limit. |

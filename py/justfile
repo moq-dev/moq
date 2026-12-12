@@ -65,6 +65,11 @@ samples:
 test:
     uv sync --locked --no-install-workspace
     just _develop {{ test_features }}
+    just pytest
+
+# Run the unit tests on the editable build `check` or `test` installed. sh/dispatch.sh runs
+# this right after `check`, which already built and installed `test`'s features.
+pytest:
     bash ../sh/local.sh uv run --no-sync pytest moq-rs/tests/ moq-ffi/tests/
 
 # Local dev build: editable install of moq-ffi (with the cdylib + uniffi

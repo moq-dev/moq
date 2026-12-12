@@ -3,7 +3,7 @@
 //!
 //! These are the parsers `moq auth serve` runs on what any client sends: the JWT in its query,
 //! and the key or key set the token selects. The bodies live here rather than in
-//! `fuzz/fuzz_targets/` because they check through private parts (verifying without the clock),
+//! the root `fuzz/` package's shims because they check through private parts (verifying without the clock),
 //! and so the tests below replay them on stable.
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for
@@ -19,7 +19,7 @@ use crate::{Claims, Key, KeyOperation, KeySet, Prefix, Rate};
 /// One fuzz target body: it returns whether the input parsed.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-auth/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[("token", token), ("jwk", jwk)];
 
 /// The signing keys, fixed so a committed input replays: one per kind of material.

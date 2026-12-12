@@ -1,28 +1,26 @@
-# [XS] Expose FillGroups.frameStart in @moq/net for flight starts
+# [S] Start @moq/net flight fills at FillGroups.frameStart
 
 ## Goal
 
-`@moq/net` exposes `FillGroups.frameStart(key: bigint): number`, mirroring Rust's `FillGroups::frame_start`, gives fill handlers a public way to accept a flight's group from that frame as the `## Waiting` decision settles, retiring the internal `flightFrame`/`acceptFlight` hooks unless that decision keeps them, from [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) (merged).
+`@moq/net` exposes `FillGroups.frameStart(key: bigint): number` and `FillGroups.accept(key, info?)` starts a flight fill's group at `frameStart(key)`, mirroring Rust's `FillGroups::frame_start` and `FillGroups::accept`, retiring the internal `flightFrame`/`acceptFlight` hooks from [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) (merged). Every in-repo fill handler writes the frames from the accepted frame on, never replaying a group from frame 0 into an offset producer.
 
 ## Plan
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [moq-dev/moq#10999](https://github.com/moq-dev/moq/issues/10999)):
-- ✅ Plan in `0.22.x-later` waiting on [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) as an additive public API (rejected: closing and keeping internal flight hooks; changing `FillGroups.start` to a `Position` in `0.23.0`).
+- ✅ Plan in `0.22.x-later` waiting on [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) as a public API (rejected: closing and keeping internal flight hooks; changing `FillGroups.start` to a `Position` in `0.23.0`).
+
+Decided 2026-12-11 (maintainer, `/quest-run`):
+- ✅ Change `FillGroups.accept(key, info?)` to start a flight fill's group at `frameStart(key)` now, mirroring Rust's `FillGroups::accept` (rejected: add `frameStart` plus an opt-in offset accept and switch the default in `phase = "breaking"`; add only `frameStart`). Chosen over the recommendation, which warned that handlers replaying a group from frame 0 would label frame 0 as the rejoin frame and deliver the wrong payload, so this PR fixes every in-repo handler instead of deferring the default.
 
 Implementation guidance:
-- Mirror Rust's `rs/moq-net/src/model/track/fill.rs:1191-1193,1227-1229,1717-1730` (`FillGroups::frame_start`; Rust's automatic flight start inside `FillGroups::accept` waits on the `## Waiting` decision):
+- Mirror Rust's `rs/moq-net/src/model/track/fill.rs` (`FillGroups::frame_start`, `FillGroups::accept`, and its `accept_from`):
   - Add `frameStart(key: bigint): number` to `FillGroups` in `js/net/src/fill.ts` returning the rider's starting frame for `key` (0 for keys after the start group).
-  - Replace the internal `acceptFlight`/`flightFrame` hooks from `#10990` with the public accept shape the `## Waiting` decision picks. Until it is settled, `FillGroups.accept(key, info?)` keeps starting from frame 0, which existing handlers (such as the archive handler) rely on.
-- Add unit tests exercising a fill handler opening a flight at a non-zero `frameStart(key)` and verifying zero-frame behavior on subsequent groups.
+  - Make `accept(key, info?)` start the flight group at `frameStart(key)`, rewrite its doc comment (which today tells handlers to write a group whole from frame 0) to say handlers write from `frameStart(key)`, then delete the `flightFrame`/`acceptFlight` hooks, keeping an internal flight predicate like Rust's `pub(crate) fn is_flight` (`frameStart` returns 0 for both ordinary fills and frame-zero flights, and `js/net/src/lite/subscriber.ts` routes on the difference), and move their callers (`js/net/src/lite/subscriber.ts`, `js/net/src/flights.test.ts`) to the public API.
+- Find every in-repo fill handler that calls `accept` and writes a group's frames (as of 2026-12-11: `js/net/src/ietf/range.ts` and the archive responder in `js/net/src/fill.test.ts`, plus any other test or bench handler) and make each skip to `frameStart(key)` before writing, so a flight group's first written frame is the accepted frame.
+- Tests: a fill handler opening a flight at a non-zero `frameStart(key)` receives and delivers exactly the frames from that index, subsequent groups start at 0, and each fixed handler's flight test asserts payload identity at a non-zero `frameStart(key)`, so it fails if that handler still replays from frame 0 (see it fail against the unfixed handler). The lite subscriber's `#fly` already asks upstream from the flight's frame and needs no skip.
+- Note the behavior change for out-of-repo fill handlers ("`FillGroups.accept` now starts a flight's group at `frameStart(key)`; skip earlier frames before writing") in `js/net/MIGRATE.md`, the package's change log, under the next release section.
 
-Public API: additive (`FillGroups.frameStart(key: bigint): number` in `@moq/net`). Wire: none.
-
-## Waiting
-
-- Maintainer: Should `@moq/net` `FillGroups.accept(key, info?)` start a flight fill's group at `frameStart(key)` now, as Rust's `FillGroups::accept` does? Today it starts at frame 0, and existing fill handlers (such as the archive handler) replay a group from frame 0, so offsetting `accept` would label a handler's frame 0 as the rejoin frame (for example frame 2) and deliver the wrong payload during the additive phase.
-  - Add `frameStart(key)` and an opt-in offset accept now, defer the default change (Recommended) - additive and safe for existing handlers; `accept` mirrors Rust's default in `phase = "api"`
-  - Change `accept` to start at `frameStart(key)` now - mirrors Rust immediately but silently corrupts existing handlers that replay from frame 0
-  - Add only `frameStart(key)` now and keep `acceptFlight` internal - smallest change; flight handlers keep using the internal hook
+Public API: additive `FillGroups.frameStart(key: bigint): number`; behavior change to `FillGroups.accept` for flight fills. Wire: none.
 
 ## Closes
 

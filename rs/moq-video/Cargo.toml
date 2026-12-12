@@ -30,11 +30,24 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # bindings never build device or rendering stacks.
 default = ["mediacodec", "nvidia", "v4l2", "vaapi", "vulkan-video"]
 # Native camera and screen capture. Costs the build nothing on any platform:
-# Linux goes through kodecs-v4l (bindings checked in), macOS and Windows use OS
-# frameworks (Windows display/window capture requires Windows 10 2004+ WGC).
-# Still off by default until every distribution ships it, which is
+# Linux goes through kodecs-v4l (bindings checked in), macOS, iOS, and Windows
+# use OS frameworks (Windows display/window capture requires Windows 10 2004+
+# WGC). Still off by default until every distribution ships it, which is
 # a packaging decision rather than a build cost. moq-cli's `capture` turns it on.
-capture = ["dep:kodecs-v4l", "dep:x11rb", "dep:zune-jpeg"]
+# macOS captures with or without it; on iOS it is what brings in AVFoundation
+# and ReplayKit, so an app that only plays carries no camera or screen code.
+capture = [
+    "dep:kodecs-v4l",
+    "dep:x11rb",
+    "dep:zune-jpeg",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-av-foundation",
+    "dep:objc2-foundation",
+    "dep:objc2-replay-kit",
+    "dep:objc2-ui-kit",
+]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
 # behind a feature because these NDK entry points require API 26, so a consumer
 # building for an older floor can leave it out.
@@ -172,6 +185,27 @@ objc2-video-toolbox = "0.3.2"
 # hardware buffer behind a decoded frame.
 ndk = { version = "0.9", optional = true, default-features = false, features = ["media", "api-level-26"] }
 
+# AVFoundation camera and ReplayKit screen capture on iOS, behind `capture`.
+[target.'cfg(target_os="ios")'.dependencies]
+block2 = { workspace = true, optional = true }
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-av-foundation = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+# RPScreenRecorder, capturing this app's own screen in process. Its capture
+# call and sample types sit in the `RPBroadcastExtension` feature.
+objc2-replay-kit = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "RPBroadcastExtension",
+    "RPError",
+    "RPScreenRecorder",
+] }
+# The app's background notification, where ReplayKit's in-app capture pauses.
+objc2-ui-kit = { version = "0.3.2", optional = true, default-features = false, features = ["std", "UIApplication", "UIResponder"] }
+
 [target.'cfg(target_os="linux")'.dependencies]
 ash = { workspace = true, optional = true }
 # xdg-desktop-portal ScreenCast and Camera negotiation for the `pipewire` feature
@@ -257,7 +291,9 @@ objc2-screen-capture-kit = { workspace = true }
 # NV12 deinterleaved to I420 for openh264. Links only system import libs, no
 # vendor SDK. The Direct3D11 / Dxgi features cover the shared D3D11 device and
 # the `IMFDXGIBuffer` surfaces wrapping each captured texture; Direct3D12 and
-# Security cover the `render` export's textures shared from wgpu's device.
+# Security cover the `render` export's textures shared from wgpu's device, so this
+# stays on the `windows` version wgpu-hal uses: the export passes its COM types
+# across that boundary.
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Metadata",
@@ -308,6 +344,14 @@ test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+# A static library the SwiftUI shell beside it calls, since iOS capture needs
+# an app; empty off iOS. `examples/ios-capture/run.sh` builds and launches it.
+[[example]]
+name = "ios-capture"
+path = "examples/ios-capture/main.rs"
+crate-type = ["staticlib"]
+required-features = ["capture"]
 
 [[bench]]
 name = "openh264"

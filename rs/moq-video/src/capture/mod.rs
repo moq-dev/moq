@@ -2,6 +2,9 @@
 //! per-source:
 //! - macOS camera -> AVFoundation, screen -> ScreenCaptureKit, both yielding
 //!   zero-copy `CVPixelBuffer` surfaces straight to VideoToolbox.
+//! - iOS (`capture` feature) camera -> AVFoundation, this app's own screen ->
+//!   ReplayKit, the same zero-copy surfaces. A camera reports the turn that
+//!   shows its pictures upright as the phone rotates.
 //! - Linux camera -> native V4L2 (YUYV / MJPEG -> CPU I420), or a PipeWire
 //!   camera node (`pipewire` feature), X11 display and window -> X11, and a
 //!   system-picked screen or window -> xdg-desktop-portal + PipeWire (`pipewire`
@@ -20,22 +23,26 @@ use channel::FrameChannel;
 
 /// Type-erased keep-alive for a capture backend, dropped to release the device.
 ///
-/// `Send` off macOS (the backend is a pump-thread guard: an `Arc` stop flag plus
-/// a `JoinHandle`), which keeps [`publish_capture`](crate::encode::publish_capture)
-/// `Send` so a server can `tokio::spawn` it. On macOS the backend is the objc
+/// `Send` off Apple platforms (the backend is a pump-thread guard: an `Arc` stop
+/// flag plus a `JoinHandle`), which keeps
+/// [`publish_capture`](crate::encode::publish_capture) `Send` so a server can
+/// `tokio::spawn` it. On macOS and iOS the backend is the objc
 /// `AVCaptureSession` (plus its delegate), which is `!Send`, so that platform's
 /// capture future is `!Send` too.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(apple))]
 type Keepalive = Box<dyn std::any::Any + Send>;
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 type Keepalive = Box<dyn std::any::Any>;
 
-#[cfg(target_os = "macos")]
+#[cfg(apple_capture)]
 mod avfoundation;
 #[cfg(target_os = "macos")]
 mod screencapture;
-#[cfg(target_os = "macos")]
+#[cfg(apple_capture)]
 mod surface;
+// This app's own screen through ReplayKit, on iOS.
+#[cfg(ios_capture)]
+mod replaykit;
 
 // Native V4L2 camera capture on Linux.
 #[cfg(target_os = "linux")]
@@ -80,10 +87,11 @@ mod settle;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Source {
-	/// A camera / webcam. `None` opens the default camera.
+	/// A camera / webcam. `None` opens the default camera, the back camera on
+	/// an iPhone.
 	///
-	/// The identifiers from [`cameras`] are an AVFoundation `uniqueID` on macOS,
-	/// a Media Foundation symbolic link on Windows, and on Linux a `/dev/videoN`
+	/// The identifiers from [`cameras`] are an AVFoundation `uniqueID` on macOS
+	/// and iOS, a Media Foundation symbolic link on Windows, and on Linux a `/dev/videoN`
 	/// path or, with the `pipewire` feature, a `pipewire:<node name>` id. Bare
 	/// numeric indices remain accepted on Linux and Windows.
 	///
@@ -111,6 +119,11 @@ pub enum Source {
 	/// displays only, including XWayland's `x11:` ids; on Wayland the main
 	/// display and any other id are refused, so ask the system picker with
 	/// [`Source::Portal`] instead.
+	///
+	/// On iOS the main display is this app's own screen, captured through
+	/// ReplayKit after the user agrees to a system prompt; no other id exists.
+	/// It pauses while the app is in the background and resumes on return; a
+	/// call or lock that stops ReplayKit ends it with its error instead.
 	Display(DisplaySelection),
 
 	/// A single window, by the id [`windows`] reports. Supported on macOS,
@@ -145,7 +158,7 @@ impl Source {
 	/// source from the config. The other backends label a stream
 	/// with the device they resolved (`/dev/video0`, a Media Foundation friendly
 	/// name), which the config doesn't know.
-	#[cfg(any(target_os = "macos", target_os = "windows", test))]
+	#[cfg(any(target_os = "macos", target_os = "windows", ios_capture, test))]
 	pub(crate) fn label(&self) -> String {
 		match self {
 			Self::Camera(None) => "camera".to_string(),
@@ -334,7 +347,9 @@ pub enum Cursor {
 }
 
 impl Cursor {
-	/// Whether the platform should draw the cursor into the frame.
+	/// Whether the platform should draw the cursor into the frame. iOS has no
+	/// cursor to draw.
+	#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 	pub(crate) fn drawn(self) -> bool {
 		match self {
 			Self::Drawn => true,
@@ -363,9 +378,35 @@ pub struct Stream {
 	/// First frame captured during [`open`] (some backends learn their geometry
 	/// only from a frame); returned by the first [`read`](Self::read).
 	pending: Option<Frame>,
+	/// The turn that shows the pictures upright, as the backend follows it, or
+	/// `None` when the backend reports none.
+	rotation: Option<Arc<Rotation>>,
 	/// Keeps the backend alive and releases it on drop. Type-erased because it
 	/// differs per platform (objc session + delegate, or pump-thread guard).
 	_backend: Keepalive,
+}
+
+/// The clockwise quarter turns that show a source's pictures upright, which a
+/// backend updates from its own thread as the device turns.
+#[derive(Debug, Default)]
+pub(crate) struct Rotation(std::sync::atomic::AtomicU8);
+
+impl Rotation {
+	/// Follow a clockwise turn in degrees, rounded to the nearest quarter. A
+	/// non-finite angle, which no system reports, is ignored.
+	#[cfg_attr(not(ios_capture), allow(dead_code, reason = "only iOS backends report a turn"))]
+	pub(crate) fn set(&self, degrees: f64) {
+		if !degrees.is_finite() {
+			return;
+		}
+		let quarters = (degrees / 90.0).round().rem_euclid(4.0) as u8;
+		self.0.store(quarters, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// The turn in degrees: 0, 90, 180, or 270.
+	pub(crate) fn degrees(&self) -> u16 {
+		u16::from(self.0.load(std::sync::atomic::Ordering::Relaxed)) * 90
+	}
 }
 
 impl Stream {
@@ -389,8 +430,23 @@ impl Stream {
 			label,
 			output: Output::Native,
 			pending,
+			rotation: None,
 			_backend: backend,
 		}
+	}
+
+	/// Report the turn `rotation` follows.
+	#[cfg_attr(not(apple_capture), allow(dead_code, reason = "only Apple backends report a turn"))]
+	fn with_rotation(mut self, rotation: Arc<Rotation>) -> Self {
+		self.rotation = Some(rotation);
+		self
+	}
+
+	/// The clockwise turn in degrees (0, 90, 180, or 270) that shows the
+	/// pictures upright as of now, changing as the device turns; `None` from
+	/// every backend but the iOS camera, which reports no turn.
+	pub(crate) fn rotation(&self) -> Option<u16> {
+		self.rotation.as_ref().map(|rotation| rotation.degrees())
 	}
 
 	/// Await the next frame, or `None` once the source ends.
@@ -456,6 +512,8 @@ impl Stream {
 #[cfg(all(test, feature = "openh264"))]
 pub(crate) struct Synthetic {
 	chan: Arc<FrameChannel>,
+	/// The turn a phone reports, for a device opened [turning](Self::open_turning).
+	rotation: Option<Arc<Rotation>>,
 }
 
 #[cfg(all(test, feature = "openh264"))]
@@ -472,7 +530,20 @@ impl Synthetic {
 			None,
 			Box::new(()),
 		);
-		(Self { chan }, stream)
+		(Self { chan, rotation: None }, stream)
+	}
+
+	/// [`open`](Self::open) a device that reports its turn, as an iPhone's camera does.
+	pub(crate) fn open_turning(size: crate::Size, framerate: FrameRate) -> (Self, Stream) {
+		let (mut device, stream) = Self::open(size, framerate);
+		let rotation = Arc::new(Rotation::default());
+		device.rotation = Some(rotation.clone());
+		(device, stream.with_rotation(rotation))
+	}
+
+	/// Turn the device, as a phone does when it rotates.
+	pub(crate) fn turn(&self, degrees: f64) {
+		self.rotation.as_ref().expect("a turning device").set(degrees);
 	}
 
 	/// Deliver a frame acquired at `captured`.
@@ -512,7 +583,7 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 	match &config.source {
 		Source::Camera(device) => {
 			let _ = device;
-			#[cfg(target_os = "macos")]
+			#[cfg(apple_capture)]
 			{
 				avfoundation::open(config, device.as_deref()).await
 			}
@@ -539,7 +610,7 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 			{
 				mediafoundation::open(config, device.as_deref()).await
 			}
-			#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+			#[cfg(not(any(apple_capture, target_os = "linux", target_os = "windows")))]
 			{
 				Err(Error::Unsupported("camera capture".to_string()))
 			}
@@ -550,6 +621,10 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 			{
 				screencapture::open_display(config, selection.id.as_deref()).await
 			}
+			#[cfg(ios_capture)]
+			{
+				replaykit::open(config, selection.id.as_deref()).await
+			}
 			#[cfg(target_os = "windows")]
 			{
 				wgc::open(config).await
@@ -558,7 +633,7 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 			{
 				x11::open_display(config, selection.id.as_deref()).await
 			}
-			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", ios_capture)))]
 			{
 				Err(Error::Unsupported("screen capture".to_string()))
 			}
@@ -608,7 +683,7 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 /// does not answer, lists V4L2 alone. Inside a sandbox the PipeWire nodes come
 /// through the camera portal, which may ask the user for camera access.
 pub async fn cameras() -> Result<Vec<Camera>, Error> {
-	#[cfg(target_os = "macos")]
+	#[cfg(apple_capture)]
 	{
 		avfoundation::cameras()
 	}
@@ -623,7 +698,7 @@ pub async fn cameras() -> Result<Vec<Camera>, Error> {
 	{
 		blocking(mediafoundation::cameras).await
 	}
-	#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+	#[cfg(not(any(apple_capture, target_os = "linux", target_os = "windows")))]
 	{
 		Err(Error::Unsupported("listing cameras".to_string()))
 	}
@@ -679,7 +754,9 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 /// On Wayland the xdg-desktop-portal picker owns display selection, so there is
 /// no portal list or stable identifier to expose. When XWayland is available,
 /// its native displays are listed with X11 ids, which are enumeration indices
-/// and renumber when a monitor is added or removed.
+/// and renumber when a monitor is added or removed. iOS has nothing to list,
+/// only this app's screen, so it fails with [`Error::Unsupported`]; capture it
+/// with the default [`Source::Display`].
 pub async fn displays() -> Result<Vec<Display>, Error> {
 	#[cfg(target_os = "macos")]
 	{
@@ -824,6 +901,28 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_rotation_rounds_to_the_nearest_quarter_turn() {
+		let rotation = Rotation::default();
+		assert_eq!(rotation.degrees(), 0);
+		for (degrees, expected) in [
+			(90.0, 90),
+			(180.0, 180),
+			(270.0, 270),
+			(360.0, 0),
+			(-90.0, 270),
+			(89.4, 90),
+			(44.0, 0),
+			(46.0, 90),
+			(720.0 + 180.0, 180),
+		] {
+			rotation.set(degrees);
+			assert_eq!(rotation.degrees(), expected, "{degrees}");
+		}
+		rotation.set(f64::NAN);
+		assert_eq!(rotation.degrees(), 180, "a non-finite angle keeps the last turn");
+	}
 
 	#[test]
 	fn source_labels_add_the_source_kind() {

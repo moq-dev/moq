@@ -1301,6 +1301,143 @@ describe("Effect", () => {
 			installed.close();
 		}
 	});
+
+	describe("self-rearming frame and timer loops", () => {
+		// A fake frame clock: rAF queues, `step` runs what is queued, cancel drops it.
+		function fakeFrames() {
+			const queue = new Map<number, (now: number) => void>();
+			const cancelled: number[] = [];
+			let id = 0;
+			const frames = globalThis as unknown as Record<string, unknown>;
+			const saved = { raf: frames.requestAnimationFrame, caf: frames.cancelAnimationFrame };
+			frames.requestAnimationFrame = (fn: (now: number) => void) => {
+				queue.set(++id, fn);
+				return id;
+			};
+			frames.cancelAnimationFrame = (handle: number) => {
+				cancelled.push(handle);
+				queue.delete(handle);
+			};
+			return {
+				queue,
+				cancelled,
+				step() {
+					const due = [...queue];
+					queue.clear();
+					for (const [, fn] of due) fn(0);
+				},
+				restore() {
+					// Bun has no frame API, so put back absence rather than an undefined property.
+					for (const [key, value] of [
+						["requestAnimationFrame", saved.raf],
+						["cancelAnimationFrame", saved.caf],
+					] as const) {
+						if (value === undefined) delete frames[key];
+						else frames[key] = value;
+					}
+				},
+			};
+		}
+
+		// The cleanup list is private, so measure what it retains: a leaked entry per frame is a
+		// closure of 100+ bytes, so the leak is several MB at this many frames against ~10 KB without.
+		const FRAMES = 50_000;
+		const LEAK_BUDGET = 1024 * 1024;
+		const heap = () => {
+			Bun.gc(true);
+			return process.memoryUsage().heapUsed;
+		};
+
+		test("animate retains no cleanup per fired frame", () => {
+			const frames = fakeFrames();
+			const effect = new Effect();
+			try {
+				let remaining = FRAMES;
+				const tick = () => {
+					if (--remaining > 0) effect.animate(tick);
+				};
+				effect.animate(tick);
+
+				// Warm up so lazy allocations don't count against the budget.
+				for (let i = 0; i < 1_000; i++) frames.step();
+				const before = heap();
+				while (remaining > 0) frames.step();
+				const grown = heap() - before;
+
+				expect(grown).toBeLessThan(LEAK_BUDGET);
+			} finally {
+				effect.close();
+				frames.restore();
+			}
+		});
+
+		test("timer retains no cleanup per fired timeout", async () => {
+			const clock = new Manual();
+			const installed = clock.install();
+			const effect = new Effect();
+			try {
+				let remaining = FRAMES;
+				const tick = () => {
+					if (--remaining > 0) effect.timer(tick, Duration.millis(1));
+				};
+				effect.timer(tick, Duration.millis(1));
+
+				for (let i = 0; i < 200; i++) await clock.advance(Duration.millis(1));
+				const before = heap();
+				while (remaining > 0) await clock.advance(Duration.millis(1));
+				const grown = heap() - before;
+
+				expect(grown).toBeLessThan(LEAK_BUDGET);
+			} finally {
+				effect.close();
+				installed.close();
+			}
+		});
+
+		test("closing cancels only the pending frame, never a fired one", () => {
+			const frames = fakeFrames();
+			const effect = new Effect();
+			try {
+				let ticks = 0;
+				const tick = () => {
+					ticks++;
+					effect.animate(tick);
+				};
+				effect.animate(tick);
+				frames.step();
+				frames.step();
+				expect(ticks).toBe(2);
+				expect(frames.cancelled).toEqual([]);
+
+				effect.close();
+				expect(frames.cancelled).toEqual([3]);
+				frames.step();
+				expect(ticks).toBe(2);
+			} finally {
+				effect.close();
+				frames.restore();
+			}
+		});
+
+		test("closing cancels a pending timer", async () => {
+			const clock = new Manual();
+			const installed = clock.install();
+			const effect = new Effect();
+			try {
+				let ticks = 0;
+				effect.timer(() => ticks++, Duration.millis(5));
+				await clock.advance(Duration.millis(5));
+				expect(ticks).toBe(1);
+
+				effect.timer(() => ticks++, Duration.millis(5));
+				effect.close();
+				await clock.advance(Duration.millis(10));
+				expect(ticks).toBe(1);
+			} finally {
+				installed.close();
+			}
+		});
+	});
 });
 
 describe("Computed", () => {

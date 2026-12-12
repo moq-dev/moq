@@ -16,10 +16,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10991](https://github.com/moq-dev/moq/pull/10991) lands WebCodecs AAC priming shift in `js/publish/src/audio/encoder.ts`. Check it merged into `main`, then delete this item.
-
 ## Closes
 
 - [#11033](https://github.com/moq-dev/moq/issues/11033)

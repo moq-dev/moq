@@ -641,12 +641,12 @@ impl Producer {
 		if added.is_empty() {
 			return Vec::new();
 		}
-		let mut feed = self
+		let mut guard = self
 			.fanout
 			.feed
 			.write()
 			.unwrap_or_else(|_| unreachable!("fanout is open"));
-		let feed = &mut *feed;
+		let feed = &mut *guard;
 		// Fixed by the first batch, while each target is still its own declared duration.
 		let baseline = *feed
 			.baseline
@@ -660,8 +660,6 @@ impl Producer {
 				if let Some(err) = &feed.failed {
 					rendition.fail(err.clone());
 					rendition.close();
-				} else if !self.fanout.lazy {
-					rendition.watch();
 				}
 				feed.targets.push(Arc::downgrade(&rendition));
 				rendition
@@ -677,6 +675,15 @@ impl Producer {
 			.map(|rendition| (rendition.kind, rendition.name.clone()))
 			.collect();
 		feed.discontinuities.renditions.retain(|key, _| live.contains(key));
+		let failed = feed.failed.is_some();
+		// Started once the feed's lock is released: a watcher holds its claim while it stamps
+		// the feed, so starting one under the feed's lock would take the two in both orders.
+		drop(guard);
+		if !failed && !self.fanout.lazy {
+			for rendition in &added {
+				rendition.watch();
+			}
+		}
 		added
 	}
 

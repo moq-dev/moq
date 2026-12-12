@@ -96,8 +96,8 @@ fn canonical(claims: &Claims) -> Value {
 	out
 }
 
-#[test]
-fn tokens() {
+#[kio::test]
+async fn tokens() {
 	let corpus = corpus();
 	let keys: BTreeMap<_, _> = corpus
 		.keys
@@ -134,8 +134,8 @@ fn text(document: Value) -> String {
 	}
 }
 
-#[test]
-fn documents() {
+#[kio::test]
+async fn documents() {
 	let corpus = corpus();
 	type Parse = fn(Value) -> Result<(), String>;
 	let parsers: [(&str, Vec<Case>, Parse); 3] = [

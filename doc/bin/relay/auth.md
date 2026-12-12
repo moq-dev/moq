@@ -25,8 +25,8 @@ The relay POSTs one JSON body per session event (`connect`, `attach`, `revalidat
 the relay knows: a session id, its own `node` name, the `relay` software
 (`moq-relay/0.22.0`), the transport, addresses,
 SNI and ALPN, the path and query exactly as dialed, the SETUP
-`token` (or, on `attach`, the credential attached in band), the declared role and implementation, and the verified client
-certificate. Nothing is parsed on the server's behalf: the `jwt` query parameter is a convention of
+`token` (or, on `attach`, the credential attached in band), the declared role and implementation, the verified client
+certificate, and the verified peer [`identity`](#embedded-transports) an embedder's transport reports. Nothing is parsed on the server's behalf: the `jwt` query parameter is a convention of
 `moq auth serve`, not of the relay. A path with a `.` or `..` segment is refused
 before the server is asked: a URL transport resolves those away, but a SETUP
 path arrives verbatim. The grant answers with `publish` and
@@ -230,7 +230,10 @@ independently. Each JWT counts against its own `--limits-token` cap while any
 credential using it remains on that connection. The initial credential remains
 responsible for the connection's stats tier.
 Certificate sessions cannot renew a certificate in band, and public rules
-cannot verify a presented token; both refuse it as unsupported. On moq-transport,
+cannot verify a presented token; both refuse it as unsupported. A session an
+[embedded transport](#embedded-transports) verified accepts in-band tokens only
+under a decider that verifies tokens; identity alone does not change the refusal for
+public rules. Each `attach` carries the connection's `identity` beside the attached `token`. On moq-transport,
 a request's `AUTHORIZATION TOKEN` is a session credential. Each distinct token on a
 `SUBSCRIBE`, `FETCH`, `TRACK_STATUS`, or `SUBSCRIBE_NAMESPACE`, or on a
 `REQUEST_UPDATE` for one, is verified once per session, and its grant joins the
@@ -459,11 +462,11 @@ subscribe = []
 
 ## Auth server
 
-Upgrade auth servers before relays when adopting the `webtransport` or `tls` transport value.
+Upgrade auth servers older than 0.22.0 before relays when adopting the `webtransport`, `tls`, or `embedded` transport value.
 WebTransport sessions report `webtransport`; native QUIC sessions report `quic`.
 `tls://` sessions report `tls`; plaintext `tcp://` sessions report `tcp`.
-A `moq auth serve` from a `release` build answers 422 to a request naming a transport it predates,
-such as `webtransport` or `tls`, which the relay refuses. Current parsers read an unrecognized
+A `moq auth serve` older than 0.22.0 answers 422 to a request naming a transport it predates,
+such as `webtransport` or `tls`, which the relay refuses. From 0.22.0, parsers read an unrecognized
 transport name as `unknown`, so admission then depends on how your policy treats `unknown`.
 Update any policy keyed on `tcp` for stream links to handle `tls` too.
 
@@ -574,6 +577,30 @@ presented in band is refused after ten seconds. `Admission::attached()` marks a 
 so count sessions only on the others. See
 [docs.rs/moq-relay](https://docs.rs/moq-relay) and
 [moq-auth](/lib/rs/moq-auth).
+
+### Embedded transports
+
+An application that accepts sessions on a transport of its own and hands them
+to the relay builds each request with `Auth::request` and
+`moq_auth::Transport::Embedded`, so the server sees `"transport": "embedded"`.
+When that transport authenticates the peer by something other than an X.509
+certificate, such as a public key its handshake proved, the application puts
+it in `identity` in whatever text form the transport names keys. The relay's
+own listeners never set it, so it is never client-chosen: it is as verified as
+the transport that reported it. Like a certificate, it admits nothing by
+itself: a custom auth server or an in-process `Admission` keys policy on it.
+A session handed to `Connection::accepted` (with the `test-support` feature)
+carries both the same way: `Accepted::new(handshake, transport)` and
+`.with_identity(identity)` put them in the request built from its SETUP.
+The reference server, `moq auth serve`, ignores `identity`. `Auth::admit`
+passes it to the server, or to the `Admission`, unchanged.
+
+A server that predates `identity` ignores it. One that predates `embedded`
+reads it as `unknown` from 0.22.0 and refuses it before then, as
+[Auth server](#auth-server) describes, so upgrade a server before relying on
+either fact in its policy. `@moq/auth` parses `identity`, but its `Transport`
+union lacks `embedded` until the next API-breaking release, so a TypeScript server
+reads such a session as `unknown` and tells it apart by `identity` when one is set.
 
 ## Stream listeners
 

@@ -19,8 +19,9 @@ jobs:
   diff:
     name: Public API
     runs-on: ubuntu-24.04-arm
-    # Nightly's run on `main` writes the Rust cache, which needs this environment's keys.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     # cargo-semver-checks documents every published crate twice, baseline and current.
     timeout-minutes: 120
     steps:
@@ -43,9 +44,6 @@ jobs:
         uses: ./.github/actions/nix
       - if: ${{ !steps.mode.outputs.skip }}
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       # The JS baseline is rendered from `release`'s source.
       # No --depth: a shallow boundary would hide the Cargo.lock history the Rust cache seeds from.
       - name: Fetch release

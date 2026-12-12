@@ -1,0 +1,233 @@
+# Content-addressed tasks for the non-Rust checks. A local `just check` or `just ci` still picks
+# the modules a diff selects (sh/dispatch.sh) and runs these for them through `quest test --only`,
+# which skips a task, or a JS package, whose inputs match a pass this user recorded on this host
+# (~/.cache/quest/tasks). The merge queue runs each module's own command instead, uncached.
+#
+# A task's digest is the dev shell's derivation, its `run`, and the files its `paths` and `inputs`
+# name, so they cover at least what selects its module in sh/dispatch.sh (sh/quest-tasks.test.py
+# checks this), plus every source it compiles or reads, such as the Rust crates the bindings build.
+
+[repo]
+# What every task runs through: the recipe menu, the supervisor that admits local suites, and the
+# quest wrapper it gates with.
+invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
+# The Nix the flake imports; flake.nix and flake.lock count already.
+shell = ["nix/"]
+
+# The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
+# reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
+# them; `inputs` holds the rest of the dispatcher's js scope, which no package owns, so a change
+# there checks every package, as the dispatcher's fallback does. sh/quest-tasks.test.py holds
+# this list to that scope.
+[tests.js-check]
+tier = "pr"
+workspace = "js"
+exclude_units = ["moq-doc"]
+inputs = [
+    "package.json",
+    "bun.lock",
+    "biome.jsonc",
+    "drafts/",
+    "js/common/",
+    "js/justfile",
+    "js/tsconfig.json",
+    "js/AGENTS.md",
+    "rs/**/*.json",
+    "sh/js/",
+    "sh/rs/stats-docs.py",
+    "test/*.*",
+    "test/justfile",
+    "test/audio-quality/*.*",
+    "test/audio-quality/profiles/",
+    "test/audio-quality/traces/",
+    "test/cc608/",
+    "test/datagram-tracks/",
+    "test/drill/",
+    "test/ietf-conformance/",
+    "test/interop/*.*",
+    "test/interop/clients/c/",
+    "test/interop/clients/cpp/",
+    "test/interop/clients/go/",
+    "test/interop/clients/python/",
+    "test/interop/clients/rust/",
+    "test/interop/compat/",
+    "test/lib/",
+    "test/max-age/",
+    "test/mesh-replay/",
+    "test/native-play/",
+    "test/portrait/",
+    "test/quic-interop/",
+    "test/relay-fill/",
+    "test/smoke/",
+    "test/steady/",
+    "test/stream-limits/",
+    "test/ts/",
+    "test/video-quality/",
+    "test/vr/",
+]
+run = 'python3 sh/js/workspace.py check --units $QUEST_UNITS'
+
+# The packages' own suites, from sources rather than dist/, so they need no build first.
+[tests.js-test]
+tier = "pr"
+workspace = "js"
+exclude_units = ["moq-doc"]
+inputs = [
+    "package.json",
+    "bun.lock",
+    "biome.jsonc",
+    "drafts/",
+    "js/common/",
+    "js/justfile",
+    "js/tsconfig.json",
+    "js/AGENTS.md",
+    "rs/**/*.json",
+    "sh/js/",
+    "sh/rs/stats-docs.py",
+    "test/*.*",
+    "test/justfile",
+    "test/audio-quality/*.*",
+    "test/audio-quality/profiles/",
+    "test/audio-quality/traces/",
+    "test/cc608/",
+    "test/datagram-tracks/",
+    "test/drill/",
+    "test/ietf-conformance/",
+    "test/interop/*.*",
+    "test/interop/clients/c/",
+    "test/interop/clients/cpp/",
+    "test/interop/clients/go/",
+    "test/interop/clients/python/",
+    "test/interop/clients/rust/",
+    "test/interop/compat/",
+    "test/lib/",
+    "test/max-age/",
+    "test/mesh-replay/",
+    "test/native-play/",
+    "test/portrait/",
+    "test/quic-interop/",
+    "test/relay-fill/",
+    "test/smoke/",
+    "test/steady/",
+    "test/stream-limits/",
+    "test/ts/",
+    "test/video-quality/",
+    "test/vr/",
+]
+run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
+
+# The doc site renders every published package's API from its sources through moq-doc-api, a
+# dev-dependency chain a package's digest leaves out, and Sphinx reads py/, so it caches as one
+# task over the dispatcher's whole js scope, plus the Python project and Bun patches the site build
+# reads (sh/js/workspace.py's SITE_INPUTS).
+[tests.js-doc]
+tier = "pr"
+paths = [
+    "doc/",
+    "js/",
+    "drafts/",
+    "py/",
+    "bench/browser/",
+    "demo/boy/",
+    "demo/web/",
+    "demo/carla/web/",
+    "test/",
+    "rs/**/*.json",
+    "sh/js/",
+    "sh/rs/stats-docs.py",
+    "package.json",
+    "bun.lock",
+    "biome.jsonc",
+    "pyproject.toml",
+    "uv.lock",
+    "patches/",
+]
+run = """
+python3 sh/js/workspace.py check --units moq-doc
+python3 sh/js/workspace.py test --units moq-doc
+"""
+
+# The bindings build moq-ffi from source, so they read every crate it depends on and Cargo's
+# configuration as well as their own trees.
+[tests.go]
+tier = "pr"
+paths = ["go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
+inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
+run = "just go check"
+
+[tests.c]
+tier = "pr"
+paths = ["c/", "sh/c/", "sh/clang-format.sh", "cpp/obs/.clang-format", "cpp/moq/FFI_VERSION", "cpp/moq/cmake/moq-ffi.cmake"]
+inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
+run = "just c check"
+
+[tests.cpp]
+tier = "pr"
+paths = ["cpp/moq/", "cpp/justfile", "sh/cpp/", "sh/clang-format.sh", "cpp/obs/.clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
+inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
+run = "just cpp check"
+
+# Repository lints over every file they apply to. A diff that leaves their configuration alone
+# lints only its own files directly (see `full=` in sh/dispatch.sh); these run when it checks
+# them all, so `just gate` and a rerun reuse the last pass.
+[tests.biome]
+tier = "pr"
+paths = [
+    "**/*.js",
+    "**/*.jsx",
+    "**/*.mjs",
+    "**/*.cjs",
+    "**/*.ts",
+    "**/*.tsx",
+    "**/*.mts",
+    "**/*.cts",
+    "**/*.vue",
+    "**/*.svelte",
+    "**/*.astro",
+    "**/*.grit",
+    "**/*.json",
+    "**/*.jsonc",
+    "**/*.css",
+    "**/*.html",
+    "**/*.graphql",
+    "**/*.gql",
+    "**/*.yml",
+    "**/*.yaml",
+    "**/.gitignore",
+    "sh/js/biome.sh",
+]
+inputs = ["**/bun.lock", "sh/js/install.py"]
+run = "just biome"
+
+[tests.markdown]
+tier = "pr"
+paths = ["**/*.md", "**/*.markdown", ".rumdl.toml", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh '*.md' '*.markdown' | xargs -0 -r rumdl check --quiet --"
+
+# Any file can be a script, which shfmt finds by shebang, so every file is an input.
+[tests.shell]
+tier = "pr"
+run = "sh/shell.sh check"
+
+[tests.toml]
+tier = "pr"
+paths = ["**/*.toml", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh '*.toml' | RUST_LOG=error xargs -0 -r taplo format --check"
+
+[tests.nix]
+tier = "pr"
+paths = ["**/*.nix", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh '*.nix' | xargs -0 -r nixfmt --check"
+
+[tests.justfile]
+tier = "pr"
+paths = ["justfile", "**/justfile", "**/.gitignore", "sh/ls-files.sh"]
+run = "sh/ls-files.sh justfile '*/justfile' | xargs -0 -r -n1 just --fmt --check --justfile"
+
+# Every repository tooling test (`just gh test`). Every file is an input: sh/quest-tasks.test.py
+# reads every tracked file and sh/js/workspace.test.py the real JS tree, so a narrower digest could
+# replay a stale pass. A diff that sh/gh/tooling-tests.py narrows to a few tests runs those
+# directly instead.
+[tests.tooling]
+tier = "pr"
+run = "just gh test --all"

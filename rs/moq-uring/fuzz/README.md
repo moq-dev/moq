@@ -16,7 +16,7 @@ Linux, as the crate does.
 
 ## How it fits together
 
-The target body is not in `fuzz_targets/`; it is in `moq-uring`'s `udp::fuzz` module
+The target body is not in its shim in `fuzz/fuzz_targets/moq-uring/`; it is in `moq-uring`'s `udp::fuzz` module
 (`src/udp/fuzz.rs`), because the walk is private, and so `just check` replays it on the
 pinned stable toolchain and `just rs miri` runs its seeds under Miri.
 
@@ -36,12 +36,12 @@ stride is never zero.
 
 ## When something fails
 
-libFuzzer writes the input to `artifacts/uring_cmsg/crash-<hash>` and prints the
+libFuzzer writes the input to `fuzz/artifacts/uring_cmsg/crash-<hash>` and prints the
 `cargo fuzz` command to reproduce it. Fix the bug, then commit the input:
 
 ```bash
 mkdir -p rs/moq-uring/fuzz/regressions/uring_cmsg
-cp rs/moq-uring/fuzz/artifacts/uring_cmsg/crash-<hash> rs/moq-uring/fuzz/regressions/uring_cmsg/
+cp fuzz/artifacts/uring_cmsg/crash-<hash> rs/moq-uring/fuzz/regressions/uring_cmsg/
 ```
 
 `udp::fuzz::tests::regressions` replays everything under `regressions/<target>/` as part

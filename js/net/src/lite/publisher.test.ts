@@ -1129,31 +1129,6 @@ async function drops(reader: Reader, version: Version): Promise<[bigint, bigint]
 	}
 }
 
-// A cut group is dropped as soon as the publisher gives it up, and the end sweep does not
-// name it again.
-test("lite draft-06: a cut group is dropped early, once", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n });
-	try {
-		sub.serve(0n);
-		expect(await sub.servedSequence()).toBe(0n);
-		expect("start" in (await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06))).toBe(true);
-
-		const cut = hooks.createEmpty(sub.track, 1n);
-		hooks.abortGroup(cut, new Error("cut"));
-		const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
-
-		sub.serve(2n);
-		expect(await sub.servedSequence()).toBe(2n);
-		sub.track.finish();
-		sub.track.close();
-		expect(await drops(sub.client.reader, Version.DRAFT_06)).toEqual([]);
-	} finally {
-		await sub.close();
-	}
-});
-
 for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group`, async () => {
 		const sub = await servedSubscription({ version, startGroup: 0n });
@@ -1761,8 +1736,8 @@ test("lite-07 skips a huge run at once", async () => {
 	}
 });
 
-// A cut this subscription already dropped stays dropped, as in Rust: the subscriber accounted
-// for it, so a group the publisher re-creates under it afterwards is not served.
+// Report a cut before delivery moves on. Once accounted for, the cut stays dropped
+// through both a re-creation and the final sweep.
 test("lite draft-06: a reported cut stays dropped when re-created", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n });
 	try {
@@ -5060,10 +5035,12 @@ test("lite-06: a datagram request failing behind the shared writer resets rather
 function legacyPublisher(version: Version) {
 	const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
 	const sent: Uint8Array[] = [];
+	const firstDatagram = Promise.withResolvers<void>();
 	Object.defineProperty(pair.server.datagrams, "writable", {
 		value: new WritableStream<Uint8Array>({
 			write(chunk) {
 				sent.push(chunk);
+				firstDatagram.resolve();
 			},
 		}),
 	});
@@ -5093,7 +5070,7 @@ function legacyPublisher(version: Version) {
 				new Subscribe({ id: 0n, broadcast: Path.from("test"), track: "events", priority }),
 				server,
 			);
-			for (let i = 0; i < 20 && sent.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+			await firstDatagram.promise;
 		},
 		close() {
 			for (const stream of streams) stream.close();
@@ -5113,6 +5090,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	const label = version === Version.DRAFT_06 ? "lite-06" : "lite-05";
 	for (const stream of [false, true]) {
 		test(`${label}, stream track ${stream}: a SUBSCRIBE sends the datagrams written since its TRACK_INFO`, async () => {
+			using _clock = manual();
 			const legacy = legacyPublisher(version);
 			try {
 				const datagrams = defined(legacy.broadcast.createDatagrams("events"));
@@ -5132,6 +5110,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	// With two TRACKs of one name open, a SUBSCRIBE reads from the older answer, so a datagram
 	// written between the two still reaches the SUBSCRIBE of the first.
 	test(`${label}: a SUBSCRIBE reads from the oldest hold`, async () => {
+		using _clock = manual();
 		const legacy = legacyPublisher(version);
 		try {
 			const datagrams = defined(legacy.broadcast.createDatagrams("events"));
@@ -5148,6 +5127,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 	// A hold reads the datagram track that answered its TRACK. Once that track is replaced, a
 	// SUBSCRIBE reads the replacement, even while the older TRACK stays open.
 	test(`${label}: a SUBSCRIBE reads the current datagram track past an older hold`, async () => {
+		using _clock = manual();
 		const legacy = legacyPublisher(version);
 		try {
 			const first = defined(legacy.broadcast.createDatagrams("events"));

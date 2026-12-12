@@ -42,7 +42,9 @@ export type SyncInput = {
 	 * finite, so worst case the audio ring drops its oldest samples rather than exhausting memory.
 	 * With a nonzero lookahead, the first video
 	 * frame is a poster until every enabled media track holds the resolved delay; `lookahead` is
-	 * the most held ahead, not the amount required to start.
+	 * the most held ahead, not the amount required to start. Media subscriptions then join
+	 * `delay + lookahead` behind the newest frame and ask for their groups oldest first, where live
+	 * playback joins `delay` behind it and asks newest first to skip a backlog after a stall.
 	 */
 	lookahead: Getter<Duration>;
 
@@ -91,11 +93,13 @@ export type SyncOutput = {
 
 	// Derived: true when a lookahead is configured. Buffered playback lets the reference stay
 	// anchored so future-dated frames build up, re-anchoring (skipping ahead) only once they
-	// would sit further than `maxDelay` ahead of the playhead. See `reset()`.
+	// would sit further than `maxDelay` ahead of the playhead, and subscribes oldest group first.
+	// See `reset()`.
 	buffered: Getter<boolean>;
 
 	// Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead. Feeds the
-	// transport subscription and the container consumer, which bound the same span. Always finite.
+	// transport subscription and the container consumer, which bound the same span and join this far
+	// behind the live edge. Always finite.
 	maxDelay: Getter<Duration>;
 };
 

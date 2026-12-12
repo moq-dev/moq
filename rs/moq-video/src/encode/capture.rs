@@ -499,11 +499,10 @@ impl<E: CatalogExt> Driver<E> {
 
 	/// Probe `source`, wrap each track in a producer for its rendition, then run the capture loop.
 	async fn capture<S: CaptureSource>(&mut self, mut source: S) -> Result<(), Error> {
-		let clock = self.catalog.clock();
 		let options = &self.options;
 
 		// Open the camera to find out what it actually negotiated, since a requested size is only a
-		// hint (macOS ignores it outright) and the encoders are built from the mode, not the request.
+		// hint (an iPhone picks the nearest preset, a screen keeps its own) and the encoders are built from the mode, not the request.
 		// This buys renditions that say exactly what the streams will carry, rather than ones every
 		// consumer has to treat as provisional, and lets a consumer size itself against them without
 		// waiting for an encoder that may not run yet.
@@ -554,7 +553,7 @@ impl<E: CatalogExt> Driver<E> {
 			stream: (!options.on_demand).then_some(camera),
 			source,
 		};
-		capture_loop(producers, &mut source, options, &clock, &self.state).await
+		capture_loop(producers, &mut source, options, &mut self.catalog, &self.state).await
 	}
 }
 
@@ -874,14 +873,16 @@ enum Stopping {
 /// once the producers go. Both the capture and encode threads sit idle between
 /// frames, so their joins return promptly unless the underlying device or encoder
 /// is itself wedged.
-async fn capture_loop<S: CaptureSource>(
+async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	producers: &mut [Producer],
 	source: &mut S,
 	options: &Capture,
-	clock: &moq_mux::Clock,
+	catalog: &mut moq_mux::catalog::Producer<E>,
 	state: &kio::Producer<Published>,
 ) -> Result<(), Error> {
+	let clock = &catalog.clock();
 	let capture = &options.capture;
+	let mut turn = Turn::new(catalog.clone());
 	let on_demand = options.on_demand;
 	// Off demand the captured rendition encodes unwatched, so a late viewer finds the recent past.
 	let retained = (!on_demand).then(|| producers.len() - 1);
@@ -1047,6 +1048,11 @@ async fn capture_loop<S: CaptureSource>(
 							last = Some(mapped);
 							frame.timestamp = mapped;
 							latest = Some((seq, std::sync::Arc::new(frame)));
+							// A phone that turned shows its pictures upright once the catalog says
+							// so, written before the frame that first shows the turn is encoded.
+							if let Some(degrees) = camera.rotation() {
+								turn.set(degrees);
+							}
 						}
 					},
 				}
@@ -1082,6 +1088,59 @@ async fn capture_loop<S: CaptureSource>(
 		});
 		join_all(stops).await?;
 		tracing::info!("capture stopped; released source");
+	}
+}
+
+/// A capture's clockwise turn in the catalog, as the video's shared
+/// [`rotation`](hang::catalog::Video::rotation), left out when upright. Only a
+/// source that reports a turn writes one. Once the capture ends, the catalog
+/// gets back the rotation it had before, unless something else changed it
+/// since, so a later source on the same catalog does not inherit the turn.
+///
+/// Best effort: the catalog may be gone while the track runs on, as it is once
+/// the broadcast closes, and the pictures still encode.
+struct Turn<E: CatalogExt> {
+	catalog: moq_mux::catalog::Producer<E>,
+	/// The rotation before the first write, and the last one written.
+	written: Option<(Option<f64>, Option<f64>)>,
+}
+
+impl<E: CatalogExt> Turn<E> {
+	fn new(catalog: moq_mux::catalog::Producer<E>) -> Self {
+		Self { catalog, written: None }
+	}
+
+	/// Write `degrees`, if it is not already the turn written.
+	fn set(&mut self, degrees: u16) {
+		let rotation = (degrees != 0).then_some(f64::from(degrees));
+		if self.written.is_some_and(|(_, last)| last == rotation) {
+			return;
+		}
+		let before = self.catalog.snapshot().video.rotation;
+		match self.write(rotation) {
+			Ok(()) => {
+				tracing::debug!(degrees, "capture rotation");
+				self.written = Some((self.written.map_or(before, |(before, _)| before), rotation));
+			}
+			Err(err) => tracing::warn!(error = %err, degrees, "capture rotation not written to the catalog"),
+		}
+	}
+
+	fn write(&mut self, rotation: Option<f64>) -> Result<(), moq_mux::Error> {
+		let mut guard = self.catalog.modify(None)?;
+		guard.video.rotation = rotation;
+		guard.commit()
+	}
+}
+
+impl<E: CatalogExt> Drop for Turn<E> {
+	fn drop(&mut self) {
+		if let Some((before, last)) = self.written
+			&& self.catalog.snapshot().video.rotation == last
+			&& let Err(err) = self.write(before)
+		{
+			tracing::debug!(error = %err, "capture rotation not restored");
+		}
 	}
 }
 
@@ -1321,7 +1380,7 @@ mod tests {
 				let (opens, rx) = tokio::sync::mpsc::unbounded_channel();
 				let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
 				// Local: a capture stream is `!Send` on macOS, so each test runs on a `LocalSet`.
-				let capturing = clock.clone();
+				let mut capturing = catalog.clone();
 				let task = tokio::task::spawn_local(async move {
 					let mut source = Opens(rx);
 					// Each subscription opens the camera, so a fixture can idle and restart it.
@@ -1332,7 +1391,7 @@ mod tests {
 					};
 					let state = starting();
 					tokio::select! {
-						res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &capturing, &state) => res?,
+						res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state) => res?,
 						_ = stopped => {}
 					}
 					producer.finish().await.map(drop)
@@ -1376,6 +1435,14 @@ mod tests {
 			/// Plug in the camera the loop opens next.
 			fn camera(&self) -> Synthetic {
 				self.camera_sized(320, 240)
+			}
+
+			/// Plug in a camera that reports its turn, as an iPhone's does, for the loop to open next.
+			fn camera_turning(&self) -> Synthetic {
+				let (camera, stream) =
+					Synthetic::open_turning(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap());
+				self.opens.send(stream).unwrap();
+				camera
 			}
 
 			/// Plug in a camera of another mode for the loop to open next.
@@ -1729,6 +1796,99 @@ mod tests {
 					let first = read(&mut moved).await;
 					let second = read_new(&mut moved, &[first]).await;
 					assert!(second > first, "the new track carries the reopened camera");
+					fixture.finish().await;
+				})
+				.await
+		}
+
+		/// A phone that turns writes the turn to the catalog before the frame that first shows it,
+		/// and an upright phone leaves it out, as browser capture does.
+		#[tokio::test]
+		async fn a_turning_camera_writes_its_rotation_to_the_catalog() {
+			tokio::task::LocalSet::new()
+				.run_until(async {
+					let fixture = Fixture::start(Duration::from_secs(1), kio::clock::wall()).await;
+					let mut track = fixture.subscribe().await;
+					let camera = fixture.camera_turning();
+					assert_eq!(fixture.catalog.snapshot().video.rotation, None);
+
+					camera.turn(90.0);
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, Some(90.0));
+
+					camera.turn(270.0);
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, Some(270.0));
+
+					camera.turn(0.0);
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, None);
+					fixture.finish().await;
+				})
+				.await
+		}
+
+		/// Turn a camera to 90 over a catalog rotated 270, let the application write `edited`
+		/// over it if any, end the capture, and return the rotation left behind.
+		async fn rotation_after_capture(edited: Option<f64>) -> Option<f64> {
+			let mut fixture = Fixture::start(Duration::from_secs(1), kio::clock::wall()).await;
+			let mut set = fixture.catalog.modify(None).unwrap();
+			set.video.rotation = Some(270.0);
+			set.commit().unwrap();
+
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera_turning();
+			camera.turn(90.0);
+			camera.push_at(surface(), Instant::now());
+			read(&mut track).await;
+			assert_eq!(fixture.catalog.snapshot().video.rotation, Some(90.0));
+			if let Some(edited) = edited {
+				let mut set = fixture.catalog.modify(None).unwrap();
+				set.video.rotation = Some(edited);
+				set.commit().unwrap();
+			}
+			let (catalog, _) = fixture.finish().await;
+			catalog.snapshot().video.rotation
+		}
+
+		/// A turn a capture wrote leaves with it, so a screen share published next on the same
+		/// catalog does not play sideways.
+		#[tokio::test]
+		async fn an_ended_capture_restores_the_rotation_it_replaced() {
+			let left = tokio::task::LocalSet::new()
+				.run_until(rotation_after_capture(None))
+				.await;
+			assert_eq!(left, Some(270.0));
+		}
+
+		/// A rotation the application wrote after the capture's stays when the capture ends.
+		#[tokio::test]
+		async fn an_ended_capture_keeps_a_later_rotation() {
+			let left = tokio::task::LocalSet::new()
+				.run_until(rotation_after_capture(Some(180.0)))
+				.await;
+			assert_eq!(left, Some(180.0));
+		}
+
+		/// A camera that reports no turn, as every one off iOS does, leaves the catalog's rotation
+		/// to the application.
+		#[tokio::test]
+		async fn a_camera_without_a_turn_leaves_the_rotation_alone() {
+			tokio::task::LocalSet::new()
+				.run_until(async {
+					let mut fixture = Fixture::start(Duration::from_secs(1), kio::clock::wall()).await;
+					let mut set = fixture.catalog.modify(None).unwrap();
+					set.video.rotation = Some(180.0);
+					set.commit().unwrap();
+
+					let mut track = fixture.subscribe().await;
+					let camera = fixture.camera();
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, Some(180.0));
 					fixture.finish().await;
 				})
 				.await
@@ -2248,13 +2408,13 @@ mod tests {
 				bandwidth,
 				..Capture::default()
 			};
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
 			let mut run = std::pin::pin!(capture_loop(
 				std::slice::from_mut(&mut producer),
 				&mut source,
 				&options,
-				&clock,
+				&mut capturing,
 				&state
 			));
 			let mut micros = 0;
@@ -2638,9 +2798,15 @@ mod tests {
 
 			let (camera, stream) = camera();
 			let mut source = Streams::new([stream]);
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
-			let mut run = std::pin::pin!(capture_loop(&mut producers, &mut source, &options, &clock, &state));
+			let mut run = std::pin::pin!(capture_loop(
+				&mut producers,
+				&mut source,
+				&options,
+				&mut capturing,
+				&state
+			));
 			let mut micros = 0;
 			let mut accepted = Vec::new();
 			let mut until_accepted = async |want: u64| {
@@ -2701,13 +2867,13 @@ mod tests {
 				backend: encoder::Backend::Named(probe::NO_CUT.into()),
 				..Capture::default()
 			};
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
 			let mut run = std::pin::pin!(capture_loop(
 				std::slice::from_mut(&mut producer),
 				&mut source,
 				&options,
-				&clock,
+				&mut capturing,
 				&state
 			));
 
@@ -2762,13 +2928,13 @@ mod tests {
 				backend: encoder::Backend::Named(probe::PIPELINED.into()),
 				..Capture::default()
 			};
-			let clock = catalog.clock();
+			let mut capturing = catalog.clone();
 			let state = starting();
 			let run = capture_loop(
 				std::slice::from_mut(&mut producer),
 				&mut source,
 				&options,
-				&clock,
+				&mut capturing,
 				&state,
 			);
 

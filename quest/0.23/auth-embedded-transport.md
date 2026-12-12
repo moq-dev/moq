@@ -8,7 +8,7 @@ Non-goals: any Rust change, any change to how the relay sets `transport` or `ide
 
 ## Plan
 
-Decided 2026-12-08 (maintainer, [decision on moq-dev/moq#10696](https://github.com/moq-dev/moq/pull/10696#issuecomment-7501417169)): ✅ keep the TypeScript union unchanged while `version.json` is `phase = "additive"` and add `"embedded"` here in the `0.23.0` API phase (rejected: holding moq-dev/moq#10696 until `phase = "api"`; counting a new member of a catch-guarded Zod enum as additive in `sh/api-diff/breaks.awk`). Widening the exported `Transport` type breaks a caller's exhaustive `switch` or `Record<Transport, ...>`, which `just api-diff --deny` refuses during the additive phase.
+Decided 2026-12-08 (maintainer, [decision on moq-dev/moq#10696](https://github.com/moq-dev/moq/pull/10696#issuecomment-7501417169)): ✅ keep the TypeScript union unchanged while `version.json` is `phase = "additive"` and add `"embedded"` here in `0.23` (`phase = "breaking"`; rejected: holding moq-dev/moq#10696 until `phase = "breaking"`; counting a new member of a catch-guarded Zod enum as additive in `sh/api-diff/breaks.awk`). Widening the exported `Transport` type breaks a caller's exhaustive `switch` or `Record<Transport, ...>`, which `just api-diff --deny` refuses during the additive phase.
 
 Steps:
 - `js/auth/src/contract.ts`: add `"embedded"` to `TransportSchema`'s enum, before `"unknown"`, and replace the doc comment's note that the union lacks it with one line on what `embedded` means.

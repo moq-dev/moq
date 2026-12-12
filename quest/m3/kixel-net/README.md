@@ -13,6 +13,7 @@ Decided 2026-12-06 (maintainer, `/quest-plan`):
 - **Unicast primitives and naming:** ✅ ship native hop-by-hop `stream` and `datagram` forwarding in `kixel-net`, `@kixel/net`, and `moq-relay`, keeping `stream` and `datagram` on the wire/API and reserving `kixel-tcp`/`kixel-udp` for higher-level TCP/UDP proxy layers (rejected: naming wire primitives `kixel-tcp`/`kixel-udp`; deferring unicast forwarding or `@kixel/net` JS).
 - **Bindings and legacy IETF extensions:** ✅ keep `moq-ffi` focused on MoQ (adapt to single-session `moq-net` only; defer `kixel-net` FFI), drop `moq-cluster`, drop the planned `draft-lcurley-moq-meta` extension, and drop `draft-lcurley-moq-socket` from IETF submission while keeping `draft-lcurley-moq-hidden` (rejected: exposing `kixel-net` in `moq-ffi` in `0.23`; keeping `moq-cluster` for `openmoq` interop; keeping `moq-meta` or `moq-socket`).
 - **Pluggable routing (Kixel gossip optional):** ✅ expose a per-request routing interface in `moq-net` (and embeddable in `moq-relay`) so callers can supply manual, regional, or directory-backed clustering without Kixel gossip, with `moq-net` providing the adapter implementing that interface for `kixel_net::route::Node` (no reverse dependency from `kixel-net` to `moq-net`) (rejected: requiring `kixel-net` gossip for all multi-relay clustering).
+- **mDNS follow-up note (2026-12-10, maintainer, `/quest-plan` feature audit):** keep `moq-tokio`'s `mdns` in place for now; consider moving `mdns` to `kixel.ai` when `kixel-net` splits out into its own repo.
 
 This epic's own closing work, once all children merge:
 - End-to-end mixed-version cluster, custom-router, and multi-service acceptance tests over real sessions:
@@ -27,4 +28,4 @@ This epic's own closing work, once all children merge:
 - [Routing guide](/quest/m3/routing-guide.md) - standing route-layer decisions that move under `rs/kixel-net`
 - [Cache-aware routing](/quest/m3/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs
 - [Route health](/quest/m3/route-health/README.md) - metadata-only standby failover on MoQ tracks
-- [Standards announcements note](/quest/m3/ietf-require-announcements-doc.md) - `0.22` caveat superseded by single-session `moq-net`
+- [Standards announcements note](/quest/0.22.x/ietf-require-announcements-doc.md) - `0.22` caveat superseded by single-session `moq-net`

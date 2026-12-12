@@ -32,6 +32,7 @@ listener. Examples:
 [`basic.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-auth/examples/basic.rs)
 and
 [`asymmetric.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-auth/examples/asymmetric.rs).
-The TypeScript twin, [`@moq/auth`](/lib/js/auth), reads the same request,
-builds the same grant, and mints identical tokens.
+The TypeScript twin, [`@moq/auth`](/lib/js/auth), reads the same request
+(except that it reads an `embedded` transport as `unknown`), builds the same
+grant, and mints identical tokens.
 API: [docs.rs/moq-auth](https://docs.rs/moq-auth).

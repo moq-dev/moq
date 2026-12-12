@@ -18,10 +18,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#9598](https://github.com/moq-dev/moq/pull/9598) (`feat/mp4-import`) merges to `main`. Check with `gh pr view 9598 -R moq-dev/moq --json state` (`MERGED`).
-
 ## Closes
 
 - [#11114](https://github.com/moq-dev/moq/issues/11114)

@@ -3,6 +3,9 @@
 	"private": true,
 	"type": "module",
 	"description": "Shared build scripts and Vite plugins for the workspace",
+	"scripts": {
+		"test": "bun test --only-failures"
+	},
 	"exports": {
 		"./vite-plugin-worklet": "./vite-plugin-worklet.ts",
 		"./vite-plugin-libav": "./vite-plugin-libav.ts"

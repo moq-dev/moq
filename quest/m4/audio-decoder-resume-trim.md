@@ -8,7 +8,7 @@ Move rendition-switch audio resume trimming into `moq-audio`'s decoder (keyed on
 
 - Follow-up to [moq-dev/moq#10588](https://github.com/moq-dev/moq/pull/10588), which added separate trims in `moq play` and OBS without expanding `moq-ffi` public API.
 - Requirement from [moq-dev/moq#10588](https://github.com/moq-dev/moq/pull/10588#issuecomment-7422543319): trim only when the replacement rendition provably continues the retired rendition's timeline (same publisher, not just the same broadcast path), so a sibling broadcast (`broadcast: ./other`) restarting its publisher never drops its opening seconds as a replay.
-- Add the resume option to `moq-audio`'s decoder `Options`, expose it in `moq-ffi` and all language wrappers (C, C++, Go, Python, Swift, Kotlin, Dart), and delete the ad-hoc trims in `moq play` and OBS.
+- Add the resume option to `moq-audio`'s decoder `Options`, expose it in `moq-ffi` and all retained language wrappers (C, C++, Go, Python, Swift, Kotlin), and delete the ad-hoc trims in `moq play` and OBS.
 
 ## Closes
 

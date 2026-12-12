@@ -13,6 +13,8 @@ mod complete;
 mod devices;
 mod fetch;
 mod hls;
+#[cfg(test)]
+mod integration;
 mod moq;
 mod play;
 #[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]

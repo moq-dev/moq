@@ -107,45 +107,30 @@ async fn assert_refused(url: url::Url, publisher: bool) {
 	}
 }
 
-/// A path the public rules do not reach is `refused`.
+/// Count path refusals and publishing without a grant separately, with stats disabled.
 #[tokio::test]
-async fn refused_sessions_are_counted() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let mut config = config(dir.path(), false);
-	config.auth.public = vec!["anon".parse().unwrap()];
-	let relay = start(config).await;
-
-	assert_eq!(relay.refused("refused").await, 0);
-	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
-	assert_eq!(relay.refused("refused").await, 1);
-	assert_eq!(relay.refused("forbidden").await, 0);
-	relay.stop().await;
-}
-
-/// The WebSocket path counts a refusal the same way.
-#[tokio::test]
-async fn websocket_refused_sessions_are_counted() {
+async fn admission_refusals_are_counted_by_reason() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path(), true);
-	config.auth.public = vec!["anon".parse().unwrap()];
-	let relay = start(config).await;
-
-	assert_refused(format!("ws://{}/rooms", relay.http).parse().unwrap(), false).await;
-	assert_eq!(relay.refused("refused").await, 1);
-	relay.stop().await;
-}
-
-/// A grant that only allows subscribing refuses a publisher as `forbidden`.
-#[tokio::test]
-async fn forbidden_sessions_are_counted() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let mut config = config(dir.path(), false);
 	config.auth.public_subscribe = vec!["anon".parse().unwrap()];
 	let relay = start(config).await;
 
+	assert_eq!(relay.refused("refused").await, 0);
+	for (index, url) in [
+		format!("https://{}/rooms", relay.quic),
+		format!("ws://{}/rooms", relay.http),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		assert_refused(url.parse().unwrap(), false).await;
+		assert_eq!(relay.refused("refused").await, index as u64 + 1, "{url}");
+		assert_eq!(relay.refused("forbidden").await, 0, "{url}");
+	}
+
 	assert_refused(format!("https://{}/anon", relay.quic).parse().unwrap(), true).await;
 	assert_eq!(relay.refused("forbidden").await, 1);
-	assert_eq!(relay.refused("refused").await, 0);
+	assert_eq!(relay.refused("refused").await, 2);
 	relay.stop().await;
 }
 
@@ -212,6 +197,8 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	config.stats.enabled = true;
 	config.stats.depth = 1;
 	config.stats.node = Some("test".into());
+	// Totals publish on this interval, which each wait below would otherwise sit out.
+	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
@@ -278,6 +265,8 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.enabled = true;
 	config.stats.node = Some("test".into());
+	// Totals publish on this interval, which each wait below would otherwise sit out.
+	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
 	let broadcast = relay
 		.origin

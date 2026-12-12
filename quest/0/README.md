@@ -14,10 +14,10 @@ This is the permanent first milestone in `comparePaths` sort order (`0 < 0.22.0
 
 - **Flaky disables (`quest land`):** `quest land` files merge-queue `flaky/`
   disable quests into the first milestone in `comparePaths` order (`0`, via
-  `firstMilestone()`). Because merge-queue flakes are non-blocking under the
-  questline's flake rule, move every merge-queue `flaky/` quest out of `0` into
-  the open `test-flakes-N` epic in the active patch additive milestone
-  (`0.22.x`) unless a release check or Nightly batch has also hit it.
+  `firstMilestone()`). Because merge-queue flakes are non-blocking, move every
+  merge-queue `flaky/` quest out of `0` per the flake rule in
+  [quest/README.md](/quest/README.md) unless a release check or Nightly batch
+  has also hit it.
 - **Red release-gating suites:** maintainers file red release-gating suite
   blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships
   (which will also target the first milestone in `comparePaths` order).
@@ -27,7 +27,10 @@ This is the permanent first milestone in `comparePaths` sort order (`0 < 0.22.0
 
 Porting a fix onto `release` is release work, not a blocker: the fix lands on
 `main` and deletes its `0` quest, and the port quest goes in the active fixes
-milestone (for example `0.22.0`), so a port never blocks the backport it
+and velocity milestone (`0.22.0`), so a port never blocks the backport it
 describes. Signal-only suite failures (Interop, `quic-interop`,
 `ietf-conformance`, Smoke, Cache, sizes, the OSS scanner, emulated legs, and
-weekly tiers) go to `0.22.x` instead.
+weekly tiers) follow the flake and velocity rule in
+[quest/README.md](/quest/README.md) (`0.22.0` once migrated, with
+`0.22.x/test-flakes-6` holding open non-Interop flakes until
+[moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges).

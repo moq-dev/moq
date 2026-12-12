@@ -37,7 +37,7 @@ Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume/test.rs`
 
 ## Coverage
 
-Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and StaleRecover alike. Run `git log 8d3c0ab006.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `dd515b60a62c9367cd14f875e7b4128dfee861a1`, for ResumeReader and StaleRecover alike. Run `git log dd515b60a6.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

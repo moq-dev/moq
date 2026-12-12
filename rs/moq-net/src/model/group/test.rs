@@ -828,11 +828,25 @@ fn draining_a_parked_group_does_not_lock_the_backlog() {
 	let waiter = kio::Waiter::noop();
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
 	subscriber.set_range(..1);
-	let _unrelated = groups[2].handle.state.read();
-	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
-		panic!("group zero is in range")
-	};
-	assert_eq!(group.start, 0);
+	// Held on another thread, so the poll would block on it rather than nest it under this
+	// thread's locks, which the lock-order checker reports.
+	std::thread::scope(|scope| {
+		// Dropped on a failed assert too, so the holder lets go and the scope can join it.
+		let (release, release_rx) = std::sync::mpsc::channel::<()>();
+		let (held_tx, held) = std::sync::mpsc::channel();
+		let unrelated = &groups[2].handle.state;
+		scope.spawn(move || {
+			let _unrelated = unrelated.read();
+			held_tx.send(()).unwrap();
+			let _ = release_rx.recv();
+		});
+		held.recv().unwrap();
+		let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
+			panic!("group zero is in range")
+		};
+		assert_eq!(group.start, 0);
+		release.send(()).unwrap();
+	});
 }
 
 #[test]

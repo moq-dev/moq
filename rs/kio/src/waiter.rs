@@ -604,7 +604,9 @@ mod tests {
 		// 8 B; Darwin boxes its pthread mutex behind a 16 B one, once per lock, and a
 		// smaller one (2 B on Windows) leaves room.
 		let mutexes = 2 * std::mem::size_of::<std::sync::Mutex<()>>().saturating_sub(8);
-		assert!(state <= 200 + mutexes, "Channel<()> grew to {state} B");
+		// The lock-order checker's construction site, which only debug builds keep.
+		let site = std::mem::size_of::<crate::order::Site>();
+		assert!(state <= 200 + mutexes + site, "Channel<()> grew to {state} B");
 	}
 
 	/// Wakes made under a hold go out when the outermost hold drops, never before.

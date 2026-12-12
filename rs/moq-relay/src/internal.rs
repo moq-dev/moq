@@ -1851,7 +1851,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn announce_metrics_keep_retired_totals() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let producer = moq_tokio::origin::spawn().with_stats(
@@ -2122,7 +2122,7 @@ mod tests {
 
 	/// The whole `/metrics` series set for one fixture of every source, pinned so a
 	/// renamed, relabeled, or retyped series fails here rather than on a dashboard.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn metrics_series_are_pinned() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let edge = stats.tier(moq_net::stats::Tier::new(moq_net::Path::from_static("edge")));

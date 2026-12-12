@@ -42,8 +42,9 @@ as per-tenant accounts in the pool with debt charged to the tenant over its
 share, before building.
 
 Open, for the design: what keys a tenant, such as the grant root, which
-exists today. Pick the same key as
-[broadcast fairness](/quest/m5/broadcast-fairness.md)'s tenant keying.
+exists today (cluster broadcast fairness in
+[moq-dev/moq#11267](https://github.com/moq-dev/moq/issues/11267) was closed as
+speculative until auth carries tenant identity).
 
 Decided 2026-11-22 (/quest-plan on evicting the latest group and reordering
 the LRU; the maintainer confirmed that goal, then asked the agent to judge
@@ -126,4 +127,3 @@ Wire: none.
 ## Related
 
 - [Tiered RAM-governed live-group cache and warm-start head](/quest/m3/unbounded-groups/dynamic-tail.md) - will unpin already-read live-group bytes into Tier 1-3 eviction
-- [Broadcast fairness](/quest/m5/broadcast-fairness.md) - the same tenant fair share on cluster links

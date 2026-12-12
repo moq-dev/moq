@@ -24,5 +24,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Debug moq-relay fits Windows's 1 MiB main stack](/quest/0.22.0/relay-windows-main-stack.md) - also boxes oversized `moq-relay` debug futures
-- [Cut just check Rust CPU](/quest/0.22.x/cut-just-check-rust-cpu.md) - sibling Rust compile-CPU reductions
 - [Spawn audit](/quest/m3/spawn-audit.md) - removes unnecessary library spawns over time

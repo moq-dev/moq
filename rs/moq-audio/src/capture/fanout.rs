@@ -223,10 +223,11 @@ mod tests {
 			assert_eq!(current.data[0], index as f32);
 			assert!(!current.gap);
 		}
-		let state = producer.state.read();
-		assert_eq!(state.buffers.len(), 8);
-		assert_eq!(state.samples, 7680);
-		drop(state);
+		{
+			let state = producer.state.read();
+			assert_eq!(state.buffers.len(), 8);
+			assert_eq!(state.samples, 7680);
+		}
 		let resumed = slow.read().await.unwrap();
 		assert_eq!(resumed.data[0], 32.0);
 		assert!(resumed.gap);

@@ -12,7 +12,7 @@ default:
 # local ffi via replace). Skips cleanly if cargo, go, or uniffi-bindgen-go is
 # missing. This runs the tests too, so there is no separate `just go test`.
 
-# Build moq-ffi, run uniffi-bindgen-go, then `go build`/`go vet`/`go test`.
+# Build moq-ffi, run uniffi-bindgen-go, then `go vet` and `go test -race`.
 check:
     bash ../sh/go/check.sh
 

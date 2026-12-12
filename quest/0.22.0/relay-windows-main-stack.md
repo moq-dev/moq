@@ -19,7 +19,7 @@ changing relay behavior.
 - Same class as `moq` itself, fixed by
   [moq-dev/moq#10563](https://github.com/moq-dev/moq/pull/10563): follow its
   approach (decided there: box, don't raise the stack) and its regression test,
-  `rs/moq-cli/tests/integration/stack.rs`.
+  `rs/moq-cli/src/integration/stack.rs`.
   The native Windows test failures in `moq-mux` and `moq-cli` were fixed separately
   (finished in [moq-dev/moq#10663](https://github.com/moq-dev/moq/pull/10663));
   none of them covered `moq-relay`.

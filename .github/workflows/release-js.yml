@@ -46,9 +46,9 @@ jobs:
           package-manager-cache: false
 
       - name: Install dependencies
-        run: nix develop --command just js install frozen
+        run: nix develop .#js --command just js install frozen
 
       - name: Release packages
         env:
           DRY_RUN: ${{ github.event_name != 'push' }}
-        run: nix develop --command bun --filter '*' release
+        run: nix develop .#js --command bun --filter '*' release

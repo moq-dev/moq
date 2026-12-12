@@ -19,10 +19,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) (`quest/m3/unbounded-groups/js-flights.md`) merges to `main`. Check with `gh pr view 10990 -R moq-dev/moq --json state` (`MERGED`).
-
 ## Closes
 
 - [#11112](https://github.com/moq-dev/moq/issues/11112)

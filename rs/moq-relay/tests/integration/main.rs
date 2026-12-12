@@ -39,6 +39,8 @@ mod lan_mesh;
 mod logs;
 mod memory;
 mod peer_limits;
+#[cfg(feature = "test-support")]
+mod peer_link;
 mod public_rules;
 #[cfg(feature = "test-support")]
 mod quic_sim;

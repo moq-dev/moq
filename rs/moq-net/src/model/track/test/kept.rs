@@ -353,7 +353,9 @@ fn a_session_past_its_budget_releases_floors_before_any_live_edge() {
 	}
 	let used = broadcast.edges.used();
 	assert!(used <= LIMIT, "the session is back within its budget: {used}");
-	let floors = low.state.read().floor_len() + high.state.read().floor_len();
+	// Read one at a time: a temporary guard lives to the end of its statement.
+	let low_floors = low.state.read().floor_len();
+	let floors = low_floors + high.state.read().floor_len();
 	assert!(floors < 10, "floors gave up their protection: {floors} left");
 	assert_eq!(cached(&low, 0..8), (0..8).collect::<Vec<_>>(), "released, not evicted");
 

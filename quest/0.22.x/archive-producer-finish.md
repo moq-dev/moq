@@ -217,4 +217,4 @@ Stored format: none. Wire: none.
 ## Related
 
 - [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492) - made a track's `end` only a clean finish, which a requested finish writes
-- [Finished replay settles when its newest group was dropped](/quest/m3/archive-finish-pruned-newest.md) - the replay side of a clean `end`, including over lifecycle-expired history
+- [Finished replay settles when its newest group was dropped](/quest/0.22.0/archive-finish-pruned-newest.md) - the replay side of a clean `end`, including over lifecycle-expired history

@@ -296,7 +296,8 @@ impl std::fmt::Debug for Reporter {
 }
 
 /// One filter running on a source's samples.
-pub(crate) trait Stage: Send {
+/// `Any` lets a test reach a stage's own state through a [`Runner`].
+pub(crate) trait Stage: Send + std::any::Any {
 	/// Process interleaved frames in place.
 	///
 	/// Only a stage whose delay grows may shorten the block: it holds back

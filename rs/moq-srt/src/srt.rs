@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use kio::clock::{self, Instant};
 use kodecs_srt::access::RejectReason;
-use kodecs_srt::caller::{Connect, ConnectionResult};
+use kodecs_srt::caller::{ConclusionStep, Connect, InductionStep};
 use kodecs_srt::connection::{self, ConnectionSettings, DuplexConnection};
 use kodecs_srt::listener::{
 	AccessControlRequest, AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId,
@@ -546,40 +546,54 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: Socke
 	let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
 	let socket = Arc::new(UdpSocket::bind(local).await?);
 	let clock = Clock::start();
-	let mut connect = Connect::new(remote, local.ip(), settings, Some(stream_id));
+	let connect = Connect::new(remote, local.ip(), settings, Some(stream_id));
 
 	let ipv6 = local.is_ipv6();
 	let handshake = async {
 		let mut buffer = Vec::new();
 		let mut out = Vec::new();
-		let mut tick = Instant::now();
-		loop {
-			let result = tokio::select! {
+		let (mut induction, packet) = connect.start();
+		let _ = send(&socket, &mut out, &packet).await;
+		let mut tick = Instant::now().saturating_add(TICK);
+		let mut conclusion = loop {
+			tokio::select! {
 				_ = clock::sleep_until(tick) => {
 					tick = Instant::now().saturating_add(TICK);
-					connect.handle_tick()
+					let _ = send(&socket, &mut out, &induction.retransmit()).await;
 				}
-				packet = receive(&socket, ipv6, &mut buffer) => connect.handle_packet(packet, clock.now()),
-			};
-			match result {
-				ConnectionResult::SendPacket(packet) => {
-					let _ = send(&socket, &mut out, &packet).await;
-				}
-				ConnectionResult::Connected(packet, connection) => {
-					if let Some(packet) = packet {
+				packet = receive(&socket, ipv6, &mut buffer) => match induction.handle_packet(packet, clock.now()) {
+					InductionStep::Concluding(next, packet) => {
 						let _ = send(&socket, &mut out, &packet).await;
+						break next;
 					}
-					return Ok(connection);
-				}
-				ConnectionResult::Reject(packet, reject) => {
-					if let Some(packet) = packet {
-						let _ = send(&socket, &mut out, &packet).await;
+					InductionStep::Pending(next) => induction = next,
+					InductionStep::NotHandled(next, err) => {
+						tracing::debug!(%remote, %err, "ignored an SRT handshake packet");
+						induction = next;
 					}
-					return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reject));
+					InductionStep::Failure(err) => return Err(err),
+				},
+			}
+		};
+		tick = Instant::now().saturating_add(TICK);
+		loop {
+			tokio::select! {
+				_ = clock::sleep_until(tick) => {
+					tick = Instant::now().saturating_add(TICK);
+					let _ = send(&socket, &mut out, &conclusion.retransmit()).await;
 				}
-				ConnectionResult::Failure(err) => return Err(err),
-				ConnectionResult::NotHandled(err) => tracing::debug!(%remote, %err, "ignored an SRT handshake packet"),
-				ConnectionResult::NoAction | ConnectionResult::RequestAccess(_) => {}
+				packet = receive(&socket, ipv6, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
+					ConclusionStep::Connected(connection) => return Ok(connection),
+					ConclusionStep::Rejected(reject) => {
+						return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reject));
+					}
+					ConclusionStep::Pending(next) => conclusion = next,
+					ConclusionStep::NotHandled(next, err) => {
+						tracing::debug!(%remote, %err, "ignored an SRT handshake packet");
+						conclusion = next;
+					}
+					ConclusionStep::Failure(err) => return Err(err),
+				},
 			}
 		}
 	};

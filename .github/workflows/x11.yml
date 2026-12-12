@@ -16,8 +16,9 @@ jobs:
   capture:
     name: SHM and GetImage
     runs-on: ubuntu-24.04-arm
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -31,12 +32,9 @@ jobs:
       - uses: ./.github/actions/nix
       - name: Rust cache
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - name: Capture comparison
         id: capture
-        run: nix develop --command just rs x11-bench-ci
+        run: nix develop .#rs --command just rs x11-bench-ci
         env:
           MOQ_X11_BENCH_LOG: ${{ runner.temp }}/x11-capture-benchmark.log
       # Only after the comparison ran, so a setup failure stays the job's only error.

@@ -14,7 +14,7 @@ do:
 - libmoq's `MOQ_CONTAINER_FORMAT_MP4` (4, appended to `moq_container_format`),
   moq-ffi's `MoqContainerFormat::mp4`, and the Go wrapper's
   `media.Mp4ContainerFormat()` select `import::ContainerFormat::Mp4`, and the
-  Python, Swift, Kotlin, Dart, C, and C++ docs say so.
+  Python, Swift, Kotlin, C, and C++ docs say so.
 
 Non-goals: changing what the MP4 import publishes or refuses.
 
@@ -25,8 +25,9 @@ Decided 2026-12-07 (maintainer, takeover of
 ✅ land the MP4 import additively while `main` is in `phase = "additive"`, and
 move the variant rename, the re-export's removal, and the libmoq, moq-ffi, and
 Go additions here (rejected: park the whole PR until `phase = "api"`).
-`just api-diff` counts a line added inside an existing C enum or UniFFI object
-as a break, which is why the binding additions wait too.
+`just api-diff` counts libmoq's new C enum constant as a break, which is why
+the binding additions wait too (moq-ffi's `MoqContainerFormat::mp4` alone would
+now read as an addition).
 
 - Rename the variant in `rs/moq-mux/src/error.rs` and delete the `pub use` in
   `rs/moq-mux/src/container/fmp4/mod.rs`. Update what names either: the fMP4
@@ -50,8 +51,4 @@ as a break, which is why the binding additions wait too.
 
 Public API: breaking in moq-mux (`Error::Cmaf`, `fmp4::{Error, Result}`);
 additive in libmoq, moq-ffi, and the Go wrapper, though `just api-diff`
-reports the C and UniFFI additions as breaks. Wire: none.
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#9598](https://github.com/moq-dev/moq/pull/9598) lands `container::isobmff` and `mp4::Import`; check with `gh pr view 9598 --repo moq-dev/moq --json state`
+reports libmoq's C enum addition as a break. Wire: none.

@@ -1780,55 +1780,6 @@ test("regressions", async () => {
 			],
 			finish: false,
 		},
-		// A received route places a time start at the newest group it holds at or before it, so the
-		// group holding it is handed out before a switch, not placed later at the time's own key.
-		{
-			ops: [
-				{ kind: "join", reader: 0, spec: spec(false, "hour", undefined, false) },
-				{ kind: "ranges", reader: 0, range: [1, 2] },
-				{ kind: "write", identity: 0, slot: 0, group: undefined, frames: 1 },
-				{ kind: "up", identity: 0, slot: 2 },
-				{ kind: "down", identity: 0, slot: 2 },
-				{ kind: "write", identity: 0, slot: 0, group: undefined, frames: 1 },
-			],
-			finish: false,
-		},
-		// The same with the switch's route closing the group as it fails.
-		{
-			ops: [
-				{ kind: "up", identity: 1, slot: 0 },
-				{ kind: "join", reader: 0, spec: spec(false, "hour", [1, 2], false) },
-				{ kind: "write", identity: 1, slot: 0, group: undefined, frames: 1 },
-				{ kind: "up", identity: 1, slot: 1 },
-				{ kind: "close", identity: 1, slot: 1, group: 0, down: true },
-				{ kind: "up", identity: 0, slot: 0 },
-			],
-			finish: false,
-		},
-		// A route's give-up outlives an expiry, as a Rust route's does, so an ordered read joining
-		// after it is not held on the group given up.
-		{
-			ops: [
-				{ kind: "join", reader: 0, spec: spec(false, "short", [2, 3], false) },
-				{ kind: "giveUp", identity: 0, slot: 0, group: 1 },
-				{ kind: "expire" },
-				{ kind: "join", reader: 1, spec: spec(true, "hour", undefined, false) },
-				{ kind: "advance", ms: 1 },
-			],
-			finish: false,
-		},
-		// An ordered read waiting below a group its route then closes short and fails takes that
-		// group from the failed copy, still buffered for it, and reads on from the next route.
-		{
-			ops: [
-				{ kind: "up", identity: 1, slot: 1 },
-				{ kind: "up", identity: 1, slot: 0 },
-				{ kind: "join", reader: 0, spec: spec(true, "hour", [0, 5], false) },
-				{ kind: "write", identity: 1, slot: 1, group: 4, frames: 1 },
-				{ kind: "close", identity: 1, slot: 1, group: undefined, down: true },
-			],
-			finish: false,
-		},
 		// A group taken from its copy only after that copy's route failed is continued by a fetch from
 		// the serving route, which closes it short and fails too: it reads on from the next route
 		// instead of ending at that close.

@@ -2302,8 +2302,8 @@ impl Producer {
 		}
 
 		let producer = self.first_frame_track();
-		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
+		let track = producer.as_ref().map(|producer| (producer, producer.read()));
+		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2361,13 +2361,7 @@ impl Producer {
 		self.advance_largest(&state);
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
-		if let Some(track) = &track {
-			track.first_frame(self.handle.info.start, bound);
-		}
-		drop(track);
-		if first {
-			self.handle.reveal_started(producer);
-		}
+		self.handle.frame_started(track, first, bound);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -2417,8 +2411,8 @@ impl Producer {
 		let count = frames.len();
 		let bytes: u64 = frames.filled().iter().map(|frame| frame.payload.len() as u64).sum();
 		let producer = self.first_frame_track();
-		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
+		let track = producer.as_ref().map(|producer| (producer, producer.read()));
+		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2518,13 +2512,7 @@ impl Producer {
 		};
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
-		if let Some(track) = &track {
-			track.first_frame(self.handle.info.start, bound);
-		}
-		drop(track);
-		if first {
-			self.handle.reveal_started(producer);
-		}
+		self.handle.frame_started(track, first, bound);
 
 		self.handle.cache.settle(now);
 		if let Some(latest) = latest {
@@ -2600,8 +2588,8 @@ impl Producer {
 		let scratch = self.handle.track.compressed() && header.inflated.is_none();
 
 		let producer = self.first_frame_track();
-		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
+		let track = producer.as_ref().map(|producer| (producer, producer.read()));
+		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2674,13 +2662,7 @@ impl Producer {
 		let first = self.handle.mark_started();
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
-		if let Some(track) = &track {
-			track.first_frame(self.handle.info.start, bound);
-		}
-		drop(track);
-		if first {
-			self.handle.reveal_started(producer);
-		}
+		self.handle.frame_started(track, first, bound);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -2869,7 +2851,7 @@ impl Producer {
 		drop(state);
 		// An empty group counts as content once it ends.
 		if first {
-			self.handle.reveal_started(None);
+			self.handle.reveal_started();
 		}
 		// A finished group can no longer raise the track's largest, which may end its stream.
 		// A copy a transport bound cut short finished only its own range.
@@ -3476,7 +3458,7 @@ impl Handle {
 	/// counts as content now, as a first frame would make it.
 	pub(super) fn settle_head(&self, adopted: Adopted) {
 		if adopted.first {
-			self.reveal_started(None);
+			self.reveal_started();
 		}
 		self.cache.settle(adopted.now);
 		if let Some(latest) = adopted.latest {
@@ -3731,22 +3713,43 @@ impl Handle {
 
 	/// Record the first frame opening or the group finishing under the group lock, before
 	/// dropping the guard wakes `poll_started`. Returns `true` the first time, telling the
-	/// caller to notify the track with [`Self::reveal_started`] once the group lock is released.
+	/// caller to notify the track after releasing the group lock.
 	fn mark_started(&self) -> bool {
 		!self.alive.started.swap(true, Ordering::Release)
 	}
 
-	/// The first frame opened or the group finished: tell the track once, so it re-judges
-	/// the reads that skipped this group while it was frameless. Called with the group
-	/// lock released, since the track's is taken first.
-	///
-	/// `track` is the track a first frame already reached, so stamping a group upgrades
-	/// its link once.
-	fn reveal_started(&self, track: Option<kio::Producer<track::TrackState>>) {
-		let Some(track) = track.or_else(|| self.cache.track()) else {
-			return;
-		};
-		let answers = track.read().reveal(self);
+	/// Publish the checked timestamp bound and first frame under the track guard
+	/// already used to read the group's neighbors.
+	fn frame_started(
+		&self,
+		track: Option<(&kio::Producer<track::TrackState>, kio::Ref<'_, track::TrackState>)>,
+		first: bool,
+		bound: Option<Timestamp>,
+	) {
+		match track {
+			Some((producer, state)) => {
+				state.first_frame(self.start, bound);
+				if first {
+					self.reveal_under(producer, state);
+				}
+			}
+			None if first => self.reveal_started(),
+			None => {}
+		}
+	}
+
+	/// Tell the track once a group starts without holding a track guard, as on an
+	/// untimed frame or a finish with no frames.
+	fn reveal_started(&self) {
+		if let Some(track) = self.cache.track() {
+			self.reveal_under(&track, track.read());
+		}
+	}
+
+	/// Wake the reads that passed over this group while it was frameless.
+	fn reveal_under(&self, track: &kio::Producer<track::TrackState>, state: kio::Ref<'_, track::TrackState>) {
+		let answers = state.reveal(self);
+		drop(state);
 		if answers && let Ok(mut state) = track.write() {
 			state.shown(self.start);
 		}

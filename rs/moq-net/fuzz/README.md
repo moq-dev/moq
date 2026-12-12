@@ -27,8 +27,8 @@ corpus and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
 
-The target bodies are not in `fuzz_targets/`; they are in `moq-net`'s `fuzz`
-module (`src/fuzz.rs`), and the files here are one-line shims. Two reasons:
+The target bodies are not in the shims in `fuzz/fuzz_targets/moq-net/`; they are in `moq-net`'s `fuzz`
+module (`src/fuzz.rs`), and the shims are one line each. Two reasons:
 
 - `lite` and `ietf` are private modules, so an outside crate cannot reach a single
   decoder.
@@ -38,13 +38,13 @@ module (`src/fuzz.rs`), and the files here are one-line shims. Two reasons:
 `just rs fuzz` regenerates `seeds/` from `moq_net::fuzz::seeds()` before each run, so
 the corpus follows the dispatch instead of rotting beside it. libFuzzer writes what it
 discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/` and `artifacts/`. `just rs fuzz --minimize <target>` shrinks
+`seeds/`. `just rs fuzz --minimize <target>` shrinks
 the corpus once it has grown.
 
-Calling `cargo fuzz` directly skips `just rs fuzz`, which turns off the release
-profile's fat LTO (it drops the sanitizer-coverage globals, so the link fails) and
-symbol stripping. Prefix direct calls with
-`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=none`.
+Every target is a binary of the one `fuzz/` package at the repository root, its own
+workspace so nothing else compiles libFuzzer. Call `cargo fuzz` directly from the root
+with `--fuzz-dir fuzz`, after `cp Cargo.lock fuzz/Cargo.lock` so the dependencies resolve
+as the root workspace pins them, as `just rs fuzz` does.
 
 ## What the targets assert
 
@@ -108,11 +108,11 @@ express it again.
 
 ## When something crashes
 
-libFuzzer writes the input to `artifacts/<target>/crash-<hash>` and prints the `cargo fuzz`
-command to reproduce it (add the prefix above). Fix the bug, then commit the input:
+libFuzzer writes the input to `fuzz/artifacts/<target>/crash-<hash>` and prints the `cargo fuzz`
+command to reproduce it. Fix the bug, then commit the input:
 
 ```bash
-cp rs/moq-net/fuzz/artifacts/ingest/crash-<hash> rs/moq-net/fuzz/regressions/ingest/
+cp fuzz/artifacts/ingest/crash-<hash> rs/moq-net/fuzz/regressions/ingest/
 ```
 
 `fuzz::tests::regressions` replays everything under `regressions/<target>/` as part of

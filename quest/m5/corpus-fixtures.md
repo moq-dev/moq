@@ -16,7 +16,7 @@ Moved to m5 2026-11-12 (maintainer, /quest-audit): no consumer; parked rather th
 
 - Move the file and update its readers: `rs/moq-auth/src/corpus.rs`
   (`include_str!` and the module doc) and `js/auth/src/corpus.test.ts`.
-- `tests/` keeps only integration test targets (`released_token.rs`).
+- `tests/` keeps only the `integration` test target (`tests/integration/`).
 - The audio jitter corpora under `doc/concept/audio-jitter/` stay: the spec
   document cites them as its own conformance data, not one crate's.
 

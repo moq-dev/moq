@@ -22,6 +22,17 @@ Per-platform, picked at compile time:
 - **macOS**: AVFoundation (camera) and ScreenCaptureKit (display, window, or
   application), yielding zero-copy `CVPixelBuffer` surfaces straight to
   VideoToolbox.
+- **iOS**: AVFoundation (camera) and ReplayKit (this app's own screen, the
+  default `capture::Source::Display`), the same zero-copy surfaces. Capture
+  pauses while the app is in the background and resumes on return, but a call
+  or lock that stops ReplayKit ends the screen capture with its error; start it
+  again to resume. A camera
+  reports the turn that shows it upright as the phone rotates (iOS 17 and
+  later), which `encode::publish_capture` writes to the catalog's `rotation`.
+  A requested size picks the nearest camera session preset; the screen keeps
+  its own size. The app's Info.plist needs `NSCameraUsageDescription` to open
+  a camera. The whole device's screen, through a broadcast upload extension,
+  is not covered.
 - **Linux**: native V4L2 (camera; YUYV resampled, MJPEG via `zune-jpeg`) and
   native X11 monitor/window selection and capture, plus xdg-desktop-portal +
   PipeWire for a picker-chosen screen or window (`capture::Source::Portal`,

@@ -20,7 +20,7 @@ Implementation notes:
   - Keep `.github/workflows/alert.yml` active for any publishing trigger or cancelled-publisher rule that the deployed `kixel.quest` detector does not yet cover; only delete `alert.yml` once `kixel.quest` is verified on scheduled runs, publishing triggers, and cancelled publishes.
 - Delete `.github/workflows/alert.yml`, `sh/gh/alert.sh`, and `sh/gh/alert.test.ts`.
 - Remove the `alert` recipe from `.github/justfile`, any `alert.sh check-coverage` / `alert.test.ts` call from `just gh check` / `just gh test` / `sh/dispatch.sh`, and the `alert` environment row from `infra/README.md`.
-- Update stale `alert.yml` mentions in open quests (`quest/m3/audit-cost.md`, `quest/m3/ffi-tag-queue.md`, `quest/m4/workflow-audit-followups.md`) to point to `kixel.quest` alert monitoring.
+- Update stale `alert.yml` mentions in open quests (`quest/m3/audit-cost.md`, `quest/0.22.0/ffi-tag-queue.md`, `quest/m4/workflow-audit-followups.md`) to point to `kixel.quest` alert monitoring.
 - Delete the unused `alert` GitHub Environment (and its `DISCORD_WEBHOOK` secret) on `moq-dev/moq` once merged.
 
 Tests: `just ci` passes with `alert.yml`, `sh/gh/alert.sh`, and `sh/gh/alert.test.ts` removed and no remaining references in workflows, scripts, or docs.

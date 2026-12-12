@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 /// The bump lands on the publisher side and survives a second drain while
 /// an announce guard still holds the entry.
-#[test]
-fn bump_publisher_bytes_stays_while_announced() {
+#[kio::test]
+async fn bump_publisher_bytes_stays_while_announced() {
 	use futures::FutureExt;
 
 	let registry = crate::stats::Registry::new(crate::stats::Config::new());

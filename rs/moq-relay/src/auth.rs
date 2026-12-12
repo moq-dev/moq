@@ -845,6 +845,11 @@ impl Auth {
 	}
 
 	/// A fresh `connect` request for this relay, before the transport's facts are filled in.
+	///
+	/// An embedder that accepts sessions on a transport of its own passes
+	/// [`moq_auth::Transport::Embedded`] and sets [`identity`](Request::identity) to the
+	/// peer that transport's handshake verified, which [`admit`](Self::admit) hands to
+	/// the decider unchanged.
 	pub fn request(&self, transport: moq_auth::Transport, path: impl Into<String>) -> Request {
 		let mut request = Request::new(self.node.as_ref(), transport, path);
 		request.relay = Some(RELAY.to_string());

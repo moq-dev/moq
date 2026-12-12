@@ -177,8 +177,17 @@ impl Drop for Session {
 	}
 }
 
+/// `kVTInvalidSessionErr`: the system tore the session down under us, as iOS
+/// does to a hardware encoder while its app is in the background.
+const INVALID_SESSION: i32 = -12903;
+
 pub(crate) struct VideoToolbox {
 	session: Session,
+	/// What the session was opened with, to open it again after the system
+	/// invalidates it.
+	config: Config,
+	/// The rate last set, which a reopened session takes over.
+	bitrate: u64,
 	/// `{ ForceKeyFrame: true }`, built once and reused for forced IDRs.
 	force_keyframe: CFRetained<CFDictionary>,
 	framerate_numerator: i32,
@@ -313,6 +322,8 @@ impl VideoToolbox {
 			.map_err(|_| Error::codec(anyhow::anyhow!("VideoToolbox frame-rate numerator exceeds i32")))?;
 		Ok(Self {
 			session,
+			config: config.clone(),
+			bitrate: config.resolved_bitrate().as_bps(),
 			force_keyframe,
 			framerate_numerator,
 			framerate_denominator: i64::from(config.framerate.denominator()),
@@ -325,8 +336,20 @@ impl VideoToolbox {
 	}
 }
 
-impl Backend for VideoToolbox {
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+impl VideoToolbox {
+	/// Open the session again with the same settings and the current rate,
+	/// after the system invalidated the last one. The next frame opens a group,
+	/// since the new session carries no reference frames.
+	fn reopen(&mut self) -> Result<(), Error> {
+		let bitrate = self.bitrate;
+		*self = Self::new(&self.config)?;
+		self.bitrate = bitrate;
+		set_rate(&self.session, bitrate, self.burst, self.frame_drops)
+	}
+
+	/// Encode one frame, or return `Ok(false)` when the system had invalidated
+	/// the session, leaving nothing encoded.
+	fn encode_once(&mut self, frame: &Frame, cut: bool) -> Result<bool, Error> {
 		self.session.sink.error = None;
 		// `complete_frames` below forces this frame out before returning, so every
 		// access unit the callback sees until then came from it.
@@ -364,6 +387,9 @@ impl Backend for VideoToolbox {
 				ptr::null_mut(),
 			)
 		};
+		if status == INVALID_SESSION {
+			return Ok(false);
+		}
 		if status != 0 {
 			return Err(Error::codec(anyhow::anyhow!(
 				"VTCompressionSessionEncodeFrame failed: {status}"
@@ -385,7 +411,23 @@ impl Backend for VideoToolbox {
 		}
 		// A dropped frame comes back with no packet and no error.
 		self.keyframe_pending = cut && self.session.sink.ready.len() == before;
-		Ok(())
+		Ok(true)
+	}
+}
+
+impl Backend for VideoToolbox {
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+		if self.encode_once(frame, cut)? {
+			return Ok(());
+		}
+		tracing::info!("VideoToolbox session invalidated; reopening it");
+		self.reopen()?;
+		match self.encode_once(frame, true)? {
+			true => Ok(()),
+			false => Err(Error::codec(anyhow::anyhow!(
+				"VideoToolbox invalidated a newly opened session ({INVALID_SESSION})"
+			))),
+		}
 	}
 
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
@@ -400,7 +442,9 @@ impl Backend for VideoToolbox {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// Both rate keys are settable on a live session and take effect without
 		// an IDR, which is exactly what the rate control loop wants.
-		set_rate(&self.session, bitrate, self.burst, self.frame_drops)
+		set_rate(&self.session, bitrate, self.burst, self.frame_drops)?;
+		self.bitrate = bitrate;
+		Ok(())
 	}
 
 	fn can_cut(&self) -> bool {
@@ -736,6 +780,34 @@ mod tests {
 		assert_eq!(status, 0);
 		let value = unsafe { CFRetained::from_raw(NonNull::new(value).unwrap()) };
 		value.downcast_ref::<CFNumber>().unwrap().as_i32().unwrap()
+	}
+
+	/// iOS invalidates a hardware session while its app is in the background.
+	/// The next frame reopens it at the rate last set and opens a group, rather
+	/// than failing the stream.
+	#[test]
+	fn an_invalidated_session_reopens_at_the_current_rate_with_a_keyframe() {
+		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let size = config.size();
+		let frame = |index: u64| {
+			Frame::new(
+				moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+				Surface::I420(I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap()),
+			)
+		};
+		let mut encoder = VideoToolbox::new(&config).unwrap();
+		assert_eq!(encoder.encode_all(&frame(0), false).unwrap().len(), 1);
+		assert!(!encoder.encode_all(&frame(1), false).unwrap()[0].keyframe);
+		encoder.set_bitrate(123_000).unwrap();
+		unsafe { encoder.session.invalidate() };
+
+		let packets = encoder.encode_all(&frame(2), false).unwrap();
+		assert_eq!(packets.len(), 1);
+		assert!(packets[0].keyframe, "a reopened session has no reference frame");
+		assert_eq!(
+			read_number(&encoder.session, unsafe { kVTCompressionPropertyKey_AverageBitRate }),
+			123_000
+		);
 	}
 
 	/// Opening says whether VideoToolbox chose hardware, so a software fallback shows in logs.

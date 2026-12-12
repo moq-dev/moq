@@ -113,7 +113,7 @@ jobs:
       # dart/moq_ffi/lib/src is not in git. The package must carry the generated
       # bindings, since a consumer installing from pub.dev has no generator.
       - name: Generate bindings
-        run: nix develop --command just dart generate
+        run: nix develop .#ffi --command just dart generate
 
       - name: Stage and check package
         env:

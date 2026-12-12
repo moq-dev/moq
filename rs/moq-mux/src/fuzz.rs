@@ -4,7 +4,7 @@
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
 //! ingest or a subscriber does, and returns whether the input was accepted. [`run`] wraps a target
 //! with the invariant the fuzzer checks beyond "no panic": heap traffic bounded in proportion to
-//! the input. The bodies live here rather than in `fuzz/fuzz_targets/` so the tests below replay
+//! the input. The bodies live here rather than in the root `fuzz/` package's shims so the tests below replay
 //! them on stable, which is what turns a crash the fuzzer found into a regression `just check`
 //! runs.
 //!
@@ -22,7 +22,7 @@ use crate::import::{ContainerFormat, ContainerInit, Demuxer, StreamFormat, Track
 /// checked against.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-mux/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("fmp4", fmp4),
 	("mp4", mp4),

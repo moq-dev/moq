@@ -35,5 +35,5 @@ jobs:
       - uses: ./.github/actions/nix
 
       - name: Video
-        run: nix develop --command just test video
+        run: nix develop .#js --command just test video
         shell: bash -leo pipefail {0}

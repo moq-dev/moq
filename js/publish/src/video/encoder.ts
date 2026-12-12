@@ -82,7 +82,8 @@ export interface Config {
 
 	/**
 	 * Cap the encoded frame rate. If set below the captured rate, frames are dropped to hit this target.
-	 * Also feeds the bitrate calculation and the encoder config. If unset, the captured track's rate is used.
+	 * Also feeds the bitrate calculation and the encoder config. Defaults to the source's nominal rate,
+	 * or 30 fps when the source reports no usable rate.
 	 */
 	frameRate?: number;
 }
@@ -1039,9 +1040,10 @@ export class Encoder {
 }
 
 // The source's nominal frame rate: what the capture device settled on, or what a frame stream
-// declared. Undefined when nothing reports one.
+// declared. A manually driven canvas can report zero when it has no nominal rate.
 function sourceFrameRate(source: Source): number | undefined {
-	return "frames" in source ? source.frameRate : normalizeSource(source).track.getSettings().frameRate;
+	const rate = "frames" in source ? source.frameRate : normalizeSource(source).track.getSettings().frameRate;
+	return rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : undefined;
 }
 
 // The knobs a probe encodes with, besides the dimensions.
@@ -1075,6 +1077,9 @@ type Detected = Probe & { slot: Slot<Catalog.VideoConfig> };
 // which levels off toward 10 Mbps (720p30 = 4.0, 1080p30 = 6.0, 4K30 = 8.5 Mbps), then the frame rate
 // and the codec's scale. Change them together.
 function ceiling(codec: string, dimensions: { width: number; height: number }, target: Target): number {
+	if (!Number.isFinite(target.framerate) || target.framerate <= 0)
+		throw new Error(`frameRate must be a finite number greater than 0: ${target.framerate}`);
+
 	// NOTE: dimensions already factors in user provided maxPixels.
 	const megapixels = (target.maxPixels ?? dimensions.width * dimensions.height) / 1e6;
 

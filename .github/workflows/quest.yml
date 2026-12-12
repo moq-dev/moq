@@ -43,7 +43,7 @@ jobs:
       # The whole tree, unscoped: a push has no base to diff against.
       #
       # Only the quest package, not `nix develop`: the dev shell compiles
-      # uniffi-bindgen-go from source whenever cache.yml hasn't pushed it for
+      # uniffi-bindgen-go from source whenever cache-warm.yml hasn't pushed it for
       # this flake.lock yet, which ran past the timeout.
       - name: Check
         run: nix run .#quest -- check

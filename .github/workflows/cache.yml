@@ -1,6 +1,8 @@
 name: Cache
 
-# Publish dev shells and the packages Smoke and deploys pin independently of the landing worker's local caches.
+# Publish the packages Smoke and deploys pin independently of the landing worker's local caches.
+# Every push builds the crates they contain, so it runs on each; the dev shells that Cache warm
+# publishes change rarely, so they have their own workflow.
 permissions:
   contents: read
 
@@ -10,30 +12,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  warm:
-    name: Warm (${{ matrix.runner }})
-    if: github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    environment: cache-write
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/nix
-      - uses: ./.github/actions/just
-      - name: Cache the dev shell and @moq/libav
-        env:
-          NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.NIX_B2_CI_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.NIX_B2_CI_SECRET_ACCESS_KEY }}
-        run: just gh cache
-
   runtime:
     name: Runtime (ubuntu-24.04)
     if: github.ref == 'refs/heads/main'

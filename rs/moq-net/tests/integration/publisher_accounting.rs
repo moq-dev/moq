@@ -1004,18 +1004,18 @@ mod parity {
 		depth: usize,
 		source: Source,
 		alphabet: &'static [Step],
-		/// Whether copies are read cold, warmed by a latest-group reader first, or both.
-		warms: &'static [bool],
+		/// Whether copies are read warmed by a latest-group reader first, or cold.
+		warm: bool,
 	}
 
 	impl History {
-		fn new(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> Self {
+		fn new(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> Self {
 			Self {
 				events: Vec::new(),
 				depth,
 				source,
 				alphabet,
-				warms,
+				warm,
 			}
 		}
 
@@ -1089,25 +1089,23 @@ mod parity {
 				join: None,
 			};
 			let grouped = (before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
-			let warms = self.warms;
+			let warm = self.warm;
+			// The warm reader reads the newest group, so it needs one.
+			if warm && !grouped {
+				return Vec::new();
+			}
 			kio::clock::sim::run_seeded(0, async move {
 				let mut wrong = Vec::new();
-				for &warm in warms {
-					// The warm reader reads the newest group, so it needs one.
-					if warm && !grouped {
-						continue;
-					}
-					// Warming the publisher's own track is a read there too, which its pool
-					// charges, so a warmed copy reads as a warmed publisher does.
-					let direct = read(&case, 0, warm, unbounded).await;
-					for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
-						let relayed = read(&case, links, warm, relay).await;
-						if relayed != direct {
-							wrong.push(format!(
-								"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
-								relay().capacity()
-							));
-						}
+				// Warming the publisher's own track is a read there too, which its pool
+				// charges, so a warmed copy reads as a warmed publisher does.
+				let direct = read(&case, 0, warm, unbounded).await;
+				for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
+					let relayed = read(&case, links, warm, relay).await;
+					if relayed != direct {
+						wrong.push(format!(
+							"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
+							relay().capacity()
+						));
 					}
 				}
 				wrong
@@ -1175,8 +1173,8 @@ mod parity {
 	}
 
 	/// Check every history, printing the shortest one any copy reads differently.
-	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> kla::Stats {
-		match kla::checker(History::new(source, depth, alphabet, warms)).check() {
+	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> kla::Stats {
+		match kla::checker(History::new(source, depth, alphabet, warm)).check() {
 			Ok(stats) => stats,
 			Err(kla::Error::Violation(violation)) => {
 				let history = &violation
@@ -1213,40 +1211,48 @@ mod parity {
 	/// the expiry of a superseded group.
 	const EXPIRING: &[Step] = &[Step::Append(1), Step::Append(3), Step::Expire, Step::Finish];
 
-	/// Every history of up to five [`EXPIRING`] steps, read cold and warm from a publisher whose
-	/// superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an expiry, and a
-	/// read.
+	/// Every history of up to five [`EXPIRING`] steps, read through cold relays from a publisher
+	/// whose superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an
+	/// expiry, and a read.
 	#[test]
-	fn copies_read_as_the_source_after_expiry() {
-		let stats = explore(Source::Expiring, 5, EXPIRING, &[false, true]);
+	fn cold_copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, false);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// [`cold_copies_read_as_the_source_after_expiry`] through warmed copies, a test of its own so
+	/// the two run in parallel.
+	#[test]
+	fn warm_copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, true);
 		assert!(stats.distinct > 50, "{stats:?}");
 	}
 
 	/// Every history of up to three steps, read through cold relays as from the publisher.
 	#[test]
 	fn cold_copies_read_as_the_source() {
-		let stats = explore(Source::Unbounded, 3, STEPS, &[false]);
+		let stats = explore(Source::Unbounded, 3, STEPS, false);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 
 	/// [`cold_copies_read_as_the_source`] through copies a latest-group reader warmed first.
 	#[test]
 	fn warm_copies_read_as_the_source() {
-		let stats = explore(Source::Unbounded, 3, STEPS, &[true]);
+		let stats = explore(Source::Unbounded, 3, STEPS, true);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 
 	/// [`cold_copies_read_as_the_source`] from a publisher whose groups expire.
 	#[test]
 	fn cold_copies_read_as_an_expiring_source() {
-		let stats = explore(Source::Expiring, 3, STEPS, &[false]);
+		let stats = explore(Source::Expiring, 3, STEPS, false);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 
 	/// [`warm_copies_read_as_the_source`] from a publisher whose groups expire.
 	#[test]
 	fn warm_copies_read_as_an_expiring_source() {
-		let stats = explore(Source::Expiring, 3, STEPS, &[true]);
+		let stats = explore(Source::Expiring, 3, STEPS, true);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 }

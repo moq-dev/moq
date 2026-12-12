@@ -199,9 +199,10 @@ impl Grant {
 	pub fn deadline(&self) -> Option<kio::clock::Instant> {
 		// Read the instant first, so a pause between the two reads shortens the grant
 		// instead of extending it.
+		let expires = self.expires?;
 		let start = kio::clock::now();
 		let now = kio::clock::wall();
-		let remaining = self.expires?.checked_duration_since(now).unwrap_or_default();
+		let remaining = expires.checked_duration_since(now).unwrap_or_default();
 		start.checked_add(remaining)
 	}
 
@@ -256,8 +257,8 @@ mod tests {
 
 	/// A cadence under a second is refused, so none writes as the zero the wire can't carry,
 	/// and a whole-second cadence round-trips exactly.
-	#[test]
-	fn a_subsecond_revalidate_is_refused() {
+	#[kio::test]
+	async fn a_subsecond_revalidate_is_refused() {
 		let mut grant = full();
 		for cadence in [0, 1, 400, 499, 500, 750, 999] {
 			grant.revalidate = Some(Duration::from_millis(cadence));

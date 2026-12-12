@@ -9,8 +9,8 @@ import { type Effect, type Getter, type GetterInit, getter } from "@moq/signals"
  * that far behind the live edge, so a cold join, a replacement, or a fallback arrives with its buffer
  * full rather than replaying the retained backlog. An update keeps each live join's lag and retunes
  * only its max (see `Container.update`): a changed lag resolves again, which would place the join
- * anew and skip media
- * buffered behind it.
+ * anew and skip media buffered behind it. An `order` is asked on the range too, and an update
+ * carries a change of it where the wire can (moq-transport fixes the order at subscribe time).
  *
  * @internal
  */
@@ -21,22 +21,38 @@ export function subscribeMedia(
 		track: string;
 		priority: GetterInit<number>;
 		delay: Getter<Container.Delay>;
+		/** The group order to ask for, the publisher's default (newest first) when omitted. */
+		order?: GetterInit<Moq.Track.Order>;
 	},
 ): Moq.Track.Subscriber | undefined {
 	if (effect.get(props.broadcast.closed) !== undefined) return;
 	const priority = getter(props.priority);
+	const order = props.order === undefined ? undefined : getter(props.order);
+	const range = (level: number, order: Moq.Track.Order | undefined): Moq.Track.Range =>
+		order === undefined ? { priority: level } : { priority: level, order };
 	const subscriber = props.broadcast
 		.track(props.track)
-		.subscribe(Container.subscription(props.delay.peek(), { ranges: [{ priority: priority.peek() }] }));
+		.subscribe(Container.subscription(props.delay.peek(), { ranges: [range(priority.peek(), order?.peek())] }));
 	effect.cleanup(() => subscriber.close());
 
 	effect.run((inner) => {
-		const asked = { ranges: [{ priority: inner.get(priority) }] };
+		const asked = {
+			ranges: [range(inner.get(priority), order && inner.get(order))],
+		};
 		const delay = inner.get(props.delay);
 		subscriber.update(Container.update(delay, subscriber.subscription.peek() ?? {}, asked));
 	});
 
 	return subscriber;
+}
+
+/**
+ * The group order a media subscription asks for: oldest first when buffered, which wants its whole
+ * window from the start, and newest first when live, which skips a backlog after a stall.
+ * @internal
+ */
+export function mediaOrder(buffered: boolean): Moq.Track.Order {
+	return buffered ? "ascending" : "descending";
 }
 
 /** A container read, or the publisher finishing the track once every read is delivered. @internal */

@@ -142,7 +142,7 @@ check_coverage() {
 # across lines, and it runs both .yml and .yaml. A matcher covering only some of
 # those shapes reports "no non-PR triggers" for a workflow it did not actually
 # read, which is the silent gap this guard exists to close. bun is already a
-# hard dependency (jsDeps in flake.nix, `bun install` in CI), so its YAML parser
+# hard dependency (baseDeps in flake.nix, `bun install` in CI), so its YAML parser
 # costs nothing new. Bun parses a bare `on:` key as boolean true (YAML 1.1), so
 # both readers below fall back from `doc.on` to `doc.true`.
 #

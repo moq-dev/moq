@@ -20,6 +20,7 @@ Verified state on `main`:
 - `rs/moq-tokio/src/tls.rs:1709-1712`: `PeerIdentity::fingerprint()` calls `crypto::sha(provider).ok()?.hash(leaf)` and returns `None` if the provider lacks a TLS 1.3 SHA-256 cipher suite (e.g. a SHA-384-only provider), which causes `moq-relay` (`auth::peer`) to drop the client certificate identity from auth requests.
 - `listen::Config`, `listen::Resolved`, `connect::Config`, `connect::Resolved`, `tls::Listen`, `tls::Connect`, `cluster::listen::Config`, and `web::Https` are all `#[non_exhaustive]`.
 - Note: open PR [moq-dev/moq#10667](https://github.com/moq-dev/moq/pull/10667) also edits `rs/moq-tokio/src/{listen.rs,tls.rs}` and `rs/moq-relay/src/{config.rs,relay.rs,uring.rs,web.rs}`; rebase/merge cleanly if it lands first.
+- Overlap: [moq-crypto TLS client](/quest/0.22.x/moq-crypto-tls-client.md) delegates `tls::Connect::build` to `moq_crypto::tls::Client` (which accepts `provider: Option<Provider>`). If that quest lands first, thread `self.provider.clone()` into `moq_crypto::tls::Client` instead of constructing rustls inline in `Connect::build`.
 
 Implementation guidance:
 - Add `#[usage(skip)] #[serde(skip)] pub provider: Option<crate::crypto::Provider>` to `tls::Listen` (`rs/moq-tokio/src/tls.rs:1225`) and `tls::Connect` (`tls.rs:421`), resolving `provider.clone().unwrap_or_else(crate::crypto::provider)` everywhere TLS configs, cert resolvers, and self-signed identities are constructed.
@@ -36,3 +37,7 @@ Public API: additive `provider: Option<crypto::Provider>` on `moq_tokio::tls::Li
 ## Closes
 
 - [#11160](https://github.com/moq-dev/moq/issues/11160)
+
+## Related
+
+- [Expose reloading rustls client config and verifiers in moq-crypto](/quest/0.22.x/moq-crypto-tls-client.md) - delegates `moq_tokio::tls::Connect::build` to `moq_crypto::tls::Client`, which accepts `Option<Provider>`

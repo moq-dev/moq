@@ -2919,6 +2919,7 @@ impl<R: Route> Conn<R> {
 			));
 		}
 
+		let space_id = space;
 		let space = &mut self.spaces[space];
 		let max = end.saturating_sub(space.crypto_stream.bytes_read());
 		if max > self.config.crypto_buffer_size as u64 {
@@ -2932,7 +2933,7 @@ impl<R: Route> Conn<R> {
 
 		while let Some(chunk) = space.crypto_stream.read(usize::MAX) {
 			trace!("consumed {} CRYPTO bytes", chunk.len());
-			if self.crypto.read_handshake(&chunk)? {
+			if self.crypto.read_handshake(space_id, &chunk)? {
 				self.streams.waits.handshake_data();
 			}
 		}

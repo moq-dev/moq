@@ -214,7 +214,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             if isinstance(matrix, dict) and "fuzz" in json.dumps(job.get("steps", [])):
                 fuzzed.update(matrix.get("target") or [])
                 fuzzed.update(entry.get("target") for entry in matrix.get("include") or [])
-    for name in tracked(root, "rs/*/fuzz/fuzz_targets/*.rs"):
+    for name in tracked(root, "fuzz/fuzz_targets/*/*.rs"):
         if Path(name).stem not in fuzzed:
             orphans[f"fuzz {Path(name).stem}"] = name
 

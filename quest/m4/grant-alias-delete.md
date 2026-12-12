@@ -26,7 +26,7 @@ and `writtenScope` in `js/auth/src/wire.ts`, with their uses: `WrittenAccessSche
    `writtenPublish`'s respelling, and `writtenScope`, so `GrantSchema`, `ScopeSchema`, and `Key.public` output bare prefixes,
    and a typed `Grant` or key is again the JSON to write. Keep the read: 0.22 issuers and auth
    servers still write `foo/**`, and `Scope.allows` still reads it. Flip the pins
-   (`tests/released_token.rs`, `rate.json`, the grant cross-language vector, the corpus) and
+   (`tests/integration/released_token.rs`, `rate.json`, the grant cross-language vector, the corpus) and
    the wire-compat token lane, where a released (then 0.22) verifier reads both spellings.
    The same PR deletes interop.sh's compat `**` probe, since the released relay then reads
    `public = ""`, and rewrites this quest to step 2.

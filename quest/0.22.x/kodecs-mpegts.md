@@ -41,4 +41,4 @@ Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error
 - [Simplify TS export Program handoff and CLI runner](/quest/m4/ts-simplify-export.md) - MoQ/CLI remainder after pure-TS schedule simplification moves to `moq-dev/kodecs#219`
 - [Add proptest state-machine verification for jitter](/quest/m3/ts-verify/proptest.md) - MoQ remainder after TS property models move to `moq-dev/kodecs#220`
 - [Fuzz MoQ MPEG-TS catalog, passthrough, MPTS, and export surfaces](/quest/m3/ts-verify/fuzz.md) - MoQ remainder after pure-TS fuzzing moves to `moq-dev/kodecs#220`
-- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/m4/prune-tests/moq-mux-ts.md) - MoQ remainder after pure-TS unit tests move to `moq-dev/kodecs#220`
+- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.22.x/prune-tests-moq-mux-ts.md) - MoQ remainder after pure-TS unit tests move to `moq-dev/kodecs#220`
