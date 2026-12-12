@@ -14,7 +14,7 @@ ffmpeg, no GStreamer, no system codec to install. `moq import capture` and
 
 | Module | Does | Backends |
 | --- | --- | --- |
-| `capture` | Camera, display, window, or application frames | AVFoundation + ScreenCaptureKit (macOS), AVFoundation + ReplayKit (iOS), V4L2 + X11/portal + PipeWire (Linux), Media Foundation + Windows.Graphics.Capture (Windows) |
+| `capture` | Camera, display, window, or application frames | AVFoundation + ScreenCaptureKit (macOS), AVFoundation + ReplayKit (iOS), V4L2 + X11/portal + PipeWire (Linux), Media Foundation + Windows.Graphics.Capture (Windows), Camera2 (Android) |
 | `encode` | Frames to H.264/H.265, published as a hang track | VideoToolbox, Media Foundation, NVENC, Vulkan Video, VAAPI, V4L2 M2M, MediaCodec (Android), openh264 |
 | `decode` | A subscribed track back to frames | VideoToolbox, Media Foundation/DXVA, NVDEC, VAAPI, V4L2 M2M, MediaCodec (Android), openh264, libvpx |
 | `render` | A frame as a `wgpu` texture | wgpu, with zero-copy Metal and Vulkan imports |

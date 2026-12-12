@@ -4982,6 +4982,7 @@ dependencies = [
  "moq-net",
  "naga 31.0.1",
  "ndk",
+ "ndk-sys",
  "objc2 0.6.5",
  "objc2-av-foundation",
  "objc2-core-foundation",

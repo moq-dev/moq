@@ -48,10 +48,11 @@ capture = [
     "dep:objc2-replay-kit",
     "dep:objc2-ui-kit",
 ]
-# Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
-# behind a feature because these NDK entry points require API 26, so a consumer
-# building for an older floor can leave it out.
-mediacodec = ["dep:ndk"]
+# Android MediaCodec encode/decode and its AHardwareBuffer frame surface, and,
+# with `capture`, Camera2 camera capture into that surface. Kept behind a
+# feature because these NDK entry points require API 26, so a consumer building
+# for an older floor can leave it out.
+mediacodec = ["dep:ndk", "dep:ndk-sys"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
 # feature because they are one dependency stack (cudarc + kodecs-nvenc, plus a
 # libloading probe for the driver libs) and one code path: NVDEC hands NVENC a
@@ -184,6 +185,10 @@ objc2-video-toolbox = "0.3.2"
 # AMediaCodec_setParameters (live bitrate and keyframe requests) and the
 # hardware buffer behind a decoded frame.
 ndk = { version = "0.9", optional = true, default-features = false, features = ["media", "api-level-26"] }
+# The raw Camera2 bindings (`ACameraManager` and its device, session, and
+# request), which the `ndk` crate does not wrap. The version `ndk` itself
+# depends on, so it adds nothing to the graph.
+ndk-sys = { version = "0.6", optional = true }
 
 # AVFoundation camera and ReplayKit screen capture on iOS, behind `capture`.
 [target.'cfg(target_os="ios")'.dependencies]

@@ -18,4 +18,4 @@ Public API: additive types and methods in `moq-ffi` and all language bindings. W
 
 ## Related
 
-- [Android capture](/quest/m3/mobile-capture-android.md) - introduces the underlying Android `Surface` encoder path
+- [Android capture from the Kotlin SDK](/quest/m3/mobile-capture-android.md) - Kotlin camera and screen capture over the `moq-ffi` capture object

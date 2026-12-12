@@ -9,11 +9,10 @@ input".
 
 ## Plan
 
-Decided 2026-11-29 (maintainer, /quest-run follow-ups): ✅ also check the decoder, which resumes
-with `AMediaCodec_flush` after an end of stream (`rs/moq-video/src/decode/backend/mediacodec.rs:513`)
-(rejected: drop). Add a decoder test that decodes, flushes after end of stream, then decodes the
-next group on the emulator; if it loses frames like the encoder, apply the same recreate fix.
-Found by [moq-dev/moq#9908](https://github.com/moq-dev/moq/pull/9908).
+The decoder resumes after a flush that drained an end of stream:
+`decodes_what_the_encoder_produced` and `flushes_a_backlog_one_picture_at_a_time`
+(`rs/moq-video/src/decode/backend/mediacodec.rs`) decode the next group after one,
+so only the encoder is left.
 
 Decided 2026-11-28 (maintainer): after a flush that drained the encoder's tail with an end of
 stream, recreate the codec (a new configured and started instance instead of `AMediaCodec_flush`).

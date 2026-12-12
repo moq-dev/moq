@@ -6,7 +6,7 @@ Android camera capture reports combined sensor and display rotation in the hang 
 
 ## Plan
 
-Split out of the Android capture work after draft [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) deferred display-rotation plumbing (and retires `quest/m3/mobile-capture-android.md` when it merges).
+Split out of the Android capture work after draft [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) deferred display-rotation plumbing. [Android capture from the Kotlin SDK](/quest/m3/mobile-capture-android.md) proves it on a device from Kotlin.
 
 Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10901](https://github.com/moq-dev/moq/issues/10901)): ✅ the app reports the display's current rotation through an additive setter, and Rust combines it with the camera sensor's orientation and updates the catalog when it changes (rejected: Rust querying the display through JNI, which adds JNI surface; sensor orientation only, which breaks once the phone turns).
 

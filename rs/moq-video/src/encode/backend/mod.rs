@@ -37,6 +37,10 @@ mod mediafoundation;
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod mediacodec;
 
+// The MediaCodec input draw's sampling geometry, tested on every host.
+#[cfg(any(all(target_os = "android", feature = "mediacodec"), test))]
+mod texcoords;
+
 #[cfg(all(target_os = "linux", feature = "nvidia"))]
 mod nvenc;
 
