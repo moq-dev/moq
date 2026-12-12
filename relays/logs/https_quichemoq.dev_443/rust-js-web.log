@@ -1,12 +1,12 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
 [page] https://quichemoq.dev:443 WebTransport not open after 500ms; dialing a second
-[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001561us. Timeout:4s num_undecryptable_packets: 0 {}).
-[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000401us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001135us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000804us. Timeout:4s num_undecryptable_packets: 0 {}).
 [page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
-    at http://localhost:35525/assets/index-DZqcu1Fe.js:1:531258
-    at async b6 (http://localhost:35525/assets/index-DZqcu1Fe.js:1:531117)
-    at async y6 (http://localhost:35525/assets/index-DZqcu1Fe.js:1:529706)
-    at async g6 (http://localhost:35525/assets/index-DZqcu1Fe.js:1:528291)
-    at async http://localhost:35525/assets/index-DZqcu1Fe.js:1:629577
-decoded 0 frames from smoke-rust-4568-30275.hang (vite)
+    at http://localhost:41811/assets/index-DZqcu1Fe.js:1:531258
+    at async b6 (http://localhost:41811/assets/index-DZqcu1Fe.js:1:531117)
+    at async y6 (http://localhost:41811/assets/index-DZqcu1Fe.js:1:529706)
+    at async g6 (http://localhost:41811/assets/index-DZqcu1Fe.js:1:528291)
+    at async http://localhost:41811/assets/index-DZqcu1Fe.js:1:629577
+decoded 0 frames from smoke-rust-4559-21154.hang (vite)

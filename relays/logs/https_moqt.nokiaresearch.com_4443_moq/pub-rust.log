@@ -1,16 +1,16 @@
-[2m2026-12-12T06:22:32.448704Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m5535264984352995
-[2m2026-12-12T06:22:32.456387Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m1048576
-[2m2026-12-12T06:22:32.456410Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
-[2m2026-12-12T06:22:32.456611Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
-[2m2026-12-12T06:22:32.456690Z[0m [32m INFO[0m [2mmoq[0m[2m:[0m publisher identity [3midentity[0m[2m=[0m16c3750362138c5ee7e12e81e37100bf
-[2m2026-12-12T06:22:32.459602Z[0m [32m INFO[0m [2mmoq_net::reconnect[0m[2m:[0m connecting [3mpeer[0m[2m=[0mhttps://moqt.nokiaresearch.com:4443
-[2m2026-12-12T06:22:37.557192Z[0m [33m WARN[0m [2mmoq_mux::catalog::interval[0m[2m:[0m a track's groups are longer than the declared join interval; HLS lists them as overruns [3minterval[0m[2m=[0m952.808ms [3mdeclared[0m[2m=[0m952.5ms
-[2m2026-12-12T06:23:02.460642Z[0m [31mERROR[0m [2mmoq_tokio::connection[0m[2m:[0m connection loop exited [3merr[0m[2m=[0mconnect timed out after 30s
+[2m2026-12-12T08:19:57.187479Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m2479768062812700
+[2m2026-12-12T08:19:57.192467Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m1048576
+[2m2026-12-12T08:19:57.192485Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
+[2m2026-12-12T08:19:57.192935Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
+[2m2026-12-12T08:19:57.193019Z[0m [32m INFO[0m [2mmoq[0m[2m:[0m publisher identity [3midentity[0m[2m=[0m2f50ce3b58f24bfe2f3f7768b4d10b30
+[2m2026-12-12T08:19:57.193379Z[0m [32m INFO[0m [2mmoq_net::reconnect[0m[2m:[0m connecting [3mpeer[0m[2m=[0mhttps://moqt.nokiaresearch.com:4443
+[2m2026-12-12T08:20:04.219590Z[0m [33m WARN[0m [2mmoq_mux::catalog::interval[0m[2m:[0m a track's groups are longer than the declared join interval; HLS lists them as overruns [3minterval[0m[2m=[0m952.656ms [3mdeclared[0m[2m=[0m952.411ms
+[2m2026-12-12T08:20:27.194040Z[0m [31mERROR[0m [2mmoq_tokio::connection[0m[2m:[0m connection loop exited [3merr[0m[2m=[0mconnect timed out after 30s
 Error: connect timed out after 30s
-[vost#0:0/libx264 @ 0x633cc4048580] Error submitting a packet to the muxer: Broken pipe
+[vost#0:0/libx264 @ 0x6014afeb6580] Error submitting a packet to the muxer: Broken pipe
     Last message repeated 1 times
-[out#0/h264 @ 0x633cc4048180] Error muxing a packet
-[out#0/h264 @ 0x633cc4048180] Task finished with error code: -32 (Broken pipe)
-[out#0/h264 @ 0x633cc4048180] Terminating thread with return code -32 (Broken pipe)
-[out#0/h264 @ 0x633cc4048180] Error writing trailer: Broken pipe
-[out#0/h264 @ 0x633cc4048180] Error closing file: Broken pipe
+[out#0/h264 @ 0x6014afeb6180] Error muxing a packet
+[out#0/h264 @ 0x6014afeb6180] Task finished with error code: -32 (Broken pipe)
+[out#0/h264 @ 0x6014afeb6180] Terminating thread with return code -32 (Broken pipe)
+[out#0/h264 @ 0x6014afeb6180] Error writing trailer: Broken pipe
+[out#0/h264 @ 0x6014afeb6180] Error closing file: Broken pipe

@@ -3,25 +3,26 @@ https://fb.mvfst.net:9448 negotiated ALPN: moqt-18
 peer SETUP options: vars=[] bytes=[0x7:21B]
 connected version=moq-transport-18
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-js-web-4568-4408.hang active=true
-subscribe start: id=2 broadcast=smoke-js-web-4568-4408.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-js-web-4568-4408.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-js-web-4568-4408.hang track=catalog.json
-joining fetch: id=4 group=614
-subscribe start: id=6 broadcast=smoke-js-web-4568-4408.hang track=video
-join head: group=614 objects=1
-subscribe written: id=6 broadcast=smoke-js-web-4568-4408.hang track=video
-subscribe ok: id=6 broadcast=smoke-js-web-4568-4408.hang track=video
-joining fetch: id=8 group=651000
-received 7036 bytes from smoke-js-web-4568-4408.hang
-subscribe error: id=2 broadcast=smoke-js-web-4568-4408.hang track=catalog.json error=remote error: 386759528
-dropping a group with no head: alias=6 group=651000 start=201000
+announced: broadcast=smoke-js-web-4559-7005.hang active=true
+subscribe start: id=2 broadcast=smoke-js-web-4559-7005.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-js-web-4559-7005.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-js-web-4559-7005.hang track=catalog.json
+joining fetch: id=4 group=560
+subscribe start: id=6 broadcast=smoke-js-web-4559-7005.hang track=video
+join head: group=560 objects=1
+subscribe written: id=6 broadcast=smoke-js-web-4559-7005.hang track=video
+subscribe ok: id=6 broadcast=smoke-js-web-4559-7005.hang track=video
+joining fetch: id=8 group=591400
+received 7230 bytes from smoke-js-web-4559-7005.hang
+subscribe error: id=2 broadcast=smoke-js-web-4559-7005.hang track=catalog.json error=remote error: 386759528
+joining FETCH failed, joining at the next whole group: remote error: 386759528
+dropping a group with no head: alias=6 group=591400 start=350400
 subscribe_namespace error: remote error: 386759528
-announced: broadcast=smoke-js-web-4568-4408.hang active=false
+announced: broadcast=smoke-js-web-4559-7005.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. Stream: remote error: 386759528
  code: 0,
 
       at fromTransport (/home/runner/work/moq/moq/test/smoke/clients/js-native/node_modules/@moq/net/error.js:468:16)
       at <anonymous> (/home/runner/work/moq/moq/test/smoke/clients/js-native/node_modules/@moq/net/stream.js:184:19)
 
-subscribe error: id=6 broadcast=smoke-js-web-4568-4408.hang track=video error=remote error: 386759528
+subscribe error: id=6 broadcast=smoke-js-web-4559-7005.hang track=video error=remote error: 386759528
