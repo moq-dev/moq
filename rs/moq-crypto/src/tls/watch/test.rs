@@ -116,6 +116,7 @@ fn write_to_symlink_target_triggers_reload() {
 #[cfg(target_os = "linux")]
 #[test]
 fn kubernetes_rotation_reloads_and_log_writes_do_not() {
+	use notify::Watcher as _;
 	use std::os::unix::fs::symlink;
 	use std::sync::mpsc;
 
