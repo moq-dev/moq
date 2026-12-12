@@ -35,6 +35,16 @@ pub struct Config {
 	)]
 	pub enabled: bool,
 
+	/// Private node-wide media counters only; never announce a stats broadcast.
+	/// Mutually exclusive with stats publishing and requires loopback ops in the relay CLI.
+	#[usage(
+		long = "stats-private-media",
+		env = "MOQ_STATS_PRIVATE_MEDIA",
+		setting = "stats.private_media",
+		bool_value
+	)]
+	pub private_media: bool,
+
 	/// Top-level path under which stats broadcasts are published. Defaults
 	/// to `.stats`. Future stats categories (e.g. host-level node stats)
 	/// will share the same prefix.
@@ -104,6 +114,7 @@ impl Default for Config {
 	fn default() -> Self {
 		Self {
 			enabled: false,
+			private_media: false,
 			prefix: ".stats".into(),
 			interval: None,
 			node: None,
@@ -130,6 +141,10 @@ impl Config {
 	/// Run by both `Config::resolve` and [`Cluster::new`](crate::cluster::Cluster::new),
 	/// which embedders call directly.
 	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			!(self.private_media && (self.enabled || self.roots)),
+			"--stats-private-media cannot publish stats or root views"
+		);
 		if !self.enabled {
 			anyhow::ensure!(!self.roots, "--stats-roots requires --stats-enabled");
 			return Ok(());
