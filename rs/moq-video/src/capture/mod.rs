@@ -21,6 +21,10 @@ use std::sync::Arc;
 
 use crate::{Error, Frame, FrameRate, Output};
 
+#[cfg_attr(
+	all(target_os = "android", not(feature = "mediacodec"), not(test)),
+	expect(dead_code, reason = "Android has no capture backend without `mediacodec`")
+)]
 mod channel;
 use channel::FrameChannel;
 
@@ -422,6 +426,10 @@ impl Rotation {
 
 impl Stream {
 	/// Build a stream from a backend's channel, geometry, and keep-alive guard.
+	#[cfg_attr(
+		all(target_os = "android", not(feature = "mediacodec")),
+		expect(dead_code, reason = "Android has no capture backend without `mediacodec`")
+	)]
 	fn new(
 		chan: Arc<FrameChannel>,
 		width: u32,
