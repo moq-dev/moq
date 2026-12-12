@@ -80,7 +80,13 @@ fn check_frame_counts(pair: &Pair) {
 	};
 	for (tx, rx) in [(client_tx, server_rx), (server_tx, client_rx)] {
 		let counts = |c: crate::connection::PathFrameStats| {
-			[c.path_abandon, c.path_status, c.max_path_id, c.paths_blocked, c.path_cids_blocked]
+			[
+				c.path_abandon,
+				c.path_status,
+				c.max_path_id,
+				c.paths_blocked,
+				c.path_cids_blocked,
+			]
 		};
 		let within = counts(rx).into_iter().zip(counts(tx)).all(|(rx, tx)| rx <= tx);
 		assert!(within, "received {rx:?} of {tx:?} sent");

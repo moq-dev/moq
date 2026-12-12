@@ -622,7 +622,10 @@ impl<T> PathMap<T> {
 		if past(*first) && f(*first, x) {
 			return Some(*first);
 		}
-		self.rest.iter().find(|(id, x)| past(*id) && f(*id, x)).map(|(id, _)| *id)
+		self.rest
+			.iter()
+			.find(|(id, x)| past(*id) && f(*id, x))
+			.map(|(id, _)| *id)
 	}
 
 	/// Insert `value` for `id`, which must be absent

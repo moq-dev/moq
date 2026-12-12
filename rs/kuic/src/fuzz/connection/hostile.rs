@@ -450,7 +450,12 @@ fn rebind(pair: &mut Pair, moves: u8, challenges: u8, back: bool, len: u16, deli
 pub(super) fn honest_plain(op: super::Op) -> Option<super::Op> {
 	use super::Op as P;
 	Some(match op {
-		P::Reset { .. } | P::ResetAt { .. } | P::Stop { .. } | P::Corrupt { .. } | P::Inject { .. } | P::KeyUpdate { .. } => {
+		P::Reset { .. }
+		| P::ResetAt { .. }
+		| P::Stop { .. }
+		| P::Corrupt { .. }
+		| P::Inject { .. }
+		| P::KeyUpdate { .. } => {
 			return None;
 		}
 		P::ReceiveWindow { who, window } => P::ReceiveWindow {

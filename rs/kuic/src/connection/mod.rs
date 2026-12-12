@@ -617,7 +617,10 @@ impl<R: Route> Conn<R> {
 		// moves off one that is, and is path 0 until the handshake is confirmed. The others go
 		// first while one may owe frames of its own.
 		if self.paths.len() == 1 || !R::others_may_owe(self) {
-			debug_assert!(self.owing_path(data, None).is_none(), "a path owes frames nothing flagged");
+			debug_assert!(
+				self.owing_path(data, None).is_none(),
+				"a path owes frames nothing flagged"
+			);
 			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
@@ -5244,7 +5247,8 @@ impl<R: Route> Conn<R> {
 	fn acks_fit_alone<const DATA: bool>(&self, now: Instant, path: R::Path, room: usize) -> bool {
 		let numbers = &self.paths[path].spaces[SpaceId::Data];
 		(numbers.pending_acks.can_send() && self.ack_fits(now, path, SpaceId::Data, room))
-			|| (DATA && R::many_ref(self).is_some_and(|conn| conn.route.abandoned > 0 && conn.abandoned_acks_fit(now, room)))
+			|| (DATA
+				&& R::many_ref(self).is_some_and(|conn| conn.route.abandoned > 0 && conn.abandoned_acks_fit(now, room)))
 	}
 
 	/// Write an ACK, or a PATH_ACK of `path`, of the most of `ranges`, the newest, that end by

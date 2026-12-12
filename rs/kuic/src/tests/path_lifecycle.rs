@@ -1846,7 +1846,10 @@ fn bandwidth_probe_follows_the_data_path() {
 		"resent nothing in flight on path 1"
 	);
 	let (newest, _) = client.newest_sent(id).unwrap();
-	assert!(newest < left_at, "path 1 numbered past path 0, so the check proves nothing");
+	assert!(
+		newest < left_at,
+		"path 1 numbered past path 0, so the check proves nothing"
+	);
 }
 
 /// The server's next key update, which it starts as soon as it may with path 1 carrying its data,
@@ -3348,7 +3351,10 @@ fn silent_data_path_fails_over_from_either_end() {
 			}
 		});
 		let moved = moved.expect("the data never moved");
-		eprintln!("from_client={from_client} moved after {moved:?}, done after {:?}", pair.time - cut);
+		eprintln!(
+			"from_client={from_client} moved after {moved:?}, done after {:?}",
+			pair.time - cut
+		);
 		assert!(moved < Duration::from_secs(2), "moved after {moved:?}");
 		for conn in both(&mut pair) {
 			assert_eq!(conn.path_state(PathId::ZERO), Some(State::Live), "nothing idled out");
@@ -3377,7 +3383,9 @@ fn backup_idles_until_the_available_path_goes_silent() {
 			true => {
 				let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
 				pair.drive();
-				pair.server_conn_mut(server_ch).set_path_status(id, Status::Backup).unwrap();
+				pair.server_conn_mut(server_ch)
+					.set_path_status(id, Status::Backup)
+					.unwrap();
 				id
 			}
 			false => {
@@ -3412,7 +3420,9 @@ fn backup_idles_until_the_available_path_goes_silent() {
 			gap = gap.max(pair.time - sent_at);
 			if !pair.step() {
 				let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup());
-				pair.time = next.map_or(pair.time, |next| next.max(pair.time)).saturating_add(Duration::from_millis(1));
+				pair.time = next
+					.map_or(pair.time, |next| next.max(pair.time))
+					.saturating_add(Duration::from_millis(1));
 			}
 		}
 		assert!(gap < NAT_TIMEOUT, "the backup went {gap:?} without sending");

@@ -554,7 +554,9 @@ impl Conn<Many> {
 			let p = paths.get(id).filter(|p| p.is_open())?;
 			cids.get(id)?.remote.as_ref()?;
 			let backup = p.route.status.0 == Status::Backup
-				|| statuses.iter().any(|&(at, _, status)| at == id && status == Status::Backup);
+				|| statuses
+					.iter()
+					.any(|&(at, _, status)| at == id && status == Status::Backup);
 			Some((!p.is_answering(), p.state() != State::Live, backup))
 		};
 		let best = paths
@@ -1615,7 +1617,10 @@ impl Conn<Many> {
 				}
 			}
 			for (path, sequence) in status {
-				if paths.get(path).is_some_and(|p| p.is_open() && p.route.status.1 == sequence) {
+				if paths
+					.get(path)
+					.is_some_and(|p| p.is_open() && p.route.status.1 == sequence)
+				{
 					pending.status(path, sequence);
 				}
 			}
