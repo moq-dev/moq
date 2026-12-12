@@ -21,8 +21,8 @@ minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
 
-The target bodies are not in `fuzz_targets/`; they are in `kuic`'s `fuzz`
-module (`src/fuzz.rs`), and the files here are one-line shims. Two reasons:
+The target bodies are not in the shims in `fuzz/fuzz_targets/kuic/`; they are in `kuic`'s `fuzz`
+module (`src/fuzz.rs`), and the shims are one line each. Two reasons:
 
 - The frame decoder and the stream state are private, so an outside crate cannot reach
   them.
@@ -32,13 +32,13 @@ module (`src/fuzz.rs`), and the files here are one-line shims. Two reasons:
 `just rs fuzz` regenerates `seeds/` from `kuic::fuzz::seeds()` before each run, so
 the corpus follows the code instead of rotting beside it. libFuzzer writes what it
 discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/` and `artifacts/`. `just rs fuzz --minimize <target>` shrinks
+`seeds/`. `just rs fuzz --minimize <target>` shrinks
 the corpus once it has grown.
 
-Calling `cargo fuzz` directly skips `just rs fuzz`, which turns off the release
-profile's fat LTO (it drops the sanitizer-coverage globals, so the link fails) and
-symbol stripping. Prefix direct calls with
-`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=none`.
+Every target is a binary of the one `fuzz/` package at the repository root, its own
+workspace so nothing else compiles libFuzzer. Call `cargo fuzz` directly from the root
+with `--fuzz-dir fuzz`, after `cp Cargo.lock fuzz/Cargo.lock` so the dependencies resolve
+as the root workspace pins them, as `just rs fuzz` does.
 
 ## What the targets assert
 
@@ -73,6 +73,25 @@ symbol stripping. Prefix direct calls with
   rebinding to a new port. Its corpus is kept apart so the committed regressions
   replay as before.
 
+  An input starting with `kuic-paths` negotiates multipath at a path limit of three and
+  interleaves the ops above with paths the client opens from addresses of its own,
+  abandons by either end, RFC 10069 and path validation frames either end forges on any
+  path ID (from the address the other knows the path by, or a fresh one), acknowledgement
+  gaps a peer shapes, and a peer heard as not supporting `ACK_FREQUENCY`.
+
+  An input starting with `kuic-hostile` reads a mode byte (a path limit of 2, 3, 4, or 6,
+  connection IDs rotating on a lifetime, or honest) and may open the client's extra paths
+  first. It then mixes every op above, each decoded from a byte or two and weighted toward
+  the path lifecycle, with forged plain frames (ACK and PATH\_ACK with gaps and ECN counts,
+  `ACK_FREQUENCY`, `IMMEDIATE_ACK`, connection ID frames, `HANDSHAKE_DONE`), ACK ranges
+  piled up before a burst of client moves that each send the server one tiny packet while
+  it sends between moves, and local closes. Its honest mode keeps to what correct peers and
+  a lossy network do, with neither end timing out idle, and must end connected with every
+  stream byte read, but on a stream the reader evicted.
+
+  After every op of every run, no timer is stuck in the past (firing what is due arms a
+  later deadline), and each poll's transmit runs dry.
+
   Both sides run `fuzz::Plaintext`, crypto with no TLS and no packet protection, so a
   run skips the TLS handshake and a corrupted or injected packet decrypts and reaches
   the frame layer. Since such a packet can carry valid STREAM and DATAGRAM frames, the
@@ -98,12 +117,12 @@ A parse that fails is not a finding, and neither is a connection the ops close.
 
 ## When something crashes
 
-libFuzzer writes the input to `artifacts/<target>/crash-<hash>` and prints the `cargo fuzz`
-command to reproduce it (add the prefix above). `cargo fuzz tmin` shrinks it. Fix the bug,
+libFuzzer writes the input to `fuzz/artifacts/<target>/crash-<hash>` and prints the `cargo fuzz`
+command to reproduce it. `cargo fuzz tmin` shrinks it. Fix the bug,
 then commit the input:
 
 ```bash
-cp rs/kuic/fuzz/artifacts/connection/crash-<hash> rs/kuic/fuzz/regressions/connection/
+cp fuzz/artifacts/connection/crash-<hash> rs/kuic/fuzz/regressions/connection/
 ```
 
 `fuzz::tests::regressions` replays everything under `regressions/<target>/` as part of

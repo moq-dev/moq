@@ -147,7 +147,27 @@ pub struct Https {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
+
+	/// Consult this resolver first on every handshake; when it returns `None`, the
+	/// certificates from `cert` and `key` answer by SNI as usual.
+	///
+	/// The HTTPS counterpart of [`moq_tokio::tls::Listen::resolver`], with the same
+	/// semantics: a resolver alone is enough to serve, client authentication still
+	/// follows `root`, and fingerprints cover only the certificate files. Not
+	/// settable from the CLI or a config file.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 }
+
+// The released `Https` and `Config` were unwind safe. A resolver is not
+// necessarily `RefUnwindSafe`, but these are plain settings: nothing here reads
+// the resolver, rustls only calls it through a TLS config built later, so a
+// panic caught around them cannot leave them half-updated.
+impl std::panic::UnwindSafe for Https {}
+impl std::panic::RefUnwindSafe for Https {}
+impl std::panic::UnwindSafe for Config {}
+impl std::panic::RefUnwindSafe for Config {}
 
 /// Shared state passed to all web handler routes. An internal detail: callers
 /// build a [`Web`] from its parts via [`Builder`] rather than constructing this.
@@ -196,7 +216,8 @@ pub struct Builder {
 impl Builder {
 	/// Start from the web server's parts. `certificates` is the relay's TLS
 	/// certificate handle (e.g. `server.certificates()`), whose fingerprints are
-	/// served at `/certificate.sha256`.
+	/// served at `/certificate.sha256`. Certificates a resolver serves are not
+	/// covered.
 	pub fn new(
 		auth: auth::Auth,
 		cluster: cluster::Cluster,
@@ -334,13 +355,13 @@ impl Web {
 				("--web-https-cert", !https.cert.is_empty()),
 				("--web-https-key", !https.key.is_empty()),
 				("--web-https-root", !https.root.is_empty()),
+				("web::Https::resolver", https.resolver.is_some()),
 			] {
 				anyhow::ensure!(!set, "{flag} requires --web-https-listen");
 			}
 		}
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			let (serve, tls) =
-				build_https_config(&self.config.https.cert, &self.config.https.key, &self.config.https.root)?;
+			let (serve, tls) = build_https_config(&self.config.https)?;
 			self.https_tls = Some((RustlsConfig::from_config(tls), serve));
 		}
 		if let Some(listen) = self.config.http.listen
@@ -602,25 +623,23 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 /// The policy reloads the certificate, key, and root files in place, so the config
 /// serves each rotation without a rebuild. TLS version is left at the rustls default
 /// (1.2 + 1.3) so older clients can still hit the HTTPS API; the QUIC server
-/// separately forces 1.3.
-fn build_https_config(
-	cert: &[PathBuf],
-	key: &[PathBuf],
-	root: &[PathBuf],
-) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
+/// separately forces 1.3. A [`resolver`](Https::resolver), when set, answers each
+/// handshake before the files do.
+fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
 	anyhow::ensure!(
-		!cert.is_empty(),
+		!https.cert.is_empty() || https.resolver.is_some(),
 		"web.https.cert must include at least one certificate when web.https.listen is configured"
 	);
 	anyhow::ensure!(
-		cert.len() == key.len(),
+		https.cert.len() == https.key.len(),
 		"web.https.cert and web.https.key must have the same number of entries"
 	);
 
 	let mut tls = moq_tokio::tls::Listen::default();
-	tls.cert = cert.to_vec();
-	tls.key = key.to_vec();
-	tls.root = root.to_vec();
+	tls.cert = https.cert.clone();
+	tls.key = https.key.clone();
+	tls.root = https.root.clone();
+	tls.resolver = https.resolver.clone();
 
 	let serve = tls.load().context("failed to load https TLS")?;
 	let config = serve
@@ -719,7 +738,7 @@ impl WebAcceptor {
 		else {
 			return;
 		};
-		tokio::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			let Some(request) = state.shutdown.until_deadline(acceptor.accept(*stream, active)).await else {
 				return;
 			};
@@ -736,7 +755,7 @@ impl WebAcceptor {
 				.with_sessions(state.sessions.clone())
 				.run()
 				.await;
-		});
+		}));
 	}
 }
 
@@ -1428,7 +1447,7 @@ mod tests {
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let decider = tokio::spawn(async move {
+		let decider = tokio::spawn(crate::task::boxed(async move {
 			for _ in 0..2 {
 				let mut refusal = moq_auth::Refusal::default();
 				refusal.reason = moq_auth::refusal::Reason::Expired;
@@ -1436,7 +1455,7 @@ mod tests {
 				refusal.tier = Some("edge".into());
 				admissions.next().await.unwrap().refuse(auth::Error::Refused(refusal));
 			}
-		});
+		}));
 		let registry = Registry::new(Default::default());
 		let mut cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
 		cluster.shared_mut().refusals = crate::refusals::Refusals::new(&registry);
@@ -1489,7 +1508,7 @@ mod tests {
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let decider = tokio::spawn(async move {
+		let decider = tokio::spawn(crate::task::boxed(async move {
 			let mut leases = Vec::new();
 			for _ in 0..6 {
 				let admission = admissions.next().await.unwrap();
@@ -1510,7 +1529,7 @@ mod tests {
 				admission.grant(consumer);
 			}
 			leases
-		});
+		}));
 		let mut cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
 		cluster.stats = Registry::new(Default::default());
 		let broadcast = cluster
@@ -1691,11 +1710,11 @@ mod tests {
 
 		// A remote worker publishing a prefix claim.
 		let (worker_origin, worker_driver) = moq_net::origin::Producer::new(Default::default());
-		let worker_origin_task = tokio::spawn(moq_net::clock::run(worker_driver));
+		let worker_origin_task = tokio::spawn(crate::task::boxed(moq_net::clock::run(worker_driver)));
 		let claim = worker_origin.claim("job", Default::default()).unwrap();
 		let answered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 		let answered_worker = answered.clone();
-		let worker = tokio::spawn(async move {
+		let worker = tokio::spawn(crate::task::boxed(async move {
 			let mut held = Vec::new();
 			while let Some(request) = claim.requested().await {
 				let path = request.path().to_string();
@@ -1718,7 +1737,7 @@ mod tests {
 				held.push((route, track));
 			}
 			held
-		});
+		}));
 
 		// The worker reaches the relay through another relay. A reset skips each link's
 		// latency, so a refusal of the claim's read sent before the job's route would beat it
@@ -1803,7 +1822,7 @@ mod tests {
 		config.protocol = Some(version.alpn().to_string());
 		config.latency = std::time::Duration::from_millis(50);
 		let (client_link, server_link) = moq_net::transport::memory::pair(config);
-		let server = tokio::spawn(async move {
+		let server = tokio::spawn(crate::task::boxed(async move {
 			let handshake = moq_net::Server::new()
 				.with_versions(version.into())
 				.handshake(moq_net::clock::Instant::now(), server_link)
@@ -1811,17 +1830,17 @@ mod tests {
 				.unwrap();
 			let (_session, driver) = handshake.with_subscriber(subscriber).ok().await.unwrap();
 			let _ = moq_net::clock::run(driver).await;
-		});
+		}));
 		let (session, driver) = moq_net::Client::new()
 			.with_versions(version.into())
 			.with_publisher(publisher)
 			.connect(moq_net::clock::Instant::now(), client_link)
 			.await
 			.unwrap();
-		let client = tokio::spawn(async move {
+		let client = tokio::spawn(crate::task::boxed(async move {
 			let _session = session;
 			let _ = moq_net::clock::run(driver).await;
-		});
+		}));
 		(client, server)
 	}
 
@@ -1831,7 +1850,7 @@ mod tests {
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let decider = tokio::spawn(async move {
+		let decider = tokio::spawn(crate::task::boxed(async move {
 			let mut leases = Vec::new();
 			for _ in 0..2 {
 				let admission = admissions.next().await.unwrap();
@@ -1842,7 +1861,7 @@ mod tests {
 				admission.grant(consumer);
 			}
 			leases
-		});
+		}));
 		let mut cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
 		cluster.stats = moq_net::stats::Registry::new(Default::default());
 		let state = Builder::new(auth, cluster, certificates, Config::default())
@@ -1948,9 +1967,86 @@ mod tests {
 			(vec![cert], vec![key], vec![]),
 			(vec![cert_a, cert_b], vec![key_a, key_b], vec![]),
 		] {
-			let (_, config) = build_https_config(&certs, &keys, &roots).expect("build_https_config");
+			let https = Https {
+				cert: certs,
+				key: keys,
+				root: roots,
+				..Default::default()
+			};
+			let (_, config) = build_https_config(&https).expect("build_https_config");
 			assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
 		}
+	}
+
+	/// A resolver next to certificate files answers the names it manages, and the
+	/// files answer the rest; a resolver alone serves too.
+	#[tokio::test]
+	async fn https_resolver_serves_next_to_files() {
+		use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+		/// Serves its certificate to the one name it manages.
+		#[derive(Debug)]
+		struct Managed(Arc<rustls::sign::CertifiedKey>);
+		impl rustls::server::ResolvesServerCert for Managed {
+			fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				(hello.server_name() == Some("moq.pro")).then(|| self.0.clone())
+			}
+		}
+
+		let dir = TempDir::new().unwrap();
+		let (file_ca, cert, key) = make_certs(&dir);
+		let (managed_ca, managed_cert, managed_key) = make_named_certs(&dir, "pro", "moq.pro");
+		let leaf = |path: &PathBuf| CertificateDer::pem_file_iter(path).unwrap().next().unwrap().unwrap();
+		let chain = CertificateDer::pem_file_iter(&managed_cert)
+			.unwrap()
+			.collect::<Result<Vec<_>, _>>()
+			.unwrap();
+		let managed_key = PrivateKeyDer::from_pem_file(&managed_key).unwrap();
+		let managed = rustls::sign::CertifiedKey::from_der(chain, managed_key, &moq_tokio::crypto::provider()).unwrap();
+		let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(Managed(Arc::new(managed)));
+
+		let mut roots = rustls::RootCertStore::empty();
+		for ca in [&file_ca, &managed_ca] {
+			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
+				roots.add(cert.unwrap()).unwrap();
+			}
+		}
+		let client = rustls::ClientConfig::builder()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+		let served = async |config: Arc<rustls::ServerConfig>, name: &'static str| {
+			let (client, server) = tokio::io::duplex(16 * 1024);
+			let acceptor = tokio_rustls::TlsAcceptor::from(config);
+			let (client, server) = tokio::join!(
+				connector.connect(name.try_into().unwrap(), client),
+				acceptor.accept(server)
+			);
+			server.unwrap();
+			client.unwrap().get_ref().1.peer_certificates().unwrap()[0].clone()
+		};
+
+		let both = Https {
+			cert: vec![cert.clone()],
+			key: vec![key],
+			resolver: Some(resolver.clone()),
+			..Default::default()
+		};
+		let (serve, config) = build_https_config(&both).unwrap();
+		assert_eq!(
+			serve.certificates().fingerprints().len(),
+			1,
+			"only the file has a fingerprint"
+		);
+		assert_eq!(served(config.clone(), "moq.pro").await, leaf(&managed_cert));
+		assert_eq!(served(config, "localhost").await, leaf(&cert));
+
+		let alone = Https {
+			resolver: Some(resolver),
+			..Default::default()
+		};
+		let (serve, config) = build_https_config(&alone).unwrap();
+		assert!(serve.certificates().fingerprints().is_empty());
+		assert_eq!(served(config, "moq.pro").await, leaf(&managed_cert));
 	}
 
 	/// A missing or empty root file, no cert pair, or unpaired lists are hard errors,
@@ -1968,8 +2064,16 @@ mod tests {
 			("no cert pair", vec![], vec![], vec![]),
 			("unpaired", vec![cert], vec![], vec![]),
 		] {
-			assert!(build_https_config(&certs, &keys, &roots).is_err(), "{name}");
+			let https = Https {
+				cert: certs,
+				key: keys,
+				root: roots,
+				..Default::default()
+			};
+			assert!(build_https_config(&https).is_err(), "{name}");
 		}
+		let error = build_https_config(&Https::default()).unwrap_err().to_string();
+		assert!(error.contains("web.https.cert must include"), "{error}");
 	}
 
 	/// With no WebSocket route to read them, the capture is skipped.
@@ -1982,7 +2086,9 @@ mod tests {
 	async fn web_acceptor_skips_capture_without_websockets() {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
-		let connecting = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+		let connecting = tokio::spawn(crate::task::boxed(async move {
+			tokio::net::TcpStream::connect(addr).await.unwrap()
+		}));
 		let (accepted, _) = listener.accept().await.unwrap();
 		let mut client = connecting.await.unwrap();
 		tokio::io::AsyncWriteExt::write_all(&mut client, b"GET").await.unwrap();
@@ -2091,7 +2197,9 @@ mod tests {
 		else {
 			panic!("both listeners are configured");
 		};
-		let serving = tokio::spawn(web.serve(Router::new().route("/socket", get(report_socket))));
+		let serving = tokio::spawn(crate::task::boxed(
+			web.serve(Router::new().route("/socket", get(report_socket))),
+		));
 
 		assert_eq!(
 			get_socket(tokio::net::TcpStream::connect(http).await.unwrap()).await,
@@ -2118,6 +2226,7 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn server_name_is_the_sni_never_the_host() {
+		kio::clock::host_time();
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -2146,7 +2255,7 @@ mod tests {
 			panic!("both listeners are configured");
 		};
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = tokio::spawn(crate::task::boxed(web.serve(routes)));
 
 		let connect = async |tls: bool| -> Box<dyn Stream> {
 			let tcp = tokio::net::TcpStream::connect(if tls { https } else { http })
@@ -2184,7 +2293,7 @@ mod tests {
 				.write_all(b"GET /room HTTP/1.1\r\nHost: Tenant.Example:8443\r\n")
 				.await
 				.unwrap();
-			let client = tokio::spawn(drain::upgrade_while_draining(stream, true));
+			let client = tokio::spawn(crate::task::boxed(drain::upgrade_while_draining(stream, true)));
 			let admission = admissions.next().await.expect("a WebSocket admission");
 			assert_eq!(admission.request.transport, moq_auth::Transport::WebSocket);
 			assert_eq!(
@@ -2227,7 +2336,7 @@ mod tests {
 		let https = relay.web_addrs().https.unwrap();
 		let ready = relay.ready();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		ready.wait().await.unwrap();
 
 		let url: url::Url = format!("tls://localhost:{}/room", https.port()).parse().unwrap();
@@ -2302,12 +2411,12 @@ mod tests {
 		let auth = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		config.auth.url = Some(format!("http://{}/", auth.local_addr().unwrap()).parse().unwrap());
 		let auth_server = moq_auth::serve::Server::new(policy).unwrap();
-		tokio::spawn(async move { auth_server.serve(auth).await });
+		tokio::spawn(crate::task::boxed(async move { auth_server.serve(auth).await }));
 		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let https = relay.web_addrs().https.unwrap();
 		let ready = relay.ready();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		ready.wait().await.unwrap();
 
 		let url: url::Url = format!("tls://localhost:{}/room", https.port()).parse().unwrap();
@@ -2417,7 +2526,12 @@ mod tests {
 				panic!("both listeners are configured");
 			};
 			let routes = web.routes();
-			(tokio::spawn(web.serve(routes)), http, https, incoming)
+			(
+				tokio::spawn(crate::task::boxed(web.serve(routes))),
+				http,
+				https,
+				incoming,
+			)
 		};
 		let connect = async |addr: net::SocketAddr, alpn: Option<&[&[u8]]>| -> Box<dyn Io> {
 			let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2514,7 +2628,7 @@ mod tests {
 			"/remote",
 			get(|ConnectInfo(remote): ConnectInfo<net::SocketAddr>| async move { remote.to_string() }),
 		);
-		let serving = tokio::spawn(web.serve(app));
+		let serving = tokio::spawn(crate::task::boxed(web.serve(app)));
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let expected = tcp.local_addr().unwrap().to_string();
 		tcp.write_all(
@@ -2533,11 +2647,23 @@ mod tests {
 	/// not ignored.
 	#[tokio::test]
 	async fn https_settings_require_the_https_listener() {
+		/// Resolves no certificate: only whether one is set matters here.
+		#[derive(Debug)]
+		struct NoCertificate;
+		impl rustls::server::ResolvesServerCert for NoCertificate {
+			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				None
+			}
+		}
+
 		type Set = fn(&mut Https);
-		let cases: [(&str, Set); 3] = [
+		let cases: [(&str, Set); 4] = [
 			("--web-https-cert", |https| https.cert = vec!["cert.pem".into()]),
 			("--web-https-key", |https| https.key = vec!["key.pem".into()]),
 			("--web-https-root", |https| https.root = vec!["ca.pem".into()]),
+			("web::Https::resolver", |https| {
+				https.resolver = Some(Arc::new(NoCertificate))
+			}),
 		];
 		let dir = TempDir::new().unwrap();
 		let (_, cert, _) = make_certs(&dir);
@@ -2605,7 +2731,7 @@ mod tests {
 			.bind()
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
-		let serving = tokio::spawn(web.serve(Router::new()));
+		let serving = tokio::spawn(crate::task::boxed(web.serve(Router::new())));
 
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let start = kio::clock::now();
@@ -2646,7 +2772,7 @@ mod tests {
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = tokio::spawn(crate::task::boxed(web.serve(routes)));
 
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let start = kio::clock::now();
@@ -2687,7 +2813,7 @@ mod tests {
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = tokio::spawn(crate::task::boxed(web.serve(routes)));
 
 		// Prior-knowledge HTTP/2: the preface, then an empty SETTINGS frame.
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
@@ -2745,7 +2871,7 @@ mod tests {
 		config.quic.max_streams = Some(17);
 		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let http = relay.web_addrs().http.unwrap();
-		let serving = tokio::spawn(relay.run());
+		let serving = tokio::spawn(crate::task::boxed(relay.run()));
 
 		for version in qmux::Version::ALL {
 			let mut request = format!("ws://{http}/").into_client_request().unwrap();
@@ -2825,7 +2951,7 @@ mod tests {
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = tokio::spawn(crate::task::boxed(web.serve(routes)));
 
 		let tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let mut tcp = tokio::io::BufReader::new(tcp);
@@ -2990,7 +3116,7 @@ mod tests {
 				let addr = if tls { addr.https.unwrap() } else { addr.http.unwrap() };
 				let shutdown = relay.shutdown().clone();
 				let trigger = relay.shutdown_trigger().clone();
-				let running = tokio::spawn(relay.run());
+				let running = tokio::spawn(crate::task::boxed(relay.run()));
 				let stream = socket_step(tokio::net::TcpStream::connect(addr)).await.unwrap();
 				while health.stalled().is_some() {
 					tokio::task::yield_now().await;
@@ -3052,7 +3178,7 @@ mod tests {
 				.connect()
 				.await
 				.unwrap();
-			tokio::spawn(driver);
+			tokio::spawn(crate::task::boxed(driver));
 			let origin = moq_tokio::origin::spawn();
 			let (session, driver) = moq_net::Client::new()
 				.with_versions("moq-lite-06".parse::<moq_net::Version>().unwrap().into())
@@ -3060,7 +3186,7 @@ mod tests {
 				.connect(moq_net::clock::Instant::now(), transport)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::clock::run(driver));
+			tokio::spawn(crate::task::boxed(moq_net::clock::run(driver)));
 			session
 		}
 
@@ -3124,7 +3250,12 @@ mod tests {
 			use rustls::pki_types::{CertificateDer, pem::PemObject};
 			let dir = TempDir::new().unwrap();
 			let (ca, cert, key) = make_certs(&dir);
-			let (serve, tls) = build_https_config(&[cert], &[key], &[]).unwrap();
+			let https = Https {
+				cert: vec![cert],
+				key: vec![key],
+				..Default::default()
+			};
+			let (serve, tls) = build_https_config(&https).unwrap();
 			let mut roots = rustls::RootCertStore::empty();
 			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
 				roots.add(cert.unwrap()).unwrap();

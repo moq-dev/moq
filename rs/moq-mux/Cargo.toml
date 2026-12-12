@@ -54,18 +54,18 @@ webm-iterable = "0.7"
 
 [dev-dependencies]
 anyhow = { workspace = true }
-criterion = { package = "bench-harness", path = "../bench-harness" }
 futures = { workspace = true }
 # The tests await hang's catalog subscription.
 hang = { path = "../hang", features = ["async"] }
-kio = { workspace = true, features = ["sim"] }
+kio = { path = "../kio", features = ["sim"] }
 # The report tests await the stats track's snapshots.
-moq-json = { workspace = true, features = ["async"] }
+moq-json = { path = "../moq-json", features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
 moq-mux = { path = ".", features = ["async"] }
 # Mints an identity for a test, as a session of an older wire does.
 moq-net = { path = "../moq-net", features = ["fuzz"] }
 proptest = { workspace = true }
+swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }

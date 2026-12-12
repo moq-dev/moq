@@ -83,6 +83,23 @@ fn nvenc_h264_keyframes_carry_param_sets() {
 	assert!(types.contains(&8), "forced IDR is missing inline PPS: {types:?}");
 }
 
+/// The H.264 SPS declares that no picture is reordered, so a decoder outputs
+/// each one as it decodes it.
+#[test]
+#[ignore = "requires NVIDIA NVENC; run just rs nvidia"]
+fn nvenc_h264_sps_declares_no_reordering() {
+	let config = crate::encode::Config {
+		backend: crate::encode::Backend::Named(NAME.into()),
+		..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+	};
+	let mut encoder = crate::encode::Encoder::new(&config).expect("open NVENC");
+
+	encoder.cut().unwrap();
+	let encoded = encoder.encode_all(&gray_frame(&gray_rgba(320, 240), 0)).unwrap();
+	let keyframe: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
+	assert_eq!(super::super::test_util::declared_reorder(&keyframe), Some(0));
+}
+
 /// Every preset opens a session for both codecs on real hardware, and none
 /// holds a frame: each packet comes back from the call that submitted it,
 /// which is what lets the presets differ in effort alone.

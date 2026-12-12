@@ -106,17 +106,19 @@ impl Publisher {
 		})
 	}
 
-	/// Feed a chunk of MPEG-TS bytes (one SRT payload) into the importer.
+	/// Feed a chunk of MPEG-TS bytes (one SRT payload) into the importer, sent at `sent` when the
+	/// transport says, so each broadcast's wall clock starts at the send time rather than after
+	/// the receive latency.
 	///
-	/// `decode` drains `data` fully, buffering any partial trailing packet in
+	/// `decode_at` drains `data` fully, buffering any partial trailing packet in
 	/// its own internal scratch, so there's nothing to retain here. Once every
 	/// [`ts::stats::Log::INTERVAL`] it also logs what moved in the importer's
 	/// per-stream counters.
-	pub fn feed(&mut self, data: Bytes) -> Result<()> {
+	pub fn feed(&mut self, data: Bytes, sent: Option<kio::clock::Wall>) -> Result<()> {
 		match &mut self.importer {
 			Importer::One(republish) => {
 				let mut data = &data[..];
-				while let Some(republished) = republish.decode(data).map_err(moq_mux::Error::from)? {
+				while let Some(republished) = republish.decode_at(data, sent).map_err(moq_mux::Error::from)? {
 					let identity = republish.identity();
 					self.span.in_scope(|| {
 						self.log.finish(&republished.stats);
@@ -126,7 +128,7 @@ impl Publisher {
 					data = &[];
 				}
 			}
-			Importer::All(programs) => programs.decode(&data).map_err(moq_mux::Error::from)?,
+			Importer::All(programs) => programs.decode_at(&data, sent).map_err(moq_mux::Error::from)?,
 		}
 		if self.sampled.elapsed() >= ts::stats::Log::INTERVAL {
 			self.sampled = moq_net::clock::Instant::now();
@@ -377,7 +379,7 @@ mod tests {
 				tokio::time::advance(due.saturating_sub(clock)).await;
 				clock = clock.max(due);
 				let bytes: Vec<u8> = payload.iter().flat_map(|(_, pkt)| pkt.iter().copied()).collect();
-				publisher.feed(bytes.into()).unwrap();
+				publisher.feed(bytes.into(), None).unwrap();
 			}
 			start = clock + Duration::from_millis(40);
 		}
@@ -593,7 +595,7 @@ mod tests {
 	async fn publisher_refuses_a_multiplex() {
 		let origin = produce_origin();
 		let mut publisher = Publisher::new(&origin, "ingest", Default::default(), None).unwrap();
-		let err = publisher.feed(two_programs()).unwrap_err();
+		let err = publisher.feed(two_programs(), None).unwrap_err();
 		let crate::Error::Mux(moq_mux::Error::Ts(ts::Error::MultiplePrograms { programs })) = &err else {
 			panic!("a multiplex refusal: {err}");
 		};
@@ -609,7 +611,7 @@ mod tests {
 		let origin = produce_origin();
 		let consumer = origin.consume();
 		let mut stale_publisher = Publisher::new(&origin, "ingest", Default::default(), None).unwrap();
-		stale_publisher.feed(Bytes::from_static(BBB5S)).unwrap();
+		stale_publisher.feed(Bytes::from_static(BBB5S), None).unwrap();
 		let stale = consumer.request("ingest", None).await.unwrap();
 		let mut catalog = stale
 			.track(hang::Catalog::DEFAULT_NAME)
@@ -621,7 +623,7 @@ mod tests {
 		let mut fresh = Publisher::new(&origin, "ingest", Default::default(), None).unwrap();
 		// Hidden until its catalog goes out, so a request still reaches the stale connection.
 		assert!(consumer.request("ingest", None).await.unwrap().is_clone(&stale));
-		fresh.feed(Bytes::from_static(BBB5S)).unwrap();
+		fresh.feed(Bytes::from_static(BBB5S), None).unwrap();
 		let stale_viewer = kio::clock::timeout(Duration::from_secs(1), async {
 			loop {
 				match catalog.recv_group().await {
@@ -641,7 +643,7 @@ mod tests {
 	async fn publisher_imports_one_program() {
 		let origin = produce_origin();
 		let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Some(Program::One(2))).unwrap();
-		publisher.feed(two_programs()).unwrap();
+		publisher.feed(two_programs(), None).unwrap();
 		assert_eq!(program(&origin, "ingest").await, (2, vec![0x0201]));
 	}
 
@@ -650,7 +652,7 @@ mod tests {
 	async fn publisher_imports_every_program() {
 		let origin = produce_origin();
 		let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Some(Program::All)).unwrap();
-		publisher.feed(two_programs()).unwrap();
+		publisher.feed(two_programs(), None).unwrap();
 		assert_eq!(program(&origin, "ingest/1").await, (1, vec![0x0101]));
 		assert_eq!(program(&origin, "ingest/2").await, (2, vec![0x0201]));
 		assert!(
@@ -670,7 +672,7 @@ mod tests {
 		let origin = produce_origin();
 		let linger = Duration::from_secs(3);
 		let mut publisher = Publisher::new(&origin, "live/cam0", Default::default(), None).unwrap();
-		publisher.feed(Bytes::from_static(BBB5S)).unwrap();
+		publisher.feed(Bytes::from_static(BBB5S), None).unwrap();
 
 		let consumer = origin.consume();
 		let broadcast = consumer
@@ -707,7 +709,7 @@ mod tests {
 		)
 		.unwrap();
 
-		publisher.feed(Bytes::from_static(BBB5S)).unwrap();
+		publisher.feed(Bytes::from_static(BBB5S), None).unwrap();
 
 		let consumer = origin.consume();
 		let broadcast = consumer
@@ -795,7 +797,7 @@ mod tests {
 		let origin = produce_origin();
 		let mut publisher = Publisher::new(&origin, "ingest", Default::default(), None).unwrap();
 		// Announced once its catalog goes out.
-		publisher.feed(bytes::Bytes::from_static(BBB5S)).unwrap();
+		publisher.feed(bytes::Bytes::from_static(BBB5S), None).unwrap();
 
 		let consumer = origin.consume();
 		let broadcast = consumer
@@ -870,7 +872,7 @@ mod tests {
 		)
 		.unwrap();
 		let mut roundtrip_import = ts::Import::new(roundtrip, roundtrip_catalog.reserve());
-		roundtrip_import.decode(&output).unwrap();
+		roundtrip_import.decode_at(&output, None).unwrap();
 		let _finished = roundtrip_import.finish().unwrap();
 
 		let snapshot = roundtrip_catalog.snapshot();
