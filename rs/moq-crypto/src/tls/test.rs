@@ -10,7 +10,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// A provider with no SHA-256 suite can't fingerprint, so generating an identity and
-/// fingerprinting a peer refuse instead of panicking.
+/// fingerprinting or pinning a peer refuse instead of panicking.
 #[test]
 fn no_sha256_refuses_fingerprints() {
 	let mut provider = (*crate::provider::rind()).clone();
@@ -20,9 +20,21 @@ fn no_sha256_refuses_fingerprints() {
 			.is_some_and(|suite| suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256)
 	});
 	assert!(!provider.cipher_suites.is_empty());
+	assert!(matches!(
+		FingerprintVerifier::new(Arc::new(provider.clone()), vec![[0; 32]]),
+		Err(Error::NoSha256)
+	));
 	provider.install_default().unwrap();
 
 	assert!(matches!(Identity::generate(["localhost"]), Err(Error::NoSha256)));
+	assert!(matches!(
+		Connect {
+			fingerprint: vec![hex::encode([0u8; 32])],
+			..Default::default()
+		}
+		.build(),
+		Err(Error::NoSha256)
+	));
 	let peer = PeerIdentity::from_chain(vec![CertificateDer::from(vec![1, 2, 3])]);
 	assert_eq!(peer.fingerprint(), None);
 }
@@ -311,7 +323,7 @@ fn fingerprint_verifier_matches_and_rejects() {
 	let name = ServerName::try_from("localhost").unwrap();
 	let now = UnixTime::now();
 
-	let verifier = FingerprintVerifier::new(provider.clone(), vec![fingerprint]);
+	let verifier = FingerprintVerifier::new(provider.clone(), vec![fingerprint]).unwrap();
 	assert!(verifier.verify_server_cert(&cert, &[], &name, &[], now).is_ok());
 
 	// A different leaf certificate must not satisfy the pin.

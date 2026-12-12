@@ -441,7 +441,7 @@ crypto-features *args:
         for spec in "moq-crypto --features tls" "moq-crypto --features tls,watch" "kio"; do
             # shellcheck disable=SC2086 # the spec is a package plus its features
             graph=$(cargo tree --locked -p $spec -e normal --prefix none) || return
-            if grep -E '^(kuic|kuic-[a-z-]+|qmux|moq-net|tokio|tokio-[a-z-]+) ' <<<"$graph"; then
+            if grep -E '^(kuic|kuic-[a-z-]+|quinn|quinn-[a-z-]+|noq|noq-[a-z-]+|qmux|moq-net|tokio|tokio-[a-z-]+) ' <<<"$graph"; then
                 echo "$spec must not depend on a QUIC stack, moq-net, or tokio" >&2
                 return 1
             fi

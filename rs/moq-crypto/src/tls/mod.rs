@@ -1044,7 +1044,7 @@ impl Connect {
 				);
 				Arc::new(NoCertificateVerification(provider))
 			}
-			Verification::Fingerprints(fingerprints) => Arc::new(FingerprintVerifier::new(provider, fingerprints)),
+			Verification::Fingerprints(fingerprints) => Arc::new(FingerprintVerifier::new(provider, fingerprints)?),
 			Verification::Roots { custom, system } => Self::root_server_verifier(custom, system, provider)?,
 		};
 
@@ -2082,8 +2082,11 @@ pub struct FingerprintVerifier {
 
 impl FingerprintVerifier {
 	/// Pin `fingerprints`, verifying handshake signatures with `provider`.
-	pub fn new(provider: crypto::Provider, fingerprints: Vec<[u8; 32]>) -> Self {
-		Self { provider, fingerprints }
+	///
+	/// Fails with [`Error::NoSha256`] when `provider` has no TLS 1.3 SHA-256 suite to hash leaves with.
+	pub fn new(provider: crypto::Provider, fingerprints: Vec<[u8; 32]>) -> Result<Self> {
+		sha(&provider)?;
+		Ok(Self { provider, fingerprints })
 	}
 }
 

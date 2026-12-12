@@ -501,7 +501,7 @@ impl Client {
 				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
 					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
 
-				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint]);
+				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));
 			} else {
 				tracing::warn!(
