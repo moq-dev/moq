@@ -43,7 +43,8 @@ pub struct Producer {
 	track: moq_net::track::Info,
 	start: u64,
 	key: Key,
-	next_frame: u32,
+	// `None` once frame `u32::MAX` is sealed, so the counter never needs more than 32 bits.
+	next_frame: Option<u32>,
 	// Keeps its scope's claims while the group can still encrypt under its start.
 	_claim: Claim,
 }
@@ -55,7 +56,7 @@ impl Producer {
 			inner: Ok(inner),
 			track,
 			key,
-			next_frame: 1,
+			next_frame: Some(1),
 			_claim: claim,
 		}
 	}
@@ -66,8 +67,11 @@ impl Producer {
 	}
 
 	/// Next frame index that will be written.
+	///
+	/// Saturates at `u32::MAX` once frame `u32::MAX` is sealed, after which
+	/// [`Self::write_frame`] returns [`Error::Identity`].
 	pub fn next_frame(&self) -> u32 {
-		self.next_frame
+		self.next_frame.unwrap_or(u32::MAX)
 	}
 
 	/// Encrypt `frame` at the next frame index and write the ciphertext.
@@ -80,20 +84,17 @@ impl Producer {
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`] if the next frame exceeds 32 bits, [`Error::Oversize`], or a net
+	/// [`Error::Identity`] if frame `u32::MAX` was already sealed, [`Error::Oversize`], or a net
 	/// write error.
 	pub fn write_frame(&mut self, frame: Frame) -> Result<()> {
 		let inner = self.inner.as_mut().map_err(|err| err.clone())?;
-		let index = self.next_frame;
-		if index == u32::MAX {
-			return Err(Error::Identity);
-		}
+		let index = self.next_frame.ok_or(Error::Identity)?;
 		// Checked before the frame identity is spent.
 		let timestamp = self.track.rescale_in(frame.timestamp, self.start)?;
 		let payload = self
 			.key
 			.seal(self.start, u64::from(index), &frame.payload, MAX_GROUPED_PAYLOAD)?;
-		self.next_frame = index + 1;
+		self.next_frame = index.checked_add(1);
 		if let Err(err) = inner.write_frame(moq_net::frame::Frame::new(timestamp, payload)) {
 			if let Ok(inner) = std::mem::replace(&mut self.inner, Err(Error::Net(err.clone()))) {
 				// The net group may already have ended itself, as it does when it grows too large.
@@ -102,6 +103,12 @@ impl Producer {
 			return Err(Error::Net(err));
 		}
 		Ok(())
+	}
+
+	/// Jump the next frame index, so a test reaches the end of the index space without writing it.
+	#[cfg(test)]
+	pub(crate) fn skip_to(&mut self, next_frame: u32) {
+		self.next_frame = Some(next_frame);
 	}
 
 	/// Finish the group without a known end. No more frames will be written.
