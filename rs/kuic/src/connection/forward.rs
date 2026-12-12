@@ -75,6 +75,93 @@ impl Connection {
 		}
 	}
 
+	/// Whether path `id` holds a connection ID of the peer's
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn has_remote_cid(&self, id: crate::path::Id) -> bool {
+		route!(&self.inner, c => c.has_remote_cid(id))
+	}
+
+	/// The address path `id` sends to
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn path_remote(&self, id: crate::path::Id) -> Option<SocketAddr> {
+		route!(&self.inner, c => c.path_remote(id))
+	}
+
+	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: crate::path::Id, payload: &[u8]) -> Vec<u8> {
+		route!(&mut self.inner, c => c.forge_packet_on(now, id, payload))
+	}
+
+	/// Open a path from `open.local` to `open.remote`, once the handshake completed having
+	/// negotiated multipath; see [`Conn::open_path`]
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn open_path(
+		&mut self,
+		now: Instant,
+		open: crate::path::Open,
+	) -> Result<crate::path::Id, crate::path::Error> {
+		match &mut self.inner {
+			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
+			Inner::One(_) => Err(crate::path::Error::NotNegotiated),
+			Inner::Many(c) => c.open_path(now, open),
+		}
+	}
+
+	/// Abandon path `id`, telling the peer; see [`Conn::abandon_path`]
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn abandon_path(&mut self, now: Instant, id: crate::path::Id) -> Result<(), crate::path::Error> {
+		match &mut self.inner {
+			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
+			// Its one path carries the connection, which only a close ends
+			Inner::One(_) if id == crate::path::Id::ZERO => Err(crate::path::Error::Last),
+			Inner::One(_) => Err(crate::path::Error::Unknown),
+			Inner::Many(c) => c.abandon_path(now, id),
+		}
+	}
+
+	/// Where path `id` stands, or `None` once it is freed or if it never was
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn path_state(&self, id: crate::path::Id) -> Option<crate::path::State> {
+		match &self.inner {
+			Inner::One(c) => (id == crate::path::Id::ZERO).then(|| c.first_path_state()),
+			Inner::Many(c) => c.path_state(id),
+		}
+	}
+
+	/// Every path this end still holds, in ID order
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn paths(&self) -> Vec<crate::path::Id> {
+		match &self.inner {
+			Inner::One(_) => vec![crate::path::Id::ZERO],
+			Inner::Many(c) => c.paths().collect(),
+		}
+	}
+
+	/// Wait for a path to change state, returning its latest state; see [`Conn::poll_path_event`]
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<crate::path::Event, Error>> {
+		route!(&mut self.inner, c => c.poll_path_event(waiter))
+	}
+
+	/// Path `id`'s own counters, with its own RTT, window, and MTU, or `None` once it is freed
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn path_stats(&self, id: crate::path::Id) -> Option<PathStats> {
+		match &self.inner {
+			Inner::One(c) => (id == crate::path::Id::ZERO).then(|| c.stats().path),
+			Inner::Many(c) => c.path_stats(id),
+		}
+	}
+
+	/// Carry data on path `id`, which failover will choose by ranking the paths
+	#[cfg(test)]
+	pub(crate) fn set_data_path(&mut self, id: crate::path::Id) {
+		match &mut self.inner {
+			Inner::One(_) => assert_eq!(id, crate::path::Id::ZERO, "a one-path connection has path 0 alone"),
+			Inner::Many(c) => c.set_data_path(id),
+		}
+	}
+
 	/// Returns the next time at which `handle_timeout` should be called
 	///
 	/// The value returned may change after:
@@ -206,9 +293,16 @@ impl Connection {
 		route!(&mut self.inner, c => c.poll_transmit(waiter, now, max_datagrams, buf))
 	}
 
+	/// [`Self::poll_transmit`] without the wait, with the local end of the path the packets leave
+	/// from, which the simulator routes by
 	#[cfg(any(test, feature = "fuzz"))]
 	#[must_use]
-	pub(crate) fn transmit(&mut self, now: Instant, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<Transmit> {
+	pub(crate) fn transmit(
+		&mut self,
+		now: Instant,
+		max_datagrams: usize,
+		buf: &mut Vec<u8>,
+	) -> Option<(Transmit, Option<crate::path::Local>)> {
 		route!(&mut self.inner, c => c.transmit(now, max_datagrams, buf))
 	}
 
@@ -237,7 +331,7 @@ impl Connection {
 	#[inline(never)]
 	fn promote(&mut self, promote: Promote) {
 		replace_inner(&mut self.inner, |inner| match inner {
-			Inner::One(one) => Inner::Many(Box::new(one.into_many())),
+			Inner::One(one) => Inner::Many(Box::new(one.into_many(promote.now))),
 			many => many,
 		});
 		if let Inner::Many(many) = &mut self.inner {
@@ -523,7 +617,7 @@ impl Connection {
 		route!(&mut self.inner, c => c.local_address_changed())
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn disable_peer_ack_frequency(&mut self) {
 		route!(&mut self.inner, c => c.disable_peer_ack_frequency())
 	}
@@ -729,6 +823,11 @@ impl Connection {
 		route!(&self.inner, c => c.app_limited())
 	}
 
+	/// The bytes the bandwidth probe may send now, its credit earned up to `now` as it would be
+	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
+		route!(&mut self.inner, c => c.bandwidth_probe_credit(now))
+	}
+
 	/// When each probe packet still in flight was sent, and the streams it resends data of
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> Vec<(Instant, crate::StreamId)> {
 		route!(&self.inner, c => c.bandwidth_probes_in_flight().collect())
@@ -741,6 +840,166 @@ impl Connection {
 			Inner::One(c) => c,
 			Inner::Many(_) => panic!("the connection moved to the many-path route"),
 		}
+	}
+
+	/// How many of path `id`'s connection IDs of this end's the peer holds
+	pub(crate) fn local_cids(&self, id: crate::path::Id) -> Option<u64> {
+		route!(&self.inner, c => c.local_cids(id))
+	}
+
+	/// The peer's connection ID path `id` sends to
+	pub(crate) fn remote_cid(&self, id: crate::path::Id) -> Option<ConnectionId> {
+		route!(&self.inner, c => c.remote_cid(id))
+	}
+
+	/// The stateless reset token path `id` expects from the peer
+	pub(crate) fn reset_token(&self, id: crate::path::Id) -> Option<ResetToken> {
+		route!(&self.inner, c => c.reset_token(id))
+	}
+
+	/// How many of path `id`'s packets in flight carry multipath frames
+	pub(crate) fn path_frames_in_flight(&self, id: crate::path::Id) -> usize {
+		route!(&self.inner, c => c.path_frames_in_flight(id))
+	}
+
+	/// Whether multipath frames wait to be sent
+	pub(crate) fn path_frames_pending(&self) -> bool {
+		route!(&self.inner, c => c.path_frames_pending())
+	}
+
+	/// The largest path ID this end lets the peer use, once multipath started
+	pub(crate) fn local_max_path_id(&self) -> Option<crate::path::Id> {
+		route!(&self.inner, c => c.local_max_path_id())
+	}
+
+	/// How many path IDs are retired, and how many this end keeps as not yet spent
+	pub(crate) fn retired_path_ids(&self) -> (u64, usize) {
+		route!(&self.inner, c => c.retired_path_ids())
+	}
+
+	/// How many path IDs await the peer's acknowledgement of this end's PATH_ABANDON
+	pub(crate) fn unanswered_abandons(&self) -> u64 {
+		route!(&self.inner, c => c.unanswered_abandons())
+	}
+
+	/// How many path IDs hold connection IDs, either end's
+	pub(crate) fn path_ids_with_cids(&self) -> usize {
+		route!(&self.inner, c => c.path_ids_with_cids())
+	}
+
+	/// How many retirements of the peer's connection IDs are queued
+	pub(crate) fn queued_retirements(&self) -> usize {
+		route!(&self.inner, c => c.queued_retirements())
+	}
+
+	/// Path `id`'s packet threshold
+	pub(crate) fn reordering(&self, id: crate::path::Id) -> Option<u32> {
+		route!(&self.inner, c => c.reordering(id))
+	}
+
+	/// The current key phase
+	pub(crate) fn key_phase(&self) -> bool {
+		route!(&self.inner, c => c.key_phase())
+	}
+
+	/// Whether the previous key phase's keys are still kept
+	pub(crate) fn holds_prev_keys(&self) -> bool {
+		route!(&self.inner, c => c.holds_prev_keys())
+	}
+
+	/// The path carrying data
+	pub(crate) fn data_path_id(&self) -> crate::path::Id {
+		route!(&self.inner, c => c.data_path_id())
+	}
+
+	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.requeue_lost_new_cid(id))
+	}
+
+	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_token(&mut self, remote: SocketAddr) {
+		route!(&mut self.inner, c => c.requeue_lost_new_token(remote))
+	}
+
+	/// Start a key update without waiting out the previous one's old keys, as a peer may
+	pub(crate) fn force_key_update_early(&mut self) {
+		route!(&mut self.inner, c => c.force_key_update_early())
+	}
+
+	/// Leave path `id` with `count` acknowledgement ranges far apart, due now or only heard
+	pub(crate) fn spread_acks(&mut self, id: crate::path::Id, count: u64, due: bool, now: Instant) {
+		route!(&mut self.inner, c => c.spread_acks(id, count, due, now))
+	}
+
+	/// The newest packet path `id` sent, and the STREAM bytes it carried
+	pub(crate) fn newest_sent(&self, id: crate::path::Id) -> Option<(u64, u64)> {
+		route!(&self.inner, c => c.newest_sent(id))
+	}
+
+	/// Whether the newest packet path `id` sent is tracked as ack-eliciting
+	pub(crate) fn newest_ack_eliciting(&self, id: crate::path::Id) -> Option<bool> {
+		route!(&self.inner, c => c.newest_ack_eliciting(id))
+	}
+
+	/// The token of the challenge path `id` sends its current address, if it challenges it
+	pub(crate) fn path_challenge_token(&self, id: crate::path::Id) -> Option<u64> {
+		route!(&self.inner, c => c.path_challenge_token(id))
+	}
+
+	/// Leave path `id` with one due acknowledgement range whose every field encodes at its widest
+	pub(crate) fn widest_acks(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.widest_acks(id))
+	}
+
+	/// Leave path `id`'s anti-amplification limit `budget` more bytes to send
+	pub(crate) fn set_path_anti_amplification_budget(&mut self, id: crate::path::Id, budget: u64) {
+		route!(&mut self.inner, c => c.set_path_anti_amplification_budget(id, budget))
+	}
+
+	/// Drop path ID `id`'s connection IDs of the peer's, as if none had come yet
+	pub(crate) fn forget_remote_cids(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.forget_remote_cids(id))
+	}
+
+	/// Whether path `id`'s acknowledgements are due
+	pub(crate) fn acks_due(&self, id: crate::path::Id) -> bool {
+		route!(&self.inner, c => c.acks_due(id))
+	}
+
+	/// When path `id`'s pacer releases what it held back, if it holds anything
+	pub(crate) fn pacing_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.pacing_at(id))
+	}
+
+	/// When path `id`'s loss detection timer fires, if it is set
+	pub(crate) fn loss_detection_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.loss_detection_at(id))
+	}
+
+	/// Queue a keep-alive probe on path `id`, as its keep-alive timer does
+	pub(crate) fn queue_keep_alive_probe(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.queue_keep_alive_probe(id))
+	}
+
+	/// When path `id`'s keep-alive timer fires, if it is set
+	pub(crate) fn keep_alive_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.keep_alive_at(id))
+	}
+
+	/// When open path `id`'s own idle timer runs out, if it runs
+	pub(crate) fn path_idle_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.path_idle_at(id))
+	}
+
+	/// The ACK-eliciting and reordering thresholds path `id` acknowledges by
+	pub(crate) fn ack_thresholds(&self, id: crate::path::Id) -> Option<(u64, u64)> {
+		route!(&self.inner, c => c.ack_thresholds(id))
+	}
+
+	/// The peer's limit on the connection IDs this end issues it per path
+	pub(crate) fn peer_params_cids_limit(&self) -> u64 {
+		route!(&self.inner, c => c.peer_params.issue_cids_limit())
 	}
 }
 

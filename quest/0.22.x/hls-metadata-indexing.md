@@ -39,12 +39,10 @@ ordered metadata reader.
   from missing media (found re-reviewing
   [moq-dev/moq#9690](https://github.com/moq-dev/moq/pull/9690) and
   [moq-dev/moq#9699](https://github.com/moq-dev/moq/pull/9699)). The
-  ordered reader reports a declared skip as its own item, distinct from a
+  ordered reader reports a declared skip on its own channel, distinct from a
   dropped group or other gap: today `track::Ordered`'s `Item::Gap` ends both
-  with `StreamError::NotFound`, so it does not qualify. That is the
-  declared-skip item [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md)
-  also plans for `track::Ordered`; whichever quest lands first adds it, and the
-  other uses it.
+  with `StreamError::NotFound`, so it does not qualify. That declared-skip read
+  on `track::Ordered` shipped in [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362).
 - Account explicitly for every payload-derived fact `WatchMedia` currently
   decodes so nothing regresses:
   - **Sample PTS & `Reach` (`rendition.rs`, `Reach::add`/`finish`):** use
@@ -78,5 +76,5 @@ ordered metadata reader.
     parameter sets, VP8, VP9, and AV1, and skip only avc1/hvc1 renditions
     whose size the description fixes.
 
-Public API: an additive ordered metadata reader in `moq-net` and `js/net`, and the declared-skip item unless [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) added it first.
+Public API: an additive ordered metadata reader in `moq-net` and `js/net` (reusing the declared-skip read from [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362)).
 Wire: none beyond metadata subscriptions.

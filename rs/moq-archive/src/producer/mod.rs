@@ -95,6 +95,8 @@ pub struct Config {
 	/// The rewrite PUTs the exact stored bytes with a plain overwrite, even when objects are
 	/// created create-only: `.info` never changes for a track, so it replaces nothing.
 	pub info_refresh: Option<Duration>,
+	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
+	version: u64,
 }
 
 impl Default for Config {
@@ -105,6 +107,7 @@ impl Default for Config {
 			dvr: None,
 			exclusive: false,
 			info_refresh: None,
+			version: layout::WRITE_VERSION,
 		}
 	}
 }
@@ -137,6 +140,13 @@ impl Config {
 	/// Set [`info_refresh`](Self::info_refresh).
 	pub fn with_info_refresh(mut self, interval: impl Into<Option<Duration>>) -> Self {
 		self.info_refresh = interval.into();
+		self
+	}
+
+	/// Override the binary object version this producer writes (test-only until v3 becomes default).
+	#[cfg(test)]
+	pub(crate) fn with_version(mut self, version: u64) -> Self {
+		self.version = version;
 		self
 	}
 
@@ -261,7 +271,7 @@ impl<S: ObjectStore> Producer<S> {
 	/// markers, so the archive reads as still growing.
 	pub async fn run(self) -> Result<()> {
 		let shared = self.shared;
-		let Some(mut stored) = resume::load(&shared.store).await? else {
+		let Some(mut stored) = resume::load(&shared.store, shared.config.dvr.is_some()).await? else {
 			return Ok(());
 		};
 

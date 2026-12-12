@@ -29,6 +29,12 @@ Decided:
   only). Rooms and the studio would otherwise each write the encoder again.
 - ✅ m4 (rejected: m3). Additive, and the consumer is Kixel's later (m2)
   plans.
+- ✅ Promoted to `0.22.x` on 2026-12-12 (maintainer, `/quest-import` of
+  [moq-dev/moq#11384](https://github.com/moq-dev/moq/issues/11384)): kept the
+  settled dedicated `thumbnail` catalog section (rejected: revising to use the
+  existing `binary` snapshot section), with viewer snapshot reads and web demo
+  hover/focus preview split into
+  [Watch thumbnail previews](/quest/0.22.x/watch-thumbnail-preview.md).
 
 Facts found while planning:
 
@@ -36,9 +42,10 @@ Facts found while planning:
   `js/hang/src/catalog/root.ts`, and serde without `deny_unknown_fields`), so
   the section is additive on the wire too.
 - `rs/hang/src/catalog/root.rs` already has a test with
-  `"thumbnail": {"mode":"snapshot","mime":"image/jpeg"}` under `binary`.
-  Replace it with the new section rather than keeping two ways to say the
-  same thing.
+  `"thumbnail": {"mode":"snapshot","mime":"image/jpeg"}` under `binary`, and
+  `doc/concept/hang.md` shows the same `binary` thumbnail example. Replace both
+  with the new `thumbnail` section rather than keeping two ways to say the same
+  thing.
 
 Recommendations for the PR:
 
@@ -69,3 +76,8 @@ Recommendations for the PR:
   once someone needs them.
 
 Public API: additive. Wire: the hang catalog gains an optional section.
+
+## Related
+
+- [Watch thumbnail previews](/quest/0.22.x/watch-thumbnail-preview.md) - viewer snapshot reads and web demo hover/focus previews built on this section
+- [#11384](https://github.com/moq-dev/moq/issues/11384) - closed once the viewer and demo follow-up lands
