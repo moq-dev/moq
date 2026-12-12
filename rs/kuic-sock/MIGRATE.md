@@ -6,7 +6,7 @@ How to update your code for each breaking change, newest first.
 
 ### `moq-sock` is now `kuic-sock` ([#10066](https://github.com/moq-dev/moq/pull/10066))
 
-`moq-sock` is now `kuic-sock`, sharing `kuic`'s minor from `0.1.0`; `moq-sock` stops at
+`moq-sock` is now `kuic-sock`, on its own version line from `0.1.0`; `moq-sock` stops at
 `0.2.x`. Depend on `kuic-sock = "0.1"` and replace `moq_sock::` paths with `kuic_sock::`.
 `moq_tokio::bind` re-exports `kuic_sock::bind`, and moq-uring's `udp::Bound::Member` holds a
 `kuic_sock::shard::Socket`.
