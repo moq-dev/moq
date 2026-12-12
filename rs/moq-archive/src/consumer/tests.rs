@@ -424,7 +424,11 @@ async fn a_fetch_fills_the_shed_head_of_an_open_group() {
 		archive.object("video", index, vec![entry]).await;
 	}
 
-	let broadcast = broadcast::Info::new().produce();
+	// No room for what a reader took, so a later fetch of the head asks the archive rather
+	// than riding a copy that still holds it.
+	let mut info = broadcast::Info::new();
+	info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(0));
+	let broadcast = info.produce();
 	let (indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
 	let track = broadcast.consume().track("video").unwrap();
 	let mut fetched = timeout(3 * REFRESH, track.fetch_group(1000, None))

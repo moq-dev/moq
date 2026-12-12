@@ -45,7 +45,8 @@ import { watchVia } from "./util/watch.ts";
 const TAIL_BYTES = 32 * 1024 * 1024;
 const FRAME_BYTES = 256;
 // How far behind a copy's newest write a reader may board it: half the tail, so it keeps up
-// unless it falls the other half behind. Mirrors the Rust `group::ADMIT`.
+// unless it falls the other half behind. About the Rust `group::admit` of an ingest copy
+// paced at `pace::AHEAD`.
 const ADMIT = TAIL_BYTES / 2;
 
 function frameBytes(frame: Frame): number {
@@ -124,6 +125,9 @@ class GroupState {
 	offset = 0;
 
 	cacheBytes = 0;
+	// Every payload byte ever written to a plain group, sheds included: what `overRefresh`
+	// weighs against frame 0, so a shed behind a kept head never undercounts the group.
+	written = 0;
 	// The source copy's access record in its track's cache, while cached. A mirror shares its
 	// source's, so its reads count as accesses.
 	charge?: Charge;
@@ -595,7 +599,8 @@ export class Producer {
 			if (state.index > 0 || headShed(first)) return true;
 			if (first === undefined) return false;
 			const head = payloadBytes(first);
-			const bytes = state.flate?.stored ?? state.cacheBytes - state.frames.peek().length * FRAME_BYTES;
+			// A compressed group sheds only from its front, which the branch above covers.
+			const bytes = state.flate?.stored ?? state.written;
 			return bytes - head > head * ratio;
 		};
 		hooks.chargeGroup = (group, charge) => {
@@ -821,6 +826,7 @@ export class Producer {
 				if (this.#state.open.peek() !== pending) throw new Error("group is closed");
 				const bytes = entry.write(chunk);
 				this.#state.cacheBytes += bytes;
+				this.#state.written += chunk.byteLength;
 				this.#appended += bytes;
 				this.#state.charge?.touch();
 				this.#trim();
@@ -924,6 +930,7 @@ export class Producer {
 	#append(frame: Frame, commits: (() => void)[] | undefined) {
 		const bytes = frameBytes(frame);
 		this.#state.cacheBytes += bytes;
+		this.#state.written += bytes - FRAME_BYTES;
 		this.#starts.push(this.#appended);
 		this.#appended += bytes;
 		this.#state.charge?.touch();
