@@ -245,8 +245,8 @@ export class Reload {
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
 	 * Set when the first attempt for a URL fails, or when the retry window
-	 * expires. Cleared when a new URL or a
-	 * disable/re-enable starts another sequence, not on a page hide/show. Transient drops
+	 * expires. Cleared when the URL is cleared, the loop is disabled, or a new URL
+	 * starts another sequence, not on a page hide/show. Transient drops
 	 * that are still being retried leave this empty.
 	 */
 	readonly error: Getter<Error | undefined>;
@@ -525,10 +525,11 @@ export class Reload {
 		// Will retry when the tick changes.
 		effect.get(this.#tick);
 
-		const enabled = effect.get(this.enabled);
-		if (!enabled) {
+		const href = effect.get(this.enabled) ? effect.get(this.#url) : undefined;
+		if (!href) {
 			this.#resetSequence(undefined);
 			this.#redirect.set(undefined);
+			this.#error.set(undefined);
 			return;
 		}
 
@@ -536,13 +537,6 @@ export class Reload {
 		const suspended = effect.get(this.#suspended);
 		if (suspended) {
 			this.#resetSequence(this.#sequence?.state === "gaveUp" ? this.#sequence : undefined);
-			return;
-		}
-
-		const href = effect.get(this.#url);
-		if (!href) {
-			this.#resetSequence(undefined);
-			this.#redirect.set(undefined);
 			return;
 		}
 		const url = new URL(href);
