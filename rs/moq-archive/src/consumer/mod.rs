@@ -308,6 +308,9 @@ async fn refresh<S: ObjectStore>(
 	let mut refreshed = Refreshed::default();
 	for dir in listed.common_prefixes {
 		let segment = dir.filename().ok_or_else(|| Error::Path(dir.to_string()))?;
+		if segment == layout::SKIPS_DIR {
+			continue;
+		}
 		let name = layout::parse_track(segment)?;
 		if tracks.iter().any(|track| track.name == name) {
 			continue;

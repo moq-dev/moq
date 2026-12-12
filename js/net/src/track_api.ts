@@ -25,6 +25,7 @@ export {
 	Requests,
 	rescale,
 	rescaleIn,
+	type Skip,
 	type Start,
 	Subscriber,
 	Subscription,

@@ -77,6 +77,8 @@ import {
 	type Run,
 	removeRun,
 	runGaps,
+	type SkipRunCursor,
+	type SkipsSeenState,
 	settles,
 	skipHole,
 	staleHole,
@@ -2649,6 +2651,67 @@ class Reader implements ResumeSource {
 			return reported;
 		}
 		return undefined;
+	}
+
+	trySkipRun(
+		cursor: SkipRunCursor,
+	): { kind: "skip"; start: bigint; end: bigint } | { kind: "idle" } | { kind: "done" } {
+		this.sync();
+		this.#learnEnd();
+		const { start, end } = this.#shell.cursor.peek();
+		const final = this.finalKey();
+		const spanEnd = end === undefined ? (final ?? UNBOUNDED) : final === undefined ? end : min(end, final);
+		const window = this.#window();
+		const placed = start < spanEnd ? window.placed(start, spanEnd) : [];
+		const view = `${start}:${spanEnd}:${placed.map((run) => `${run.start}-${run.end}`).join(",")}`;
+		const rescan = cursor.frontView !== view;
+		if (rescan) {
+			cursor.queued = [];
+			cursor.frontView = view;
+			cursor.copies = new WeakMap();
+		}
+		const skips = this.route.skips;
+		const harvested = skips.since(cursor.routeSeen, rescan, start, spanEnd);
+		cursor.routeSeen = skips.revision;
+		for (const run of harvested) cursor.queue(run.start, run.end, start, spanEnd, placed);
+		let allCopiesClosed = true;
+		for (const copy of this.#copies) {
+			let seen = cursor.copies.get(copy.sub);
+			if (!seen) {
+				seen = { revision: 0 };
+				cursor.copies.set(copy.sub, seen);
+			}
+			for (const run of hooks.skipsSince(copy.sub, seen, spanEnd)) {
+				cursor.queue(run.start, run.end, start, spanEnd, placed);
+			}
+			if (copy.sub.closed.peek() === undefined) allCopiesClosed = false;
+		}
+		const next = cursor.pop();
+		if (next) return { kind: "skip", start: next.start, end: next.end };
+		const terminal =
+			this.#closed ||
+			this.#shell.closed.peek() !== undefined ||
+			((this.route.concluded || this.route.refusal !== undefined) && allCopiesClosed);
+		return terminal ? { kind: "done" } : { kind: "idle" };
+	}
+
+	skipsSince(seen: SkipsSeenState, below: bigint): Run[] {
+		this.sync();
+		const out: Run[] = [];
+		const skips = this.route.skips;
+		const all = seen.revision === 0;
+		for (const run of skips.since(seen.revision, all, 0n, below)) insertRun(out, run.start, run.end);
+		seen.revision = skips.revision;
+		seen.copies ??= new WeakMap();
+		for (const copy of this.#copies) {
+			let child = seen.copies.get(copy.sub);
+			if (!child) {
+				child = { revision: 0 };
+				seen.copies.set(copy.sub, child);
+			}
+			for (const run of hooks.skipsSince(copy.sub, child, below)) insertRun(out, run.start, run.end);
+		}
+		return out;
 	}
 
 	#handOut(copy: Copy, group: GroupConsumer): GroupConsumer {

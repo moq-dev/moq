@@ -27265,6 +27265,354 @@ async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
 	assert_eq!(counts(), (2, 1, 1), "made live, it counts as a viewer too");
 }
 
+#[test]
+fn ordered_next_skip_reports_in_order_interrupted_late_and_trailing_skips() {
+	let mut producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	let mut ordered = producer.subscribe(replay().ordered(Order::Ascending)).ordered();
+	let waiter = kio::Waiter::noop();
+
+	let drain_skips = |ordered: &mut Ordered| {
+		let mut skips = Vec::new();
+		while let Poll::Ready(Some(run)) = ordered.poll_next_skip(&waiter) {
+			skips.push(run);
+		}
+		skips
+	};
+
+	// Group 0, then a hole with skip 1..3, drop 3..5, skip 5..7, then group 7.
+	write_group(&producer, 0);
+	requests.skip_groups(1..3);
+	requests.drop_groups(3..5).unwrap();
+	requests.skip_groups(5..7);
+	write_group(&producer, 7);
+
+	assert_eq!(drain_skips(&mut ordered), [1..3, 5..7]);
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+
+	// The key-ordered stream keeps its items: groups and the drop gap only, never skips.
+	assert!(matches!(ordered.poll_next_item(&waiter), Poll::Ready(Ok(Some(Item::Group(g)))) if g.start == 0));
+	assert!(matches!(
+		ordered.poll_next_item(&waiter),
+		Poll::Ready(Ok(Some(Item::Gap {
+			range,
+			error: Error::Stream(StreamError::NotFound),
+			..
+		}))) if range == (3..5)
+	));
+	assert!(matches!(ordered.poll_next_item(&waiter), Poll::Ready(Ok(Some(Item::Group(g)))) if g.start == 7));
+	assert!(ordered.poll_next_item(&waiter).is_pending());
+
+	// Late skip replaces the already-reported drop 3..5 below cursor 8: never re-enters
+	// poll_next_item, and arrives on poll_next_skip without repeating 1..3 or 5..7.
+	requests.skip_groups(3..5);
+	assert!(ordered.poll_next_item(&waiter).is_pending());
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(3..5)));
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+
+	// Adjacent skips yield only the newly skipped part.
+	requests.skip_groups(8..10);
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(8..10)));
+	requests.skip_groups(10..12);
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(10..12)));
+
+	// Trailing skip before a declared end is drained before poll_next_skip ends with None.
+	requests.skip_groups(12..15);
+	// A skip past the declared end is clipped out once the end is known.
+	requests.skip_groups(20..25);
+	producer.finish_at(Position::group(15)).unwrap();
+	assert_eq!(drain_skips(&mut ordered), std::slice::from_ref(&(12..15)));
+	assert!(
+		ordered.poll_next_skip(&waiter).is_pending(),
+		"Producer keeps track open"
+	);
+	drop(requests);
+	drop(producer);
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(None));
+}
+
+#[test]
+fn ordered_next_skip_clips_to_ranges_and_wakes_on_widening() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	write_group(&producer, 0);
+	requests.skip_groups(1..5);
+	write_group(&producer, 10);
+	requests.skip_groups(11..15);
+	write_group(&producer, 20);
+
+	let narrow = Subscription::default().with_ranges([Range {
+		start: Start::Time(10),
+		end: Some(15),
+		order: Order::Ascending,
+		..Default::default()
+	}]);
+	let mut ordered = producer.subscribe(narrow).ordered();
+	let waiter = kio::Waiter::noop();
+
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(11..15)));
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+
+	// Widening the ranges exposes 1..5 without repeating 11..15.
+	ordered.update(replay().ordered(Order::Ascending)).unwrap();
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(1..5)));
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn ordered_next_skip_follows_front_route_switches_and_wakes() {
+	let routes = super::super::resume::Producer::new();
+	let logical = Request::new(Arc::new(broadcast::Info::default()), "video")
+		.routes(routes.consume())
+		.accept(Info::timed());
+
+	let track1 = track_producer("video", Info::timed());
+	track1.received();
+	let req1 = track1.requests();
+	routes.serve(track1.consume());
+
+	let mut ordered = logical
+		.consume()
+		.subscribe(replay().ordered(Order::Ascending))
+		.await
+		.unwrap()
+		.ordered();
+
+	write_group(&track1, 0);
+	req1.skip_groups(1..4);
+	write_group(&track1, 4);
+	assert_eq!(ordered.next_skip().await, Some(1..4));
+	assert_eq!(ordered.next_group().await.unwrap().unwrap().start, 0);
+	assert_eq!(ordered.next_group().await.unwrap().unwrap().start, 4);
+
+	// Switch to route 2 of the same identity; skips from route 2 (including a late skip) arrive.
+	let track2 = track_producer("video", Info::timed());
+	track2.received();
+	let req2 = track2.requests();
+	routes.serve(track2.consume());
+
+	req2.skip_groups(5..8);
+	write_group(&track2, 8);
+	assert_eq!(ordered.next_skip().await, Some(5..8));
+
+	// Late skip below cursor on route 2 still arrives.
+	req2.skip_groups(0..1);
+	assert_eq!(ordered.next_skip().await, Some(0..1));
+
+	// Closing both routes and logical track ends next_skip cleanly.
+	drop(req1);
+	drop(req2);
+	drop(track1);
+	drop(track2);
+	drop(routes);
+	drop(logical);
+	assert_eq!(ordered.next_skip().await, None);
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_alone_resolves_time_start_via_fill() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	write_group(&producer, 20);
+	requests.skip_groups(11..15);
+
+	let from = Subscription::default()
+		.with_ranges([Range {
+			start: Start::Time(15),
+			end: None,
+			order: Order::Ascending,
+			..Default::default()
+		}])
+		.with_max(None);
+	let mut ordered = producer.subscribe(from).ordered();
+	let (flag, waiter) = Flag::waiter();
+	let noop = kio::Waiter::noop();
+
+	// Polling only `poll_next_skip` (never reading media) must still drive `look_up` and request
+	// the time-start fill instead of stalling forever on skips below `15`.
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
+		panic!("poll_next_skip must request the time-start fill");
+	};
+	assert!(fill.is_time_start());
+	assert_eq!(fill.start().group, 15);
+
+	// Answering with an open group below `15` moves the lookup to its probe stage; finishing the
+	// group places the anchor at `10` and wakes the parked `poll_next_skip` waiter.
+	let mut group = fill.accept(10, None).unwrap().expect("fresh group");
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+		.unwrap();
+	drop(fill);
+	assert!(flag.take(), "fill answer wakes poll_next_skip");
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+
+	group.finish().unwrap();
+	assert!(flag.take(), "placing the probed group wakes poll_next_skip");
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(11..15)));
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
+	enum Place {
+		Frame,
+		Finish,
+		FinishAt,
+	}
+	for place in [Place::Frame, Place::Finish, Place::FinishAt] {
+		let producer = track_producer("test", Info::timed());
+		producer.received();
+		producer.anchored();
+		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
+			.unwrap();
+		// Skip keys strictly below 1500 (unplaced until group 1000 places Start::Time(1500)) and
+		// drop 1500 so `1001..=1500` is all given up without producing a skip at >= 1500.
+		producer.skip_groups(1001..1500);
+		producer.requests().drop_groups(1500..1501).unwrap();
+
+		let from = Subscription::default()
+			.with_ranges([Range {
+				start: Start::Time(1500),
+				end: None,
+				order: Order::Ascending,
+				..Default::default()
+			}])
+			.with_max(None);
+		let mut ordered = producer.subscribe(from).ordered();
+		let (flag, waiter) = Flag::waiter();
+
+		// Calling only `poll_next_skip` must register placement wakeups on the already-open group.
+		assert!(ordered.poll_next_skip(&waiter).is_pending());
+		flag.take();
+
+		let _finished = match place {
+			Place::Frame => {
+				group
+					.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
+					.unwrap();
+				None
+			}
+			Place::Finish => Some(group.finish().unwrap()),
+			Place::FinishAt => Some(group.finish_at(1001).unwrap()),
+		};
+		assert!(flag.take(), "placing the time anchor wakes poll_next_skip");
+		assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(1001..1500)));
+		assert!(ordered.poll_next_skip(&waiter).is_pending());
+	}
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_front_wakes_on_route_switch_without_media_reads() {
+	let routes = super::super::resume::Producer::new();
+	let logical = Request::new(Arc::new(broadcast::Info::default()), "video")
+		.routes(routes.consume())
+		.accept(Info::timed());
+
+	let track1 = track_producer("video", Info::timed());
+	track1.received();
+	let req1 = track1.requests();
+	routes.serve(track1.consume());
+
+	let mut ordered = logical
+		.consume()
+		.subscribe(Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]))
+		.now_or_never()
+		.unwrap()
+		.unwrap()
+		.ordered();
+	let (flag, waiter) = Flag::waiter();
+
+	// Park strictly on `poll_next_skip` with no skips on route 1.
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+
+	// Switching to route 2 must wake the parked skip reader (registered against `self.generation`).
+	let track2 = track_producer("video", Info::timed());
+	track2.received();
+	let req2 = track2.requests();
+	req2.skip_groups(5..8);
+	routes.serve(track2.consume());
+	assert!(flag.take(), "route switch wakes parked poll_next_skip");
+
+	// Even if route 1 and route 2 close and the front concludes right away, `poll_next_skip` must
+	// sync route 2 and deliver `5..8` before returning `None`.
+	drop(req1);
+	drop(req2);
+	drop(track1);
+	drop(track2);
+	drop(routes);
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(5..8)));
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(None));
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fronts() {
+	let inner_routes = super::super::resume::Producer::new();
+	let inner = Request::new(Arc::new(broadcast::Info::default()), "video")
+		.routes(inner_routes.consume())
+		.accept(Info::timed());
+
+	let outer_routes = super::super::resume::Producer::new();
+	let outer = Request::new(Arc::new(broadcast::Info::default()), "video")
+		.routes(outer_routes.consume())
+		.accept(Info::timed());
+
+	let track = track_producer("video", Info::timed());
+	track.received();
+	track.anchored();
+	let mut group = track.create_empty(group::Info { start: 1000 }).unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
+		.unwrap();
+	track.skip_groups(1001..1500);
+	track.requests().drop_groups(1500..1501).unwrap();
+
+	inner_routes.serve(track.consume());
+	outer_routes.serve(inner.consume());
+
+	let from = Subscription::default()
+		.with_ranges([Range {
+			start: Start::Time(1500),
+			end: None,
+			order: Order::Ascending,
+			..Default::default()
+		}])
+		.with_max(None);
+	let mut ordered = outer
+		.consume()
+		.subscribe(from)
+		.now_or_never()
+		.unwrap()
+		.unwrap()
+		.ordered();
+	let (flag, waiter) = Flag::waiter();
+
+	// Polling only `poll_next_skip` through nested fronts must still recurse into the inner front's
+	// ready copy and register placement wakeups on the already-open group.
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+	flag.take();
+
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
+		.unwrap();
+	assert!(
+		flag.take(),
+		"placing the time anchor through nested fronts wakes poll_next_skip"
+	);
+	assert_eq!(ordered.poll_next_skip(&waiter), Poll::Ready(Some(1001..1500)));
+	assert!(ordered.poll_next_skip(&waiter).is_pending());
+}
+
 /// A routed logical track drops its `CacheState` box when attached to routes and keeps
 /// `TrackState` much smaller than the boxed cache state, while tolerating pool/teardown
 /// callbacks cleanly.

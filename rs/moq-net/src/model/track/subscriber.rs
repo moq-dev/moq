@@ -1148,7 +1148,142 @@ impl Subscriber {
 			at: 0,
 			started: false,
 			idle: None,
+			skips: None,
 		}
+	}
+
+	/// Drive time-anchor lookups and register placement wakeups through this subscriber (plain or
+	/// nested front), so a caller waiting only on skips still resolves `Start::Time(t)` anchors.
+	pub(in super::super) fn poll_place_anchors(&mut self, waiter: &kio::Waiter) {
+		let cursor = match &mut self.inner {
+			Inner::Plain(cursor) => cursor,
+			Inner::Resume(resume, _) => {
+				resume.poll_place_anchors(waiter);
+				return;
+			}
+		};
+		loop {
+			let revision = cursor.filter.revision;
+			cursor.sync();
+			cursor.look_up(waiter);
+			if cursor.filter.revision != revision {
+				idle::Idle::reopen(&mut cursor.idle);
+			}
+			if cursor.filter.window.is_settled() || cursor.filter.refused.is_some() {
+				return;
+			}
+			let window = &cursor.filter.window;
+			let _ = cursor.state.poll(waiter, |state| {
+				if window.is_reaching() {
+					state.watch_starts(waiter);
+				}
+				state.watch_places(window.asks(), waiter);
+				Poll::<()>::Pending
+			});
+			if cursor.watch_time() {
+				idle::Idle::reopen(&mut cursor.idle);
+				continue;
+			}
+			return;
+		}
+	}
+
+	/// Poll the opt-in skip-run cursor for [`Ordered::poll_next_skip`].
+	pub(super) fn poll_next_skip(
+		&mut self,
+		slot: &mut Option<Box<ordered::SkipCursor>>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<ops::Range<u64>>> {
+		let (polled, account) = match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let skips = slot.get_or_insert_with(|| Box::new(ordered::SkipCursor::plain()));
+				let polled = loop {
+					let revision = cursor.filter.revision;
+					cursor.sync();
+					cursor.look_up(waiter);
+					if cursor.filter.revision != revision {
+						idle::Idle::reopen(&mut cursor.idle);
+					}
+					let _ = cursor.subscription.poll_ref(waiter, |_| Poll::<()>::Pending);
+					let window = &cursor.filter.window;
+					let window_rev = cursor.filter.revision;
+					let (min_key, end_key) = (cursor.min_key, cursor.end_key);
+					let mut scan = |state: &TrackState| -> bool {
+						let ordered::SkipSource::Plain { seen, scanned } = &mut skips.source else {
+							unreachable!("plain subscriber uses plain skip cursor")
+						};
+						let drops = &state.cache_state().drops;
+						let fin = state.final_key().unwrap_or(u64::MAX);
+						let span = min_key..end_key.unwrap_or(u64::MAX).min(fin).max(min_key);
+						let current = (span.clone(), window_rev);
+						let full = scanned.as_ref() != Some(&current);
+						if full {
+							skips.queued.clear();
+							for (run, hole) in drops.map.overlapping(&span) {
+								if *hole == Hole::Skip {
+									ordered::queue_skips(
+										&mut skips.queued,
+										&skips.reported,
+										run.clone(),
+										&span,
+										window,
+									);
+								}
+							}
+							*scanned = Some(current);
+						} else if drops.changes.revision() != *seen {
+							for run in drops.changes.since(*seen) {
+								if state.skipped(run.start) {
+									ordered::queue_skips(&mut skips.queued, &skips.reported, run, &span, window);
+								}
+							}
+						}
+						*seen = drops.changes.revision();
+						!skips.queued.is_empty()
+					};
+					let mut closed = false;
+					match cursor.state.poll(waiter, |state| match scan(state) {
+						true => Poll::Ready(()),
+						false => {
+							if window.is_reaching() {
+								state.watch_starts(waiter);
+							}
+							state.watch_places(window.asks(), waiter);
+							Poll::Pending
+						}
+					}) {
+						Poll::Ready(Ok(())) => {}
+						Poll::Ready(Err(state)) => {
+							scan(&state);
+							closed = true;
+						}
+						Poll::Pending => {}
+					}
+					if let Some(run) = skips.pop() {
+						break Poll::Ready(Some(run));
+					}
+					if cursor.watch_time() {
+						idle::Idle::reopen(&mut cursor.idle);
+						continue;
+					}
+					if closed {
+						break Poll::Ready(None);
+					}
+					break Poll::Pending;
+				};
+				(polled, cursor.state.read().cache.clone())
+			}
+			Inner::Resume(resume, logical) => {
+				let skips = slot.get_or_insert_with(|| Box::new(ordered::SkipCursor::resume()));
+				let logical_closed = logical.state.poll(waiter, |_| Poll::<()>::Pending).is_ready();
+				let polled = resume.poll_next_skip(skips, logical_closed, waiter);
+				(polled, logical.state.read().cache.clone())
+			}
+		};
+		if let Some(skips) = slot.as_deref_mut() {
+			skips.settle(|| account);
+		}
+		polled
 	}
 
 	/// Whether `other` was cloned from this subscriber (shares the same underlying state).

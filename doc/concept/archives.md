@@ -99,9 +99,12 @@ is gone and serves the rest. A restarted recorder skips one too, but fails if
 the broadcast still lists that track while its objects remain.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
-during a pause after the last frame has been stored. Use an older reader for a
-version 1 recording. See the [moq-archive rustdoc](https://docs.rs/moq-archive)
-for the storage format supported by your installed version.
+during a pause after the last frame has been stored. Readers also decode version
+3 objects and ignore sibling `.skips/` directories until replay surfaces
+persisted skip verdicts, while producers continue writing version 2 by default
+until version 3 rolls out. Use an older reader for a version 1 recording. See the
+[moq-archive rustdoc](https://docs.rs/moq-archive) for the storage format
+supported by your installed version.
 
 ## Serve from a host
 
