@@ -563,3 +563,24 @@ fn a_writer_paces_at_the_window_it_last_asked() {
 	assert!(group::admit(AHEAD) < AHEAD);
 	assert!(group::admit(LOCAL) > MAX_CACHE_BYTES - 2 * LOCAL);
 }
+
+/// A cursor leaving stops counting as the slowest at once, even while its registration lives
+/// on through the rest of its drop, and a move or a join makes the next look find the new one.
+#[test]
+fn the_slowest_forgets_a_leaving_cursor_at_once() {
+	let pace = Pace::default();
+	assert_eq!(pace.slowest(), None);
+	let slow = pace.join(3, 0);
+	let fast = pace.join(9, 0);
+	assert_eq!(pace.slowest(), Some(3));
+	pace.at(&slow, 5);
+	assert_eq!(pace.slowest(), Some(5));
+	pace.leave(&slow);
+	assert_eq!(pace.slowest(), Some(9), "gone before its registration drops");
+	drop(slow);
+	let late = pace.join(1, 0);
+	assert_eq!(pace.slowest(), Some(1));
+	pace.leave(&late);
+	pace.leave(&fast);
+	assert_eq!(pace.slowest(), None);
+}

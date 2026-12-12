@@ -286,6 +286,23 @@ impl Prefix {
 	}
 }
 
+/// A copy's warm-start head through its life.
+enum Warm {
+	/// Counted as frames from 0 commit, so a write under pressure never walks them, until a
+	/// shed past them keeps them.
+	Counting(Prefix),
+	/// Kept below the gap a shed left, with what its frames cost.
+	Kept { entries: Box<[Entry]>, cost: u64 },
+	/// Dropped (Tier 1) or released: never refilled.
+	Gone,
+}
+
+impl Default for Warm {
+	fn default() -> Self {
+		Self::Counting(Prefix::default())
+	}
+}
+
 /// Shared group state. Model-visible so [`frame`] handles can observe its outcome
 /// while streaming a partial frame.
 #[derive(Default)]
@@ -298,13 +315,10 @@ pub(super) struct GroupState {
 	// Frames adopted from below the log's first, up to it (see [`Handle::adopt_head`]).
 	// Shedding pops them first, so they start at `offset` until the group sheds.
 	front: VecDeque<Entry>,
-	// The warm-start head: frames from 0 (about [`WARM`] bytes) a reflyable copy kept when it
-	// shed the frames after them, so a reader joining at frame 0 reads them at once and boards a
-	// flight where they end. Empty unless the copy shed past it; never refilled once dropped.
-	warm: Vec<Entry>,
-	// Where a warm head kept now would end, counted as frames from 0 commit, so a write
-	// under pressure never walks them.
-	prefix: Prefix,
+	// The warm-start head: frames from 0 (about [`WARM`] bytes) a reflyable copy keeps when it
+	// sheds the frames after them, so a reader joining at frame 0 reads them at once and boards
+	// a flight where they end.
+	warm: Warm,
 	// IETF relay state, boxed so a group that never carries any pays one pointer.
 	relay: Option<Box<Relay>>,
 	// Compressed-track state, boxed so a plain group pays one pointer.
@@ -1112,10 +1126,18 @@ impl GroupState {
 		self.log.base() as usize - self.front.len()
 	}
 
+	/// The warm head's frames, from frame 0, while the copy keeps one.
+	fn warm(&self) -> &[Entry] {
+		match &self.warm {
+			Warm::Kept { entries, .. } => entries,
+			Warm::Counting(_) | Warm::Gone => &[],
+		}
+	}
+
 	/// Whether this copy holds frame `index` as one of its warm head's, or past where its tail
 	/// run starts.
 	fn holds(&self, index: usize) -> bool {
-		index < self.warm.len() || index >= self.held()
+		index < self.warm().len() || index >= self.held()
 	}
 
 	/// Refuse a read at `index`: below where the copy started, or shed from its front. A
@@ -1148,7 +1170,7 @@ impl GroupState {
 
 	/// The committed frame at `index`, while this copy holds it.
 	fn entry(&self, index: usize) -> Option<&Entry> {
-		if let Some(entry) = self.warm.get(index) {
+		if let Some(entry) = self.warm().get(index) {
 			return Some(entry);
 		}
 		let index = index as u64;
@@ -1216,7 +1238,7 @@ impl GroupState {
 	/// The committed frames held in `start..end`, in order and without a gap: from the first
 	/// held at or past `start`, stopping where the warm head ends if it starts in it.
 	fn entries(&self, start: usize, end: usize) -> impl Iterator<Item = &Entry> {
-		let first = match start < self.warm.len() {
+		let first = match start < self.warm().len() {
 			true => start,
 			false => start.max(self.held()),
 		};
@@ -1242,7 +1264,7 @@ impl GroupState {
 	/// frames is bounded too.
 	fn slots(&self) -> u64 {
 		let log = self.log.heap().saturating_sub(kio::log::Writer::<Entry>::HEAP);
-		(log + (self.front.capacity() + self.warm.capacity()) * size_of::<Entry>()) as u64
+		(log + (self.front.capacity() + self.warm().len()) * size_of::<Entry>()) as u64
 	}
 
 	/// Stop counting a shed frame's bytes, returning what it charged.
@@ -1339,10 +1361,13 @@ impl GroupState {
 	/// Where the warm head ends if a shed keeps one now: `None` unless it is due, the copy
 	/// warming and holding its front, and frame 0 fits [`WARM_MAX`].
 	fn warm_end(&self) -> Option<usize> {
-		if !self.warm.is_empty() || self.held() != 0 || !self.warms() {
+		let Warm::Counting(prefix) = &self.warm else {
+			return None;
+		};
+		if self.held() != 0 || !self.warms() {
 			return None;
 		}
-		(self.prefix.end > 0).then_some(self.prefix.end)
+		(prefix.end > 0).then_some(prefix.end)
 	}
 
 	/// The first frame a shed from the front may take: past the warm head it keeps.
@@ -1352,10 +1377,10 @@ impl GroupState {
 
 	/// What the warm head costs, kept or due: its frames' payloads, fields, and slots.
 	fn warm_bytes(&self) -> u64 {
-		match self.warm.is_empty() && self.warm_end().is_none() {
-			true => 0,
-			// The head kept is the prefix as it stood, which no later frame joins.
-			false => self.prefix.cost,
+		match &self.warm {
+			Warm::Kept { cost, .. } => *cost,
+			Warm::Counting(prefix) if self.warm_end().is_some() => prefix.cost,
+			Warm::Counting(_) | Warm::Gone => 0,
 		}
 	}
 
@@ -1376,7 +1401,10 @@ impl GroupState {
 		for index in base..end as u64 {
 			warm.push(self.log.get(index).expect("committed below the end").clone());
 		}
-		self.warm = warm;
+		self.warm = Warm::Kept {
+			cost: warm.iter().map(Entry::cost).sum(),
+			entries: warm.into_boxed_slice(),
+		};
 		if base < end as u64 {
 			self.evict_log(end as u64);
 		}
@@ -1392,11 +1420,14 @@ impl GroupState {
 	/// Drop the warm head (Tier 1), returning the bytes it freed: a reader joining at frame 0
 	/// boards a flight from there instead.
 	fn drop_warm(&mut self) -> u64 {
-		let warm = std::mem::take(&mut self.warm);
-		if warm.is_empty() {
-			return 0;
-		}
-		let mut freed = (warm.capacity() * size_of::<Entry>()) as u64;
+		let warm = match std::mem::replace(&mut self.warm, Warm::Gone) {
+			Warm::Kept { entries, .. } => entries,
+			other => {
+				self.warm = other;
+				return 0;
+			}
+		};
+		let mut freed = (warm.len() * size_of::<Entry>()) as u64;
 		for entry in &warm {
 			freed += self.unhold(entry);
 		}
@@ -1613,7 +1644,7 @@ impl GroupState {
 			None => usize::MAX,
 		};
 		if self
-			.warm
+			.warm()
 			.last()
 			.is_some_and(|entry| entry.end != 0 && entry.end <= read)
 		{
@@ -1644,7 +1675,7 @@ impl GroupState {
 
 	/// Whether this copy holds no committed frame.
 	fn is_empty(&self) -> bool {
-		self.front.is_empty() && self.warm.is_empty() && self.log.base() == self.log.end()
+		self.front.is_empty() && self.warm().is_empty() && self.log.base() == self.log.end()
 	}
 
 	/// Append a completed frame, returning the slot growth it charged.
@@ -1652,7 +1683,10 @@ impl GroupState {
 		let slots = self.reserve_frame();
 		let cost = entry.cost();
 		self.largest = self.largest.max(cost);
-		self.prefix.push(self.committed(), cost);
+		let index = self.committed();
+		if let Warm::Counting(prefix) = &mut self.warm {
+			prefix.push(index, cost);
+		}
 		entry.end = self.pace.commit(cost);
 		self.log.push(entry);
 		slots
@@ -1703,7 +1737,7 @@ impl GroupState {
 		stats::Content {
 			bytes: self.cache + self.unwritten(),
 			// The warm head's frames, then the tail run past the gap a shed left after them.
-			frames: (self.warm.len() + self.next_index.saturating_sub(self.held())) as u64,
+			frames: (self.warm().len() + self.next_index.saturating_sub(self.held())) as u64,
 			groups: 1,
 		}
 	}
@@ -1711,7 +1745,7 @@ impl GroupState {
 	/// Content in the half-open frame range that is still cached here.
 	pub(super) fn content_range(&self, start: usize, end: usize) -> stats::Content {
 		// What the warm head holds of the range, then the tail run, never the gap between.
-		let warm = start..end.min(self.warm.len());
+		let warm = start..end.min(self.warm().len());
 		let start = start.max(self.held());
 		let end = end.min(self.next_index);
 		let tail = start..end;
@@ -2138,7 +2172,7 @@ impl GroupState {
 			flate.release(self.outcome.error().cloned().unwrap_or(Error::Dropped), shared);
 		}
 		self.front = VecDeque::new();
-		self.warm = Vec::new();
+		self.warm = Warm::Gone;
 		self.evict_log(self.log.end());
 		self.partial = None;
 		let content = self.content.take();
@@ -3498,7 +3532,7 @@ impl Handle {
 		state.content = Some(content.clone());
 		let loaded = (|| -> Result<()> {
 			// The warm head's frames, then the tail run past the gap a shed left after them.
-			let held: Vec<(usize, Entry)> = (0..state.warm.len())
+			let held: Vec<(usize, Entry)> = (0..state.warm().len())
 				.chain(state.held()..state.committed())
 				.filter_map(|index| Some((index, state.entry(index)?.clone())))
 				.collect();
@@ -3670,7 +3704,7 @@ impl Handle {
 			return 0;
 		};
 		// A copy no handler refills any more keeps it: a joiner would find frame 0 evicted.
-		match state.warm.is_empty() || !state.reflies() || state.warm_bytes() > debt {
+		match state.warm().is_empty() || !state.reflies() || state.warm_bytes() > debt {
 			true => 0,
 			false => state.drop_warm(),
 		}
@@ -3679,7 +3713,7 @@ impl Handle {
 	/// Whether this copy keeps a warm head below a shed gap.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn warm(&self) -> usize {
-		self.state.read().warm.len()
+		self.state.read().warm().len()
 	}
 
 	/// Where the run past the gap a shed left starts.
@@ -3766,7 +3800,9 @@ impl Handle {
 			state.front.push_front(entry);
 		}
 		// Frames from 0 now come first: count them before the log's.
-		if head.start == 0 {
+		if head.start == 0
+			&& let Warm::Counting(_) = state.warm
+		{
 			let mut prefix = Prefix::default();
 			for index in 0..state.committed() {
 				let Some(cost) = state.entry(index).map(Entry::cost) else {
@@ -3777,7 +3813,7 @@ impl Handle {
 					break;
 				}
 			}
-			state.prefix = prefix;
+			state.warm = Warm::Counting(prefix);
 		}
 		if metadata > 0 {
 			state.relay().bytes += metadata;
@@ -4786,7 +4822,7 @@ impl Clone for Cursor {
 
 impl Drop for Cursor {
 	fn drop(&mut self) {
-		self.alive.pace.left();
+		self.alive.pace.leave(&self.reading);
 	}
 }
 

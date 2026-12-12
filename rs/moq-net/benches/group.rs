@@ -25,10 +25,11 @@
 //! holds (a small pool's debt, or the 32 MiB live tail) and the frames it sheds, so
 //! shedding the front stays a flat cost per frame.
 //!
-//! `group_shed_readers` writes a live group on a track that reflies under a small pool's debt
-//! while every reader stalls at frame 0, swept over readers and frame size: each write pays
-//! the debt by tier, which should cost the frames it sheds, never a scan of every reader or of
-//! the frames before the warm head ends.
+//! `group_shed_readers` writes a live group on a track that reflies under a small pool's debt,
+//! swept over readers, frame size, and whether they stall at frame 0 or take each frame as it
+//! lands: each write pays the debt by tier, which should cost the frames it sheds, never a
+//! scan of readers that stall or of the frames before the warm head ends. Readers that keep
+//! up cost each write their own reads.
 //!
 //! `group_paced` keeps a writer one frame past the 16 MiB window ahead of its fastest
 //! reader, as a paced ingest runs, swept over readers: each frame read reports progress,
@@ -1387,16 +1388,19 @@ fn group_shed((mut ctx, payload, frames): (Ctx, Bytes, usize)) -> Ctx {
 	ctx
 }
 
-/// One `group_shed_readers` case: stalled readers, and the bytes per frame.
+/// One `group_shed_readers` case: readers, whether they take each frame, and the bytes per
+/// frame.
 #[derive(Clone, Copy)]
 struct Stalled {
 	readers: usize,
+	reading: bool,
 	payload: usize,
 }
 
 impl fmt::Display for Stalled {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		write!(f, "size={}/readers={}", self.payload, self.readers)
+		let mode = if self.reading { "reading" } else { "stalled" };
+		write!(f, "{mode}/size={}/readers={}", self.payload, self.readers)
 	}
 }
 
@@ -1404,18 +1408,26 @@ impl fmt::Display for Stalled {
 const STALLED_BYTES: usize = 4 << 20;
 
 fn stalled_cases() -> Vec<Stalled> {
-	[256, 16 * 1024]
+	// Readers that keep up only at 16 KiB, so a call's reads stay within a quarter million.
+	[(false, 256), (false, 16 * 1024), (true, 16 * 1024)]
 		.into_iter()
-		.flat_map(|payload| [1, 64, 1_024].map(|readers| Stalled { readers, payload }))
+		.flat_map(|(reading, payload)| {
+			[1, 64, 1_024].map(|readers| Stalled {
+				readers,
+				reading,
+				payload,
+			})
+		})
 		.collect()
 }
 
-/// A live group on a track whose handler refills part of one, in a 1 MiB pool, with readers
-/// that never read.
+/// A live group on a track whose handler refills part of one, in a 1 MiB pool, with its
+/// readers.
 struct Reflying {
 	ctx: Ctx,
 	_requests: track::Requests,
-	_readers: Vec<group::Consumer>,
+	readers: Vec<group::Consumer>,
+	reading: bool,
 	payload: Bytes,
 }
 
@@ -1434,21 +1446,30 @@ fn reflying(case: Stalled) -> Reflying {
 			group,
 		},
 		_requests: requests,
-		_readers: readers,
+		readers,
+		reading: case.reading,
 		payload: Bytes::from(vec![0u8; case.payload]),
 	}
 }
 
 /// See `group_shed_readers` in the module docs. The time per frame should stay flat across
-/// readers and frame size.
+/// stalled readers and frame size, and grow with readers that keep up only by their reads.
 #[bench(args = stalled_cases(), setup = reflying, items = |case: Stalled| STALLED_BYTES / case.payload)]
 fn group_shed_readers(mut reflying: Reflying) -> Reflying {
+	let waiter = kio::Waiter::noop();
 	for _ in 0..STALLED_BYTES / reflying.payload.len() {
 		reflying
 			.ctx
 			.group
 			.write_frame(Frame::new(Timestamp::ZERO, reflying.payload.clone()))
 			.unwrap();
+		if reflying.reading {
+			for reader in &mut reflying.readers {
+				while let Poll::Ready(frame) = reader.poll_read_frame(&waiter) {
+					black_box(frame.unwrap().expect("the live group is open"));
+				}
+			}
+		}
 	}
 	reflying
 }

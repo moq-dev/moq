@@ -99,6 +99,9 @@ impl Default for Pace {
 struct Cursor {
 	// The frame it reads next.
 	at: AtomicUsize,
+	// Set as its cursor drops, before the registration does, so a look racing the drop
+	// never counts it.
+	gone: AtomicBool,
 	// The cache tick its reads last stamped the group at, kept here only to share the
 	// allocation: nothing but the cursor reads it.
 	refreshed: AtomicU64,
@@ -134,6 +137,7 @@ impl Pace {
 	pub fn join(&self, index: usize, refreshed: u64) -> Reading {
 		let reading = Arc::new(Cursor {
 			at: AtomicUsize::new(index),
+			gone: AtomicBool::new(false),
 			refreshed: AtomicU64::new(refreshed),
 		});
 		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -156,10 +160,11 @@ impl Pace {
 		}
 	}
 
-	/// A cursor left the copy.
-	#[inline]
-	pub fn left(&self) {
-		self.moved();
+	/// `reading`'s cursor leaves the copy: it never counts as the slowest again, even to a look
+	/// already under way, which then leaves the next to look again.
+	pub fn leave(&self, reading: &Reading) {
+		reading.0.gone.store(true, Ordering::SeqCst);
+		self.moved.store(true, Ordering::SeqCst);
 	}
 
 	/// Note that the slowest cursor may have changed. Writes only once after each shed looked,
@@ -185,12 +190,12 @@ impl Pace {
 		}
 		let mut slowest = None;
 		readers.cursors.retain(|reader| match reader.upgrade() {
-			Some(reader) => {
+			Some(reader) if !reader.gone.load(Ordering::SeqCst) => {
 				let at = reader.at.load(Ordering::Relaxed);
 				slowest = Some(slowest.map_or(at, |slowest: usize| slowest.min(at)));
 				true
 			}
-			None => false,
+			_ => false,
 		});
 		readers.slowest = slowest;
 		slowest
