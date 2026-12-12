@@ -2486,12 +2486,14 @@ impl<R: Route> Conn<R> {
 			p.data.congestion.on_ack(event, &mut p.data.delivery);
 		}
 		self.acked = acked;
+		let validated = self.peer_completed_address_validation();
+		let p = &mut self.paths[path];
 		if space == SpaceId::Data {
-			self.paths[path].route.on_acked();
+			p.route.on_acked();
 		}
 
-		if self.peer_completed_address_validation()
-			&& mem::take(&mut self.paths[path].pto_count) > 0
+		if validated
+			&& mem::take(&mut p.pto_count) > 0
 			&& let Some(conn) = R::many(self)
 		{
 			conn.on_path_up(now, R::id(path));
@@ -2775,14 +2777,15 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn pto_time_and_space(&self, now: Instant, path: R::Path) -> Option<(Instant, SpaceId)> {
-		let backoff = 2u32.pow(self.paths[path].pto_count.min(MAX_BACKOFF_EXPONENT));
-		let mut duration = self.paths[path].data.rtt.pto_base() * backoff;
+		let p = &self.paths[path];
+		let backoff = 2u32.pow(p.pto_count.min(MAX_BACKOFF_EXPONENT));
+		let mut duration = p.data.rtt.pto_base() * backoff;
 
-		let spaces = &self.paths[path].spaces;
+		let spaces = &p.spaces;
 		// A client with nothing in flight arms a PTO while the server may be held by its
 		// anti-amplification limit (RFC 9002 section 6.2.2.1), which ends once the server
 		// validated its address. The path still holds the handshake's spaces until then.
-		if self.paths[path].data.in_flight.ack_eliciting == 0 && !self.peer_completed_address_validation() {
+		if p.data.in_flight.ack_eliciting == 0 && !self.peer_completed_address_validation() {
 			let space = match self.highest_space {
 				SpaceId::Handshake => SpaceId::Handshake,
 				_ => SpaceId::Initial,
@@ -2807,18 +2810,18 @@ impl<R: Route> Conn<R> {
 				// Include max_ack_delay and backoff for ApplicationData.
 				duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
 			}
-			let Some(last_ack_eliciting) = spaces[space].time_of_last_ack_eliciting_packet else {
+			let Some(mut since) = spaces[space].time_of_last_ack_eliciting_packet else {
 				continue;
 			};
 			// While another path could take over, a first probe timeout counts from the oldest
 			// packet the peer has not answered, which later sends would otherwise push back
-			let since = match space == SpaceId::Data && self.paths[path].pto_count == 0 && self.paths.len() > 1 {
-				true => self.paths[path]
-					.route
-					.unacked_since()
-					.map_or(last_ack_eliciting, |since| since.min(last_ack_eliciting)),
-				false => last_ack_eliciting,
-			};
+			if space == SpaceId::Data
+				&& p.pto_count == 0
+				&& self.paths.len() > 1
+				&& let Some(oldest) = p.route.unacked_since()
+			{
+				since = since.min(oldest);
+			}
 			let pto = since.saturating_add(duration);
 			if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
 				result = Some((pto, space));
