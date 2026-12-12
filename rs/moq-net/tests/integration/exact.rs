@@ -1,8 +1,9 @@
 #![cfg(feature = "async")]
 
 //! A session answered through, or feeding, a handle limited to exact `room` carries `room` on
-//! every version, never the broadcasts beneath it, and a reader past the session cannot reach
-//! them.
+//! every version, also through a relay hop on mixed versions, never the broadcasts beneath it,
+//! and a reader past the session cannot reach them. An exact mount through a session shows its
+//! target at its point and nothing beneath.
 
 use crate::support;
 use support::AppendNext;
@@ -166,6 +167,51 @@ async fn nested(version: &str) {
 	drop(claim);
 }
 
+/// The viewer reads through a relay that takes the source through a handle limited to exact
+/// `room`, each hop on its own version.
+async fn relayed(first: &str, second: &str) {
+	let (first, second): (Version, Version) = (first.parse().unwrap(), second.parse().unwrap());
+	let source = produce_origin(1);
+	let relay = produce_origin(2);
+	let viewer = produce_origin(3);
+	let _published: Vec<_> = PUBLISHED.into_iter().map(|path| publish(&source, path)).collect();
+	let exact = source.consume().scope_exact("", &room()).unwrap();
+	let _inbound = link(first, exact, &relay).await;
+	let _outbound = link(second, relay.consume(), &viewer).await;
+	kio::clock::sleep(Duration::from_millis(500)).await;
+
+	let mut routes = viewer.consume().routes();
+	assert_eq!(listed(&mut routes).await, ["room"], "{first} then {second}");
+	assert_eq!(watch(&viewer, "room").await, "room", "{first} then {second}");
+	for path in ["room/private", "room2"] {
+		let read = read(&viewer, path).await;
+		assert!(read.is_err(), "{first} then {second}: {path} read {read:?}");
+	}
+}
+
+/// The source answers its peer through an exact mount of `room` at `view`: the peer reads `room`
+/// as `view`, and nothing beneath it.
+async fn mounted(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let source = produce_origin(1);
+	let viewer = produce_origin(2);
+	let _published: Vec<_> = PUBLISHED.into_iter().map(|path| publish(&source, path)).collect();
+	let mounted = source.mount_exact("view", "room").unwrap();
+	let _pair = link(version, mounted.consume(), &viewer).await;
+	kio::clock::sleep(Duration::from_millis(500)).await;
+
+	let mut routes = viewer.consume().routes();
+	let listed = listed(&mut routes).await;
+	assert!(listed.contains(&"view".to_string()), "{version}: {listed:?}");
+	assert!(
+		!listed.iter().any(|path| path.starts_with("view/")),
+		"{version}: {listed:?}"
+	);
+	assert_eq!(watch(&viewer, "view").await, "room", "{version}");
+	let read = read(&viewer, "view/private").await;
+	assert!(read.is_err(), "{version}: view/private read {read:?}");
+}
+
 macro_rules! exact_tests {
 	($($name:ident: $test:ident($($arg:expr),*),)*) => {
 		$(
@@ -189,4 +235,19 @@ exact_tests! {
 	nested_lite06: nested("moq-lite-06"),
 	nested_lite07: nested("moq-lite-07"),
 	nested_ietf22: nested("moq-transport-22"),
+	published_ietf18: published("moq-transport-18"),
+	published_ietf23: published("moq-transport-23"),
+	subscribed_ietf18: subscribed("moq-transport-18"),
+	subscribed_ietf23: subscribed("moq-transport-23"),
+	nested_ietf18: nested("moq-transport-18"),
+	nested_ietf23: nested("moq-transport-23"),
+	relayed_lite07_lite07: relayed("moq-lite-07", "moq-lite-07"),
+	relayed_lite07_ietf22: relayed("moq-lite-07", "moq-transport-22"),
+	relayed_ietf18_lite06: relayed("moq-transport-18", "moq-lite-06"),
+	relayed_ietf23_ietf18: relayed("moq-transport-23", "moq-transport-18"),
+	mounted_lite06: mounted("moq-lite-06"),
+	mounted_lite07: mounted("moq-lite-07"),
+	mounted_ietf18: mounted("moq-transport-18"),
+	mounted_ietf22: mounted("moq-transport-22"),
+	mounted_ietf23: mounted("moq-transport-23"),
 }
