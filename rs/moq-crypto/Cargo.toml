@@ -1,6 +1,6 @@
 [package]
 name = "moq-crypto"
-description = "Cryptography the MoQ crates share: the rustls provider, rind by default, and rind's DIT guard."
+description = "Cryptography the MoQ crates share: the rustls provider, rind by default, rind's DIT guard, and TLS configs."
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
@@ -20,13 +20,67 @@ all-features = true
 cpu = ["dep:rind"]
 # The rustls provider adds TLS without needing `moq-net`.
 provider = ["cpu", "dep:rind-rustls", "dep:rustls"]
+# The rustls client and server configs (`tls`), with no QUIC stack or async runtime.
+tls = [
+    "provider",
+    "rustls/tls12",
+    "dep:hex",
+    "dep:jni",
+    "dep:kio",
+    "dep:rcgen",
+    "dep:rind-rcgen",
+    "dep:rustls-platform-verifier",
+    "dep:rustls-webpki",
+    "dep:serde",
+    "dep:serde_with",
+    "dep:thiserror",
+    "dep:time",
+    "dep:tracing",
+    "dep:usage-rs",
+    "dep:webpki-roots",
+    "dep:x509-parser",
+]
+# Reload TLS files when they change on disk, and publish `tls::Watcher`. Without it, those
+# files are read once.
+watch = ["tls", "dep:notify"]
 
 [dependencies]
+hex = { workspace = true, optional = true }
+# `tls::PeerIdentity::expiry`'s wall time; no runtime.
+kio = { workspace = true, optional = true }
+notify = { version = "9", optional = true }
+rcgen = { workspace = true, optional = true }
 rind = { workspace = true, optional = true }
+rind-rcgen = { workspace = true, optional = true }
 rind-rustls = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
+# OS-native server-cert verifier.
+rustls-platform-verifier = { version = "0.7", optional = true }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"], optional = true }
+serde = { workspace = true, optional = true }
+serde_with = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+usage-rs = { workspace = true, features = ["config"], optional = true }
+x509-parser = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android's platform verifier needs a JNI handle to the app Context (see
+# `tls::init_android`); until init runs, verification falls back to the bundled Mozilla roots.
+jni = { workspace = true, optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
+# A real file watcher reports on its own thread, so the rotation test waits on the host clock.
+kio = { path = "../kio", features = ["async", "runtime"] }
+pem = { workspace = true }
+rcgen = { workspace = true, features = ["pem"] }
+tempfile = { workspace = true }
+# Runs the tests that need a variable set in a child process given it.
+test-env = { path = "../test-env" }
+tokio = { workspace = true, features = ["macros", "rt"] }
+toml = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [lints]

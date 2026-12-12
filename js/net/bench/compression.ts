@@ -1,4 +1,5 @@
 /** Sweep compressed publishers x plain readers, reporting one shared inflated copy per group. */
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { fanout, tails } from "./compression-fanout.ts";
 
@@ -9,7 +10,7 @@ for (const row of fanout())
 // This entry is an application importing only its track consumer. Synchronous model writes
 // share the module, so its bundle includes the encoder as well as the decoder.
 const bundle = await Bun.build({
-	entrypoints: [new URL("./fixtures/compression-consumer.ts", import.meta.url).pathname],
+	entrypoints: [fileURLToPath(new URL("./fixtures/compression-consumer.ts", import.meta.url))],
 	minify: true,
 	target: "browser",
 });

@@ -448,10 +448,13 @@ fn stream_above_stream_limit() {
 #[test]
 fn ack_frequency_max_ack_delay_upper_bound() {
 	const LIMIT_US: u64 = (1 << 14) * 1000;
-	// Sequence, Ack-Eliciting Threshold, Requested Max Ack Delay (us), Reordering Threshold
-	let frames = Frames::default().var(FrameType::ACK_FREQUENCY, &[0, 1, LIMIT_US - 1, 1]);
+	// Use a fresh sequence so the peer checks the delay even after an adaptive request.
+	let frames = Frames::default().var(
+		FrameType::ACK_FREQUENCY,
+		&[VarInt::MAX.into_inner(), 1, LIMIT_US - 1, 1],
+	);
 	assert_eq!(server_answer(frames), None);
-	let frames = Frames::default().var(FrameType::ACK_FREQUENCY, &[0, 1, LIMIT_US, 1]);
+	let frames = Frames::default().var(FrameType::ACK_FREQUENCY, &[VarInt::MAX.into_inner(), 1, LIMIT_US, 1]);
 	assert_eq!(server_answer(frames), Some(TransportErrorCode::PROTOCOL_VIOLATION));
 }
 

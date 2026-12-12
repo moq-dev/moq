@@ -10,6 +10,7 @@ import type * as Announce from "../announce.ts";
 import { Producer as AnnounceProducer, list, type Routes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type { Handle, Viewers } from "../bandwidth.ts";
+import type * as Broadcast from "../broadcast.ts";
 import { error } from "../error.ts";
 import * as Origin from "../origin.ts";
 import * as Path from "../path.ts";
@@ -449,6 +450,16 @@ export class Connection {
 	// fallow-ignore-next-line unused-class-member
 	async stats(): Promise<StatsType | undefined> {
 		return this.#established.peek()?.stats();
+	}
+
+	/**
+	 * Consume a named broadcast directly over the currently live session without waiting for
+	 * prior announcements or discovery, or `undefined` while disconnected.
+	 * The broadcast ends with that session. Call again after reconnecting.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined {
+		return this.#established.peek()?.consumeBroadcast(path);
 	}
 
 	/**

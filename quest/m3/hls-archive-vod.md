@@ -112,7 +112,3 @@ and `js/net` metadata serving (a metadata-copy opt-in and a header-only group
 write). Stored format: none beyond
 [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362). Wire: none beyond
 metadata subscriptions.
-
-## Required
-
-- [archive-hole-verdicts](/quest/m3/archive-hole-verdicts.md) - replays the recorded skips, which the VOD late-skip test reads

@@ -14,16 +14,15 @@ Decided 2026-12-08 (maintainer, `/quest-import` of [#11160](https://github.com/m
 Verified state on `main`:
 - `rs/kuic/src/config/endpoint.rs:24-27, 137-144` already has `pub provider: Option<Arc<rustls::crypto::CryptoProvider>>` and requires the endpoint's provider to `Arc::ptr_eq` the connection's `ClientConfig`/`ServerConfig` provider.
 - `rs/moq-tokio/src/crypto.rs:26` already exports `pub use moq_crypto::provider::Provider`.
-- Every TLS builder in `rs/moq-tokio/src/tls.rs` hardcodes `crypto::provider()` (`:325` `Identity::generate`, `:1010` `Connect::build`, `:1365` `Listen::load`, `:1525` `Listen::server_config`, `:1616` `Serve::resolver`, `:1711` `PeerIdentity::fingerprint`, `:1759` `PeerIdentity::lineage`, `:1879` `Certificates::from_pem`).
+- Every TLS builder in `rs/moq-crypto/src/tls/mod.rs` (re-exported as `moq_tokio::tls`) hardcodes `crypto::provider()` (`Identity::generate`, `Connect::build`, `Listen::load`, `Listen::server_config`, `Serve::resolver`, `PeerIdentity::fingerprint`, `PeerIdentity::lineage`, `Certificates::from_pem`).
 - Client `Bind::endpoint` (`rs/moq-tokio/src/quic/backend.rs:317`) constructs `driver::endpoint::Config::default()` without setting `provider` (server already derives it from `tls.crypto_provider()` at `backend.rs:688`).
 - `rs/moq-relay/src/web.rs:92, 606-630`: `web::Https` (`#[non_exhaustive]`) holds `cert`, `key`, and `root` directly (not `tls::Listen`), and `build_https_config` constructs a fresh `moq_tokio::tls::Listen::default()`, so setting `listen.tls.provider` alone would leave HTTPS and WSS on the process default.
-- `rs/moq-tokio/src/tls.rs:1709-1712`: `PeerIdentity::fingerprint()` calls `crypto::sha(provider).ok()?.hash(leaf)` and returns `None` if the provider lacks a TLS 1.3 SHA-256 cipher suite (e.g. a SHA-384-only provider), which causes `moq-relay` (`auth::peer`) to drop the client certificate identity from auth requests.
+- `rs/moq-crypto/src/tls/mod.rs`: `PeerIdentity::fingerprint()` calls `crypto::sha(provider).ok()?.hash(leaf)` and returns `None` if the provider lacks a TLS 1.3 SHA-256 cipher suite (e.g. a SHA-384-only provider), which causes `moq-relay` (`auth::peer`) to drop the client certificate identity from auth requests.
 - `listen::Config`, `listen::Resolved`, `connect::Config`, `connect::Resolved`, `tls::Listen`, `tls::Connect`, `cluster::listen::Config`, and `web::Https` are all `#[non_exhaustive]`.
 - Note: open PR [moq-dev/moq#10667](https://github.com/moq-dev/moq/pull/10667) also edits `rs/moq-tokio/src/{listen.rs,tls.rs}` and `rs/moq-relay/src/{config.rs,relay.rs,uring.rs,web.rs}`; rebase/merge cleanly if it lands first.
-- Overlap: [moq-crypto TLS client](/quest/0.22.x/moq-crypto-tls-client.md) delegates `tls::Connect::build` to `moq_crypto::tls::Client` (which accepts `provider: Option<Provider>`). If that quest lands first, thread `self.provider.clone()` into `moq_crypto::tls::Client` instead of constructing rustls inline in `Connect::build`.
 
 Implementation guidance:
-- Add `#[usage(skip)] #[serde(skip)] pub provider: Option<crate::crypto::Provider>` to `tls::Listen` (`rs/moq-tokio/src/tls.rs:1225`) and `tls::Connect` (`tls.rs:421`), resolving `provider.clone().unwrap_or_else(crate::crypto::provider)` everywhere TLS configs, cert resolvers, and self-signed identities are constructed.
+- Add `#[usage(skip)] #[serde(skip)] pub provider: Option<crate::provider::Provider>` to `tls::Listen` and `tls::Connect` (`rs/moq-crypto/src/tls/mod.rs`), resolving `provider.clone().unwrap_or_else(crate::provider::provider)` everywhere TLS configs, cert resolvers, and self-signed identities are constructed.
 - Add `#[usage(skip)] #[serde(skip)] pub provider: Option<moq_tokio::crypto::Provider>` to `moq_relay::web::Https` (`rs/moq-relay/src/web.rs:92`) and pass it into `build_https_config` (`web.rs:606-630`) so HTTPS and WSS listeners honor their own provider under the `web.https` role.
 - Retain `Provider` on `PeerIdentity` (and `Certificates` / `Serve` where needed) so `PeerIdentity::fingerprint()` and `PeerIdentity::lineage()` use the listener/client's provider rather than falling back to the global default.
 - Validate `crypto::sha(&provider)` when loading an mTLS policy (non-empty `root` / client-cert verification in `tls::Listen::load`), failing loudly at startup if the configured provider cannot compute SHA-256 peer fingerprints so an mTLS listener can never accept a client certificate and silently omit its identity from auth requests.
@@ -37,7 +36,3 @@ Public API: additive `provider: Option<crypto::Provider>` on `moq_tokio::tls::Li
 ## Closes
 
 - [#11160](https://github.com/moq-dev/moq/issues/11160)
-
-## Related
-
-- [Expose reloading rustls client config and verifiers in moq-crypto](/quest/0.22.x/moq-crypto-tls-client.md) - delegates `moq_tokio::tls::Connect::build` to `moq_crypto::tls::Client`, which accepts `Option<Provider>`

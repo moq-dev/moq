@@ -129,11 +129,11 @@ pub struct Config {
 	/// Defaults to `true`. When disabled, connections start with a 1200-byte UDP payload limit.
 	pub mtu_discovery: bool,
 
-	/// The acknowledgement frequency to request of the peer, or `None` (the default) to leave the
-	/// peer's own
+	/// Test override for acknowledgement frequency, or `None` (the default) to adapt to the
+	/// data path's congestion window after initial Startup
 	///
-	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. Even when
-	/// `None`, the local side still supports the extension.
+	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. The
+	/// local side always supports the extension.
 	pub(crate) ack_frequency: Option<ack_frequency::Config>,
 
 	/// The most receive timestamps to ask the peer for in each ACK, or `None` (the default) to ask

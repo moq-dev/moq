@@ -305,9 +305,11 @@ fn roomy() -> (cache::Pool, Arc<cache::Track>) {
 }
 
 /// Standing for a reader whose ranges hold each first to last key in `runs`.
-fn ranged(runs: &[(u64, u64)]) -> Standing {
+fn ranged(runs: &[(u64, u64)]) -> Standing<'static> {
 	Standing {
-		ranges: Some(Cover::new(runs.iter().map(|(first, last)| *first..=*last))),
+		ranges: Some(std::borrow::Cow::Owned(Cover::new(
+			runs.iter().map(|(first, last)| *first..=*last),
+		))),
 		..Standing::default()
 	}
 }
@@ -1004,7 +1006,9 @@ fn retire_skips_wide_withdrawable_report_in_one_step() {
 			from: wide_end + 20,
 			handed: None,
 			held: None,
-			ranges: Some(Cover::new(std::iter::once(wide_end + 20..=wide_end + 20))),
+			ranges: Some(std::borrow::Cow::Owned(Cover::new(std::iter::once(
+				wide_end + 20..=wide_end + 20,
+			)))),
 		},
 	);
 	assert_eq!(

@@ -66,16 +66,38 @@ pub(super) struct SubscriberConfig {
 
 /// A session's subscriber half, a handle every machine and track holds its own clone of.
 ///
-/// One `Arc` rather than the fields themselves: they are hundreds of bytes, and each of the
-/// session's idle machines would hold a copy.
+/// The session state is shared by every source. Only the legacy datagram map is source-specific.
 #[derive(Clone)]
-pub(super) struct Subscriber(Arc<Shared>);
+pub(super) struct Subscriber {
+	shared: Arc<Shared>,
+	/// Lite-05/06 carry both kinds on one SUBSCRIBE. Direct and announced
+	/// sources can coexist at the same path, so each source owns its own map.
+	legacy_datagrams: Lock<HashMap<String, DatagramEntry>>,
+}
+
+#[derive(Clone)]
+struct LegacyTarget {
+	tracks: Lock<HashMap<String, DatagramEntry>>,
+	name: String,
+}
+
+impl LegacyTarget {
+	fn remove(&self, producer: &datagram::Producer) {
+		let mut tracks = self.tracks.lock();
+		if tracks
+			.get(&self.name)
+			.is_some_and(|entry| entry.producer.is_clone(producer))
+		{
+			tracks.remove(&self.name);
+		}
+	}
+}
 
 impl std::ops::Deref for Subscriber {
 	type Target = Shared;
 
 	fn deref(&self) -> &Shared {
-		&self.0
+		&self.shared
 	}
 }
 
@@ -83,7 +105,7 @@ impl std::ops::Deref for Subscriber {
 #[cfg(test)]
 impl std::ops::DerefMut for Subscriber {
 	fn deref_mut(&mut self) -> &mut Shared {
-		Arc::get_mut(&mut self.0).expect("a test configures its subscriber before cloning it")
+		Arc::get_mut(&mut self.shared).expect("a test configures its subscriber before cloning it")
 	}
 }
 
@@ -115,9 +137,6 @@ pub(super) struct Shared {
 	/// The datagram tracks subscribed upstream, by Subscribe ID, once their datagrams can be
 	/// read.
 	datagrams: Lock<HashMap<u64, DatagramEntry>>,
-	/// Lite-05/06: the datagram tracks taking the datagrams of their name's stream track
-	/// subscription, by broadcast and name. One SUBSCRIBE carries both kinds there.
-	legacy_datagrams: Lock<HashMap<(Path, String), DatagramEntry>>,
 	/// The datagram tracks ended, and on lite-05/06 the subscriptions carrying them, while the
 	/// driver routes the datagrams received with their end; see [`Self::end_datagrams`].
 	datagram_ends: Lock<DatagramEnds>,
@@ -141,6 +160,8 @@ pub(super) struct Shared {
 	/// Sources minted by the announce half, drained by the driver into
 	/// [`SourceServe`] machines.
 	sources: kio::Queue<MintedSource>,
+	/// Direct unannounced broadcasts requested through [`crate::Session::consume_broadcast`].
+	pub(super) direct: kio::Queue<crate::session::DirectRequest>,
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
 	/// allows the peer one.
 	announce_streams: kio::Queue<route_stream::Reader>,
@@ -207,10 +228,10 @@ struct DatagramEnds {
 	/// Lite-07: the datagram tracks the publisher finished, by Subscribe ID.
 	tracks: Vec<(u64, datagram::Producer)>,
 	/// Lite-05/06: the datagram tracks whose stream track finished, by broadcast and name.
-	shared: Vec<((Path, String), datagram::Producer)>,
+	shared: Vec<(LegacyTarget, datagram::Producer)>,
 	/// Lite-05/06: the subscriptions finished, by Subscribe ID, with the broadcast and name
 	/// whose datagram track takes their datagrams.
-	subscribes: Vec<(u64, (Path, String))>,
+	subscribes: Vec<(u64, LegacyTarget)>,
 	/// Closed once these ends apply. Each serve that queued one keeps its stream until then, so
 	/// the peer's stream credit bounds what a datagram flood can leave queued.
 	applied: kio::Producer<()>,
@@ -244,7 +265,7 @@ struct TrackEntry {
 	first: Option<Position>,
 	/// Lite-05/06: the broadcast and name whose datagram track takes the datagrams this
 	/// subscription carries.
-	legacy: Option<(Path, String)>,
+	legacy: Option<LegacyTarget>,
 }
 
 /// Target for a single-group one-shot SUBSCRIBE fill (`SubFillRun`).
@@ -690,6 +711,13 @@ impl TrackEntry {
 }
 
 impl Subscriber {
+	fn legacy_target(&self, name: &str) -> LegacyTarget {
+		LegacyTarget {
+			tracks: self.legacy_datagrams.clone(),
+			name: name.to_owned(),
+		}
+	}
+
 	pub fn new(config: SubscriberConfig) -> Self {
 		// Identity for incoming-hop loop detection. Derived from the local
 		// origin we publish into so it matches the relay identity across
@@ -714,7 +742,7 @@ impl Subscriber {
 			}
 			false => config.origin,
 		};
-		Self(Arc::new(Shared {
+		let shared = Arc::new(Shared {
 			session: config.session,
 			runtime: config.runtime,
 			origin,
@@ -723,7 +751,6 @@ impl Subscriber {
 			peer_node: config.peer_node,
 			subscribes: Default::default(),
 			datagrams: Default::default(),
-			legacy_datagrams: Default::default(),
 			datagram_ends: Default::default(),
 			datagrams_unrouted: Default::default(),
 			ended: Default::default(),
@@ -734,6 +761,7 @@ impl Subscriber {
 			park_waits: Default::default(),
 			cost: config.cost,
 			sources: kio::Queue::new(),
+			direct: kio::Queue::new(),
 			announce_streams: kio::Queue::new(),
 			draining,
 			auth: config.auth,
@@ -741,7 +769,11 @@ impl Subscriber {
 			announce_bytes: config.announce_bytes,
 			viewers: config.viewers,
 			minted: Default::default(),
-		}))
+		});
+		Self {
+			shared,
+			legacy_datagrams: Default::default(),
+		}
 	}
 
 	/// Record the error that ended the session. The first one wins: a later cancel
@@ -1085,11 +1117,7 @@ impl Subscriber {
 			producer.finish();
 		}
 		for (key, producer) in ends.shared {
-			let mut shared = self.legacy_datagrams.lock();
-			if shared.get(&key).is_some_and(|entry| entry.producer.is_clone(&producer)) {
-				shared.remove(&key);
-			}
-			drop(shared);
+			key.remove(&producer);
 			producer.finish();
 		}
 	}
@@ -1139,8 +1167,8 @@ impl Subscriber {
 				ends.subscribes.iter().find(|(ended, _)| *ended == id)?.1.clone()
 			}
 		};
-		let legacy = self.legacy_datagrams.lock();
-		let entry = legacy.get(&key)?;
+		let legacy = key.tracks.lock();
+		let entry = legacy.get(&key.name)?;
 		Some((entry.producer.clone(), entry.timescale))
 	}
 
@@ -1207,8 +1235,9 @@ pub(super) struct SubscriberDriver {
 	/// Each open prefix's machine in `announces`.
 	prefixes: HashMap<Path, kio::TaskKey>,
 	/// Lite-07: the route layer, which asks the peer for what discovery wants on the
-	/// session's one Announce Stream in place of `announces`.
-	routes: Option<route_stream::RouteStream>,
+	/// session's one Announce Stream in place of `announces`. Parked in its own task set so
+	/// idle group/frame polls skip the route stream's channel polls and flushes.
+	routes: Option<(kio::Tasks<route_stream::RouteStream>, kio::TaskKey)>,
 	uni: UniAccept,
 	/// PROBE feedback; finishes quietly when unsupported or given up on.
 	bandwidth: Option<RecvBandwidth>,
@@ -1232,8 +1261,11 @@ impl SubscriberDriver {
 			discovery: crate::discovery::Discovery::new(&subscriber.origin, lazy, subscriber.runtime.clone()),
 			announces: kio::Tasks::new(),
 			prefixes: HashMap::new(),
-			routes: (subscriber.version.has_routes())
-				.then(|| route_stream::RouteStream::new(subscriber.clone(), publish)),
+			routes: (subscriber.version.has_routes()).then(|| {
+				let mut tasks = kio::Tasks::new();
+				let key = tasks.insert(route_stream::RouteStream::new(subscriber.clone(), publish));
+				(tasks, key)
+			}),
 			cleanup: SubscriptionCleanup(subscriber.subscribes.clone(), subscriber.datagrams.clone()),
 			uni: UniAccept::new(subscriber.clone(), early),
 			bandwidth: Some(RecvBandwidth::new(subscriber.clone())),
@@ -1241,6 +1273,13 @@ impl SubscriberDriver {
 			sources: kio::Tasks::new(),
 			subscriber,
 		}
+	}
+
+	/// Close the direct broadcast request queue and drop any unserved requests so their
+	/// sources close immediately.
+	pub fn close_direct(&self) {
+		self.subscriber.direct.close();
+		while let Ok(Some(_)) = self.subscriber.direct.try_pop() {}
 	}
 
 	/// End every active subscription with the error that ended the session.
@@ -1289,8 +1328,18 @@ impl SubscriberDriver {
 		loop {
 			while let Poll::Ready(change) = self.discovery.poll(waiter) {
 				match (change, &mut self.routes) {
-					(crate::discovery::Change::Open(prefix, snapshot), Some(routes)) => routes.want(prefix, snapshot),
-					(crate::discovery::Change::Close(prefix), Some(routes)) => routes.unwant(&prefix),
+					(crate::discovery::Change::Open(prefix, snapshot), Some((tasks, key))) => {
+						if let Some(mut routes) = tasks.remove(*key) {
+							routes.want(prefix, snapshot);
+							*key = tasks.insert(routes);
+						}
+					}
+					(crate::discovery::Change::Close(prefix), Some((tasks, key))) => {
+						if let Some(mut routes) = tasks.remove(*key) {
+							routes.unwant(&prefix);
+							*key = tasks.insert(routes);
+						}
+					}
 					(crate::discovery::Change::Open(prefix, snapshot), None) => {
 						let machine = AnnouncePrefix::new(self.subscriber.clone(), prefix.clone(), snapshot);
 						self.prefixes.insert(prefix, self.announces.insert(machine));
@@ -1304,10 +1353,14 @@ impl SubscriberDriver {
 					}
 				}
 			}
-			if let Some(routes) = &mut self.routes
-				&& let Poll::Ready(err) = routes.poll(waiter)
-			{
-				return Poll::Ready(Err(err));
+			if let Some((tasks, _)) = &mut self.routes {
+				let mut failed = None;
+				let _ = tasks.poll_each(waiter, |_, err| {
+					failed.get_or_insert(err);
+				});
+				if let Some(err) = failed {
+					return Poll::Ready(Err(err));
+				}
 			}
 			let mut ended = Vec::new();
 			let mut failed = None;
@@ -1349,10 +1402,23 @@ impl SubscriberDriver {
 			return Poll::Ready(Err(err));
 		}
 
-		// Sources minted by the announce half; their completion never ends the
-		// session (the origin delivers the unannounce itself).
+		// Sources minted by the announce half and direct single-session requests; their
+		// completion never ends the session.
 		while let Poll::Ready(Ok(minted)) = self.subscriber.sources.poll_pop(waiter) {
 			self.sources.push(SourceServe::new(self.subscriber.clone(), minted));
+		}
+		while let Poll::Ready(Ok(req)) = self.subscriber.direct.poll_pop(waiter) {
+			self.sources.push(SourceServe::new(
+				self.subscriber.clone(),
+				MintedSource {
+					path: req.path,
+					identity: None,
+					node: None,
+					source: req.source,
+					handlers: req.handlers,
+					route: None,
+				},
+			));
 		}
 		let _ = self.sources.poll(waiter);
 
@@ -1385,6 +1451,7 @@ impl SubscriberDriver {
 
 impl Drop for SubscriberDriver {
 	fn drop(&mut self) {
+		self.close_direct();
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
 		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
@@ -1765,9 +1832,9 @@ impl GroupRecv {
 		} = opened;
 		let records: bool = ietf && framing.ietf.is_some();
 		let (priority, order) = match &target {
-			OpenedTarget::Copy(track) => track.subscription().map_or((0, Default::default()), |sub| {
-				(sub.policy().priority, sub.policy().order)
-			}),
+			OpenedTarget::Copy(track) => track
+				.policy()
+				.map_or((0, Default::default()), |policy| (policy.priority, policy.order)),
 			OpenedTarget::Fill(_, priority) => (*priority, Default::default()),
 		};
 		self.reader
@@ -2861,8 +2928,9 @@ struct MintedSource {
 	source: crate::model::broadcast::SourceGuard,
 	/// The source's handlers, registered before its requester could ask it for anything.
 	handlers: crate::model::broadcast::SourceHandlers,
-	/// Closes when the route that minted the source goes.
-	route: kio::Consumer<()>,
+	/// Closes when the route that minted the source goes, or `None` for a direct
+	/// single-session broadcast with no announcing route.
+	route: Option<kio::Consumer<()>>,
 }
 
 /// Serves the origin's track requests for one minted source until it closes: its
@@ -2878,7 +2946,7 @@ struct SourceServe {
 	node: Option<crate::route::NodeName>,
 	source: crate::model::broadcast::SourceGuard,
 	dynamic: crate::broadcast::Requests,
-	route: kio::Consumer<()>,
+	route: Option<kio::Consumer<()>>,
 	// A dedicated close-watch handle, since each pending operation needs its own.
 	closed: Transport,
 	tracks: kio::Tasks<TrackServeRun>,
@@ -3032,7 +3100,10 @@ impl TracksRecv {
 }
 
 impl SourceServe {
-	fn new(subscriber: Subscriber, minted: MintedSource) -> Self {
+	fn new(mut subscriber: Subscriber, minted: MintedSource) -> Self {
+		if subscriber.version.has_datagrams() && !subscriber.version.has_datagram_tracks() {
+			subscriber.legacy_datagrams = Default::default();
+		}
 		let closed = subscriber.session.clone();
 		Self {
 			lister: minted.handlers.lister,
@@ -3148,7 +3219,7 @@ impl kio::Task for SourceServe {
 				Poll::Ready(Ok(request)) => {
 					let serve = TrackServe {
 						validity: self.dynamic.validity().clone(),
-						route: Some(self.route.clone()),
+						route: self.route.clone(),
 						source: Some((*self.source).clone()),
 						subscriber: self.subscriber.clone(),
 						path: self.path.clone(),
@@ -3169,7 +3240,11 @@ impl kio::Task for SourceServe {
 				}
 				Poll::Pending => {
 					// The route that minted the source went: close it now.
-					if self.route.poll_closed(waiter).is_ready() {
+					if self
+						.route
+						.as_ref()
+						.is_some_and(|route| route.poll_closed(waiter).is_ready())
+					{
 						self.source.close();
 						continue;
 					}
@@ -3305,21 +3380,12 @@ impl DatagramServe {
 	/// Lite-05/06: route the datagrams of the name's stream track subscription to `producer`.
 	fn register_shared(&self, producer: &datagram::Producer, timescale: Option<Timescale>) {
 		self.subscriber.legacy_datagrams.lock().insert(
-			(self.path.clone(), producer.name().to_string()),
+			producer.name().to_string(),
 			DatagramEntry {
 				producer: producer.clone(),
 				timescale,
 			},
 		);
-	}
-
-	/// Stop routing to `producer`, unless another track took the name since.
-	fn unregister_shared(&self, producer: &datagram::Producer) {
-		let mut shared = self.subscriber.legacy_datagrams.lock();
-		let key = (self.path.clone(), producer.name().to_string());
-		if shared.get(&key).is_some_and(|entry| entry.producer.is_clone(producer)) {
-			shared.remove(&key);
-		}
 	}
 
 	/// Yield to the driver once the route is registered, so it routes the datagrams it held
@@ -3491,7 +3557,7 @@ impl DatagramServe {
 						else {
 							unreachable!()
 						};
-						let key = (self.path.clone(), producer.name().to_string());
+						let key = self.subscriber.legacy_target(producer.name());
 						let mut ends = self.subscriber.datagram_ends.lock();
 						ends.shared.push((key, producer));
 						self.state = DatagramState::Ending {
@@ -3577,7 +3643,7 @@ impl DatagramServe {
 				producer.abort(err);
 			}
 			DatagramState::Shared { producer, .. } => {
-				self.unregister_shared(&producer);
+				self.subscriber.legacy_target(producer.name()).remove(&producer);
 				producer.abort(err);
 			}
 			DatagramState::Ending { .. } | DatagramState::Finish { .. } | DatagramState::Done => {}
@@ -3802,6 +3868,8 @@ struct SubStream {
 	end: Option<lite::SubscribeEnd>,
 	/// The refresh join's wanted group, restated in every SUBSCRIBE_UPDATE.
 	wanted: Option<u64>,
+	/// Whether [`Self::fed`] may have changed since the last [`track::Producer::set_fed`].
+	fed_dirty: bool,
 	/// Until the publisher's first response, what the source must still hold: a SUBSCRIBE
 	/// without an identity resolves whichever one wins the path when it arrives, so one
 	/// still unanswered once another identity takes the path may be answered by it.
@@ -4143,6 +4211,7 @@ impl SubStream {
 		let changed = !(self.live.iter().map(|(id, _)| id))
 			.filter(|id| !self.probe_ids.contains(id))
 			.eq(before);
+		self.fed_dirty = true;
 		Ok((edit, changed))
 	}
 }
@@ -4671,7 +4740,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 			node,
 			source,
 			handlers,
-			route: entry.live.consume(),
+			route: Some(entry.live.consume()),
 		});
 	}
 }
@@ -4955,6 +5024,7 @@ impl TrackServe {
 						active.fill_groups = groups;
 						active.demand = demand;
 						active.start = subscription.start();
+						active.fed_dirty = true;
 						if supports_update {
 							// The floor follows the requested start, in both directions:
 							// moving below a declared SUBSCRIBE_START reopens those groups
@@ -5217,7 +5287,7 @@ impl TrackServe {
 		}
 		let version = self.subscriber.version;
 		if version.has_datagrams() && !version.has_datagram_tracks() {
-			entry.legacy = Some((self.path.clone(), self.name.clone()));
+			entry.legacy = Some(self.subscriber.legacy_target(&self.name));
 		}
 		self.subscriber.subscribes.lock().insert(id, entry);
 
@@ -5466,6 +5536,7 @@ impl Establish {
 			declared: None,
 			end: None,
 			wanted: None,
+			fed_dirty: true,
 			_working: self.session.work().start(),
 		}
 	}
@@ -5717,7 +5788,7 @@ impl FinishedServe {
 /// datagram reader left behind asks for the track again.
 struct SharedDatagrams {
 	subscriber: Subscriber,
-	key: (Path, String),
+	key: LegacyTarget,
 	producer: Option<datagram::Producer>,
 }
 
@@ -5736,9 +5807,9 @@ impl SharedDatagrams {
 			.source
 			.as_ref()?
 			.create_unlisted_datagrams(serve.name.as_str(), info)?;
-		let key = (serve.path.clone(), serve.name.clone());
-		serve.subscriber.legacy_datagrams.lock().insert(
-			key.clone(),
+		let key = serve.subscriber.legacy_target(&serve.name);
+		key.tracks.lock().insert(
+			key.name.clone(),
 			DatagramEntry {
 				producer: producer.clone(),
 				timescale: info.timescale,
@@ -5767,14 +5838,7 @@ impl SharedDatagrams {
 				.push((self.key.clone(), producer));
 			return;
 		};
-		let mut shared = self.subscriber.legacy_datagrams.lock();
-		if shared
-			.get(&self.key)
-			.is_some_and(|entry| entry.producer.is_clone(&producer))
-		{
-			shared.remove(&self.key);
-		}
-		drop(shared);
+		self.key.remove(&producer);
 		producer.abort(err);
 	}
 }
@@ -6478,6 +6542,16 @@ struct ServeLoop {
 	/// nothing asks for it any more: its cancel waits until each is final or owed to no
 	/// reader, since it would cut them mid-stream.
 	draining: Vec<group::Handle>,
+	/// What [`ServeLoop::poll`] last passed to [`track::Producer::set_fed`].
+	last_fed: FedState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FedState {
+	Unset,
+	None,
+	All,
+	Active,
 }
 
 #[expect(
@@ -6811,6 +6885,7 @@ impl ServeLoop {
 			held: None,
 			deferred: false,
 			draining: Vec::new(),
+			last_fed: FedState::Unset,
 		}
 	}
 
@@ -6954,6 +7029,7 @@ impl ServeLoop {
 			return Ok(false);
 		}
 		active.starts.insert(id, start.start);
+		active.fed_dirty = true;
 		let now = serve.subscriber.runtime.now();
 		// A fill's range starting past where it asked skips groups it will not deliver.
 		if let Some(groups) = active.fill_range(id) {
@@ -7020,6 +7096,7 @@ impl ServeLoop {
 		let live = &active.live;
 		active.fill_ids.retain(|id| live.get(*id).is_some());
 		active.probe_ids.retain(|id| live.get(*id).is_some());
+		active.fed_dirty = true;
 		active.declare(&mut self.serving);
 		Ok(())
 	}
@@ -7100,6 +7177,7 @@ impl ServeLoop {
 				let live = &active.live;
 				active.fill_ids.retain(|id| live.get(*id).is_some());
 				active.probe_ids.retain(|id| live.get(*id).is_some());
+				active.fed_dirty = true;
 				if active.demand.is_some()
 					&& let Some(entry) = serve.subscriber.subscribes.lock().get_mut(&active.id)
 				{
@@ -7294,13 +7372,33 @@ impl ServeLoop {
 			// subscription feeds are misses its fills answer at once, so a read of history the
 			// copy reached never subscribes upstream, while a cold copy's read waits for the
 			// subscription it asks for. One still opening may feed any group.
-			let fed = match (&self.mode, &self.sub) {
-				(ServeMode::Establish(est), _) if est.demand.is_some() => track::Fed::All,
-				(ServeMode::Establish(_), _) => track::Fed::none(),
-				(_, Sub::Active(active)) if active.demand.is_some() => active.fed(),
-				_ => track::Fed::none(),
-			};
-			self.serving.set_fed(fed);
+			match (&self.mode, &mut self.sub) {
+				(ServeMode::Establish(est), _) if est.demand.is_some() => {
+					if self.last_fed != FedState::All {
+						self.serving.set_fed(track::Fed::All);
+						self.last_fed = FedState::All;
+					}
+				}
+				(ServeMode::Establish(_), _) => {
+					if self.last_fed != FedState::None {
+						self.serving.set_fed(track::Fed::none());
+						self.last_fed = FedState::None;
+					}
+				}
+				(_, Sub::Active(active)) if active.demand.is_some() => {
+					if self.last_fed != FedState::Active || active.fed_dirty {
+						self.serving.set_fed(active.fed());
+						active.fed_dirty = false;
+						self.last_fed = FedState::Active;
+					}
+				}
+				_ => {
+					if self.last_fed != FedState::None {
+						self.serving.set_fed(track::Fed::none());
+						self.last_fed = FedState::None;
+					}
+				}
+			}
 			match &mut self.mode {
 				ServeMode::Establish(est) => {
 					let _ = self.fetches.poll(waiter);
@@ -7538,21 +7636,34 @@ impl ServeLoop {
 					// The wanted group is subscription state: an update announces each new one
 					// past our largest, and every later update restates it. Joins asking for
 					// the same group coalesce into that one update.
-					if serve.subscriber.version.has_refresh() {
-						while let Poll::Ready(Some(largest)) = self.edge.poll_largest(waiter) {
-							self.largest = Some(largest.group);
+					if serve.subscriber.version.has_refresh()
+						&& let Sub::Active(active) = &mut self.sub
+						&& !flushing
+					{
+						if self.largest.is_none() {
+							while let Poll::Ready(Some(largest)) = self.edge.poll_largest(waiter) {
+								self.largest = Some(largest.group);
+							}
 						}
-						if let Sub::Active(active) = &mut self.sub
-							&& !flushing && let Some(largest) = self.largest
-							&& let Some(wanted) = self.demand.poll_asked(waiter).filter(|wanted| *wanted > largest)
+						// Asking marks the refresh sent, so ask only once an update can go out. Once
+						// known, the edge is re-read only when a refresh is asked.
+						if self.largest.is_some()
+							&& let Some(wanted) = self.demand.poll_asked(waiter)
 							&& active.wanted != Some(wanted)
 						{
-							active.wanted = Some(wanted);
-							let ranges = active.live.unchanged();
-							if let Err(err) = buffer_update(active, ranges) {
-								return Poll::Ready(ServeEnd::GiveBack(err));
+							while let Poll::Ready(Some(largest)) = self.edge.poll_largest(&kio::Waiter::noop()) {
+								self.largest = Some(largest.group);
 							}
-							continue;
+							if let Some(largest) = self.largest
+								&& wanted > largest
+							{
+								active.wanted = Some(wanted);
+								let ranges = active.live.unchanged();
+								if let Err(err) = buffer_update(active, ranges) {
+									return Poll::Ready(ServeEnd::GiveBack(err));
+								}
+								continue;
+							}
 						}
 					}
 
@@ -7574,30 +7685,32 @@ impl ServeLoop {
 					let _ = self.fetches.poll(waiter);
 					self.feed_fetches
 						.poll(&self.sub, serve.subscriber.runtime.now(), waiter);
-					// A fill asking for other groups changes the subscription.
-					let accounted = match &self.sub {
-						Sub::Active(active) => Some(active.tail.clone()),
-						Sub::None => None,
-					};
 					// A stream still arriving on a recovery is kept only for someone reading it.
 					let read = crate::util::poll_unwanted(&mut self.demand, waiter).is_pending();
-					let polled = self
-						.range_fills
-						.poll(serve, &self.serving, accounted.as_ref(), read, waiter);
-					match polled {
-						Ok(true) => {
-							let pref = self.serving.subscription();
-							if flushing && !self.cancels(&pref) {
-								self.deferred = true;
-							} else {
-								if let Err(err) = self.begin(serve, pref) {
-									return Poll::Ready(ServeEnd::GiveBack(err));
+					if !self.range_fills.is_idle() {
+						// A fill asking for other groups changes the subscription.
+						let accounted = match &self.sub {
+							Sub::Active(active) => Some(active.tail.clone()),
+							Sub::None => None,
+						};
+						let polled = self
+							.range_fills
+							.poll(serve, &self.serving, accounted.as_ref(), read, waiter);
+						match polled {
+							Ok(true) => {
+								let pref = self.serving.subscription();
+								if flushing && !self.cancels(&pref) {
+									self.deferred = true;
+								} else {
+									if let Err(err) = self.begin(serve, pref) {
+										return Poll::Ready(ServeEnd::GiveBack(err));
+									}
+									continue;
 								}
-								continue;
 							}
+							Ok(false) => {}
+							Err(err) => return Poll::Ready(ServeEnd::GiveBack(err)),
 						}
-						Ok(false) => {}
-						Err(err) => return Poll::Ready(ServeEnd::GiveBack(err)),
 					}
 
 					// Only the original feed's tail gates its FIN. FinishedServe keeps
@@ -7612,10 +7725,7 @@ impl ServeLoop {
 					// went with the last subscriber, so it lingers, cache and all, for a
 					// reader or fetch that asks again soon, then is dropped. In-flight
 					// fetches keep it alive: work already accepted still gets finished.
-					if self.fetches.is_empty()
-						&& self.range_fills.is_empty()
-						&& crate::util::poll_unwanted(&mut self.demand, waiter).is_ready()
-					{
+					if !read && self.fetches.is_empty() && self.range_fills.is_empty() {
 						self.held = None;
 						if self.linger.deadline().is_none() {
 							let now = serve.subscriber.runtime.now();
@@ -7625,7 +7735,7 @@ impl ServeLoop {
 						if self.linger.poll(waiter).is_ready() {
 							return Poll::Ready(ServeEnd::Idle);
 						}
-					} else {
+					} else if self.linger.deadline().is_some() {
 						self.linger.set(None);
 					}
 
@@ -7640,11 +7750,13 @@ impl ServeLoop {
 						self.held = None;
 						active.unanswered = None;
 						let mut next = Some(res);
+						let mut repoll = false;
 						while let Some(res) = next.take() {
 							match res {
 								Recv::Message(lite::SubscribeResponse::Start(first))
 									if serve.subscriber.version.has_ranges() =>
 								{
+									repoll = true;
 									let mut dirty = match self.record_start(serve, &first) {
 										Ok(changed) => changed,
 										Err(err) => return Poll::Ready(ServeEnd::GiveBack(err)),
@@ -7687,14 +7799,38 @@ impl ServeLoop {
 									}
 								}
 								Recv::Message(msg) => {
+									let quiet = matches!(
+										msg,
+										lite::SubscribeResponse::Skip(_)
+											| lite::SubscribeResponse::Drop(_)
+											| lite::SubscribeResponse::Old(_)
+									);
 									if let Err(err) = self.apply_response(serve, msg) {
 										return Poll::Ready(ServeEnd::GiveBack(err));
 									}
 									// Each pass re-polls the whole loop, so a peer streaming
 									// responses must not hold the session's other tasks.
 									ready!(budget.poll_yield(waiter));
+									// When a drop/skip touched neither fills nor a finishing tail,
+									// drain the next response directly instead of re-running the
+									// whole select loop.
+									if quiet
+										&& self.range_fills.is_idle() && self.draining.is_empty()
+										&& matches!(self.mode, ServeMode::Select)
+										&& let Sub::Active(active) = &mut self.sub
+										&& active.finishing.is_none()
+									{
+										if let Poll::Ready(more) =
+											active.stream.reader.poll_recv::<lite::SubscribeResponse>(waiter)
+										{
+											next = Some(more);
+										}
+									} else {
+										repoll = true;
+									}
 								}
 								Recv::Ended => {
+									repoll = true;
 									let Sub::Active(active) = &mut self.sub else {
 										break;
 									};
@@ -7724,6 +7860,7 @@ impl ServeLoop {
 									return Poll::Ready(ServeEnd::GiveBack(Error::ProtocolViolation));
 								}
 								Recv::Reset(err) => {
+									repoll = true;
 									let Sub::Active(active) = &mut self.sub else {
 										break;
 									};
@@ -7735,7 +7872,9 @@ impl ServeLoop {
 								}
 							}
 						}
-						continue;
+						if repoll {
+							continue;
+						}
 					}
 
 					// Every response that beat the accept is read.

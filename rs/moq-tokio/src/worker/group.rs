@@ -68,8 +68,8 @@ impl Workers {
 	/// [`init_streams`](crate::listen::Config::init_streams) server on the
 	/// caller's own runtime.
 	///
-	/// The group's shared certificate reloads run on the caller's Tokio runtime, else
-	/// the fallback, which must outlive the group; see [`Listen::load`](crate::tls::Listen::load).
+	/// The group's shared certificate reloads run on the file watcher's thread; see
+	/// [`Listen::load`](crate::tls::Listen::load).
 	pub fn bind(mut server: crate::server::Config, config: Config) -> Result<Self> {
 		// One resolution for the whole group. Each worker resolves its own config
 		// otherwise, so a DNS answer that rotates between queries would hand

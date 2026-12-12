@@ -38,8 +38,10 @@ For the drop: send the close from the terminal-error path (the driver's
 isolation) rather than from the last handle, so a poisoned lock doesn't
 matter.
 
-`tls::Reload` is in `rs/moq-tokio/src/tls.rs:3323` (at be39188000), and
-`Reload::spawn` runs its watcher with a plain `runtime::spawn`.
+`tls::Reload` now lives in `rs/moq-crypto/src/tls/mod.rs` and, since
+[moq-dev/moq#11349](https://github.com/moq-dev/moq/pull/11349), reloads on a
+thread its file watch owns instead of a `runtime::spawn` task, so there is no
+reload task left to isolate (see `## Waiting`).
 These two spawns were planned on 2026-10-30 (maintainer) in a separate
 certificate-reload quest, folded in here on 2026-11-02 since both quests
 named them: the reload watcher's panic surfaces as an error from
@@ -55,3 +57,7 @@ no isolate of its own. Add a regression per class that injects a panic, as
 
 Public API: none expected (behavior only); a new `Error` variant for a
 panicked driver if one is needed. Wire: none.
+
+## Waiting
+
+- Maintainer: since [moq-dev/moq#11349](https://github.com/moq-dev/moq/pull/11349), every TLS reload (server certificates, client certificate, roots) runs on a plain thread its moq-crypto file watch owns (`Worker` in `rs/moq-crypto/src/tls/watch.rs`), not a Tokio task, so a reload panic can no longer fail `Listener::accept` through `crate::panic::isolate`; today it ends that thread, silently stopping that config's reloads. Recommend dropping the reload half of the Goal and instead catching a panicking reload in that worker's loop, logging it, keeping the last valid certificates, and staying alive for the next change; the qmux half is unchanged.

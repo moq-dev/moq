@@ -73,6 +73,11 @@ impl Ranges {
 		self.union.get_or_init(|| self.fold()).clone()
 	}
 
+	/// The highest-ranked policy across every counted range without materializing the union.
+	pub(super) fn top_policy(&self) -> Option<Policy> {
+		self.classes.first_key_value().map(|(_, (policy, _))| *policy)
+	}
+
 	/// Hold the union before a change when `several` policies are asked around it, so
 	/// [`Self::moved`] has it to compare against.
 	fn held(&self, several: bool) {

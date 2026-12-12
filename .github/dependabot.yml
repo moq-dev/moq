@@ -105,6 +105,10 @@ updates:
       # the moq-boy demo. Lift this once a release allows idna_adapter 1.2.
       - dependency-name: "boytacean"
         versions: [">=0.14"]
+      # moq-video's render API exposes wgpu types, so a wgpu major is a public
+      # API break that waits for the breaking phase (quest/0.23/wgpu-31.md).
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
       # Moves with the flake's swole runner by hand; see the nix entry.
       - dependency-name: "swole"
       - dependency-name: "swole-macros"

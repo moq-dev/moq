@@ -35,15 +35,31 @@ impl Archive {
 
 	/// Store one object whose first entry starts at `frame_start`.
 	async fn object(&self, track: &str, frame_start: u64, entries: Vec<Entry>) {
+		self.store_object(track, frame_start, entries, None).await;
+	}
+
+	/// Store one version 3 object, which records the skip runs `skips` inline.
+	async fn object_v3(&self, track: &str, entries: Vec<Entry>, skips: Vec<std::ops::Range<u64>>) {
+		self.store_object(track, 0, entries, Some(skips)).await;
+	}
+
+	async fn store_object(
+		&self,
+		track: &str,
+		frame_start: u64,
+		entries: Vec<Entry>,
+		skips: Option<Vec<std::ops::Range<u64>>>,
+	) {
 		let timed = self.store.get_info(track).await.unwrap().timescale.is_some();
+		let version = if skips.is_some() { 3 } else { 2 };
 		let object = Object {
 			frame_start,
 			entries,
-			skips: None,
+			skips,
 		};
 		let name = object.start().unwrap().name().unwrap();
 		let path = crate::path::push(&self.dir(track), &name).unwrap();
-		let bytes = object.encode(2, timed).unwrap();
+		let bytes = object.encode(version, timed).unwrap();
 		self.store.inner().put(&path, bytes.into()).await.unwrap();
 	}
 
@@ -1624,6 +1640,14 @@ async fn consumer_serves_v3_objects_and_keeps_media_listing_skip_free() {
 		read_range(&broadcast, "video", moq_net::track::Range::ALL).await,
 		[1000, 2000]
 	);
+	// Every key the source skipped replays as skipped, through the end.
+	let mut reader = subscribe(&broadcast, "video").await;
+	let verdicts = verdicts(&mut reader, 0, None).await;
+	let skipped: Vec<_> = (0..3000)
+		.filter(|key| *key != 1000 && *key != 2000)
+		.map(|key| (key, Verdict::Skipped))
+		.collect();
+	assert_eq!(verdicts, skipped);
 
 	// Skip-only records live under `.skips/<track>/`, so incremental media listing returns zero
 	// keys even when many skip records exist.
@@ -1743,4 +1767,362 @@ async fn an_archive_of_expired_tracks_is_refused() {
 		.await
 		.err();
 	assert!(matches!(err, Some(Error::NotFound(_))), "{err:?}");
+}
+
+/// How an ordered read answers a key the archive holds no group for.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Verdict {
+	Skipped,
+	NotFound,
+}
+
+/// Read `reader` through the group at `last`, or to the track's end with `None`, answering each
+/// key from `from` that held no group: a gap the read reports, which must be not found, or one
+/// the track declared skipped.
+async fn verdicts(reader: &mut track::Ordered, from: u64, last: Option<u64>) -> Vec<(u64, Verdict)> {
+	let mut groups = Vec::new();
+	let mut lost = Vec::new();
+	let end = loop {
+		let item = timeout(Duration::from_secs(10), reader.next_item())
+			.await
+			.expect("an item arrives")
+			.unwrap();
+		match item {
+			Some(track::Item::Group(group)) if Some(group.start) == last => break group.start,
+			Some(track::Item::Group(group)) => groups.push(group.start),
+			Some(track::Item::Gap { range, error, .. }) => {
+				assert!(
+					matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+					"{range:?}: {error:?}"
+				);
+				lost.extend(range);
+			}
+			None => break reader.finished().await.unwrap().group,
+			Some(_) => unreachable!(),
+		}
+	};
+	(from..end)
+		.filter(|key| !groups.contains(key))
+		.map(|key| match lost.contains(&key) {
+			true => (key, Verdict::NotFound),
+			false => {
+				assert!(reader.is_skipped(key..key + 1), "key {key} is unanswered");
+				(key, Verdict::Skipped)
+			}
+		})
+		.collect()
+}
+
+/// Fetch each key of `expected` and check it ends with its verdict.
+async fn fetch_verdicts(broadcast: &broadcast::Producer, track: &str, expected: &[(u64, Verdict)]) {
+	for (key, verdict) in expected {
+		let fetched = fetch(broadcast, track, *key).await;
+		match verdict {
+			Verdict::Skipped => assert!(matches!(fetched, Err(moq_net::Error::Skipped)), "{key}: {fetched:?}"),
+			Verdict::NotFound => not_found(fetched),
+		}
+	}
+}
+
+/// Single-frame untimed groups at `sequences`.
+fn groups(sequences: &[u64]) -> Vec<Entry> {
+	sequences
+		.iter()
+		.map(|sequence| frames(false, *sequence, 0..1))
+		.collect()
+}
+
+/// A hole a version 3 object bounds reads the same from the live feed as from a fill, and from
+/// a fetch: the keys recorded skipped, inline or in a skip-only record, as skipped, and every
+/// other key as not found. That holds inside an object, between two, below the oldest, and past
+/// the newest up to the end.
+#[tokio::test(start_paused = true)]
+async fn v3_holes_read_alike_live_and_historical() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+
+	let (live, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&live, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	// Fed live: a hole spanning two objects, whose skips a record holds, then one inside an
+	// object, whose skip it holds inline.
+	archive.skip_record("t", 0, std::iter::once(3..5).collect()).await;
+	archive
+		.object_v3("t", groups(&[5, 9]), std::iter::once(8..9).collect())
+		.await;
+	let expected = vec![
+		(1, NotFound),
+		(2, NotFound),
+		(3, Skipped),
+		(4, Skipped),
+		(6, NotFound),
+		(7, NotFound),
+		(8, Skipped),
+	];
+	assert_eq!(verdicts(&mut reader, 1, Some(9)).await, expected, "live");
+
+	// Past the newest group up to the end, as the end settles it.
+	archive.skip_record("t", 1, std::iter::once(11..12).collect()).await;
+	archive.end("t", End::Finish(At { group: 13, frame: 0 })).await;
+	archive.complete().await;
+	let tail = vec![(10, NotFound), (11, Skipped), (12, NotFound)];
+	assert_eq!(verdicts(&mut reader, 10, None).await, tail, "live tail");
+
+	// Every key from a fill, as a reader arriving later finds them.
+	let (historical, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&historical, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	assert_eq!(verdicts(&mut reader, 1, Some(9)).await, expected, "historical");
+	assert_eq!(verdicts(&mut reader, 10, None).await, tail, "historical tail");
+	// A fetch of each key ends the same way, from a fresh archive or the one already read.
+	let (fresh, _run) = serve(&archive.store).await;
+	for broadcast in [&fresh, &historical] {
+		fetch_verdicts(broadcast, "t", &expected).await;
+	}
+
+	// Below the oldest object, from its inline runs and the records.
+	let archive = Archive::new();
+	archive.track("oldest", 0, false).await;
+	archive.skip_record("oldest", 0, std::iter::once(0..1).collect()).await;
+	archive
+		.object_v3("oldest", groups(&[4, 5]), std::iter::once(2..3).collect())
+		.await;
+	let (historical, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&historical, "oldest").await;
+	let expected = vec![(0, Skipped), (1, NotFound), (2, Skipped), (3, NotFound)];
+	assert_eq!(verdicts(&mut reader, 0, Some(4)).await, expected);
+	fetch_verdicts(&historical, "oldest", &expected).await;
+}
+
+/// A hole a version 2 object bounds keeps the verdicts it read before version 3, skipped live
+/// and not found from a fill, including the hole between the last version 2 object and the
+/// first version 3 one of a track recorded across the switch.
+#[tokio::test(start_paused = true)]
+async fn holes_a_v2_object_bounds_keep_their_verdicts() {
+	use Verdict::{NotFound, Skipped};
+	for v3_upper in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object("t", 0, groups(&[0])).await;
+
+		let (live, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&live, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		archive.skip_record("t", 0, std::iter::once(2..3).collect()).await;
+		match v3_upper {
+			true => {
+				archive
+					.object_v3("t", groups(&[4]), std::iter::once(1..2).collect())
+					.await
+			}
+			false => archive.object("t", 0, groups(&[2, 4])).await,
+		}
+		let holes: &[u64] = if v3_upper { &[1, 2, 3] } else { &[1, 3] };
+		let verdict = |verdict| holes.iter().map(|key| (*key, verdict)).collect::<Vec<_>>();
+		assert_eq!(verdicts(&mut reader, 1, Some(4)).await, verdict(Skipped), "{v3_upper}");
+
+		let (historical, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&historical, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		assert_eq!(verdicts(&mut reader, 1, Some(4)).await, verdict(NotFound), "{v3_upper}");
+		fetch_verdicts(&historical, "t", &verdict(NotFound)).await;
+	}
+}
+
+/// A time start exactly at a key a version 3 object records as skipped starts at the group
+/// before it, as one in a hole no record covers does, rather than failing the reader.
+#[tokio::test(start_paused = true)]
+async fn a_time_start_on_a_recorded_skip_starts_before_it() {
+	for recorded in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		let skips = || match recorded {
+			true => std::iter::once(1..2).collect(),
+			false => Vec::new(),
+		};
+		archive.object_v3("t", groups(&[0]), vec![]).await;
+		archive.object_v3("t", groups(&[2]), skips()).await;
+		archive.object_v3("t", groups(&[5]), vec![]).await;
+
+		let (broadcast, _run) = serve(&archive.store).await;
+		// The read of group 0 leaves it cached, so the time start's floor is the time itself.
+		assert_eq!(fetch(&broadcast, "t", 0).await.unwrap(), expected(false, 0, 0..1));
+		let range = track::Range::from(track::Start::Time(1)).with_end(Some(2));
+		assert_eq!(read_range(&broadcast, "t", range).await, [0, 2], "{recorded}");
+	}
+}
+
+/// A fetch past the newest stored group of a finished version 3 track answers from the tail
+/// hole, as the live feed's end does: skipped where a record covers it, otherwise not found.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_past_the_newest_group_of_a_finished_track_reads_its_tail() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.skip_record("t", 0, std::iter::once(2..3).collect()).await;
+	archive.end("t", End::Finish(At { group: 4, frame: 0 })).await;
+	archive.complete().await;
+
+	let tail = [(1, NotFound), (2, Skipped), (3, NotFound)];
+	let (broadcast, _run) = serve(&archive.store).await;
+	fetch_verdicts(&broadcast, "t", &tail).await;
+	let mut reader = subscribe(&broadcast, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	assert_eq!(verdicts(&mut reader, 1, None).await, tail);
+}
+
+/// A skip-only record the store lists but fails to serve fails the refresh, so a finished
+/// archive, which never refreshes again, never serves its keys as not found. One retention
+/// deleted after the listing is passed over.
+#[tokio::test(start_paused = true)]
+async fn a_failed_skip_record_read_fails_unless_the_record_is_gone() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0, 4]), vec![]).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	archive.skip_record("t", 1, std::iter::once(2..3).collect()).await;
+	archive.end("t", End::Finish(At { group: 5, frame: 0 })).await;
+	archive.complete().await;
+
+	let mock = archive.store.inner().clone();
+	mock.fail_gets(".skips/");
+	let broadcast = broadcast::Info::new().produce();
+	let opened = Consumer::open(archive.store.clone(), broadcast, Config::default()).await;
+	assert!(opened.is_err(), "the refresh fails");
+	mock.heal_gets();
+
+	// Retention deletes the first record between the listing and its read.
+	let gate = mock.stall_gets(".skips/t/0000000000000000000");
+	let broadcast = broadcast::Info::new().produce();
+	let opening = tokio::spawn(Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default(),
+	));
+	sleep(Duration::from_millis(1)).await;
+	let dir = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let path = crate::path::push(&dir, &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&path).await.unwrap();
+	gate.add_permits(1);
+	let _run = tokio::spawn(opening.await.unwrap().unwrap().run());
+	fetch_verdicts(&broadcast, "t", &[(1, NotFound), (2, Skipped), (3, NotFound)]).await;
+}
+
+/// Once retention prunes objects and skip-only records, a consumer that read them answers as one
+/// opened after, and keeps no skip run of a pruned record.
+#[tokio::test(start_paused = true)]
+async fn pruned_skip_records_read_as_a_reopened_consumer_does() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.object_v3("t", groups(&[3]), vec![]).await;
+	archive.skip_record("t", 1, std::iter::once(6..7).collect()).await;
+	archive.object_v3("t", groups(&[5, 8]), vec![]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	assert!(indexes["t"].lock().unwrap().skips.within(1..2).next().is_some());
+	archive.prune("t", 0).await;
+	archive.prune("t", 3).await;
+	let dir = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let path = crate::path::push(&dir, &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&path).await.unwrap();
+	// A read finding the object gone lists the whole track, and the next refresh its records.
+	not_found(fetch(&broadcast, "t", 3).await);
+	sleep(REFRESH * 2).await;
+	assert!(indexes["t"].lock().unwrap().skips.within(0..5).next().is_none());
+
+	let expected = [(1, NotFound), (2, NotFound), (4, NotFound), (6, Skipped), (7, NotFound)];
+	let (fresh, _run) = serve(&archive.store).await;
+	for broadcast in [&broadcast, &fresh] {
+		fetch_verdicts(broadcast, "t", &expected).await;
+	}
+}
+
+/// A skip-only record written after the live feed or a fill answered its keys as not found
+/// turns them skipped for every later read, as a consumer opened after reads them, including a
+/// reader attached before the record that had yet to reach them.
+#[tokio::test(start_paused = true)]
+async fn a_late_skip_record_supersedes_the_drops_it_covers() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+
+	let (live, _run) = serve(&archive.store).await;
+	let mut passed = subscribe(&live, "t").await;
+	let mut lagging = subscribe(&live, "t").await;
+	assert_eq!(sequence(&mut passed).await, Some(0));
+	assert_eq!(sequence(&mut lagging).await, Some(0));
+	archive.object_v3("t", groups(&[3]), vec![]).await;
+	assert_eq!(verdicts(&mut passed, 1, Some(3)).await, [(1, NotFound), (2, NotFound)]);
+	// A fill answers a hole below the live feed's start as not found too.
+	archive.object_v3("t", groups(&[6]), vec![]).await;
+	let (historical, _run) = serve(&archive.store).await;
+	let mut filled = subscribe(&historical, "t").await;
+	assert_eq!(sequence(&mut filled).await, Some(0));
+	let mut held = subscribe(&historical, "t").await;
+	assert_eq!(sequence(&mut held).await, Some(0));
+	assert_eq!(
+		verdicts(&mut filled, 1, Some(6)).await,
+		[(1, NotFound), (2, NotFound), (4, NotFound), (5, NotFound)]
+	);
+
+	archive.skip_record("t", 0, vec![1..2, 4..5]).await;
+	sleep(REFRESH * 2).await;
+	let expected = [(1, Skipped), (2, NotFound), (4, Skipped), (5, NotFound)];
+	assert_eq!(verdicts(&mut lagging, 1, Some(6)).await, expected, "live");
+	assert_eq!(verdicts(&mut held, 1, Some(6)).await, expected, "historical");
+	let (fresh, _run) = serve(&archive.store).await;
+	for broadcast in [&live, &historical, &fresh] {
+		fetch_verdicts(broadcast, "t", &expected).await;
+	}
+}
+
+/// A group whose head is gone, continued by a later object, drops only itself: the groups that
+/// object holds whole stay readable.
+#[tokio::test(start_paused = true)]
+async fn a_continued_group_without_its_head_drops_only_itself() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object("t", 0, groups(&[5])).await;
+	archive
+		.object("t", 3, vec![frames(false, 7, 3..4), frames(false, 8, 0..1)])
+		.await;
+	archive.object("t", 0, groups(&[9])).await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&broadcast, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(5));
+	assert_eq!(next(&mut reader).await, Some((8, expected(false, 8, 0..1))));
+}
+
+/// Pruning a single object, as the first read to find it gone does, still drops the runs of the
+/// skip-only records retention deleted with it.
+#[tokio::test(start_paused = true)]
+async fn a_single_pruned_object_drops_its_pruned_skip_records() {
+	use Verdict::NotFound;
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.skip_record("t", 1, std::iter::once(6..7).collect()).await;
+	archive.object_v3("t", groups(&[3, 8]), vec![]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	archive.prune("t", 0).await;
+	let dir = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let path = crate::path::push(&dir, &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&path).await.unwrap();
+	not_found(fetch(&broadcast, "t", 0).await);
+	sleep(REFRESH * 2).await;
+	assert!(indexes["t"].lock().unwrap().skips.within(0..3).next().is_none());
+	fetch_verdicts(&broadcast, "t", &[(1, NotFound)]).await;
 }
