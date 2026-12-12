@@ -4025,7 +4025,9 @@ test("an exact listing at an exact path shows what serves it", async () => {
 	const room = publish(origin, Path.from("room"));
 	const exact = origin.scopeExact(Path.empty(), [Path.from("room")]);
 	await settle();
-	expect([...(await announcedView(exact, Path.from("room"), { exact: true })).peek().keys()]).toEqual([Path.from("room")]);
+	expect([...(await announcedView(exact, Path.from("room"), { exact: true })).peek().keys()]).toEqual([
+		Path.from("room"),
+	]);
 	room.close();
 	origin.close();
 });
