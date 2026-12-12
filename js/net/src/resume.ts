@@ -220,13 +220,16 @@ class Source {
 	readonly from: broadcast.Consumer;
 	/** The local broadcast rather than a received route: its word on a track is the verdict. */
 	readonly local: boolean;
+	/** Whether the identity was carried rather than minted: only a carried identity resubscribes after delivering on non-unroutable errors. */
+	readonly carried: boolean;
 	#consumer: broadcast.Consumer;
 	#holds = 0;
 	#claimLost?: () => boolean;
 
-	constructor(from: broadcast.Consumer, local = false, claimLost?: () => boolean) {
+	constructor(from: broadcast.Consumer, local = false, claimLost?: () => boolean, carried = true) {
 		this.from = from;
 		this.local = local;
+		this.carried = carried;
 		this.#claimLost = claimLost;
 		this.#consumer = from.clone();
 		this.wire = wireOf(this.#consumer);
@@ -2230,7 +2233,7 @@ class Reader implements ResumeSource {
 					route.refuse(ended);
 					return this.#fail(ended);
 				}
-				if (unroutable(ended)) return this.#fail(ended);
+				if (this.lost(serving, ended)) return this.#fail(ended);
 				route.resubscribe();
 			}
 		}
@@ -2269,6 +2272,20 @@ class Reader implements ResumeSource {
 			else this.route.refuse(failed);
 		}
 		return true;
+	}
+
+	/**
+	 * Whether `copy` failing with `failed` after it delivered ends the track while its route still
+	 * serves it and is not going away: an unroutable loss no read strands on, or any loss under a
+	 * minted identity, whose route could answer a new request with another stream. The cursor, a
+	 * group's recovery, and a completion wait all judge by it. Mirrors the Rust front's abort.
+	 */
+	lost(copy: Copy, failed: Error): boolean {
+		const route = this.route;
+		if (!copy.delivered || route.source !== copy.source || copy.generation !== route.generation) return false;
+		if (!routeFailed(failed) || closing(failed)) return false;
+		if (unroutable(failed)) return route.concluded || !strands(failed, copy.source);
+		return !copy.source.carried;
 	}
 
 	#fail(error: Error): Recv & { kind: "error" } {
@@ -3005,7 +3022,7 @@ class Reader implements ResumeSource {
 				if (this.#revert(serving, failed)) continue;
 				if (!routeFailed(failed)) throw failed;
 				if (this.route.refusal) throw this.route.refusal;
-				if (this.route.concluded) throw failed;
+				if (this.route.concluded || this.lost(serving, failed)) throw failed;
 			}
 			if (!serving && this.route.concluded) throw dropped();
 			const closed = this.#shell.closed.peek();
@@ -3480,6 +3497,9 @@ class Recover implements GroupRecover {
 				// A verdict would repeat from the route that gave it.
 				if (generation === this.#generation && !this.#undelivered(failed, current)) throw failed;
 			}
+			// The copy's route failed it for good, which ends the track: no route continues the group.
+			const lost = current.sub.closed.peek();
+			if (lost instanceof Error && reader.lost(current, lost)) throw lost;
 			// An unroutable copy waits for another route rather than asking its own again.
 			const withdrawn = failed !== undefined && generation === this.#generation && unroutable(failed);
 			// A read of the group's frames may be all that polls: once the serving subscription fails
@@ -3578,6 +3598,9 @@ class Recover implements GroupRecover {
 				// reads it, just like a group handed out from that copy directly. Leased first, so
 				// letting go of the copies it leaves never drops it.
 				copy.lease++;
+				// A group its subscription holds is its route delivering, which a later failure of it
+				// judges as one mid-serve.
+				if (!fetched) copy.delivered = true;
 				this.#release();
 				this.#copy = copy;
 				this.#generation = generation;
@@ -3902,9 +3925,10 @@ export class Front {
 
 	/**
 	 * Serve every track from `from` from now on, once each copy proves compatible. `claim` marks a
-	 * lite-07 peer's claim, whose refusal is final once its identity loses the path.
+	 * lite-07 peer's claim, whose refusal is final once its identity loses the path. `carried`
+	 * marks a non-minted identity that may resubscribe mid-serve on non-unroutable route failures.
 	 */
-	serve(from: broadcast.Consumer, local = false, claim = false, route?: object): void {
+	serve(from: broadcast.Consumer, local = false, claim = false, route?: object, carried = true): void {
 		if (this.#concluded) return;
 		const moved = this.#servingRoute !== route;
 		this.#servingRoute = route;
@@ -3912,7 +3936,7 @@ export class Front {
 			if (moved) this.#wakeWatches();
 			return;
 		}
-		const source = new Source(from, local, claim ? this.#superseded : undefined);
+		const source = new Source(from, local, claim ? this.#superseded : undefined, carried);
 		source.retain();
 		const previous = this.#source;
 		this.#source = source;
@@ -4475,8 +4499,17 @@ export class Front {
 				// Another route took over before this one answered: ask it instead.
 				if (retired.aborted && !hold?.aborted && !this.#concluded) continue;
 				const error = err instanceof Error ? err : new Error(String(err));
-				// The route failed: ask the next one, unless none will come.
-				if (!routeFailed(error) || this.#concluded || hold?.aborted) throw error;
+				// The route failed: ask the next one, unless none will come. A minted source
+				// retries only on Unroutable or a closing route rather than parking on Cancel,
+				// and a claim whose identity lost the path propagates Unroutable at once.
+				if (
+					!routeFailed(error) ||
+					(!source.carried && !unroutable(error) && !closing(error)) ||
+					(unroutable(error) && source.claimLost()) ||
+					this.#concluded ||
+					hold?.aborted
+				)
+					throw error;
 				await this.#retry(source, asked, hold);
 				continue;
 			} finally {
@@ -4639,8 +4672,17 @@ export class Front {
 					throw refusal;
 				}
 				const error = err instanceof Error ? err : new Error(String(err));
-				// The route failed: ask the next one, unless none will come.
-				if (!routeFailed(error) || this.#concluded || options?.signal?.aborted) throw error;
+				// The route failed: ask the next one, unless none will come. A minted source
+				// retries only on Unroutable or a closing route rather than parking on Cancel,
+				// and a claim whose identity lost the path propagates Unroutable at once.
+				if (
+					!routeFailed(error) ||
+					(!source.carried && !unroutable(error) && !closing(error)) ||
+					(unroutable(error) && source.claimLost()) ||
+					this.#concluded ||
+					options?.signal?.aborted
+				)
+					throw error;
 				await this.#retry(source, asked, options?.signal);
 			}
 		}

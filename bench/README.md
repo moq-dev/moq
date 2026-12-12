@@ -1057,8 +1057,9 @@ for that until A/A runs on the hosted runner measure how far it reaches.
 The table page shows tonight's comparison above the trend: regressions,
 faster benchmarks, those measured on one side only, and the rest.
 `bench/paired.json` on the site holds every benchmark. A dispatched Nightly's
-`bench-base` input compares against another revision; its own commit gives an
-A/A run.
+`bench-base` input compares against another revision in `main`'s history (the
+job refuses any other, since it holds an OIDC token); its own commit on `main`
+gives an A/A run.
 
 Reproduce a paired group locally against any revision; `previous-nightly`
 resolves the last scheduled Nightly's commit through `gh`:
@@ -1156,6 +1157,13 @@ comparison's base as a second observation of that commit (`just gh
 benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of
 its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full Nightly
 writes about 0.87 MiB, so the step fails rather than upload more.
+
+## JS edit loop
+
+`quest gate python3 bench/js-loop.py` times `sh/js/workspace.py check` and `test`
+(wall and child CPU) after a one-line `@moq/net` edit that keeps its declarations,
+one that changes them, and one from a clean build, restoring the file after each
+sample. `--actions`, `--scenarios` and `--samples` narrow a run.
 
 ## Local check capacity
 

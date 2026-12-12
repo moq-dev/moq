@@ -17,7 +17,7 @@ Steps:
 - Implement the built-in single-session router (`Session` directly consuming/publishing broadcasts over one connection) and decouple `rs/moq-net/src/model/origin.rs`, `session.rs`, `client.rs`, and `server.rs` from mandatory mesh routing.
 - Allow a single-session consumer to issue `SUBSCRIBE` / `FETCH` / `TRACKS` directly for a named broadcast path even when the peer sent no `PUBLISH_NAMESPACE` and refuses `SUBSCRIBE_NAMESPACE`.
 - Expose the custom router hook in `rs/moq-relay` (embedding API) so a relay embedder can plug in manual or regional routing without enabling cluster gossip.
-- Mirror the single-session API in `js/net` (`@moq/net`) and update `rs/moq-ffi` plus all language wrappers (`py/`, `swift/`, `kt/`, `go/`, `dart/`, `cpp/moq/`) per Cross-Package Sync without adding `kixel-net` FFI bindings.
+- Mirror the single-session API in `js/net` (`@moq/net`) and update `rs/moq-ffi` plus all retained language wrappers (`py/`, `swift/`, `kt/`, `go/`, `cpp/moq/`) per Cross-Package Sync without adding `kixel-net` FFI bindings.
 - Update `moq-cli` and `doc/` (removing the `0.22` announcements-required limitation on the Standards page once single-session unannounced `SUBSCRIBE` works).
 - Add integration tests verifying (a) direct unannounced `SUBSCRIBE` and `FETCH` against a `moq-transport` server that refuses `SUBSCRIBE_NAMESPACE`, and (b) a custom gossip-free per-request router forwarding and failing over subscriptions across two upstream `moq-net` sessions. Run `just check` and `just test interop --all`.
 
@@ -25,4 +25,4 @@ Public API: breaking `moq-net`, `@moq/net`, `moq-ffi`, and `moq-relay` routing/s
 
 ## Related
 
-- [Document announcements requirement](/quest/m3/ietf-require-announcements-doc.md) - `0.22` Standards page note superseded by this quest in `0.23`
+- [Document announcements requirement](/quest/0.22.x/ietf-require-announcements-doc.md) - `0.22` Standards page note superseded by this quest in `0.23`

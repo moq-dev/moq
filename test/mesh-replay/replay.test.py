@@ -192,6 +192,21 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(totals.changed, 0.0)
         totals.observe({"moq_relay_control_tx_messages_total|class=announce": 1.0}, now=2.0)
         self.assertEqual(totals.changed, 2.0)
+        # A release counts announce bytes but no messages.
+        totals.observe({"moq_relay_control_tx_bytes_total|class=announce": 9.0}, now=3.0)
+        self.assertEqual(totals.changed, 3.0)
+
+
+class ShaperBytesTest(unittest.TestCase):
+    def test_reads_both_ways_of_the_newest_counter_line(self):
+        log = mesh_file("")
+        self.assertEqual(replay.shaper_bytes(log), 0)
+        line = '{"profile":"a-b","seed":1,"up":{"bytes":%d},"down":{"bytes":%d}}\n'
+        log.write_text("==== start moq-shaper\nshaper: 127.0.0.1:1 -> 127.0.0.1:2\n" + line % (5, 7) + line % (50, 70))
+        self.assertEqual(replay.shaper_bytes(log), 120)
+        # A long log is read from its tail, whose first line the window may cut in two.
+        log.write_text(line % (1, 1) * 1000 + line % (100, 1))
+        self.assertEqual(replay.shaper_bytes(log), 101)
 
 
 class ReaderTest(unittest.TestCase):
@@ -342,6 +357,64 @@ class KnownTest(unittest.TestCase):
         fresh = check("roll", 9.0)
         self.assertNotIn("began", fresh)
         self.assertNotIn("known", fresh)
+
+    def test_known_build_excuses_only_readers_on_that_relay_build(self):
+        follow_old = replay.Follow(last=5.0)
+        follow_new = replay.Follow(last=5.0)
+        run = SimpleNamespace(
+            script=SimpleNamespace(
+                known=[{"check": "unfed", "kind": "stuck", "event": "roll", "build": "old", "quest": "/q.md"}]
+            ),
+            relays={
+                "old_r": SimpleNamespace(
+                    name="old_r",
+                    build=SimpleNamespace(name="old"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_old}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+                "new_r": SimpleNamespace(
+                    name="new_r",
+                    build=SimpleNamespace(name="new"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_new}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+            },
+            procs=lambda: [],
+            violations=[],
+            strands={},
+        )
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        report = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            report,
+            [
+                {"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "old"},
+                {"reader": "new_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"},
+            ],
+            [],
+        )
+        by_reader = {v["items"][0]["reader"]: v for v in report["violations"]}
+        self.assertEqual(by_reader["old_r"]["known"], "/q.md")
+        self.assertNotIn("known", by_reader["new_r"])
+
+        # Carrying the same strand into another event with the same report name keeps its original build.
+        repeat = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            repeat,
+            [{"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"}],
+            [],
+        )
+        self.assertEqual(repeat["violations"][0]["known"], "/q.md")
+
+    def test_known_build_rejected_for_non_unfed_check(self):
+        mesh = replay.load_mesh(mesh_file(RING))
+        script = mesh_file('start = "old"\n[[known]]\ncheck = "shown"\nbuild = "old"\nquest = "/q.md"\n')
+        with self.assertRaisesRegex(ValueError, "unfed"):
+            replay.load_script(script, mesh)
 
 
 class HungryTest(unittest.TestCase):
@@ -612,6 +685,30 @@ class EventTest(unittest.TestCase):
         self.assertFalse(replay.Run.baseline(run(True, "new"), "start"))
         # The old build is written no mark, so nothing may hide its routes.
         self.assertTrue(replay.Run.baseline(run(True, "old"), "start"))
+
+    def test_quiet_waits_for_links_back_and_restarts_when_one_drops(self):
+        clock = SimpleNamespace(now=0.0)
+        fake = SimpleNamespace(time=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s))
+
+        def versions():
+            # a-b connects at 1, drops at 2, and is back at 3.
+            up = 1.0 <= clock.now < 2.0 or clock.now >= 3.0
+            return {"a-b": "moq-lite-07" if up else "down"}
+
+        run = SimpleNamespace(
+            script=SimpleNamespace(settle=10.0, quiet=1.0),
+            versions=versions,
+            changed=lambda: 0.0,
+            hungry=lambda now, restored: ([], []),
+        )
+        original = replay.time
+        replay.time = fake
+        try:
+            quiet_at, fed_at, _, _ = replay.Run.settle(run, 0.0, False)
+        finally:
+            replay.time = original
+        self.assertEqual(quiet_at, 3.0)
+        self.assertEqual(fed_at, 0.0)
 
 
 if __name__ == "__main__":

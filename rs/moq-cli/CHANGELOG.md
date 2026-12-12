@@ -9,9 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
 - Bare `--display` (Wayland) and bare `--window` keep the system portal's restore token in `$XDG_STATE_HOME/moq/portal/`, so a source picked in an earlier run reopens without the picker on a compositor that keeps grants.
 - `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
 - `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
+
+### Fixed
+
+- `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.20...moq-cli-v0.22.0) - 2026-12-06
 
 ### Changed
 

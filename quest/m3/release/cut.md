@@ -137,7 +137,7 @@ and adoption follow-ups included) so no quest lands earlier than its latest
 `Required` prerequisite, preserving the rule that no quest requires one in a
 later milestone, with one exception: post-publication install or archive proofs
 whose artifacts already shipped in the completed cut (such as
-`release/assets-release.md` and `release/dart-publish.md` once `0.22.0`
+`release/assets-release.md` once `0.22.0`
 publishes) release into m1 subject to their remaining prerequisites, whereas
 any post-publication proof (and its dependents, such as C publication requiring
 the breaking FFI exporter switch) whose artifact still awaits a future breaking
@@ -253,7 +253,7 @@ From the 2026-10-25 pre-cut run:
   delivery order flipped to newest-first (`Group Order`), which was omitted from its PR title (`!`)
   and would otherwise be missed by automated migration generation (found 2026-11-28, design-gate audit).
 - Before cutting `0.22.0`, verify the `release`-line Go proxy prerequisites from
-  [Go module proxy](/quest/m3/go-module-proxy.md): [moq-dev/moq#9844](https://github.com/moq-dev/moq/pull/9844)
+  [Go module proxy](/quest/0.22.x/go-module-proxy.md): [moq-dev/moq#9844](https://github.com/moq-dev/moq/pull/9844)
   is on `release` (`git show origin/release:sh/go/ffi-origin.sh` succeeds), `go.moq.dev`'s `@v/list`
   explicitly lists `v0.4.28` and any later mirror-only `moq-ffi` tags (so an interrupted upload whose
   `.info` already exists cannot hide a missing `@v/list` entry from a rerun of `backfill`), and
@@ -347,7 +347,7 @@ Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
   ([its own unpublished crate](https://github.com/moq-dev/moq/pull/8947)),
   so `moq-e2ee` is no longer a retired name, and the paragraph above about
   publishing a pointer above 0.0.25 no longer applies: the name is held for
-  [the finished format](/quest/m3/e2ee-format.md). `release` still holds
+  the deleted `e2ee-format.md` (now scheduled for removal in [delete-e2ee](/quest/0.23/delete-e2ee.md)). `release` still holds
   `rs/moq-e2ee` at 0.0.25 and publishes it; once the cut merges `main` into
   `release`, its copy is `publish = false` at 0.0.26. Check that
   release-plz proposes nothing for `moq-e2ee`. Superseded by [moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184), which publishes the finished format: the cut publishes `moq-e2ee` 0.0.27.

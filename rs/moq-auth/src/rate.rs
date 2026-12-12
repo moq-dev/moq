@@ -90,8 +90,8 @@ mod tests {
 	}
 
 	/// A cap survives signing and rebasing, and a key scope bounds paths, never bitrate.
-	#[test]
-	fn caps_survive_signing_but_scopes_refuse_them() {
+	#[kio::test]
+	async fn caps_survive_signing_but_scopes_refuse_them() {
 		let wire = serde_json::json!({
 			"root": "room",
 			"publish": {"path": ["alice"], "rate": 8000},

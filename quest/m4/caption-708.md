@@ -55,7 +55,7 @@ Implementation guidance:
   sequence gap, track switch, or discontinuity, covered by an end-to-end
   import-to-watch test.
 - **Exporter (`moq-mux` and `moq-hls`):** extend
-  [caption export](/quest/m3/transcribe/caption-export.md)'s push container
+  [caption export](/quest/0.23/caption-export.md)'s push container
   SEI insertion (`fmp4/export.rs`, `ts/export.rs`, `flv/export.rs`, and
   `mkv/export.rs`) to reserve every raw `format: "cea708"` track's
   `TextConfig.channel` (`SERVICE1`..`SERVICE63`) upfront, lift `m3`'s blanket
@@ -68,9 +68,8 @@ Implementation guidance:
   with HLS `CLOSED-CAPTIONS` (`SERVICE1`..`SERVICE63`, unique `NAME` falling
   back to channel ID and disambiguating duplicates per RFC 8216 §4.3.4.1, and
   omitting the attribute on uncaptioned variants in mixed playlists per
-  §4.3.4.2) and DASH `urn:scte:dash:cc:cea-708:2015` `Accessibility` elements
-  on `AdaptationSet`s (splitting mixed same-codec ladders by caption
-  availability and linking with `adaptation-set-switching`).
+  §4.3.4.2). DASH MPD `Accessibility` is omitted per
+  [delete-hls-dash](/quest/0.23/delete-hls-dash.md).
 
 Public API: additive `TextFormat::Cea708` (`#[non_exhaustive]` in `rs/hang`).
 Wire: new `"cea708"` value for `TextConfig.format` in
@@ -78,4 +77,4 @@ Wire: new `"cea708"` value for `TextConfig.format` in
 
 ## Required
 
-- [Re-insert captions into exported video](/quest/m3/transcribe/caption-export.md) - push container SEI writer and `moq-hls` passthrough manifest signalling this extends for raw `cea708` service blocks
+- [Re-insert captions into exported video](/quest/0.23/caption-export.md) - push container SEI writer and `moq-hls` passthrough manifest signalling this extends for raw `cea708` service blocks

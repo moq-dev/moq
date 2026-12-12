@@ -100,30 +100,10 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "kuic-fuzz" = rec {
-      packageId = "kuic-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kuic-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "kuic-sock" = rec {
       packageId = "kuic-sock";
       build = internal.buildRustCrateWithFeatures {
         packageId = "kuic-sock";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "kuic-sock-fuzz" = rec {
-      packageId = "kuic-sock-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kuic-sock-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -150,16 +130,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-archive-fuzz" = rec {
-      packageId = "moq-archive-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-archive-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-audio" = rec {
       packageId = "moq-audio";
       build = internal.buildRustCrateWithFeatures {
@@ -174,16 +144,6 @@ rec {
       packageId = "moq-auth";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-auth";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-auth-fuzz" = rec {
-      packageId = "moq-auth-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-auth-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -310,30 +270,10 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-mux-fuzz" = rec {
-      packageId = "moq-mux-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-mux-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-net" = rec {
       packageId = "moq-net";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-net";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-net-fuzz" = rec {
-      packageId = "moq-net-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-net-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -430,30 +370,10 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-transcribe" = rec {
-      packageId = "moq-transcribe";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-transcribe";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-uring" = rec {
       packageId = "moq-uring";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-uring";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-uring-fuzz" = rec {
-      packageId = "moq-uring-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-uring-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -484,16 +404,6 @@ rec {
       packageId = "qmux 0.8.0";
       build = internal.buildRustCrateWithFeatures {
         packageId = "qmux 0.8.0";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "qmux-fuzz" = rec {
-      packageId = "qmux-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "qmux-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -3239,7 +3149,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             target = { target, features }: ((target."windows" or false) || ("cygwin" == target."os" or null));
           }
         ];
@@ -4686,7 +4596,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             optional = true;
             target = { target, features }: (target."windows" or false);
           }
@@ -6272,7 +6182,7 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.62.2";
             target = { target, features }: ("windows" == target."os" or null);
             features = [
               "Win32_Media"
@@ -6292,7 +6202,7 @@ rec {
           }
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.62.2";
             target = { target, features }: ("windows" == target."os" or null);
           }
         ];
@@ -6757,6 +6667,50 @@ rec {
           "rand_core" = [ "dep:rand_core" ];
           "zeroize" = [ "hybrid-array/zeroize" ];
         };
+      };
+      "ctor" = rec {
+        crateName = "ctor";
+        version = "1.0.14";
+        edition = "2021";
+        sha256 = "1x70wiws6i947v3phh8b70hrdn17xyijp2wv863x12b4ygciwsga";
+        authors = [
+          "Matt Mastracci <matthew@mastracci.com>"
+        ];
+        dependencies = [
+          {
+            name = "link-section";
+            packageId = "link-section";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "link-section";
+            packageId = "link-section";
+            usesDefaultFeatures = false;
+            target = { target, features }: ("uefi" == target."os" or null);
+          }
+          {
+            name = "linktime-proc-macro";
+            packageId = "linktime-proc-macro";
+            optional = true;
+            features = [ "ctor" ];
+          }
+        ];
+        features = {
+          "default" = [
+            "std"
+            "proc_macro"
+            "priority"
+          ];
+          "priority" = [ "dep:link-section" ];
+          "proc_macro" = [ "dep:linktime-proc-macro" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "priority"
+          "proc_macro"
+          "std"
+        ];
       };
       "ctr" = rec {
         crateName = "ctr";
@@ -9703,7 +9657,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             target = { target, features }: (target."windows" or false);
           }
         ];
@@ -11174,7 +11128,7 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.62.2";
             optional = true;
             target = { target, features }: (target."windows" or false);
             features = [
@@ -11195,7 +11149,7 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.62.2";
             target = { target, features }: (target."windows" or false);
             features = [
               "Win32_Graphics_Direct3D"
@@ -13458,7 +13412,7 @@ rec {
           }
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.62.2";
             target = { target, features }: ("windows" == target."os" or null);
           }
         ];
@@ -14428,7 +14382,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             optional = true;
             target = { target, features }: (target."windows" or false);
           }
@@ -14573,7 +14527,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             optional = true;
             target = { target, features }: (target."windows" or false);
           }
@@ -14912,7 +14866,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             target = { target, features }: (target."windows" or false);
           }
         ];
@@ -15658,9 +15612,9 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.4.0";
+        version = "0.4.1";
         edition = "2024";
-        sha256 = "1ifp0yw4cl408fvbnhlkby8xxvjmdg8jz9rmkj2dn3hd5y4m93ap";
+        sha256 = "0lx07inks42bf3ya8i94gj9yd5f2m2d51d4sl0crv50ab67nhla7";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15675,9 +15629,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.2.6";
+        version = "0.2.7";
         edition = "2024";
-        sha256 = "13j84zl9z062wkhdv0sq3irbjfk01agdrz0ab73v59nn357q9gyl";
+        sha256 = "0091mvdifpx6dkg8f5psbqwk9p9iwrxw4b88p2mk1wq8yw8nz6mq";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -15698,9 +15652,9 @@ rec {
       };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
-        version = "0.3.0";
+        version = "0.4.0";
         edition = "2021";
-        sha256 = "0x1d5g5876kd23ivwhf57gaz6x7a0mc7hkk64s1305kzaq79ad8q";
+        sha256 = "11bwf12zyyprygagzrns6s2k65kn52m52q6mg2cf6g62zr8wzymx";
         libName = "kodecs_nvenc";
         dependencies = [
           {
@@ -15742,9 +15696,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.2.3";
+        version = "0.3.0";
         edition = "2024";
-        sha256 = "11kan57iagbh929qmvq6wmjd41n4fcyyipxi3hm91k0mpfdbqpzg";
+        sha256 = "06dbra4ry5lnm00w6wy7kcs85dsbxmv4ldvpzhi5r7c4yb07w97q";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15777,9 +15731,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.3.0";
+        version = "0.4.0";
         edition = "2024";
-        sha256 = "0kpg9wj626v2z9lf0lz7rbx3l9m520frf52bibkvdym5i5w86xcv";
+        sha256 = "1y382wp0cp0r9sjn18qrp07w10gnbsw2ww9592ijijvz6h5rn6b3";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15863,9 +15817,9 @@ rec {
       };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
-        version = "0.2.2";
+        version = "0.3.0";
         edition = "2021";
-        sha256 = "1cfxg4g773gzn604wr9yc84n8ysq9m5ikypm6bby2aw1f535a2n8";
+        sha256 = "1mrlkrac047xcqcn9hilmrr34z3bfbjh6dyypff7psbb1z2zkj0a";
         libName = "kodecs_v4l";
         dependencies = [
           {
@@ -15881,9 +15835,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.4.0";
+        version = "0.4.1";
         edition = "2021";
-        sha256 = "0na55f1mlihj5yq23hxx9biwyim4k126nj6fzbf5hj01p37qha2y";
+        sha256 = "0qxr1gd4dqmjwdw66mdc5rh87hybx6ly9kk17bmrcs7jdf8dfvmr";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -16127,6 +16081,12 @@ rec {
             features = [ "alloc" ];
           }
           {
+            name = "tokio";
+            packageId = "tokio";
+            optional = true;
+            features = [ "rt" ];
+          }
+          {
             name = "tracing";
             packageId = "tracing";
             usesDefaultFeatures = false;
@@ -16155,6 +16115,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "manual"
               "runtime"
               "sim"
             ];
@@ -16202,6 +16163,11 @@ rec {
             packageId = "swole";
           }
           {
+            name = "tokio";
+            packageId = "tokio";
+            features = [ "rt" ];
+          }
+          {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
             usesDefaultFeatures = false;
@@ -16221,6 +16187,8 @@ rec {
         features = {
           "fuzz" = [
             "dep:arbitrary"
+            "dep:tokio"
+            "kio/manual"
             "sim"
             "_quiesce"
           ];
@@ -16234,70 +16202,6 @@ rec {
           "lab"
           "sim"
         ];
-      };
-      "kuic-fuzz" = rec {
-        crateName = "kuic-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "connection";
-            path = "fuzz_targets/connection.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "endpoint";
-            path = "fuzz_targets/endpoint.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "frame";
-            path = "fuzz_targets/frame.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mux_wire";
-            path = "fuzz_targets/mux_wire.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "packet";
-            path = "fuzz_targets/packet.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "params";
-            path = "fuzz_targets/params.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "streamid";
-            path = "fuzz_targets/streamid.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "streams";
-            path = "fuzz_targets/streams.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./kuic/fuzz;
-        };
-        dependencies = [
-          {
-            name = "kuic";
-            packageId = "kuic";
-            usesDefaultFeatures = false;
-            features = [ "fuzz" ];
-          }
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-        ];
-
       };
       "kuic-sock" = rec {
         crateName = "kuic-sock";
@@ -16344,7 +16248,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
+            packageId = "windows-sys 0.101.0";
             target = { target, features }: (target."windows" or false);
             features = [
               "Win32_Foundation"
@@ -16399,34 +16303,6 @@ rec {
         features = {
         };
         resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "kuic-sock-fuzz" = rec {
-        crateName = "kuic-sock-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "sock_cmsg";
-            path = "fuzz_targets/sock_cmsg.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./kuic-sock/fuzz;
-        };
-        dependencies = [
-          {
-            name = "kuic-sock";
-            packageId = "kuic-sock";
-            features = [ "fuzz" ];
-          }
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-        ];
-
       };
       "lazy_static" = rec {
         crateName = "lazy_static";
@@ -16526,37 +16402,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "expose-hacl" ];
       };
-      "libfuzzer-sys" = rec {
-        crateName = "libfuzzer-sys";
-        version = "0.4.13";
-        edition = "2018";
-        sha256 = "1li9z5q55wi81zzyifm7a4rw1xvcclsnqsqbkbvrk86bl50jzzd9";
-        libName = "libfuzzer_sys";
-        authors = [
-          "The rust-fuzz Project Developers"
-        ];
-        dependencies = [
-          {
-            name = "arbitrary";
-            packageId = "arbitrary";
-          }
-        ];
-        buildDependencies = [
-          {
-            name = "cc";
-            packageId = "cc";
-            features = [ "parallel" ];
-          }
-        ];
-        features = {
-          "arbitrary-derive" = [ "arbitrary/derive" ];
-          "default" = [ "link_libfuzzer" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "link_libfuzzer"
-        ];
-      };
       "libloading 0.8.9" = rec {
         crateName = "libloading";
         version = "0.8.9";
@@ -16573,7 +16418,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             target = { target, features }: (target."windows" or false);
           }
         ];
@@ -16595,7 +16440,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             target = { target, features }: (target."windows" or false);
           }
         ];
@@ -16969,6 +16814,40 @@ rec {
           "generate" = [ "dep:bindgen" ];
         };
         resolvedDefaultFeatures = [ "default" ];
+      };
+      "link-section" = rec {
+        crateName = "link-section";
+        version = "0.19.4";
+        edition = "2021";
+        sha256 = "0g5xcvjhjs6v5ink84rv7syhw8gkab8p8ykp958j66iwcxbsx6jd";
+        libName = "link_section";
+        authors = [
+          "Matt Mastracci <matthew@mastracci.com>"
+        ];
+        features = {
+          "default" = [
+            "proc_macro"
+            "std"
+          ];
+          "proc_macro" = [ "dep:linktime-proc-macro" ];
+        };
+      };
+      "linktime-proc-macro" = rec {
+        crateName = "linktime-proc-macro";
+        version = "0.2.3";
+        edition = "2021";
+        sha256 = "05ln47rqwf1gpa2hz9bnzmvnj8fj3pxwv0a2c1yd63w63s6c6mvy";
+        procMacro = true;
+        libName = "linktime_proc_macro";
+        authors = [
+          "Matt Mastracci <matthew@mastracci.com>"
+        ];
+        features = {
+        };
+        resolvedDefaultFeatures = [
+          "ctor"
+          "default"
+        ];
       };
       "linux-raw-sys 0.12.1" = rec {
         crateName = "linux-raw-sys";
@@ -17821,34 +17700,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "fuzz" ];
       };
-      "moq-archive-fuzz" = rec {
-        crateName = "moq-archive-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "archive";
-            path = "fuzz_targets/archive.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-archive/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-archive";
-            packageId = "moq-archive";
-            features = [ "fuzz" ];
-          }
-        ];
-
-      };
       "moq-audio" = rec {
         crateName = "moq-audio";
         version = "0.22.0";
@@ -18074,7 +17925,7 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.101.0";
             target = { target, features }: ("windows" == target."os" or null);
             features = [
               "Win32_Foundation"
@@ -18085,7 +17936,7 @@ rec {
           }
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.101.0";
             optional = true;
             target = { target, features }: ("windows" == target."os" or null);
           }
@@ -18232,6 +18083,12 @@ rec {
           {
             name = "base64";
             packageId = "base64 0.23.1";
+          }
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [ "default-hasher" ];
           }
           {
             name = "jsonwebtoken";
@@ -18430,39 +18287,6 @@ rec {
           "serve"
           "test-support"
         ];
-      };
-      "moq-auth-fuzz" = rec {
-        crateName = "moq-auth-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "jwk";
-            path = "fuzz_targets/jwk.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "token";
-            path = "fuzz_targets/token.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-auth/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-auth";
-            packageId = "moq-auth";
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "moq-bench" = rec {
         crateName = "moq-bench";
@@ -18958,6 +18782,10 @@ rec {
           }
         ];
         devDependencies = [
+          {
+            name = "ctor";
+            packageId = "ctor";
+          }
           {
             name = "libc";
             packageId = "libc";
@@ -20163,79 +19991,6 @@ rec {
           "fuzz"
         ];
       };
-      "moq-mux-fuzz" = rec {
-        crateName = "moq-mux-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "annexb";
-            path = "fuzz_targets/annexb.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "catalog";
-            path = "fuzz_targets/catalog.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "cmaf";
-            path = "fuzz_targets/cmaf.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "flv";
-            path = "fuzz_targets/flv.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "fmp4";
-            path = "fuzz_targets/fmp4.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "loc";
-            path = "fuzz_targets/loc.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mkv";
-            path = "fuzz_targets/mkv.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mp4";
-            path = "fuzz_targets/mp4.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mp4_repair";
-            path = "fuzz_targets/mp4_repair.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "ts";
-            path = "fuzz_targets/ts.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-mux/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-mux";
-            packageId = "moq-mux";
-            features = [ "fuzz" ];
-          }
-        ];
-
-      };
       "moq-net" = rec {
         crateName = "moq-net";
         version = "0.22.0";
@@ -20408,74 +20163,6 @@ rec {
           "fuzz"
           "test-support"
         ];
-      };
-      "moq-net-fuzz" = rec {
-        crateName = "moq-net-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "announce";
-            path = "fuzz_targets/announce.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "ietf";
-            path = "fuzz_targets/ietf.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "ingest";
-            path = "fuzz_targets/ingest.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "lite";
-            path = "fuzz_targets/lite.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "path";
-            path = "fuzz_targets/path.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "request";
-            path = "fuzz_targets/request.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "session_ietf";
-            path = "fuzz_targets/session_ietf.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "session_lite";
-            path = "fuzz_targets/session_lite.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "varint";
-            path = "fuzz_targets/varint.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-net/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-net";
-            packageId = "moq-net";
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "moq-net-tests" = rec {
         crateName = "moq-net-tests";
@@ -21950,138 +21637,6 @@ rec {
           "vaapi"
         ];
       };
-      "moq-transcribe" = rec {
-        crateName = "moq-transcribe";
-        version = "0.22.0";
-        edition = "2024";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-transcribe;
-        };
-        libName = "moq_transcribe";
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
-          }
-          {
-            name = "hang";
-            packageId = "hang";
-          }
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [ "runtime" ];
-          }
-          {
-            name = "moq-audio";
-            packageId = "moq-audio";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "moq-crypto";
-            packageId = "moq-crypto";
-            usesDefaultFeatures = false;
-            features = [ "provider" ];
-          }
-          {
-            name = "moq-json";
-            packageId = "moq-json";
-          }
-          {
-            name = "moq-mux";
-            packageId = "moq-mux";
-          }
-          {
-            name = "moq-net";
-            packageId = "moq-net";
-          }
-          {
-            name = "rustls";
-            packageId = "rustls";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "rustls-platform-verifier";
-            packageId = "rustls-platform-verifier";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "rt"
-              "macros"
-              "sync"
-              "time"
-            ];
-          }
-          {
-            name = "tokio-tungstenite";
-            packageId = "tokio-tungstenite";
-            usesDefaultFeatures = false;
-            features = [
-              "connect"
-              "handshake"
-              "__rustls-tls"
-            ];
-          }
-          {
-            name = "tracing";
-            packageId = "tracing";
-          }
-          {
-            name = "url";
-            packageId = "url";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "moq-tokio";
-            packageId = "moq-tokio";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "full"
-              "test-util"
-            ];
-          }
-          {
-            name = "usage-rs";
-            packageId = "usage-rs";
-          }
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-uring" = rec {
         crateName = "moq-uring";
         version = "0.22.0";
@@ -22358,35 +21913,6 @@ rec {
           "quic"
         ];
       };
-      "moq-uring-fuzz" = rec {
-        crateName = "moq-uring-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "uring_cmsg";
-            path = "fuzz_targets/uring_cmsg.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-uring/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-uring";
-            packageId = "moq-uring";
-            usesDefaultFeatures = false;
-            features = [ "fuzz" ];
-          }
-        ];
-
-      };
       "moq-video" = rec {
         crateName = "moq-video";
         version = "0.22.0";
@@ -22425,6 +21951,12 @@ rec {
           {
             name = "block2";
             packageId = "block2 0.6.2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "block2";
+            packageId = "block2 0.6.2";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22449,6 +21981,12 @@ rec {
               "cuda-12020"
               "nvrtc"
             ];
+          }
+          {
+            name = "dispatch2";
+            packageId = "dispatch2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
           }
           {
             name = "dispatch2";
@@ -22549,7 +22087,19 @@ rec {
           {
             name = "objc2";
             packageId = "objc2 0.6.5";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
             target = { target, features }: ("macos" == target."os" or null);
+          }
+          {
+            name = "objc2-av-foundation";
+            packageId = "objc2-av-foundation";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
           }
           {
             name = "objc2-av-foundation";
@@ -22580,6 +22130,12 @@ rec {
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22589,9 +22145,37 @@ rec {
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
           }
           {
+            name = "objc2-replay-kit";
+            packageId = "objc2-replay-kit";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("ios" == target."os" or null);
+            features = [
+              "std"
+              "block2"
+              "objc2-core-foundation"
+              "objc2-core-media"
+              "RPBroadcastExtension"
+              "RPError"
+              "RPScreenRecorder"
+            ];
+          }
+          {
             name = "objc2-screen-capture-kit";
             packageId = "objc2-screen-capture-kit";
             target = { target, features }: ("macos" == target."os" or null);
+          }
+          {
+            name = "objc2-ui-kit";
+            packageId = "objc2-ui-kit 0.3.2";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("ios" == target."os" or null);
+            features = [
+              "std"
+              "UIApplication"
+              "UIResponder"
+            ];
           }
           {
             name = "objc2-video-toolbox";
@@ -22644,7 +22228,7 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.62.2";
             target = { target, features }: ("windows" == target."os" or null);
             features = [
               "Foundation"
@@ -22751,6 +22335,13 @@ rec {
             "dep:kodecs-v4l"
             "dep:x11rb"
             "dep:zune-jpeg"
+            "dep:block2"
+            "dep:dispatch2"
+            "dep:objc2"
+            "dep:objc2-av-foundation"
+            "dep:objc2-foundation"
+            "dep:objc2-replay-kit"
+            "dep:objc2-ui-kit"
           ];
           "default" = [
             "mediacodec"
@@ -22911,11 +22502,6 @@ rec {
           }
         ];
         devDependencies = [
-          {
-            name = "moq-tokio";
-            packageId = "moq-tokio";
-            usesDefaultFeatures = false;
-          }
           {
             name = "rind";
             packageId = "rind";
@@ -33622,6 +33208,113 @@ rec {
           "std"
         ];
       };
+      "objc2-replay-kit" = rec {
+        crateName = "objc2-replay-kit";
+        version = "0.3.2";
+        edition = "2021";
+        sha256 = "0nx2v3drhk7hd3y93xp8jln5bq8d3nxlxa7n5fnbz25l1dnnnj7s";
+        libName = "objc2_replay_kit";
+        dependencies = [
+          {
+            name = "block2";
+            packageId = "block2 0.6.2";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "objc2-core-foundation";
+            packageId = "objc2-core-foundation";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "CFCGTypes"
+              "objc2"
+            ];
+          }
+          {
+            name = "objc2-core-media";
+            packageId = "objc2-core-media";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "CMSampleBuffer"
+              "objc2"
+            ];
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+        ];
+        features = {
+          "RPBroadcast" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "RPBroadcastExtension" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSExtensionContext"
+            "objc2-foundation/NSExtensionRequestHandling"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "RPError" = [ "objc2-foundation/NSString" ];
+          "RPPreviewViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "RPScreenRecorder" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSURL"
+          ];
+          "block2" = [ "dep:block2" ];
+          "default" = [
+            "std"
+            "RPBroadcast"
+            "RPBroadcastConfiguration"
+            "RPBroadcastExtension"
+            "RPError"
+            "RPPreviewViewController"
+            "RPScreenRecorder"
+            "block2"
+            "objc2-app-kit"
+            "objc2-core-foundation"
+            "objc2-core-media"
+          ];
+          "objc2-app-kit" = [ "dep:objc2-app-kit" ];
+          "objc2-core-foundation" = [ "dep:objc2-core-foundation" ];
+          "objc2-core-media" = [ "dep:objc2-core-media" ];
+          "std" = [ "alloc" ];
+        };
+        resolvedDefaultFeatures = [
+          "RPBroadcastExtension"
+          "RPError"
+          "RPScreenRecorder"
+          "alloc"
+          "block2"
+          "objc2-core-foundation"
+          "objc2-core-media"
+          "std"
+        ];
+      };
       "objc2-screen-capture-kit" = rec {
         crateName = "objc2-screen-capture-kit";
         version = "0.3.2";
@@ -33840,7 +33533,7 @@ rec {
           "std"
         ];
       };
-      "objc2-ui-kit" = rec {
+      "objc2-ui-kit 0.2.2" = rec {
         crateName = "objc2-ui-kit";
         version = "0.2.2";
         edition = "2021";
@@ -36228,6 +35921,2125 @@ rec {
           "std"
         ];
       };
+      "objc2-ui-kit 0.3.2" = rec {
+        crateName = "objc2-ui-kit";
+        version = "0.3.2";
+        edition = "2021";
+        sha256 = "08mbgqg8pffclyxpz2lr8r1fv8wn2i4m1k6bk1s5fvy06f766zfq";
+        libName = "objc2_ui_kit";
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+        ];
+        features = {
+          "NSAdaptiveImageGlyph" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSAttributedString" = [
+            "bitflags"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSFileWrapper"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "NSDataAsset" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSDiffableDataSourceSectionSnapshot" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSIndexPath_UIKitAdditions" = [ "objc2-foundation/NSIndexPath" ];
+          "NSItemProvider_UIKitAdditions" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "NSLayoutAnchor" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSLayoutConstraint" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "NSLayoutManager" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "NSParagraphStyle" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCharacterSet"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSShadow" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "NSStringDrawing" = [
+            "bitflags"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextAttachment" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSFileWrapper"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextContainer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "NSTextContentManager" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextElement" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+          ];
+          "NSTextLayoutFragment" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOperation"
+          ];
+          "NSTextLayoutManager" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOperation"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextLineFragment" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextList" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextListElement" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextRange" = [ "objc2-foundation/NSObjCRuntime" ];
+          "NSTextSelection" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextSelectionNavigation" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextStorage" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccelerometer" = [ "objc2-foundation/NSDate" ];
+          "UIAccessibility" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityAdditions" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityConstants" = [
+            "bitflags"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityContainer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSRange"
+          ];
+          "UIAccessibilityCustomAction" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityCustomRotor" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityElement" = [ "objc2-foundation/NSString" ];
+          "UIAccessibilityIdentification" = [ "objc2-foundation/NSString" ];
+          "UIAccessibilityLocationDescriptor" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAction" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIActionSheet" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivity" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityCollaborationModeRestriction" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIActivityIndicatorView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIActivityItemProvider" = [
+            "objc2-foundation/NSOperation"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityItemsConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityItemsConfigurationReading" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityItemsConfigurationReading_ShareSheet" = [ "objc2-foundation/NSString" ];
+          "UIActivityViewController" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAlertController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAlertView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAppearance" = [ "objc2-foundation/NSArray" ];
+          "UIApplication" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UIApplicationShortcutItem" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAttachmentBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIBackgroundConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UIBackgroundExtensionView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIBarAppearance" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIBarButtonItem" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarButtonItemAppearance" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarButtonItemBadge" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarButtonItemGroup" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarItem" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBezierPath" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIBlurEffect" = [ "objc2-foundation/NSObject" ];
+          "UIButton" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIButtonConfiguration" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICalendarSelectionMultiDate" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCalendar"
+          ];
+          "UICalendarSelectionSingleDate" = [ "objc2-foundation/NSCalendar" ];
+          "UICalendarSelectionWeekOfYear" = [ "objc2-foundation/NSCalendar" ];
+          "UICalendarView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCalendar"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDateInterval"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSTimeZone"
+          ];
+          "UICellAccessory" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICellConfigurationState" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UICloudSharingController" = [
+            "bitflags"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionLayoutList" = [
+            "bitflags"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+          ];
+          "UICollectionView" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSIndexSet"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewCell" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewCompositionalLayout" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewFlowLayout" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+          ];
+          "UICollectionViewItemRegistration" = [
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewLayout" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewListCell" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UICollectionViewTransitionLayout" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewUpdateItem" = [ "objc2-foundation/NSIndexPath" ];
+          "UICollisionBehavior" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIColor" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIColorPickerViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIColorWell" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICommand" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIConfigurationState" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UIContentSizeCategory" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentUnavailableButtonProperties" = [ "objc2-foundation/NSObject" ];
+          "UIContentUnavailableConfiguration" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentUnavailableConfigurationState" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentUnavailableImageProperties" = [ "objc2-foundation/NSObject" ];
+          "UIContentUnavailableTextProperties" = [ "objc2-foundation/NSObject" ];
+          "UIContentUnavailableView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIContextMenuConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+          ];
+          "UIContextMenuInteraction" = [ "objc2-foundation/NSObject" ];
+          "UIContextualAction" = [ "objc2-foundation/NSString" ];
+          "UIControl" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIConversationContext" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSPersonNameComponents"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIConversationEntry" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UICornerConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UICornerRadius" = [ "objc2-foundation/NSObject" ];
+          "UIDataDetectors" = [ "bitflags" ];
+          "UIDataSourceTranslating" = [ "objc2-foundation/NSIndexPath" ];
+          "UIDatePicker" = [
+            "objc2-foundation/NSCalendar"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSTimeZone"
+          ];
+          "UIDeferredMenuElement" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIDevice" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUUID"
+          ];
+          "UIDiffableDataSource" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOrderedCollectionDifference"
+            "objc2-foundation/NSString"
+          ];
+          "UIDocument" = [
+            "bitflags"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSFilePresenter"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSUndoManager"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UIDocumentBrowserAction" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentBrowserViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentInteractionController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentMenuViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentPickerExtensionViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentPickerViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentProperties" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIDocumentViewControllerLaunchOptions" = [ "objc2-foundation/NSString" ];
+          "UIDragInteraction" = [ "objc2-foundation/NSArray" ];
+          "UIDragItem" = [ "objc2-foundation/NSItemProvider" ];
+          "UIDragPreview" = [ "objc2-foundation/NSObject" ];
+          "UIDragPreviewParameters" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSValue"
+          ];
+          "UIDragSession" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UIDropInteraction" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+          ];
+          "UIDynamicAnimator" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSString"
+          ];
+          "UIDynamicBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIDynamicItemBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIEditMenuInteraction" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIEvent" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSSet"
+          ];
+          "UIEventAttribution" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIEventAttributionView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIFieldBehavior" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+          ];
+          "UIFindInteraction" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UIFindSession" = [ "objc2-foundation/NSString" ];
+          "UIFocus" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIFocusAnimationCoordinator" = [ "objc2-foundation/NSDate" ];
+          "UIFocusEffect" = [ "objc2-foundation/NSObject" ];
+          "UIFocusGuide" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIFocusMovementHint" = [ "objc2-foundation/NSObject" ];
+          "UIFocusSystem_UIKitAdditions" = [
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIFont" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIFontDescriptor" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIFontMetrics" = [ "objc2-foundation/NSString" ];
+          "UIFontPickerViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIFontPickerViewControllerConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSPredicate"
+            "objc2-foundation/NSString"
+          ];
+          "UIGeometry" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UIGestureRecognizer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UIGestureRecognizerSubclass" = [ "objc2-foundation/NSSet" ];
+          "UIGlassEffect" = [ "objc2-foundation/NSObject" ];
+          "UIGraphics" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIGraphicsImageRenderer" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+          ];
+          "UIGraphicsPDFRenderer" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIGraphicsRenderer" = [ "objc2-foundation/NSObject" ];
+          "UIGraphicsRendererSubclass" = [ "objc2-foundation/NSError" ];
+          "UIGravityBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIGuidedAccess" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+          ];
+          "UIHoverEffect" = [ "objc2-foundation/NSObject" ];
+          "UIHoverEffectLayer" = [ "objc2-foundation/NSObject" ];
+          "UIHoverGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIHoverStyle" = [ "objc2-foundation/NSObject" ];
+          "UIImage" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIImageAsset" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIImageConfiguration" = [
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+          ];
+          "UIImagePickerController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UIImageReader" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSURL"
+          ];
+          "UIImageSymbolConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIImageView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIIndirectScribbleInteraction" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIInputView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIInputViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUUID"
+          ];
+          "UIInteraction" = [ "objc2-foundation/NSArray" ];
+          "UIKey" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIKeyCommand" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIKeyboardLayoutGuide" = [ "objc2-foundation/NSObject" ];
+          "UILabel" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UILargeContentViewer" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UILayoutGuide" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UILexicon" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIListContentConfiguration" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIListContentImageProperties" = [ "objc2-foundation/NSObject" ];
+          "UIListContentTextProperties" = [ "objc2-foundation/NSObject" ];
+          "UIListSeparatorConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UILocalNotification" = [
+            "objc2-foundation/NSCalendar"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSTimeZone"
+          ];
+          "UILocalizedIndexedCollation" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UILongPressGestureRecognizer" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+          ];
+          "UIMailConversationContext" = [
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIMailConversationEntry" = [
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIMainMenuSystem" = [ "objc2-foundation/NSObject" ];
+          "UIManagedDocument" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSFilePresenter"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIMenu" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuBuilder" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuDisplayPreferences" = [ "objc2-foundation/NSObject" ];
+          "UIMenuElement" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuLeaf" = [ "objc2-foundation/NSString" ];
+          "UIMotionEffect" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationBar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationBarAppearance" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationItem" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UINib" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "UINibLoading" = [ "objc2-foundation/NSString" ];
+          "UIOpenURLContext" = [ "objc2-foundation/NSURL" ];
+          "UIOrientation" = [ "bitflags" ];
+          "UIPageControl" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPageControlProgress" = [ "objc2-foundation/NSDate" ];
+          "UIPageViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPanGestureRecognizer" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+          ];
+          "UIPasteConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPasteConfigurationSupporting" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+          ];
+          "UIPasteControl" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPasteboard" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSIndexSet"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPencilInteraction" = [ "objc2-foundation/NSDate" ];
+          "UIPickerView" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPinchGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIPointerAccessory" = [ "objc2-foundation/NSObject" ];
+          "UIPointerLockState" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIPointerRegion" = [ "objc2-foundation/NSObject" ];
+          "UIPointerStyle" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPopoverBackgroundView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPopoverController" = [ "objc2-foundation/NSArray" ];
+          "UIPopoverPresentationController" = [ "objc2-foundation/NSArray" ];
+          "UIPopoverSupport" = [ "bitflags" ];
+          "UIPress" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+          ];
+          "UIPressesEvent" = [ "objc2-foundation/NSSet" ];
+          "UIPreviewParameters" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSValue"
+          ];
+          "UIPrintError" = [
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+          ];
+          "UIPrintFormatter" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPrintInfo" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPrintInteractionController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPrintPageRenderer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSRange"
+          ];
+          "UIPrintPaper" = [ "objc2-foundation/NSArray" ];
+          "UIPrintServiceExtension" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPrinter" = [
+            "bitflags"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPrinterPickerController" = [ "objc2-foundation/NSError" ];
+          "UIProgressView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+          ];
+          "UIPushBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIReferenceLibraryViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIRefreshControl" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIRegion" = [ "objc2-foundation/NSObject" ];
+          "UIResponder" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUndoManager"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UIRotationGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIScene" = [
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneActivationConditions" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSPredicate"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneConfiguration" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISceneDefinitions" = [
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+          ];
+          "UISceneDestructionCondition" = [ "objc2-foundation/NSObject" ];
+          "UISceneOptions" = [
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneSession" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+            "UISceneConfiguration"
+          ];
+          "UISceneSessionActivationRequest" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneSystemProtectionManager" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIScreen" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIScreenEdgePanGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIScreenshotService" = [ "objc2-foundation/NSData" ];
+          "UIScrollView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+          ];
+          "UISearchBar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UISearchContainerViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISearchController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISearchDisplayController" = [ "objc2-foundation/NSString" ];
+          "UISearchSuggestion" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UISearchTab" = [ "objc2-foundation/NSString" ];
+          "UISearchTextField" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISegmentedControl" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIShadowProperties" = [ "objc2-foundation/NSObject" ];
+          "UIShape" = [ "objc2-foundation/NSObject" ];
+          "UISheetPresentationController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UISlider" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UISliderTrackConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISmartReplySuggestion" = [ "objc2-foundation/NSString" ];
+          "UISplitViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIStackView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIStandardTextCursorView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIStateRestoration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSString"
+          ];
+          "UIStepper" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIStoryboard" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSString"
+          ];
+          "UIStoryboardPopoverSegue" = [ "objc2-foundation/NSString" ];
+          "UIStoryboardSegue" = [ "objc2-foundation/NSString" ];
+          "UIStringDrawing" = [ "objc2-foundation/NSString" ];
+          "UISwipeActionsConfiguration" = [ "objc2-foundation/NSArray" ];
+          "UISwipeGestureRecognizer" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+          ];
+          "UISwitch" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISymbolContentTransition" = [ "objc2-foundation/NSObject" ];
+          "UITab" = [ "objc2-foundation/NSString" ];
+          "UITabBar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UITabBarAppearance" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITabBarController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UITabBarControllerSidebar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+          ];
+          "UITabBarItem" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITabGroup" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UITabSidebarItem" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UITableView" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSIndexSet"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UITableViewCell" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITableViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITableViewHeaderFooterView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITapGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UITargetedDragPreview" = [ "objc2-foundation/NSObject" ];
+          "UITargetedPreview" = [ "objc2-foundation/NSObject" ];
+          "UITextChecker" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UITextDragPreviewRenderer" = [ "objc2-foundation/NSRange" ];
+          "UITextDragURLPreviews" = [
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UITextDragging" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+          ];
+          "UITextDropProposal" = [ "objc2-foundation/NSObject" ];
+          "UITextDropping" = [ "objc2-foundation/NSProgress" ];
+          "UITextField" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UITextFormattingCoordinator" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewControllerChangeValue" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UITextFormattingViewControllerComponent" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewControllerConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UITextFormattingViewControllerFormattingDescriptor" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewControllerFormattingStyle" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextInput" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UITextInputTraits" = [
+            "bitflags"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextInteraction" = [ "objc2-foundation/NSArray" ];
+          "UITextItem" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UITextPasteDelegate" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "UITextSearching" = [
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOrderedSet"
+            "objc2-foundation/NSString"
+          ];
+          "UITextSelectionDisplayInteraction" = [ "objc2-foundation/NSArray" ];
+          "UITextSelectionHighlightView" = [ "objc2-foundation/NSArray" ];
+          "UITextView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSValue"
+          ];
+          "UITimingCurveProvider" = [ "objc2-foundation/NSObject" ];
+          "UITimingParameters" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIToolTipInteraction" = [ "objc2-foundation/NSString" ];
+          "UIToolbar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIToolbarAppearance" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UITouch" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSValue"
+          ];
+          "UITrackingLayoutGuide" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UITrait" = [ "objc2-foundation/NSString" ];
+          "UITraitCollection" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIUpdateInfo" = [ "objc2-foundation/NSDate" ];
+          "UIUserActivity" = [ "objc2-foundation/NSUserActivity" ];
+          "UIUserNotificationSettings" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIVibrancyEffect" = [ "objc2-foundation/NSObject" ];
+          "UIVideoEditorController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIView" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewAnimating" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIViewConfigurationState" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSExtensionContext"
+            "objc2-foundation/NSExtensionRequestHandling"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewControllerTransitionCoordinator" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewControllerTransitioning" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewPropertyAnimator" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIVisualEffect" = [ "objc2-foundation/NSObject" ];
+          "UIVisualEffectView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIWebView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSURLRequest"
+          ];
+          "UIWindow" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIWindowScene" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+            "UISceneSizeRestrictions"
+          ];
+          "UIWindowSceneActivationAction" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIWindowSceneActivationConfiguration" = [ "objc2-foundation/NSUserActivity" ];
+          "UIWindowSceneActivationInteraction" = [ "objc2-foundation/NSError" ];
+          "UIWindowSceneGeometry" = [ "objc2-foundation/NSObject" ];
+          "UIWindowScenePlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowSceneProminentPlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowScenePushPlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowSceneReplacePlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowSceneStandardPlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWritingToolsCoordinator" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUUID"
+            "objc2-foundation/NSValue"
+          ];
+          "UIWritingToolsCoordinatorContext" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSUUID"
+          ];
+          "UIZoomTransitionOptions" = [ "objc2-foundation/NSObject" ];
+          "bitflags" = [ "dep:bitflags" ];
+          "block2" = [ "dep:block2" ];
+          "default" = [
+            "std"
+            "DocumentManager"
+            "NSAdaptiveImageGlyph"
+            "NSAttributedString"
+            "NSDataAsset"
+            "NSDiffableDataSourceSectionSnapshot"
+            "NSFileProviderExtension"
+            "NSIndexPath_UIKitAdditions"
+            "NSItemProvider_UIKitAdditions"
+            "NSLayoutAnchor"
+            "NSLayoutConstraint"
+            "NSLayoutManager"
+            "NSParagraphStyle"
+            "NSShadow"
+            "NSStringDrawing"
+            "NSText"
+            "NSTextAttachment"
+            "NSTextContainer"
+            "NSTextContentManager"
+            "NSTextElement"
+            "NSTextLayoutFragment"
+            "NSTextLayoutManager"
+            "NSTextLineFragment"
+            "NSTextList"
+            "NSTextListElement"
+            "NSTextRange"
+            "NSTextSelection"
+            "NSTextSelectionNavigation"
+            "NSTextStorage"
+            "NSTextViewportLayoutController"
+            "NSToolbar_UIKitAdditions"
+            "NSTouchBar_UIKitAdditions"
+            "NSUserActivity_NSItemProvider"
+            "PrintKitUI"
+            "ShareSheet"
+            "UIAccelerometer"
+            "UIAccessibility"
+            "UIAccessibilityAdditions"
+            "UIAccessibilityConstants"
+            "UIAccessibilityContainer"
+            "UIAccessibilityContentSizeCategoryImageAdjusting"
+            "UIAccessibilityCustomAction"
+            "UIAccessibilityCustomRotor"
+            "UIAccessibilityElement"
+            "UIAccessibilityIdentification"
+            "UIAccessibilityLocationDescriptor"
+            "UIAccessibilityZoom"
+            "UIAction"
+            "UIActionSheet"
+            "UIActivity"
+            "UIActivityCollaborationModeRestriction"
+            "UIActivityIndicatorView"
+            "UIActivityItemProvider"
+            "UIActivityItemsConfiguration"
+            "UIActivityItemsConfigurationReading"
+            "UIActivityItemsConfigurationReading_ShareSheet"
+            "UIActivityViewController"
+            "UIAlert"
+            "UIAlertController"
+            "UIAlertView"
+            "UIAppearance"
+            "UIApplication"
+            "UIApplicationShortcutItem"
+            "UIAttachmentBehavior"
+            "UIBackgroundConfiguration"
+            "UIBackgroundExtensionView"
+            "UIBandSelectionInteraction"
+            "UIBarAppearance"
+            "UIBarButtonItem"
+            "UIBarButtonItemAppearance"
+            "UIBarButtonItemBadge"
+            "UIBarButtonItemGroup"
+            "UIBarCommon"
+            "UIBarItem"
+            "UIBehavioralStyle"
+            "UIBezierPath"
+            "UIBlurEffect"
+            "UIButton"
+            "UIButtonConfiguration"
+            "UICalendarSelection"
+            "UICalendarSelectionMultiDate"
+            "UICalendarSelectionSingleDate"
+            "UICalendarSelectionWeekOfYear"
+            "UICalendarView"
+            "UICalendarViewDecoration"
+            "UICanvasFeedbackGenerator"
+            "UICellAccessory"
+            "UICellConfigurationState"
+            "UICloudSharingController"
+            "UICollectionLayoutList"
+            "UICollectionView"
+            "UICollectionViewCell"
+            "UICollectionViewCompositionalLayout"
+            "UICollectionViewController"
+            "UICollectionViewFlowLayout"
+            "UICollectionViewItemRegistration"
+            "UICollectionViewLayout"
+            "UICollectionViewListCell"
+            "UICollectionViewTransitionLayout"
+            "UICollectionViewUpdateItem"
+            "UICollisionBehavior"
+            "UIColor"
+            "UIColorPickerViewController"
+            "UIColorWell"
+            "UICommand"
+            "UIConfigurationColorTransformer"
+            "UIConfigurationState"
+            "UIContentConfiguration"
+            "UIContentSizeCategory"
+            "UIContentSizeCategoryAdjusting"
+            "UIContentUnavailableButtonProperties"
+            "UIContentUnavailableConfiguration"
+            "UIContentUnavailableConfigurationState"
+            "UIContentUnavailableImageProperties"
+            "UIContentUnavailableTextProperties"
+            "UIContentUnavailableView"
+            "UIContextMenuConfiguration"
+            "UIContextMenuInteraction"
+            "UIContextMenuSystem"
+            "UIContextualAction"
+            "UIControl"
+            "UIConversationContext"
+            "UIConversationEntry"
+            "UICornerConfiguration"
+            "UICornerRadius"
+            "UIDataDetectors"
+            "UIDataSourceTranslating"
+            "UIDatePicker"
+            "UIDeferredMenuElement"
+            "UIDevice"
+            "UIDiffableDataSource"
+            "UIDocument"
+            "UIDocumentBrowserAction"
+            "UIDocumentBrowserViewController"
+            "UIDocumentInteractionController"
+            "UIDocumentMenuViewController"
+            "UIDocumentPickerExtensionViewController"
+            "UIDocumentPickerViewController"
+            "UIDocumentProperties"
+            "UIDocumentViewController"
+            "UIDocumentViewControllerLaunchOptions"
+            "UIDragInteraction"
+            "UIDragItem"
+            "UIDragPreview"
+            "UIDragPreviewParameters"
+            "UIDragSession"
+            "UIDropInteraction"
+            "UIDynamicAnimator"
+            "UIDynamicBehavior"
+            "UIDynamicItemBehavior"
+            "UIEditMenuInteraction"
+            "UIEvent"
+            "UIEventAttribution"
+            "UIEventAttributionView"
+            "UIFeedbackGenerator"
+            "UIFieldBehavior"
+            "UIFindInteraction"
+            "UIFindSession"
+            "UIFocus"
+            "UIFocusAnimationCoordinator"
+            "UIFocusDebugger"
+            "UIFocusDefines"
+            "UIFocusEffect"
+            "UIFocusGuide"
+            "UIFocusMovementHint"
+            "UIFocusSystem"
+            "UIFocusSystem_UIKitAdditions"
+            "UIFocusUpdateContext_UIKitAdditions"
+            "UIFont"
+            "UIFontDescriptor"
+            "UIFontMetrics"
+            "UIFontPickerViewController"
+            "UIFontPickerViewControllerConfiguration"
+            "UIFoundation"
+            "UIGeometry"
+            "UIGestureRecognizer"
+            "UIGestureRecognizerSubclass"
+            "UIGlassEffect"
+            "UIGraphics"
+            "UIGraphicsImageRenderer"
+            "UIGraphicsPDFRenderer"
+            "UIGraphicsRenderer"
+            "UIGraphicsRendererSubclass"
+            "UIGravityBehavior"
+            "UIGuidedAccess"
+            "UIGuidedAccessRestrictions"
+            "UIHoverEffect"
+            "UIHoverEffectLayer"
+            "UIHoverGestureRecognizer"
+            "UIHoverStyle"
+            "UIImage"
+            "UIImageAsset"
+            "UIImageConfiguration"
+            "UIImagePickerController"
+            "UIImageReader"
+            "UIImageSymbolConfiguration"
+            "UIImageView"
+            "UIImpactFeedbackGenerator"
+            "UIIndirectScribbleInteraction"
+            "UIInputSuggestion"
+            "UIInputView"
+            "UIInputViewController"
+            "UIInteraction"
+            "UIInterface"
+            "UIKey"
+            "UIKeyCommand"
+            "UIKeyConstants"
+            "UIKeyboardLayoutGuide"
+            "UIKitCore"
+            "UIKitDefines"
+            "UILabel"
+            "UILargeContentViewer"
+            "UILayoutGuide"
+            "UILetterformAwareAdjusting"
+            "UILexicon"
+            "UIListContentConfiguration"
+            "UIListContentImageProperties"
+            "UIListContentTextProperties"
+            "UIListSeparatorConfiguration"
+            "UILocalNotification"
+            "UILocalizedIndexedCollation"
+            "UILongPressGestureRecognizer"
+            "UIMailConversationContext"
+            "UIMailConversationEntry"
+            "UIMainMenuSystem"
+            "UIManagedDocument"
+            "UIMenu"
+            "UIMenuBuilder"
+            "UIMenuController"
+            "UIMenuDisplayPreferences"
+            "UIMenuElement"
+            "UIMenuLeaf"
+            "UIMenuSystem"
+            "UIMessageConversationContext"
+            "UIMessageConversationEntry"
+            "UIMotionEffect"
+            "UINavigationBar"
+            "UINavigationBarAppearance"
+            "UINavigationController"
+            "UINavigationItem"
+            "UINib"
+            "UINibDeclarations"
+            "UINibLoading"
+            "UINotificationFeedbackGenerator"
+            "UIOpenURLContext"
+            "UIOrientation"
+            "UIPageControl"
+            "UIPageControlProgress"
+            "UIPageViewController"
+            "UIPanGestureRecognizer"
+            "UIPasteConfiguration"
+            "UIPasteConfigurationSupporting"
+            "UIPasteControl"
+            "UIPasteboard"
+            "UIPencilInteraction"
+            "UIPickerView"
+            "UIPinchGestureRecognizer"
+            "UIPointerAccessory"
+            "UIPointerInteraction"
+            "UIPointerLockState"
+            "UIPointerRegion"
+            "UIPointerStyle"
+            "UIPopoverBackgroundView"
+            "UIPopoverController"
+            "UIPopoverPresentationController"
+            "UIPopoverPresentationControllerSourceItem"
+            "UIPopoverSupport"
+            "UIPresentationController"
+            "UIPress"
+            "UIPressesEvent"
+            "UIPreviewInteraction"
+            "UIPreviewParameters"
+            "UIPrintError"
+            "UIPrintFormatter"
+            "UIPrintInfo"
+            "UIPrintInteractionController"
+            "UIPrintPageRenderer"
+            "UIPrintPaper"
+            "UIPrintServiceExtension"
+            "UIPrinter"
+            "UIPrinterPickerController"
+            "UIProgressView"
+            "UIPushBehavior"
+            "UIReferenceLibraryViewController"
+            "UIRefreshControl"
+            "UIRegion"
+            "UIResponder"
+            "UIResponder_UIActivityItemsConfiguration"
+            "UIRotationGestureRecognizer"
+            "UIScene"
+            "UISceneActivationConditions"
+            "UISceneConfiguration"
+            "UISceneDefinitions"
+            "UISceneDestructionCondition"
+            "UISceneEnhancedStateRestoration"
+            "UISceneOptions"
+            "UISceneSession"
+            "UISceneSessionActivationRequest"
+            "UISceneSizeRestrictions"
+            "UISceneSystemProtectionManager"
+            "UISceneWindowingBehaviors"
+            "UISceneWindowingControlStyle"
+            "UIScene_AVAudioSession"
+            "UIScreen"
+            "UIScreenEdgePanGestureRecognizer"
+            "UIScreenMode"
+            "UIScreenshotService"
+            "UIScribbleInteraction"
+            "UIScrollEdgeElementContainerInteraction"
+            "UIScrollView"
+            "UISearchBar"
+            "UISearchContainerViewController"
+            "UISearchController"
+            "UISearchDisplayController"
+            "UISearchSuggestion"
+            "UISearchTab"
+            "UISearchTextField"
+            "UISegmentedControl"
+            "UISelectionFeedbackGenerator"
+            "UIShadowProperties"
+            "UIShape"
+            "UISheetPresentationController"
+            "UISlider"
+            "UISliderTrackConfiguration"
+            "UISmartReplySuggestion"
+            "UISnapBehavior"
+            "UISplitViewController"
+            "UISplitViewControllerLayoutEnvironment"
+            "UISpringLoadedInteraction"
+            "UISpringLoadedInteractionSupporting"
+            "UIStackView"
+            "UIStandardTextCursorView"
+            "UIStateRestoration"
+            "UIStatusBarManager"
+            "UIStepper"
+            "UIStoryboard"
+            "UIStoryboardPopoverSegue"
+            "UIStoryboardSegue"
+            "UIStringDrawing"
+            "UISwipeActionsConfiguration"
+            "UISwipeGestureRecognizer"
+            "UISwitch"
+            "UISymbolContentTransition"
+            "UISymbolEffectCompletion"
+            "UITab"
+            "UITabAccessory"
+            "UITabBar"
+            "UITabBarAppearance"
+            "UITabBarController"
+            "UITabBarControllerSidebar"
+            "UITabBarItem"
+            "UITabGroup"
+            "UITabSidebarItem"
+            "UITableView"
+            "UITableViewCell"
+            "UITableViewController"
+            "UITableViewHeaderFooterView"
+            "UITapGestureRecognizer"
+            "UITargetedDragPreview"
+            "UITargetedPreview"
+            "UITextChecker"
+            "UITextCursorDropPositionAnimator"
+            "UITextCursorView"
+            "UITextDragPreviewRenderer"
+            "UITextDragURLPreviews"
+            "UITextDragging"
+            "UITextDropProposal"
+            "UITextDropping"
+            "UITextField"
+            "UITextFormattingCoordinator"
+            "UITextFormattingViewController"
+            "UITextFormattingViewControllerChangeValue"
+            "UITextFormattingViewControllerComponent"
+            "UITextFormattingViewControllerConfiguration"
+            "UITextFormattingViewControllerFormattingDescriptor"
+            "UITextFormattingViewControllerFormattingStyle"
+            "UITextInput"
+            "UITextInputContext"
+            "UITextInputTraits"
+            "UITextInteraction"
+            "UITextItem"
+            "UITextItemInteraction"
+            "UITextLoupeSession"
+            "UITextPasteConfigurationSupporting"
+            "UITextPasteDelegate"
+            "UITextSearching"
+            "UITextSelectionDisplayInteraction"
+            "UITextSelectionHandleView"
+            "UITextSelectionHighlightView"
+            "UITextView"
+            "UITimingCurveProvider"
+            "UITimingParameters"
+            "UIToolTipInteraction"
+            "UIToolbar"
+            "UIToolbarAppearance"
+            "UITouch"
+            "UITrackingLayoutGuide"
+            "UITrait"
+            "UITraitCollection"
+            "UITraitListEnvironment"
+            "UIUpdateActionPhase"
+            "UIUpdateInfo"
+            "UIUpdateLink"
+            "UIUserActivity"
+            "UIUserNotificationSettings"
+            "UIVibrancyEffect"
+            "UIVideoEditorController"
+            "UIView"
+            "UIViewAnimating"
+            "UIViewConfigurationState"
+            "UIViewController"
+            "UIViewControllerTransition"
+            "UIViewControllerTransitionCoordinator"
+            "UIViewControllerTransitioning"
+            "UIViewLayoutRegion"
+            "UIViewPropertyAnimator"
+            "UIVisualEffect"
+            "UIVisualEffectView"
+            "UIWebView"
+            "UIWindow"
+            "UIWindowScene"
+            "UIWindowSceneActivationAction"
+            "UIWindowSceneActivationConfiguration"
+            "UIWindowSceneActivationInteraction"
+            "UIWindowSceneActivationRequestOptions"
+            "UIWindowSceneDragInteraction"
+            "UIWindowSceneGeometry"
+            "UIWindowSceneGeometryPreferences"
+            "UIWindowSceneGeometryPreferencesIOS"
+            "UIWindowSceneGeometryPreferencesMac"
+            "UIWindowSceneGeometryPreferencesVision"
+            "UIWindowScenePlacement"
+            "UIWindowSceneProminentPlacement"
+            "UIWindowScenePushPlacement"
+            "UIWindowSceneReplacePlacement"
+            "UIWindowSceneStandardPlacement"
+            "UIWritingToolsCoordinator"
+            "UIWritingToolsCoordinatorAnimationParameters"
+            "UIWritingToolsCoordinatorContext"
+            "UIZoomTransitionOptions"
+            "UNNotificationResponse_UIKitAdditions"
+            "bitflags"
+            "block2"
+            "objc2-cloud-kit"
+            "objc2-core-data"
+            "objc2-core-foundation"
+            "objc2-core-graphics"
+            "objc2-core-image"
+            "objc2-core-location"
+            "objc2-core-text"
+            "objc2-quartz-core"
+            "objc2-user-notifications"
+          ];
+          "objc2-cloud-kit" = [ "dep:objc2-cloud-kit" ];
+          "objc2-core-data" = [ "dep:objc2-core-data" ];
+          "objc2-core-foundation" = [ "dep:objc2-core-foundation" ];
+          "objc2-core-graphics" = [ "dep:objc2-core-graphics" ];
+          "objc2-core-image" = [ "dep:objc2-core-image" ];
+          "objc2-core-location" = [ "dep:objc2-core-location" ];
+          "objc2-core-text" = [ "dep:objc2-core-text" ];
+          "objc2-quartz-core" = [ "dep:objc2-quartz-core" ];
+          "objc2-symbols" = [ "dep:objc2-symbols" ];
+          "objc2-uniform-type-identifiers" = [ "dep:objc2-uniform-type-identifiers" ];
+          "objc2-user-notifications" = [ "dep:objc2-user-notifications" ];
+          "std" = [ "alloc" ];
+        };
+        resolvedDefaultFeatures = [
+          "UIApplication"
+          "UIResponder"
+          "alloc"
+          "bitflags"
+          "std"
+        ];
+      };
       "objc2-uniform-type-identifiers 0.2.2" = rec {
         crateName = "objc2-uniform-type-identifiers";
         version = "0.2.2";
@@ -37633,7 +39445,7 @@ rec {
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             target = { target, features }: (target."windows" or false);
           }
         ];
@@ -39308,35 +41120,6 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "qmux-fuzz" = rec {
-        crateName = "qmux-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "qmux";
-            path = "fuzz_targets/qmux.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./qmux/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "qmux";
-            packageId = "qmux 0.8.0";
-            usesDefaultFeatures = false;
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "quick-xml 0.41.0" = rec {
         crateName = "quick-xml";
@@ -43163,9 +44946,9 @@ rec {
       };
       "rustls" = rec {
         crateName = "rustls";
-        version = "0.23.46";
+        version = "0.23.48";
         edition = "2021";
-        sha256 = "1pwg7i8drr70374amj96952cils9mpwyijd5rx1mqdp9q3c3pqa8";
+        sha256 = "1y63jmf7rrgd8g0hba4k08f64hr33rsrqh23cw2bpi5s2f7xxj46";
         dependencies = [
           {
             name = "once_cell";
@@ -47417,7 +49200,7 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.62.2";
             optional = true;
             target = { target, features }: (target."windows" or false);
           }
@@ -47425,7 +49208,7 @@ rec {
         devDependencies = [
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.62.2";
             target = { target, features }: (target."windows" or false);
             features = [ "Win32_System_Diagnostics_ProcessSnapshotting" ];
           }
@@ -51099,9 +52882,9 @@ rec {
       };
       "usage-argv" = rec {
         crateName = "usage-argv";
-        version = "7.4.1";
+        version = "7.5.0";
         edition = "2024";
-        sha256 = "1i90idccxh8l3p2sf09kq46r4rs9lmy5ypbp5vjmwm94zh3wv006";
+        sha256 = "0xz2vdglnf3rz78lgwv8rs96pvbl5kx0yxwp9fym7xk68za8iwgh";
         libName = "usage_argv";
         authors = [
           "Jeff Dickey @jdx"
@@ -51120,9 +52903,9 @@ rec {
       };
       "usage-config" = rec {
         crateName = "usage-config";
-        version = "7.4.1";
+        version = "7.5.0";
         edition = "2024";
-        sha256 = "1nwb2rci7va8bynb0mm5n3lixffrq9yl4jim4zdflmlqplgqcxwq";
+        sha256 = "06jrxbq0bf7a316zxvpfchii3cnpljsn997qsmp10ny5crlb0s5j";
         libName = "usage_config";
         authors = [
           "Jeff Dickey @jdx"
@@ -51136,9 +52919,9 @@ rec {
       };
       "usage-derive" = rec {
         crateName = "usage-derive";
-        version = "7.4.1";
+        version = "7.5.0";
         edition = "2024";
-        sha256 = "0wp4bza4zv7zf3s1x26cc6dsdcgzhd30adz9z4ghsvwkila9r7c7";
+        sha256 = "068kndbw47ckkjl99r0375ssic5cnzlhqm96mfvvr66nk5lvv6ni";
         procMacro = true;
         libName = "usage_derive";
         authors = [
@@ -51163,9 +52946,9 @@ rec {
       };
       "usage-rs" = rec {
         crateName = "usage-rs";
-        version = "7.4.1";
+        version = "7.5.0";
         edition = "2024";
-        sha256 = "1hxqh9125phx2x5clifqc1ygkmhskbq8w776c8a51sa5d4xlq72s";
+        sha256 = "124q99ppjcyp1n2bxg9ilh5nj8zy3d9j9h2xy5pkv4iwfapxr0q5";
         libName = "usage_rs";
         authors = [
           "Jeff Dickey @jdx"
@@ -51242,9 +53025,9 @@ rec {
       };
       "usage-test" = rec {
         crateName = "usage-test";
-        version = "7.4.1";
+        version = "7.5.0";
         edition = "2024";
-        sha256 = "0giyllxcypq6cfighap4ksrbqji8fqz6d5dm57wwka5lf8x8yzk6";
+        sha256 = "1pva09xlj1gwlnaarxd6bvg0b5z9czn91s5bsy2jkjqjavg4fxb9";
         libName = "usage_test";
         authors = [
           "Jeff Dickey @jdx"
@@ -55204,21 +56987,21 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.62.2";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: (target."windows" or false);
           }
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.62.2";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: (target."windows" or false);
           }
           {
             name = "windows-result";
-            packageId = "windows-result";
+            packageId = "windows-result 0.4.1";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: (target."windows" or false);
@@ -55605,7 +57388,751 @@ rec {
         ];
 
       };
-      "windows" = rec {
+      "windows 0.101.0" = rec {
+        crateName = "windows";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "0lnpzxddr83mi1rxydlz9zwqqdjcz33fjrv0wlckcqjz3nzgx1ps";
+        dependencies = [
+          {
+            name = "windows-collections";
+            packageId = "windows-collections 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-future";
+            packageId = "windows-future 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-numerics";
+            packageId = "windows-numerics 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-reference";
+            packageId = "windows-reference";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-time";
+            packageId = "windows-time";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "AI" = [ "Foundation" ];
+          "AI_Actions" = [ "AI" ];
+          "AI_Actions_Hosting" = [ "AI_Actions" ];
+          "AI_Actions_Provider" = [ "AI_Actions" ];
+          "AI_Agents" = [ "AI" ];
+          "AI_Agents_Mcp" = [ "AI_Agents" ];
+          "AI_MachineLearning" = [ "AI" ];
+          "ApplicationModel" = [ "Foundation" ];
+          "ApplicationModel_Activation" = [ "ApplicationModel" ];
+          "ApplicationModel_AppExtensions" = [ "ApplicationModel" ];
+          "ApplicationModel_AppService" = [ "ApplicationModel" ];
+          "ApplicationModel_Appointments" = [ "ApplicationModel" ];
+          "ApplicationModel_Appointments_AppointmentsProvider" = [ "ApplicationModel_Appointments" ];
+          "ApplicationModel_Appointments_DataProvider" = [ "ApplicationModel_Appointments" ];
+          "ApplicationModel_Background" = [ "ApplicationModel" ];
+          "ApplicationModel_Calls" = [ "ApplicationModel" ];
+          "ApplicationModel_Calls_Background" = [ "ApplicationModel_Calls" ];
+          "ApplicationModel_Calls_Provider" = [ "ApplicationModel_Calls" ];
+          "ApplicationModel_Chat" = [ "ApplicationModel" ];
+          "ApplicationModel_CommunicationBlocking" = [ "ApplicationModel" ];
+          "ApplicationModel_Contacts" = [ "ApplicationModel" ];
+          "ApplicationModel_Contacts_DataProvider" = [ "ApplicationModel_Contacts" ];
+          "ApplicationModel_Contacts_Provider" = [ "ApplicationModel_Contacts" ];
+          "ApplicationModel_ConversationalAgent" = [ "ApplicationModel" ];
+          "ApplicationModel_Core" = [ "ApplicationModel" ];
+          "ApplicationModel_DataTransfer" = [ "ApplicationModel" ];
+          "ApplicationModel_DataTransfer_DragDrop" = [ "ApplicationModel_DataTransfer" ];
+          "ApplicationModel_DataTransfer_DragDrop_Core" = [ "ApplicationModel_DataTransfer_DragDrop" ];
+          "ApplicationModel_DataTransfer_ShareTarget" = [ "ApplicationModel_DataTransfer" ];
+          "ApplicationModel_Email" = [ "ApplicationModel" ];
+          "ApplicationModel_Email_DataProvider" = [ "ApplicationModel_Email" ];
+          "ApplicationModel_ExtendedExecution" = [ "ApplicationModel" ];
+          "ApplicationModel_ExtendedExecution_Foreground" = [ "ApplicationModel_ExtendedExecution" ];
+          "ApplicationModel_Holographic" = [ "ApplicationModel" ];
+          "ApplicationModel_LockScreen" = [ "ApplicationModel" ];
+          "ApplicationModel_PackageExtensions" = [ "ApplicationModel" ];
+          "ApplicationModel_Payments" = [ "ApplicationModel" ];
+          "ApplicationModel_Payments_Provider" = [ "ApplicationModel_Payments" ];
+          "ApplicationModel_Preview" = [ "ApplicationModel" ];
+          "ApplicationModel_Preview_Holographic" = [ "ApplicationModel_Preview" ];
+          "ApplicationModel_Preview_InkWorkspace" = [ "ApplicationModel_Preview" ];
+          "ApplicationModel_Preview_Notes" = [ "ApplicationModel_Preview" ];
+          "ApplicationModel_Resources" = [ "ApplicationModel" ];
+          "ApplicationModel_Resources_Core" = [ "ApplicationModel_Resources" ];
+          "ApplicationModel_Resources_Management" = [ "ApplicationModel_Resources" ];
+          "ApplicationModel_Search" = [ "ApplicationModel" ];
+          "ApplicationModel_Search_Core" = [ "ApplicationModel_Search" ];
+          "ApplicationModel_UserActivities" = [ "ApplicationModel" ];
+          "ApplicationModel_UserActivities_Core" = [ "ApplicationModel_UserActivities" ];
+          "ApplicationModel_UserDataAccounts" = [ "ApplicationModel" ];
+          "ApplicationModel_UserDataAccounts_Provider" = [ "ApplicationModel_UserDataAccounts" ];
+          "ApplicationModel_UserDataAccounts_SystemAccess" = [ "ApplicationModel_UserDataAccounts" ];
+          "ApplicationModel_UserDataTasks" = [ "ApplicationModel" ];
+          "ApplicationModel_UserDataTasks_DataProvider" = [ "ApplicationModel_UserDataTasks" ];
+          "ApplicationModel_VoiceCommands" = [ "ApplicationModel" ];
+          "ApplicationModel_Wallet" = [ "ApplicationModel" ];
+          "ApplicationModel_Wallet_System" = [ "ApplicationModel_Wallet" ];
+          "Data" = [ "Foundation" ];
+          "Data_Html" = [ "Data" ];
+          "Data_Json" = [ "Data" ];
+          "Data_Pdf" = [ "Data" ];
+          "Data_Text" = [ "Data" ];
+          "Data_Xml" = [ "Data" ];
+          "Data_Xml_Dom" = [ "Data_Xml" ];
+          "Data_Xml_Xsl" = [ "Data_Xml" ];
+          "Devices" = [ "Foundation" ];
+          "Devices_Adc" = [ "Devices" ];
+          "Devices_Adc_Provider" = [ "Devices_Adc" ];
+          "Devices_Background" = [ "Devices" ];
+          "Devices_Bluetooth" = [ "Devices" ];
+          "Devices_Bluetooth_Advertisement" = [ "Devices_Bluetooth" ];
+          "Devices_Bluetooth_Background" = [ "Devices_Bluetooth" ];
+          "Devices_Bluetooth_GenericAttributeProfile" = [ "Devices_Bluetooth" ];
+          "Devices_Bluetooth_Rfcomm" = [ "Devices_Bluetooth" ];
+          "Devices_Custom" = [ "Devices" ];
+          "Devices_Display" = [ "Devices" ];
+          "Devices_Display_Core" = [ "Devices_Display" ];
+          "Devices_Enumeration" = [ "Devices" ];
+          "Devices_Enumeration_Pnp" = [ "Devices_Enumeration" ];
+          "Devices_Geolocation" = [ "Devices" ];
+          "Devices_Geolocation_Geofencing" = [ "Devices_Geolocation" ];
+          "Devices_Geolocation_Provider" = [ "Devices_Geolocation" ];
+          "Devices_Gpio" = [ "Devices" ];
+          "Devices_Gpio_Provider" = [ "Devices_Gpio" ];
+          "Devices_Haptics" = [ "Devices" ];
+          "Devices_HumanInterfaceDevice" = [ "Devices" ];
+          "Devices_I2c" = [ "Devices" ];
+          "Devices_I2c_Provider" = [ "Devices_I2c" ];
+          "Devices_Input" = [ "Devices" ];
+          "Devices_Input_Preview" = [ "Devices_Input" ];
+          "Devices_Lights" = [ "Devices" ];
+          "Devices_Lights_Effects" = [ "Devices_Lights" ];
+          "Devices_Midi" = [ "Devices" ];
+          "Devices_PointOfService" = [ "Devices" ];
+          "Devices_PointOfService_Provider" = [ "Devices_PointOfService" ];
+          "Devices_Portable" = [ "Devices" ];
+          "Devices_Power" = [ "Devices" ];
+          "Devices_Printers" = [ "Devices" ];
+          "Devices_Printers_Extensions" = [ "Devices_Printers" ];
+          "Devices_Pwm" = [ "Devices" ];
+          "Devices_Pwm_Provider" = [ "Devices_Pwm" ];
+          "Devices_Radios" = [ "Devices" ];
+          "Devices_Scanners" = [ "Devices" ];
+          "Devices_Sensors" = [ "Devices" ];
+          "Devices_Sensors_Custom" = [ "Devices_Sensors" ];
+          "Devices_SerialCommunication" = [ "Devices" ];
+          "Devices_SmartCards" = [ "Devices" ];
+          "Devices_Sms" = [ "Devices" ];
+          "Devices_Spi" = [ "Devices" ];
+          "Devices_Spi_Provider" = [ "Devices_Spi" ];
+          "Devices_Usb" = [ "Devices" ];
+          "Devices_WiFi" = [ "Devices" ];
+          "Devices_WiFiDirect" = [ "Devices" ];
+          "Devices_WiFiDirect_Services" = [ "Devices_WiFiDirect" ];
+          "Foundation_Collections" = [ "Foundation" ];
+          "Foundation_Diagnostics" = [ "Foundation" ];
+          "Foundation_Metadata" = [ "Foundation" ];
+          "Foundation_Numerics" = [ "Foundation" ];
+          "Gaming" = [ "Foundation" ];
+          "Gaming_Input" = [ "Gaming" ];
+          "Gaming_Input_Custom" = [ "Gaming_Input" ];
+          "Gaming_Input_ForceFeedback" = [ "Gaming_Input" ];
+          "Gaming_Input_Preview" = [ "Gaming_Input" ];
+          "Gaming_Preview" = [ "Gaming" ];
+          "Gaming_Preview_GamesEnumeration" = [ "Gaming_Preview" ];
+          "Gaming_UI" = [ "Gaming" ];
+          "Gaming_XboxLive" = [ "Gaming" ];
+          "Gaming_XboxLive_Storage" = [ "Gaming_XboxLive" ];
+          "Globalization" = [ "Foundation" ];
+          "Globalization_Collation" = [ "Globalization" ];
+          "Globalization_DateTimeFormatting" = [ "Globalization" ];
+          "Globalization_Fonts" = [ "Globalization" ];
+          "Globalization_NumberFormatting" = [ "Globalization" ];
+          "Globalization_PhoneNumberFormatting" = [ "Globalization" ];
+          "Graphics" = [ "Foundation" ];
+          "Graphics_Capture" = [ "Graphics" ];
+          "Graphics_DirectX" = [ "Graphics" ];
+          "Graphics_DirectX_Direct3D11" = [ "Graphics_DirectX" ];
+          "Graphics_Display" = [ "Graphics" ];
+          "Graphics_Display_Core" = [ "Graphics_Display" ];
+          "Graphics_Effects" = [ "Graphics" ];
+          "Graphics_Holographic" = [ "Graphics" ];
+          "Graphics_Imaging" = [ "Graphics" ];
+          "Graphics_Printing" = [ "Graphics" ];
+          "Graphics_Printing3D" = [ "Graphics" ];
+          "Graphics_Printing_OptionDetails" = [ "Graphics_Printing" ];
+          "Graphics_Printing_PrintSupport" = [ "Graphics_Printing" ];
+          "Graphics_Printing_PrintTicket" = [ "Graphics_Printing" ];
+          "Graphics_Printing_ProtectedPrint" = [ "Graphics_Printing" ];
+          "Graphics_Printing_Workflow" = [ "Graphics_Printing" ];
+          "Management" = [ "Foundation" ];
+          "Management_Core" = [ "Management" ];
+          "Management_Deployment" = [ "Management" ];
+          "Management_Deployment_Preview" = [ "Management_Deployment" ];
+          "Management_Policies" = [ "Management" ];
+          "Management_Setup" = [ "Management" ];
+          "Management_Update" = [ "Management" ];
+          "Management_Workplace" = [ "Management" ];
+          "Media" = [ "Foundation" ];
+          "Media_AppBroadcasting" = [ "Media" ];
+          "Media_AppRecording" = [ "Media" ];
+          "Media_Audio" = [ "Media" ];
+          "Media_Capture" = [ "Media" ];
+          "Media_Capture_Core" = [ "Media_Capture" ];
+          "Media_Capture_Frames" = [ "Media_Capture" ];
+          "Media_Casting" = [ "Media" ];
+          "Media_ClosedCaptioning" = [ "Media" ];
+          "Media_ContentRestrictions" = [ "Media" ];
+          "Media_Control" = [ "Media" ];
+          "Media_Core" = [ "Media" ];
+          "Media_Core_Preview" = [ "Media_Core" ];
+          "Media_Devices" = [ "Media" ];
+          "Media_Devices_Core" = [ "Media_Devices" ];
+          "Media_DialProtocol" = [ "Media" ];
+          "Media_Editing" = [ "Media" ];
+          "Media_Effects" = [ "Media" ];
+          "Media_FaceAnalysis" = [ "Media" ];
+          "Media_Import" = [ "Media" ];
+          "Media_MediaProperties" = [ "Media" ];
+          "Media_Miracast" = [ "Media" ];
+          "Media_Ocr" = [ "Media" ];
+          "Media_PlayTo" = [ "Media" ];
+          "Media_Playback" = [ "Media" ];
+          "Media_Playlists" = [ "Media" ];
+          "Media_Protection" = [ "Media" ];
+          "Media_Protection_PlayReady" = [ "Media_Protection" ];
+          "Media_Render" = [ "Media" ];
+          "Media_SpeechRecognition" = [ "Media" ];
+          "Media_SpeechSynthesis" = [ "Media" ];
+          "Media_Streaming" = [ "Media" ];
+          "Media_Streaming_Adaptive" = [ "Media_Streaming" ];
+          "Media_Transcoding" = [ "Media" ];
+          "Networking" = [ "Foundation" ];
+          "Networking_BackgroundTransfer" = [ "Networking" ];
+          "Networking_Connectivity" = [ "Networking" ];
+          "Networking_NetworkOperators" = [ "Networking" ];
+          "Networking_Proximity" = [ "Networking" ];
+          "Networking_PushNotifications" = [ "Networking" ];
+          "Networking_ServiceDiscovery" = [ "Networking" ];
+          "Networking_ServiceDiscovery_Dnssd" = [ "Networking_ServiceDiscovery" ];
+          "Networking_Sockets" = [ "Networking" ];
+          "Networking_Vpn" = [ "Networking" ];
+          "Networking_XboxLive" = [ "Networking" ];
+          "Perception" = [ "Foundation" ];
+          "Perception_Automation" = [ "Perception" ];
+          "Perception_Automation_Core" = [ "Perception_Automation" ];
+          "Perception_People" = [ "Perception" ];
+          "Perception_Spatial" = [ "Perception" ];
+          "Perception_Spatial_Preview" = [ "Perception_Spatial" ];
+          "Perception_Spatial_Surfaces" = [ "Perception_Spatial" ];
+          "Security" = [ "Foundation" ];
+          "Security_Authentication" = [ "Security" ];
+          "Security_Authentication_Identity" = [ "Security_Authentication" ];
+          "Security_Authentication_Identity_Core" = [ "Security_Authentication_Identity" ];
+          "Security_Authentication_OnlineId" = [ "Security_Authentication" ];
+          "Security_Authentication_Web" = [ "Security_Authentication" ];
+          "Security_Authentication_Web_Core" = [ "Security_Authentication_Web" ];
+          "Security_Authentication_Web_Provider" = [ "Security_Authentication_Web" ];
+          "Security_Authorization" = [ "Security" ];
+          "Security_Authorization_AppCapabilityAccess" = [ "Security_Authorization" ];
+          "Security_Credentials" = [ "Security" ];
+          "Security_Credentials_UI" = [ "Security_Credentials" ];
+          "Security_Cryptography" = [ "Security" ];
+          "Security_Cryptography_Certificates" = [ "Security_Cryptography" ];
+          "Security_Cryptography_Core" = [ "Security_Cryptography" ];
+          "Security_Cryptography_DataProtection" = [ "Security_Cryptography" ];
+          "Security_DataProtection" = [ "Security" ];
+          "Security_EnterpriseData" = [ "Security" ];
+          "Security_ExchangeActiveSyncProvisioning" = [ "Security" ];
+          "Security_Isolation" = [ "Security" ];
+          "Services" = [ "Foundation" ];
+          "Services_Maps" = [ "Services" ];
+          "Services_Maps_Guidance" = [ "Services_Maps" ];
+          "Services_Maps_LocalSearch" = [ "Services_Maps" ];
+          "Services_Maps_OfflineMaps" = [ "Services_Maps" ];
+          "Services_Store" = [ "Services" ];
+          "Services_TargetedContent" = [ "Services" ];
+          "Storage" = [ "Foundation" ];
+          "Storage_AccessCache" = [ "Storage" ];
+          "Storage_BulkAccess" = [ "Storage" ];
+          "Storage_Compression" = [ "Storage" ];
+          "Storage_FileProperties" = [ "Storage" ];
+          "Storage_Pickers" = [ "Storage" ];
+          "Storage_Pickers_Provider" = [ "Storage_Pickers" ];
+          "Storage_Provider" = [ "Storage" ];
+          "Storage_Search" = [ "Storage" ];
+          "Storage_Streams" = [ "Storage" ];
+          "System" = [ "Foundation" ];
+          "System_Diagnostics" = [ "System" ];
+          "System_Diagnostics_DevicePortal" = [ "System_Diagnostics" ];
+          "System_Diagnostics_Telemetry" = [ "System_Diagnostics" ];
+          "System_Diagnostics_TraceReporting" = [ "System_Diagnostics" ];
+          "System_Display" = [ "System" ];
+          "System_Implementation" = [ "System" ];
+          "System_Implementation_FileExplorer" = [ "System_Implementation" ];
+          "System_Inventory" = [ "System" ];
+          "System_Power" = [ "System" ];
+          "System_Profile" = [ "System" ];
+          "System_Profile_SystemManufacturers" = [ "System_Profile" ];
+          "System_RemoteDesktop" = [ "System" ];
+          "System_RemoteDesktop_Input" = [ "System_RemoteDesktop" ];
+          "System_RemoteDesktop_Provider" = [ "System_RemoteDesktop" ];
+          "System_RemoteSystems" = [ "System" ];
+          "System_Threading" = [ "System" ];
+          "System_Threading_Core" = [ "System_Threading" ];
+          "System_Update" = [ "System" ];
+          "System_UserProfile" = [ "System" ];
+          "UI" = [ "Foundation" ];
+          "UI_Accessibility" = [ "UI" ];
+          "UI_ApplicationSettings" = [ "UI" ];
+          "UI_Composition" = [ "UI" ];
+          "UI_Composition_Core" = [ "UI_Composition" ];
+          "UI_Composition_Desktop" = [ "UI_Composition" ];
+          "UI_Composition_Diagnostics" = [ "UI_Composition" ];
+          "UI_Composition_Effects" = [ "UI_Composition" ];
+          "UI_Composition_Interactions" = [ "UI_Composition" ];
+          "UI_Composition_Scenes" = [ "UI_Composition" ];
+          "UI_Core" = [ "UI" ];
+          "UI_Core_AnimationMetrics" = [ "UI_Core" ];
+          "UI_Core_Preview" = [ "UI_Core" ];
+          "UI_Input" = [ "UI" ];
+          "UI_Input_Core" = [ "UI_Input" ];
+          "UI_Input_Inking" = [ "UI_Input" ];
+          "UI_Input_Inking_Analysis" = [ "UI_Input_Inking" ];
+          "UI_Input_Inking_Core" = [ "UI_Input_Inking" ];
+          "UI_Input_Inking_Preview" = [ "UI_Input_Inking" ];
+          "UI_Input_Preview" = [ "UI_Input" ];
+          "UI_Input_Preview_Injection" = [ "UI_Input_Preview" ];
+          "UI_Input_Preview_Text" = [ "UI_Input_Preview" ];
+          "UI_Input_Spatial" = [ "UI_Input" ];
+          "UI_Notifications" = [ "UI" ];
+          "UI_Notifications_Management" = [ "UI_Notifications" ];
+          "UI_Notifications_Preview" = [ "UI_Notifications" ];
+          "UI_Popups" = [ "UI" ];
+          "UI_Shell" = [ "UI" ];
+          "UI_StartScreen" = [ "UI" ];
+          "UI_Text" = [ "UI" ];
+          "UI_Text_Core" = [ "UI_Text" ];
+          "UI_UIAutomation" = [ "UI" ];
+          "UI_UIAutomation_Core" = [ "UI_UIAutomation" ];
+          "UI_ViewManagement" = [ "UI" ];
+          "UI_ViewManagement_Core" = [ "UI_ViewManagement" ];
+          "UI_WebUI" = [ "UI" ];
+          "UI_WindowManagement" = [ "UI" ];
+          "UI_WindowManagement_Preview" = [ "UI_WindowManagement" ];
+          "Wdk" = [ "Win32_Foundation" ];
+          "Wdk_Devices" = [ "Wdk" ];
+          "Wdk_Devices_Bluetooth" = [ "Wdk_Devices" ];
+          "Wdk_Devices_HumanInterfaceDevice" = [ "Wdk_Devices" ];
+          "Wdk_Foundation" = [ "Wdk" ];
+          "Wdk_Graphics" = [ "Wdk" ];
+          "Wdk_Graphics_Direct3D" = [ "Wdk_Graphics" ];
+          "Wdk_NetworkManagement" = [ "Wdk" ];
+          "Wdk_NetworkManagement_Ndis" = [ "Wdk_NetworkManagement" ];
+          "Wdk_NetworkManagement_WindowsFilteringPlatform" = [ "Wdk_NetworkManagement" ];
+          "Wdk_Storage" = [ "Wdk" ];
+          "Wdk_Storage_FileSystem" = [ "Wdk_Storage" ];
+          "Wdk_Storage_FileSystem_Minifilters" = [ "Wdk_Storage_FileSystem" ];
+          "Wdk_System" = [ "Wdk" ];
+          "Wdk_System_IO" = [ "Wdk_System" ];
+          "Wdk_System_Memory" = [ "Wdk_System" ];
+          "Wdk_System_OfflineRegistry" = [ "Wdk_System" ];
+          "Wdk_System_Registry" = [ "Wdk_System" ];
+          "Wdk_System_SystemInformation" = [ "Wdk_System" ];
+          "Wdk_System_SystemServices" = [ "Wdk_System" ];
+          "Wdk_System_Threading" = [ "Wdk_System" ];
+          "Web" = [ "Foundation" ];
+          "Web_AtomPub" = [ "Web" ];
+          "Web_Http" = [ "Web" ];
+          "Web_Http_Diagnostics" = [ "Web_Http" ];
+          "Web_Http_Filters" = [ "Web_Http" ];
+          "Web_Http_Headers" = [ "Web_Http" ];
+          "Web_Syndication" = [ "Web" ];
+          "Web_UI" = [ "Web" ];
+          "Web_UI_Interop" = [ "Web_UI" ];
+          "Win32" = [ "Win32_Foundation" ];
+          "Win32_AI" = [ "Win32" ];
+          "Win32_AI_MachineLearning" = [ "Win32_AI" ];
+          "Win32_AI_MachineLearning_DirectML" = [ "Win32_AI_MachineLearning" ];
+          "Win32_AI_MachineLearning_WinML" = [ "Win32_AI_MachineLearning" ];
+          "Win32_Data" = [ "Win32" ];
+          "Win32_Data_HtmlHelp" = [ "Win32_Data" ];
+          "Win32_Data_RightsManagement" = [ "Win32_Data" ];
+          "Win32_Data_Xml" = [ "Win32_Data" ];
+          "Win32_Data_Xml_MsXml" = [ "Win32_Data_Xml" ];
+          "Win32_Data_Xml_XmlLite" = [ "Win32_Data_Xml" ];
+          "Win32_Devices" = [ "Win32" ];
+          "Win32_Devices_AllJoyn" = [ "Win32_Devices" ];
+          "Win32_Devices_Beep" = [ "Win32_Devices" ];
+          "Win32_Devices_BiometricFramework" = [ "Win32_Devices" ];
+          "Win32_Devices_Bluetooth" = [ "Win32_Devices" ];
+          "Win32_Devices_Cdrom" = [ "Win32_Devices" ];
+          "Win32_Devices_Communication" = [ "Win32_Devices" ];
+          "Win32_Devices_DeviceAccess" = [ "Win32_Devices" ];
+          "Win32_Devices_DeviceAndDriverInstallation" = [ "Win32_Devices" ];
+          "Win32_Devices_DeviceQuery" = [ "Win32_Devices" ];
+          "Win32_Devices_Display" = [ "Win32_Devices" ];
+          "Win32_Devices_Dvd" = [ "Win32_Devices" ];
+          "Win32_Devices_Enumeration" = [ "Win32_Devices" ];
+          "Win32_Devices_Enumeration_Pnp" = [ "Win32_Devices_Enumeration" ];
+          "Win32_Devices_Fax" = [ "Win32_Devices" ];
+          "Win32_Devices_FunctionDiscovery" = [ "Win32_Devices" ];
+          "Win32_Devices_Geolocation" = [ "Win32_Devices" ];
+          "Win32_Devices_HumanInterfaceDevice" = [ "Win32_Devices" ];
+          "Win32_Devices_ImageAcquisition" = [ "Win32_Devices" ];
+          "Win32_Devices_Nfc" = [ "Win32_Devices" ];
+          "Win32_Devices_Nfp" = [ "Win32_Devices" ];
+          "Win32_Devices_PortableDevices" = [ "Win32_Devices" ];
+          "Win32_Devices_Properties" = [ "Win32_Devices" ];
+          "Win32_Devices_Pwm" = [ "Win32_Devices" ];
+          "Win32_Devices_Sensors" = [ "Win32_Devices" ];
+          "Win32_Devices_SerialCommunication" = [ "Win32_Devices" ];
+          "Win32_Devices_Tapi" = [ "Win32_Devices" ];
+          "Win32_Devices_Usb" = [ "Win32_Devices" ];
+          "Win32_Devices_WebServicesOnDevices" = [ "Win32_Devices" ];
+          "Win32_Foundation" = [ "Win32" ];
+          "Win32_Gaming" = [ "Win32" ];
+          "Win32_Globalization" = [ "Win32" ];
+          "Win32_Graphics" = [ "Win32" ];
+          "Win32_Graphics_CompositionSwapchain" = [ "Win32_Graphics" ];
+          "Win32_Graphics_DXCore" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct2D" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct2D_Common" = [ "Win32_Graphics_Direct2D" ];
+          "Win32_Graphics_Direct3D" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct3D10" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct3D11" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct3D11on12" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct3D12" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct3D9" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct3D9on12" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Direct3D_Dxc" = [ "Win32_Graphics_Direct3D" ];
+          "Win32_Graphics_Direct3D_Fxc" = [ "Win32_Graphics_Direct3D" ];
+          "Win32_Graphics_DirectComposition" = [ "Win32_Graphics" ];
+          "Win32_Graphics_DirectDraw" = [ "Win32_Graphics" ];
+          "Win32_Graphics_DirectManipulation" = [ "Win32_Graphics" ];
+          "Win32_Graphics_DirectWrite" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Dwm" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Dxgi" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Dxgi_Common" = [ "Win32_Graphics_Dxgi" ];
+          "Win32_Graphics_Gdi" = [ "Win32_Graphics" ];
+          "Win32_Graphics_GdiPlus" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Hlsl" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Imaging" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Imaging_D2D" = [ "Win32_Graphics_Imaging" ];
+          "Win32_Graphics_OpenGL" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Printing" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Printing_PrintTicket" = [ "Win32_Graphics_Printing" ];
+          "Win32_Management" = [ "Win32" ];
+          "Win32_Management_MobileDeviceManagementRegistration" = [ "Win32_Management" ];
+          "Win32_Media" = [ "Win32" ];
+          "Win32_Media_Audio" = [ "Win32_Media" ];
+          "Win32_Media_Audio_Apo" = [ "Win32_Media_Audio" ];
+          "Win32_Media_Audio_DirectMusic" = [ "Win32_Media_Audio" ];
+          "Win32_Media_Audio_DirectSound" = [ "Win32_Media_Audio" ];
+          "Win32_Media_Audio_Endpoints" = [ "Win32_Media_Audio" ];
+          "Win32_Media_Audio_XAudio2" = [ "Win32_Media_Audio" ];
+          "Win32_Media_DeviceManager" = [ "Win32_Media" ];
+          "Win32_Media_DirectShow" = [ "Win32_Media" ];
+          "Win32_Media_DirectShow_Tv" = [ "Win32_Media_DirectShow" ];
+          "Win32_Media_DirectShow_Xml" = [ "Win32_Media_DirectShow" ];
+          "Win32_Media_DxMediaObjects" = [ "Win32_Media" ];
+          "Win32_Media_KernelStreaming" = [ "Win32_Media" ];
+          "Win32_Media_LibrarySharingServices" = [ "Win32_Media" ];
+          "Win32_Media_MediaFoundation" = [ "Win32_Media" ];
+          "Win32_Media_MediaPlayer" = [ "Win32_Media" ];
+          "Win32_Media_Multimedia" = [ "Win32_Media" ];
+          "Win32_Media_PictureAcquisition" = [ "Win32_Media" ];
+          "Win32_Media_Speech" = [ "Win32_Media" ];
+          "Win32_Media_Streaming" = [ "Win32_Media" ];
+          "Win32_Media_WindowsMediaFormat" = [ "Win32_Media" ];
+          "Win32_NetworkManagement" = [ "Win32" ];
+          "Win32_NetworkManagement_Dhcp" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Dns" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_InternetConnectionWizard" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_IpHelper" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_MobileBroadband" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Multicast" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Ndis" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetBios" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetManagement" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetShell" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetworkDiagnosticsFramework" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetworkPolicyServer" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_P2P" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_QoS" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Rras" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Snmp" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WNet" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WebDav" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WiFi" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsConnectNow" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsConnectionManager" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsFilteringPlatform" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsFirewall" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsNetworkVirtualization" = [ "Win32_NetworkManagement" ];
+          "Win32_Networking" = [ "Win32" ];
+          "Win32_Networking_ActiveDirectory" = [ "Win32_Networking" ];
+          "Win32_Networking_BackgroundIntelligentTransferService" = [ "Win32_Networking" ];
+          "Win32_Networking_Clustering" = [ "Win32_Networking" ];
+          "Win32_Networking_HttpServer" = [ "Win32_Networking" ];
+          "Win32_Networking_Ldap" = [ "Win32_Networking" ];
+          "Win32_Networking_NetworkListManager" = [ "Win32_Networking" ];
+          "Win32_Networking_RemoteDifferentialCompression" = [ "Win32_Networking" ];
+          "Win32_Networking_WebSocket" = [ "Win32_Networking" ];
+          "Win32_Networking_WinHttp" = [ "Win32_Networking" ];
+          "Win32_Networking_WinInet" = [ "Win32_Networking" ];
+          "Win32_Networking_WinSock" = [ "Win32_Networking" ];
+          "Win32_Networking_WindowsWebServices" = [ "Win32_Networking" ];
+          "Win32_Security" = [ "Win32" ];
+          "Win32_Security_AppLocker" = [ "Win32_Security" ];
+          "Win32_Security_Authentication" = [ "Win32_Security" ];
+          "Win32_Security_Authentication_Identity" = [ "Win32_Security_Authentication" ];
+          "Win32_Security_Authentication_Identity_Provider" = [ "Win32_Security_Authentication_Identity" ];
+          "Win32_Security_Authorization" = [ "Win32_Security" ];
+          "Win32_Security_Authorization_UI" = [ "Win32_Security_Authorization" ];
+          "Win32_Security_ConfigurationSnapin" = [ "Win32_Security" ];
+          "Win32_Security_Credentials" = [ "Win32_Security" ];
+          "Win32_Security_Cryptography" = [ "Win32_Security" ];
+          "Win32_Security_Cryptography_Catalog" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_Cryptography_Certificates" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_Cryptography_Sip" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_Cryptography_UI" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_DiagnosticDataQuery" = [ "Win32_Security" ];
+          "Win32_Security_DirectoryServices" = [ "Win32_Security" ];
+          "Win32_Security_EnterpriseData" = [ "Win32_Security" ];
+          "Win32_Security_ExtensibleAuthenticationProtocol" = [ "Win32_Security" ];
+          "Win32_Security_Isolation" = [ "Win32_Security" ];
+          "Win32_Security_LicenseProtection" = [ "Win32_Security" ];
+          "Win32_Security_NetworkAccessProtection" = [ "Win32_Security" ];
+          "Win32_Security_Tpm" = [ "Win32_Security" ];
+          "Win32_Security_WinTrust" = [ "Win32_Security" ];
+          "Win32_Security_WinWlx" = [ "Win32_Security" ];
+          "Win32_Storage" = [ "Win32" ];
+          "Win32_Storage_Cabinets" = [ "Win32_Storage" ];
+          "Win32_Storage_CloudFilters" = [ "Win32_Storage" ];
+          "Win32_Storage_Compression" = [ "Win32_Storage" ];
+          "Win32_Storage_DataDeduplication" = [ "Win32_Storage" ];
+          "Win32_Storage_DistributedFileSystem" = [ "Win32_Storage" ];
+          "Win32_Storage_EnhancedStorage" = [ "Win32_Storage" ];
+          "Win32_Storage_FileHistory" = [ "Win32_Storage" ];
+          "Win32_Storage_FileServerResourceManager" = [ "Win32_Storage" ];
+          "Win32_Storage_FileSystem" = [ "Win32_Storage" ];
+          "Win32_Storage_Imapi" = [ "Win32_Storage" ];
+          "Win32_Storage_IndexServer" = [ "Win32_Storage" ];
+          "Win32_Storage_InstallableFileSystems" = [ "Win32_Storage" ];
+          "Win32_Storage_IscsiDisc" = [ "Win32_Storage" ];
+          "Win32_Storage_Jet" = [ "Win32_Storage" ];
+          "Win32_Storage_Nvme" = [ "Win32_Storage" ];
+          "Win32_Storage_OfflineFiles" = [ "Win32_Storage" ];
+          "Win32_Storage_OperationRecorder" = [ "Win32_Storage" ];
+          "Win32_Storage_Packaging" = [ "Win32_Storage" ];
+          "Win32_Storage_Packaging_Appx" = [ "Win32_Storage_Packaging" ];
+          "Win32_Storage_Packaging_Opc" = [ "Win32_Storage_Packaging" ];
+          "Win32_Storage_ProjectedFileSystem" = [ "Win32_Storage" ];
+          "Win32_Storage_StructuredStorage" = [ "Win32_Storage" ];
+          "Win32_Storage_Vhd" = [ "Win32_Storage" ];
+          "Win32_Storage_VirtualDiskService" = [ "Win32_Storage" ];
+          "Win32_Storage_Vss" = [ "Win32_Storage" ];
+          "Win32_Storage_Xps" = [ "Win32_Storage" ];
+          "Win32_Storage_Xps_Printing" = [ "Win32_Storage_Xps" ];
+          "Win32_System" = [ "Win32" ];
+          "Win32_System_AddressBook" = [ "Win32_System" ];
+          "Win32_System_Antimalware" = [ "Win32_System" ];
+          "Win32_System_ApplicationInstallationAndServicing" = [ "Win32_System" ];
+          "Win32_System_ApplicationVerifier" = [ "Win32_System" ];
+          "Win32_System_AssessmentTool" = [ "Win32_System" ];
+          "Win32_System_ClrHosting" = [ "Win32_System" ];
+          "Win32_System_Com" = [ "Win32_System" ];
+          "Win32_System_Com_CallObj" = [ "Win32_System_Com" ];
+          "Win32_System_Com_ChannelCredentials" = [ "Win32_System_Com" ];
+          "Win32_System_Com_Events" = [ "Win32_System_Com" ];
+          "Win32_System_Com_Marshal" = [ "Win32_System_Com" ];
+          "Win32_System_Com_StructuredStorage" = [ "Win32_System_Com" ];
+          "Win32_System_Com_UI" = [ "Win32_System_Com" ];
+          "Win32_System_Com_Urlmon" = [ "Win32_System_Com" ];
+          "Win32_System_ComponentServices" = [ "Win32_System" ];
+          "Win32_System_Console" = [ "Win32_System" ];
+          "Win32_System_Contacts" = [ "Win32_System" ];
+          "Win32_System_CorrelationVector" = [ "Win32_System" ];
+          "Win32_System_DataExchange" = [ "Win32_System" ];
+          "Win32_System_DeploymentServices" = [ "Win32_System" ];
+          "Win32_System_DesktopSharing" = [ "Win32_System" ];
+          "Win32_System_DeveloperLicensing" = [ "Win32_System" ];
+          "Win32_System_Diagnostics" = [ "Win32_System" ];
+          "Win32_System_Diagnostics_Ceip" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_ClrProfiling" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_Debug" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_Debug_ActiveScript" = [ "Win32_System_Diagnostics_Debug" ];
+          "Win32_System_Diagnostics_Debug_Extensions" = [ "Win32_System_Diagnostics_Debug" ];
+          "Win32_System_Diagnostics_Etw" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_ProcessSnapshotting" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_ToolHelp" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_TraceLogging" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_DistributedTransactionCoordinator" = [ "Win32_System" ];
+          "Win32_System_Environment" = [ "Win32_System" ];
+          "Win32_System_ErrorReporting" = [ "Win32_System" ];
+          "Win32_System_EventCollector" = [ "Win32_System" ];
+          "Win32_System_EventLog" = [ "Win32_System" ];
+          "Win32_System_EventNotificationService" = [ "Win32_System" ];
+          "Win32_System_GroupPolicy" = [ "Win32_System" ];
+          "Win32_System_HostCompute" = [ "Win32_System" ];
+          "Win32_System_HostComputeNetwork" = [ "Win32_System" ];
+          "Win32_System_HostComputeSystem" = [ "Win32_System" ];
+          "Win32_System_Hypervisor" = [ "Win32_System" ];
+          "Win32_System_IO" = [ "Win32_System" ];
+          "Win32_System_Iis" = [ "Win32_System" ];
+          "Win32_System_Ioctl" = [ "Win32_System" ];
+          "Win32_System_JobObjects" = [ "Win32_System" ];
+          "Win32_System_Js" = [ "Win32_System" ];
+          "Win32_System_Kernel" = [ "Win32_System" ];
+          "Win32_System_LibraryLoader" = [ "Win32_System" ];
+          "Win32_System_Mailslots" = [ "Win32_System" ];
+          "Win32_System_Mapi" = [ "Win32_System" ];
+          "Win32_System_Memory" = [ "Win32_System" ];
+          "Win32_System_Memory_NonVolatile" = [ "Win32_System_Memory" ];
+          "Win32_System_MessageQueuing" = [ "Win32_System" ];
+          "Win32_System_MixedReality" = [ "Win32_System" ];
+          "Win32_System_Mmc" = [ "Win32_System" ];
+          "Win32_System_Ole" = [ "Win32_System" ];
+          "Win32_System_ParentalControls" = [ "Win32_System" ];
+          "Win32_System_PasswordManagement" = [ "Win32_System" ];
+          "Win32_System_Performance" = [ "Win32_System" ];
+          "Win32_System_Performance_HardwareCounterProfiling" = [ "Win32_System_Performance" ];
+          "Win32_System_Pipes" = [ "Win32_System" ];
+          "Win32_System_Power" = [ "Win32_System" ];
+          "Win32_System_ProcessStatus" = [ "Win32_System" ];
+          "Win32_System_RealTimeCommunications" = [ "Win32_System" ];
+          "Win32_System_Recovery" = [ "Win32_System" ];
+          "Win32_System_Registry" = [ "Win32_System" ];
+          "Win32_System_RemoteAssistance" = [ "Win32_System" ];
+          "Win32_System_RemoteDesktop" = [ "Win32_System" ];
+          "Win32_System_RemoteManagement" = [ "Win32_System" ];
+          "Win32_System_RestartManager" = [ "Win32_System" ];
+          "Win32_System_Restore" = [ "Win32_System" ];
+          "Win32_System_Rpc" = [ "Win32_System" ];
+          "Win32_System_Search" = [ "Win32_System" ];
+          "Win32_System_Search_Common" = [ "Win32_System_Search" ];
+          "Win32_System_SecurityCenter" = [ "Win32_System" ];
+          "Win32_System_ServerBackup" = [ "Win32_System" ];
+          "Win32_System_Services" = [ "Win32_System" ];
+          "Win32_System_SettingsManagementInfrastructure" = [ "Win32_System" ];
+          "Win32_System_SetupAndMigration" = [ "Win32_System" ];
+          "Win32_System_Shutdown" = [ "Win32_System" ];
+          "Win32_System_SideShow" = [ "Win32_System" ];
+          "Win32_System_StationsAndDesktops" = [ "Win32_System" ];
+          "Win32_System_SubsystemForLinux" = [ "Win32_System" ];
+          "Win32_System_SystemInformation" = [ "Win32_System" ];
+          "Win32_System_SystemServices" = [ "Win32_System" ];
+          "Win32_System_TaskScheduler" = [ "Win32_System" ];
+          "Win32_System_Threading" = [ "Win32_System" ];
+          "Win32_System_Time" = [ "Win32_System" ];
+          "Win32_System_TpmBaseServices" = [ "Win32_System" ];
+          "Win32_System_TransactionServer" = [ "Win32_System" ];
+          "Win32_System_UpdateAgent" = [ "Win32_System" ];
+          "Win32_System_UpdateAssessment" = [ "Win32_System" ];
+          "Win32_System_UserAccessLogging" = [ "Win32_System" ];
+          "Win32_System_Variant" = [ "Win32_System" ];
+          "Win32_System_VirtualDosMachines" = [ "Win32_System" ];
+          "Win32_System_WinRT" = [ "Win32_System" ];
+          "Win32_System_WinRT_AllJoyn" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Composition" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_CoreInputView" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Direct3D11" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Display" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Graphics" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Graphics_Capture" = [ "Win32_System_WinRT_Graphics" ];
+          "Win32_System_WinRT_Graphics_Direct2D" = [ "Win32_System_WinRT_Graphics" ];
+          "Win32_System_WinRT_Graphics_Imaging" = [ "Win32_System_WinRT_Graphics" ];
+          "Win32_System_WinRT_Holographic" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Isolation" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_ML" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Media" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Metadata" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Pdf" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Printing" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Shell" = [ "Win32_System_WinRT" ];
+          "Win32_System_WinRT_Storage" = [ "Win32_System_WinRT" ];
+          "Win32_System_WindowsProgramming" = [ "Win32_System" ];
+          "Win32_System_WindowsSync" = [ "Win32_System" ];
+          "Win32_System_Wmi" = [ "Win32_System" ];
+          "Win32_UI" = [ "Win32" ];
+          "Win32_UI_Accessibility" = [ "Win32_UI" ];
+          "Win32_UI_Animation" = [ "Win32_UI" ];
+          "Win32_UI_ColorSystem" = [ "Win32_UI" ];
+          "Win32_UI_Controls" = [ "Win32_UI" ];
+          "Win32_UI_Controls_Dialogs" = [ "Win32_UI_Controls" ];
+          "Win32_UI_Controls_RichEdit" = [ "Win32_UI_Controls" ];
+          "Win32_UI_HiDpi" = [ "Win32_UI" ];
+          "Win32_UI_Input" = [ "Win32_UI" ];
+          "Win32_UI_Input_Ime" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_Ink" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_KeyboardAndMouse" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_Pointer" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_Radial" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_Touch" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_XboxController" = [ "Win32_UI_Input" ];
+          "Win32_UI_InteractionContext" = [ "Win32_UI" ];
+          "Win32_UI_LegacyWindowsEnvironmentFeatures" = [ "Win32_UI" ];
+          "Win32_UI_Magnification" = [ "Win32_UI" ];
+          "Win32_UI_Notifications" = [ "Win32_UI" ];
+          "Win32_UI_Ribbon" = [ "Win32_UI" ];
+          "Win32_UI_Shell" = [ "Win32_UI" ];
+          "Win32_UI_Shell_Common" = [ "Win32_UI_Shell" ];
+          "Win32_UI_Shell_PropertiesSystem" = [ "Win32_UI_Shell" ];
+          "Win32_UI_TabletPC" = [ "Win32_UI" ];
+          "Win32_UI_TextServices" = [ "Win32_UI" ];
+          "Win32_UI_WindowsAndMessaging" = [ "Win32_UI" ];
+          "Win32_UI_Wpf" = [ "Win32_UI" ];
+          "Win32_Web" = [ "Win32" ];
+          "Win32_Web_InternetExplorer" = [ "Win32_Web" ];
+          "default" = [
+            "std"
+            "windows-core/proc-macros"
+          ];
+          "std" = [
+            "windows-collections/std"
+            "windows-core/std"
+            "windows-future/std"
+            "windows-numerics/std"
+            "windows-reference/std"
+            "windows-time/std"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "Win32"
+          "Win32_Foundation"
+          "Win32_Media"
+          "Win32_Media_Audio"
+          "Win32_Media_MediaFoundation"
+          "Win32_Security"
+          "Win32_Storage"
+          "Win32_Storage_Packaging"
+          "Win32_Storage_Packaging_Appx"
+          "Win32_System"
+          "Win32_System_Com"
+          "Win32_System_Com_StructuredStorage"
+          "Win32_System_Diagnostics"
+          "Win32_System_Diagnostics_ToolHelp"
+          "Win32_System_LibraryLoader"
+          "Win32_System_Performance"
+          "Win32_System_Threading"
+          "Win32_System_Variant"
+          "default"
+          "std"
+        ];
+      };
+      "windows 0.62.2" = rec {
         crateName = "windows";
         version = "0.62.2";
         edition = "2021";
@@ -55613,22 +58140,22 @@ rec {
         dependencies = [
           {
             name = "windows-collections";
-            packageId = "windows-collections";
+            packageId = "windows-collections 0.3.2";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.62.2";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-future";
-            packageId = "windows-future";
+            packageId = "windows-future 0.3.2";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-numerics";
-            packageId = "windows-numerics";
+            packageId = "windows-numerics 0.3.1";
             usesDefaultFeatures = false;
           }
         ];
@@ -56352,9 +58879,6 @@ rec {
           "Win32_Media_Multimedia"
           "Win32_Security"
           "Win32_Security_Authorization"
-          "Win32_Storage"
-          "Win32_Storage_Packaging"
-          "Win32_Storage_Packaging_Appx"
           "Win32_System"
           "Win32_System_Com"
           "Win32_System_Com_StructuredStorage"
@@ -56387,16 +58911,16 @@ rec {
           "std"
         ];
       };
-      "windows-collections" = rec {
+      "windows-collections 0.101.0" = rec {
         crateName = "windows-collections";
-        version = "0.3.2";
-        edition = "2021";
-        sha256 = "0436rjbkqn3j9m2v2lcmwwk0l3n2r57yvqb7fcy4m8d8y5ddkci3";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "0a8zqvhljryfhm029984q2k9wls3bkr50yc3s90gf31adgsw7269";
         libName = "windows_collections";
         dependencies = [
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.101.0";
             usesDefaultFeatures = false;
           }
         ];
@@ -56406,7 +58930,81 @@ rec {
         };
         resolvedDefaultFeatures = [ "std" ];
       };
-      "windows-core" = rec {
+      "windows-collections 0.3.2" = rec {
+        crateName = "windows-collections";
+        version = "0.3.2";
+        edition = "2021";
+        sha256 = "0436rjbkqn3j9m2v2lcmwwk0l3n2r57yvqb7fcy4m8d8y5ddkci3";
+        libName = "windows_collections";
+        dependencies = [
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.62.2";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "std" = [ "windows-core/std" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "windows-core 0.101.0" = rec {
+        crateName = "windows-core";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "1b4sk2prs3sddswka8c5bnia5saqr9d8h30d9qn61wf0paqfrar7";
+        libName = "windows_core";
+        dependencies = [
+          {
+            name = "windows-implement";
+            packageId = "windows-implement 0.101.0";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-interface";
+            packageId = "windows-interface 0.101.0";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-result";
+            packageId = "windows-result 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-strings";
+            packageId = "windows-strings 0.101.0";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [
+            "std"
+            "proc-macros"
+          ];
+          "proc-macros" = [
+            "dep:windows-implement"
+            "dep:windows-interface"
+          ];
+          "std" = [
+            "windows-result/std"
+            "windows-strings/std"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "proc-macros"
+          "std"
+        ];
+      };
+      "windows-core 0.62.2" = rec {
         crateName = "windows-core";
         version = "0.62.2";
         edition = "2021";
@@ -56415,27 +59013,27 @@ rec {
         dependencies = [
           {
             name = "windows-implement";
-            packageId = "windows-implement";
+            packageId = "windows-implement 0.60.2";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-interface";
-            packageId = "windows-interface";
+            packageId = "windows-interface 0.59.3";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-result";
-            packageId = "windows-result";
+            packageId = "windows-result 0.4.1";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-strings";
-            packageId = "windows-strings";
+            packageId = "windows-strings 0.5.1";
             usesDefaultFeatures = false;
           }
         ];
@@ -56451,7 +59049,40 @@ rec {
           "std"
         ];
       };
-      "windows-future" = rec {
+      "windows-future 0.101.0" = rec {
+        crateName = "windows-future";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "0l957fyih93wzj4zv5w383wnmiqray9a5j88982q4mlmxhcf87bc";
+        libName = "windows_future";
+        dependencies = [
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.101.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-threading";
+            packageId = "windows-threading 0.101.0";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "std" = [
+            "windows-core/std"
+            "dep:windows-threading"
+          ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "windows-future 0.3.2" = rec {
         crateName = "windows-future";
         version = "0.3.2";
         edition = "2021";
@@ -56460,17 +59091,17 @@ rec {
         dependencies = [
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.62.2";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             usesDefaultFeatures = false;
           }
           {
             name = "windows-threading";
-            packageId = "windows-threading";
+            packageId = "windows-threading 0.2.1";
             usesDefaultFeatures = false;
           }
         ];
@@ -56480,7 +59111,41 @@ rec {
         };
         resolvedDefaultFeatures = [ "std" ];
       };
-      "windows-implement" = rec {
+      "windows-implement 0.101.0" = rec {
+        crateName = "windows-implement";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "0czrb2ra4ii0pyip4970y3brw6zpxwfdpcnrlhcv425yiw0gk9rk";
+        procMacro = true;
+        libName = "windows_implement";
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "syn";
+            packageId = "syn 2.0.119";
+            usesDefaultFeatures = false;
+            features = [
+              "parsing"
+              "proc-macro"
+              "printing"
+              "full"
+              "clone-impls"
+              "derive"
+            ];
+          }
+        ];
+
+      };
+      "windows-implement 0.60.2" = rec {
         crateName = "windows-implement";
         version = "0.60.2";
         edition = "2021";
@@ -56513,7 +59178,40 @@ rec {
         ];
 
       };
-      "windows-interface" = rec {
+      "windows-interface 0.101.0" = rec {
+        crateName = "windows-interface";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "0x34b4xr6nxnggm867il5i8hf10fiz4fcvvrih615a2srxabdlb7";
+        procMacro = true;
+        libName = "windows_interface";
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "syn";
+            packageId = "syn 2.0.119";
+            usesDefaultFeatures = false;
+            features = [
+              "parsing"
+              "proc-macro"
+              "printing"
+              "full"
+              "clone-impls"
+            ];
+          }
+        ];
+
+      };
+      "windows-interface 0.59.3" = rec {
         crateName = "windows-interface";
         version = "0.59.3";
         edition = "2021";
@@ -56546,7 +59244,15 @@ rec {
         ];
 
       };
-      "windows-link" = rec {
+      "windows-link 0.101.0" = rec {
+        crateName = "windows-link";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "1r5w8y4aj42j1ikqw3axgxsgmmgqx9irl1k55g3418jkmqm7prgl";
+        libName = "windows_link";
+
+      };
+      "windows-link 0.2.1" = rec {
         crateName = "windows-link";
         version = "0.2.1";
         edition = "2021";
@@ -56554,21 +59260,16 @@ rec {
         libName = "windows_link";
 
       };
-      "windows-numerics" = rec {
+      "windows-numerics 0.101.0" = rec {
         crateName = "windows-numerics";
-        version = "0.3.1";
-        edition = "2021";
-        sha256 = "09hgbg8pf89r4090yyhh9q29ppi7yyxkgmga9ascshy19a240bkf";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "1fki7bd8p5rbj0frmyjm1s1597iy75g3lrmbl0fyj6vnp4by8m2x";
         libName = "windows_numerics";
         dependencies = [
           {
             name = "windows-core";
-            packageId = "windows-core";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-core 0.101.0";
             usesDefaultFeatures = false;
           }
         ];
@@ -56578,16 +59279,69 @@ rec {
         };
         resolvedDefaultFeatures = [ "std" ];
       };
-      "windows-result" = rec {
-        crateName = "windows-result";
-        version = "0.4.1";
+      "windows-numerics 0.3.1" = rec {
+        crateName = "windows-numerics";
+        version = "0.3.1";
         edition = "2021";
-        sha256 = "1d9yhmrmmfqh56zlj751s5wfm9a2aa7az9rd7nn5027nxa4zm0bp";
+        sha256 = "09hgbg8pf89r4090yyhh9q29ppi7yyxkgmga9ascshy19a240bkf";
+        libName = "windows_numerics";
+        dependencies = [
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.62.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.2.1";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "std" = [ "windows-core/std" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "windows-reference" = rec {
+        crateName = "windows-reference";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "0rklr0jbwl4jlll2dxy661635ki4mpma9six20vqy45bisxig87h";
+        libName = "windows_reference";
+        dependencies = [
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.101.0";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target."windows" or false);
+          }
+          {
+            name = "windows-time";
+            packageId = "windows-time";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target."windows" or false);
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "std" = [
+            "windows-core/std"
+            "windows-time/std"
+          ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "windows-result 0.101.0" = rec {
+        crateName = "windows-result";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "19sij9y61l6ypkv10xa22dg2g78pmw21azd3wf8bqbdi53cswax0";
         libName = "windows_result";
         dependencies = [
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.101.0";
             usesDefaultFeatures = false;
           }
         ];
@@ -56596,7 +59350,44 @@ rec {
         };
         resolvedDefaultFeatures = [ "std" ];
       };
-      "windows-strings" = rec {
+      "windows-result 0.4.1" = rec {
+        crateName = "windows-result";
+        version = "0.4.1";
+        edition = "2021";
+        sha256 = "1d9yhmrmmfqh56zlj751s5wfm9a2aa7az9rd7nn5027nxa4zm0bp";
+        libName = "windows_result";
+        dependencies = [
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.2.1";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "windows-strings 0.101.0" = rec {
+        crateName = "windows-strings";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "15bz9yjg2hdfnijvlnp1ydj0hcdihhk29r2gx3h030rh5aff409k";
+        libName = "windows_strings";
+        dependencies = [
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.101.0";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target."windows" or false);
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
+      "windows-strings 0.5.1" = rec {
         crateName = "windows-strings";
         version = "0.5.1";
         edition = "2021";
@@ -56605,7 +59396,7 @@ rec {
         dependencies = [
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             usesDefaultFeatures = false;
           }
         ];
@@ -56613,6 +59404,276 @@ rec {
           "default" = [ "std" ];
         };
         resolvedDefaultFeatures = [ "std" ];
+      };
+      "windows-sys 0.101.0" = rec {
+        crateName = "windows-sys";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "0b01sbrijg62hhmnpxiv8c35n24k1n7pbxipfk4691j5bygxzlpf";
+        libName = "windows_sys";
+        dependencies = [
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.101.0";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "Wdk" = [ "Win32_Foundation" ];
+          "Wdk_Devices" = [ "Wdk" ];
+          "Wdk_Devices_Bluetooth" = [ "Wdk_Devices" ];
+          "Wdk_Devices_HumanInterfaceDevice" = [ "Wdk_Devices" ];
+          "Wdk_Foundation" = [ "Wdk" ];
+          "Wdk_Graphics" = [ "Wdk" ];
+          "Wdk_Graphics_Direct3D" = [ "Wdk_Graphics" ];
+          "Wdk_NetworkManagement" = [ "Wdk" ];
+          "Wdk_NetworkManagement_Ndis" = [ "Wdk_NetworkManagement" ];
+          "Wdk_NetworkManagement_WindowsFilteringPlatform" = [ "Wdk_NetworkManagement" ];
+          "Wdk_Storage" = [ "Wdk" ];
+          "Wdk_Storage_FileSystem" = [ "Wdk_Storage" ];
+          "Wdk_Storage_FileSystem_Minifilters" = [ "Wdk_Storage_FileSystem" ];
+          "Wdk_System" = [ "Wdk" ];
+          "Wdk_System_IO" = [ "Wdk_System" ];
+          "Wdk_System_Memory" = [ "Wdk_System" ];
+          "Wdk_System_OfflineRegistry" = [ "Wdk_System" ];
+          "Wdk_System_Registry" = [ "Wdk_System" ];
+          "Wdk_System_SystemInformation" = [ "Wdk_System" ];
+          "Wdk_System_SystemServices" = [ "Wdk_System" ];
+          "Wdk_System_Threading" = [ "Wdk_System" ];
+          "Win32" = [ "Win32_Foundation" ];
+          "Win32_Data" = [ "Win32" ];
+          "Win32_Data_HtmlHelp" = [ "Win32_Data" ];
+          "Win32_Data_RightsManagement" = [ "Win32_Data" ];
+          "Win32_Devices" = [ "Win32" ];
+          "Win32_Devices_AllJoyn" = [ "Win32_Devices" ];
+          "Win32_Devices_Beep" = [ "Win32_Devices" ];
+          "Win32_Devices_BiometricFramework" = [ "Win32_Devices" ];
+          "Win32_Devices_Bluetooth" = [ "Win32_Devices" ];
+          "Win32_Devices_Cdrom" = [ "Win32_Devices" ];
+          "Win32_Devices_Communication" = [ "Win32_Devices" ];
+          "Win32_Devices_DeviceAndDriverInstallation" = [ "Win32_Devices" ];
+          "Win32_Devices_DeviceQuery" = [ "Win32_Devices" ];
+          "Win32_Devices_Display" = [ "Win32_Devices" ];
+          "Win32_Devices_Dvd" = [ "Win32_Devices" ];
+          "Win32_Devices_Enumeration" = [ "Win32_Devices" ];
+          "Win32_Devices_Enumeration_Pnp" = [ "Win32_Devices_Enumeration" ];
+          "Win32_Devices_Fax" = [ "Win32_Devices" ];
+          "Win32_Devices_HumanInterfaceDevice" = [ "Win32_Devices" ];
+          "Win32_Devices_Nfc" = [ "Win32_Devices" ];
+          "Win32_Devices_Nfp" = [ "Win32_Devices" ];
+          "Win32_Devices_PortableDevices" = [ "Win32_Devices" ];
+          "Win32_Devices_Properties" = [ "Win32_Devices" ];
+          "Win32_Devices_Pwm" = [ "Win32_Devices" ];
+          "Win32_Devices_Sensors" = [ "Win32_Devices" ];
+          "Win32_Devices_SerialCommunication" = [ "Win32_Devices" ];
+          "Win32_Devices_Tapi" = [ "Win32_Devices" ];
+          "Win32_Devices_Usb" = [ "Win32_Devices" ];
+          "Win32_Devices_WebServicesOnDevices" = [ "Win32_Devices" ];
+          "Win32_Foundation" = [ "Win32" ];
+          "Win32_Gaming" = [ "Win32" ];
+          "Win32_Globalization" = [ "Win32" ];
+          "Win32_Graphics" = [ "Win32" ];
+          "Win32_Graphics_Dwm" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Gdi" = [ "Win32_Graphics" ];
+          "Win32_Graphics_GdiPlus" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Hlsl" = [ "Win32_Graphics" ];
+          "Win32_Graphics_OpenGL" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Printing" = [ "Win32_Graphics" ];
+          "Win32_Graphics_Printing_PrintTicket" = [ "Win32_Graphics_Printing" ];
+          "Win32_Management" = [ "Win32" ];
+          "Win32_Management_MobileDeviceManagementRegistration" = [ "Win32_Management" ];
+          "Win32_Media" = [ "Win32" ];
+          "Win32_Media_Audio" = [ "Win32_Media" ];
+          "Win32_Media_DxMediaObjects" = [ "Win32_Media" ];
+          "Win32_Media_KernelStreaming" = [ "Win32_Media" ];
+          "Win32_Media_Multimedia" = [ "Win32_Media" ];
+          "Win32_Media_Streaming" = [ "Win32_Media" ];
+          "Win32_Media_WindowsMediaFormat" = [ "Win32_Media" ];
+          "Win32_NetworkManagement" = [ "Win32" ];
+          "Win32_NetworkManagement_Dhcp" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Dns" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_InternetConnectionWizard" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_IpHelper" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Multicast" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Ndis" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetBios" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetManagement" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetShell" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_NetworkDiagnosticsFramework" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_P2P" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_QoS" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Rras" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_Snmp" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WNet" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WebDav" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WiFi" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsConnectionManager" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsFilteringPlatform" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsFirewall" = [ "Win32_NetworkManagement" ];
+          "Win32_NetworkManagement_WindowsNetworkVirtualization" = [ "Win32_NetworkManagement" ];
+          "Win32_Networking" = [ "Win32" ];
+          "Win32_Networking_ActiveDirectory" = [ "Win32_Networking" ];
+          "Win32_Networking_Clustering" = [ "Win32_Networking" ];
+          "Win32_Networking_HttpServer" = [ "Win32_Networking" ];
+          "Win32_Networking_Ldap" = [ "Win32_Networking" ];
+          "Win32_Networking_WebSocket" = [ "Win32_Networking" ];
+          "Win32_Networking_WinHttp" = [ "Win32_Networking" ];
+          "Win32_Networking_WinInet" = [ "Win32_Networking" ];
+          "Win32_Networking_WinSock" = [ "Win32_Networking" ];
+          "Win32_Networking_WindowsWebServices" = [ "Win32_Networking" ];
+          "Win32_Security" = [ "Win32" ];
+          "Win32_Security_AppLocker" = [ "Win32_Security" ];
+          "Win32_Security_Authentication" = [ "Win32_Security" ];
+          "Win32_Security_Authentication_Identity" = [ "Win32_Security_Authentication" ];
+          "Win32_Security_Authorization" = [ "Win32_Security" ];
+          "Win32_Security_Credentials" = [ "Win32_Security" ];
+          "Win32_Security_Cryptography" = [ "Win32_Security" ];
+          "Win32_Security_Cryptography_Catalog" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_Cryptography_Certificates" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_Cryptography_Sip" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_Cryptography_UI" = [ "Win32_Security_Cryptography" ];
+          "Win32_Security_DiagnosticDataQuery" = [ "Win32_Security" ];
+          "Win32_Security_DirectoryServices" = [ "Win32_Security" ];
+          "Win32_Security_EnterpriseData" = [ "Win32_Security" ];
+          "Win32_Security_ExtensibleAuthenticationProtocol" = [ "Win32_Security" ];
+          "Win32_Security_Isolation" = [ "Win32_Security" ];
+          "Win32_Security_LicenseProtection" = [ "Win32_Security" ];
+          "Win32_Security_NetworkAccessProtection" = [ "Win32_Security" ];
+          "Win32_Security_WinTrust" = [ "Win32_Security" ];
+          "Win32_Security_WinWlx" = [ "Win32_Security" ];
+          "Win32_Storage" = [ "Win32" ];
+          "Win32_Storage_Cabinets" = [ "Win32_Storage" ];
+          "Win32_Storage_CloudFilters" = [ "Win32_Storage" ];
+          "Win32_Storage_Compression" = [ "Win32_Storage" ];
+          "Win32_Storage_DistributedFileSystem" = [ "Win32_Storage" ];
+          "Win32_Storage_FileHistory" = [ "Win32_Storage" ];
+          "Win32_Storage_FileSystem" = [ "Win32_Storage" ];
+          "Win32_Storage_Imapi" = [ "Win32_Storage" ];
+          "Win32_Storage_IndexServer" = [ "Win32_Storage" ];
+          "Win32_Storage_InstallableFileSystems" = [ "Win32_Storage" ];
+          "Win32_Storage_IscsiDisc" = [ "Win32_Storage" ];
+          "Win32_Storage_Jet" = [ "Win32_Storage" ];
+          "Win32_Storage_Nvme" = [ "Win32_Storage" ];
+          "Win32_Storage_OfflineFiles" = [ "Win32_Storage" ];
+          "Win32_Storage_OperationRecorder" = [ "Win32_Storage" ];
+          "Win32_Storage_Packaging" = [ "Win32_Storage" ];
+          "Win32_Storage_Packaging_Appx" = [ "Win32_Storage_Packaging" ];
+          "Win32_Storage_ProjectedFileSystem" = [ "Win32_Storage" ];
+          "Win32_Storage_StructuredStorage" = [ "Win32_Storage" ];
+          "Win32_Storage_Vhd" = [ "Win32_Storage" ];
+          "Win32_Storage_Xps" = [ "Win32_Storage" ];
+          "Win32_System" = [ "Win32" ];
+          "Win32_System_AddressBook" = [ "Win32_System" ];
+          "Win32_System_Antimalware" = [ "Win32_System" ];
+          "Win32_System_ApplicationInstallationAndServicing" = [ "Win32_System" ];
+          "Win32_System_ApplicationVerifier" = [ "Win32_System" ];
+          "Win32_System_ClrHosting" = [ "Win32_System" ];
+          "Win32_System_Com" = [ "Win32_System" ];
+          "Win32_System_Com_Marshal" = [ "Win32_System_Com" ];
+          "Win32_System_Com_StructuredStorage" = [ "Win32_System_Com" ];
+          "Win32_System_Com_Urlmon" = [ "Win32_System_Com" ];
+          "Win32_System_ComponentServices" = [ "Win32_System" ];
+          "Win32_System_Console" = [ "Win32_System" ];
+          "Win32_System_CorrelationVector" = [ "Win32_System" ];
+          "Win32_System_DataExchange" = [ "Win32_System" ];
+          "Win32_System_DeploymentServices" = [ "Win32_System" ];
+          "Win32_System_DeveloperLicensing" = [ "Win32_System" ];
+          "Win32_System_Diagnostics" = [ "Win32_System" ];
+          "Win32_System_Diagnostics_Ceip" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_Debug" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_Debug_Extensions" = [ "Win32_System_Diagnostics_Debug" ];
+          "Win32_System_Diagnostics_Etw" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_ProcessSnapshotting" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_ToolHelp" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_Diagnostics_TraceLogging" = [ "Win32_System_Diagnostics" ];
+          "Win32_System_DistributedTransactionCoordinator" = [ "Win32_System" ];
+          "Win32_System_Environment" = [ "Win32_System" ];
+          "Win32_System_ErrorReporting" = [ "Win32_System" ];
+          "Win32_System_EventCollector" = [ "Win32_System" ];
+          "Win32_System_EventLog" = [ "Win32_System" ];
+          "Win32_System_EventNotificationService" = [ "Win32_System" ];
+          "Win32_System_GroupPolicy" = [ "Win32_System" ];
+          "Win32_System_HostCompute" = [ "Win32_System" ];
+          "Win32_System_HostComputeNetwork" = [ "Win32_System" ];
+          "Win32_System_HostComputeSystem" = [ "Win32_System" ];
+          "Win32_System_Hypervisor" = [ "Win32_System" ];
+          "Win32_System_IO" = [ "Win32_System" ];
+          "Win32_System_Iis" = [ "Win32_System" ];
+          "Win32_System_Ioctl" = [ "Win32_System" ];
+          "Win32_System_JobObjects" = [ "Win32_System" ];
+          "Win32_System_Js" = [ "Win32_System" ];
+          "Win32_System_Kernel" = [ "Win32_System" ];
+          "Win32_System_LibraryLoader" = [ "Win32_System" ];
+          "Win32_System_Mailslots" = [ "Win32_System" ];
+          "Win32_System_Mapi" = [ "Win32_System" ];
+          "Win32_System_Memory" = [ "Win32_System" ];
+          "Win32_System_Memory_NonVolatile" = [ "Win32_System_Memory" ];
+          "Win32_System_MessageQueuing" = [ "Win32_System" ];
+          "Win32_System_MixedReality" = [ "Win32_System" ];
+          "Win32_System_Ole" = [ "Win32_System" ];
+          "Win32_System_PasswordManagement" = [ "Win32_System" ];
+          "Win32_System_Performance" = [ "Win32_System" ];
+          "Win32_System_Performance_HardwareCounterProfiling" = [ "Win32_System_Performance" ];
+          "Win32_System_Pipes" = [ "Win32_System" ];
+          "Win32_System_Power" = [ "Win32_System" ];
+          "Win32_System_ProcessStatus" = [ "Win32_System" ];
+          "Win32_System_Recovery" = [ "Win32_System" ];
+          "Win32_System_Registry" = [ "Win32_System" ];
+          "Win32_System_RemoteDesktop" = [ "Win32_System" ];
+          "Win32_System_RemoteManagement" = [ "Win32_System" ];
+          "Win32_System_RestartManager" = [ "Win32_System" ];
+          "Win32_System_Restore" = [ "Win32_System" ];
+          "Win32_System_Rpc" = [ "Win32_System" ];
+          "Win32_System_Search" = [ "Win32_System" ];
+          "Win32_System_Search_Common" = [ "Win32_System_Search" ];
+          "Win32_System_SecurityCenter" = [ "Win32_System" ];
+          "Win32_System_Services" = [ "Win32_System" ];
+          "Win32_System_SetupAndMigration" = [ "Win32_System" ];
+          "Win32_System_Shutdown" = [ "Win32_System" ];
+          "Win32_System_StationsAndDesktops" = [ "Win32_System" ];
+          "Win32_System_SubsystemForLinux" = [ "Win32_System" ];
+          "Win32_System_SystemInformation" = [ "Win32_System" ];
+          "Win32_System_SystemServices" = [ "Win32_System" ];
+          "Win32_System_Threading" = [ "Win32_System" ];
+          "Win32_System_Time" = [ "Win32_System" ];
+          "Win32_System_TpmBaseServices" = [ "Win32_System" ];
+          "Win32_System_UserAccessLogging" = [ "Win32_System" ];
+          "Win32_System_Variant" = [ "Win32_System" ];
+          "Win32_System_VirtualDosMachines" = [ "Win32_System" ];
+          "Win32_System_WindowsProgramming" = [ "Win32_System" ];
+          "Win32_System_Wmi" = [ "Win32_System" ];
+          "Win32_UI" = [ "Win32" ];
+          "Win32_UI_Accessibility" = [ "Win32_UI" ];
+          "Win32_UI_ColorSystem" = [ "Win32_UI" ];
+          "Win32_UI_Controls" = [ "Win32_UI" ];
+          "Win32_UI_Controls_Dialogs" = [ "Win32_UI_Controls" ];
+          "Win32_UI_HiDpi" = [ "Win32_UI" ];
+          "Win32_UI_Input" = [ "Win32_UI" ];
+          "Win32_UI_Input_Ime" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_KeyboardAndMouse" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_Pointer" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_Touch" = [ "Win32_UI_Input" ];
+          "Win32_UI_Input_XboxController" = [ "Win32_UI_Input" ];
+          "Win32_UI_InteractionContext" = [ "Win32_UI" ];
+          "Win32_UI_Magnification" = [ "Win32_UI" ];
+          "Win32_UI_Shell" = [ "Win32_UI" ];
+          "Win32_UI_Shell_Common" = [ "Win32_UI_Shell" ];
+          "Win32_UI_Shell_PropertiesSystem" = [ "Win32_UI_Shell" ];
+          "Win32_UI_TabletPC" = [ "Win32_UI" ];
+          "Win32_UI_TextServices" = [ "Win32_UI" ];
+          "Win32_UI_WindowsAndMessaging" = [ "Win32_UI" ];
+          "Win32_Web" = [ "Win32" ];
+          "Win32_Web_InternetExplorer" = [ "Win32_Web" ];
+        };
+        resolvedDefaultFeatures = [
+          "Win32"
+          "Win32_Foundation"
+          "Win32_Networking"
+          "Win32_Networking_WinSock"
+          "Win32_System"
+          "Win32_System_IO"
+          "default"
+        ];
       };
       "windows-sys 0.52.0" = rec {
         crateName = "windows-sys";
@@ -56909,7 +59970,7 @@ rec {
         dependencies = [
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             usesDefaultFeatures = false;
           }
         ];
@@ -57282,7 +60343,22 @@ rec {
         ];
 
       };
-      "windows-threading" = rec {
+      "windows-threading 0.101.0" = rec {
+        crateName = "windows-threading";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "14lmjg3w6ka2da0q8fv887ap3z5c33cpwj5rrgifnr055bbl27jf";
+        libName = "windows_threading";
+        dependencies = [
+          {
+            name = "windows-link";
+            packageId = "windows-link 0.101.0";
+            usesDefaultFeatures = false;
+          }
+        ];
+
+      };
+      "windows-threading 0.2.1" = rec {
         crateName = "windows-threading";
         version = "0.2.1";
         edition = "2021";
@@ -57291,11 +60367,30 @@ rec {
         dependencies = [
           {
             name = "windows-link";
-            packageId = "windows-link";
+            packageId = "windows-link 0.2.1";
             usesDefaultFeatures = false;
           }
         ];
 
+      };
+      "windows-time" = rec {
+        crateName = "windows-time";
+        version = "0.101.0";
+        edition = "2024";
+        sha256 = "1xpg5m7yvl6gpm6g4iir6pa396b6wccvv0ajpy3mj28h2wxz4vhq";
+        libName = "windows_time";
+        dependencies = [
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.101.0";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "std" = [ "windows-core/std" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
       };
       "windows_aarch64_gnullvm" = rec {
         crateName = "windows_aarch64_gnullvm";
@@ -57623,7 +60718,7 @@ rec {
           }
           {
             name = "objc2-ui-kit";
-            packageId = "objc2-ui-kit";
+            packageId = "objc2-ui-kit 0.2.2";
             target = { target, features }: ("ios" == target."os" or null);
             features = [
               "UIApplication"
@@ -59102,18 +62197,6 @@ rec {
             ];
           }
           {
-            name = "object_store";
-            packageId = "object_store";
-            usesDefaultFeatures = false;
-            features = [
-              "aws-base"
-              "azure-base"
-              "fs"
-              "gcp-base"
-              "reqwest"
-            ];
-          }
-          {
             name = "once_cell";
             packageId = "once_cell";
           }
@@ -59671,7 +62754,26 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.101.0";
+            rename = "windows-26f2e2773eea2a46";
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "Win32_Media_Audio"
+              "Win32_Media_MediaFoundation"
+              "Win32_Security"
+              "Win32_Storage_Packaging_Appx"
+              "Win32_System_Com_StructuredStorage"
+              "Win32_System_Diagnostics_ToolHelp"
+              "Win32_System_LibraryLoader"
+              "Win32_System_Performance"
+              "Win32_System_Threading"
+              "Win32_System_Variant"
+            ];
+          }
+          {
+            name = "windows";
+            packageId = "windows 0.62.2";
+            rename = "windows-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
               "Foundation_Metadata"
@@ -59699,7 +62801,6 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
-              "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"
@@ -59725,7 +62826,14 @@ rec {
           }
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.101.0";
+            rename = "windows-core-26f2e2773eea2a46";
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+          }
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.62.2";
+            rename = "windows-core-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
           }
           {
@@ -60610,18 +63718,6 @@ rec {
             ];
           }
           {
-            name = "object_store";
-            packageId = "object_store";
-            usesDefaultFeatures = false;
-            features = [
-              "aws-base"
-              "azure-base"
-              "fs"
-              "gcp-base"
-              "reqwest"
-            ];
-          }
-          {
             name = "once_cell";
             packageId = "once_cell";
           }
@@ -61182,7 +64278,26 @@ rec {
           }
           {
             name = "windows";
-            packageId = "windows";
+            packageId = "windows 0.101.0";
+            rename = "windows-26f2e2773eea2a46";
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "Win32_Media_Audio"
+              "Win32_Media_MediaFoundation"
+              "Win32_Security"
+              "Win32_Storage_Packaging_Appx"
+              "Win32_System_Com_StructuredStorage"
+              "Win32_System_Diagnostics_ToolHelp"
+              "Win32_System_LibraryLoader"
+              "Win32_System_Performance"
+              "Win32_System_Threading"
+              "Win32_System_Variant"
+            ];
+          }
+          {
+            name = "windows";
+            packageId = "windows 0.62.2";
+            rename = "windows-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
               "Foundation_Metadata"
@@ -61210,7 +64325,6 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
-              "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"
@@ -61236,7 +64350,14 @@ rec {
           }
           {
             name = "windows-core";
-            packageId = "windows-core";
+            packageId = "windows-core 0.101.0";
+            rename = "windows-core-26f2e2773eea2a46";
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+          }
+          {
+            name = "windows-core";
+            packageId = "windows-core 0.62.2";
+            rename = "windows-core-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
           }
           {

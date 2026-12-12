@@ -10963,14 +10963,14 @@ struct AuthServer {
 }
 
 impl AuthServer {
-	/// Listen over TCP for `version`, accepting no session until the first `admit`.
+	/// Bind over TCP for `version`, starting the handshake on the first `admit`.
 	fn new(version: &str) -> Self {
 		let version: moq_net::Version = version.parse().unwrap();
 		let mut config = moq_tokio::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.version = vec![version];
 		let mut listener = crate::ffi::RUNTIME
-			.block_on(async { config.init(Default::default()).unwrap().listen().await })
+			.block_on(async { config.init(Default::default()).unwrap().bind().await })
 			.unwrap();
 		let addr = listener.tcp_local_addr().unwrap().to_string();
 		let (admit, mut admits) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -11218,7 +11218,7 @@ fn a_credential_rides_every_reconnect() {
 #[test]
 fn freeing_a_credential_offline_cancels_it() {
 	let server = AuthServer::new("moq-lite-07");
-	// Nothing answers SETUP yet, so the session stays offline.
+	// The server cannot finish the transport handshake before its first admit.
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 
 	let cancelled = mint(client, b"cancelled");

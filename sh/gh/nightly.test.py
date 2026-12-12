@@ -184,7 +184,14 @@ class NightlyTest(unittest.TestCase):
                 # Stubs measure nothing, so they need not wait for another session's benchmark.
                 BENCH_LOCK_HELD="1",
             )
-            for name in ("BENCH_BASE", "NEXTEST_PROFILE", "NIGHTLY_NO_JUNIT", "NIGHTLY_UNMATCHED", "NIGHTLY_FAIL_LIKE"):
+            for name in (
+                "BENCH_BASE",
+                "GITHUB_ACTIONS",
+                "NEXTEST_PROFILE",
+                "NIGHTLY_NO_JUNIT",
+                "NIGHTLY_UNMATCHED",
+                "NIGHTLY_FAIL_LIKE",
+            ):
                 env.pop(name, None)
             env.update(environment)
             result = subprocess.run(
@@ -233,6 +240,7 @@ class NightlyTest(unittest.TestCase):
                 subprocess.run([*git, "rev-parse", revision], capture_output=True, text=True, check=True).stdout.strip()
                 for revision in ("HEAD", "HEAD~1")
             )
+            subprocess.run([*git, "update-ref", "refs/remotes/origin/main", head], check=True)
             # This run is the newest scheduled one; the previous run's commit is the base.
             runs = json.dumps([{"databaseId": 2, "headSha": parent}, {"databaseId": 1, "headSha": head}])
             result, _ = self.run_group(
@@ -248,6 +256,21 @@ class NightlyTest(unittest.TestCase):
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual({base for base, _ in self.swole}, {parent})
+            # In Actions, the job holds an OIDC token, so a base outside main's history never
+            # builds, nor does one the checkout lacks, which a fetch could aim at origin/main.
+            subprocess.run([*git, "checkout", "-q", "-b", "side", parent], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "side"], check=True)
+            subprocess.run([*git, "checkout", "-q", "-"], check=True)
+            for outside in ("side", "+refs/heads/side:refs/remotes/origin/main"):
+                result, calls = self.run_group("rust-uring", cwd=repo, BENCH_BASE=outside, GITHUB_ACTIONS="true")
+                self.assertEqual(result.returncode, 1, outside)
+                self.assertIn("not in origin/main's history", result.stderr)
+                self.assertEqual(calls, [])
+            result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1", GITHUB_ACTIONS="true")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # A local run pairs with any revision, as against a release branch.
+            result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="side")
+            self.assertEqual(result.returncode, 0, result.stderr)
             # Without a base, swole times this commit alone.
             result, _ = self.run_group("rust-uring", cwd=repo)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -420,12 +443,13 @@ class NightlyTest(unittest.TestCase):
 class FuzzTest(unittest.TestCase):
     def run_fuzz(self, *args):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            # Resolved, since fuzz.sh works from `git rev-parse`'s path (macOS's /var is a symlink).
+            root = Path(directory).resolve()
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             script = root / "sh/rs/fuzz.sh"
             script.parent.mkdir(parents=True)
             shutil.copy(ROOT / "sh/rs/fuzz.sh", script)
-            target = root / "rs/moq-net/fuzz/fuzz_targets/lite.rs"
+            target = root / "fuzz/fuzz_targets/moq-net/lite.rs"
             target.parent.mkdir(parents=True)
             target.touch()
             corpus = root / "rs/moq-net/fuzz/corpus/lite"
@@ -434,6 +458,8 @@ class FuzzTest(unittest.TestCase):
             seeds = root / "rs/moq-net/fuzz/seeds/lite"
             seeds.mkdir(parents=True)
             (seeds / "generated").write_bytes(b"generated seed")
+            (root / "Cargo.lock").write_text("root lockfile")
+            (root / "fuzz/Cargo.lock").write_text("stale lockfile")
             binary = root / "bin"
             binary.mkdir()
             rustup = binary / "rustup"
@@ -443,14 +469,30 @@ class FuzzTest(unittest.TestCase):
             )
             rustup.chmod(0o755)
             cargo = binary / "cargo"
-            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >>"$FUZZ_CALLS"\n')
+            cargo.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" >>"$FUZZ_CALLS"\n'
+                'printf "%s\\n" "$CARGO_TARGET_DIR" >"$FUZZ_TARGET_DIR"\n'
+                'cp "$PWD/fuzz/Cargo.lock" "$FUZZ_LOCK" 2>/dev/null || true\n'
+            )
             cargo.chmod(0o755)
             (binary / "cargo-fuzz").symlink_to(cargo)
             calls = root / "calls"
-            env = dict(os.environ, PATH=f"{binary}:{os.environ['PATH']}", FUZZ_SYSROOT=str(root), FUZZ_CALLS=str(calls))
+            env = dict(
+                os.environ,
+                PATH=f"{binary}:{os.environ['PATH']}",
+                FUZZ_SYSROOT=str(root),
+                FUZZ_CALLS=str(calls),
+                FUZZ_TARGET_DIR=str(root / "target-dir"),
+                FUZZ_LOCK=str(root / "lock"),
+            )
+            env.pop("CARGO_TARGET_DIR", None)
             result = subprocess.run(["bash", str(script), *args], cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual((corpus / "discovery").read_bytes(), b"from the previous run")
             self.assertEqual((seeds / "generated").read_bytes(), b"generated seed")
+            if calls.exists():
+                # The last cargo call is cargo-fuzz's: it saw the root lockfile and target directory.
+                self.assertEqual((root / "lock").read_text(), "root lockfile")
+                self.assertEqual((root / "target-dir").read_text().strip(), str(root / "target"))
             return result, calls.read_text().splitlines() if calls.exists() else []
 
     def test_run_keeps_discoveries_writable_and_seeds_separate(self):
@@ -461,15 +503,22 @@ class FuzzTest(unittest.TestCase):
             [
                 "run --locked -q --manifest-path rs/moq-net/Cargo.toml --features fuzz --example fuzz-seeds -- "
                 "rs/moq-net/fuzz/seeds",
-                "fuzz run --fuzz-dir rs/moq-net/fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite "
-                "-- -runs=2",
+                "fuzz run --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite -- -runs=2",
             ],
         )
 
     def test_minimization_only_rewrites_the_evolved_corpus(self):
         result, calls = self.run_fuzz("--minimize", "lite")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["fuzz cmin --fuzz-dir rs/moq-net/fuzz lite rs/moq-net/fuzz/corpus/lite"])
+        self.assertEqual(calls, ["fuzz cmin --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite"])
+
+    def test_every_shim_is_a_target_of_the_fuzz_package(self):
+        # sh/rs/fuzz.sh finds a target by its shim; cargo-fuzz builds it by its `[[bin]]`.
+        manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text())
+        bins = {(target["name"], (ROOT / "fuzz" / target["path"]).resolve()) for target in manifest["bin"]}
+        shims = {(shim.stem, shim.resolve()) for shim in ROOT.glob("fuzz/fuzz_targets/*/*.rs")}
+        self.assertGreater(len(shims), 1)
+        self.assertEqual(bins, shims)
 
     def test_unknown_target_fails_before_running_cargo(self):
         result, calls = self.run_fuzz("missing")

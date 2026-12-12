@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import signal
 import subprocess
@@ -269,8 +270,13 @@ def load_script(path: Path, mesh: Mesh) -> Script:
         events.append(event)
     known = doc.get("known", [])
     for item in known:
-        if set(item) - {"check", "kind", "event", "quest"} or "check" not in item or "quest" not in item:
-            raise ValueError(f"{path}: a known entry has `check`, `quest`, and optionally `kind` and `event`")
+        if set(item) - {"check", "kind", "event", "build", "quest"} or "check" not in item or "quest" not in item:
+            raise ValueError(f"{path}: a known entry has `check`, `quest`, and optionally `kind`, `event`, and `build`")
+        if "build" in item:
+            if item["build"] not in {"old", "new"}:
+                raise ValueError(f"{path}: known `build` must be 'old' or 'new', got {item['build']!r}")
+            if item["check"] != "unfed":
+                raise ValueError(f"{path}: known `build` applies only to `unfed` checks, got {item['check']!r}")
     return Script(
         start=start,
         quiet=seconds(doc.get("quiet", "3s"), "quiet"),
@@ -312,7 +318,29 @@ SESSION = re.compile(r'session="([0-9a-f]+)"')
 NEGOTIATED = re.compile(r'session="([0-9a-f]+)".*\bnegotiated version=(\S+)')
 GOAWAY = re.compile(r"received goaway", re.IGNORECASE)
 
-QUIET = re.compile(r"^(moq_relay_route_|moq_relay_control_[rt]x_messages_total\|class=announce)")
+# How often each shaper prints its counters, which is how a link's bytes are read mid-run.
+SHAPER_REPORT = "250ms"
+
+
+def shaper_bytes(log: Path) -> int:
+    """The bytes a shaper received both ways as of the newest counter line in its log: UDP
+    payload, so QUIC's framing, acknowledgments, and retransmissions too, and datagrams loss or a
+    full queue then dropped, and those the kernel held while a reopen stopped it. 0 before its first."""
+    with log.open("rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - 8192))
+        lines = f.read().decode(errors="replace").splitlines()
+    for line in reversed(lines):
+        if line.startswith("{"):
+            try:
+                stats = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # the window cut the line in two
+            return stats["up"]["bytes"] + stats["down"]["bytes"]
+    return 0
+
+
+# A release that counts no control messages still counts their bytes, so its quiet is seen too.
+QUIET = re.compile(r"^(moq_relay_route_|moq_relay_control_[rt]x_(messages|bytes)_total\|class=announce)")
 
 
 def parse_metrics(text: str) -> dict[str, float]:
@@ -709,7 +737,9 @@ connect = [{", ".join(peers)}]
             self.totals.restart()
         self.negotiated.restart()
         self.started = time.time()
-        self.proc.start([build.binary, str(path)])
+        # The config's level alone, since an inherited one would hide the INFO lines link versions are read from.
+        env = {k: v for k, v in os.environ.items() if k not in ("RUST_LOG", "MOQ_LOG_LEVEL")}
+        self.proc.start([build.binary, str(path)], env)
         deadline = time.time() + 30
         while time.time() < deadline:
             if not self.proc.alive:
@@ -842,6 +872,8 @@ class Run:
                 str(profile),
                 "--report",
                 str(self.dir / f"shaper-{link.name}.json"),
+                "--report-interval",
+                SHAPER_REPORT,
             ]
         )
         time.sleep(0.2)
@@ -879,10 +911,14 @@ class Run:
 
     # ── events ──
 
+    def link_bytes(self) -> dict[str, int]:
+        return {name: shaper_bytes(proc.log) for name, proc in self.shapers.items()}
+
     def measure(self, name: str, kind: str, apply, targets: set[str], **extra) -> dict:
         """Apply one fault, wait for the mesh to go quiet, and report what it cost."""
         self.readers()
         before = self.snapshot()
+        links_before = self.link_bytes()
         versions_before = self.versions()
         start = time.time()
         print(f"[{time.strftime('%H:%M:%S')}] {name}", flush=True)
@@ -890,6 +926,7 @@ class Run:
         quiet_at, fed_at, unfed, unrouted = self.settle(restored, self.baseline(kind))
         end = time.time()
         after = self.snapshot()
+        links_after = self.link_bytes()
         self.readers()
         versions = self.versions()
         lite07 = {name for v in (versions_before, versions) for name, version in v.items() if is_lite07(version)}
@@ -916,6 +953,7 @@ class Run:
                 for way in ("tx", "rx")
                 for unit in ("messages", "bytes")
             },
+            "wire": {link: links_after[link] - links_before[link] for link in links_after},
             "routes": {
                 "changed": pick(total, "moq_relay_route_changes_total"),
                 "rewritten": pick(total, "moq_relay_route_rewrites_total"),
@@ -944,6 +982,9 @@ class Run:
             "versions": versions,
             "readers": self.reader_report(start, end, targets),
         }
+        # Quiet waits on every dialed link, so one left down means the event never settled.
+        if down := [link for link, version in versions.items() if version == "down"]:
+            self.violation(report, "down", down)
         self.check(report, unfed, unrouted)
         self.events.append(report)
         return report
@@ -956,11 +997,13 @@ class Run:
         )
 
     def settle(self, restored: float, routed: bool) -> tuple[float | None, float | None, list[dict], list[dict]]:
-        """Wait, up to `settle`, until no route or announce counter moved for `quiet` and every
-        reader with a route or a follow online is reading, and with `routed`, every reader has a route. Returns when
-        each happened, or None, and who was not."""
+        """Wait, up to `settle`, until every link its dialer's build dials holds a session, no route or
+        announce counter moved for `quiet`, and every reader with a route or a follow online is
+        reading, and with `routed`, every reader has a route. Returns when each happened, or None,
+        and who was not."""
         deadline = restored + self.script.settle
-        quiet_at = fed_at = None
+        quiet_at = fed_at = linked_at = None
+        first = True
         while True:
             now = time.time()
             unfed, unrouted = self.hungry(now, restored)
@@ -968,9 +1011,20 @@ class Run:
                 fed_at = None
             elif fed_at is None:
                 fed_at = now
+            # Every event restores what it faulted, so each dialed link, including one a roll added
+            # or one still connecting from an earlier event, is waited for, and quiet restarts
+            # whenever one drops again, so its connect cost cannot land in the next event.
+            if "down" in self.versions().values():
+                linked_at = None
+            elif linked_at is None:
+                # Up from the first poll, they never went down after the fault ended; otherwise
+                # stamped after the checks above, so their time never counts toward quiet.
+                linked_at = restored if first else time.time()
+            first = False
             # After reading the readers, which takes a while, so counters that moved meanwhile count.
-            last = max(self.changed(), restored)
-            quiet_at = last if time.time() - last >= self.script.quiet else None
+            # Quiet counts from the links' return too, so what they announce on it is waited for.
+            last = max(self.changed(), restored, linked_at or restored)
+            quiet_at = last if linked_at is not None and time.time() - last >= self.script.quiet else None
             if (quiet_at is not None and fed_at is not None) or now >= deadline:
                 return quiet_at, fed_at, unfed, unrouted
             time.sleep(POLL * 2)
@@ -1047,19 +1101,21 @@ class Run:
                     if path not in followed or not (shown or state.online):
                         continue
                     if state.last is None or state.last < restored or now - state.last > self.script.stall:
-                        unfed.append(
-                            {
-                                "reader": relay.name,
-                                "path": path,
-                                "since_s": None if state.last is None else round(now - state.last, 1),
-                                # Stuck: the track of the broadcast it holds ended and the follow
-                                # never handed out another. Starved: it holds one whose groups stopped.
-                                "kind": "stuck" if state.ended is not None else "starved",
-                                "ended": state.ended,
-                                # Its last read as of this observation, which a strand begins from.
-                                "last": state.last,
-                            }
-                        )
+                        item = {
+                            "reader": relay.name,
+                            "path": path,
+                            "since_s": None if state.last is None else round(now - state.last, 1),
+                            # Stuck: the track of the broadcast it holds ended and the follow
+                            # never handed out another. Starved: it holds one whose groups stopped.
+                            "kind": "stuck" if state.ended is not None else "starved",
+                            "ended": state.ended,
+                            # Its last read as of this observation, which a strand begins from.
+                            "last": state.last,
+                        }
+                        build = getattr(relay, "build", None)
+                        if build is not None:
+                            item["build"] = build.name
+                        unfed.append(item)
         return unfed, unrouted
 
     def check(self, report: dict, unfed: list[dict], unrouted: list[dict]) -> None:
@@ -1095,12 +1151,17 @@ class Run:
         groups = {}
         for item in unfed:
             key = (item["reader"], item["path"])
-            began = strands.get(key) or {"name": report["name"], "kind": report["kind"], "last": item["last"]}
+            began = strands.get(key) or {
+                "name": report["name"],
+                "kind": report["kind"],
+                "last": item["last"],
+                "build": item.get("build"),
+            }
             strands[key] = began
-            groups.setdefault((began["name"], item["kind"]), (began, []))[1].append(item)
+            groups.setdefault((began["name"], item["kind"], began.get("build")), (began, []))[1].append(item)
         self.strands = strands
-        for (name, kind), (began, items) in groups.items():
-            self.violation(report, "unfed", items, kind, None if name == report["name"] else began)
+        for (name, kind, build), (began, items) in groups.items():
+            self.violation(report, "unfed", items, kind, None if name == report["name"] else began, build)
         if shown:
             self.violation(report, "shown", shown)
         died = [proc.name for proc in self.procs() if proc.died]
@@ -1108,11 +1169,23 @@ class Run:
             self.violation(report, "died", died)
 
     def violation(
-        self, report: dict, check: str, items: list, kind: str | None = None, began: dict | None = None
+        self,
+        report: dict,
+        check: str,
+        items: list,
+        kind: str | None = None,
+        began: dict | None = None,
+        build: str | None = None,
     ) -> None:
         """Record a violation of `report`'s event, or one carried from the earlier event `began`,
         which names the event whose known entries it is matched against."""
         event = (began or report)["kind"]
+        if build is None:
+            build = (
+                began.get("build")
+                if began
+                else (items[0].get("build") if items and isinstance(items[0], dict) else None)
+            )
         # The start is the baseline before any fault, so no known flaw excuses it.
         known = next(
             (
@@ -1122,6 +1195,7 @@ class Run:
                 and k["check"] == check
                 and k.get("kind", kind) == kind
                 and k.get("event", event) == event
+                and ("build" not in k or k["build"] == build)
             ),
             None,
         )
@@ -1368,6 +1442,7 @@ COLUMNS = (
     "Quiet (s)",
     "Fed (s)",
     "Announce msgs / bytes",
+    "Link bytes",
     "Changed",
     "Rewritten",
     "DEAD sent/recv",
@@ -1379,11 +1454,13 @@ COLUMNS = (
 )
 
 NOTE = (
-    "Quiet is how long after the fault ended until the last route or announce message moved, once "
-    "nothing more moved for the script's quiet window, and Fed until every reader whose relay shows "
-    "its live broadcast, or whose follow holds it online, read a group sent after the fault; `-` "
-    "never settled. Message counts are "
-    "summed over every relay's sent side. Route counts "
+    "Quiet is how long after the fault ended until the later of the last route or announce message "
+    "and every dialed link's return, once those links were up and nothing more moved for the script's quiet window, "
+    "and Fed until every reader whose relay shows its live broadcast, or whose follow holds it "
+    "online, read a group sent after the fault; `-` never settled. Message counts are "
+    "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
+    "received either way while up, dropped datagrams too, QUIC's framing and retransmissions included, so "
+    "the media readers pull through the event too. Route counts "
     "cover moq-lite-07 relays only (n/a when none). Readers hit counts reader paths that paused "
     "longer than 0.5s; bystanders are readers whose relay and broadcast source were both outside "
     "the fault. End, Start, End counts reader paths whose broadcast went offline, came back, and "
@@ -1416,6 +1493,7 @@ def event_row(event: dict) -> str:
             seconds_cell(event["quiet_s"]),
             seconds_cell(event["fed_s"]),
             f"{announce['tx_messages']} / {announce['tx_bytes']}",
+            sum(event["wire"].values()),
             route("changed"),
             route("rewritten"),
             f"{route('sent', 'dead')}/{route('received', 'dead')}",
@@ -1540,7 +1618,10 @@ def main() -> int:
     run.add_argument("--old", default="")
     run.add_argument("--old-versions", default="")
     run.add_argument("--report", type=Path, required=True)
-    run.add_argument("--log", default="info", help="the relays' log level")
+    # Link versions are read from the relays' INFO `negotiated` lines, so nothing quieter.
+    run.add_argument(
+        "--log", default="info", type=str.lower, choices=["info", "debug", "trace"], help="the relays' log level"
+    )
     args = parser.parse_args()
     if args.command == "run" and args.follow < 0:
         parser.error("--follow must be 0 (all) or more")

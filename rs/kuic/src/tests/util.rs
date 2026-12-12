@@ -5,6 +5,7 @@ use std::{
 	io::{self, Write},
 	mem,
 	net::{Ipv6Addr, SocketAddr, UdpSocket},
+	rc::Rc,
 	str,
 	sync::{Arc, LazyLock, Mutex},
 	task::Poll,
@@ -21,7 +22,7 @@ use tracing::{debug_span, trace};
 
 use super::crypto::rustls::QuicServerConfig;
 use super::*;
-pub(super) use crate::sim::{Bottleneck, Link, QueueStats, Rules};
+pub(super) use crate::sim::{Bottleneck, Clock, Link, QueueStats, Rules};
 use crate::{
 	Duration, Instant,
 	connection::{Datagrams, Streams, WindowState},
@@ -110,9 +111,11 @@ impl Pair {
 
 	pub(super) fn new_from_endpoint(client: Endpoint, server: Endpoint) -> Self {
 		let now = Instant::now();
+		// Shared, so both sides stamp and check tokens on one wall clock
+		let clock = Rc::new(Clock::new(now));
 		let mut pair = Self {
-			server: TestEndpoint::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433)),
-			client: TestEndpoint::new(client, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 44433)),
+			server: TestEndpoint::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433), clock.clone()),
+			client: TestEndpoint::new(client, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 44433), clock),
 			epoch: now,
 			time: now,
 			mtu: DEFAULT_MTU,
@@ -444,6 +447,9 @@ pub(super) struct TestEndpoint {
 	pub(super) waiting_incoming: Vec<Incoming>,
 	/// Every draining and drained endpoint event, in the order connections raised them
 	pub(super) lifecycle: Vec<(ConnectionHandle, Lifecycle)>,
+	/// The ambient clock while the endpoint or its connections run, so their token stamps read
+	/// the test's instants
+	clock: Rc<Clock>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -469,7 +475,7 @@ pub(super) fn validate_incoming(incoming: &Incoming) -> IncomingConnectionBehavi
 }
 
 impl TestEndpoint {
-	fn new(endpoint: Endpoint, addr: SocketAddr) -> Self {
+	fn new(endpoint: Endpoint, addr: SocketAddr, clock: Rc<Clock>) -> Self {
 		Self {
 			endpoint,
 			addr,
@@ -488,6 +494,7 @@ impl TestEndpoint {
 			handle_incoming: Box::new(|_| IncomingConnectionBehavior::Accept),
 			waiting_incoming: Vec::new(),
 			lifecycle: Vec::new(),
+			clock,
 		}
 	}
 
@@ -522,6 +529,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn drive_incoming(&mut self, now: Instant, remote: SocketAddr) {
+		let _clock = self.clock.enter(now);
 		if let Some(socket) = &self.socket {
 			loop {
 				let mut buf = [0; 8192];
@@ -568,7 +576,7 @@ impl TestEndpoint {
 							self.reject(incoming);
 						}
 						IncomingConnectionBehavior::Retry => {
-							self.retry(incoming);
+							self.retry(incoming, now);
 						}
 						IncomingConnectionBehavior::Wait => {
 							self.waiting_incoming.push(incoming);
@@ -604,6 +612,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn drive_outgoing(&mut self, now: Instant) {
+		let _clock = self.clock.enter(now);
 		let buffer_size = self.endpoint.max_udp_payload_size() as usize;
 		let mut buf = Vec::with_capacity(buffer_size);
 
@@ -714,6 +723,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn try_accept(&mut self, incoming: Incoming, now: Instant) -> Result<ConnectionHandle, ConnectionError> {
+		let _clock = self.clock.enter(now);
 		let mut buf = Vec::new();
 		match self.endpoint.accept(incoming, now, &mut buf) {
 			Ok((ch, conn)) => {
@@ -762,7 +772,8 @@ impl TestEndpoint {
 		error.cause
 	}
 
-	pub(super) fn retry(&mut self, incoming: Incoming) {
+	pub(super) fn retry(&mut self, incoming: Incoming, now: Instant) {
+		let _clock = self.clock.enter(now);
 		let mut buf = Vec::new();
 		let transmit = self.endpoint.retry(incoming, &mut buf).unwrap();
 		let size = transmit.size;

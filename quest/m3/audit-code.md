@@ -19,6 +19,27 @@ Baseline: 2026-11-23 at `890ea4e531` (before the 0.22.0 cut). `just js dead-code
 - Simplification: codec importers forwarding `demand`/`flush`/`finish`/`abort`/`cut`/`discontinuity`/`seek` (API proposal); largest `moq-net` modules and bindings forwarding layers (lite and IETF `GroupServe` unification was dropped on 2026-12-07).
 - Lints: already gated (`allow_attributes_without_reason`, unfulfilled `expect`s across Linux/macOS/Windows, unused `biome-ignore`, ruff `RUF100`, pyright in `py/moq-rs`), so focus on what those miss: Swift warnings in Nightly macOS logs, `typescript-eslint` `no-deprecated`, CARLA pyright, moving crate-wide test `expect(clippy::disallowed_methods)` onto clock-reading items so `set_var`/`remove_var` can move into `clippy.toml` (decided 2026-10-31). Keep `fetch_update` while MSRV is 1.91 and AVFoundation `devicesWithMediaType` while macOS < 14 is supported.
 
+### Test coverage
+
+Carried over from the removed `tests` audit.
+
+Baseline: 2026-11-23 at `890ea4e531` (Nightly `45242597151` `rust-coverage` at `b29b90be29`, measured via `just rs coverage`):
+`moq-auth` 98.1%, `moq-mux` 97.7%, `moq-hls` 97.6%, `hang` 97.5%, `moq-net` 96.1%, `kuic` 96.0%, `libmoq` 96.0%, `moq-audio` 95.9%, `moq-gst` 95.7%, `moq-relay` 95.3%, `kongest` 95.0%, `moq-json` 94.4%, `kio` 93.9%, `qmux` 93.6%, `moq-ffi` 93.2%, `moq-rtmp` 93.1%, `moq-webrtc` 93.0%, `moq-tokio` 92.4%, `moq-uring` 89.6%, `moq-cli` 87.2%, `moq-e2ee` 86.2%, `moq-video` 65.3%, `moq-nvenc` 44.9%, `moq-v4l` 17.4%, `moq-vaapi` 12.2%.
+In Nightly `45242597151`, `js-coverage` stopped at `js/net` (`lite` 96.7%, `ietf` 94.3%, `origin` 97.8%, `track` 97.9%, `resume` 94.9%) due to a failure in `widened_max_age.test.ts`; the next night's passed, so start from a Nightly whose `js-coverage` covered every package. The flake was fixed by [moq-dev/moq#9607](https://github.com/moq-dev/moq/pull/9607).
+
+Test cost belongs to [audit-cost](/quest/m3/audit-cost.md).
+
+#### Check first
+
+- Start from Nightly's `rust-coverage` and `js-coverage` artifacts (`just rs coverage`, `just js coverage`) rather than re-running the instrumented workspace. Confirm every Nightly test leg (every `rs features` shard, `rs audio-devices`, `js coverage`) passed before calling a file untested.
+- Uncovered `pub` functions: walk lcov `DA:` records outside tests/benches/fuzz. At `b29b90be29`, gaps clustered in `moq-ffi` (33 fns: datagram/cancel/error helpers), `libmoq` (20 fns: datagram tracks, session stats), `kuic` (20), `moq-relay` (12), and `moq-auth` (7: HTTP `serve`/`serve_unix`/`client::connect`).
+- Bun undercounts a module loaded again with a query suffix; verify JS gaps before acting, and never merge packages into one `bun test` process.
+- `just gh check` gates `#[ignore]` tests and other opt-in targets with no CI caller against `sh/gh/test-inventory.allow`.
+- Sample `fix` commits since `890ea4e531` for missing regression tests (counting `#[kio::test]`; `d28ba17ddc` BBR3 pacing was the lone non-bench fix without a unit test in the prior 80).
+- Check wall-clock sleeps in binding tests (`go/wrapper/moq_test.go:1800` polls goroutine cleanup; `py/moq-ffi/tests/exit_inside_callback.py:49` intentionally releases the GIL).
+- Re-check every `.agents/skills/verify-*/SKILL.md` TLA+ model and `js/*/verify/` model against its covered files since its sync commit (decided 2026-11-10).
+- Check whether [interop bindings](/quest/0.22.0/interop-bindings.md) and [GPU CI](/quest/m3/gpu-ci.md) landed before re-auditing the tests they own.
+
 ## Audit
 
 - code

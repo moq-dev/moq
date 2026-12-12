@@ -6,7 +6,7 @@
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^5",
-		"typescript": "7.0.2",
+		"typescript": "7.1.1-rc",
 		"wrangler": "^4.170.0"
 	},
 	"//overrides": "Drop this when upstream stops pinning vulnerable undici and ws.",
