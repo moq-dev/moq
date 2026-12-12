@@ -1,11 +1,11 @@
-publishing smoke-js-web-4342-3317.hang (fake camera, vite) to https://quichemoq.dev:443
+publishing smoke-js-web-4568-7339.hang (fake camera, vite) to https://quichemoq.dev:443
 [page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] https://quichemoq.dev:443 WebTransport not open after 500ms; dialing a second
-[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001931us. Timeout:4s num_undecryptable_packets: 0 {}).
-[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000843us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001563us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://quichemoq.dev/: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000360us. Timeout:4s num_undecryptable_packets: 0 {}).
 [page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
-    at http://localhost:44467/assets/index-DZqcu1Fe.js:1:531258
-    at async b6 (http://localhost:44467/assets/index-DZqcu1Fe.js:1:531117)
-    at async y6 (http://localhost:44467/assets/index-DZqcu1Fe.js:1:529706)
-    at async g6 (http://localhost:44467/assets/index-DZqcu1Fe.js:1:528291)
-    at async http://localhost:44467/assets/index-DZqcu1Fe.js:1:629577
+    at http://localhost:46579/assets/index-DZqcu1Fe.js:1:531258
+    at async b6 (http://localhost:46579/assets/index-DZqcu1Fe.js:1:531117)
+    at async y6 (http://localhost:46579/assets/index-DZqcu1Fe.js:1:529706)
+    at async g6 (http://localhost:46579/assets/index-DZqcu1Fe.js:1:528291)
+    at async http://localhost:46579/assets/index-DZqcu1Fe.js:1:629577

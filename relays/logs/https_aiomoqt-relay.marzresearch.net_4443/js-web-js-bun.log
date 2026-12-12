@@ -3,19 +3,19 @@ https://aiomoqt-relay.marzresearch.net:4443 negotiated ALPN: moqt-22
 peer SETUP options: vars=[0x6=16] bytes=[0x7:17B, 0xa11c1d:16B]
 connected version=moq-transport-22
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-js-web-4342-27051.hang active=true
-subscribe start: id=2 broadcast=smoke-js-web-4342-27051.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-js-web-4342-27051.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-js-web-4342-27051.hang track=catalog.json
-subscribe start: id=4 broadcast=smoke-js-web-4342-27051.hang track=video
-join head: group=453 objects=1
-subscribe written: id=4 broadcast=smoke-js-web-4342-27051.hang track=video
-subscribe ok: id=4 broadcast=smoke-js-web-4342-27051.hang track=video
+announced: broadcast=smoke-js-web-4568-6230.hang active=true
+subscribe start: id=2 broadcast=smoke-js-web-4568-6230.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-js-web-4568-6230.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-js-web-4568-6230.hang track=catalog.json
+subscribe start: id=4 broadcast=smoke-js-web-4568-6230.hang track=video
+join head: group=601 objects=1
+subscribe written: id=4 broadcast=smoke-js-web-4568-6230.hang track=video
+subscribe ok: id=4 broadcast=smoke-js-web-4568-6230.hang track=video
 a head with an End of Range cannot be stitched, joining at the next whole group
-dropping a group with no head: alias=1 group=455500 start=400000
-received 7036 bytes from smoke-js-web-4342-27051.hang
+dropping a group with no head: alias=1 group=621300 start=349700
+received 7036 bytes from smoke-js-web-4568-6230.hang
 subscribe_namespace error: connection error: closed (source=session)
-announced: broadcast=smoke-js-web-4342-27051.hang active=false
+announced: broadcast=smoke-js-web-4568-6230.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
   streamErrorCode: null,
@@ -49,5 +49,5 @@ broadcast discovery failed; broadcasts resolve on request only. WebTransportErro
   DATA_CLONE_ERR: 25,
   toString: [Function: toString],
 }
-subscribe error: id=2 broadcast=smoke-js-web-4342-27051.hang track=catalog.json error=remote error: 0 (connection error: closed)
-subscribe error: id=4 broadcast=smoke-js-web-4342-27051.hang track=video error=remote error: 0 (connection error: closed)
+subscribe error: id=2 broadcast=smoke-js-web-4568-6230.hang track=catalog.json error=remote error: 0 (connection error: closed)
+subscribe error: id=4 broadcast=smoke-js-web-4568-6230.hang track=video error=remote error: 0 (connection error: closed)

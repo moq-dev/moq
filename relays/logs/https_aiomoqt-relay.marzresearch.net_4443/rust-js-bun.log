@@ -1,20 +1,21 @@
+https://aiomoqt-relay.marzresearch.net:4443 WebTransport not open after 500ms; dialing a second
 https://aiomoqt-relay.marzresearch.net:4443 connected via WebTransport
 https://aiomoqt-relay.marzresearch.net:4443 negotiated ALPN: moqt-22
 peer SETUP options: vars=[0x6=16] bytes=[0x7:17B, 0xa11c1d:16B]
 connected version=moq-transport-22
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-rust-4342-11821.hang active=true
-subscribe start: id=2 broadcast=smoke-rust-4342-11821.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-rust-4342-11821.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-rust-4342-11821.hang track=catalog.json
-subscribe start: id=4 broadcast=smoke-rust-4342-11821.hang track=0.avc3
-join head: group=10347 objects=1
-subscribe written: id=4 broadcast=smoke-rust-4342-11821.hang track=0.avc3
-subscribe ok: id=4 broadcast=smoke-rust-4342-11821.hang track=0.avc3
-received 6709 bytes from smoke-rust-4342-11821.hang
-join head: group=62911 objects=253923
+announced: broadcast=smoke-rust-4568-23024.hang active=true
+subscribe start: id=2 broadcast=smoke-rust-4568-23024.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-rust-4568-23024.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-rust-4568-23024.hang track=catalog.json
+subscribe start: id=4 broadcast=smoke-rust-4568-23024.hang track=0.avc3
+join head: group=10351 objects=1
+subscribe written: id=4 broadcast=smoke-rust-4568-23024.hang track=0.avc3
+subscribe ok: id=4 broadcast=smoke-rust-4568-23024.hang track=0.avc3
+received 7230 bytes from smoke-rust-4568-23024.hang
+join head: group=1016931 objects=30713
 subscribe_namespace error: connection error: closed (source=session)
-announced: broadcast=smoke-rust-4342-11821.hang active=false
+announced: broadcast=smoke-rust-4568-23024.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
   streamErrorCode: null,
@@ -48,5 +49,5 @@ broadcast discovery failed; broadcasts resolve on request only. WebTransportErro
   DATA_CLONE_ERR: 25,
   toString: [Function: toString],
 }
-subscribe error: id=2 broadcast=smoke-rust-4342-11821.hang track=catalog.json error=remote error: 0 (connection error: closed)
-subscribe error: id=4 broadcast=smoke-rust-4342-11821.hang track=0.avc3 error=remote error: 0 (connection error: closed)
+subscribe error: id=2 broadcast=smoke-rust-4568-23024.hang track=catalog.json error=remote error: 0 (connection error: closed)
+subscribe error: id=4 broadcast=smoke-rust-4568-23024.hang track=0.avc3 error=remote error: 0 (connection error: closed)

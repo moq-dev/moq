@@ -1,12 +1,12 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
 [page] https://moqt.nokiaresearch.com:4443 WebTransport not open after 500ms; dialing a second
-[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001545us. Timeout:4s num_undecryptable_packets: 0 {}).
-[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000626us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000495us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000473us. Timeout:4s num_undecryptable_packets: 0 {}).
 [page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
-    at http://localhost:45317/assets/index-DZqcu1Fe.js:1:531258
-    at async b6 (http://localhost:45317/assets/index-DZqcu1Fe.js:1:531117)
-    at async y6 (http://localhost:45317/assets/index-DZqcu1Fe.js:1:529706)
-    at async g6 (http://localhost:45317/assets/index-DZqcu1Fe.js:1:528291)
-    at async http://localhost:45317/assets/index-DZqcu1Fe.js:1:629577
-decoded 0 frames from smoke-js-web-4342-30784.hang (vite)
+    at http://localhost:36133/assets/index-DZqcu1Fe.js:1:531258
+    at async b6 (http://localhost:36133/assets/index-DZqcu1Fe.js:1:531117)
+    at async y6 (http://localhost:36133/assets/index-DZqcu1Fe.js:1:529706)
+    at async g6 (http://localhost:36133/assets/index-DZqcu1Fe.js:1:528291)
+    at async http://localhost:36133/assets/index-DZqcu1Fe.js:1:629577
+decoded 0 frames from smoke-js-web-4568-22297.hang (vite)

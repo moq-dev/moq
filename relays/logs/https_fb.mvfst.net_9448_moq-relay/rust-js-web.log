@@ -5,15 +5,15 @@
 [page] https://fb.mvfst.net:9448 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[0x7:21B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4342-2117.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4342-2117.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4342-2117.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4342-2117.hang track=catalog.json
-[page] joining fetch: id=4 group=10332
-[page] received catalog hang smoke-rust-4342-2117.hang {video: Object, sync: Object}
-[page] subscribe start: id=6 broadcast=smoke-rust-4342-2117.hang track=0.avc3
-[page] join head: group=10332 objects=1
-[page] subscribe written: id=6 broadcast=smoke-rust-4342-2117.hang track=0.avc3
-[page] subscribe ok: id=6 broadcast=smoke-rust-4342-2117.hang track=0.avc3
-[page] joining fetch: id=8 group=67303
-decoded 8 frames from smoke-rust-4342-2117.hang (vite)
+[page] announced: broadcast=smoke-rust-4568-2279.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4568-2279.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4568-2279.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4568-2279.hang track=catalog.json
+[page] joining fetch: id=4 group=10331
+[page] received catalog hang smoke-rust-4568-2279.hang {video: Object, sync: Object}
+[page] subscribe start: id=6 broadcast=smoke-rust-4568-2279.hang track=0.avc3
+[page] join head: group=10331 objects=1
+[page] subscribe written: id=6 broadcast=smoke-rust-4568-2279.hang track=0.avc3
+[page] subscribe ok: id=6 broadcast=smoke-rust-4568-2279.hang track=0.avc3
+[page] joining fetch: id=8 group=63330
+decoded 19 frames from smoke-rust-4568-2279.hang (vite)
