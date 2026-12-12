@@ -129,7 +129,8 @@ impl<E: CatalogExt> Subscribing<E> {
 	/// whenever it answers. Once it is refused, the subscription resolves to whatever MSF
 	/// answers, and fails with hang's refusal if MSF is refused too.
 	///
-	/// A consumer reading MSF keeps asking for hang, at most every 30 s, and switches to it once
+	/// A consumer reading MSF keeps asking for hang, after 1 s and then twice as long after each
+	/// refusal, up to every five minutes, and switches to it once
 	/// it answers: a refusal may only mean the hang catalog did not exist yet. Its next catalog
 	/// is then hang's, with the sections MSF does not carry, such as `sync` and `include`.
 	pub fn hang_or_msf(broadcast: &moq_net::broadcast::Consumer) -> Self {
