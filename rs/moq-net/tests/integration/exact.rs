@@ -149,6 +149,23 @@ async fn subscribed(version: &str) {
 	}
 }
 
+/// A peer's claim between two nested exact paths of the viewer's handle is filed at the deeper
+/// exact path, where the viewer lists it and reads through it.
+async fn nested(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let source = produce_origin(1);
+	let viewer = produce_origin(2);
+	let claim = source.claim("room/a", origin::RouteOptions::default()).unwrap();
+	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
+	let exact = viewer.scope_exact("", &nested).unwrap();
+	let _pair = link(version, source.consume(), &exact).await;
+	kio::clock::sleep(Duration::from_millis(500)).await;
+
+	let mut routes = viewer.consume().routes();
+	assert_eq!(listed(&mut routes).await, ["room/a/b"], "{version}");
+	drop(claim);
+}
+
 macro_rules! exact_tests {
 	($($name:ident: $test:ident($($arg:expr),*),)*) => {
 		$(
@@ -169,4 +186,7 @@ exact_tests! {
 	subscribed_lite06: subscribed("moq-lite-06"),
 	subscribed_lite07: subscribed("moq-lite-07"),
 	subscribed_ietf22: subscribed("moq-transport-22"),
+	nested_lite06: nested("moq-lite-06"),
+	nested_lite07: nested("moq-lite-07"),
+	nested_ietf22: nested("moq-transport-22"),
 }

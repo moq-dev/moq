@@ -2337,7 +2337,7 @@ fn a_filing_counts_an_escaped_slash_as_part_of_its_segment() {
 	scope.insert(r"src/a\/b".parse().unwrap());
 	let requested = Path::new("src").unwrap();
 	assert_eq!(
-		filed(&scope, &requested, |_| true),
+		filed(&scope, None, &requested, |_| true),
 		[(Path::new(r"src/a\/b").unwrap(), 1)]
 	);
 }
@@ -11391,6 +11391,32 @@ async fn scope_exact_lists_only_its_paths_between_nested_ones() {
 	listed.sort();
 	assert_eq!(listed, ["room", "room/a", "room/a/b"]);
 	covering.assert_next_wait();
+}
+
+/// A claim between two nested exact paths is filed at the exact path beneath it, so other
+/// readers list it where it serves, rather than at a path the exact limit hides.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one() {
+	let producer = origin(1).produce();
+	let exact = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+	let claim = exact.claim("room/a", RouteOptions::default()).unwrap();
+
+	let consumer = producer.consume();
+	let mut announced = consumer.routes();
+	assert_eq!(next_start(&mut announced).await, "room/a/b");
+	announced.assert_next_wait();
+
+	let through = consumer.request("room/a/b", None);
+	let request = queued(&claim).await;
+	assert_eq!(request.path().as_str(), "room/a/b");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+
+	// A claim at an exact path stays there, serving the deeper one too.
+	let _room = exact.claim("room", RouteOptions::default()).unwrap();
+	assert_eq!(next_start(&mut announced).await, "room");
 }
 
 /// A handle limited to exact paths never routes for the whole tree, even when its exact path is

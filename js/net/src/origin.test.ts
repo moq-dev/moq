@@ -3983,6 +3983,24 @@ test("an exact scope only narrows", () => {
 	origin.close();
 });
 
+// Mirrors the Rust `scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one`.
+test("an exact scope files a claim between nested paths at the deeper one", async () => {
+	const origin = new Producer();
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	const claim = exact.claim(Path.from("room/a"));
+	await settle();
+	expect([...(wireOf(origin.consume()).advertised.peek()?.keys() ?? [])]).toEqual([Path.from("room/a/b")]);
+	const room = exact.claim(Path.from("room"));
+	await settle();
+	expect([...(wireOf(origin.consume()).advertised.peek()?.keys() ?? [])].sort()).toEqual([
+		Path.from("room"),
+		Path.from("room/a/b"),
+	]);
+	room.close();
+	claim.close();
+	origin.close();
+});
+
 // Mirrors the Rust `scope_exact_never_keeps_a_prefix_it_dropped`: in either order, the handle keeps
 // no prefix its exact paths left nothing in, so it neither asks about one nor files a claim there.
 test("an exact scope never keeps a prefix it dropped", async () => {

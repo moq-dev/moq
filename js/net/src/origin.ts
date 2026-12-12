@@ -126,16 +126,23 @@ class Scope {
 
 	/**
 	 * Where a claim at the absolute `prefix` is filed, so each place serves its whole subtree:
-	 * the prefix itself when this scope covers it, and otherwise each of its prefixes beneath
-	 * it, with how many segments beneath the claim's prefix it lies. Mirrors rs/moq-net's `filed`.
+	 * the prefix itself when this scope covers it and its exact paths admit it, and otherwise
+	 * each of its prefixes, or of its exact paths, beneath it, with how many segments beneath
+	 * the claim's prefix it lies. Mirrors rs/moq-net's `filed`.
 	 */
 	filed(prefix: Path.Valid): [Path.Valid, bigint][] {
-		if (!this.allowed || this.allowed.matches(prefix)) return [[prefix, 0n]];
+		if ((!this.allowed || this.allowed.matches(prefix)) && this.admits(prefix)) return [[prefix, 0n]];
 		const depth = Path.parts(prefix).length;
-		return this.allowed
-			.toArray()
-			.map((member) => member.text as Path.Valid)
-			.filter((at) => Path.check(at) === undefined && Path.hasPrefix(prefix, at))
+		// With exact paths, a listing shows a route only at one of them, so the claim is filed at
+		// those beneath it rather than at the prefixes naming them.
+		const places = this.exact
+			? [...this.exact]
+			: (this.allowed?.toArray() ?? []).map((member) => member.text as Path.Valid);
+		return places
+			.filter(
+				(at) =>
+					Path.check(at) === undefined && Path.hasPrefix(prefix, at) && (this.allowed?.matches(at) ?? true),
+			)
 			.map((at) => [at, BigInt(Path.parts(at).length - depth)]);
 	}
 

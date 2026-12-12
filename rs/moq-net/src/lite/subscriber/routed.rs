@@ -1111,8 +1111,9 @@ fn filing(origin: &crate::origin::Producer, root: &Path, permit: &crate::auth::P
 		return Vec::new();
 	}
 	let scope = permit.limiting(origin.allowed());
+	let exact = origin.exact_paths();
 	let publishable = |prefix: &Path| root.join(prefix).is_ok_and(|prefix| origin.publishable(&prefix));
-	(crate::origin::filed(&scope, &relative, publishable).into_iter())
+	(crate::origin::filed(&scope, exact.as_deref(), &relative, publishable).into_iter())
 		.filter_map(|(prefix, _)| root.join(&prefix).ok())
 		.collect()
 }

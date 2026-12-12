@@ -1894,21 +1894,39 @@ fn nameable(path: &Path) -> Result<(), Error> {
 }
 
 /// Where a claim at the absolute `requested` prefix is filed under `scope`, so each place
-/// serves its whole subtree: the prefix itself when the scope covers it, and otherwise each
-/// of the scope's prefixes beneath it that `publishes` admits, with how many segments
-/// beneath the requested prefix it lies. Empty when the scope reaches nothing beneath it.
-pub(crate) fn filed(scope: &Prefixes, requested: &Path, publishes: impl Fn(&Path) -> bool) -> Vec<(Path, u8)> {
-	if scope.matches(requested.as_str()) {
+/// serves its whole subtree: the prefix itself when the scope covers it and `exact` admits it,
+/// and otherwise each place beneath it that `publishes` admits, with how many segments beneath
+/// the requested prefix it lies. The places beneath are the scope's prefixes, or, when `exact`
+/// paths limit the scope, those paths, since a listing shows a route only where an exact path
+/// is its prefix. `exact` is in the same space as `scope` and `requested`. Empty when the scope
+/// reaches nothing beneath it.
+pub(crate) fn filed(
+	scope: &Prefixes,
+	exact: Option<&[Path]>,
+	requested: &Path,
+	publishes: impl Fn(&Path) -> bool,
+) -> Vec<(Path, u8)> {
+	let admitted = exact.is_none_or(|exact| exact.contains(requested));
+	if scope.matches(requested.as_str()) && admitted {
 		return vec![(requested.clone(), 0)];
 	}
 	// Count segments, not every `/` as the wire limit does: an escaped `/` must not push the
 	// claim's own prefix (`RouteEntry::claimed`) above the requested one.
 	let segments = requested.parts().count();
-	(scope.iter())
+	let places: Vec<Path> = match exact {
+		Some(paths) => paths.to_vec(),
 		// A prefix too long for a path holds nothing a request could name.
-		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
+		None => scope
+			.iter()
+			.filter_map(|prefix| Path::new(prefix.as_str()).ok())
+			.collect(),
+	};
+	(places.into_iter())
 		.filter(|prefix| {
-			prefix.has_prefix(requested) && crate::path::wire_depth(prefix) <= Path::MAX_PARTS && publishes(prefix)
+			prefix.has_prefix(requested)
+				&& scope.matches(prefix.as_str())
+				&& crate::path::wire_depth(prefix) <= Path::MAX_PARTS
+				&& publishes(prefix)
 		})
 		.map(|prefix| {
 			let below = u8::try_from(prefix.parts().count() - segments).expect("a path has at most 32 segments");
@@ -3475,6 +3493,14 @@ impl Producer {
 		self.scope.relative(&self.root)
 	}
 
+	/// The exact paths this producer is limited to, relative to its root, or `None` when no
+	/// exact path limits it.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn exact_paths(&self) -> Option<Vec<Path>> {
+		let exact = self.scope.exact.0.as_deref()?;
+		Some(exact.iter().filter_map(|path| path.strip_prefix(&self.root)).collect())
+	}
+
 	/// Converts a relative path to an absolute path.
 	pub fn absolute(&self, path: impl TryInto<Path, Error: Into<Error>>) -> Result<Path, Error> {
 		Ok(self.root.join(&path::convert(path)?)?)
@@ -3519,7 +3545,9 @@ impl Announcing {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 		let scope = &producer.scope;
-		let prefixes = filed(&scope.allowed, &requested, |prefix| scope.publishes(prefix));
+		let prefixes = filed(&scope.allowed, scope.exact.0.as_deref(), &requested, |prefix| {
+			scope.publishes(prefix)
+		});
 		if prefixes.is_empty() {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
