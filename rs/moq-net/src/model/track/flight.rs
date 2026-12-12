@@ -69,7 +69,7 @@ pub(in super::super) fn board(track: &kio::Producer<TrackState>, reader: &group:
 		return Some(Board::Ride(copy, flight));
 	}
 	drop(state);
-	let frame = if compress { 0 } else { reader.index() };
+	let frame = if compress { 0 } else { reader.copy_index() };
 	// A group reader drains frames a flight starts it on before its own, so it may share one
 	// starting a little earlier.
 	board_at(track, reader.start, frame, reader.asking(), fill::NEAR).map(Board::Wait)

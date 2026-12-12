@@ -495,8 +495,8 @@ for a new group on tracks that opt into [refresh](#refresh) or ends with
 that reader begins, while some subscriber's ranges still admit it. A hop with no
 reader for a group keeps receiving and shedding it, so pacing never stalls an
 unwatched track or a group every subscriber passed over, and the publisher's own
-writes never wait unless it asks to, and then run at most 2 MB past its fastest
-reader. A stopped stream keeps its receive credit, so a hop stops at most as
+writes never wait unless it asks to, and then run about 2 MB past its fastest
+reader: a larger frame still goes once that reader has taken every committed one. A stopped stream keeps its receive credit, so a hop stops at most as
 many streams per connection as fit in half its connection window, and the rest
 keep receiving and shedding.
 

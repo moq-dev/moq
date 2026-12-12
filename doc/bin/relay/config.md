@@ -421,11 +421,13 @@ a superseded group stays fresh. When it is unset, each track keeps its own max
 age. The latest group of every track is kept past `capacity`: whole once it finished, so a new
 viewer always gets it, a catalog included. While it is still arriving, it and any
 group still being read shed their oldest frames instead. A group the relay can replay
-mid-group (one arriving over moq-lite-07 or later, or published here by a handler
-that serves a group from any frame, as moq-archive does) sheds what every reader took first, even before older groups,
-then what only its fastest reader took. It keeps its first megabyte longest, so a new
-viewer starts from frame 0 at once while a flight fetches the rest. That head goes
-first on tracks where a new viewer would ask for a fresh group anyway. Frames a reader
+mid-group (an uncompressed one arriving over moq-lite-07 or later, or published here by a
+handler that serves a group from any frame, as moq-archive does) sheds what every reader
+took first, even before older groups, then what only its fastest reader took. It keeps
+about its first megabyte of frames longest, so a new viewer starts from frame 0 at once
+while a flight fetches the rest, unless its first frame alone passes 2 MB, which leaves
+that viewer waiting on a flight from frame 0. That head goes first on tracks where a new
+viewer would ask for a fresh group anyway. Frames a reader
 has yet to take within its pacing window always stay. A group arriving over
 moq-transport, moq-lite-05, or moq-lite-06, or published by any other writer, cannot be
 replayed mid-group, so it stays whole while older groups are evicted first. When the latest groups
@@ -433,8 +435,9 @@ alone exceed the target, every older group goes but no viewer is ended for them,
 and a viewer that falls behind skips what it missed, since nothing else fits. A
 group refetched for a viewer that missed it is kept until that viewer reads it,
 one per viewer, while those fit the capacity. Whatever the capacity, a group holds at most its
-newest 32 MB; once every reader of a group it can replay has left, it keeps only its
-first megabyte and its newest. A reader that reaches a shed frame, such as a late joiner of a long
+newest 32 MB. A group it can replay that grew past that, once every reader has left,
+keeps only its head and its newest megabyte, as it does under memory pressure at any
+size. A reader that reaches a shed frame, such as a late joiner of a long
 group, replays it through a flight: a separate copy fetched from the upstream hop
 from that frame, paced by its fastest reader and held to its own 32 MB. Readers
 asking a few frames apart before the flight starts share it, as do readers within

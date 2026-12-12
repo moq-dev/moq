@@ -69,9 +69,11 @@ pub(super) struct Pace {
 	// Told when the fastest reader takes a frame the copy still holds, set only while its
 	// session has a live-edge budget to shed those frames toward.
 	report: OnceLock<cache::Report>,
-	// Where each cursor of the copy reads next, as a frame index: weak, so a cursor dropping
-	// leaves nothing to deregister. Read only by a shed, under memory pressure.
-	readers: Mutex<Vec<Weak<Cursor>>>,
+	// Where each cursor of the copy reads next, and the slowest as a shed last found it.
+	readers: Mutex<Readers>,
+	// Set when a cursor joins, moves, or leaves, so the next shed looks for the slowest again
+	// rather than at every cursor on every write under pressure.
+	moved: AtomicBool,
 	// The window the writer last paced at: [`AHEAD`] until it paces, the most any writer
 	// may run ahead of the fastest reader.
 	window: AtomicU64,
@@ -87,6 +89,7 @@ impl Default for Pace {
 			writer: Mutex::default(),
 			report: OnceLock::default(),
 			readers: Mutex::default(),
+			moved: AtomicBool::default(),
 			window: AtomicU64::new(AHEAD),
 		}
 	}
@@ -101,16 +104,18 @@ struct Cursor {
 	refreshed: AtomicU64,
 }
 
+/// A copy's cursors: weak, so a cursor dropping leaves nothing to deregister.
+#[derive(Default)]
+struct Readers {
+	cursors: Vec<Weak<Cursor>>,
+	// The frame the slowest reads next as the last shed found it, `None` with none left.
+	slowest: Option<usize>,
+}
+
 /// Where one cursor reads next, registered with its copy's [`Pace`].
 pub(super) struct Reading(Arc<Cursor>);
 
 impl Reading {
-	/// The cursor reads frame `index` next.
-	#[inline]
-	pub fn at(&self, index: usize) {
-		self.0.at.store(index, Ordering::Relaxed);
-	}
-
 	/// The cache tick the cursor's reads last stamped its group at.
 	#[inline]
 	pub fn refreshed(&self) -> u64 {
@@ -132,19 +137,54 @@ impl Pace {
 			refreshed: AtomicU64::new(refreshed),
 		});
 		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+		let cursors = &mut readers.cursors;
 		// Forget the cursors gone before growing, so churn never grows it past the live ones.
-		if readers.len() == readers.capacity() {
-			readers.retain(|reader| reader.strong_count() > 0);
+		if cursors.len() == cursors.capacity() {
+			cursors.retain(|reader| reader.strong_count() > 0);
 		}
-		readers.push(Arc::downgrade(&reading));
+		cursors.push(Arc::downgrade(&reading));
+		self.moved.store(true, Ordering::Relaxed);
 		Reading(reading)
 	}
 
-	/// The frame the slowest live cursor reads next, or `None` with no cursor left.
+	/// `reading` reads frame `index` next.
+	#[inline]
+	pub fn at(&self, reading: &Reading, index: usize) {
+		if reading.0.at.load(Ordering::Relaxed) != index {
+			reading.0.at.store(index, Ordering::Relaxed);
+			self.moved();
+		}
+	}
+
+	/// A cursor left the copy.
+	#[inline]
+	pub fn left(&self) {
+		self.moved();
+	}
+
+	/// Note that the slowest cursor may have changed. Writes only once after each shed looked,
+	/// so cursors moving under no pressure share the flag's line unmodified.
+	#[inline]
+	fn moved(&self) {
+		if !self.moved.load(Ordering::Relaxed) {
+			self.moved.store(true, Ordering::Relaxed);
+		}
+	}
+
+	/// The frame the slowest live cursor reads next, or `None` with no cursor left: looked for
+	/// again only once a cursor joined, moved, or left since the last call, so a write under
+	/// pressure while readers stall costs no scan of them.
+	///
+	/// A cursor moving while this looks may go unseen until the next move. A shed then keeps a
+	/// frame it could take, or takes one a rewound reader boards a flight for.
 	pub fn slowest(&self) -> Option<usize> {
 		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+		// Cleared before looking, so a move during the look leaves it set for the next.
+		if !self.moved.swap(false, Ordering::SeqCst) {
+			return readers.slowest;
+		}
 		let mut slowest = None;
-		readers.retain(|reader| match reader.upgrade() {
+		readers.cursors.retain(|reader| match reader.upgrade() {
 			Some(reader) => {
 				let at = reader.at.load(Ordering::Relaxed);
 				slowest = Some(slowest.map_or(at, |slowest: usize| slowest.min(at)));
@@ -152,6 +192,7 @@ impl Pace {
 			}
 			None => false,
 		});
+		readers.slowest = slowest;
 		slowest
 	}
 

@@ -26343,6 +26343,102 @@ fn an_unwatched_reflyable_tail_keeps_its_floor() {
 	}
 }
 
+/// The floor waits for the tail to pass its cap: a copy whose front only a pool shed keeps
+/// growing past the floor once its reader leaves.
+#[test]
+#[cfg(feature = "async")]
+fn a_pool_shed_front_alone_never_sets_the_floor() {
+	const MIB: u64 = 1024 * 1024;
+	let producer = track_producer("test", None);
+	let _requests = producer.requests().partial_groups();
+	let mut live = producer.append_next().unwrap();
+	let mut reader = live.consume();
+	write_numbered(&mut live, 0..200, Some(&mut reader));
+	let handle = live.handle();
+	assert!(handle.shed_read(u64::MAX, u64::MAX) > 0, "a pool sheds what the reader took");
+	assert!(handle.warm() > 0);
+	drop(reader);
+	let used = producer.broadcast.pool.used();
+	write_numbered(&mut live, 200..600, None);
+	let grown = producer.broadcast.pool.used() - used;
+	assert!(grown > 5 * MIB, "the tail grows under its cap: {grown}");
+}
+
+/// Tier 3 follows the slowest reader as it moves and leaves, then the floor once none is
+/// left, though it looks for that reader only after one changed.
+#[test]
+#[cfg(feature = "async")]
+fn what_every_reader_took_follows_the_slowest() {
+	let producer = track_producer("test", None);
+	let _requests = producer.requests().partial_groups();
+	let mut live = producer.append_next().unwrap();
+	let (mut slow, mut fast) = (live.consume(), live.consume());
+	for index in 0..300 {
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
+			.unwrap();
+		if index < 100 {
+			assert_eq!(read_numbered(&mut slow), Some(index));
+		}
+		if index < 200 {
+			assert_eq!(read_numbered(&mut fast), Some(index));
+		}
+	}
+	let handle = live.handle();
+	let shed = |expected: &str| {
+		handle.shed_read(u64::MAX, u64::MAX);
+		let start = handle.tail_start();
+		assert!(handle.warm() > 0, "{expected}");
+		start
+	};
+	assert_eq!(shed("behind the slow reader"), 100);
+	assert_eq!(shed("nothing moved"), 100);
+	for index in 100..150 {
+		assert_eq!(read_numbered(&mut slow), Some(index));
+	}
+	let start = shed("the slow reader moved");
+	assert!((150..200).contains(&start), "{start}");
+	drop(slow);
+	assert_eq!(shed("the slow reader left"), 200);
+	drop(fast);
+	assert!(shed("none left: the floor") > 200);
+}
+
+/// A copy keeps its warm head once no handler could refill it, since a joiner at frame 0 would
+/// find it evicted rather than board a flight.
+#[test]
+#[cfg(feature = "async")]
+fn a_warm_head_stays_once_no_handler_refills_it() {
+	let (_producer, requests, live, _reader) = shed_live_group(3_000);
+	let handle = live.handle();
+	let warm = handle.warm() as u32;
+	assert!(warm > 0);
+	drop(requests);
+	assert_eq!(handle.drop_warm(u64::MAX), 0);
+	let mut late = live.consume();
+	for index in 0..warm {
+		assert_eq!(read_numbered(&mut late), Some(index));
+	}
+}
+
+/// A reader's view of what a copy holds counts its warm head beside the tail run past the gap
+/// a shed left, never that gap.
+#[test]
+#[cfg(feature = "async")]
+fn content_counts_the_warm_head_and_the_tail() {
+	let (_producer, _requests, live, _reader) = shed_live_group(3_000);
+	let handle = live.handle();
+	let warm = handle.warm();
+	assert!(warm > 0);
+	let start = handle.tail_start();
+	let tail = handle.committed() - start;
+	assert!(start > warm && tail > 0, "a gap between the head and the tail");
+	assert_eq!(live.consume().content().frames, (warm + tail) as u64);
+	let whole = handle.content_range(0, usize::MAX);
+	assert_eq!(whole.frames, (warm + tail) as u64);
+	assert_eq!(whole.bytes, (warm + tail) as u64 * 4 * 4096);
+	assert_eq!(handle.content_range(warm, start), Default::default(), "the shed gap");
+}
+
 /// A compressed group's flight starts at frame 0, so it neither sheds early nor keeps a warm
 /// head; an uncompressed one with the same handler does.
 #[test]
@@ -26473,6 +26569,12 @@ fn joiners_a_few_frames_apart_share_a_pending_flight() {
 			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 			.unwrap();
 		assert_eq!(read_numbered(&mut first), Some(index));
+		// Dropping the frames below its own, the later joiner still reports its own frame,
+		// which an archive snapshots as the next frame's number.
+		if index < warm + 4 {
+			assert_eq!(read_numbered(&mut near), None, "still catching up");
+			assert_eq!(near.index(), u64::from(warm) + 5, "at {index}");
+		}
 	}
 	for index in warm + 5..warm + 10 {
 		assert_eq!(read_numbered(&mut near), Some(index), "from its own frame");
