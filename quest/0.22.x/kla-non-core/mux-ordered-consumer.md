@@ -2,7 +2,7 @@
 
 ## Goal
 
-Exhaustively check the unmodified `moq-mux` ordered container consumer (`rs/moq-mux/src/container/consumer.rs`) over real `moq_net` tracks with `kla::history` in `cargo nextest`, proving presentation ordering, `Delay::{min, max}` and warmup age-skipping, `Read::Gap` reporting on cuts and skips, and clean draining before `Read::End` across all bounded event sequences.
+Exhaustively check the unmodified `moq-mux` ordered container consumer (`rs/moq-mux/src/container/consumer.rs`) over real `moq_net` tracks with `kla::history` in `cargo nextest`, proving ascending group traversal and preservation of frame decode order, `Delay::{min, max}` and warmup age-skipping, `Read::Gap` reporting on cuts and skips, and clean draining before `Read::End` across all bounded event sequences.
 
 Non-goals: rewriting `Consumer` into a `Clone + Eq + Hash` mirror struct, proving container byte parsers (covered by fuzzing/Kani), or standalone `.tla` specs.
 
