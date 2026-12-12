@@ -733,6 +733,10 @@ fn abandoned_path_is_freed() {
 		"{} > {cids}",
 		pair.server.known_cids()
 	);
+	assert!(
+		pair.server.endpoint.path_cids(server_ch, PathId::ZERO).is_empty(),
+		"the server still routes path 0's connection IDs"
+	);
 
 	// Path 0's ID is spent, so the next path takes ID 2, which the freed path made room for
 	pair.add_path(Local(2));
@@ -1918,6 +1922,20 @@ fn early_handshake_done_leaves_no_initial_keys() {
 	let open = path::Open::new(SECOND, server_addr);
 	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, open), Ok(PathId(1)));
 	pair.client.endpoint_events_only();
+	// The Initial keys are gone: an Initial PING to path 0 goes unread, and closes nothing
+	let pings = pair.client_conn_mut(client_ch).stats().frame_rx.ping;
+	let ping = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Initial, &[0x01]);
+	pair.client.inbound.push_back((now, None, ping.as_slice().into()));
+	pair.client.receive_only(now, server_addr);
+	let client = pair.client_conn_mut(client_ch);
+	assert!(client.error().is_none());
+	assert_eq!(
+		client.stats().frame_rx.ping,
+		pings,
+		"an Initial read with keys already dropped"
+	);
 	let cid = *pair
 		.client
 		.path_cids(client_ch, PathId(1))
@@ -2958,9 +2976,11 @@ fn due_path_ack_fits_beside_the_data() {
 		let mut buf = Vec::new();
 		let client = pair.client_conn_mut(client_ch);
 		let datagrams = if gso { 10 } else { 1 };
-		let _ = client.transmit(now, datagrams, &mut buf).expect("the data");
+		let (transmit, _) = client.transmit(now, datagrams, &mut buf).expect("the data");
 		let (_, bytes) = client.newest_sent(PathId::ZERO).unwrap();
 		assert!(gso || bytes > 0, "the packet carried no data");
+		// Both PATH_ACKs and the data fit the first datagram, so a batch has no segment left for them
+		assert_eq!(transmit.segment_size, None, "a second segment, GSO: {gso}");
 		for &id in &ids {
 			assert!(!client.acks_due(id), "{id}'s PATH_ACK still waits, GSO: {gso}");
 		}

@@ -242,8 +242,10 @@ failover handle:
   the `#[cold]` `populate_abandoned_acks` twice and every transmit goes
   through the `#[cold]` `transmit_paths`, which the `*_negotiated4` rows,
   holding one path open, cannot show (the counted review). Before the path
-  API publishes, gate both calls on an abandoned path existing and count a
-  row with two paths open.
+  API publishes, gate the abandoned-path ACK calls on an abandoned path
+  existing, keep `transmit_paths` for every open path (it carries their
+  challenges and frames, so a gated one could not validate a new path),
+  and count a row with two paths open to measure what it costs.
 
 The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the

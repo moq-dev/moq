@@ -1227,6 +1227,7 @@ fn ack_within_a_small_budget(paths: Option<NonZeroU8>) {
 	}
 	// The client moves; each PING from there earns the server three times its size to answer in
 	send(&mut pair, moved, true);
+	let before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
 	for _ in 0..4 {
 		send(&mut pair, moved, false);
 		let stats = pair.server_conn_mut(server_ch).stats();
@@ -1240,6 +1241,9 @@ fn ack_within_a_small_budget(paths: Option<NonZeroU8>) {
 			stats.frame_tx.acks - acks
 		);
 	}
+	// And the budgets let ACKs through, trimmed, rather than holding every one back
+	let after = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+	assert!(after > before, "no ACK went within the budget");
 }
 
 /// [`ack_within_a_small_budget`] on the one-path route

@@ -113,6 +113,13 @@ class Negotiated(unittest.TestCase):
         result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1351)})
         self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
 
+    def test_a_count_exactly_at_its_budget_is_inside_it(self):
+        # 35% of this one-path count is a whole number, which a float product lands just under
+        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155803)})
+        self.assertFalse(result["endpoint_handshake::plaintext_negotiated4"].miss)
+        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155804)})
+        self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
+
     def test_a_four_path_packet_row_keeps_the_per_packet_budget(self):
         result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED4: (None, 1081)})
         self.assertTrue(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)

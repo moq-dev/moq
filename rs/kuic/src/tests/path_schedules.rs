@@ -552,7 +552,8 @@ fn apply(pair: &mut Pair, world: &mut World, op: &Op) {
 
 /// Forge `copies` 1-RTT packets of `payload` that the server, when set, or the client sends on its
 /// open path `id`, as a peer may shape them, and hand the other those `delivered` picks, over the
-/// path's link unless it is cut; whether the sender held the path to forge on
+/// path's link unless it is cut; whether the other was handed one, so a burst lost on a cut link
+/// counts as no coverage, though it still spends the sender's packet numbers
 fn forge(
 	pair: &mut Pair,
 	world: &World,
@@ -578,7 +579,7 @@ fn forge(
 	}
 	let packets: Vec<Vec<u8>> = (0..copies).map(|_| conn.forge_packet_on(now, id, payload)).collect();
 	if world.cut[link] {
-		return true;
+		return false;
 	}
 	let (client, latency) = match link {
 		0 => (pair.client.addr, pair.latency),
@@ -586,10 +587,12 @@ fn forge(
 	};
 	let at = now.saturating_add(latency);
 	let server_addr = pair.server.addr;
+	let mut handed = false;
 	for (i, packet) in packets.iter().enumerate() {
 		if !delivered(i) {
 			continue;
 		}
+		handed = true;
 		match server {
 			true => {
 				pair.rules.received(at, server_addr, client, packet);
@@ -601,7 +604,7 @@ fn forge(
 			}
 		}
 	}
-	true
+	handed
 }
 
 /// `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick the schedules, as in `tests::sim`, which

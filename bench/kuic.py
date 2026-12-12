@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,18 +32,19 @@ PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
 # Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
+# Each is an exact ratio, so a count at exactly a bound compares inside it, which a float can miss.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
-ROW_BOUND = 0.01
+ROW_BOUND = Fraction(1, 100)
 # A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, and a
 # `*_negotiated4` row at four, on its own budget rather than ROW_BOUND: it may cost at most this much
 # more than the one-path row of its workload at the head, the row named without the suffix. The
 # maintainer set 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208,
 # 2026-12-09), and 8% per packet at either limit (moq-dev/moq#11206).
-NEGOTIATED_BOUND = 0.08
+NEGOTIATED_BOUND = Fraction(8, 100)
 # The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
 # for each path ID either end may open: set by the maintainer on moq-dev/moq#11240 (2026-12-10) from
 # the path lifecycle's +30.8%, to tighten once the reset-token key keeps its HMAC midstates.
-NEGOTIATED_FOUR_HANDSHAKE_BOUND = 0.35
+NEGOTIATED_FOUR_HANDSHAKE_BOUND = Fraction(35, 100)
 NEGOTIATED = "_negotiated"
 NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?=\\[|$)")
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
