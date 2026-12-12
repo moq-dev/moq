@@ -108,31 +108,6 @@ pub struct Following {
 	/// The last resolution was refused: any change to the serving route, even the same
 	/// identity over another route, is worth asking again.
 	refused: bool,
-	/// With a pluggable router, what it selects for the path, which serves it whenever no
-	/// announcement does.
-	routed: Option<Routed>,
-}
-
-/// What a [`Following`] learns from its origin's router: the same watch a front reads, so
-/// it hears of each identity the router picks without announcements or polling.
-struct Routed {
-	watch: Box<dyn crate::routing::RouteWatch>,
-	selected: Selected,
-	/// The selection was acted on: resolved, refused, or its broadcast ended. Only a change
-	/// asks again.
-	used: bool,
-	/// The resolution in flight follows the router's selection.
-	resolving: bool,
-	/// What was handed out last came from the router.
-	handed: bool,
-}
-
-/// A router's selection for the followed path.
-#[derive(Clone, PartialEq, Eq)]
-enum Selected {
-	Nothing,
-	Route(Identity),
-	Refused,
 }
 
 /// The broadcast a [`Following`] handed out last, and what it waits on once that closes.
@@ -160,13 +135,6 @@ enum Handed {
 
 impl Following {
 	pub(super) fn new(consumer: Consumer, path: Path, identity: Option<Identity>, follow: Follow) -> Self {
-		let routed = consumer.watch_route(&path, identity.clone()).map(|watch| Routed {
-			watch,
-			selected: Selected::Nothing,
-			used: false,
-			resolving: false,
-			handed: false,
-		});
 		Self {
 			consumer,
 			path,
@@ -177,7 +145,6 @@ impl Following {
 			last: None,
 			handed: Handed::Nothing,
 			refused: false,
-			routed,
 		}
 	}
 
@@ -197,7 +164,7 @@ impl Following {
 			// only the identity serving the path now. A resolution in flight answers for the
 			// routes before the change, such as an end and a start for the identity it resolved,
 			// so it starts over.
-			if self.settle(waiter)? | self.settle_routed(waiter) {
+			if self.settle(waiter)? {
 				self.resolving = None;
 			}
 			// Report an end before whatever serves next, so a reader drops the old broadcast first.
@@ -233,42 +200,15 @@ impl Following {
 					self.unseen = true;
 				}
 			}
-			// Nothing announced serves the path: whatever the router selects does, once.
-			let mut pin = self.identity.clone();
-			if !self.unseen
-				&& self.handed == Handed::Nothing
-				&& self.follow.serving().is_none()
-				&& let Some(routed) = &mut self.routed
-				&& !routed.used
-				&& routed.selected != Selected::Nothing
-			{
-				routed.used = true;
-				routed.resolving = true;
-				self.unseen = true;
-			}
 			if !self.unseen {
 				return Poll::Pending;
-			}
-			// A request pinned to the router's pick never joins the front of the identity it
-			// replaced, which may not have retired yet. An announcement taking the path over
-			// meanwhile is resolved instead.
-			if let Some(routed) = &mut self.routed {
-				routed.resolving &= self.follow.serving().is_none();
-				if let (true, Selected::Route(identity)) = (routed.resolving, &routed.selected) {
-					pin = Some(identity.clone());
-				}
 			}
 
 			let resolving = self
 				.resolving
-				.get_or_insert_with(|| self.consumer.routing(self.path.clone(), pin));
+				.get_or_insert_with(|| self.consumer.routing(self.path.clone(), self.identity.clone()));
 			let resolved = ready!(kio::Task::poll(resolving, waiter));
 			self.resolving = None;
-			if let Some(routed) = &mut self.routed {
-				let resolving = std::mem::take(&mut routed.resolving);
-				routed.used |= resolving;
-				routed.handed = resolving && resolved.is_ok();
-			}
 			// Handed out or refused, this announcement is settled: after a refusal, the next
 			// call waits for the serving route to change rather than asking it again. That
 			// includes the broadcast handed out last moving off the path, which led here.
@@ -304,21 +244,6 @@ impl Following {
 		}
 	}
 
-	/// Whether the origin closed, so [`Self::poll_available`] only fails from here on.
-	pub(crate) fn is_closed(&self) -> bool {
-		self.follow.announced.is_closed()
-	}
-
-	/// Poll until every source feeding the follower has synced with nothing serving the path
-	/// and nothing in flight: the path is not served, rather than not heard of yet.
-	pub(crate) fn poll_absent(&self, waiter: &kio::Waiter) -> Poll<()> {
-		ready!(self.follow.poll_synced(waiter));
-		match self.unseen || self.resolving.is_some() || self.follow.serving().is_some() {
-			true => Poll::Pending,
-			false => Poll::Ready(()),
-		}
-	}
-
 	/// Apply every change on hand, returning whether any came through.
 	fn settle(&mut self, waiter: &kio::Waiter) -> Result<bool, Error> {
 		let mut changed = false;
@@ -326,45 +251,6 @@ impl Following {
 			changed |= self.apply(event.ok_or(Error::Closed)?);
 		}
 		Ok(changed)
-	}
-
-	/// Apply what the router selected since, returning whether it changed. What it handed out
-	/// ends once it selects something else, an announcement takes the path over, or the
-	/// broadcast itself ends; only another selection then asks it again.
-	fn settle_routed(&mut self, waiter: &kio::Waiter) -> bool {
-		let Some(routed) = &mut self.routed else {
-			return false;
-		};
-		let mut changed = false;
-		while let Poll::Ready(update) = routed.watch.poll_route(waiter) {
-			let selected = match update {
-				Ok(Some(route))
-					if (route.local || !self.consumer.local_view())
-						&& self.identity.as_ref().is_none_or(|pin| *pin == route.identity) =>
-				{
-					Selected::Route(route.identity)
-				}
-				Ok(_) => Selected::Nothing,
-				Err(_) => Selected::Refused,
-			};
-			if selected != routed.selected {
-				routed.selected = selected;
-				routed.used = false;
-				changed = true;
-			}
-		}
-		let ended = routed.handed
-			&& (changed
-				|| self.follow.serving().is_some()
-				|| self
-					.last
-					.as_ref()
-					.is_none_or(|last| last.broadcast.consume().poll_closed(waiter).is_ready()));
-		if ended {
-			routed.handed = false;
-			self.end();
-		}
-		changed
 	}
 
 	/// The broadcast handed out last stopped serving the path: owe its end, and hand out

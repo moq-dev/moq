@@ -95,9 +95,9 @@ table. On a single session, a reader can also call `Session::consume_broadcast`
 (`session.consumeBroadcast` in JavaScript) to issue `SUBSCRIBE`, `FETCH`, and `TRACKS`
 directly for a named broadcast path without prior announcements or discovery (on
 `moq-lite-07`, a Rust session attaching only a publish origin grants its peer no publish
-rights, so the peer refuses these with `Unauthorized`), or attach
-a pluggable per-request `Router` (`origin::Config::with_router`) for custom routing
-without gossip. Retracting a route stops new requests from resolving through it
+rights, so the peer refuses these with `Unauthorized`).
+
+Retracting a route stops new requests from resolving through it
 and leaves subscriptions already in flight alone until each track ends or its
 last subscriber leaves. A graceful session close withdraws its announcements
 and waits up to one second for them to be delivered. An abort skips that.

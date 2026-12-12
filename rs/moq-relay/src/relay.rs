@@ -142,22 +142,10 @@ impl Relay {
 	/// [`Self::run`] drives both.
 	pub async fn load(config: Config) -> anyhow::Result<Self> {
 		// Keep the large debug state machine off the embedder's main-thread stack.
-		Box::pin(Self::load_inner(config.resolve()?, None)).await
+		Box::pin(Self::load_inner(config.resolve()?)).await
 	}
 
-	/// Assemble a relay with a custom per-request [`moq_net::routing::Router`], bypassing
-	/// cluster gossip proxying on its origin. See [`cluster::Options::with_router`].
-	pub async fn load_with_router(
-		config: Config,
-		router: std::sync::Arc<dyn moq_net::routing::Router>,
-	) -> anyhow::Result<Self> {
-		Box::pin(Self::load_inner(config.resolve()?, Some(router))).await
-	}
-
-	async fn load_inner(
-		resolved: crate::config::Resolved,
-		router: Option<std::sync::Arc<dyn moq_net::routing::Router>>,
-	) -> anyhow::Result<Self> {
+	async fn load_inner(resolved: crate::config::Resolved) -> anyhow::Result<Self> {
 		let resolved_config = Box::new(Config::clone(&resolved));
 		let config = resolved.into_inner();
 		let drain_timeout = config.drain_timeout();
@@ -317,9 +305,6 @@ impl Relay {
 		let mut cluster_options = cluster::Options::new(config.cluster)
 			.with_cache(cache)
 			.with_stats(config.stats);
-		if let Some(router) = router {
-			cluster_options = cluster_options.with_router(router);
-		}
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(shutdown.clone());

@@ -380,7 +380,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		origin: subscribe,
 		recv_bandwidth: recv_bw_for_sub,
 		version,
-		peer_setup: peer_setup.clone(),
+		peer_setup,
 		peer_node,
 		// Local policy for what pulling from this peer costs. Set only when we
 		// configured a price; otherwise the subscriber charges what the peer declared
@@ -400,13 +400,6 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		meta: version.has_meta(),
 		live: Default::default(),
 		collect,
-		declared: {
-			let peer_setup = peer_setup.clone();
-			std::sync::Arc::new(move || match peer_setup.poll_hop(&kio::Waiter::noop()) {
-				Poll::Ready(hop) => hop,
-				Poll::Pending => None,
-			})
-		},
 	};
 
 	// SendSetup only logs a failure, so refuse a SETUP that cannot encode (one past the

@@ -1299,12 +1299,6 @@ pub struct Options {
 	/// dialed links only on [`Cluster::close`].
 	pub shutdown: Option<crate::shutdown::Observer>,
 
-	/// Optional pluggable per-request router for this relay's origin.
-	///
-	/// When set, broadcasts not covered by local or announced routes resolve through this
-	/// router without requiring Kixel mesh gossip (`origin::Config::proxy` is left off).
-	pub router: Option<Arc<dyn moq_net::routing::Router>>,
-
 	/// What peer dials go from in place of real sockets, for tests on `kio::clock::sim`;
 	/// see [`moq_tokio::client::Sim`]. `None` dials over sockets.
 	#[cfg(feature = "test-support")]
@@ -1329,13 +1323,6 @@ impl Options {
 	/// Publish stats on the cluster's origin with this config.
 	pub fn with_stats(mut self, stats: crate::stats::Config) -> Self {
 		self.stats = stats;
-		self
-	}
-
-	/// Attach a pluggable per-request [`moq_net::routing::Router`] to this relay's origin
-	/// without enabling cluster gossip proxying.
-	pub fn with_router(mut self, router: Arc<dyn moq_net::routing::Router>) -> Self {
-		self.router = Some(router);
 		self
 	}
 }
@@ -2063,7 +2050,6 @@ impl Cluster {
 			stats,
 			stats_hold,
 			shutdown,
-			router,
 			#[cfg(feature = "test-support")]
 			sim,
 		} = options;
@@ -2095,13 +2081,8 @@ impl Cluster {
 				work.push(Child::new("cache governor", governor));
 			}
 		}
-		if let Some(router) = router {
-			origin_config = origin_config.with_router(router);
-			origin_config.proxy = false;
-		} else {
-			// A relay carries every peer's traffic to every other (moq-lite-07).
-			origin_config.proxy = true;
-		}
+		// A relay carries every peer's traffic to every other (moq-lite-07).
+		origin_config.proxy = true;
 		origin_config.standby = config.standby;
 		let (origin, driver) = origin::Producer::new(origin_config);
 		work.push(Child::new("origin driver", async move {
@@ -5946,71 +5927,5 @@ mod tests {
 				.verify_lan_credential("anything"),
 			None
 		);
-	}
-
-	/// `Options::with_router` installs a custom per-request router and disables cluster gossip proxying.
-	#[tokio::test]
-	async fn custom_router_resolves_without_gossip_proxy() {
-		use std::task::Poll;
-
-		struct StaticRouter {
-			broadcast: moq_net::broadcast::Consumer,
-			identity: moq_net::Identity,
-		}
-
-		struct ReadyWatch(Option<moq_net::routing::ResolvedRoute>);
-		impl moq_net::routing::RouteWatch for ReadyWatch {
-			fn poll_route(
-				&mut self,
-				_waiter: &kio::Waiter,
-			) -> Poll<Result<Option<moq_net::routing::ResolvedRoute>, moq_net::Error>> {
-				match self.0.take() {
-					Some(route) => Poll::Ready(Ok(Some(route))),
-					None => Poll::Pending,
-				}
-			}
-		}
-
-		impl moq_net::routing::Router for StaticRouter {
-			fn resolve(&self, request: moq_net::routing::RouteRequest) -> Box<dyn moq_net::routing::RouteWatch> {
-				let route = (request.path.as_str() == "regional/live").then(|| {
-					moq_net::routing::ResolvedRoute::new(1, self.broadcast.clone(), self.identity.clone())
-						.with_local(true)
-				});
-				Box::new(ReadyWatch(route))
-			}
-		}
-
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let track = broadcast.create_track("video", timed()).expect("track");
-		let group = track
-			.append_group(Frame::new(moq_net::Timestamp::ZERO, b"regional-frame".as_slice()))
-			.expect("group");
-		group.finish().expect("finish");
-
-		let router = Arc::new(StaticRouter {
-			broadcast: broadcast.consume(),
-			identity: moq_net::Identity::random(),
-		});
-		let cluster = Cluster::spawn(Options::default().with_router(router)).expect("cluster");
-		assert!(
-			!cluster.origin.config().proxy,
-			"custom router should disable gossip proxying on the cluster origin"
-		);
-
-		let consumer = cluster.origin.consume();
-		let resolved = consumer
-			.request("regional/live", None)
-			.await
-			.expect("custom router resolves regional/live");
-		let mut sub = resolved
-			.track("video")
-			.expect("track")
-			.subscribe(moq_net::track::Subscription::default())
-			.await
-			.expect("subscribe");
-		let mut g = sub.newest_group().await.expect("group").expect("present");
-		let frame = g.read_frame().await.expect("frame").expect("present");
-		assert_eq!(frame.payload.as_ref(), b"regional-frame");
 	}
 }

@@ -3568,6 +3568,47 @@ impl RunSubscribe {
 	}
 }
 
+impl Drop for RunSubscribe {
+	fn drop(&mut self) {
+		// Until setup hands the request to State, a session abort cannot find
+		// it there. In particular, opening a stream may still be waiting for credit.
+		let request = match &mut self.step {
+			RunStep::Admit(request) => {
+				let Some(request) = request.take() else { return };
+				request
+			}
+			RunStep::Subscribe(once) => {
+				let target = match std::mem::replace(&mut once.step, OnceStep::Done) {
+					OnceStep::Adopt { target, .. } | OnceStep::Open { target, .. } | OnceStep::Write { target, .. } => {
+						target
+					}
+					_ => return,
+				};
+				let Target::Request(request) = target else { return };
+				request
+			}
+			RunStep::Status(TrackStatus {
+				step: StatusStep::Learn(status),
+				..
+			}) => match std::mem::replace(&mut status.step, LearnStep::Done) {
+				LearnStep::Open { asked, .. }
+				| LearnStep::Response { asked, .. }
+				| LearnStep::Answered { asked, .. }
+				| LearnStep::Fetching { asked, .. } => asked.request,
+				_ => return,
+			},
+			_ => return,
+		};
+		let err = self
+			.this
+			.session
+			.closing()
+			.cause(crate::Version::ietf(self.this.version))
+			.unwrap_or(Error::Session(SessionError::Cancel));
+		request.reject(err);
+	}
+}
+
 impl kio::Task for RunSubscribe {
 	type Output = ();
 

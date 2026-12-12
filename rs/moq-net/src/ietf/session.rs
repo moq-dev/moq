@@ -240,13 +240,6 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		meta: false,
 		live: Default::default(),
 		collect,
-		declared: {
-			let peer_setup = peer_setup.clone();
-			std::sync::Arc::new(move || match peer_setup.poll_get(&kio::Waiter::noop()) {
-				Poll::Ready(peer) => peer.cluster.identity(),
-				Poll::Pending => None,
-			})
-		},
 	};
 
 	let launch = Launch {

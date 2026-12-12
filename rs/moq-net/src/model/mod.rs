@@ -59,7 +59,7 @@ mod time;
 mod weak_cache;
 
 use request_queue::RequestQueue;
-use weak_cache::{WeakCache, WeakEntry};
+pub(crate) use weak_cache::{WeakCache, WeakEntry};
 
 pub use bytes::*;
 pub use time::*;
@@ -74,13 +74,12 @@ pub mod origin {
 	pub(crate) use super::origin_impl::Lookup;
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::Mounted;
-	pub(crate) use super::origin_impl::NodeFilter;
 	pub use super::origin_impl::{
 		Claim, Config, Consumer, Cost, Driver, Link, Priority, Producer, Request, Requesting, Route, RouteInfo,
 		RouteOptions,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{DirectParams, Lane, filed, validate_direct_path};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, filed, validate_direct_path};
 
 	// Relay-level: every route change, for forwarding and stats. Apps read
 	// `announce` and `follow` instead.

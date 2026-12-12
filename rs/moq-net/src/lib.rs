@@ -158,7 +158,6 @@ mod version;
 pub mod clock;
 #[cfg(feature = "async")]
 pub mod reconnect;
-pub mod routing;
 #[cfg(feature = "async")]
 pub mod server;
 #[cfg(feature = "async")]

@@ -1,7 +1,6 @@
 //! A MoQ session handle and a snapshot of its connection statistics.
 
 use std::{
-	collections::HashMap,
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
@@ -54,15 +53,6 @@ fn poll_ended<R>(
 	ended.map(|ended| ended.map_err(|_| kio::Closed))
 }
 
-/// The error the session ended with, once it has.
-fn poll_close_error(closed: &kio::Consumer<Option<Ended>>, waiter: &kio::Waiter) -> Poll<Error> {
-	Poll::Ready(match ready!(poll_ended(closed, waiter, |ended| ended.err.clone())) {
-		Ok(err) => err,
-		// The driver was dropped before it could observe the close.
-		Err(kio::Closed) => Error::Session(SessionError::Cancel),
-	})
-}
-
 /// How this side closed the transport, shared by every clone of it.
 ///
 /// Every close goes through the boxed transport, so the first one is recorded whichever
@@ -97,7 +87,7 @@ impl Closing {
 	}
 
 	/// Why this side closed the transport, reading a bare code with `version`'s registry.
-	fn cause(&self, version: Version) -> Option<Error> {
+	pub(crate) fn cause(&self, version: Version) -> Option<Error> {
 		let sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		let (code, cause) = sent.as_ref()?;
 		Some(
@@ -308,82 +298,11 @@ pub(crate) struct Direct {
 	pub meta: bool,
 	/// The direct broadcasts still held, shared per path so repeat requests for one path
 	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
-	pub live: Arc<std::sync::Mutex<HashMap<crate::Path, crate::model::broadcast::WeakConsumer>>>,
-	/// The [`Hop`](crate::Hop) the peer's SETUP declared, once it arrived: what a session
-	/// serving this peer excludes in place of [`Session::peer_node`].
-	pub declared: Arc<dyn Fn() -> Option<crate::Hop> + Send + Sync>,
+	pub live: kio::Lock<crate::model::WeakCache<crate::Path, crate::model::broadcast::WeakConsumer>>,
 	/// No origin driver collects `params.pool`, since the caller attached no subscribe
 	/// origin, so the session driver does, or a read parked on a stalled group's
 	/// wall-clock deadline never wakes.
 	pub collect: bool,
-}
-
-/// A [`Session`]'s direct broadcasts without its close handle, so holding it never keeps
-/// the session open; see [`Session::direct_view`].
-#[derive(Clone)]
-pub(crate) struct DirectView {
-	direct: Arc<Direct>,
-	peer_node: crate::NodeId,
-	closed: kio::Consumer<Option<Ended>>,
-}
-
-impl DirectView {
-	/// See [`Session::consume_broadcast`].
-	pub(crate) fn consume_broadcast(
-		&self,
-		path: impl TryInto<crate::Path, Error: Into<Error>>,
-	) -> Result<crate::broadcast::Consumer, Error> {
-		let path = crate::path::convert(path)?;
-		crate::origin::validate_direct_path(&path)?;
-		// An ended session hands out nothing, not even a shared broadcast still closing.
-		if let Poll::Ready(err) = self.poll_closed(&kio::Waiter::noop()) {
-			return Err(err);
-		}
-		// Wakes from the push go out once `live` is unlocked, since a woken task may run inline
-		// and consume another broadcast.
-		let _hold = kio::hold();
-		let mut live = self.direct.live.lock().expect("direct broadcasts lock poisoned");
-		if let Some(shared) = live.get(&path).map(|weak| weak.consume())
-			&& !shared.is_closed()
-		{
-			return Ok(shared);
-		}
-		// Only now, so a session consuming many paths in turn holds no closed ones.
-		live.retain(|_, weak| !weak.consume().is_closed());
-		let source =
-			crate::model::broadcast::SourceGuard::new(self.direct.params.create_source(&path), self.direct.kinds);
-		if self.direct.meta {
-			source.serve_meta();
-		}
-		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
-		let consumer = source.consume();
-		let req = DirectRequest {
-			path: path.clone(),
-			source,
-			handlers,
-		};
-		if self.direct.queue.try_push(req).is_err() {
-			let ended = self.poll_closed(&kio::Waiter::noop());
-			return Err(match ended {
-				Poll::Ready(err) => err,
-				Poll::Pending => Error::Session(SessionError::Cancel),
-			});
-		}
-		live.insert(path, consumer.weak());
-		Ok(consumer)
-	}
-
-	/// Whether `peer` names this session's peer as a request it serves would: the node this
-	/// end assigned it, or the one its SETUP declared.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn is_peer(&self, peer: crate::NodeId) -> bool {
-		peer == self.peer_node || (self.direct.declared)() == Some(crate::Hop::from(peer))
-	}
-
-	/// See [`Session::poll_closed`].
-	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
-		poll_close_error(&self.closed, waiter)
-	}
 }
 
 /// Two handles are equal when they are clones of the same session.
@@ -583,7 +502,13 @@ impl Session {
 
 	/// Poll form of [`closed`](Self::closed).
 	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
-		poll_close_error(&self.closed, waiter)
+		Poll::Ready(
+			match ready!(poll_ended(&self.closed, waiter, |ended| ended.err.clone())) {
+				Ok(err) => err,
+				// The driver was dropped before it could observe the close.
+				Err(kio::Closed) => Error::Session(SessionError::Cancel),
+			},
+		)
 	}
 
 	/// Start the drain [`close`](Self::close) runs, without waiting for it or giving up this handle.
@@ -693,17 +618,40 @@ impl Session {
 		&self,
 		path: impl TryInto<crate::Path, Error: Into<Error>>,
 	) -> Result<crate::broadcast::Consumer, Error> {
-		self.direct_view().consume_broadcast(path)
-	}
-
-	/// A view of this session's direct broadcasts that never keeps the session open, for a
-	/// holder the session itself can reach, such as a router on an origin it serves.
-	pub(crate) fn direct_view(&self) -> DirectView {
-		DirectView {
-			direct: self.direct.clone(),
-			peer_node: self.peer_node,
-			closed: self.closed.clone(),
+		let path = crate::path::convert(path)?;
+		crate::origin::validate_direct_path(&path)?;
+		// An ended session hands out nothing, not even a shared broadcast still closing.
+		if let Poll::Ready(err) = self.poll_closed(&kio::Waiter::noop()) {
+			return Err(err);
 		}
+		// Wakes from the push go out once `live` is unlocked, since a woken task may run inline
+		// and consume another broadcast.
+		let _hold = kio::hold();
+		let mut live = self.direct.live.lock();
+		if let Some(weak) = live.get(&path) {
+			return Ok(weak.consume());
+		}
+		let source =
+			crate::model::broadcast::SourceGuard::new(self.direct.params.create_source(&path), self.direct.kinds);
+		if self.direct.meta {
+			source.serve_meta();
+		}
+		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
+		let consumer = source.consume();
+		let req = DirectRequest {
+			path: path.clone(),
+			source,
+			handlers,
+		};
+		if self.direct.queue.try_push(req).is_err() {
+			let ended = self.poll_closed(&kio::Waiter::noop());
+			return Err(match ended {
+				Poll::Ready(err) => err,
+				Poll::Pending => Error::Session(SessionError::Cancel),
+			});
+		}
+		live.insert(path, consumer.weak());
+		Ok(consumer)
 	}
 
 	/// The tokens this side presented and the grant they earned, plus the tokens
