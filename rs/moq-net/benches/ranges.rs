@@ -20,7 +20,7 @@
 //!   history, so each end waits on the keys of a gap of its own that may still arrive, beside
 //!   one time end past the live edge whose cap moves twice per group, as in `ranges_time_cap`.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench ranges`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench ranges`.
 
 use std::hint::black_box;
 use std::task::Poll;

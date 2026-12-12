@@ -47,7 +47,7 @@ fi
 
 if [[ "$action" == run ]]; then
     # By manifest, since a crate may also depend on its own published release (qmux, moq-auth).
-    cargo run --locked -q --manifest-path rs/"$crate"/Cargo.toml --features fuzz --example fuzz-seeds -- "$dir"/seeds
+    cargo run --locked -q --manifest-path rs/"$crate"/Cargo.toml --features _fuzz --example fuzz-seeds -- "$dir"/seeds
 fi
 mkdir -p "$dir"/corpus/"$target"
 

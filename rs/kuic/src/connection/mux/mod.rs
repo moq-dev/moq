@@ -34,7 +34,7 @@ mod params;
 mod timer;
 mod wire;
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) mod fuzz;
 
 #[cfg(test)]
@@ -390,7 +390,7 @@ impl Connection {
 
 	/// The next record to write, if any, as [`Self::poll_transmit`] without the wait, and taken
 	/// by the transport at once
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn transmit(&mut self, now: Instant) -> Option<Bytes> {
 		let record = self.take(now)?;
 		self.transmitted();

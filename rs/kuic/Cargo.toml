@@ -35,7 +35,7 @@ _multipath = []
 # target and the benches run on, through the `fuzz` module. Plaintext has no rustls
 # provider, so its token secrets run on rind, and `sim::Clock`, the wall clock its harness and
 # the tests stamp tokens on. Off by default.
-fuzz = ["dep:arbitrary", "dep:tokio", "kio/manual", "sim", "_quiesce"]
+_fuzz = ["dep:arbitrary", "dep:tokio", "kio/manual", "sim", "_quiesce"]
 
 [dependencies]
 arbitrary = { version = "1.5", features = ["derive"], optional = true }
@@ -88,12 +88,12 @@ tokio = { workspace = true, features = ["rt"] }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
 workspace-hack = { path = "../workspace-hack" }
 
-# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # The benches run on the `fuzz` module's plaintext crypto, all but the `endpoint` bench's
 # `endpoint_tls` group, which runs the process's rustls provider, and the `crypto` and `dos`
@@ -101,52 +101,52 @@ required-features = ["fuzz"]
 [[bench]]
 name = "streams"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "receive"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "receive_bursts"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "endpoint"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "wire"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "sent_packets"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "crypto"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "frames"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "mux"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "dos"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

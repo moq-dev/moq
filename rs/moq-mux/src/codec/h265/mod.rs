@@ -598,7 +598,7 @@ fn decode_hvcc(hvcc: &[u8]) -> Result<mp4_atom::Hvcc> {
 
 /// Real parameter sets, mostly from a single-frame x265 encode (1280x720, Main profile),
 /// for tests that need an SPS rather than hand-built bytes, and the fuzz seeds.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 #[cfg_attr(
 	not(test),
 	allow(dead_code, reason = "the fuzz seeds use only the Main parameter sets")

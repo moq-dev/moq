@@ -656,9 +656,9 @@ class SelectTest(unittest.TestCase):
         # during `lint`, not linked during `test`.
         for bench, feature in (
             ("rs/moq-stats/benches/producer_tick.rs", "bench"),
-            ("rs/moq-net/benches/codec.rs", "fuzz"),
+            ("rs/moq-net/benches/codec.rs", "_fuzz"),
             ("rs/moq-relay/benches/session.rs", "test-support"),
-            ("rs/kuic/benches/wire.rs", "fuzz"),
+            ("rs/kuic/benches/wire.rs", "_fuzz"),
         ):
             with self.subTest(bench=bench):
                 (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
@@ -957,7 +957,7 @@ class FeatureTest(unittest.TestCase):
             self.assertTrue(any(call.startswith("doc ") for call in calls))
 
     def test_net_rejects_async_from_test_dependencies(self):
-        for feature in ("async", "default", "fuzz"):
+        for feature in ("async", "default", "_fuzz"):
             with self.subTest(feature=feature):
                 calls = self.trace("net", net_features=f'moq-net feature "{feature}"', expected_returncode=1)
                 self.assertTrue(all(call.startswith("tree ") for call in calls), calls)

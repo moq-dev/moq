@@ -53,7 +53,7 @@ impl Hop {
 
 	/// A local hop from a stable id, or `None` for 0, which cannot be excluded for loop
 	/// detection.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn new(id: u64) -> Option<Self> {
 		NonZeroU64::new(id).map(Self::from)
 	}
@@ -415,7 +415,7 @@ impl Hops {
 	}
 
 	/// The entries' ids, in hop order, reusing the list's allocation.
-	#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) fn into_ids(self) -> Vec<u64> {
 		self.0.into_iter().map(|hop| hop.id).collect()
 	}
@@ -4509,7 +4509,7 @@ impl crate::clock::Driver for Driver {
 
 /// What an origin holds on behalf of its sessions and readers, for the session fuzz target's
 /// leak check.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Footprint {
 	tasks: usize,
@@ -4519,7 +4519,7 @@ pub(crate) struct Footprint {
 	withdrawn: usize,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl Driver {
 	/// Count what this origin holds; see [`Footprint`].
 	pub(crate) fn footprint(&self) -> Footprint {

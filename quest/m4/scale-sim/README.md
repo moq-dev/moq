@@ -34,7 +34,7 @@ The building blocks exist: `kio::clock::sim` runs tasks on virtual time,
 `test-support` feature); the relay integration harness
 (`rs/moq-relay/tests/integration`) already binds listeners, cluster peers, and
 viewers to that network. Not `moq_tokio::sim::Network`, which answers dials
-with an in-memory pair and skips QUIC (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)). `kuic` already has a plaintext crypto behind its `fuzz` feature.
+with an in-memory pair and skips QUIC (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)). `kuic` already has a plaintext crypto behind its `_fuzz` feature.
 
 [What a simulated viewer costs](/quest/m4/scale-sim/viewer-cost.md) comes
 first, then [the event scenario](/quest/m4/scale-sim/event.md) runs at the

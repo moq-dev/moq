@@ -277,14 +277,14 @@ impl Contents {
 }
 
 /// The actual weak-index/strong-frame ownership used by canonical cache accounting.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct StorageBench {
 	content: Arc<Content>,
 	_owners: Vec<Vec<frame::Shared>>,
 	_charge: cache::Charge,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl StorageBench {
 	pub(crate) fn new(frames: usize, views: usize) -> Self {
 		let account = cache::Track::new(

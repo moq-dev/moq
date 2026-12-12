@@ -413,7 +413,7 @@ impl Info {
 	}
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl Info {
 	/// A millisecond track with no publisher max age, for tests that write timestamps: a test
 	/// of staleness sets its max age explicitly.
@@ -1082,9 +1082,9 @@ use futures::FutureExt;
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use producer::EdgesBench;
-#[cfg(any(feature = "fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) use producer::Routed;
 use producer::{
 	Alive, Writer, clamp_combined, clamp_max_delay, poll_combined_changed, snapshot_subscription, watch_combined,

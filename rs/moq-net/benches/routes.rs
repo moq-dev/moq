@@ -48,7 +48,7 @@
 //!
 //! The route layer is crate-private, so this reaches it through the `fuzz` module.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench routes`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench routes`.
 
 use std::fmt;
 

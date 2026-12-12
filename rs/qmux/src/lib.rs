@@ -41,7 +41,7 @@ mod session;
 mod socket;
 
 /// Test support for the `fuzz/` harness: the target body and its seeds.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 
 /// The transport abstraction, and the byte-stream implementation.

@@ -43,7 +43,7 @@ dev:
 
 # Time the Cargo bench targets with swole, alone or paired with a commit: every target
 # without Cargo arguments, or those they select, such as
-# `just bench origin/main -- -p moq-net --features fuzz --bench varint`.
+# `just bench origin/main -- -p moq-net --features _fuzz --bench varint`.
 [positional-arguments]
 bench *args:
     bench/swole.sh "$@"

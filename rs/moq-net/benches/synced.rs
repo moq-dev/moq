@@ -11,7 +11,7 @@
 //!
 //! The snapshot is crate-private, so this reaches it through the `fuzz` module.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench synced`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench synced`.
 
 use std::fmt;
 

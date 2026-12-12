@@ -488,7 +488,7 @@ impl Producer {
 
 	/// Create group `group` with no frame yet, as a received GROUP header opens it: for tests
 	/// that write its frames themselves.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn create_empty(&self, group: group::Info) -> Result<group::Producer> {
 		self.writer().create_unopened(group)
 	}
@@ -607,7 +607,7 @@ impl Producer {
 
 	/// [`Self::append_empty`] one past every group this track holds, or at 0 on an empty
 	/// track: for tests that count groups rather than time them.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn append_next(&self) -> Result<group::Producer> {
 		let state = self.modify()?;
 		let start = state.next_key();
@@ -955,7 +955,7 @@ impl Producer {
 
 	/// Record that the publisher has no copy of `groups`, at any start; the public form is
 	/// [`Requests::drop_groups`].
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn drop_groups(&self, groups: ops::Range<u64>) {
 		self.give_up(groups, Hole::Drop);
 	}
@@ -2162,7 +2162,7 @@ pub(super) fn clamp_combined(combined: Option<Subscription>, bound: Option<Durat
 }
 
 /// A front's logical track served from one route's copy, for benches.
-#[cfg(any(feature = "fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) struct Routed {
 	/// The logical track readers subscribe to.
 	pub logical: Producer,
@@ -2176,7 +2176,7 @@ pub(crate) struct Routed {
 	pub(super) routes: super::super::resume::Producer,
 }
 
-#[cfg(any(feature = "fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 impl Routed {
 	/// A logical track named `name`, and a copy of it serving it, both with `info`.
 	pub(crate) fn new(name: &str, info: Info) -> Self {
@@ -2200,7 +2200,7 @@ impl Routed {
 /// A session at its live-edge budget, for benches: `quiet` edges that moved first, each
 /// holding one frame nobody read, and one edge written a frame at a time, which a reader
 /// takes as it lands. Each write past the budget reclaims.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct EdgesBench {
 	pub(super) _quiet: Vec<(Producer, group::Producer)>,
 	pub(super) written: Producer,
@@ -2210,7 +2210,7 @@ pub(crate) struct EdgesBench {
 	pub(super) frames: usize,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl EdgesBench {
 	/// Frames the written edge takes before it moves to a new group.
 	pub(super) const GROUP: usize = 1024;

@@ -342,7 +342,7 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             [run[:5] for run in self.swole_cargo(calls)],
-            [["--locked", "-p", "moq-net", "--features", "fuzz"], ["--locked", "-p", "kio", "--bench", "tasks"]],
+            [["--locked", "-p", "moq-net", "--features", "_fuzz"], ["--locked", "-p", "kio", "--bench", "tasks"]],
         )
         (net, _) = self.swole_cargo(calls)
         self.assertNotIn("session", net)
@@ -353,7 +353,7 @@ class NightlyTest(unittest.TestCase):
         (shared,) = self.swole_cargo(calls)
         for argument in ("http_idle", "worker_turns", "containers", "wire"):
             self.assertIn(argument, shared)
-        self.assertIn("moq-stats/bench,kuic/fuzz", shared)
+        self.assertIn("moq-stats/bench,kuic/_fuzz", shared)
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
         _, calls = self.run_group("rust-standalone")
         manifests = [
@@ -501,7 +501,7 @@ class FuzzTest(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                "run --locked -q --manifest-path rs/moq-net/Cargo.toml --features fuzz --example fuzz-seeds -- "
+                "run --locked -q --manifest-path rs/moq-net/Cargo.toml --features _fuzz --example fuzz-seeds -- "
                 "rs/moq-net/fuzz/seeds",
                 "fuzz run --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite -- -runs=2",
             ],

@@ -72,7 +72,7 @@ targets=(
     "kuic endpoint" "kuic receive" "kuic receive_bursts" "kuic sent_packets" "kuic streams" "kuic wire"
 )
 # The features a package's targets need.
-declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["kuic"]=fuzz)
+declare -A features=(["moq-json"]=bench ["moq-net"]=_fuzz ["kuic"]=_fuzz)
 
 # The targets the `--benchmarks` file names, and the package `--package` names, when given.
 # swole knows no `--package`, so it is taken out of the arguments passed on.

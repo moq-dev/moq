@@ -15575,19 +15575,19 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [
+            "async"
+            "kio/sim"
+          ];
           "async" = [
             "kio/async"
             "kio/runtime"
           ];
-          "fuzz" = [
-            "async"
-            "kio/sim"
-          ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "default"
-          "fuzz"
           "test-support"
         ];
       };
@@ -16185,7 +16185,7 @@ rec {
           }
         ];
         features = {
-          "fuzz" = [
+          "_fuzz" = [
             "dep:arbitrary"
             "dep:tokio"
             "kio/manual"
@@ -16195,10 +16195,10 @@ rec {
           "lab" = [ "kongest/lab" ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "_multipath"
           "_quiesce"
           "default"
-          "fuzz"
           "lab"
           "sim"
         ];
@@ -16302,7 +16302,7 @@ rec {
         ];
         features = {
         };
-        resolvedDefaultFeatures = [ "fuzz" ];
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "lazy_static" = rec {
         crateName = "lazy_static";
@@ -17698,7 +17698,7 @@ rec {
         ];
         features = {
         };
-        resolvedDefaultFeatures = [ "fuzz" ];
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "moq-audio" = rec {
         crateName = "moq-audio";
@@ -18280,10 +18280,10 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "client"
           "default"
-          "fuzz"
           "serve"
           "test-support"
         ];
@@ -19492,7 +19492,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "fuzz" ];
+            features = [ "_fuzz" ];
           }
           {
             name = "moq-tokio";
@@ -19942,7 +19942,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "fuzz" ];
+            features = [ "_fuzz" ];
           }
           {
             name = "objc2-av-foundation";
@@ -19986,9 +19986,9 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "default"
-          "fuzz"
         ];
       };
       "moq-net" = rec {
@@ -20143,24 +20143,24 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [
+            "async"
+            "kio/sim"
+            "kixel-net/_fuzz"
+          ];
           "async" = [
             "dep:futures"
             "kio/async"
             "kio/runtime"
             "kixel-net/async"
           ];
-          "fuzz" = [
-            "async"
-            "kio/sim"
-            "kixel-net/fuzz"
-          ];
           "test-support" = [ "kixel-net/test-support" ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "_relay"
           "async"
           "default"
-          "fuzz"
           "test-support"
         ];
       };
@@ -20196,7 +20196,7 @@ rec {
             packageId = "moq-net";
             features = [
               "_relay"
-              "fuzz"
+              "_fuzz"
               "test-support"
             ];
           }
@@ -20518,7 +20518,7 @@ rec {
             packageId = "moq-net";
             features = [
               "_relay"
-              "fuzz"
+              "_fuzz"
               "test-support"
             ];
           }
@@ -21089,7 +21089,7 @@ rec {
             packageId = "moq-net";
             features = [
               "async"
-              "fuzz"
+              "_fuzz"
             ];
           }
           {
@@ -21118,7 +21118,7 @@ rec {
         ];
         features = {
           "async" = [ "kio/async" ];
-          "bench" = [ "moq-net/fuzz" ];
+          "bench" = [ "moq-net/_fuzz" ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -21790,7 +21790,7 @@ rec {
             name = "kuic-sock";
             packageId = "kuic-sock";
             target = { target, features }: ("linux" == target."os" or null);
-            features = [ "fuzz" ];
+            features = [ "_fuzz" ];
           }
           {
             name = "libc";
@@ -21899,9 +21899,9 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [ "kuic-sock/_fuzz" ];
           "_manual" = [ "kio/manual" ];
           "default" = [ "quic" ];
-          "fuzz" = [ "kuic-sock/fuzz" ];
           "quic" = [
             "dep:kongest"
             "dep:moq-crypto"
@@ -21910,10 +21910,10 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "_manual"
           "_probe"
           "default"
-          "fuzz"
           "quic"
         ];
       };
@@ -41118,12 +41118,12 @@ rec {
           }
         ];
         features = {
-          "fuzz" = [
+          "_fuzz" = [
             "kio/sim"
             "tokio/io-util"
           ];
         };
-        resolvedDefaultFeatures = [ "fuzz" ];
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "quick-xml 0.41.0" = rec {
         crateName = "quick-xml";

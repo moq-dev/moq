@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: the `uring_cmsg` fuzz target body for
+//! Test support, enabled by the `_fuzz` feature: the `uring_cmsg` fuzz target body for
 //! `RecvMeta::parse`, the receive control-message walk, plus its seeds.
 //!
 //! The walk is the unsafe code a received datagram reaches: it steps through the kernel's control

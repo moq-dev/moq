@@ -147,7 +147,7 @@ case "$1" in
     # seconds that each side's process runs, so each takes a job of its own.
     rust-bench)
         # Fuzz exposes moq-net's codec benches, and kuic's plaintext crypto in rust-shared.
-        swole net -p moq-net --features fuzz \
+        swole net -p moq-net --features _fuzz \
             --bench origin --bench viewers --bench announce --bench synced --bench interests \
             --bench routes --bench codec --bench parameters --bench varint --bench frame --bench ranges \
             --bench backing --bench claims --bench group --bench tracks --bench demand --bench tail --bench publisher \
@@ -157,16 +157,16 @@ case "$1" in
         swole kio -p kio --bench tasks --bench task_capacity --bench waiter --bench channel --bench contended
         ;;
     rust-session)
-        swole net-session -p moq-net --features fuzz --bench session
+        swole net-session -p moq-net --features _fuzz --bench session
         ;;
     rust-track)
-        swole net-track -p moq-net --features fuzz --bench track
+        swole net-track -p moq-net --features _fuzz --bench track
         ;;
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
         # independently for each target. Keep the explicit targets: --benches would add coverage.
         swole shared -p moq-relay -p moq-stats -p moq-mux -p moq-uring \
-            -p kuic --features moq-stats/bench,kuic/fuzz \
+            -p kuic --features moq-stats/bench,kuic/_fuzz \
             --bench http_idle --bench auth --bench http_auth --bench producer_tick --bench decode --bench aggregate \
             --bench catalog --bench ts_schedule --bench export --bench containers \
             --bench worker_turns \
@@ -182,7 +182,7 @@ case "$1" in
     rust-extra)
         swole extra -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
-            --features moq-json/bench,kuic/fuzz,moq-video/openh264 \
+            --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
             --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
             --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \

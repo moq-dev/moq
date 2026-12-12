@@ -712,7 +712,7 @@ impl Stream {
 	}
 
 	/// The next message to send the peer already queued, without waiting.
-	#[cfg(any(test, feature = "fuzz", feature = "test-support"))]
+	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
 	pub fn try_wire(&self) -> Option<Msg> {
 		// Checked under the read lock, which wakes no waiter when nothing is queued.
 		let empty = self.queue.read().wire.is_empty();
@@ -733,7 +733,7 @@ impl Stream {
 	}
 
 	/// The next change to what the session serves already queued, without waiting.
-	#[cfg(any(test, feature = "fuzz", feature = "test-support"))]
+	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
 	pub fn try_serve(&self) -> Option<Output> {
 		// Checked under the read lock, which wakes no waiter when nothing is queued.
 		let empty = self.queue.read().serve.is_empty();

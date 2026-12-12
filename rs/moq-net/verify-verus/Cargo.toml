@@ -39,7 +39,7 @@ vstd = "=0.0.0-2026-11-22-0344"
 # `kani`, which only `cargo kani` sets but moq-net's sources name.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("_relay", "async", "fuzz", "test-support"))',
+    'cfg(feature, values("_relay", "_fuzz", "async", "test-support"))',
     "cfg(kani)",
     "cfg(verus_only)",
     "cfg(verus_keep_ghost)",

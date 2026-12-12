@@ -23,7 +23,7 @@
 //! and waker clones per operation instead of benchmarking, checking every grant after every
 //! operation. A parked task that mints a fresh waiter clones its waker twice.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench bandwidth`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench bandwidth`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt;

@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: the `qmux` fuzz target body and its seeds.
+//! Test support, enabled by the `_fuzz` feature: the `qmux` fuzz target body and its seeds.
 //!
 //! The body lives here rather than in the root `fuzz/` package's shims because it drives the crate's
 //! private transports and session constructor, and so the tests below replay it on stable.
