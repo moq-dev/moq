@@ -19,7 +19,7 @@ Implementation guidance:
   - Model object-store anomalies: transient `500`/`429` errors, `403` vs `404` on missing/pruned keys, and stale `LIST` snapshots lagging behind `PUT`/`DELETE`.
 - Check core storage invariants matching observable archive semantics:
   - `NoInventedContent`: a consumer never yields bytes, skips, or ends the producer did not commit.
-  - `PrunedConfirmedByList`: a failed `GET` alone leaves a previously indexed object present in `Index`; only a confirming `LIST` that excludes the key drops it (include a negative-control mutant reproducing [moq-dev/moq#11005](https://github.com/moq-dev/moq/pull/11005) proving the model catches it). History pruned before a fresh reader ever opens the archive is indistinguishable from never-written keys and follows the existing v2 hole compatibility rules (`archive-hole-verdicts.md`).
+  - `PrunedConfirmedByList`: a failed `GET` alone leaves a previously indexed object present in `Index`; only a confirming `LIST` that excludes the key drops it (include a negative-control mutant reproducing [moq-dev/moq#11005](https://github.com/moq-dev/moq/pull/11005) proving the model catches it). History pruned before a fresh reader ever opens the archive is indistinguishable from never-written keys and follows the hole verdict rules in `rs/moq-archive/src/lib.rs` (v3 strict, v2 unchanged).
   - `CommittedEndPreserved`: if the recorder crashes after writing a track's `end` but before writing the broadcast's `.end`, the durable track `end` survives the crash while replay waits; once `.end` is eventually committed and visible (and faults clear), replay loads the track `end` and settles cleanly (`kla::live`).
 - Reuse and extend `rs/moq-archive/src/mock.rs` (which already supports `fail_puts`, `fail_gets`, `stall_gets`, `fail_deletes`, `fail_lists`, `unordered`, `holds`, and `deny_missing`) for async producer/consumer regression tests exercising the same crash and fault scenarios end to end.
 - Fix small non-breaking root causes inline if counterexamples surface; file reproducible fix quests for larger ones. Keep the `kla` suite fast enough for `cargo nextest` in `just ci`.
@@ -30,5 +30,4 @@ Public API: none. Wire: none.
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/m3/formal-invariants/README.md) - sibling `kla` invariant proofs for the core protocol pillars
 - [Provision sealed test archive and read-only credential for invariants audit](/quest/0.22.0/invariants-test-archive.md) - real-bucket audit sampling complementing this exhaustive model
-- [Archive hole verdicts](/quest/m3/archive-hole-verdicts.md) - live vs historical hole-verdict parity
 - [Archive finish pruned newest](/quest/0.22.0/archive-finish-pruned-newest.md) - finish handling when the newest group was pruned

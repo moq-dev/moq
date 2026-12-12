@@ -9,7 +9,7 @@ use moq_net::Timescale;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
-use crate::layout::{self, End, Name};
+use crate::layout::{self, End, Name, SkipRecord, SkipSet};
 use crate::{Error, Info, Result};
 
 /// Where an object starts: its first sequence and that sequence's first frame index.
@@ -48,13 +48,22 @@ pub(super) struct Index {
 	/// How many objects the last whole listing left, and how many listings added since.
 	listed: usize,
 	added: usize,
+	/// The skip runs the track's skip-only records hold.
+	pub skips: SkipSet,
+	/// The track's skip-only record directory, `.skips/<track>`.
+	skips_dir: Path,
+	/// The newest skip-only record read, which the next listing of them starts after.
+	skips_cursor: Option<Path>,
 }
 
 impl Index {
-	pub fn new(dir: Path, info: &Info) -> Result<Self> {
+	pub fn new(dir: Path, skips_dir: Path, info: &Info) -> Result<Self> {
 		let origin = crate::path::push(&dir, layout::TRACK_INFO)?;
 		Ok(Self {
 			dir,
+			skips: SkipSet::default(),
+			skips_dir,
+			skips_cursor: None,
 			timescale: info.timescale,
 			objects: BTreeMap::new(),
 			cursor: origin.clone(),
@@ -194,6 +203,49 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 		index.added = 0;
 	}
 	Ok(listed)
+}
+
+/// Take in the skip-only records new since `index`'s skip cursor, in write order.
+///
+/// A record retention pruned between the listing and its GET covers only what retention already
+/// dropped, so a failed GET stops here without failing the refresh, and the next one lists from
+/// the last record read.
+pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index>) -> Result<()> {
+	let (dir, cursor) = {
+		let index = index.lock().unwrap();
+		(index.skips_dir.clone(), index.skips_cursor.clone())
+	};
+	let metas: Vec<_> = match &cursor {
+		Some(cursor) => store.list_with_offset(Some(&dir), cursor).try_collect().await?,
+		None => store.list(Some(&dir)).try_collect().await?,
+	};
+	let mut records = Vec::with_capacity(metas.len());
+	for meta in metas {
+		if meta.location.prefix_match(&dir).is_none_or(|parts| parts.count() != 1) {
+			return Err(Error::Path(meta.location.to_string()));
+		}
+		let filename = meta
+			.location
+			.filename()
+			.ok_or_else(|| Error::Path(meta.location.to_string()))?;
+		records.push((layout::parse_skip(filename)?, meta.location));
+	}
+	records.sort();
+	for (_, path) in records {
+		let record = match store.get(&path).await {
+			Ok(got) => SkipRecord::decode(got.bytes().await?)?,
+			Err(err) => {
+				tracing::warn!(%path, %err, "archived skip record is unavailable");
+				break;
+			}
+		};
+		let mut index = index.lock().unwrap();
+		for run in record.skips {
+			index.skips.insert(run);
+		}
+		index.skips_cursor = Some(path);
+	}
+	Ok(())
 }
 
 /// Confirm that the object starting at `failed`, which a read failed on, is gone, and if so drop

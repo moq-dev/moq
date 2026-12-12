@@ -14,7 +14,9 @@
 //! finds added tracks, and one LIST per track after its newest key finds new objects. That LIST
 //! covers the whole track instead once the objects added since its last whole listing outnumber
 //! the ones that listing found, and a read that finds an object gone lists the whole track at
-//! once, so a reader attached to a pruned archive indexes about what the store retains. A fetch of
+//! once, so a reader attached to a pruned archive indexes about what the store retains. When the
+//! prefix holds `.skips/`, each refresh also lists each track's skip-only records after the newest
+//! one read, so replay answers the keys they cover as skipped. A fetch of
 //! a group past the newest one stored waits for the recording to reach it. Once the prefix holds
 //! `.end`, each track ends as recorded and refreshing stops. Without it the archive stays live,
 //! which is also how one whose producer stopped early reads.
@@ -206,7 +208,13 @@ impl<S: ObjectStore> Consumer<S> {
 			let event = kio::wait(|waiter| {
 				for track in self.tracks.values() {
 					while let Poll::Ready(Ok(Some(fill))) = track.dynamic.poll_requested_fill(waiter) {
-						let serve = track::serve(self.shared.clone(), track.index.clone(), track.live.reach(), fill);
+						let serve = track::serve(
+							self.shared.clone(),
+							track.index.clone(),
+							track.live.reach(),
+							track.dynamic.clone(),
+							fill,
+						);
 						fills.push(task(serve.boxed()));
 					}
 				}
@@ -269,13 +277,15 @@ impl<S: ObjectStore> Consumer<S> {
 		}
 		for (name, objects, from) in refreshed.pushes {
 			if let Some(track) = self.tracks.get_mut(&name) {
-				track.live.push(&objects, from)?;
+				let index = track.index.lock().unwrap();
+				track.live.push(&objects, from, &index.skips)?;
 			}
 		}
 		if let Some(ends) = refreshed.ends {
 			for (name, end) in ends {
 				if let Some(track) = self.tracks.get_mut(&name) {
-					track.live.end(end)?;
+					let index = track.index.lock().unwrap();
+					track.live.end(end, &index.skips)?;
 				}
 			}
 			self.ended = true;
@@ -305,10 +315,13 @@ async fn refresh<S: ObjectStore>(
 		}
 	}
 
+	// Only a v3 writer stores skip-only records, so an archive without any lists none.
+	let mut skips = false;
 	let mut refreshed = Refreshed::default();
 	for dir in listed.common_prefixes {
 		let segment = dir.filename().ok_or_else(|| Error::Path(dir.to_string()))?;
 		if segment == layout::SKIPS_DIR {
+			skips = true;
 			continue;
 		}
 		let name = layout::parse_track(segment)?;
@@ -320,7 +333,8 @@ async fn refresh<S: ObjectStore>(
 			continue;
 		};
 		let info = track::info(&stored)?;
-		let index = Arc::new(Mutex::new(Index::new(dir, &stored)?));
+		let skips_dir = layout::track_skips_dir(prefix, &name)?;
+		let index = Arc::new(Mutex::new(Index::new(dir, skips_dir, &stored)?));
 		refreshed.added.push((name.clone(), info, index.clone()));
 		tracks.push(Snapshot {
 			name,
@@ -333,6 +347,10 @@ async fn refresh<S: ObjectStore>(
 	for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
+		// Listed after the objects, so a skip recorded before them is known when they are fed.
+		if skips {
+			index::refresh_skips(store.inner(), &track.index).await?;
+		}
 		if ended {
 			ends.push((track.name.clone(), listed.end));
 		}

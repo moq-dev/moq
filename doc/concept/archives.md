@@ -100,8 +100,8 @@ the broadcast still lists that track while its objects remain.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
 during a pause after the last frame has been stored. Readers also decode version
-3 objects and ignore sibling `.skips/` directories until replay surfaces
-persisted skip verdicts, while producers continue writing version 2 by default
+3 objects, which record the groups the source declared skipped, inline and in
+sibling `.skips/` records, while producers continue writing version 2 by default
 until version 3 rolls out. Use an older reader for a version 1 recording. See the
 [moq-archive rustdoc](https://docs.rs/moq-archive) for the storage format
 supported by your installed version.
@@ -124,6 +124,11 @@ a pruned recording tracks what the store retains. Once `.end` appears, refreshin
 stops and tracks end as recorded. Without it, including when a recorder stopped
 early, the archive stays live. Fetching a last group without a declared end can
 wait for more frames or a boundary. Empty or unrecognized prefixes are refused.
+
+A group the recording holds nothing for reads the same live and later. Where
+version 3 objects bound it, a group the source declared skipped reads as
+skipped, and any other as not found. Where a version 2 object bounds it, a live
+read passes over it as skipped and a later read reports it not found.
 
 A time range the served track's cache can't resolve is looked up from the stored
 keys: its start reaches the stored group containing that time, however old, or

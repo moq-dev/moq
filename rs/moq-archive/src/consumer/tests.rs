@@ -35,15 +35,31 @@ impl Archive {
 
 	/// Store one object whose first entry starts at `frame_start`.
 	async fn object(&self, track: &str, frame_start: u64, entries: Vec<Entry>) {
+		self.store_object(track, frame_start, entries, None).await;
+	}
+
+	/// Store one version 3 object, which records the skip runs `skips` inline.
+	async fn object_v3(&self, track: &str, entries: Vec<Entry>, skips: Vec<std::ops::Range<u64>>) {
+		self.store_object(track, 0, entries, Some(skips)).await;
+	}
+
+	async fn store_object(
+		&self,
+		track: &str,
+		frame_start: u64,
+		entries: Vec<Entry>,
+		skips: Option<Vec<std::ops::Range<u64>>>,
+	) {
 		let timed = self.store.get_info(track).await.unwrap().timescale.is_some();
+		let version = if skips.is_some() { 3 } else { 2 };
 		let object = Object {
 			frame_start,
 			entries,
-			skips: None,
+			skips,
 		};
 		let name = object.start().unwrap().name().unwrap();
 		let path = crate::path::push(&self.dir(track), &name).unwrap();
-		let bytes = object.encode(2, timed).unwrap();
+		let bytes = object.encode(version, timed).unwrap();
 		self.store.inner().put(&path, bytes.into()).await.unwrap();
 	}
 
@@ -1620,6 +1636,14 @@ async fn consumer_serves_v3_objects_and_keeps_media_listing_skip_free() {
 		read_range(&broadcast, "video", moq_net::track::Range::ALL).await,
 		[1000, 2000]
 	);
+	// Every key the source skipped replays as skipped, through the end.
+	let mut reader = subscribe(&broadcast, "video").await;
+	let verdicts = verdicts(&mut reader, 0, None).await;
+	let skipped: Vec<_> = (0..3000)
+		.filter(|key| *key != 1000 && *key != 2000)
+		.map(|key| (key, Verdict::Skipped))
+		.collect();
+	assert_eq!(verdicts, skipped);
 
 	// Skip-only records live under `.skips/<track>/`, so incremental media listing returns zero
 	// keys even when many skip records exist.
@@ -1739,4 +1763,158 @@ async fn an_archive_of_expired_tracks_is_refused() {
 		.await
 		.err();
 	assert!(matches!(err, Some(Error::NotFound(_))), "{err:?}");
+}
+
+/// How an ordered read answers a key the archive holds no group for.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Verdict {
+	Skipped,
+	NotFound,
+}
+
+/// Read `reader` through the group at `last`, or to the track's end with `None`, answering each
+/// key from `from` that held no group: a gap the read reports, which must be not found, or one
+/// the track declared skipped.
+async fn verdicts(reader: &mut track::Ordered, from: u64, last: Option<u64>) -> Vec<(u64, Verdict)> {
+	let mut groups = Vec::new();
+	let mut lost = Vec::new();
+	let end = loop {
+		let item = timeout(Duration::from_secs(10), reader.next_item())
+			.await
+			.expect("an item arrives")
+			.unwrap();
+		match item {
+			Some(track::Item::Group(group)) if Some(group.start) == last => break group.start,
+			Some(track::Item::Group(group)) => groups.push(group.start),
+			Some(track::Item::Gap { range, error, .. }) => {
+				assert!(
+					matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+					"{range:?}: {error:?}"
+				);
+				lost.extend(range);
+			}
+			None => break reader.finished().await.unwrap().group,
+			Some(_) => unreachable!(),
+		}
+	};
+	(from..end)
+		.filter(|key| !groups.contains(key))
+		.map(|key| match lost.contains(&key) {
+			true => (key, Verdict::NotFound),
+			false => {
+				assert!(reader.is_skipped(key..key + 1), "key {key} is unanswered");
+				(key, Verdict::Skipped)
+			}
+		})
+		.collect()
+}
+
+/// Fetch each key of `expected` and check it ends with its verdict.
+async fn fetch_verdicts(broadcast: &broadcast::Producer, track: &str, expected: &[(u64, Verdict)]) {
+	for (key, verdict) in expected {
+		let fetched = fetch(broadcast, track, *key).await;
+		match verdict {
+			Verdict::Skipped => assert!(matches!(fetched, Err(moq_net::Error::Skipped)), "{key}: {fetched:?}"),
+			Verdict::NotFound => not_found(fetched),
+		}
+	}
+}
+
+/// Single-frame untimed groups at `sequences`.
+fn groups(sequences: &[u64]) -> Vec<Entry> {
+	sequences
+		.iter()
+		.map(|sequence| frames(false, *sequence, 0..1))
+		.collect()
+}
+
+/// A hole a version 3 object bounds reads the same from the live feed as from a fill, and from
+/// a fetch: the keys recorded skipped, inline or in a skip-only record, as skipped, and every
+/// other key as not found. That holds inside an object, between two, below the oldest, and past
+/// the newest up to the end.
+#[tokio::test(start_paused = true)]
+async fn v3_holes_read_alike_live_and_historical() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+
+	let (live, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&live, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	// Fed live: a hole spanning two objects, whose skips a record holds, then one inside an
+	// object, whose skip it holds inline.
+	archive.skip_record("t", 0, vec![3..5]).await;
+	archive.object_v3("t", groups(&[5, 9]), vec![8..9]).await;
+	let expected = vec![
+		(1, NotFound),
+		(2, NotFound),
+		(3, Skipped),
+		(4, Skipped),
+		(6, NotFound),
+		(7, NotFound),
+		(8, Skipped),
+	];
+	assert_eq!(verdicts(&mut reader, 1, Some(9)).await, expected, "live");
+
+	// Past the newest group up to the end, as the end settles it.
+	archive.skip_record("t", 1, vec![11..12]).await;
+	archive.end("t", End::Finish(At { group: 13, frame: 0 })).await;
+	archive.complete().await;
+	let tail = vec![(10, NotFound), (11, Skipped), (12, NotFound)];
+	assert_eq!(verdicts(&mut reader, 10, None).await, tail, "live tail");
+
+	// Every key from a fill, as a reader arriving later finds them.
+	let (historical, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&historical, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	assert_eq!(verdicts(&mut reader, 1, Some(9)).await, expected, "historical");
+	assert_eq!(verdicts(&mut reader, 10, None).await, tail, "historical tail");
+	// A fetch of each key ends the same way, from a fresh archive or the one already read.
+	let (fresh, _run) = serve(&archive.store).await;
+	for broadcast in [&fresh, &historical] {
+		fetch_verdicts(broadcast, "t", &expected).await;
+	}
+
+	// Below the oldest object, from its inline runs and the records.
+	let archive = Archive::new();
+	archive.track("oldest", 0, false).await;
+	archive.skip_record("oldest", 0, vec![0..1]).await;
+	archive.object_v3("oldest", groups(&[4, 5]), vec![2..3]).await;
+	let (historical, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&historical, "oldest").await;
+	let expected = vec![(0, Skipped), (1, NotFound), (2, Skipped), (3, NotFound)];
+	assert_eq!(verdicts(&mut reader, 0, Some(4)).await, expected);
+	fetch_verdicts(&historical, "oldest", &expected).await;
+}
+
+/// A hole a version 2 object bounds keeps the verdicts it read before version 3, skipped live
+/// and not found from a fill, including the hole between the last version 2 object and the
+/// first version 3 one of a track recorded across the switch.
+#[tokio::test(start_paused = true)]
+async fn holes_a_v2_object_bounds_keep_their_verdicts() {
+	use Verdict::{NotFound, Skipped};
+	for v3_upper in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object("t", 0, groups(&[0])).await;
+
+		let (live, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&live, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		archive.skip_record("t", 0, vec![2..3]).await;
+		match v3_upper {
+			true => archive.object_v3("t", groups(&[4]), vec![1..2]).await,
+			false => archive.object("t", 0, groups(&[2, 4])).await,
+		}
+		let holes: &[u64] = if v3_upper { &[1, 2, 3] } else { &[1, 3] };
+		let verdict = |verdict| holes.iter().map(|key| (*key, verdict)).collect::<Vec<_>>();
+		assert_eq!(verdicts(&mut reader, 1, Some(4)).await, verdict(Skipped), "{v3_upper}");
+
+		let (historical, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&historical, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		assert_eq!(verdicts(&mut reader, 1, Some(4)).await, verdict(NotFound), "{v3_upper}");
+		fetch_verdicts(&historical, "t", &verdict(NotFound)).await;
+	}
 }
