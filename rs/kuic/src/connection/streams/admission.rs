@@ -131,15 +131,6 @@ pub(super) struct Admitted {
 }
 
 impl Admission {
-	/// Whether no writer waits or holds a grant, so a writer may take any credit short of its
-	/// headroom.
-	#[inline]
-	pub(super) fn is_idle(&self) -> bool {
-		self.0
-			.as_ref()
-			.is_none_or(|line| line.queue.is_empty() && line.grants.is_empty())
-	}
-
 	/// What of `room` the writer of `id` may take now for `demand` bytes.
 	///
 	/// The poll ends the writer's grant and its wait. It takes credit from its grant first, then
@@ -242,6 +233,7 @@ impl Admission {
 	}
 
 	/// Credit held for woken writers.
+	#[inline]
 	pub(super) fn granted(&self) -> u64 {
 		self.0.as_ref().map_or(0, |line| line.granted)
 	}

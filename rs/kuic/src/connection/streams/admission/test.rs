@@ -386,3 +386,18 @@ fn polls_without_a_waiter_keep_a_live_waiters_place() {
 		assert_eq!(waiter.wakes(), 1, "{limit:?}: a keeps its place");
 	}
 }
+
+/// A writer that blocked without a waiter stops counting as blocked once it writes again.
+#[test]
+fn a_blocked_writer_that_writes_stops_counting() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let id = conn.open(None, 0);
+		let noop = kio::Waiter::noop();
+		conn.fill(id, &noop);
+		assert_eq!(conn.state.admission.len(), 1, "{limit:?}");
+		conn.free(1);
+		assert_eq!(conn.poll(id, &noop, 1), 1, "{limit:?}");
+		assert_eq!(conn.state.admission.len(), 0, "{limit:?}: no writer waits");
+	}
+}
