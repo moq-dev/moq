@@ -4,7 +4,8 @@
 //!
 //! The `write` benches time one payload bump through each kind of meter, and the `tracks`
 //! benches tagged sessions subscribing to, fetching, and reading the tracks of one
-//! broadcast, swept over sessions and tracks.
+//! broadcast, swept over sessions and tracks, with each session's tracks kept apart
+//! ([`stats::Config::tracks`]) or not.
 //!
 //! Run with `cargo bench -p moq-net --bench stats`.
 
@@ -184,7 +185,7 @@ mod stats {
 		}
 
 		fn track() -> (stats::Registry, fuzz::Meter) {
-			let registry = stats::Registry::new(stats::Config::new());
+			let registry = stats::Registry::new(stats::Config::new().with_tracks(true));
 			let meter = fuzz::track_meter(&registry, stats::Tier::default(), "root", "room/live", "video");
 			(registry, meter)
 		}
@@ -197,10 +198,11 @@ mod stats {
 	}
 
 	/// Tagged sessions reading tracks of one broadcast through the model, as a relay's
-	/// egress does, swept over `<sessions>x<tracks>`. Each session counts each track it
-	/// reads apart, so a cost that grows with either axis beyond the reads shows up as a
-	/// slope.
+	/// egress does, swept over `<sessions>x<tracks>/tracks=<kept>`. With `kept`, each session
+	/// counts each track it reads apart, so a cost that grows with either axis beyond the
+	/// reads shows up as a slope; without, it is the default path every relay runs.
 	mod tracks {
+		use std::fmt;
 		use std::hint::black_box;
 		use std::task::Poll;
 
@@ -209,11 +211,31 @@ mod stats {
 
 		use super::super::{Case, cases};
 
-		fn sweep() -> Vec<Case> {
-			cases(&[1, 10, 100], &[1, 10, 100])
+		/// Sessions and tracks, and whether each session keeps its tracks apart.
+		#[derive(Clone, Copy)]
+		struct Sweep {
+			case: Case,
+			kept: bool,
 		}
 
-		fn items(Case(sessions, tracks): Case) -> usize {
+		impl fmt::Display for Sweep {
+			fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				write!(f, "{}/tracks={}", self.case, self.kept)
+			}
+		}
+
+		fn sweep() -> Vec<Sweep> {
+			[false, true]
+				.into_iter()
+				.flat_map(|kept| {
+					cases(&[1, 10, 100], &[1, 10, 100])
+						.into_iter()
+						.map(move |case| Sweep { case, kept })
+				})
+				.collect()
+		}
+
+		fn items(Sweep { case: Case(sessions, tracks), .. }: Sweep) -> usize {
 			sessions * tracks
 		}
 
@@ -232,8 +254,13 @@ mod stats {
 			next: u64,
 		}
 
-		fn setup(Case(sessions, tracks): Case) -> Tracks {
-			let registry = stats::Registry::new(stats::Config::new());
+		fn setup(
+			Sweep {
+				case: Case(sessions, tracks),
+				kept,
+			}: Sweep,
+		) -> Tracks {
+			let registry = stats::Registry::new(stats::Config::new().with_tracks(kept));
 			let (producer, driver) = origin::Producer::new(origin::Config::default());
 			let route = producer.route("room", origin::RouteOptions::default()).unwrap();
 			let names: Vec<String> = (0..tracks).map(|i| format!("track{i}")).collect();
@@ -335,8 +362,8 @@ mod stats {
 			subscribers: Vec<track::Subscriber>,
 		}
 
-		fn fanout(case: Case) -> Fanout {
-			let mut tracks = setup(case);
+		fn fanout(sweep: Sweep) -> Fanout {
+			let mut tracks = setup(sweep);
 			let mut subscribers = Vec::new();
 			for session in 0..tracks.broadcasts.len() {
 				for track in 0..tracks.names.len() {
@@ -350,7 +377,8 @@ mod stats {
 			let counted = tracks.sessions[0]
 				.track(&room, &tracks.names[0])
 				.map(|entry| entry.egress.subscriptions);
-			assert_eq!(counted, Some(1), "each session counts the tracks it reads");
+			let want = sweep.kept.then_some(1);
+			assert_eq!(counted, want, "each session counts the tracks it reads, if kept apart");
 			Fanout { tracks, subscribers }
 		}
 

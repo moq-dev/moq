@@ -34,6 +34,8 @@ use std::{
 
 #[cfg(any(test, feature = "test"))]
 pub mod ingress;
+#[cfg(any(test, feature = "test"))]
+use ingress::Watch;
 
 #[cfg(test)]
 mod mem;
@@ -548,6 +550,21 @@ impl Shaper {
 		self.ingress[index].arm()
 	}
 
+	/// Hold every datagram leaving in `direction` until the returned [`ingress::Hold`] drops.
+	///
+	/// Datagrams still arrive and are treated meanwhile; on release, each leaves at its
+	/// departure time, at once if already due, in order. Holding one way while the other
+	/// flows lets a test see what a peer did before it hears the reply, such as a sender
+	/// before the acknowledgments of what it sent.
+	#[cfg(any(test, feature = "test"))]
+	pub fn hold(&self, direction: ingress::Direction) -> ingress::Hold {
+		let index = match direction {
+			ingress::Direction::Up => UP,
+			ingress::Direction::Down => DOWN,
+		};
+		self.ingress[index].gate.hold()
+	}
+
 	/// Take the path down both ways until the returned [`Outage`] drops.
 	///
 	/// Every datagram is dropped untreated meanwhile, the way a severed link
@@ -838,7 +855,11 @@ fn link(
 		_ => (&setup.config.down, &setup.down),
 	};
 	let (queue, queued) = mpsc::unbounded_channel();
-	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction));
+	#[cfg(any(test, feature = "test"))]
+	let gate = ingress[direction].gate.watch();
+	#[cfg(not(any(test, feature = "test")))]
+	let gate = Watch;
+	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction, gate));
 	let stream = 2 * flow + direction as u64;
 	let link = Link::new(profile, options, setup.config.seed, stream, start, queue);
 	#[cfg(any(test, feature = "test"))]
@@ -904,13 +925,29 @@ async fn recv(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, Soc
 	}
 }
 
+/// Without the `test` feature, nothing holds a direction.
+#[cfg(not(any(test, feature = "test")))]
+struct Watch;
+
+#[cfg(not(any(test, feature = "test")))]
+impl Watch {
+	fn held(&self) -> bool {
+		false
+	}
+
+	async fn changed(&mut self) {
+		std::future::pending::<()>().await
+	}
+}
+
 /// Send each treated datagram at its departure time, after its batch if the
-/// link has one.
+/// link has one, and not while `gate` holds the direction.
 async fn deliver(
 	mut queue: mpsc::UnboundedReceiver<Parcel>,
 	batch: Option<Batch>,
 	tally: Arc<[Tally; 2]>,
 	direction: usize,
+	mut gate: Watch,
 ) -> anyhow::Result<()> {
 	// Ordered by departure, then by arrival, so ties keep their order.
 	let mut pending = BinaryHeap::<Reverse<(Instant, u64)>>::new();
@@ -920,7 +957,11 @@ async fn deliver(
 	let mut ready = Vec::new();
 
 	loop {
-		let next = pending.peek().map(|Reverse((at, _))| *at);
+		// A held direction waits for its release, not for what is due.
+		let next = pending
+			.peek()
+			.filter(|_| !gate.held())
+			.map(|Reverse((at, _))| *at);
 		let wake = next.into_iter().chain(held.closes).min();
 		tokio::select! {
 			item = queue.recv() => {
@@ -931,6 +972,7 @@ async fn deliver(
 					None => ready.push(parcel),
 				}
 			}
+			() = gate.changed() => {}
 			_ = kio::clock::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
 				// The window closes a batch that never filled.
 				if let Some(closes) = held.closes.filter(|&closes| closes <= Instant::now()) {
@@ -947,7 +989,7 @@ async fn deliver(
 		// Whatever is due leaves now. The timer rounds up to the next
 		// millisecond, which would delay even a datagram given no delay.
 		let now = Instant::now();
-		while let Some(&Reverse((at, id))) = pending.peek() {
+		while let Some(&Reverse((at, id))) = pending.peek().filter(|_| !gate.held()) {
 			if at > now {
 				break;
 			}
@@ -1562,6 +1604,29 @@ mod tests {
 		drop(outage);
 		let got = round_trip(&client, 10).await;
 		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the restored path lost datagrams");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_held_direction_delivers_in_order_on_release() {
+		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
+		let hold = shaper.hold(ingress::Direction::Down);
+		let got = round_trip(&client, 10).await;
+		assert!(got.is_empty(), "a held direction delivered {got:?}");
+		let stats = shaper.stats();
+		assert_eq!(
+			(stats.up.packets, stats.down.packets),
+			(10, 10),
+			"a hold still treats what arrives: {stats}"
+		);
+
+		// A second hold keeps the direction held past the first's release.
+		let again = shaper.hold(ingress::Direction::Down);
+		drop(hold);
+		assert!(round_trip(&client, 0).await.is_empty(), "released under a second hold");
+		drop(again);
+		let got = round_trip(&client, 0).await;
+		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the release lost or reordered datagrams");
+		assert_eq!(round_trip(&client, 5).await, (0..5).collect::<Vec<_>>());
 	}
 
 	#[tokio::test(start_paused = true)]

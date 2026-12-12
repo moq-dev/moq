@@ -302,126 +302,152 @@ fn egress(session: &stats::Session, name: &str) -> Option<(u64, u64, u64, u64, u
 	})
 }
 
+/// A registry whose sessions keep their egress tracks apart.
+fn tracked() -> stats::Registry {
+	stats::Registry::new(stats::Config::new().with_tracks(true))
+}
+
 /// Two sessions served from one publisher, each subscribed to a different track of one
 /// broadcast, each report only the track they carry and the payload sent on it, until the
 /// peer unsubscribes, which drops the entry, so a later subscription counts from zero.
+/// Without tracks kept apart, the sessions list nothing and the broadcast counts the same.
 #[kio::test]
 async fn each_session_reports_the_tracks_it_carries() {
 	for &version in VERSIONS {
-		let publisher = produce_origin(1);
-		let registry = stats::Registry::new(Default::default());
-		let mut pairs = Vec::new();
-		let mut sessions = Vec::new();
-		let mut downstreams = Vec::new();
-		for (hop, label) in [(2, "a"), (3, "b")] {
-			let downstream = produce_origin(hop);
-			let session = registry
-				.tier(stats::Tier::default())
-				.session(stats::SessionInfo::new(moq_net::Path::from_static(label)));
-			let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
-			options.client_subscribe = Some(downstream.clone());
-			options.server_publish = Some(publisher.consume().with_hidden(true));
-			options.server_stats = session.clone();
-			pairs.push(connect_mock(options).await);
-			sessions.push(session);
-			downstreams.push(downstream);
-		}
+		let totals = carries(version, true).await;
+		let untracked = carries(version, false).await;
+		assert_eq!(untracked, totals, "{version}: totals without tracks kept apart");
+	}
+}
 
-		let broadcast = publisher
-			.route("room", moq_net::origin::RouteOptions::hidden())
+/// Run [`each_session_reports_the_tracks_it_carries`], keeping tracks apart if `kept`, and
+/// return the broadcast's egress totals after the first send.
+async fn carries(version: &str, kept: bool) -> (u64, u64) {
+	let publisher = produce_origin(1);
+	let registry = stats::Registry::new(stats::Config::new().with_tracks(kept));
+	let mut pairs = Vec::new();
+	let mut sessions = Vec::new();
+	let mut downstreams = Vec::new();
+	for (hop, label) in [(2, "a"), (3, "b")] {
+		let downstream = produce_origin(hop);
+		let session = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(moq_net::Path::from_static(label)));
+		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+		options.client_subscribe = Some(downstream.clone());
+		options.server_publish = Some(publisher.consume().with_hidden(true));
+		options.server_stats = session.clone();
+		pairs.push(connect_mock(options).await);
+		sessions.push(session);
+		downstreams.push(downstream);
+	}
+
+	let broadcast = publisher
+		.route("room", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let info = Info::default().with_timescale(Timescale::MILLI);
+	let tracks = [
+		broadcast.broadcast().create_track("one", info.clone()).unwrap(),
+		broadcast.broadcast().create_track("two", info).unwrap(),
+	];
+	broadcast.announce().unwrap();
+
+	let mut remotes = Vec::new();
+	for downstream in &downstreams {
+		let remote = kio::clock::timeout(TIMEOUT, downstream.consume().follow("room", None).unwrap().available())
+			.await
+			.expect("resolve timeout")
+			.expect("broadcast resolves")
 			.unwrap();
-		let info = Info::default().with_timescale(Timescale::MILLI);
-		let tracks = [
-			broadcast.broadcast().create_track("one", info.clone()).unwrap(),
-			broadcast.broadcast().create_track("two", info).unwrap(),
-		];
-		broadcast.announce().unwrap();
-
-		let mut remotes = Vec::new();
-		for downstream in &downstreams {
-			let remote = kio::clock::timeout(TIMEOUT, downstream.consume().follow("room", None).unwrap().available())
+		remotes.push(remote);
+	}
+	let subscribe = |remote: &moq_net::broadcast::Consumer, name: &str| {
+		let pending = remote.track(name).unwrap().subscribe(Subscription::default());
+		async move {
+			kio::clock::timeout(TIMEOUT, pending)
 				.await
-				.expect("resolve timeout")
-				.expect("broadcast resolves")
+				.expect("subscribe timeout")
+				.expect("subscribe")
+		}
+	};
+	let mut readers = Vec::new();
+	for (remote, name) in remotes.iter().zip(["one", "two"]) {
+		readers.push(subscribe(remote, name).await);
+	}
+	for track in &tracks {
+		subscribed(track).await;
+	}
+
+	// Track "two" carries twice the payload of "one".
+	let send = async |readers: &mut Vec<moq_net::track::Subscriber>, timestamp: Timestamp| {
+		for ((track, reader), size) in tracks.iter().zip(readers.iter_mut()).zip([FRAME, 2 * FRAME]) {
+			track
+				.append_group(Frame::new(timestamp, vec![b'x'; size]))
+				.unwrap()
+				.finish()
 				.unwrap();
-			remotes.push(remote);
+			let mut group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+				.await
+				.expect("group timeout")
+				.unwrap()
+				.expect("a group");
+			assert!(group.read_frame().await.unwrap().is_some(), "{version}");
 		}
-		let subscribe = |remote: &moq_net::broadcast::Consumer, name: &str| {
-			let pending = remote.track(name).unwrap().subscribe(Subscription::default());
-			async move {
-				kio::clock::timeout(TIMEOUT, pending)
-					.await
-					.expect("subscribe timeout")
-					.expect("subscribe")
-			}
-		};
-		let mut readers = Vec::new();
-		for (remote, name) in remotes.iter().zip(["one", "two"]) {
-			readers.push(subscribe(remote, name).await);
-		}
-		for track in &tracks {
-			subscribed(track).await;
-		}
+	};
+	send(&mut readers, Timestamp::ZERO).await;
 
-		// Track "two" carries twice the payload of "one".
-		let send = async |readers: &mut Vec<moq_net::track::Subscriber>, timestamp: Timestamp| {
-			for ((track, reader), size) in tracks.iter().zip(readers.iter_mut()).zip([FRAME, 2 * FRAME]) {
-				track
-					.append_group(Frame::new(timestamp, vec![b'x'; size]))
-					.unwrap()
-					.finish()
-					.unwrap();
-				let mut group = kio::clock::timeout(TIMEOUT, reader.recv_group())
-					.await
-					.expect("group timeout")
-					.unwrap()
-					.expect("a group");
-				assert!(group.read_frame().await.unwrap().is_some(), "{version}");
-			}
-		};
-		send(&mut readers, Timestamp::ZERO).await;
-
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		let expected = |size: usize| (1, size as u64, 1, 1, 0);
-		for (session, (carried, other, size)) in sessions.iter().zip([("one", "two", FRAME), ("two", "one", 2 * FRAME)])
-		{
-			assert_eq!(egress(session, carried), Some(expected(size)), "{version}: {carried}");
-			assert_eq!(egress(session, other), None, "{version}: {other}");
-			let entries = session.tracks();
-			assert_eq!(entries.len(), 1, "{version}: {entries:?}");
-			assert_eq!((entries[0].path.as_str(), &*entries[0].name), ("room", carried));
-		}
-
-		drop(readers);
-		kio::clock::sleep(Duration::from_secs(1)).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let totals = sent(&registry);
+	assert_eq!(totals, (3 * FRAME as u64, 2), "{version}");
+	if !kept {
 		for session in &sessions {
-			assert_eq!(session.tracks(), Vec::new(), "{version}: after unsubscribe");
-		}
-
-		// Resubscribing starts the track's counters again.
-		let mut readers = Vec::new();
-		for (remote, name) in remotes.iter().zip(["one", "two"]) {
-			readers.push(subscribe(remote, name).await);
-		}
-		for track in &tracks {
-			subscribed(track).await;
-		}
-		send(&mut readers, Timestamp::from_millis(1000).unwrap()).await;
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		// A version may also replay the group from before, which counts toward the new entry.
-		for (session, (name, size)) in sessions.iter().zip([("one", FRAME), ("two", 2 * FRAME)]) {
-			let (subscriptions, bytes, frames, groups, _) = egress(session, name).expect("subscribed again");
-			assert_eq!(subscriptions, 1, "{version}: {name} again");
-			assert!((1..=2).contains(&groups), "{version}: {name} again: {groups} groups");
-			assert_eq!(
-				(frames, bytes),
-				(groups, groups * size as u64),
-				"{version}: {name} again"
-			);
+			assert_eq!(session.tracks(), Vec::new(), "{version}: tracks not kept apart");
+			assert_eq!(egress(session, "one"), None, "{version}");
 		}
 		drop(readers);
 		drop(pairs);
+		return totals;
 	}
+	let expected = |size: usize| (1, size as u64, 1, 1, 0);
+	for (session, (carried, other, size)) in sessions.iter().zip([("one", "two", FRAME), ("two", "one", 2 * FRAME)])
+	{
+		assert_eq!(egress(session, carried), Some(expected(size)), "{version}: {carried}");
+		assert_eq!(egress(session, other), None, "{version}: {other}");
+		let entries = session.tracks();
+		assert_eq!(entries.len(), 1, "{version}: {entries:?}");
+		assert_eq!((entries[0].path.as_str(), &*entries[0].name), ("room", carried));
+	}
+
+	drop(readers);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	for session in &sessions {
+		assert_eq!(session.tracks(), Vec::new(), "{version}: after unsubscribe");
+	}
+
+	// Resubscribing starts the track's counters again.
+	let mut readers = Vec::new();
+	for (remote, name) in remotes.iter().zip(["one", "two"]) {
+		readers.push(subscribe(remote, name).await);
+	}
+	for track in &tracks {
+		subscribed(track).await;
+	}
+	send(&mut readers, Timestamp::from_millis(1000).unwrap()).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	// A version may also replay the group from before, which counts toward the new entry.
+	for (session, (name, size)) in sessions.iter().zip([("one", FRAME), ("two", 2 * FRAME)]) {
+		let (subscriptions, bytes, frames, groups, _) = egress(session, name).expect("subscribed again");
+		assert_eq!(subscriptions, 1, "{version}: {name} again");
+		assert!((1..=2).contains(&groups), "{version}: {name} again: {groups} groups");
+		assert_eq!(
+			(frames, bytes),
+			(groups, groups * size as u64),
+			"{version}: {name} again"
+		);
+	}
+	drop(readers);
+	drop(pairs);
+	totals
 }
 
 /// A peer fetching from an open group has its track listed with the payload sent, but no
@@ -432,7 +458,7 @@ async fn a_fetch_lists_its_track_without_a_subscription() {
 	let version = "moq-lite-07";
 	let publisher = produce_origin(1);
 	let downstream = produce_origin(2);
-	let registry = stats::Registry::new(Default::default());
+	let registry = tracked();
 	let session = registry
 		.tier(stats::Tier::default())
 		.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
@@ -479,7 +505,7 @@ async fn a_datagram_track_lists_with_its_datagrams() {
 	for &version in VERSIONS {
 		let publisher = produce_origin(1);
 		let downstream = produce_origin(2);
-		let registry = stats::Registry::new(Default::default());
+		let registry = tracked();
 		let session = registry
 			.tier(stats::Tier::default())
 			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
@@ -540,7 +566,7 @@ async fn a_datagram_track_lists_with_its_datagrams() {
 #[kio::test]
 async fn lookups_and_metadata_subscriptions_list_nothing() {
 	let publisher = produce_origin(1);
-	let registry = stats::Registry::new(Default::default());
+	let registry = tracked();
 	let session = registry
 		.tier(stats::Tier::default())
 		.session(stats::SessionInfo::new(moq_net::Path::from_static("")));

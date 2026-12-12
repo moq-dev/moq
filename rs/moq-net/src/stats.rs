@@ -139,10 +139,11 @@
 //! holding the broadcast announced ([`Announced`]): its held announce guards last
 //! rose from none, so overlapping announcements keep one start.
 //!
-//! Each [`Session`] also keeps, for itself alone, the tracks it serves its peer,
-//! stream and datagram alike, and each one's egress ([`Session::tracks`],
-//! [`Session::track`]). These never enter a [`Registry`] readout, so published stats
-//! gain no per-track rows.
+//! With [`Config::tracks`] on, each [`Session`] also keeps, for itself alone, the
+//! tracks it serves its peer, stream and datagram alike, and each one's egress
+//! ([`Session::tracks`], [`Session::track`]). These never enter a [`Registry`]
+//! readout, so published stats gain no per-track rows. Off (the default), a session
+//! keeps no per-track state at all.
 //!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
@@ -1218,10 +1219,14 @@ pub struct Config {
 	/// relay that presents each root's stats under the root excludes that subtree
 	/// this way. Empty (the default) excludes nothing.
 	pub exclude_rooted: Prefixes,
+	/// Whether each [`Session`] keeps the tracks it serves its peer apart, for
+	/// [`Session::tracks`] and [`Session::track`]. Off (the default), sessions keep no
+	/// per-track state and count only their broadcasts and totals.
+	pub tracks: bool,
 }
 
 impl Config {
-	/// A config with default settings: nothing excluded.
+	/// A config with default settings: nothing excluded, no per-track egress.
 	pub fn new() -> Self {
 		Self::default()
 	}
@@ -1239,6 +1244,12 @@ impl Config {
 		self.exclude_rooted.insert(prefix);
 		self
 	}
+
+	/// Keep each session's egress tracks apart. See [`Self::tracks`].
+	pub fn with_tracks(mut self, tracks: bool) -> Self {
+		self.tracks = tracks;
+		self
+	}
 }
 
 /// Counter collection registry. Cheap to clone (`Arc` inside for the shared
@@ -1252,6 +1263,8 @@ pub struct Registry {
 	exclude: Prefixes,
 	/// The same, relative to the counting session's root; see [`Config::exclude_rooted`].
 	exclude_rooted: Prefixes,
+	/// Whether sessions keep their egress tracks apart; see [`Config::tracks`].
+	tracks: bool,
 	/// `None` for a disabled registry: bumps are dropped and nothing is tracked.
 	shared: Option<Arc<Shared>>,
 }
@@ -1315,10 +1328,12 @@ impl Registry {
 		let Config {
 			exclude,
 			exclude_rooted,
+			tracks,
 		} = config;
 		Self {
 			exclude,
 			exclude_rooted,
+			tracks,
 			shared: Some(Arc::new(Shared {
 				retired: Lock::default(),
 				entries: Lock::default(),
@@ -1333,6 +1348,7 @@ impl Registry {
 		Self {
 			exclude: Prefixes::new(),
 			exclude_rooted: Prefixes::new(),
+			tracks: false,
 			shared: None,
 		}
 	}
@@ -1701,7 +1717,7 @@ impl Handle {
 				traffic,
 				generation: AtomicU64::new(0),
 				viewers: Mutex::new(HashMap::new()),
-				tracks: Arc::default(),
+				tracks: self.stats.tracks.then(Arc::default),
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
 			}))),
@@ -1874,8 +1890,9 @@ struct SessionInner {
 	/// subscription this context opens for a broadcast bumps `broadcasts_started`, the last
 	/// to close bumps `broadcasts_ended` on the same counters, even across a tier change.
 	viewers: Mutex<HashMap<Path, Viewer>>,
-	/// The egress tracks some handle of this context holds.
-	tracks: Arc<Tracks>,
+	/// The egress tracks some handle of this context holds, or `None` unless
+	/// [`Config::tracks`] asked to keep them apart.
+	tracks: Option<Arc<Tracks>>,
 	/// What this session holds against each cap right now, so a tier change can seed the
 	/// new tier's peaks with slots it still holds.
 	held: Mutex<Vec<(Cap, Weak<AtomicUsize>)>>,
@@ -2040,12 +2057,13 @@ impl Session {
 
 	/// The track `name` of the broadcast at the absolute `path`, if this context serves it
 	/// its peer: some handle of the context holds it, and it was subscribed to or sent on.
-	/// Always `None` for an untracked path or a disabled registry.
+	/// Always `None` for an untracked path, a disabled registry, or one not configured to
+	/// keep tracks apart ([`Config::tracks`]).
 	pub fn track(&self, path: &Path, name: &str) -> Option<TrackEntry> {
-		let inner = self.inner.as_ref()?;
+		let tracks = self.inner.as_ref()?.tracks.as_ref()?;
 		// Upgraded under the lock but read and dropped outside it, since the last drop takes it.
 		let account = {
-			let tracks = inner.tracks.lock().unwrap_or_else(PoisonError::into_inner);
+			let tracks = tracks.lock().unwrap_or_else(PoisonError::into_inner);
 			tracks.get(&TrackRef { path, name }).and_then(Weak::upgrade)
 		}?;
 		account.track.as_ref()?.entry()
@@ -2055,11 +2073,14 @@ impl Session {
 	/// context still holds that was subscribed to or sent on.
 	///
 	/// A track's entry goes once the context holds no handle on it; a later subscription
-	/// to the track starts its counters from zero.
+	/// to the track starts its counters from zero. Always empty unless [`Config::tracks`]
+	/// asked to keep tracks apart.
 	pub fn tracks(&self) -> Vec<TrackEntry> {
-		let Some(inner) = &self.inner else { return Vec::new() };
+		let Some(tracks) = self.inner.as_ref().and_then(|inner| inner.tracks.as_ref()) else {
+			return Vec::new();
+		};
 		let accounts: Vec<Arc<Account>> = {
-			let tracks = inner.tracks.lock().unwrap_or_else(PoisonError::into_inner);
+			let tracks = tracks.lock().unwrap_or_else(PoisonError::into_inner);
 			tracks.values().filter_map(Weak::upgrade).collect()
 		};
 		accounts
@@ -2282,10 +2303,10 @@ impl SessionInner {
 	}
 
 	/// The counters for the track `name` of the broadcast at `path`, shared with every other
-	/// handle this context holds on it.
-	fn carry(&self, path: &Path, name: &str) -> Arc<Account> {
-		let mut tracks = self.tracks.lock().unwrap_or_else(PoisonError::into_inner);
-		if let Some(account) = tracks.get(&TrackRef { path, name }).and_then(Weak::upgrade) {
+	/// handle this context holds on it, listed in `tracks`.
+	fn carry(&self, tracks: &Arc<Tracks>, path: &Path, name: &str) -> Arc<Account> {
+		let mut map = tracks.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(account) = map.get(&TrackRef { path, name }).and_then(Weak::upgrade) {
 			return account;
 		}
 		let key = TrackKey {
@@ -2295,7 +2316,7 @@ impl SessionInner {
 		let account = Arc::new(Account {
 			traffic: self.traffic.clone(),
 			track: Some(Carried {
-				tracks: Arc::downgrade(&self.tracks),
+				tracks: Arc::downgrade(tracks),
 				key: key.clone(),
 				subscriptions: AtomicU64::new(0),
 				bytes: AtomicU64::new(0),
@@ -2305,7 +2326,7 @@ impl SessionInner {
 			}),
 		});
 		// Replaces a predecessor whose last handle is dropping, which then leaves this be.
-		tracks.insert(key, Arc::downgrade(&account));
+		map.insert(key, Arc::downgrade(&account));
 		account
 	}
 }
@@ -2824,14 +2845,18 @@ impl Scope {
 	}
 
 	/// This scope narrowed to the track `name`, so an egress session also counts the track's
-	/// subscriptions and payload apart. Unchanged on the ingress side or when untracked.
+	/// subscriptions and payload apart. Unchanged on the ingress side, when untracked, or
+	/// unless [`Config::tracks`] asked to keep tracks apart.
 	pub(crate) fn track(&self, name: &str) -> Scope {
 		let (Some(inner), Some(tagged), Side::Publisher) = (&self.session.inner, &self.tagged, self.side) else {
 			return self.clone();
 		};
+		let Some(tracks) = &inner.tracks else {
+			return self.clone();
+		};
 		// One lock for both the clone and the exclusion check, which a retag never changes.
 		let resolved = self.resolved().expect("tagged").clone();
-		let track = resolved.counters.is_some().then(|| inner.carry(&self.path, name));
+		let track = resolved.counters.is_some().then(|| inner.carry(tracks, &self.path, name));
 		Scope {
 			session: self.session.clone(),
 			tagged: Some(Box::new(Tagged {

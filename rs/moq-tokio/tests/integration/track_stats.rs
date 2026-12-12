@@ -1,25 +1,28 @@
 //! Over native QUIC, a session's per-track egress counts payload once the peer acknowledged
 //! it, and never counts payload a group reset discarded before its acknowledgement came back.
 //!
-//! A shaper delays each way by [`DELAY`], so a round trip leaves time to look at the counts
-//! before an acknowledgement lands, and to reset a group whose payload is still unacknowledged.
-//! The server takes its stats context through [`moq_tokio::server::Request::with_stats`], as
-//! a relay does.
+//! A shaper holds the subscriber's packets, acknowledgements included, while the payload
+//! still flows to it, so the subscriber reading a frame proves it crossed the path while the
+//! publisher cannot yet have heard it arrived, whatever the scheduling. The server takes its
+//! stats context through [`moq_tokio::server::Request::with_stats`], as a relay does.
 
 use std::time::Duration;
 
 use moq_net::frame::Frame;
 use moq_net::{Timestamp, stats, track};
+use moq_shaper::ingress::Direction;
 use moq_tokio::quic::web;
 
 use crate::receive_credit::{dial, rand_seed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The one-way delay each way, so an acknowledgement trails the payload by twice this.
-const DELAY: Duration = Duration::from_millis(500);
-
+/// The payload of the frame that counts.
 const FRAME: usize = 1000;
+
+/// The payload of the frame reset before its acknowledgement, apart from [`FRAME`] so the
+/// counts tell which one landed.
+const RESET: usize = 600;
 
 /// What `session` sent on track `video` of `room`: subscriptions, bytes, frames, groups.
 fn egress(session: &stats::Session) -> Option<(u64, u64, u64, u64)> {
@@ -38,15 +41,33 @@ fn transmitted(registry: &stats::Registry) -> u64 {
 		.sum()
 }
 
-/// Wait until `session` reports `want` for the track.
-async fn settles(session: &stats::Session, want: (u64, u64, u64, u64)) {
+/// Wait until `read` returns `want`.
+async fn settles<T: PartialEq + std::fmt::Debug>(read: impl Fn() -> T, want: T) {
 	let settled = kio::clock::timeout(TIMEOUT, async {
-		while egress(session) != Some(want) {
+		while read() != want {
 			kio::clock::sleep(Duration::from_millis(10)).await;
 		}
 	})
 	.await;
-	assert!(settled.is_ok(), "settled at {:?}, not {want:?}", egress(session));
+	assert!(settled.is_ok(), "settled at {:?}, not {want:?}", read());
+}
+
+/// The next group the subscriber receives.
+async fn next_group(reader: &mut track::Subscriber) -> moq_net::group::Consumer {
+	kio::clock::timeout(TIMEOUT, reader.recv_group())
+		.await
+		.expect("group timeout")
+		.expect("receive a group")
+		.expect("the track ended")
+}
+
+/// The next frame of `group`.
+async fn next_frame(group: &mut moq_net::group::Consumer) -> Frame {
+	kio::clock::timeout(TIMEOUT, group.read_frame())
+		.await
+		.expect("frame timeout")
+		.expect("read a frame")
+		.expect("the group ended")
 }
 
 async fn counts_acknowledged_payload(version: &str) {
@@ -65,7 +86,7 @@ async fn counts_acknowledged_payload(version: &str) {
 		)
 		.expect("track");
 
-	let registry = stats::Registry::new(stats::Config::new());
+	let registry = stats::Registry::new(stats::Config::new().with_tracks(true));
 	let stats = registry
 		.tier(stats::Tier::default())
 		.session(stats::SessionInfo::new(moq_net::Path::from_static("viewer")));
@@ -81,10 +102,7 @@ async fn counts_acknowledged_payload(version: &str) {
 		.await
 		.expect("listen");
 	let server_addr: std::net::SocketAddr = ([127, 0, 0, 1], server.local_addr().expect("addr").port()).into();
-	let profile = moq_shaper::Profile {
-		delay: DELAY,
-		..Default::default()
-	};
+	let profile = moq_shaper::Profile::default();
 	let shaper = moq_shaper::Shaper::bind(moq_shaper::Config {
 		bind: "127.0.0.1:0".parse().unwrap(),
 		target: server_addr,
@@ -126,61 +144,49 @@ async fn counts_acknowledged_payload(version: &str) {
 		.expect("subscribe timeout")
 		.expect("subscribe");
 	crate::wanted(track.demand()).await.expect("track open");
-	settles(&stats, (1, 0, 0, 0)).await;
+	settles(|| egress(&stats), Some((1, 0, 0, 0))).await;
 
-	// A frame put on the wire, then reset before its acknowledgement could come back: well
-	// inside the round trip, though loopback put it out at once.
-	let group = track.append_group(Frame::new(Timestamp::ZERO, vec![1; FRAME])).unwrap();
-	kio::clock::sleep(DELAY / 5).await;
+	// Every packet the subscriber sends, acknowledgements included, waits at the shaper from
+	// here, so nothing sent from here on can be acknowledged until it is released.
+	let acks = shaper.hold(Direction::Up);
+
+	// A frame the subscriber reads, so it crossed the path, then reset.
+	let group = track.append_group(Frame::new(Timestamp::ZERO, vec![1; RESET])).unwrap();
+	let mut reset = next_group(&mut reader).await;
+	assert_eq!(next_frame(&mut reset).await.payload.len(), RESET, "{version}");
 	assert_eq!(
 		egress(&stats),
 		Some((1, 0, 0, 0)),
 		"{version}: counted before acknowledged"
 	);
 	group.abort();
-	// Past the round trip, when its acknowledgement would have landed.
-	kio::clock::sleep(4 * DELAY).await;
-	assert_eq!(
-		egress(&stats),
-		Some((1, 0, 0, 0)),
-		"{version}: a reset frame counts nothing"
-	);
-	assert_eq!(
-		transmitted(&registry),
-		FRAME as u64,
-		"{version}: the reset frame went out"
-	);
+	// The stream's writer bills what went out as it lets go of the reset stream, so from
+	// here no acknowledgement can bill the frame. A moq-transport subscriber answers the
+	// reset by fetching the rest of the group, which waits at the shaper too, so its read
+	// can't tell.
+	settles(|| transmitted(&registry), RESET as u64).await;
 
-	// A frame counts once acknowledged, after the subscriber already has it.
+	// A frame the subscriber reads before its acknowledgement comes back.
 	let at = Timestamp::from_millis(1).unwrap();
 	track
 		.append_group(Frame::new(at, vec![2; FRAME]))
 		.unwrap()
 		.finish()
 		.unwrap();
-	let frame = kio::clock::timeout(TIMEOUT, async {
-		loop {
-			let Ok(Some(mut group)) = reader.recv_group().await else {
-				panic!("the track ended");
-			};
-			// The reset group may arrive first, cut short.
-			if let Ok(Some(frame)) = group.read_frame().await
-				&& frame.timestamp == at
-			{
-				return frame;
-			}
-		}
-	})
-	.await
-	.expect("frame timeout");
-	assert_eq!(frame.payload.len(), FRAME, "{version}");
+	let frame = next_frame(&mut next_group(&mut reader).await).await;
+	assert_eq!((frame.timestamp, frame.payload.len()), (at, FRAME), "{version}");
 	assert_eq!(
 		egress(&stats),
 		Some((1, 0, 0, 0)),
 		"{version}: counted before the acknowledgement came back"
 	);
-	settles(&stats, (1, FRAME as u64, 1, 1)).await;
-	shaper.verify().expect("the shaper delayed the path");
+
+	// The released acknowledgements cover both frames' packets, yet only the frame still
+	// standing counts.
+	drop(acks);
+	settles(|| egress(&stats), Some((1, FRAME as u64, 1, 1))).await;
+	assert_eq!(transmitted(&registry), (RESET + FRAME) as u64, "{version}");
+	shaper.verify().expect("the shaper kept forwarding");
 }
 
 #[tokio::test]

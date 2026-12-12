@@ -1171,7 +1171,7 @@ fn distinct_contexts_are_distinct_viewers() {
 
 #[test]
 fn a_track_lists_while_its_session_holds_and_uses_it() {
-	let stats = test_stats();
+	let stats = tracked_stats();
 	let ctx = stats
 		.tier(Tier::default())
 		.session(SessionInfo::new(crate::Path::from_static("root")));
@@ -1217,7 +1217,8 @@ fn a_track_lists_while_its_session_holds_and_uses_it() {
 	drop((scope, meter));
 	assert!(ctx.tracks().is_empty());
 	let inner = ctx.inner.as_ref().expect("tagged");
-	assert!(inner.tracks.lock().unwrap().is_empty(), "the session forgets the track");
+	let tracks = inner.tracks.as_ref().expect("kept apart");
+	assert!(tracks.lock().unwrap().is_empty(), "the session forgets the track");
 
 	// A later subscription starts from zero.
 	let scope = ctx.egress(path.clone()).track("data");
@@ -1227,7 +1228,7 @@ fn a_track_lists_while_its_session_holds_and_uses_it() {
 
 #[test]
 fn stream_and_datagram_readers_of_a_name_share_one_entry() {
-	let stats = test_stats();
+	let stats = tracked_stats();
 	let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
 	let ctx = stats
 		.tier(Tier::default())
@@ -1254,7 +1255,7 @@ fn stream_and_datagram_readers_of_a_name_share_one_entry() {
 
 #[test]
 fn each_session_counts_its_own_tracks() {
-	let stats = test_stats();
+	let stats = tracked_stats();
 	let path = crate::Path::from_static("demo/bbb");
 	let sessions: Vec<_> = ["a", "b"]
 		.map(|label| {
@@ -1274,11 +1275,14 @@ fn each_session_counts_its_own_tracks() {
 }
 
 #[test]
-fn a_track_lookup_never_lists_on_an_untagged_or_disabled_session() {
+fn a_track_lookup_never_lists_unless_tracks_are_kept_apart() {
 	let path = crate::Path::from_static("demo/bbb");
 	for ctx in [
 		Session::default(),
 		Registry::disabled()
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("a"))),
+		test_stats()
 			.tier(Tier::default())
 			.session(SessionInfo::new(crate::Path::from_static("a"))),
 	] {
@@ -1288,6 +1292,64 @@ fn a_track_lookup_never_lists_on_an_untagged_or_disabled_session() {
 		assert!(scope.track.is_none());
 		assert!(ctx.tracks().is_empty());
 	}
+}
+
+
+/// A registry whose sessions keep their egress tracks apart.
+fn tracked_stats() -> Registry {
+	Registry::new(
+		Config::new()
+			.with_exclude(".stats".parse().unwrap())
+			.with_tracks(true),
+	)
+}
+
+/// The broadcast traffic and session totals one egress workload leaves, kept apart by track
+/// or not, which must agree.
+#[test]
+fn keeping_tracks_apart_leaves_every_total_unchanged() {
+	let run = |stats: Registry| {
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let path = crate::Path::from_static("demo/bbb");
+		let broadcast = ctx.egress(path.clone());
+		let video = broadcast.track("video");
+		let audio = broadcast.track("audio");
+		let subscriptions = (video.subscribe(), audio.subscribe());
+		let reading = audio.read_datagrams();
+		let mut meter = video.meter().with_group();
+		meter.frames(3);
+		meter.bytes(30);
+		audio.meter().datagram(7);
+		let mut delegated = video.meter().with_group();
+		let mut delivery = Delivery::new(delegated.delegate());
+		delivery.frame(0, 5);
+		delivery.deliver(5);
+		drop((subscriptions, reading, meter, delegated, delivery));
+		let kept = ctx.tracks().len();
+		let traffic = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+		let presence = session_snapshot(&stats, &Tier::default(), "root").expect("session");
+		(kept, traffic, presence.sent_bytes)
+	};
+	let (kept, traffic, sent) = run(tracked_stats());
+	assert_eq!(kept, 2, "both tracks were sent on");
+	assert_eq!((traffic.bytes, traffic.datagrams, sent), (42, 1, 42));
+	assert_eq!(run(test_stats()), (0, traffic, sent), "the default counts the same totals");
+}
+
+/// Off by default, a session holds no track map, and narrowing a lookup hands out the
+/// broadcast's own scope, so the per-track path allocates nothing.
+#[test]
+fn the_default_keeps_no_per_track_state() {
+	let ctx = test_stats()
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	assert!(ctx.inner.as_ref().expect("tagged").tracks.is_none());
+	let scope = ctx.egress(crate::Path::from_static("demo/bbb")).track("data");
+	assert!(scope.track.is_none());
+	assert!(scope.meter().track().is_none());
+	assert!(scope.read_datagrams().track.is_none());
 }
 
 #[test]
