@@ -1285,7 +1285,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// How many routes and claims `peer` holds of what this node sent it: what a neighbour
 	/// that lost everything would be sent again.
-	#[cfg(test)]
 	pub fn held(&self, peer: N) -> usize {
 		let Some(state) = self.peers.get(&peer) else {
 			return 0;
