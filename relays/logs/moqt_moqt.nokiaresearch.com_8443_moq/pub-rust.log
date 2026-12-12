@@ -1,16 +1,14 @@
-[2m2026-12-12T08:18:23.583210Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m2671503779973290
-[2m2026-12-12T08:18:23.590391Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m1048576
-[2m2026-12-12T08:18:23.590409Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
-[2m2026-12-12T08:18:23.590616Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
-[2m2026-12-12T08:18:23.590696Z[0m [32m INFO[0m [2mmoq[0m[2m:[0m publisher identity [3midentity[0m[2m=[0mbefde51dde57d92e3d03f76c66f31e5c
-[2m2026-12-12T08:18:23.590724Z[0m [32m INFO[0m [2mmoq_net::reconnect[0m[2m:[0m connecting [3mpeer[0m[2m=[0mmoqt://moqt.nokiaresearch.com:8443
-[2m2026-12-12T08:18:23.847545Z[0m [33m WARN[0m [2mmoq_tokio::client[0m[2m:[0m QUIC connection failed [3merr[0m[2m=[0maborted by peer: the cryptographic handshake failed: error 120
-[2m2026-12-12T08:18:23.847578Z[0m [31mERROR[0m [2mmoq_tokio::connection[0m[2m:[0m connection loop exited [3merr[0m[2m=[0maborted by peer: the cryptographic handshake failed: error 120
+[2m2026-12-12T23:49:44.110123Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m4866598787077141
+[2m2026-12-12T23:49:44.114755Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m1048576
+[2m2026-12-12T23:49:44.114770Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
+[2m2026-12-12T23:49:44.114901Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
+[2m2026-12-12T23:49:44.114977Z[0m [32m INFO[0m [2mmoq[0m[2m:[0m publisher identity [3midentity[0m[2m=[0me5ad782169414286080b5a9c5890c11e
+[2m2026-12-12T23:49:44.114990Z[0m [32m INFO[0m [2mmoq_net::reconnect[0m[2m:[0m connecting [3mpeer[0m[2m=[0mmoqt://moqt.nokiaresearch.com:8443
+[2m2026-12-12T23:49:44.334619Z[0m [33m WARN[0m [2mmoq_tokio::client[0m[2m:[0m QUIC connection failed [3merr[0m[2m=[0maborted by peer: the cryptographic handshake failed: error 120
+[2m2026-12-12T23:49:44.334662Z[0m [31mERROR[0m [2mmoq_tokio::connection[0m[2m:[0m connection loop exited [3merr[0m[2m=[0maborted by peer: the cryptographic handshake failed: error 120
 Error: aborted by peer: the cryptographic handshake failed: error 120
-[vost#0:0/libx264 @ 0x5d74b80db580] Error submitting a packet to the muxer: Broken pipe
+[vost#0:0/libx264 @ 0x574646bfa580] Error submitting a packet to the muxer: Broken pipe
     Last message repeated 1 times
-[out#0/h264 @ 0x5d74b80db180] Error muxing a packet
-[out#0/h264 @ 0x5d74b80db180] Task finished with error code: -32 (Broken pipe)
-[out#0/h264 @ 0x5d74b80db180] Terminating thread with return code -32 (Broken pipe)
-[out#0/h264 @ 0x5d74b80db180] Error writing trailer: Broken pipe
-[out#0/h264 @ 0x5d74b80db180] Error closing file: Broken pipe
+[out#0/h264 @ 0x574646bfa180] Error muxing a packet
+[out#0/h264 @ 0x574646bfa180] Task finished with error code: -32 (Broken pipe)
+[out#0/h264 @ 0x574646bfa180] Terminating thread with return code -32 (Broken pipe)
