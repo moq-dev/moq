@@ -2,7 +2,7 @@
 
 ## Goal
 
-When a peer closes a `moq-lite-07` session or transport, `auth::Enforce` does not mistake the terminated AUTH stream for a revoked or empty grant, does not log `publishing outside our grant; closing the session`, and preserves the real close reason (`SessionError::Timeout`, transport close, etc.) instead of replacing it with `StreamError::Unauthorized`, while genuine peer refusals, revocations, or out-of-grant publishes still close with `Unauthorized`.
+When a peer closes a `moq-lite-07` session or transport, `auth::Enforce` does not mistake the terminated AUTH stream for a revoked or empty grant, does not log `publishing outside our grant; closing the session`, and preserves the real close reason (`SessionError::Timeout`, transport close, etc.) instead of replacing it with `StreamError::Unauthorized`, while live grant revocations/expiries keep the session open (withdrawing affected routes so a fresh token can restore them) and new out-of-grant publish attempts still close with `Unauthorized`.
 
 ## Plan
 
@@ -15,10 +15,10 @@ Verified root cause:
 
 Fix:
 
-- Separate transport/session teardown (`session.poll_ending(waiter)` / non-verdict transport closure) from explicit peer refusal, clean-FIN revocation, or withdrawal so a dying session does not strip `union` into an empty grant that trips `Enforce::poll`, and ensure `Publisher::poll` / `Enforce::poll` do not emit `Unauthorized` once the session is ending.
-- Preserve `Watch` / `Permit` retry semantics on shared handles when an AUTH stream resets on a still-live session, and preserve strict `Unauthorized` enforcement on real peer refusals (`AUTH_ERROR`), revocations, and out-of-grant publishes.
+- Separate transport/session teardown (`session.poll_ending(waiter)` / non-verdict transport closure) from explicit grant changes so a dying session does not strip `union` into an empty grant that trips `Enforce::poll`, and ensure `Publisher::poll` / `Enforce::poll` do not emit `Unauthorized` once the session is ending.
+- Preserve existing live-session grant revocation/expiry semantics: when a token is refused, revoked, or expires on a live session, scope the change to the affected grant (withdrawing affected routes while keeping the session alive so a fresh token can restore them) and preserve `Watch` / `Permit` retry semantics on shared handles. Reserve session-level `Unauthorized` for genuinely out-of-grant announcements/publishes.
 - Check `js/net` (`js/net/src/auth.ts` / `lite/publisher.ts`) for an equivalent transport-close race and fix in the same PR if present.
-- Add a regression test reproducing transport/session close after `AUTH_OK` with a concurrent broadcast announcement, asserting the real close reason is preserved and `Unauthorized` is not reported (plus a negative test verifying real revocation still closes with `Unauthorized`).
+- Add a regression test reproducing transport/session close after `AUTH_OK` with a concurrent broadcast announcement, asserting the real close reason is preserved and `Unauthorized` is not reported, plus a negative test verifying that a new out-of-grant announcement on a live session still closes with `Unauthorized` (while live token expiry/revocation withdraws routes without killing the session).
 
 Public API: none. Wire: none.
 

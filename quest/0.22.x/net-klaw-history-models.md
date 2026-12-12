@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/klaw: publish a crates.io release containing the serial `History` API merged in https://github.com/kixel-ai/klaw/pull/15 (past `0.4.0`); check with `cargo info klaw`
+- kixel-ai/klaw: publish the first `klaw` release on crates.io containing the serial `History` API merged in https://github.com/kixel-ai/klaw/pull/15 (currently `0.4.0` lacks `History`); check with `cargo info klaw`
 
 ## Closes
 
