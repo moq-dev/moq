@@ -11419,6 +11419,34 @@ async fn scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one() {
 	assert_eq!(next_start(&mut announced).await, "room");
 }
 
+/// An exact path the handle cannot reach, excluded or beneath an exact mount's point, counts as
+/// none: a call naming only such paths is refused, and one naming another keeps only that one.
+#[test]
+fn scope_exact_refuses_paths_it_cannot_reach() {
+	let producer = origin(1).produce();
+	let excluded = producer.consume().exclude("room").unwrap();
+	assert!(matches!(
+		excluded.scope_exact("", &exact_paths(&["room"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		excluded.scope_exact("", &exact_paths(&["room/a"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	let kept = excluded.scope_exact("", &exact_paths(&["room", "lobby"])).unwrap();
+	assert_eq!(
+		kept.allowed(),
+		Prefixes::from("lobby".parse::<crate::Prefix>().unwrap())
+	);
+
+	let mounted = producer.mount_exact("view", "room").unwrap();
+	assert!(matches!(
+		mounted.scope_exact("", &exact_paths(&["view/x"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	mounted.scope_exact("", &exact_paths(&["view"])).unwrap();
+}
+
 /// A handle limited to exact paths never routes for the whole tree, even when its exact path is
 /// the root.
 #[test]

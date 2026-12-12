@@ -2504,7 +2504,13 @@ impl OriginScope {
 			.map(|path| crate::Prefix::all().rooted(path.as_str()))
 			.collect::<Result<Prefixes, _>>()
 			.map_err(|_| BoundsExceeded)?;
-		Ok(self.limit(&prefixes, Some(paths)))
+		// A path this view cannot reach, excluded or beneath an exact mount's point, is not kept,
+		// so a call left with none is refused.
+		let reached: Vec<Path> = paths.iter().filter(|path| self.permits(path)).cloned().collect();
+		if reached.is_empty() {
+			return Ok(None);
+		}
+		Ok(self.limit(&prefixes, Some(&reached)))
 	}
 
 	/// This view narrowed to the absolute `prefixes`, and to exactly `paths` when given. With
