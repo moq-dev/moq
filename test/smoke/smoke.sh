@@ -858,7 +858,10 @@ run_subscriber() {
             ;;
         gst)
             # moqsrc exposes the broadcast's video as a Sometimes pad (video_%u,
-            # ANY caps); gst-launch links it to filesink once it appears. We pipe
+            # ANY caps); gst-launch links it to filesink once it appears. Name the
+            # pad: a bare `moqsrc ! filesink` links whichever pad appears first,
+            # and the (muted) browser publisher's audio pad often wins, leaving video
+            # unlinked and moqsrc dropping it. We pipe
             # the raw frames to stdout and grab one byte, the same "bytes moved"
             # bar (and the same head -c 1 early-exit idiom) as the rust subscriber
             # -- no decode. head closing the pipe SIGPIPEs gst-launch, so success
@@ -869,7 +872,7 @@ run_subscriber() {
             local n
             n=$(GST_PLUGIN_PATH_1_0="$GST_PLUGIN_DIR" GST_REGISTRY_1_0="$TMP/gst-run-registry.bin" \
                 run_client timeout -k 3 "$TIMEOUT" gst-launch-1.0 -q \
-                moqsrc url="$URL" broadcast="$broadcast" ! filesink location=/dev/stdout buffer-mode=2 \
+                moqsrc name=src url="$URL" broadcast="$broadcast" src.video_0 ! filesink location=/dev/stdout buffer-mode=2 \
                 2>/dev/null | head -c 1 | wc -c | tr -d ' ' || true)
             [[ "${n:-0}" -ge 1 ]]
             ;;
