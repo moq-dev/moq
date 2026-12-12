@@ -196,3 +196,52 @@ fn kubernetes_rotation_reloads_and_log_writes_do_not() {
 		"log write reloaded: {verdicts:?}"
 	);
 }
+
+/// A worker whose every call reports its start, then blocks until released.
+fn blocking_worker() -> (Worker, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+	let (started, starts) = std::sync::mpsc::channel();
+	let (release, released) = std::sync::mpsc::channel();
+	let worker = Worker::spawn(move || {
+		started.send(()).unwrap();
+		// A dropped sender releases too, so a failing test never strands the thread.
+		let _ = released.recv();
+	})
+	.unwrap();
+	(worker, starts, release)
+}
+
+// A reload stuck in a read must not stall the drop (FSEvents joins its callback
+// thread on drop), and once it returns the worker exits without starting another.
+#[test]
+fn dropping_the_worker_does_not_wait_for_a_blocked_call() {
+	let (worker, starts, release) = blocking_worker();
+	worker.0.raise();
+	starts.recv().unwrap();
+	// Pending when the worker is dropped, so it must never run.
+	worker.0.raise();
+
+	drop(worker);
+
+	release.send(()).unwrap();
+	// The receiver disconnects only once the thread exits and drops the callback,
+	// and it must do so without a second start.
+	assert_eq!(starts.recv(), Err(std::sync::mpsc::RecvError));
+}
+
+// Changes reported during a call coalesce into exactly one more, which starts
+// after they land, so the last change is always read.
+#[test]
+fn changes_during_a_call_coalesce_into_one_more() {
+	let (worker, starts, release) = blocking_worker();
+	worker.0.raise();
+	starts.recv().unwrap();
+	worker.0.raise();
+	worker.0.raise();
+
+	release.send(()).unwrap();
+	starts.recv().unwrap();
+	release.send(()).unwrap();
+
+	drop(worker);
+	assert_eq!(starts.recv(), Err(std::sync::mpsc::RecvError));
+}

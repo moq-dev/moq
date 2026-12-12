@@ -2269,8 +2269,9 @@ impl rustls::server::ResolvesServerCert for ServeCerts {
 /// Holds the certificate reload watcher for as long as the listener that started it.
 ///
 /// Reacting to the filesystem means cert-manager, Kubernetes secret mounts, and
-/// `mv`-into-place rotate certs with no external signal. The reload runs on the
-/// watcher's own thread, like the client-side reloads, so it needs no runtime.
+/// `mv`-into-place rotate certs with no external signal. The reload runs on a thread
+/// the watch owns, like the client-side reloads, so it needs no runtime, and dropping
+/// the listener never waits for a read in progress.
 #[derive(Debug)]
 pub(crate) struct Reload {
 	/// Named for the drop alone: nothing reads it, and losing it stops the watcher.

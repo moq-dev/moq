@@ -440,6 +440,47 @@ fn dropping_the_reload_guard_releases_the_certificates() {
 	assert!(weak.upgrade().is_none(), "the watcher must not hold the certificates");
 }
 
+/// Dropping a listener returns while its reload is stuck reading a file, and that
+/// reload keeps serving the last good pair. On macOS, FSEvents joins its callback
+/// thread on drop, so a read on that thread would hang the drop with it.
+#[cfg(all(unix, feature = "watch"))]
+#[test]
+fn dropping_the_reload_guard_does_not_wait_for_a_blocked_read() {
+	let dir = tempfile::TempDir::new().unwrap();
+	let config = pem_identity(dir.path());
+	let certs = Arc::new(ServeCerts::new(crypto::provider()));
+	certs.load_certs(&config).unwrap();
+	let before = Certificates::new(certs.info.clone()).fingerprints();
+
+	let reload = match Reload::spawn(certs.clone(), config.clone()) {
+		Ok(reload) => reload,
+		Err(err) => {
+			// The host is out of inotify watches; startup would refuse, and this
+			// test cannot observe the drop. CI still exercises the real path.
+			eprintln!("skipping dropping_the_reload_guard_does_not_wait_for_a_blocked_read: {err}");
+			return;
+		}
+	};
+
+	// Replace the certificate with a FIFO, whose open blocks the reload until a writer arrives.
+	std::fs::remove_file(&config.cert[0]).unwrap();
+	let status = std::process::Command::new("mkfifo")
+		.arg(&config.cert[0])
+		.status()
+		.unwrap();
+	assert!(status.success());
+	// Opening the write end waits for the reload to open the read end, so once this
+	// returns the reload is parked on a read only this writer can finish.
+	let writer = std::fs::OpenOptions::new().write(true).open(&config.cert[0]).unwrap();
+
+	drop(reload);
+
+	// An empty read fails the reload, which keeps the previous pair.
+	drop(writer);
+	drop(certs.serial.lock().unwrap());
+	assert_eq!(Certificates::new(certs.info.clone()).fingerprints(), before);
+}
+
 /// Rotating a file-backed pair on disk reaches the served certificates through the
 /// real file watcher, with no reload called by hand.
 #[cfg(feature = "watch")]

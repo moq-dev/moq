@@ -39,8 +39,8 @@ isolation) rather than from the last handle, so a poisoned lock doesn't
 matter.
 
 `tls::Reload` now lives in `rs/moq-crypto/src/tls/mod.rs` and, since
-[moq-dev/moq#11349](https://github.com/moq-dev/moq/pull/11349), reloads from the
-file watcher's own thread instead of a `runtime::spawn` task, so there is no
+[moq-dev/moq#11349](https://github.com/moq-dev/moq/pull/11349), reloads on a
+thread its file watch owns instead of a `runtime::spawn` task, so there is no
 reload task left to isolate (see `## Waiting`).
 These two spawns were planned on 2026-10-30 (maintainer) in a separate
 certificate-reload quest, folded in here on 2026-11-02 since both quests
@@ -60,4 +60,4 @@ panicked driver if one is needed. Wire: none.
 
 ## Waiting
 
-- Maintainer: the certificate reload runs on notify's thread since [moq-dev/moq#11349](https://github.com/moq-dev/moq/pull/11349), as the client-side reloads already did, so a reload panic can no longer fail `Listener::accept` through `crate::panic::isolate`. Recommend dropping the reload half of the Goal and instead catching a panicking reload in moq-crypto's watch callback, logging it, and keeping the last valid certificates; the qmux half is unchanged.
+- Maintainer: since [moq-dev/moq#11349](https://github.com/moq-dev/moq/pull/11349), every TLS reload (server certificates, client certificate, roots) runs on a plain thread its moq-crypto file watch owns (`Worker` in `rs/moq-crypto/src/tls/watch.rs`), not a Tokio task, so a reload panic can no longer fail `Listener::accept` through `crate::panic::isolate`; today it ends that thread, silently stopping that config's reloads. Recommend dropping the reload half of the Goal and instead catching a panicking reload in that worker's loop, logging it, keeping the last valid certificates, and staying alive for the next change; the qmux half is unchanged.
