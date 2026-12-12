@@ -72,8 +72,10 @@ case "$icd_lib" in
 esac
 [[ -r "$icd_path" ]] || fail "missing Vulkan driver $icd_path"
 
+# Assigned first: a failing build inside the `for` list would not stop the script.
+outs=$(nix build --inputs-from . --no-link --print-out-paths "${shell_libs[@]}")
 library_path=$driver_dir
-for out in $(nix build --inputs-from . --no-link --print-out-paths "${shell_libs[@]}"); do
+for out in $outs; do
     library_path+=:$out/lib
 done
 export LD_LIBRARY_PATH="$library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
