@@ -7,8 +7,8 @@ use std::task::Poll;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use super::StreamId;
 use super::recv::{Error, Reader, Stream};
+use super::{Recv, Retransmits, StreamId};
 use super::{StreamsState, state::Holder, state::get_or_insert_recv};
 use crate::VarInt;
 use crate::connection::ConnectionTag;
@@ -373,12 +373,13 @@ impl Stream<'_> {
 		if want > self.state.receive_window {
 			return (Some(Err(Error::TooLarge)), false);
 		}
-		let transmit = match self.fill() {
-			Ok(transmit) => transmit,
+		let tag = self.state.tag;
+		let window = self.state.stream_receive_window;
+		let recv = match self.state.fill(self.id) {
+			Ok(recv) => recv,
 			Err(err) => return (Some(Err(err)), false),
 		};
-		let tag = self.state.tag;
-		let lease = self.state.lease_mut(self.id).expect("filled above");
+		let lease = &mut recv.lease;
 		if lease.len >= want || lease.is_fin() {
 			lease.out = true;
 			lease.lent = lease.len;
@@ -390,6 +391,7 @@ impl Stream<'_> {
 				fin: lease.is_fin(),
 				window: None,
 			};
+			let transmit = recv.queue_max_stream_data(window, self.pending, self.id);
 			// Its reader may be about to free the window.
 			self.state.unlooked.insert(self.id);
 			return (Some(Ok(out)), transmit);
@@ -397,11 +399,11 @@ impl Stream<'_> {
 		match lease.end {
 			Some(End::Fin) => unreachable!("handed out above"),
 			Some(End::Reset(code)) => {
-				debug_assert!(!transmit, "a reset stream takes no credit");
 				// With nothing left to read, the stream is done: free it, returning the credit of
 				// bytes taken and not released. A read wanting more than is left frees nothing, so
 				// a smaller one can still take the rest.
 				if lease.len > 0 {
+					self.state.unlooked.remove(&self.id);
 					return (Some(Err(Error::Reset(code))), false);
 				}
 				let recv = self.state.recv.remove(&self.id).flatten().expect("filled above");
@@ -415,12 +417,12 @@ impl Stream<'_> {
 			None => {
 				lease.want = Some(want);
 				// A unit larger than the stream window needs room for the rest of it.
-				let credit = self.queue_max_stream_data();
+				let credit = recv.queue_max_stream_data(window, self.pending, self.id);
 				// It may be waiting behind a gap, which holds eviction off until filled.
 				self.state.unlooked.insert(self.id);
 				// An eviction always has a reader to wake, even with no `MAX_DATA` due yet.
 				let evicted = self.unstick();
-				(None, transmit || credit || evicted)
+				(None, credit || evicted)
 			}
 		}
 	}
@@ -502,8 +504,8 @@ impl Stream<'_> {
 	#[cfg(test)]
 	pub(crate) fn take(&mut self, max: usize) -> Bytes {
 		self.state
-			.lease_mut(self.id)
-			.map(|lease| lease.take(max))
+			.recv_mut(self.id)
+			.map(|recv| recv.lease.take(max))
 			.unwrap_or_default()
 	}
 
@@ -536,6 +538,7 @@ impl Stream<'_> {
 			lease.id == self.id && lease.tag == self.state.tag,
 			"lease handed back to another stream"
 		);
+		let window = self.state.stream_receive_window;
 		let Some(recv) = self.state.recv_mut(self.id) else {
 			return false;
 		};
@@ -553,7 +556,7 @@ impl Stream<'_> {
 			recv.set_window(window);
 		}
 		// What the reader took returns its stream credit.
-		self.queue_max_stream_data()
+		recv.queue_max_stream_data(window, self.pending, self.id)
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, rather than the
@@ -575,7 +578,7 @@ impl Stream<'_> {
 		let recv = get_or_insert_recv(slot, self.state.initial_stream_receive_window);
 		recv.set_window(window);
 		let credit = recv.credit(stream_receive_window);
-		let transmit = self.queue_max_stream_data();
+		let transmit = recv.queue_max_stream_data(stream_receive_window, self.pending, self.id);
 		self.transmit(transmit);
 		credit
 	}
@@ -592,48 +595,6 @@ impl Stream<'_> {
 			self.state.ranks.insert((priority, Reverse(self.id)));
 		}
 		lease.priority = priority;
-	}
-
-	/// Move what has arrived in order from the stream's receive buffer into its lease.
-	fn fill(&mut self) -> Result<bool, Error> {
-		let Some(slot) = self.state.recv.get_mut(&self.id) else {
-			return Err(Error::Closed);
-		};
-		let recv = get_or_insert_recv(slot, self.state.initial_stream_receive_window);
-		assert!(!recv.lease.out, "leased again before the last lease was handed back");
-		match recv.reader {
-			Reader::Reading => {}
-			Reader::Evicted { .. } => return Err(Error::Evicted),
-			Reader::Stopped => return Err(Error::Closed),
-		}
-		self.state.unlooked.remove(&self.id);
-		self.state.held += recv.lease.fill(&mut recv.assembler);
-		if recv.unread_credit() + recv.lease.held > 0 {
-			self.state.ranks.extend(recv.lease.rank_once(self.id));
-		}
-		if recv.lease.end.is_none() {
-			recv.lease.end = if let Some(code) = recv.reset_at(recv.assembler.bytes_read()) {
-				Some(End::Reset(code))
-			} else if recv.is_read() {
-				Some(End::Fin)
-			} else {
-				None
-			};
-		}
-		Ok(self.queue_max_stream_data())
-	}
-
-	/// Queue a `MAX_STREAM_DATA` if the stream's credit grew enough to send, returning whether.
-	fn queue_max_stream_data(&mut self) -> bool {
-		let window = self.state.stream_receive_window;
-		let Some(recv) = self.state.recv_mut(self.id) else {
-			return false;
-		};
-		let (_, transmit) = recv.max_stream_data(window);
-		if transmit {
-			self.pending.max_stream_data.insert(self.id);
-		}
-		transmit
 	}
 
 	/// Return `bytes` of withheld connection credit to the peer.
@@ -658,7 +619,46 @@ impl Stream<'_> {
 	}
 }
 
+impl Recv {
+	/// Queue a `MAX_STREAM_DATA` if the stream's credit grew enough to send, returning whether.
+	fn queue_max_stream_data(&self, window: u64, pending: &mut Retransmits, id: StreamId) -> bool {
+		let (_, transmit) = self.max_stream_data(window);
+		if transmit {
+			pending.max_stream_data.insert(id);
+		}
+		transmit
+	}
+}
+
 impl StreamsState {
+	/// Move what has arrived in order from the stream's receive buffer into its lease.
+	fn fill(&mut self, id: StreamId) -> Result<&mut Recv, Error> {
+		let Some(slot) = self.recv.get_mut(&id) else {
+			return Err(Error::Closed);
+		};
+		let recv = get_or_insert_recv(slot, self.initial_stream_receive_window);
+		assert!(!recv.lease.out, "leased again before the last lease was handed back");
+		match recv.reader {
+			Reader::Reading => {}
+			Reader::Evicted { .. } => return Err(Error::Evicted),
+			Reader::Stopped => return Err(Error::Closed),
+		}
+		self.held += recv.lease.fill(&mut recv.assembler);
+		if recv.unread_credit() + recv.lease.held > 0 {
+			self.ranks.extend(recv.lease.rank_once(id));
+		}
+		if recv.lease.end.is_none() {
+			recv.lease.end = if let Some(code) = recv.reset_at(recv.assembler.bytes_read()) {
+				Some(End::Reset(code))
+			} else if recv.is_read() {
+				Some(End::Fin)
+			} else {
+				None
+			};
+		}
+		Ok(recv)
+	}
+
 	/// The lease of a receive stream, if a reader leased it and has not stopped it since.
 	#[cfg(test)]
 	pub(super) fn leased(&self, id: StreamId) -> Option<&Leased> {
@@ -676,12 +676,8 @@ impl StreamsState {
 			.is_some_and(|recv| recv.reader.is_evicted())
 	}
 
-	fn recv_mut(&mut self, id: StreamId) -> Option<&mut super::Recv> {
+	fn recv_mut(&mut self, id: StreamId) -> Option<&mut Recv> {
 		self.recv.get_mut(&id)?.as_deref_mut()
-	}
-
-	fn lease_mut(&mut self, id: StreamId) -> Option<&mut Leased> {
-		Some(&mut self.recv_mut(id)?.lease)
 	}
 
 	/// Return `bytes` of credit withheld by a lease to the peer.
