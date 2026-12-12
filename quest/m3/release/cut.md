@@ -256,8 +256,8 @@ From the 2026-10-25 pre-cut run:
   `.info` already exists cannot hide a missing `@v/list` entry from a rerun of `backfill`), and
   explicit versioned verification passes (`just infra go backfill && just infra go verify --proxy direct v0.4.28`
   plus any later mirror-only tags).
-  The whole `go-module-proxy` quest is intentionally not in `Required` below because its final mirror-archival
-  step happens after `0.22.0`'s `moq-ffi` release publishes through `go.moq.dev`.
+  The mirror is archived. Only release tooling cleanup remains in the proxy
+  quest, so it stays outside the cut's `Required` list.
 
 From [moq-dev/moq#7702](https://github.com/moq-dev/moq/pull/7702), which
 merged moq-e2ee and moq-sign into moq-crypto (decided 2026-11-02, no yank):
