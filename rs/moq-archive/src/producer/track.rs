@@ -179,12 +179,10 @@ impl<S: ObjectStore> Track<S> {
 			stored_end: false,
 		};
 		let stored = match stored {
-			// Groups before a configured start are another archive's: the subscription begins
-			// there, and an empty track ends there.
+			// Groups before a configured start are another archive's, so the subscription begins
+			// there.
 			None => {
-				let start = track.shared.config.starts.get(name).copied().map(Position::group);
-				track.next = start;
-				track.reached = start;
+				track.next = track.shared.config.starts.get(name).copied().map(Position::group);
 				return Ok(track);
 			}
 			Some(Resumed::Held(stored)) => stored,

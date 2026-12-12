@@ -203,26 +203,24 @@ async fn timed_objects_cut_at_group_boundaries_by_duration() {
 	assert!(complete(&store).await);
 }
 
-/// A configured start skips every earlier group of its track, whose end stays at the start while
-/// nothing reaches it, and leaves other tracks recording every group.
+/// A configured start skips every earlier group of its track and leaves other tracks recording
+/// every group.
 #[tokio::test(start_paused = true)]
 async fn a_started_track_skips_the_groups_before_its_start() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let audio = broadcast.create_track("audio", timed()).unwrap();
-	let idle = broadcast.create_track("idle", timed()).unwrap();
 	for sequence in 0..4 {
 		let pts = sequence * 1000;
 		group(&video, &[(pts, "v")]);
 		group(&audio, &[(pts, "a")]);
 	}
-	let config = config().with_start("video", 2000).with_start("idle", 7000);
+	let config = config().with_start("video", 2000);
 	let task = spawn(&store, &broadcast, config);
 	subscribed(&video).await;
-	subscribed(&idle).await;
 	settle().await;
-	let (_video, _audio, _idle) = (video.finish().unwrap(), audio.finish().unwrap(), idle.finish().unwrap());
+	let (_video, _audio) = (video.finish().unwrap(), audio.finish().unwrap());
 	broadcast.close();
 	finished(task).await;
 
@@ -237,11 +235,6 @@ async fn a_started_track_skips_the_groups_before_its_start() {
 	assert_eq!(
 		frames(objects(&store, "audio", true).await),
 		["0/a", "1000/a", "2000/a", "3000/a"]
-	);
-	assert!(objects(&store, "idle", true).await.is_empty());
-	assert_eq!(
-		end(&store, "idle").await,
-		Some(End::Finish(At { group: 7000, frame: 0 }))
 	);
 }
 
