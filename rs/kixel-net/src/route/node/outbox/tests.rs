@@ -74,12 +74,7 @@ fn route(outbox: &mut Outbox, offer: Option<Offer>, existed: bool) {
 }
 
 fn claims(outbox: &mut Outbox, changes: Vec<(Broadcast, Change)>, existed: &[bool], floor: Rev) {
-	let changes = Msg::Claims {
-		origin: ORIGIN,
-		changes,
-		floor,
-	};
-	outbox.flushed([queued(changes, existed)]);
+	outbox.flushed([update(ORIGIN, changes, existed, floor)]);
 }
 
 fn sent(outbox: &mut Outbox) -> Vec<Msg> {
@@ -358,49 +353,175 @@ fn a_route_sent_then_withdrawn_ends_at_the_peer() {
 	assert_eq!(sent(&mut outbox), [end]);
 }
 
-/// Arrivals go ahead of what goes under the floor before only when that floor is theirs;
-/// otherwise the whole delta goes under the newest floor.
+/// A peer on another route may have heard an intermediate floor. Never send a
+/// partial revision there or replay a claim that came and went while unread.
 #[test]
-fn arrivals_go_ahead_only_under_their_own_floor() {
-	let claim = |changes, floor| Msg::Claims {
-		origin: ORIGIN,
-		changes,
-		floor,
-	};
-	// Arrived at 2, then went at 3: each under its own floor.
-	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
-	claims(&mut outbox, vec![(cast("b"), live(1, false))], &[false], 2);
-	claims(&mut outbox, vec![(cast("a"), Change::Lost)], &[true], 3);
-	assert_eq!(
-		sent(&mut outbox),
-		[
-			claim(vec![(cast("b"), live(1, false))], 2),
-			claim(vec![(cast("a"), Change::Lost)], 3),
-		]
-	);
-	// Went at 2, then arrived at 3: the arrival never goes under 2.
-	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
-	claims(&mut outbox, vec![(cast("a"), Change::Lost)], &[true], 2);
-	claims(&mut outbox, vec![(cast("b"), live(1, false))], &[false], 3);
-	assert_eq!(
-		sent(&mut outbox),
-		[claim(vec![(cast("a"), Change::Lost), (cast("b"), live(1, false))], 3)]
-	);
-	// Arrived at 2, then one of them went at 3: what is sent under 2 would lack it, so all
-	// of it goes under 3.
-	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
-	let arrive = vec![(cast("b"), live(1, false)), (cast("c"), live(1, false))];
-	claims(&mut outbox, arrive, &[false, false], 2);
-	claims(
-		&mut outbox,
-		vec![(cast("b"), Change::Ended), (cast("a"), Change::Lost)],
-		&[true, true],
-		3,
-	);
-	assert_eq!(
-		sent(&mut outbox),
-		[claim(vec![(cast("a"), Change::Lost), (cast("c"), live(1, false))], 3)]
-	);
+fn coalescing_sends_one_complete_latest_floor() {
+	let add = (cast("b"), live(1, false));
+	let remove = (cast("a"), Change::Lost);
+	for (first, second) in [
+		(
+			update(ORIGIN, vec![add.clone()], &[false], 2),
+			update(ORIGIN, vec![remove.clone()], &[true], 3),
+		),
+		(
+			update(ORIGIN, vec![remove.clone()], &[true], 2),
+			update(ORIGIN, vec![add.clone()], &[false], 3),
+		),
+		(
+			update(
+				ORIGIN,
+				vec![add.clone(), (cast("c"), live(1, false))],
+				&[false, false],
+				2,
+			),
+			update(
+				ORIGIN,
+				vec![remove.clone(), (cast("c"), Change::Ended)],
+				&[true, true],
+				3,
+			),
+		),
+	] {
+		let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+		outbox.flushed([first]);
+		outbox.flushed([second]);
+		assert_eq!(
+			sent(&mut outbox),
+			[Msg::Claims {
+				origin: ORIGIN,
+				changes: vec![remove.clone(), add.clone()],
+				floor: 3
+			}]
+		);
+	}
+}
+
+fn update(
+	origin: NodeName,
+	changes: Vec<(Broadcast, Change)>,
+	existed: &[bool],
+	floor: Rev,
+) -> Queued<crate::Identity, Attr> {
+	queued(Msg::Claims { origin, changes, floor }, existed)
+}
+
+/// A moves to FAR, then unrelated changes leave both revisions mixed. FAR still
+/// has to arrive first even if its newest update came last, or the identity changed.
+#[test]
+fn mixed_revisions_send_the_replacement_first() {
+	for replacement in [cast("a"), (cast("a").0, "other".parse().unwrap())] {
+		let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a", "x"]);
+		let far = offer(&[hop(7, 0), hop(1, 2)]);
+		outbox.flushed([
+			queued(
+				Msg::Route {
+					origin: FAR,
+					offer: Some(far),
+				},
+				&[false],
+			),
+			update(FAR, vec![(cast("e"), live(1, false))], &[false], 1),
+		]);
+		sent(&mut outbox);
+		outbox.flushed([update(FAR, vec![(replacement.clone(), live(1, false))], &[false], 2)]);
+		claims(&mut outbox, vec![(cast("a"), Change::Lost)], &[true], 2);
+		claims(&mut outbox, vec![(cast("d"), live(1, false))], &[false], 3);
+		outbox.flushed([update(
+			FAR,
+			vec![(cast("c"), live(1, false)), (cast("e"), Change::Ended)],
+			&[false, true],
+			3,
+		)]);
+		assert!(
+			matches!(outbox.pop(), Some(Msg::Claims { origin: FAR, floor: 3, changes })
+			if changes.contains(&(replacement, live(1, false))))
+		);
+		// A new handoff while partway through a drain must reorder the remaining work.
+		outbox.flushed([update(FAR, vec![(cast("x"), live(1, false))], &[false], 4)]);
+		claims(&mut outbox, vec![(cast("x"), Change::Lost)], &[true], 4);
+		outbox.flushed([update(FAR, vec![(cast("c"), Change::Ended)], &[true], 5)]);
+		assert!(matches!(
+			outbox.pop(),
+			Some(Msg::Claims {
+				origin: FAR,
+				floor: 5,
+				..
+			})
+		));
+		assert!(
+			matches!(outbox.pop(), Some(Msg::Claims { origin: ORIGIN, floor: 4, changes })
+			if changes == [(cast("a"), Change::Lost), (cast("d"), live(1, false)), (cast("x"), Change::Lost)])
+		);
+		assert!(outbox.is_empty());
+	}
+}
+
+/// Exhaust every directed handoff graph on three origins. A dependency can
+/// be reversed only if the destination must itself wait for the source.
+#[test]
+fn only_cycles_can_break_handoff_order() {
+	let ids = [ORIGIN, FAR, NodeName::new(5)];
+	let edges = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
+	for mask in 0..1 << edges.len() {
+		let moves: Vec<_> = edges
+			.iter()
+			.enumerate()
+			.filter_map(|(i, &edge)| (mask & (1 << i) != 0).then_some(edge))
+			.collect();
+		let mut outbox = eager();
+		for (i, id) in ids.into_iter().enumerate() {
+			let path = offer(&[hop(id.relay, 0), hop(1, id.relay)]);
+			outbox.flushed([queued(
+				Msg::Route {
+					origin: id,
+					offer: Some(path),
+				},
+				&[false],
+			)]);
+			let mut held = vec![(cast(&format!("old/{i}")), live(1, false))];
+			for &(from, to) in &moves {
+				if from == i {
+					held.push((cast(&format!("{from}/{to}")), live(1, false)));
+				}
+			}
+			let existed = vec![false; held.len()];
+			outbox.flushed([update(id, held, &existed, 1)]);
+		}
+		sent(&mut outbox);
+		for (i, id) in ids.into_iter().enumerate() {
+			// Every revision mixes unrelated arrivals and departures.
+			let mut changes = vec![
+				(cast(&format!("new/{i}")), live(1, false)),
+				(cast(&format!("old/{i}")), Change::Ended),
+			];
+			let mut existed = vec![false, true];
+			for &(from, to) in &moves {
+				let b = cast(&format!("{from}/{to}"));
+				if i == from {
+					changes.push((b, Change::Lost));
+					existed.push(true);
+				} else if i == to {
+					changes.push((b, live(1, false)));
+					existed.push(false);
+				}
+			}
+			outbox.flushed([update(id, changes, &existed, 2)]);
+		}
+		let msgs = sent(&mut outbox);
+		assert_eq!(msgs.len(), ids.len());
+		let at = |i: usize| {
+			msgs.iter()
+				.position(|msg| matches!(msg, Msg::Claims { origin, floor: 2, .. } if *origin == ids[i]))
+				.unwrap()
+		};
+		for &(from, to) in &moves {
+			let third = 3 - from - to;
+			let cyclic =
+				moves.contains(&(to, from)) || (moves.contains(&(to, third)) && moves.contains(&(third, from)));
+			assert!(cyclic || at(to) < at(from), "{from} -> {to} in {moves:?}");
+		}
+	}
 }
 
 /// What goes makes room before what arrives, so a peer near its cap stays under it, unless

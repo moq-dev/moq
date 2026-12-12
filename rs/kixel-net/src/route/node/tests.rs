@@ -994,6 +994,38 @@ fn own_batch_opposite_direction_moves_preserve_arrival_before_departure() {
 	assert!(msgs[2].1.iter().any(|(x, c)| *x == a && *c == Change::Lost));
 }
 
+/// A slow peer cannot replay both sides of every swap. It gets the final two
+/// revisions, with no history of the short-lived broadcasts in between.
+#[test]
+fn unread_opposite_direction_moves_converge_at_the_latest_floors() {
+	let (node, _clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	let mut a = cast("a");
+	let mut b = cast("b");
+	let publish = |a: &Broadcast, b: &Broadcast| {
+		node.own_batch([(Filing::default(), a.clone(), live(0)), (MARKED, b.clone(), live(0))]);
+	};
+	publish(&a, &b);
+	mirror.read_all();
+	for i in 0..=2 * RAW {
+		let fleeting = cast(&format!("fleeting/{i}"));
+		node.own(Filing::default(), fleeting.clone(), live(0));
+		node.own(Filing::default(), fleeting, Change::Ended);
+		std::mem::swap(&mut a, &mut b);
+		publish(&a, &b);
+	}
+	// Two origins with one arrival and one withdrawal each.
+	assert_eq!(mirror.stream.pending(), 6);
+	mirror.read(2);
+	assert!(mirror.stream.try_wire().is_none());
+	let me = node.me();
+	let state = node.lock();
+	for origin in [me, NodeName { marked: true, ..me }] {
+		let (floor, claims) = state.router.own_as(origin);
+		assert!(mirror.router.copies().contains(&(origin, floor, &claims)));
+	}
+}
+
 /// splitmix64, so every run builds the same churn.
 struct Rng(u64);
 
