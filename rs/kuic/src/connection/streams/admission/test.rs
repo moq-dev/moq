@@ -353,7 +353,7 @@ proptest::proptest! {
 				Op::Forget(i) => waiters[i] = Counter::new(),
 				Op::Free(bytes) => s.conn.free(bytes),
 			}
-			let state = &s.conn.state;
+			let state = &mut s.conn.state;
 			let room = state.write_limit();
 			proptest::prop_assert!(state.admission.granted() <= room);
 			for (i, waiter) in waiters.iter().enumerate() {
@@ -362,7 +362,8 @@ proptest::proptest! {
 				}
 			}
 			if let Some(top) = state.admission.top() {
-				let headroom = top.headroom(state.headroom_base(), |p, cap| state.pending.levels_above(p, cap));
+				let base = state.headroom_base();
+				let headroom = top.headroom(base, |p, cap| state.pending.levels_above(p, cap));
 				proptest::prop_assert!(room - state.admission.granted() <= headroom, "credit stranded behind {top:?}");
 			}
 		}

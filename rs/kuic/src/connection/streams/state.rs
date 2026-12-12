@@ -602,7 +602,7 @@ impl StreamsState {
 		};
 		let stream = stream_opt.get_or_insert_with(|| Send::new(max_send_data));
 
-		self.admission.remove(id);
+		self.admission.remove(id, &mut stream.place);
 		// A stream a quiesce stopped is reset by the quiesce, which the peer's stop replaces: it
 		// reads nothing more, so it is reset now, keeping nothing.
 		let quiesced = match stream.stopped {
@@ -1250,14 +1250,14 @@ impl StreamsState {
 	/// Wake the writer of a stream whose flow control limit just rose past what it has written,
 	/// once it is its turn for connection credit
 	fn send_unblocked(&mut self, id: StreamId) {
-		let stream = self.send.get(&id).and_then(|s| s.as_ref()).unwrap();
+		let stream = self.send.get_mut(&id).and_then(|s| s.as_mut()).unwrap();
 		if !stream.is_writable() || stream.peer_stopped() {
 			return;
 		}
-		let rank = admission::Rank::new(self.pending.slot_priority(&stream.slot), stream.priority);
+		let rank = stream.rank(&self.pending);
 		// What it tried to write is unknown, but the new stream credit bounds it.
 		let demand = stream.max_data - stream.offset();
-		self.admission.wait(id, rank, demand);
+		self.admission.wait(id, &mut stream.place, rank, demand);
 		self.pass_credit();
 	}
 
@@ -1284,13 +1284,18 @@ impl StreamsState {
 	}
 
 	/// Grant the credit nobody holds to the waiting writers, highest rank first, waking each
+	#[inline]
+	pub(super) fn pass_credit(&mut self) {
+		if !self.admission.is_empty() {
+			self.grant_waiting();
+		}
+	}
+
+	/// [`Self::pass_credit`] once a writer waits
 	///
 	/// Stops at the first writer the headroom above it leaves nothing, since every writer behind
 	/// it keeps at least as much.
-	pub(super) fn pass_credit(&mut self) {
-		if self.admission.is_empty() {
-			return;
-		}
+	fn grant_waiting(&mut self) {
 		let base = self.headroom_base();
 		loop {
 			let free = self.write_limit().saturating_sub(self.admission.granted());
@@ -1302,9 +1307,10 @@ impl StreamsState {
 				return;
 			}
 			let (id, demand) = self.admission.pop().expect("a writer is waiting");
-			let Some(stream) = self.send.get(&id).and_then(|s| s.as_ref()) else {
+			let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
 				continue;
 			};
+			stream.place = None;
 			// If it's no longer sensible to write to a stream (even to detect an error) then don't
 			// report it. A writer nobody polls for any more waits again on its next poll.
 			if stream.is_writable()
@@ -1642,6 +1648,9 @@ impl StreamsState {
 	/// Drop a send stream's state, keeping how it ended until the application releases its ID
 	fn send_freed(&mut self, id: StreamId, mut stream: Box<Send>) {
 		self.pending.leave(&mut stream.slot);
+		if self.admission.remove(id, &mut stream.place) {
+			self.pass_credit();
+		}
 		if !stream.released
 			&& let Some(end) = stream.end()
 		{
@@ -1682,14 +1691,9 @@ impl StreamsState {
 		}
 		self.waits.wake_ended();
 		if half == StreamHalf::Send {
-			let granted = self.admission.remove(id);
 			self.send_streams -= 1;
 			if self.send.capacity() > self.send.len().saturating_mul(4) {
 				self.send.shrink_to_fit();
-			}
-			self.admission.shrink();
-			if granted {
-				self.pass_credit();
 			}
 		} else {
 			// Contract geometrically, so a surviving stream cannot pin a burst's empty slots and

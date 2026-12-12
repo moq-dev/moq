@@ -15,8 +15,6 @@
 
 use std::{cmp::Reverse, collections::BTreeMap};
 
-use rustc_hash::FxHashMap;
-
 use crate::StreamId;
 
 /// Divides the smaller of the send window and the peer's initial connection window into the
@@ -70,8 +68,10 @@ pub(super) fn headroom_base(send_window: u64, peer_window: u64) -> u64 {
 	send_window.min(peer_window) / HEADROOM_SHARE
 }
 
-/// Waiting writers' places in line: rank, then oldest first among equals.
-type Key = (Rank, Reverse<u64>);
+/// A waiting writer's place in line: its rank, then oldest first among equals. Kept on its
+/// stream, so a poll of a stream that is not waiting costs no lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Place(Rank, Reverse<u64>);
 
 #[derive(Debug)]
 struct Waiting {
@@ -82,6 +82,7 @@ struct Waiting {
 
 #[derive(Debug)]
 struct Grant {
+	id: StreamId,
 	bytes: u64,
 	/// A credit event passed since the grant, so the next one revokes it.
 	aged: bool,
@@ -97,17 +98,34 @@ pub(super) struct Admission(Option<Box<Line>>);
 #[derive(Debug, Default)]
 struct Line {
 	/// Highest rank last.
-	queue: BTreeMap<Key, Waiting>,
-	keys: FxHashMap<StreamId, Key>,
-	grants: FxHashMap<StreamId, Grant>,
+	queue: BTreeMap<Place, Waiting>,
+	/// Only the writers woken and yet to poll, so a handful.
+	grants: Vec<Grant>,
 	/// The sum of `grants`.
 	granted: u64,
 	/// Increases with every wait, so equal ranks go oldest first.
 	seq: u64,
 }
 
+/// What a polling writer may take: its own grant, and in all.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Admitted {
+	pub(super) own: u64,
+	pub(super) limit: u64,
+}
+
 impl Admission {
-	/// How much of `room` the writer of `id` may take now, for `demand` bytes.
+	/// Whether no writer waits or holds a grant, so a writer may take any credit short of its
+	/// headroom.
+	#[inline]
+	pub(super) fn is_idle(&self) -> bool {
+		self.0
+			.as_ref()
+			.is_none_or(|line| line.queue.is_empty() && line.grants.is_empty())
+	}
+
+	/// What of `room` the writer of `id`, at `place` in line if waiting, may take now for
+	/// `demand` bytes.
 	///
 	/// The poll ends the writer's grant and its place in line. It takes credit from its grant
 	/// first, then from what nobody else holds, short of the headroom above it. No waiter that
@@ -117,56 +135,63 @@ impl Admission {
 	pub(super) fn admit(
 		&mut self,
 		id: StreamId,
+		place: &mut Option<Place>,
 		room: u64,
 		demand: u64,
 		max_headroom: u64,
 		headroom: impl FnOnce() -> u64,
-	) -> u64 {
+	) -> Admitted {
 		let (own, shared) = match &mut self.0 {
 			None => (0, room),
-			Some(line) => line.admit(id, room),
+			Some(line) => {
+				line.unqueue(place);
+				let own = line.take_grant(id).unwrap_or(0);
+				let free = room.saturating_sub(line.granted);
+				let own = own.min(free);
+				(own, free - own)
+			}
 		};
-		if shared == 0 {
-			return own;
+		let shared = match shared {
+			0 => 0,
+			// Skip counting tiers when no headroom could reach the bytes asked for.
+			shared if shared >= demand.saturating_add(max_headroom) => shared,
+			shared => shared.saturating_sub(headroom()),
+		};
+		Admitted {
+			own,
+			limit: own + shared,
 		}
-		// Skip counting tiers when no headroom could reach the bytes asked for.
-		if shared >= demand.saturating_add(max_headroom) {
-			return own + shared;
-		}
-		own + shared.saturating_sub(headroom())
 	}
 
 	/// Wait in line for credit to write `demand` bytes, behind every writer of a higher rank.
-	pub(super) fn wait(&mut self, id: StreamId, rank: Rank, demand: u64) {
+	pub(super) fn wait(&mut self, id: StreamId, place: &mut Option<Place>, rank: Rank, demand: u64) {
 		let line = self.0.get_or_insert_default();
-		line.unqueue(id);
+		line.unqueue(place);
 		line.seq += 1;
-		let key = (rank, Reverse(line.seq));
+		let key = Place(rank, Reverse(line.seq));
 		line.queue.insert(key, Waiting { id, demand });
-		line.keys.insert(id, key);
+		*place = Some(key);
 	}
 
 	/// Forget a writer whose stream can no longer write, returning whether it held a grant,
 	/// whose credit now passes on.
-	pub(super) fn remove(&mut self, id: StreamId) -> bool {
+	pub(super) fn remove(&mut self, id: StreamId, place: &mut Option<Place>) -> bool {
 		let Some(line) = &mut self.0 else {
 			return false;
 		};
-		line.unqueue(id);
+		line.unqueue(place);
 		line.take_grant(id).is_some()
 	}
 
 	/// The rank of the first writer in line.
 	pub(super) fn top(&self) -> Option<Rank> {
 		let line = self.0.as_ref()?;
-		line.queue.last_key_value().map(|(&(rank, _), _)| rank)
+		line.queue.last_key_value().map(|(place, _)| place.0)
 	}
 
-	/// Take the first writer in line and the bytes it asked for.
+	/// Take the first writer in line and the bytes it asked for. The caller clears its place.
 	pub(super) fn pop(&mut self) -> Option<(StreamId, u64)> {
-		let line = self.0.as_mut()?;
-		let (_, waiting) = line.queue.pop_last()?;
-		line.keys.remove(&waiting.id);
+		let (_, waiting) = self.0.as_mut()?.queue.pop_last()?;
 		Some((waiting.id, waiting.demand))
 	}
 
@@ -174,16 +199,16 @@ impl Admission {
 	pub(super) fn grant(&mut self, id: StreamId, bytes: u64) {
 		let line = self.0.get_or_insert_default();
 		line.granted += bytes;
-		line.grants.insert(id, Grant { bytes, aged: false });
+		line.grants.push(Grant { id, bytes, aged: false });
 	}
 
 	/// Mark a credit event: grants from before the last one are revoked.
 	pub(super) fn age(&mut self) {
-		let Some(line) = self.0.as_mut().filter(|line| !line.grants.is_empty()) else {
+		let Some(line) = &mut self.0 else {
 			return;
 		};
 		let granted = &mut line.granted;
-		line.grants.retain(|_, grant| {
+		line.grants.retain_mut(|grant| {
 			if grant.aged {
 				*granted -= grant.bytes;
 			}
@@ -197,6 +222,7 @@ impl Admission {
 	}
 
 	/// Whether no writer waits in line.
+	#[inline]
 	pub(super) fn is_empty(&self) -> bool {
 		self.0.as_ref().is_none_or(|line| line.queue.is_empty())
 	}
@@ -208,42 +234,22 @@ impl Admission {
 
 	#[cfg(test)]
 	pub(super) fn holds_grant(&self, id: StreamId) -> bool {
-		self.0.as_ref().is_some_and(|line| line.grants.contains_key(&id))
-	}
-
-	/// Contract the tables after a burst of writers came and went.
-	pub(super) fn shrink(&mut self) {
-		let Some(line) = &mut self.0 else {
-			return;
-		};
-		if line.keys.capacity() > line.keys.len().saturating_mul(4) {
-			line.keys.shrink_to_fit();
-		}
-		if line.grants.capacity() > line.grants.len().saturating_mul(4) {
-			line.grants.shrink_to_fit();
-		}
+		self.0
+			.as_ref()
+			.is_some_and(|line| line.grants.iter().any(|grant| grant.id == id))
 	}
 }
 
 impl Line {
-	/// End the grant and place in line of the writer of `id`, returning its own grant and the
-	/// credit nobody holds.
-	fn admit(&mut self, id: StreamId, room: u64) -> (u64, u64) {
-		self.unqueue(id);
-		let own = self.take_grant(id).unwrap_or(0);
-		let free = room.saturating_sub(self.granted);
-		let own = own.min(free);
-		(own, free - own)
-	}
-
 	fn take_grant(&mut self, id: StreamId) -> Option<u64> {
-		let grant = self.grants.remove(&id)?;
+		let index = self.grants.iter().position(|grant| grant.id == id)?;
+		let grant = self.grants.swap_remove(index);
 		self.granted -= grant.bytes;
 		Some(grant.bytes)
 	}
 
-	fn unqueue(&mut self, id: StreamId) {
-		if let Some(key) = self.keys.remove(&id) {
+	fn unqueue(&mut self, place: &mut Option<Place>) {
+		if let Some(key) = place.take() {
 			self.queue.remove(&key);
 		}
 	}

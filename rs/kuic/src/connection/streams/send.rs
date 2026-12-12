@@ -6,7 +6,11 @@ use bytes::Buf;
 use thiserror::Error;
 use tracing::trace;
 
-use super::{StreamsState, admission::Rank, schedule::Slot};
+use super::{
+	Schedule, StreamsState,
+	admission::{Admitted, Place, Rank},
+	schedule::Slot,
+};
 use crate::connection::{ConnectionTag, send_buffer::SendBuffer, spaces::Retransmits, waits::Wait};
 use crate::{StreamId, VarInt, frame};
 
@@ -27,6 +31,8 @@ pub(super) struct Send {
 	pub(super) notify: Option<u64>,
 	/// The application gave up the stream's ID with [`Stream::release`], so its end is not kept
 	pub(super) released: bool,
+	/// Its place in line for connection credit, while it waits
+	pub(super) place: Option<Place>,
 	/// The acknowledged prefix past what `pending` still tracks: what was acknowledged before a
 	/// reset truncated it, extended by data sent before the reset and acknowledged after
 	pub(super) truncated_acked: u64,
@@ -49,7 +55,13 @@ impl Send {
 			released: false,
 			truncated_acked: 0,
 			truncated_sent: 0,
+			place: None,
 		})
+	}
+
+	/// The order its writer is admitted in among the connection's writers.
+	pub(super) fn rank(&self, schedule: &Schedule<StreamId, frame::OutgoingDatagram>) -> Rank {
+		Rank::new(schedule.slot_priority(&self.slot), self.priority)
 	}
 
 	/// Whether the stream has been reset
@@ -502,21 +514,29 @@ impl<'a> Stream<'a> {
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
 			return Err(self.gone());
 		};
-		let rank = Rank::new(self.state.pending.slot_priority(&stream.slot), stream.priority);
 		let demand = data.remaining() as u64;
-		let pending = &self.state.pending;
-		let limit = self
-			.state
-			.admission
-			.admit(self.id, room, demand, Rank::max_headroom(base), || {
-				rank.headroom(base, |priority, cap| pending.levels_above(priority, cap))
-			});
+		let max_headroom = Rank::max_headroom(base);
+		let Admitted { own, limit } = match self.state.admission.is_idle() {
+			// Nobody waits and no headroom could reach the bytes asked for: the usual case
+			true if room >= demand.saturating_add(max_headroom) => Admitted { own: 0, limit: room },
+			_ => {
+				let rank = stream.rank(&self.state.pending);
+				let pending = &mut self.state.pending;
+				self.state
+					.admission
+					.admit(self.id, &mut stream.place, room, demand, max_headroom, || {
+						rank.headroom(base, |priority, cap| pending.levels_above(priority, cap))
+					})
+			}
+		};
 		let was_pending = stream.is_pending();
 		let written = match stream.write(data, limit) {
 			Ok(written) => written,
 			Err(e) => {
-				// The poll ended any grant, which a stream that cannot write passes on
-				self.state.pass_credit();
+				// The poll ended its grant, which a stream that cannot write passes on
+				if own > 0 {
+					self.state.pass_credit();
+				}
 				return Err(e);
 			}
 		};
@@ -526,7 +546,8 @@ impl<'a> Stream<'a> {
 					stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
 					"write blocked by connection-level flow control or send window"
 				);
-				self.state.admission.wait(self.id, rank, demand);
+				let rank = stream.rank(&self.state.pending);
+				self.state.admission.wait(self.id, &mut stream.place, rank, demand);
 				// Only report the peer's limit, not our own send window.
 				if self.state.data_sent == self.state.max_data {
 					// A new episode wakes a transmit to date it, even with no new DATA_BLOCKED.
@@ -547,7 +568,9 @@ impl<'a> Stream<'a> {
 					self.state.waits.wake_transmit();
 				}
 				// Blocked on its own stream credit, so a grant it held passes on
-				self.state.pass_credit();
+				if own > 0 {
+					self.state.pass_credit();
+				}
 			}
 			return Ok(None);
 		};
@@ -561,7 +584,9 @@ impl<'a> Stream<'a> {
 			self.state.waits.wake_transmit();
 		}
 		// What the writer left of the credit it was granted passes on
-		self.state.pass_credit();
+		if own > 0 {
+			self.state.pass_credit();
+		}
 		Ok(Some(written))
 	}
 
@@ -664,7 +689,7 @@ impl<'a> Stream<'a> {
 		if !was_pending {
 			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
 		}
-		if self.state.admission.remove(self.id) {
+		if self.state.admission.remove(self.id, &mut stream.place) {
 			self.state.pass_credit();
 		}
 		// A writer waiting on it learns it is closed.
@@ -822,7 +847,7 @@ impl<'a> Stream<'a> {
 		// credit based on the final offset communicated in the RESET_STREAM frame we send.
 		let buffered = stream.pending.buffered();
 		let send = stream.reset(error_code, reliable_size, ahead);
-		self.state.admission.remove(self.id);
+		self.state.admission.remove(self.id, &mut stream.place);
 		self.state.buffered_data -= buffered - stream.pending.buffered();
 		// The reset may drop the last of what the peer had yet to acknowledge, which a quiesce
 		// waits for, as a peer's earlier STOP_SENDING has it.
