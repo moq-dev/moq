@@ -220,16 +220,18 @@ mod tests {
 		assert_ne!(pair.client.conn().unwrap().data_path_id(), path::Id::ZERO);
 	}
 
-	/// Random runs at every path limit end connected with every byte read, so the ops are ones
-	/// correct peers survive
+	/// Random runs from several seeds at every path limit end connected with every byte read, so
+	/// the ops are ones correct peers survive
 	#[test]
 	fn runs_deliver() {
-		let mut rng = StdRng::seed_from_u64(0);
-		for limit in 0..LIMITS.len() as u8 {
-			for _ in 0..8 {
-				let mut data = vec![limit];
-				data.extend((0..2048).map(|_| rng.random::<u8>()));
-				run(&data);
+		for seed in 0..4 {
+			let mut rng = StdRng::seed_from_u64(seed);
+			for limit in 0..LIMITS.len() as u8 {
+				for _ in 0..8 {
+					let mut data = vec![limit];
+					data.extend((0..2048).map(|_| rng.random::<u8>()));
+					run(&data);
+				}
 			}
 		}
 	}

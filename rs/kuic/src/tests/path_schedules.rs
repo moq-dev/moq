@@ -29,6 +29,8 @@ const PATHS: u8 = 3;
 const LINKS: usize = 3;
 /// How far a schedule's ops spread, in milliseconds
 const SPAN: u64 = 3_000;
+/// What an outage's share is of without an idle timeout
+const NOMINAL_IDLE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -44,7 +46,8 @@ enum Op {
 	KeyUpdate { server: bool, early: bool },
 	/// Link `link`, the pair's own at 0, loses every datagram both ways for `millis`
 	Cut { link: usize, millis: u64 },
-	/// Every link loses every datagram both ways for `share` of the idle timeout
+	/// Every link loses every datagram both ways for `share` of the idle timeout, or of
+	/// [`NOMINAL_IDLE`] without one
 	Outage { share: f64 },
 	/// The server, when set, or the client probes for bandwidth up to `target` bytes a second
 	Probe { server: bool, target: u64 },
@@ -65,8 +68,10 @@ struct Schedule {
 	latency: [u64; LINKS + 1],
 	/// The share of datagrams each link holds back for others to overtake
 	reorder: f64,
-	/// The idle timeout both ends set, in milliseconds, which a path's own idles out by too
-	idle: u64,
+	/// The idle timeout both ends set, in milliseconds, which a path's own idles out by too, if
+	/// any: without one, a path that went silent is never abandoned, so data fails over from it
+	/// by its probe timeouts alone
+	idle: Option<u64>,
 	/// How long each connection ID either end issues lives, in milliseconds, if they rotate
 	cid_lifetime: Option<u64>,
 	/// Whether each end hears the other support ACK_FREQUENCY, so its probes ask an IMMEDIATE_ACK
@@ -76,7 +81,19 @@ struct Schedule {
 	ops: Vec<(u64, Op)>,
 	/// Each stream's sender, the client when set, and its length
 	streams: Vec<(bool, usize)>,
+	/// The milliseconds between each stream's writes of at most [`TRICKLE`] bytes, as an
+	/// app-limited sender's, or `None` to write all it can each step: a sender that keeps writing
+	/// under its window keeps a path's packets in flight that fresh ones would push the probe
+	/// timeout back behind
+	trickle: Option<u64>,
 }
+
+/// What an app-limited stream writes at once
+const TRICKLE: usize = 1200;
+/// What an app-limited stream writes first
+const BURST: usize = 64_000;
+/// The longest an app-limited sender's written bytes wait to be read while some path is heard
+const STALL: Duration = Duration::from_secs(3);
 
 fn op() -> impl Strategy<Value = Op> {
 	prop_oneof![
@@ -125,11 +142,12 @@ fn schedule() -> impl Strategy<Value = Schedule> {
 					seed,
 					latency,
 					reorder,
-					idle,
+					idle: Some(idle),
 					cid_lifetime,
 					ack_frequency,
 					ops,
 					streams,
+					trickle: None,
 				}
 			},
 		)
@@ -180,8 +198,8 @@ struct World {
 	cut: [bool; LINKS + 1],
 	/// When each link last healed
 	healed: [Instant; LINKS + 1],
-	/// The idle timeout both ends set
-	idle: Duration,
+	/// The idle timeout both ends set, if any
+	idle: Option<Duration>,
 	/// When each cut link heals
 	heals: Vec<(Instant, usize)>,
 	/// The link each path the client opened runs on; path 0 runs on the pair's own
@@ -198,7 +216,8 @@ impl World {
 	///
 	/// Not on a link that healed within two idle timeouts: a path silent through a cut may still
 	/// idle out at either end, and the peer abandoning another path meanwhile leaves the end that
-	/// idled it out none, which closes the connection as RFC 10069 section 3.4 has it.
+	/// idled it out none, which closes the connection as RFC 10069 section 3.4 has it. Without an
+	/// idle timeout no path idles out, so a healed link counts at once.
 	fn heard_without(&self, pair: &mut Pair, except: impl Fn(PathId, usize) -> bool) -> bool {
 		let now = pair.time;
 		let client = pair.client.connections[&self.client_ch].paths();
@@ -207,7 +226,7 @@ impl World {
 				return false;
 			};
 			!self.cut[link]
-				&& self.healed[link].saturating_add(2 * self.idle) <= now
+				&& self.healed[link].saturating_add(2 * self.idle.unwrap_or_default()) <= now
 				&& !except(id, link)
 				&& pair.client.connections[&self.client_ch].path_state(id) == Some(State::Live)
 				&& pair.server.connections[&self.server_ch].path_state(id) == Some(State::Live)
@@ -253,7 +272,7 @@ fn connect(pair: &mut Pair, config: client::Config) -> (ConnectionHandle, Connec
 
 fn run(schedule: &Schedule) -> TestCaseResult {
 	entropy::reseed(schedule.seed);
-	let idle = Duration::from_millis(schedule.idle);
+	let idle = schedule.idle.map(Duration::from_millis);
 	let mut endpoint = endpoint::Config::default();
 	if let Some(lifetime) = schedule.cid_lifetime {
 		let lifetime = Duration::from_millis(lifetime);
@@ -263,11 +282,11 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 	}
 	let mut server = server_config();
 	server.transport.max_paths = NonZeroU8::new(PATHS);
-	server.transport.idle_timeout = Some(idle);
+	server.transport.idle_timeout = idle;
 	let mut pair = Pair::new(endpoint, server);
 	let mut config = client_config();
 	config.transport.max_paths = NonZeroU8::new(PATHS);
-	config.transport.idle_timeout = Some(idle);
+	config.transport.idle_timeout = idle;
 	let (main, latency) = link(schedule.latency[0], schedule.reorder);
 	pair.latency = latency;
 	let (client_ch, server_ch) = connect(&mut pair, config);
@@ -312,6 +331,11 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 	}
 
 	let mut ops = schedule.ops.iter().peekable();
+	// When the streams write next
+	let mut write_at = pair.time;
+	// Since when an app-limited sender's written bytes have waited to be read while some path
+	// stayed heard
+	let mut waiting_since = pair.time;
 	let (mut opened, mut idled) = (false, false);
 	// Whether each end, the client first, carried data off path 0, and the path each last did on
 	let mut moved = [false; 2];
@@ -360,9 +384,22 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 			world.set_cut(&mut pair, link, false);
 		}
 
+		let write = pair.time >= write_at;
+		if let Some(every) = schedule.trickle
+			&& write
+		{
+			write_at = pair.time.saturating_add(Duration::from_millis(every));
+		}
+		let reads: usize = streams.iter().map(|&(.., read)| read).sum();
 		for (index, from_client, len, id, written, read) in streams.iter_mut() {
-			if *written < *len {
-				let data: Vec<u8> = (*written..*len).map(|offset| byte(*index, offset)).collect();
+			if *written < *len && write {
+				let end = match schedule.trickle {
+					// A burst opens it, which grows the window a trickle then stays under
+					Some(_) if *written == 0 => BURST.min(*len),
+					Some(_) => (*written + TRICKLE).min(*len),
+					None => *len,
+				};
+				let data: Vec<u8> = (*written..end).map(|offset| byte(*index, offset)).collect();
 				let mut send = match *from_client {
 					true => pair.client_send(client_ch, *id),
 					false => pair.server_send(server_ch, *id),
@@ -390,8 +427,35 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 				*read += chunk.len();
 			}
 		}
+		// An app-limited sender keeps the links' queues short, so its data reaches the reader
+		// within a few round trips of being written, and within a probe timeout of the link it
+		// went on being cut, while another path stays heard
+		if schedule.trickle.is_some() {
+			let behind = streams.iter().any(|&(_, _, _, _, written, read)| read < written);
+			let progressed = streams.iter().map(|&(.., read)| read).sum::<usize>() != reads;
+			if !behind || progressed || !world.heard_without(&mut pair, |_, _| false) {
+				waiting_since = pair.time;
+			}
+			prop_assert!(
+				pair.time - waiting_since < STALL,
+				"stalled {:?} at {:?}: {:?}",
+				pair.time - waiting_since,
+				pair.time - start,
+				streams
+			);
+		}
 
-		if !pair.step() {
+		if schedule.trickle.is_some() {
+			// As a step, but a trickling sender writes on time, however far off the next timer is
+			pair.drive_client();
+			pair.drive_server();
+			let writing = streams.iter().any(|&(_, _, len, _, written, _)| written < len);
+			let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup());
+			pair.time = match min_opt(next, writing.then_some(write_at)) {
+				Some(at) => pair.time.max(at),
+				None => pair.time.saturating_add(Duration::from_millis(1)),
+			};
+		} else if !pair.step() {
 			pair.time = pair.time.saturating_add(Duration::from_millis(1));
 		}
 		let phases = (
@@ -567,13 +631,13 @@ fn apply(pair: &mut Pair, world: &mut World, op: &Op) {
 			if world.cut.iter().any(|&cut| cut) || !world.heard_without(pair, |_, _| false) {
 				return;
 			}
-			let heal = now.saturating_add(world.idle.mul_f64(share));
+			let heal = now.saturating_add(world.idle.unwrap_or(NOMINAL_IDLE).mul_f64(share));
 			for link in 0..=LINKS {
 				world.set_cut(pair, link, true);
 				world.heals.push((heal, link));
 			}
 			let long = share > 1.0;
-			world.outage_past_idle |= long;
+			world.outage_past_idle |= long && world.idle.is_some();
 			match long {
 				true => LONG_OUTAGE.fetch_add(1, Ordering::Relaxed),
 				false => SHORT_OUTAGE.fetch_add(1, Ordering::Relaxed),
@@ -716,5 +780,53 @@ fn random_schedules() {
 		(&REBOUND, "rebound an address"),
 	] {
 		assert!(count.load(Ordering::Relaxed) > 0, "no schedule {what}");
+	}
+}
+
+/// [`random_schedules`] without an idle timeout, so no path that went silent is ever abandoned,
+/// half with app-limited senders: data fails over from a cut link by its probe timeouts alone,
+/// else the schedule misses its delivery deadline
+#[test]
+fn random_schedules_without_an_idle_timeout() {
+	const SEED: u64 = 0x6e69;
+	const CASES: u64 = 64;
+	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
+	let seed = setting("MOQ_QUIC_SEED", SEED);
+	let count = setting("MOQ_QUIC_CASES", CASES) as u32;
+	eprintln!("MOQ_QUIC_SEED={seed} MOQ_QUIC_CASES={count}");
+	let mut runner = TestRunner::new(Config {
+		cases: count,
+		rng_seed: RngSeed::Fixed(seed),
+		failure_persistence: None,
+		max_shrink_time: 30_000,
+		..Default::default()
+	});
+	// Two ops leave an app-limited sender no path for longer than its stall bound, which the
+	// other test's do without it: an outage leaves the paths backed off for seconds after it heals,
+	// and a client that only receives is not heard from the address it rebound to until it next
+	// sends, so with its other link cut the server has no path it can reach
+	let schedules =
+		(schedule(), prop_oneof![Just(None), (50u64..200).prop_map(Some)]).prop_map(|(schedule, trickle)| {
+			let ops = match trickle {
+				Some(_) => schedule
+					.ops
+					.into_iter()
+					.filter(|(_, op)| !matches!(op, Op::Outage { .. } | Op::Rebind { .. }))
+					.collect(),
+				None => schedule.ops,
+			};
+			Schedule {
+				idle: None,
+				trickle,
+				ops,
+				..schedule
+			}
+		});
+	runner.run(&schedules, |schedule| run(&schedule)).unwrap();
+	if (seed, u64::from(count)) == (SEED, CASES) {
+		assert!(
+			FAILED_OVER.load(Ordering::Relaxed) > 0,
+			"no schedule moved data off a cut link"
+		);
 	}
 }
