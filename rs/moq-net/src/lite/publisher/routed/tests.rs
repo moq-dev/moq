@@ -945,3 +945,31 @@ fn withdrawn_routed_claims_give_back_their_room() {
 	assert!(!sent.is_empty(), "the node's own route stays");
 	assert!(sent.iter().all(|capacity| *capacity <= DRAINED), "{sent:?}");
 }
+
+/// However much churn the node queued for a peer that reads nothing, the peer edits one
+/// request at a time: a second ANNOUNCE_REQUEST before the first's ANNOUNCE_OK is sent is
+/// refused, and once it is sent the next is taken.
+#[test]
+fn a_backed_up_peer_still_edits_one_request_at_a_time() {
+	let origin = Hop::new(1).unwrap().produce();
+	let auth = crate::auth::Link::new(false);
+	auth.handle().authorize(&grant(0));
+	let mut answer = Answer::alone_on(origin.consume(), auth);
+	answer.request(false, Vec::new(), vec![(path("a"), false)]).unwrap();
+	let _kept = origin.announce("a/kept", origin::RouteInfo::new()).unwrap();
+	for i in 0..500 {
+		let churn = origin.announce(format!("a/{i}"), origin::RouteInfo::new()).unwrap();
+		origin.route_node();
+		drop(churn);
+		origin.route_node();
+	}
+	assert!(
+		answer.request(false, Vec::new(), vec![(path("b"), false)]).is_err(),
+		"a second edit before the first is answered"
+	);
+	let (mut writer, mut peer) = stream();
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	// The churn started and went while unsent, so none of it reaches the peer.
+	assert_eq!(events(&mut peer, &msgs), ["SYNCED 0", "a/kept"], "{msgs:?}");
+	answer.request(false, Vec::new(), vec![(path("b"), false)]).unwrap();
+}
