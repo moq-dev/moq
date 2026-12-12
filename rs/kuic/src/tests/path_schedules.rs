@@ -804,17 +804,23 @@ fn random_schedules_without_an_idle_timeout() {
 	// Two ops leave an app-limited sender no path for longer than its stall bound, which the
 	// other test's do without it: an outage leaves the paths backed off for seconds after it heals,
 	// and a client that only receives is not heard from the address it rebound to until it next
-	// sends, so with its other link cut the server has no path it can reach
+	// sends, so with its other link cut the server has no path it can reach.
+	//
+	// An early key update drops the updater's last keys at once, which kuic itself never does, so
+	// only its next packet tells the peer of the new phase. No keep-alive sends one again, so an
+	// outage that swallows it leaves each end dropping the other's packets for good: updates here
+	// keep the last keys.
 	let schedules =
 		(schedule(), prop_oneof![Just(None), (50u64..200).prop_map(Some)]).prop_map(|(schedule, trickle)| {
-			let ops = match trickle {
-				Some(_) => schedule
-					.ops
-					.into_iter()
-					.filter(|(_, op)| !matches!(op, Op::Outage { .. } | Op::Rebind { .. }))
-					.collect(),
-				None => schedule.ops,
-			};
+			let ops = schedule
+				.ops
+				.into_iter()
+				.filter(|(_, op)| trickle.is_none() || !matches!(op, Op::Outage { .. } | Op::Rebind { .. }))
+				.map(|(at, op)| match op {
+					Op::KeyUpdate { server, .. } => (at, Op::KeyUpdate { server, early: false }),
+					op => (at, op),
+				})
+				.collect();
 			Schedule {
 				idle: None,
 				trickle,
