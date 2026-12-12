@@ -208,7 +208,7 @@ export function arrival(ref: object): number {
  * against each other wherever each is filed. Only an identity's highest epoch among them (and
  * `others`, of the same claim when `exact`) is eligible; one that `serves` `path` ranks ahead, then
  * {@link compareTier}, then {@link compareTie}. Mirrors `RouteTable::best_route` in rs/moq-net,
- * and with `serves`, `TableCursor::best`.
+ * and with `serves`, `RouteTable::best_at_root`.
  */
 export function bestOfTier<T>(
 	path: Path.Valid,

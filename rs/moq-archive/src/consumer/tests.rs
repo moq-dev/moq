@@ -1555,3 +1555,69 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 	// Retention really rotated: the store held a few objects at a time, not all of them.
 	assert!(retained.iter().all(|count| *count <= 5), "{retained:?}");
 }
+
+/// Under a lifecycle rule, a track's directory expires on its own schedule: one reduced to its
+/// `end`, and one whose `.info` expired before its objects, are skipped at open and on the
+/// refresh that first lists them, while every other track is served. A skipped track is served
+/// once its `.info` is back. The store refuses a missing key's GET, so only a listing confirms
+/// one gone, and a track already confirmed is rechecked by GET alone.
+#[tokio::test(start_paused = true)]
+async fn a_track_without_its_info_is_skipped_until_it_returns() {
+	let archive = Archive::new();
+	let mock = archive.store.inner().clone();
+	mock.deny_missing();
+	let info = |track: &str| crate::path::push(&archive.dir(track), layout::TRACK_INFO).unwrap();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+	archive.end("early", End::Finish(At { group: 1, frame: 0 })).await;
+	archive.track("orphan", 0, true).await;
+	archive.object("orphan", 0, vec![frames(true, 0, 0..1)]).await;
+	mock.delete(&info("orphan")).await.unwrap();
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut video = subscribe(&broadcast, "video").await;
+	assert_eq!(sequence(&mut video).await, Some(0));
+	for track in ["early", "orphan"] {
+		assert!(
+			matches!(
+				broadcast.consume().track(track).unwrap().info().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+			),
+			"{track}"
+		);
+	}
+
+	// Rechecked by GET alone; a track new to this refresh is confirmed by a listing.
+	archive.end("late", End::Finish(At { group: 1, frame: 0 })).await;
+	mock.take();
+	sleep(REFRESH + REFRESH / 2).await;
+	let ops = mock.take();
+	let listed = |track: &str| {
+		let dir = archive.dir(track).to_string();
+		ops.iter()
+			.any(|op| matches!(op, crate::mock::Op::List { prefix, offset: None } if *prefix == dir))
+	};
+	assert!(listed("late"));
+	assert!(!listed("early") && !listed("orphan"));
+	for track in ["early", "orphan", "late"] {
+		assert!(ops.contains(&crate::mock::Op::Get(info(track).to_string())), "{track}");
+	}
+
+	// A producer rewrites `.info` before the track's next object.
+	archive.track("orphan", 0, true).await;
+	sleep(2 * REFRESH).await;
+	let mut orphan = subscribe(&broadcast, "orphan").await;
+	assert_eq!(sequence(&mut orphan).await, Some(0));
+}
+
+/// An archive whose every track lost its `.info` holds nothing to serve.
+#[tokio::test(start_paused = true)]
+async fn an_archive_of_expired_tracks_is_refused() {
+	let archive = Archive::new();
+	archive.end("early", End::Finish(At { group: 1, frame: 0 })).await;
+	let broadcast = broadcast::Info::new().produce();
+	let err = Consumer::open(archive.store.clone(), broadcast, Config::default())
+		.await
+		.err();
+	assert!(matches!(err, Some(Error::NotFound(_))), "{err:?}");
+}

@@ -10,7 +10,9 @@
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
 # A local run skips a `memo` module's phase that last passed in this worktree
-# on the same inputs; CHECK_RERUN=1 runs it anyway. GitHub Actions never skips one.
+# on the same inputs, and in the dev shell runs the modules quest.toml declares
+# as its tasks, which skip one that passed on this host on the same inputs;
+# CHECK_RERUN=1 runs them anyway. GitHub Actions never skips one.
 set -euo pipefail
 
 # The environment as the caller passed it, for the memo below. Taken first: the
@@ -35,8 +37,9 @@ esac
 
 # A host toolchain fails deep in a build instead: its gcc keeps the
 # _FORTIFY_SOURCE the dev shell disables, which breaks jemalloc's -Werror
-# configure probes. This flake's dev shell sets IN_MOQ_DEV_SHELL. Windows has no
-# Nix, so it always runs on the host.
+# configure probes. Only this flake's default dev shell sets IN_MOQ_DEV_SHELL,
+# since a narrow one lacks other modules' tools. Windows has no Nix, so it
+# always runs on the host.
 if [[ -z "$query" && -z "${IN_MOQ_DEV_SHELL:-}" && -z "${ALLOW_HOST_TOOLCHAIN:-}" && "$OSTYPE" != msys && "$OSTYPE" != cygwin ]]; then
     echo "error: run inside the Nix dev shell ('nix develop' or direnv) so tools match CI" >&2
     echo "       or set ALLOW_HOST_TOOLCHAIN=1 to use the host toolchain anyway" >&2
@@ -55,14 +58,15 @@ all=
 if [[ "$base" == --all ]]; then
     all=1
 else
-    # sh/rs/select.sh diffs Cargo.toml and Cargo.lock from the same commit.
+    # Resolved once, so sh/rs/select.sh and quest test (see task) diff from the
+    # same commit, a stacked PR's base included.
     CHANGED_BASE=$(sh/changed.sh --merge-base "$base")
     export CHANGED_BASE
     sh/changed.sh "$CHANGED_BASE" >"$changed"
 
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
-    if grep -qE '^(justfile|sh/(dispatch|changed|kvm)\.sh|sh/local\.(sh|ts))$' "$changed"; then
+    if grep -qE '^(justfile|sh/(dispatch|changed)\.sh|sh/local\.(sh|ts))$' "$changed"; then
         echo "$action: root orchestration changed; running everything." >&2
         all=1
     fi
@@ -94,8 +98,8 @@ fi
 #                   in this worktree when no file in the working tree, nor the
 #                   diff, its tools, or the environment, changed since (see
 #                   memo_key). It is for modules that cost minutes even on a
-#                   rerun: Rust's tests, and its builds once mbx evicts an idle
-#                   worktree's target directory.
+#                   rerun: Rust's tests, its builds once mbx evicts an idle
+#                   worktree's target directory, and the tooling tests.
 #   full='...'      A lint that reads one file at a time checks only the
 #                   changed files its pattern matches, unless a path matching
 #                   this pattern changed, such as its config, its runner, or the
@@ -141,10 +145,10 @@ module() {
 # before reading target/debug/libmoq_ffi.so. Cargo runs one build at a time per
 # target directory and leaves a fresh output untouched, so the first of those
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
-# another reads it. py and dart share target/ffi-testing (and lane=ffi_testing)
-# for their testing,openh264 builds, and carla runs its tools outside py's venv.
+# another reads it. py takes target/ffi-testing for its testing,openh264
+# build, and carla runs its tools outside py's venv.
 module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
-    tools='uv' compiles=check lane=ffi_testing
+    tools='uv' compiles=check
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
 # moq-cli builds the Rust interop clients as examples from outside its
 # crate; sh/rs/select.test.py fails when a target's directory is missing.
@@ -152,7 +156,7 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 # which sh/rs/reads.sh lists and select.test.py holds this scope to, come
 # last: the relay's configs, unit, and NixOS module, the scripts the tests
 # run, and the vectors the tests share with JS and the docs.
-module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
+module rs '^(\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
@@ -225,8 +229,12 @@ module flake '(^\.cargo/|^rs/.*\.(toml|txt|ptx|in)$|^Cargo\.(toml|lock)$|^rust-t
 module bench '^bench/' \
     tools='cargo' compiles=check flake=swole
 # The CARLA demo's simulator worker and launchers. Its player is a JS
-# package, so that module covers it.
-module carla '^demo/carla/(sim/|justfile$)' \
+# package, so that module covers it. Both Python demos type-check against the
+# in-tree moq wrapper, so its changes run them too.
+module carla '^(demo/carla/(sim/|justfile$)|py/moq-rs/)' \
+    tools='uv'
+# The self-hosted Voice AI demo worker and launchers.
+module voice '^(demo/voice/|py/moq-rs/)' \
     tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
@@ -277,9 +285,11 @@ module gh '' \
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
 # that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
 # runs in `gh check` instead. A diff runs the tests sh/gh/tooling-tests.py
-# picks for it; Nightly's full gate runs them all whatever changed.
-module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' flake=swole
+# picks for it; Nightly's full gate runs them all whatever changed. Locally,
+# a run of every test is quest.toml's tooling task, and a diff's own picks,
+# which depend on the diff rather than on files a task can name, are a memo.
+module tooling '^(quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -320,7 +330,7 @@ module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\
     tools='uv'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
-module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
+module coverage_tables '^(rs/|js/.*\.ts$|js/(room|watch|publish)/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
     tools='python3 bun uv'
 module toml '\.toml$' \
     tools='taplo' fix full='^(\.taplo\.toml|flake\.lock)$'
@@ -328,12 +338,6 @@ module nix '\.nix$' \
     tools='nixfmt' fix full='^flake\.lock$'
 module justfile '(^|/)justfile$' \
     fix full='^flake\.lock$'
-# dart pins the cdylib generate.sh builds via hooks.user_defines.moq_ffi.library
-# so the Dart build hook never invokes Cargo again. It shares target/ffi-testing
-# (and its lane) with py so both reuse one testing,openh264 dependency build
-# without racing on libmoq_ffi.so.
-module dart '^(\.cargo/config\.toml$|dart/|sh/dart/|rs/moq-ffi/|doc/lib/dart/|doc/lib/samples\.sh$)' \
-    tools='cargo dart uniffi_bindgen_dart' compiles=check lane=ffi_testing fix
 
 # CI and the local check share one selection and one lint/test dispatch.
 verb=$action
@@ -512,12 +516,49 @@ files() {
     done <"$listed.all" >"$listed"
 }
 
+# Whether a module's quest.toml task runs through `quest test`, which skips it
+# while its inputs match a pass this user recorded on this host: in the dev
+# shell, which pins the quest and Nix it needs. GitHub Actions runs each
+# module's own command instead, so the merge queue checks everything it
+# selects, as it does for a memo module, and so does a host toolchain.
+cached() {
+    [[ -n "${IN_MOQ_DEV_SHELL:-}" ]] && ! github
+}
+
+# Run quest.toml's tasks over the same diff, or every unit under --all.
+# CHECK_RERUN=1 runs them whatever passed before.
+task() {
+    local each args=()
+    for each; do args+=(--only "$each"); done
+    [[ -z "${CHECK_RERUN:-}" ]] || args+=(--no-cache)
+    if [[ -n "$all" ]]; then
+        run bash sh/quest.sh test "${args[@]}" --all
+    else
+        run bash sh/quest.sh test "${args[@]}" --base "$CHANGED_BASE"
+    fi
+}
+
 # One phase of one module, run through `run`. The bindings run their tests in
-# their check; rs, js, and py test right after it, in the same lane.
+# their check; rs, js, and py test right after it, in the same lane. Locally,
+# the modules quest.toml declares run as its tasks; a lint that checks only the
+# diff's files (see whole) runs directly, as it costs less than a cache lookup.
 step() {
     local listed=$logs/$2.files
     case "$1:$2" in
-        check:js) run just js check-changed "$js_list" ;;
+        check:biome | check:markdown | check:toml | check:nix | check:justfile | check:shell)
+            if cached && whole "$2"; then
+                task "$2"
+                return
+            fi
+            ;;
+    esac
+    case "$1:$2" in
+        check:js)
+            if cached; then task js-check js-doc; else run just js check-changed "$js_list"; fi
+            ;;
+        check:go | check:c | check:cpp)
+            if cached; then task "$2"; else run just "$2" check; fi
+            ;;
         check:workers) run just js workers ;;
         check:dead_code) run just js dead-code ;;
         check:moq_sh) run just infra moq-sh test ;;
@@ -531,40 +572,18 @@ step() {
             run bash sh/local.sh cargo check --locked --package moq-relay --package moq-bench
             ;;
         check:quest) run bash sh/quest.sh check ;;
-        check:tooling) run just gh test "$tooling_list" ;;
+        check:tooling)
+            # A diff runs the tests sh/gh/tooling-tests.py picks for it directly.
+            if cached && [[ -n "$all" ]]; then task tooling; else run just gh test "$tooling_list"; fi
+            ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
         check:obs_compile) run just obs compile ;;
         check:flake)
-            if [[ -z "${CI_STRICT:-}" && "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]]; then
-                # Repart creates its namespace as a Nix builder, whose policy can
-                # differ from this shell's. A fresh name prevents cached success.
-                read -r nonce </proc/sys/kernel/random/uuid
-                if ! run bash sh/local.sh nix build --impure --file nix/runner/userns-probe.nix \
-                    --argstr nonce "$nonce" --no-link --builders '' --max-jobs 1 --print-build-logs >"$logs/flake.probe" 2>&1; then
-                    mapfile -t result <"$logs/flake.probe"
-                    printf '%s\n' "${result[@]}" >&2
-                    [[ "${result[*]}" == *MOQ_USERNS_UNAVAILABLE* ]] || return 1
-                    echo "$action: skipping flake; the local Nix builder cannot create user namespaces" >&2
-                    return 77
-                fi
-            fi
-            # Without KVM, QEMU falls back to emulation and the VM tests time
-            # out long after. Refuse rather than skip, so a local gate never
-            # reads as passing without them.
-            if [[ "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]] && ! run bash sh/kvm.sh; then
-                echo "$action: flake's NixOS VM tests need KVM, but /dev/kvm is missing; run them on a KVM host, as CI does" >&2
-                return 1
-            fi
-            # 77 marks the probe's skip, so the check's own 77 is a failure.
-            # Full build logs name a failing VM subtest; Nix otherwise keeps
-            # only the last 25 lines, which are QEMU's cleanup.
-            run bash sh/local.sh nix flake check --print-build-logs || {
-                local status=$?
-                [[ -n "${CI_STRICT:-}" ]] || ((status != 77)) || status=1
-                return "$status"
-            }
+            # Full build logs name a failing check; Nix otherwise keeps only
+            # the last 25 lines.
+            run bash sh/local.sh nix flake check --print-build-logs
             ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome)
@@ -583,7 +602,7 @@ step() {
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
-            run python3 sh/coverage-tables.py js/room/verify/README.md
+            run python3 sh/coverage-tables.py js/room/verify/README.md js/watch/verify/README.md js/publish/verify/README.md
             ;;
         check:python)
             files python '*.py' '*.pyi'
@@ -603,8 +622,11 @@ step() {
             [[ ! -s "$listed" ]] || run xargs -0 -n1 just --fmt --check --justfile <"$listed"
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
-        test:js) run just js test-changed "$js_list" ;;
-        test:py) run just py test ;;
+        test:js)
+            if cached; then task js-test; else run just js test-changed "$js_list"; fi
+            ;;
+        # A check's own build already installed the test features.
+        test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;
@@ -802,11 +824,6 @@ run_lane() {
             status=$?
             set -e
             ! github || echo "::endgroup::"
-            if ((status == 77)) && [[ "$module" == flake && -z "${CI_STRICT:-}" ]]; then
-                record skipped
-                current=
-                break
-            fi
             if ((status)); then
                 [[ -z "$memo_dir" || ! -v "memo[$module]" ]] || rm -f "$memo_dir/$phase-$module"
                 record failed

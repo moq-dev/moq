@@ -591,7 +591,7 @@ New children (outside m0, by the questline's routing):
 - Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
 - the supplemental benchmarks' split ([moq-dev/moq#11048](https://github.com/moq-dev/moq/pull/11048)): timed out two minutes short, a repeat of 11-25.
 - [lite-07 stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
-- [kuic on a reused address](/quest/m3/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
+- [kuic on a reused address](/quest/0.22.0/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
 
 Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
@@ -635,7 +635,11 @@ unowned. Decided (maintainer): ✅ one child per regression in this epic (reject
 four crates; Drop).
 
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
-  `moq-e2ee` protection (accepted 2026-12-10 with no owner; the crate and bench leave in [delete-e2ee](/quest/0.23/delete-e2ee.md)), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by maintainer as noise).
+  `moq-e2ee` protection (accepted 2026-12-10 with no owner as the per-group and per-datagram-run key derivation
+  `moq-e2ee-01` requires ([moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184)) plus a more realistic
+  datagram bench, measured in [moq-dev/moq#11058](https://github.com/moq-dev/moq/pull/11058); the crate and bench leave
+  in [delete-e2ee](/quest/0.23/delete-e2ee.md)), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by
+  maintainer as noise).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)
@@ -708,7 +712,7 @@ New children:
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
-- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
+- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): moq-auth's key lookup, +14.5% (fixed by [moq-dev/moq#11054](https://github.com/moq-dev/moq/pull/11054)).
 - `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
   `mux-cmaf-import` (accepted and quest deleted 2026-12-07 by maintainer as unconfirmed noise), +13.6% with one flat round.
 Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
@@ -722,3 +726,48 @@ Owned elsewhere: Interop's lite-07 stream-credit cells, both nights:
 Dropped as one-night infrastructure failures (re-check if one repeats): `quic-interop / kuic and ngtcp2`, whose
 hosted runner received a shutdown signal 50 minutes into a 120-minute job after every cell it reached passed. 12-04's
 `platform / macOS` DNS failure did not repeat.
+
+Triaged 2026-12-06 (agent, scheduled /quest-plan run unattended; recommendations for review), from Nightly
+[47670396955](https://github.com/moq-dev/moq/actions/runs/47670396955) (`20ac31bc18`), scheduled TS
+[47674897164](https://github.com/moq-dev/moq/actions/runs/47674897164) and Interop
+[47675535883](https://github.com/moq-dev/moq/actions/runs/47675535883) (`2dd4f87fa0`). Instructions, Smoke, and
+Video passed on 12-06. Passed since 12-05: `Nightly (Rust benchmark tests)`, `Nightly (Rust shared bench targets)`,
+`Nightly (OBS)`, `Nightly (OBS TSan)`, `Fuzz (session_lite)`, and every quic-interop leg.
+Decided 2026-12-08 (maintainer, [moq-dev/moq#10815](https://github.com/moq-dev/moq/pull/10815#issuecomment-7523483633)):
+✅ land both new quests below as written (rejected: dropping the relay join quest; also filing the TS timeout). The
+decision named m3; the agent placed them in `0.22.0` on 12-11 because
+[moq-dev/moq#11268](https://github.com/moq-dev/moq/pull/11268) has since parked legacy m3 and puts new quests in the
+versioned milestones, where `0.22.0` holds regressions and velocity work.
+
+Fixed in [moq-dev/moq#10808](https://github.com/moq-dev/moq/pull/10808):
+- `Nightly (Python audit)`: 30 advisories against `filelock` 4.2.4, pulled in by `pip-audit`'s
+  `cachecontrol[filecache]`. The lockfile takes 4.3.3.
+- `Nightly (Rust bench targets)`: `group_flights` panicked with `Stream(Cancel)` because its fixture dropped the
+  `track::Producer`, which since [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616) stops the track.
+
+New quests:
+- `Nightly (Relay session benchmarks)`: [a lite-06 viewer's join through eight relays](/quest/0.22.0/relay-join-lite06.md),
+  +13.2%; suspect the lite-05/06 fill fixes [moq-dev/moq#10791](https://github.com/moq-dev/moq/pull/10791) and
+  [moq-dev/moq#10770](https://github.com/moq-dev/moq/pull/10770).
+- `Nightly (Rust supplemental benchmarks)`: [moq-hls's included master playlist](/quest/0.22.0/hls-include-master.md),
+  all 9 `hls/include/master` cells +68.7% to +82.4%; suspect [moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737).
+  That job's `parameter_sets` comparison was unavailable because its 12-05 base still carried the PPS panic that
+  [moq-dev/moq#10625](https://github.com/moq-dev/moq/pull/10625) fixed; the next base has the fix.
+
+Owned elsewhere:
+- `Gate`'s `check py` and Interop's Python cells (`wheel build failed` on the same `not writeable` rmeta): the
+  gate-py-readonly quest in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626), still open.
+- Interop's `relay_fill_javascript` lite-07 `evicted by the copy`: the relay-fill-js-evict quest in
+  [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
+- Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).
+- `Nightly (Mesh replay (4 relays))` and `Tests (rs render-sw)`: the cache probe failed on B2's `503 SlowDown`
+  before any test ran: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
+
+Fixed on `main` since: `Tests (test drill-sensitivity)`'s fills-never-asked and subscriber-leaks-broadcasts, by
+[moq-dev/moq#11055](https://github.com/moq-dev/moq/pull/11055) and [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057).
+
+Dropped as a one-night failure (re-check if it repeats): TS was cancelled at its 60-minute job limit while
+`just rs ts-recovery` ran. Its first build step (`ts-controls`) took 10.5 minutes, against 51 seconds on 12-05,
+because the remote cache had no prior build: [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805) set the
+shared 0.22.0 version on every crate. The test steps took their usual time, and a warm run takes 50 to 53 of its
+60 minutes.

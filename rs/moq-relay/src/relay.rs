@@ -306,7 +306,7 @@ impl Relay {
 		};
 		// A stream-only relay has no port to advertise; `Config::resolve` refused LAN
 		// discovery for it.
-		let generated = !config.listen.tls.generate.is_empty() || config.listen.tls.identity.is_some();
+		let generated = config.pins_lan_fingerprint();
 		let advertise = addr.map(|addr| {
 			let advertise = crate::cluster::LanAdvertise::new(addr.port());
 			match certificates.fingerprints().into_iter().next() {
