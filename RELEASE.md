@@ -54,7 +54,7 @@ workspace's and those of tracked projects outside it, without resolving
 unrelated dependencies. It also advances Python and Kotlin
 bindings requirements to the cut's minor while allowing independent patches.
 Rust requirements are updated by
-`release-plz set-version`; disposable changelogs keep published history intact.
+`release-plz set-version` with changelog updates off, so published history stays intact.
 The recipe records the shared minor, named exemptions, and groups in `version.json`,
 which also holds the cycle's `phase` (see [Releases](#releases)); the check
 accepts `null`, `additive`, or `breaking`, and `null` disables the phase's
