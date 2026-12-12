@@ -11442,6 +11442,12 @@ async fn video_subscribe_configuration_boundary() {
 
 #[tokio::test]
 async fn datagram_demand_is_independent_and_aggregates_priority() {
+	// The track captures the FFI runtime's clock at creation. Host scheduling
+	// must not expire the datagrams while we check priority and stream demand.
+	assert!(
+		crate::ffi::start_test_clock(),
+		"the runtime already started: run under nextest"
+	);
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let stream = broadcast.publish_track("events".into(), None).unwrap();
 	let demand = stream.demand().unwrap();
