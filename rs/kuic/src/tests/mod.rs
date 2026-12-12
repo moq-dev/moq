@@ -7599,6 +7599,8 @@ fn congestion_callbacks_resolve_each_packet_once() {
 fn recorded_pair(factory: PacketRecorderFactory) -> (Pair, ConnectionHandle, PacketLog) {
 	let factory = Arc::new(factory);
 	let transport = transport::Config {
+		// The callback ordering tests need several distinct ACKs from a single flight.
+		ack_frequency: Some(Default::default()),
 		congestion: factory.clone(),
 		..transport::Config::default()
 	};
