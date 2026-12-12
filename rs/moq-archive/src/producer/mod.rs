@@ -99,9 +99,9 @@ pub struct Config {
 	/// created create-only: neither `.info` nor an object ever changes for its key, so it replaces
 	/// nothing. The producer keeps each track's newest object bytes in memory for this.
 	pub info_refresh: Option<Duration>,
-	/// Where each named track starts when this prefix holds none of it: the group key its
-	/// recording begins at, skipping every earlier group, as when another archive already holds
-	/// the stream before it. A track this prefix already holds resumes where it stored instead,
+	/// Where each named track starts until this prefix stores a position for it: the group key
+	/// its recording begins at, skipping every earlier group, as when another archive already
+	/// holds the stream before it. A track this prefix stored media for resumes there instead,
 	/// and an unnamed one records every group it can reach.
 	pub starts: HashMap<String, u64>,
 	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
