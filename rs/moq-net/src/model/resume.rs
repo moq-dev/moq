@@ -628,11 +628,18 @@ impl Consumer {
 					route.phase.terminal(),
 				)
 			};
-			if let Some(copy) = copy {
-				return copy.poll_group(key, waiter);
-			}
-			if terminal {
-				return Poll::Ready(Ok(None));
+			match copy {
+				Some(copy) => {
+					if let Poll::Ready(group) = copy.poll_group(key, waiter) {
+						return Poll::Ready(group);
+					}
+					// A copy the front can still replace may never hold the group; its successor may.
+					if terminal {
+						return Poll::Pending;
+					}
+				}
+				None if terminal => return Poll::Ready(Ok(None)),
+				None => {}
 			}
 			ready!(self.poll_changed(generation, waiter));
 		}

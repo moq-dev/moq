@@ -27417,3 +27417,35 @@ fn routed_track_consumer_and_late_route_attach() {
 	);
 	drop(producer);
 }
+
+#[test]
+fn routed_group_read_follows_a_replaced_copy() {
+	let woken = Arc::new(AtomicBool::new(false));
+	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let broadcast = Arc::new(broadcast::Info::default());
+	let request = Request::new(broadcast.clone(), "video");
+	let consumer = request.consume();
+	let routes = super::super::resume::Producer::new();
+	let _producer = request.routes(routes.consume()).accept(Info::default());
+
+	// The first copy lacks group 0, so the read waits on it.
+	let first = Producer::new(broadcast.clone(), "video", Info::timed());
+	routes.serve(first.consume());
+	assert!(consumer.poll_group(0, &waiter).is_pending());
+
+	// The front replaces it with one holding group 0: the read wakes and resolves there.
+	let second = Producer::new(broadcast, "video", Info::timed());
+	let mut group = second.create_empty(group::Info { start: 0 }).unwrap();
+	group.write_frame(Frame::new(Timestamp::ZERO, &b"ok"[..])).unwrap();
+	group.finish().unwrap();
+	routes.serve(second.consume());
+	assert!(woken.load(Ordering::SeqCst), "replacing the copy wakes the read");
+	match consumer.poll_group(0, &kio::Waiter::noop()) {
+		Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, 0),
+		other => panic!(
+			"expected group 0 through the replacement copy, got {:?}",
+			other.map(|res| res.map(|g| g.map(|g| g.start)))
+		),
+	}
+	drop(first);
+}
