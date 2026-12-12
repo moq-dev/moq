@@ -2988,8 +2988,8 @@ impl Producer {
 	/// Dropping the last clone of the route retracts it, as does closing its broadcast.
 	///
 	/// Fails with `Error::Stream(StreamError::Unauthorized)` if `path` is outside the prefixes this
-	/// producer may publish under (after [`scope`](Self::scope)) or beneath a
-	/// [`mount`](Self::mount),
+	/// producer may publish under (after [`scope`](Self::scope)), not one of its exact paths
+	/// (after [`scope_exact`](Self::scope_exact)), or beneath a [`mount`](Self::mount),
 	/// [`Error::BoundsExceeded`] if the full rooted path exceeds
 	/// [`Path::MAX_PARTS`] or [`Path::MAX_BYTES`], [`path::Error::Wildcard`] if it holds a `*`,
 	/// [`path::Error::Navigation`] for a literal `.` or `..`, or [`Error::Closed`] once the origin's
@@ -3033,7 +3033,9 @@ impl Producer {
 			prefixes: vec![(full.clone(), 0)],
 			excluded: self.scope.excluded.clone(),
 			hidden: self.scope.hidden.clone(),
-			exact: self.scope.exact.clone(),
+			// A broadcast serves only its own path, which the check above found among the exact
+			// paths, so no exact limit is left for it.
+			exact: Exact(None),
 			local: true,
 			link: self.link,
 			priority: Priority::default(),
@@ -3488,7 +3490,9 @@ impl Producer {
 		&self.root
 	}
 
-	/// The prefixes this producer may publish under, relative to its root.
+	/// The prefixes this producer may publish under, relative to its root. With exact paths
+	/// (see [`scope_exact`](Self::scope_exact)), these are the prefixes naming them, and only the
+	/// paths themselves are reachable.
 	pub fn allowed(&self) -> Prefixes {
 		self.scope.relative(&self.root)
 	}
@@ -9965,7 +9969,9 @@ impl Consumer {
 		&self.root
 	}
 
-	/// The prefixes this consumer may reach, relative to its root.
+	/// The prefixes this consumer may reach, relative to its root. With exact paths (see
+	/// [`scope_exact`](Self::scope_exact)), these are the prefixes naming them, and only the paths
+	/// themselves are reachable.
 	pub fn allowed(&self) -> Prefixes {
 		self.scope.relative(&self.root)
 	}
