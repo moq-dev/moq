@@ -2,7 +2,7 @@
 //! Each case retains real frame owners; cleanup includes their weak-record removals,
 //! without reporting deferred log retirement as completed physical storage cleanup.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench canonical`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench canonical`.
 
 use std::fmt;
 

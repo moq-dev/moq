@@ -113,7 +113,7 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
    nix run --inputs-from . swole -- sim "$(git merge-base HEAD origin/main)" -- \
      --locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions" \
-     -p kuic --features kuic/fuzz \
+     -p kuic --features kuic/_fuzz \
      --bench endpoint --bench receive --bench sent_packets --bench streams
    ```
 
@@ -127,14 +127,14 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
 2. **Code size.** Build the benches natively, each side from its own
    worktree into its own target directory and with step 1's `MBX_DISABLE=1`
    and `CARGO_INCREMENTAL=0`, since two trees sharing one can link each
-   other's library (`cargo bench --locked -p kuic --features fuzz --no-run
+   other's library (`cargo bench --locked -p kuic --features _fuzz --no-run
    --target-dir "${CARGO_TARGET_DIR:-target}/kuic-perf-<base|head>"`).
    Compare `.text` of each kuic bench binary (`size`), and of the send and
    receive paths' largest functions (`cargo bloat`), both sides.
 3. **Hardware**, when step 1 or 2 moved. Name four rows in a file (the
    large `receive_lease` read, `send_write_counted`'s 16 KiB send,
    `send_write_size/streams_1/bytes_64`, `endpoint_handshake`) and run
-   `just bench <merge-base> --benchmarks <file> -- -p kuic --features fuzz
+   `just bench <merge-base> --benchmarks <file> -- -p kuic --features _fuzz
    --bench receive --bench streams --bench endpoint`. It builds both sides,
    times them in pairs on one leased core with an interval on the change,
    and counts each side's calls with every counter the host allows, in

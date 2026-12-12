@@ -6,7 +6,7 @@
 //! Each viewer excludes its own hop the way a session serves its peer. That view
 //! is crate-private, so this reaches it through the `fuzz` module.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench viewers`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench viewers`.
 
 use std::fmt;
 

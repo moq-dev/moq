@@ -33,9 +33,9 @@ receive streams through leases, which also rewrote the benches' `drain` helper),
 own bench harness, so a change to the harness alone (as in #10378) can move a
 cell without the library slowing down. Separate the two before fixing anything.
 
-Bisect with paired runs (the `receive` and `streams` benches require kuic's `fuzz` feature)
+Bisect with paired runs (the `receive` and `streams` benches require kuic's `_fuzz` feature)
 ([Paired comparison](/bench/README.md#paired-comparison)), for example
-`BENCH_BASE=<commit> just gh criterion -p kuic --features kuic/fuzz --bench receive -- receive_lease/read/streams_256`. A commit before [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) has Criterion benches, which swole cannot time, so pair those with that commit's own `just gh criterion` recipe; after it, use `just bench <commit> -- -p kuic --features fuzz --bench receive`.
+`BENCH_BASE=<commit> just gh criterion -p kuic --features kuic/fuzz --bench receive -- receive_lease/read/streams_256`. A commit before [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) has Criterion benches, which swole cannot time, so pair those with that commit's own `just gh criterion` recipe; after it, use `just bench <commit> -- -p kuic --features _fuzz --bench receive`.
 Then either fix the slowdown, or accept it if the culprit traded the time for
 something it needs, recording the culprit, the before/after numbers, and the
 reason in the PR. Confirm the fix with a paired run against the culprit's parent.

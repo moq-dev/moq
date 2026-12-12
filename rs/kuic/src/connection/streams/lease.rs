@@ -352,7 +352,7 @@ impl Stream<'_> {
 	}
 
 	/// [`Self::poll_lease()`] without waiting, for tests and the fuzz target.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn try_lease(&mut self, want: usize) -> Poll<Result<Lease, Error>> {
 		self.poll_lease(&kio::Waiter::noop(), want)
 	}
@@ -851,7 +851,7 @@ impl StreamsState {
 
 	/// Assert that the lease books balance: [`Self::held`] and [`Self::evicted_held`] sum the
 	/// leases, and every leased stream holding credit is ranked.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn check_leases(&self) {
 		let (mut held, mut evicted_held, mut ranked) = (0, 0, 0);
 		for (&id, slot) in &self.recv {

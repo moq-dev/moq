@@ -5,7 +5,7 @@
 //! a track's own event shows a slope over the tracks; the alternates set how many routes each
 //! sync ranks.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench standby`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench standby`.
 
 use std::fmt;
 

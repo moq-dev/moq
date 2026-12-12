@@ -50,7 +50,7 @@ moq-archive = { path = "../moq-archive" }
 moq-hls = { path = ".", default-features = false, features = ["async"] }
 moq-json = { path = "../moq-json" }
 # Evicts a finished group in a test, as the cache pool's expiry does.
-moq-net = { path = "../moq-net", features = ["fuzz"] }
+moq-net = { path = "../moq-net", features = ["_fuzz"] }
 moq-tokio = { path = "../moq-tokio" }
 mp4-atom = { workspace = true }
 object_store = { workspace = true }

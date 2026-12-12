@@ -3,7 +3,7 @@
 ## Goal
 
 The remaining multi-token gap in `request_tokens`
-(`just bench -- -p moq-net --features fuzz --bench auth`) is profiled,
+(`just bench -- -p moq-net --features _fuzz --bench auth`) is profiled,
 and its cause either fixed or recorded in this quest's PR with numbers.
 
 ## Plan

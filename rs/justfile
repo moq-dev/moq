@@ -208,7 +208,7 @@ no-async:
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
 net-fuzz:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features fuzz --lib
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features _fuzz --lib
 
 # Lint media tests without the device features the gate's test build enables.
 media-defaults:
@@ -548,7 +548,7 @@ tsan:
 # kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
 # finishing in minutes is narrowed, never given a longer timeout.
 kani:
-    cargo kani -p moq-net --features fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+    cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
 
 # Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
 sweep:

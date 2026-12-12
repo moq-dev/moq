@@ -22,7 +22,7 @@ default = []
 async = ["kio/async", "moq-net/async"]
 # Exposes the media parsers' fuzz target bodies and seeds to the `fuzz/` harness through the
 # `fuzz` module. Off by default.
-fuzz = []
+_fuzz = []
 
 [dependencies]
 base64 = { workspace = true }
@@ -63,7 +63,7 @@ moq-json = { path = "../moq-json", features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
 moq-mux = { path = ".", features = ["async"] }
 # Mints an identity for a test, as a session of an older wire does.
-moq-net = { path = "../moq-net", features = ["fuzz"] }
+moq-net = { path = "../moq-net", features = ["_fuzz"] }
 proptest = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
@@ -80,12 +80,12 @@ block2 = { workspace = true }
 objc2-av-foundation = { workspace = true, features = ["objc2-core-media"] }
 objc2-foundation = { workspace = true }
 
-# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "catalog"

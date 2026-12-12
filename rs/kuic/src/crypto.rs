@@ -2,7 +2,7 @@
 //!
 //! The handshake runs on rustls, with the provider its config was built on. The traits here are
 //! crate-private:
-//! rustls is their one real implementation, and the plaintext one behind the `fuzz` feature
+//! rustls is their one real implementation, and the plaintext one behind the `_fuzz` feature
 //! serves the fuzz target and the benchmarks.
 
 use std::{str, sync::Arc};

@@ -77,7 +77,7 @@
 //! Everything else runs on one current-thread runtime, so the only work measured is
 //! protocol and relay work, never scheduling across threads.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench session`, which runs each case
+//! Run with `cargo bench -p moq-net --features _fuzz --bench session`, which runs each case
 //! once, or time them with swole.
 
 #![allow(

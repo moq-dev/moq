@@ -32,7 +32,7 @@ use super::Version;
 #[cfg(test)]
 mod accounting_model;
 pub(super) mod routed;
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use routed::RequestBench;
 
 pub(super) struct PublisherConfig {
@@ -4273,13 +4273,13 @@ impl Answer {
 	}
 
 	/// The resolved start, if any.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	fn resolved(&self) -> Option<u64> {
 		self.from()
 	}
 
 	/// The groups held back for the start.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	fn skipped(&self) -> Option<&RangeMap<u64, Hole>> {
 		match self {
 			Self::Single(Single::Waiting { skipped, .. })
@@ -6438,7 +6438,7 @@ impl TrackRun {
 /// A bounded lite-07 subscription's run loop still waiting on SUBSCRIBE_START, for the
 /// `publisher` bench: a wake that finds nothing new ends in the coverage check, and a drop
 /// gives up one more of its ranges.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub struct CoverageBench {
 	run: TrackRun,
 	writer: Writer<crate::transport::boxed::SendStream, Version>,
@@ -6448,7 +6448,7 @@ pub struct CoverageBench {
 	_peer: crate::transport::memory::Session,
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl CoverageBench {
 	/// Subscribe to `ranges` one-group ranges, then give up the first `skipped` of them, one
 	/// wake each. A range is left open, so the start never resolves and nothing is covered.
@@ -6589,7 +6589,7 @@ impl CoverageBench {
 /// A lite-07 subscription's run loop taking a stream of SUBSCRIBE_UPDATEs, for the
 /// `publisher` bench: each edit retires the oldest ranges and adds as many new ones, so the
 /// live set keeps its size and an update's cost shows up as a slope over it.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub struct UpdateBench {
 	run: TrackRun,
 	live: lite::LiveRanges,
@@ -6602,7 +6602,7 @@ pub struct UpdateBench {
 	_peer: crate::transport::memory::Session,
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl UpdateBench {
 	/// Subscribe to `ranges` one-group time ranges on a track whose groups start at their keys,
 	/// so every range resolves without a group held and nothing is served.

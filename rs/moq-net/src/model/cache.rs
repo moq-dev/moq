@@ -1134,7 +1134,7 @@ impl Edges {
 	}
 
 	/// Bytes the session's live edges bill now.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(super) fn used(&self) -> u64 {
 		self.budget
 			.as_ref()

@@ -33,7 +33,7 @@ client = [
 # Run the lease driver on kio's deterministic simulator when one is active.
 test-support = ["client", "kio/sim"]
 # Exposes the `fuzz/` harness's target bodies and seeds through the `fuzz` module.
-fuzz = []
+_fuzz = []
 # The reference auth server behind `moq auth serve`: the policy a relay held, on axum.
 serve = ["async", "dep:axum", "dep:tokio", "dep:tracing", "tokio/net"]
 
@@ -73,12 +73,12 @@ tracing-test = { workspace = true }
 wiremock = "0.6"
 workspace-hack = { path = "../workspace-hack" }
 
-# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # build skips it.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "verify"

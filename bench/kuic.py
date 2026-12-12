@@ -420,7 +420,7 @@ def build(tree, side, env):
         "-p",
         PACKAGE,
         "--features",
-        f"{PACKAGE}/fuzz",
+        f"{PACKAGE}/_fuzz",
         "--no-run",
         "--message-format=json-render-diagnostics",
         "--target-dir",
@@ -703,7 +703,7 @@ def timing(sides, env, scratch):
     targets = sorted({target(name) for name in TIMING_ROWS})
     command = ["nix", "run", "--inputs-from", ROOT, "swole", "--", "bench", sides.counted]
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
-    command += ["--features", f"{PACKAGE}/fuzz", *(arg for name in targets for arg in ("--bench", name))]
+    command += ["--features", f"{PACKAGE}/_fuzz", *(arg for name in targets for arg in ("--bench", name))]
     # swole leases its own core and times both sides in pairs; the head is this checkout.
     run(command, stdout=sys.stderr, env=env)
     return timed(json.loads(report.read_text()))

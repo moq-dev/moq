@@ -266,7 +266,7 @@ pub(crate) struct Multipath {
 	/// The address the handshake reached, which a server's `disable_active_migration` keeps new
 	/// paths from
 	#[cfg_attr(
-		not(any(test, feature = "fuzz")),
+		not(any(test, feature = "_fuzz")),
 		allow(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	handshake_remote: SocketAddr,
@@ -325,7 +325,7 @@ impl Multipath {
 /// What only a test, the simulator, or the fuzz target asks a connection until the public path
 /// API lands (`quest/m3/quic-multipath/failover-and-api.md`)
 #[cfg_attr(
-	not(any(test, feature = "fuzz")),
+	not(any(test, feature = "_fuzz")),
 	allow(dead_code, reason = "crate-private until the public path API lands")
 )]
 impl Conn<Many> {
@@ -1435,7 +1435,7 @@ impl Conn<Many> {
 	}
 
 	/// [`Self::path_limit`], for the tests and benches
-	#[cfg(any(test, all(feature = "fuzz", feature = "_multipath")))]
+	#[cfg(any(test, all(feature = "_fuzz", feature = "_multipath")))]
 	pub(crate) fn max_paths(&self) -> Option<NonZeroU8> {
 		self.path_limit()
 	}
@@ -1444,7 +1444,7 @@ impl Conn<Many> {
 /// What both routes answer for path events
 impl<R: Route> Conn<R> {
 	/// Where path 0 stands, which is all a one-path connection has
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn first_path_state(&self) -> State {
 		let p = &self.paths[R::ZERO];
 		match p.data.validated && p.data.challenge.is_none() {
@@ -1456,7 +1456,7 @@ impl<R: Route> Conn<R> {
 	/// Wait for a path event: on the one-path route only the connection's loss, which ends its one
 	/// path
 	#[cfg_attr(
-		not(any(test, feature = "fuzz")),
+		not(any(test, feature = "_fuzz")),
 		allow(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	pub(crate) fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<path::Event, Error>> {
@@ -1634,13 +1634,13 @@ impl Conn<One> {
 	}
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 use super::route::Paths;
 #[cfg(test)]
 use super::spaces::NumberSpaces;
 
 /// What the multipath tests and the fuzz target read and forge
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl<R: Route> Conn<R> {
 	/// Whether path `id` holds a connection ID of the peer's
 	pub(crate) fn has_remote_cid(&self, id: PathId) -> bool {

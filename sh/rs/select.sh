@@ -254,7 +254,7 @@ required_features() {
 # or nothing when no selected crate defines a bench or example. Naming targets
 # explicitly avoids `--benches`'s implicit `lib --test` compile on every crate.
 # Features are bare names, which Cargo enables on each selected package that has
-# them, since a qualified `moq-uring/fuzz` is refused under `--package` on macOS.
+# them, since a qualified `moq-uring/_fuzz` is refused under `--package` on macOS.
 lint_target_args() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want

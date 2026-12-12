@@ -1320,7 +1320,7 @@ impl Registry {
 	/// Add `n` publisher-side payload bytes on `(path, tier)`. The `fuzz`
 	/// module exposes this to the stats producer bench. A report drops the entry
 	/// unless a guard still holds it.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	#[cfg(feature = "async")]
 	pub(crate) fn bump_publisher_bytes(&self, path: impl Into<Path>, tier: &Tier, n: u64) {
 		let Some(entry) = self.entry(path, &Path::empty()) else {
@@ -1330,7 +1330,7 @@ impl Registry {
 	}
 
 	/// Resolve the pre-label payload meter used as the stats write benchmark's baseline.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	#[cfg(feature = "async")]
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {

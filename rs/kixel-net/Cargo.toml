@@ -22,7 +22,7 @@ default = []
 async = ["kio/async", "kio/runtime"]
 
 # Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
-fuzz = ["async", "kio/sim"]
+_fuzz = ["async", "kio/sim"]
 
 # Test-only constants and helpers for downstream crates' dev-dependencies. Off by default.
 test-support = []

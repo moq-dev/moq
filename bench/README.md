@@ -31,8 +31,8 @@ and `lock.py` refuses a link in the lock file's place.
 process, alone or paired with a base commit's build:
 
 ```bash
-nix develop --command nix run --inputs-from . swole -- bench -- -p moq-net --features fuzz --bench varint
-nix develop --command nix run --inputs-from . swole -- bench origin/main -- -p moq-net --features fuzz --bench varint
+nix develop --command nix run --inputs-from . swole -- bench -- -p moq-net --features _fuzz --bench varint
+nix develop --command nix run --inputs-from . swole -- bench origin/main -- -p moq-net --features _fuzz --bench varint
 ```
 
 `just bench` runs the same command under the benchmark lock, passing its
@@ -63,7 +63,7 @@ Measure small-group session cost over independent publisher and viewer counts,
 for SUBSCRIBE and FETCH:
 
 ```bash
-nix develop --command just bench -- -p moq-net --features fuzz --bench session
+nix develop --command just bench -- -p moq-net --features _fuzz --bench session
 ```
 
 Run the same session scenarios through relay admission, auth, cluster routing,
@@ -94,7 +94,7 @@ Measure datagram delivery the same way, over publishers and viewers, payload
 size, and cadence (datagrams per track between reads):
 
 ```bash
-nix develop --command just bench -- -p moq-net --features fuzz --bench session
+nix develop --command just bench -- -p moq-net --features _fuzz --bench session
 ```
 
 Throughput counts delivered datagrams. Every one must arrive with its sequence
@@ -838,8 +838,8 @@ uses one fixture against every checkout's allocator, sweeping connections,
 reservations, priority tiers, idle reservations and observers. It times an estimate
 change, a demand change and a ceiling change until the allocator republishes, and a
 peek of every reservation, checking every grant against a reference division. Its
-Rust counterpart is `just bench -- -p moq-net --features fuzz --bench bandwidth`, and
-`BANDWIDTH_COUNTS=<iterations> cargo bench -p moq-net --features fuzz --bench bandwidth`
+Rust counterpart is `just bench -- -p moq-net --features _fuzz --bench bandwidth`, and
+`BANDWIDTH_COUNTS=<iterations> cargo bench -p moq-net --features _fuzz --bench bandwidth`
 prints allocations and wakes per operation instead of timing.
 The drift sweep includes untimed controls and timed groups whose timestamps
 never decrease, independently varying publisher and reader counts and retained history.

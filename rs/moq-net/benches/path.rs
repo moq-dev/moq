@@ -5,7 +5,7 @@
 //! than as noise. Paths span the inline limit: short (10 bytes), medium (22, the most that
 //! fits inline), and long (47).
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench path`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench path`.
 
 use std::fmt;
 

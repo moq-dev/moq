@@ -37,7 +37,7 @@
 //! `group_compressed_updates` republishes single-frame compressed groups, swept over
 //! tracks and overlapping groups, to expose encoder allocation on the update path.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench group`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench group`.
 
 use std::{
 	fmt,

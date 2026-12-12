@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: the `sock_cmsg` fuzz target body for the
+//! Test support, enabled by the `_fuzz` feature: the `sock_cmsg` fuzz target body for the
 //! receive control-message walk, its seeds, and the control-buffer builder that moq-uring's
 //! `uring_cmsg` target shares.
 //!

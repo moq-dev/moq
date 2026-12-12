@@ -17,7 +17,7 @@ Implementation guidance:
 - Extract pure state transitions for `moq-ffi`'s facade consumer/producer lifecycle (creation, active reads, cancel, drop, and shutdown) and verify with `kla` and `kla::live` in `cargo nextest`:
   - `CancelReleasesDemand`: cancelling or dropping any facade consumer or subscription handle in any reachable state releases upstream `moq-net` demand without leaking active registrations.
   - Include a negative-control mutant reproducing [moq-dev/moq#11042](https://github.com/moq-dev/moq/pull/11042) (cancelled consumer keeping demand alive) proving the model catches it.
-- Add bounded `#[cfg(kani)]` harnesses in `moq-ffi` covering its own boundary conversions (durations, slices, length/error bounds), and extend `rs/justfile`'s `kani` recipe (currently `cargo kani -p moq-net --features fuzz`) to also run `-p moq-ffi` so Nightly checks them.
+- Add bounded `#[cfg(kani)]` harnesses in `moq-ffi` covering its own boundary conversions (durations, slices, length/error bounds), and extend `rs/justfile`'s `kani` recipe (currently `cargo kani -p moq-net --features _fuzz`) to also run `-p moq-ffi` so Nightly checks them.
 - Generated C callback-once delivery (`bool cancelled`, `user_data` cleanup) and generated handle-table ABA safety belong to `rust2-ffi`'s exporter and runtime, tracked upstream in [kixel-ai/rust2#1540](https://github.com/kixel-ai/rust2/issues/1540).
 - Keep the `kla` tests fast enough for `just ci` and the Kani harnesses within Nightly's `kani` budget.
 

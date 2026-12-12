@@ -26,7 +26,7 @@ use fills::{FillAsk, RangeFills, Recovery, Refusal};
 mod fit;
 pub(super) mod route_stream;
 mod routed;
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use routed::{ClaimBench, ClaimShape};
 
 pub(super) struct SubscriberConfig {

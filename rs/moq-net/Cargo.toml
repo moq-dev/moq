@@ -26,7 +26,7 @@ async = ["dep:futures", "kio/async", "kio/runtime", "kixel-net/async"]
 # session views of an origin to the viewers bench, the lite publisher's run loop to the
 # publisher bench, and a lite-07 publisher's frame bounds to the ranges bench, through the
 # `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
-fuzz = ["async", "kio/sim", "kixel-net/fuzz"]
+_fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
 
 # `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
 # private to moq-relay's own links. Off by default and left out of docs.rs.
@@ -76,95 +76,95 @@ swole = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }
 
-# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Lands peer claims through the `fuzz` module, as a session does.
 [[bench]]
 name = "origin"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the crate-private session view of an origin through the `fuzz` module.
 [[bench]]
 name = "viewers"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private announce codec through the `fuzz` module.
 [[bench]]
 name = "announce"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches a lite-07 session's route layer through the `fuzz` module.
 [[bench]]
 name = "claims"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the crate-private session snapshot through the `fuzz` module.
 [[bench]]
 name = "synced"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the crate-private session interests through the `fuzz` module.
 [[bench]]
 name = "interests"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the crate-private route layer through the `fuzz` module.
 [[bench]]
 name = "routes"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private message codecs through the `fuzz` module.
 [[bench]]
 name = "codec"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Isolates the full fuzz round trip from the message-codec executable.
 [[bench]]
 name = "parameters"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private lite codec through the `fuzz` module.
 [[bench]]
 name = "varint"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private frame ingest through the `fuzz` module.
 [[bench]]
 name = "frame"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches a lite-07 publisher's frame bounds through the `fuzz` module.
 [[bench]]
 name = "ranges"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Receives frames through the private session reader via the `fuzz` module.
 [[bench]]
 name = "backing"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "group"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "track"
@@ -182,13 +182,13 @@ harness = false
 [[bench]]
 name = "tail"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Drives the lite publisher's run loop through the `fuzz` module.
 [[bench]]
 name = "publisher"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "priority"
@@ -204,12 +204,12 @@ required-features = ["async"]
 [[bench]]
 name = "stats"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "session"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "refresh"
@@ -219,13 +219,13 @@ harness = false
 [[bench]]
 name = "bandwidth"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Uses the `fuzz` module to observe source selection without public API.
 [[bench]]
 name = "retirement"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "auth"
@@ -244,23 +244,23 @@ harness = false
 [[bench]]
 name = "path"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Uses private weak-index ownership rather than timing deferred log retirement.
 [[bench]]
 name = "canonical"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "edges"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "standby"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Not the workspace's lints: Verus sets the `verus_*` cfgs below when it proves the timestamp
 # arithmetic (see verify-verus/), and `cargo kani` sets `kani` for the proofs. The clippy lints repeat the workspace's.

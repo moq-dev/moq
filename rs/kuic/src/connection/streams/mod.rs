@@ -29,7 +29,7 @@ pub struct Streams<'a> {
 
 impl<'a> Streams<'a> {
 	/// Drive a bare `StreamsState` without a connection, for the `streams` fuzz target
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn new(state: &'a mut StreamsState, closed: bool) -> Self {
 		Self { state, closed }
 	}
@@ -128,7 +128,7 @@ impl<'a> Streams<'a> {
 	}
 
 	/// The number of streams that may have unacknowledged data.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn send_streams(&self) -> usize {
 		self.state.send_streams
 	}
@@ -137,7 +137,7 @@ impl<'a> Streams<'a> {
 	///
 	/// Includes remotely initiated streams, which have not been accepted via [`poll_accept`](Self::poll_accept).
 	/// These streams count against the configured concurrency limit.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn remote_open_streams(&self, dir: Dir) -> u64 {
 		// total opened - total closed = total opened - ( total permitted - total permitted unclosed )
 		self.state.next_remote[dir as usize]

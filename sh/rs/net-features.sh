@@ -23,7 +23,7 @@ for crate in kixel-net moq-net; do
     # Tests build dev-dependencies too. Reject any path that enables async before
     # compiling them, so a green test run cannot hide a broken minimal build.
     features=$(cargo tree --locked -p "$crate" --no-default-features -e features -i "$crate")
-    if grep -qE "$crate feature \"(async|default|fuzz)\"" <<<"$features"; then
+    if grep -qE "$crate feature \"(async|default|_fuzz)\"" <<<"$features"; then
         echo "$crate test dependencies must not enable async" >&2
         echo "$features" >&2
         exit 1

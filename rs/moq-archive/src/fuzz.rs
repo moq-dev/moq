@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: the `archive` fuzz target body, plus its seeds.
+//! Test support, enabled by the `_fuzz` feature: the `archive` fuzz target body, plus its seeds.
 //!
 //! A consumer decodes whatever the store holds: object tables, `end` markers, and the keys it
 //! lists. The body lives here rather than in the root `fuzz/` package's shims because the layout is

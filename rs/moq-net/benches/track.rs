@@ -19,7 +19,7 @@
 //! `track_subscriber_churn_drops` drops one more run into a fragmented drop set read by wire
 //! cursors, each reporting it, swept over the readers, the runs the track shares, the runs
 //! each reader's range holds and already reported, and the span of each run (built with the
-//! `fuzz` feature, which reaches the crate-private drop cursor). A drop must cost each reader
+//! `_fuzz` feature, which reaches the crate-private drop cursor). A drop must cost each reader
 //! the runs it touches, so a slope over the runs, what each reader reported, or the span
 //! means a cursor walks the set.
 //!
@@ -123,7 +123,7 @@
 //! iteration adds to the backlog too, so such a walk also lifts every point far above one
 //! reader's constant.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench track`; `--features async` alone
+//! Run with `cargo bench -p moq-net --features _fuzz --bench track`; `--features async` alone
 //! leaves out `track_subscriber_churn_drops`.
 
 #![expect(
@@ -1065,14 +1065,14 @@ fn track_subscriber_churn_after_peak(setup: &mut Churn) {
 }
 
 /// Readers of a fragmented drop set, its runs, the runs each reader reported, and each run's span.
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 const DROP_READERS: [usize; 3] = [1, 16, 256];
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 const DROP_RUNS: [u64; 3] = [16, 1024, 65_536];
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 const DROP_SPAN: [u64; 2] = [1, 1 << 32];
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 mod drops {
 	use moq_net::fuzz::DropSet;
 
@@ -1100,7 +1100,7 @@ mod drops {
 }
 
 /// `hold` restores the runs and records each drop adds, outside the measurement.
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 #[bench(args = drops::cases(), setup = drops::drop_set, before = moq_net::fuzz::DropSet::hold, items = |_| 1)]
 fn track_subscriber_churn_drops(set: &mut moq_net::fuzz::DropSet) {
 	set.drop_one();

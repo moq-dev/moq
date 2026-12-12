@@ -122,7 +122,7 @@ mod discovery;
 #[cfg(feature = "async")]
 mod driver;
 mod error;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub mod fuzz;
 #[cfg(feature = "async")]
 pub mod goaway;
