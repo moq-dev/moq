@@ -3,7 +3,8 @@
 
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
 
 use moq_net::Timestamp;
 use ndk::hardware_buffer::HardwareBufferUsage;
@@ -94,14 +95,13 @@ fn open_blocking(config: &Config, camera: Option<&str>) -> Result<Stream, Error>
 	)
 	.map_err(|e| reader_err("create an ImageReader", e))?;
 
-	// The listener holds the channel and the reader weakly: a frame waiting in the
-	// channel keeps the reader alive, and the reader keeps the listener, so a
-	// strong reference either way would be a cycle.
-	let chan = FrameChannel::new();
-	let shared = Arc::new(Owner(OnceLock::new()));
-	let (listening, frames) = (shared.clone(), Arc::downgrade(&chan));
+	// The listener only wakes the capture thread, which acquires the image. A
+	// listener that took a share of the reader could drop the last one on the
+	// reader's own callback thread, deleting the reader inside its callback.
+	let wake = Arc::new(Wake::default());
+	let listening = wake.clone();
 	reader
-		.set_image_listener(Box::new(move |reader| deliver(reader, &listening, &frames)))
+		.set_image_listener(Box::new(move |_| listening.image()))
 		.map_err(|e| reader_err("register the image listener", e))?;
 	// A consumer may `AHardwareBuffer_acquire` a frame's buffer, and Android then
 	// requires a removal listener. The consumer's reference keeps the allocation
@@ -111,12 +111,10 @@ fn open_blocking(config: &Config, camera: Option<&str>) -> Result<Stream, Error>
 		.map_err(|e| reader_err("register the buffer removal listener", e))?;
 	let window = reader.window().map_err(|e| reader_err("get the reader's window", e))?;
 	let reader = Reader::shared(reader);
-	shared
-		.0
-		.set(Arc::downgrade(&reader))
-		.expect("set once, before the camera starts");
 
-	let session = Session::start(manager, &id, &label, window, reader, &chan, range)?;
+	let chan = FrameChannel::new();
+	let session = Session::start(manager, &id, &label, window, reader.clone(), &chan, range)?;
+	let acquirer = Acquirer::spawn(reader, chan.clone(), wake)?;
 	tracing::info!(
 		camera = %label,
 		width = size.width,
@@ -131,48 +129,139 @@ fn open_blocking(config: &Config, camera: Option<&str>) -> Result<Stream, Error>
 		super::rate(range),
 		label,
 		None,
-		Box::new(session),
+		Box::new(Capture {
+			_session: session,
+			_acquirer: acquirer,
+		}),
 	))
 }
 
-/// The reader, as its listener reaches it to give each frame a share of it.
-struct Owner(OnceLock<Weak<Reader>>);
+/// A running camera, dropped to stop it: the camera closes first, then the
+/// thread acquiring its images.
+struct Capture {
+	_session: Session,
+	_acquirer: Acquirer,
+}
 
-// SAFETY: the listener, on the reader's own callback thread, only upgrades the
-// reader to hand it to the frame it acquired, which asserts its own thread
-// safety; nothing calls the reader through it.
-unsafe impl Send for Owner {}
-unsafe impl Sync for Owner {}
+/// What the capture thread is woken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wakeup {
+	/// Nothing new since it last looked.
+	Idle,
+	/// The reader has an image ready.
+	Image,
+	/// The capture is stopping, for good.
+	Stop,
+}
 
-/// Hand the newest captured image to the channel. Runs on the reader's thread.
-fn deliver(reader: &ImageReader, shared: &Owner, chan: &Weak<FrameChannel>) {
-	let Some(chan) = chan.upgrade() else { return };
-	// Gone only while the capture is being torn down.
-	let Some(owner) = shared.0.get().and_then(Weak::upgrade) else {
-		return;
-	};
-	let image = match reader.acquire_latest_image() {
-		Ok(AcquireResult::Image(image)) => image,
-		Ok(AcquireResult::NoBufferAvailable) => return,
+/// Wakes the capture thread: the reader's listener on each new image, and the
+/// capture's drop to stop it.
+struct Wake {
+	state: Mutex<Wakeup>,
+	changed: Condvar,
+}
+
+impl Default for Wake {
+	fn default() -> Self {
+		Self {
+			state: Mutex::new(Wakeup::Idle),
+			changed: Condvar::new(),
+		}
+	}
+}
+
+impl Wake {
+	/// The reader has an image ready. Runs on the reader's callback thread.
+	fn image(&self) {
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		if *state == Wakeup::Idle {
+			*state = Wakeup::Image;
+			self.changed.notify_one();
+		}
+	}
+
+	fn stop(&self) {
+		*self.state.lock().unwrap_or_else(|e| e.into_inner()) = Wakeup::Stop;
+		self.changed.notify_one();
+	}
+
+	/// Wait until the reader has an image, or `false` once stopped.
+	fn wait(&self) -> bool {
+		let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		let mut state = self
+			.changed
+			.wait_while(state, |state| *state == Wakeup::Idle)
+			.unwrap_or_else(|e| e.into_inner());
+		match *state {
+			Wakeup::Image => {
+				*state = Wakeup::Idle;
+				true
+			}
+			Wakeup::Idle | Wakeup::Stop => false,
+		}
+	}
+}
+
+/// The thread acquiring the reader's images; dropping it stops and joins it.
+struct Acquirer {
+	wake: Arc<Wake>,
+	thread: Option<JoinHandle<()>>,
+}
+
+impl Acquirer {
+	fn spawn(reader: Arc<Reader>, chan: Arc<FrameChannel>, wake: Arc<Wake>) -> Result<Self, Error> {
+		let waiting = wake.clone();
+		let thread = std::thread::Builder::new()
+			.name("moq-video-camera".into())
+			.spawn(move || {
+				while waiting.wait() {
+					if let Err(err) = deliver(&reader, &chan) {
+						chan.fail(err);
+						break;
+					}
+				}
+			})
+			.map_err(|err| Error::codec(anyhow::anyhow!("spawn the camera's capture thread: {err}")))?;
+		Ok(Self {
+			wake,
+			thread: Some(thread),
+		})
+	}
+}
+
+impl Drop for Acquirer {
+	fn drop(&mut self) {
+		self.wake.stop();
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
+	}
+}
+
+/// Hand the newest captured image to the channel. Runs on the capture thread.
+fn deliver(reader: &Arc<Reader>, chan: &FrameChannel) -> Result<(), Error> {
+	let image = match reader
+		.acquire_latest_image()
+		.map_err(|e| reader_err("acquire an image", e))?
+	{
+		AcquireResult::Image(image) => image,
+		AcquireResult::NoBufferAvailable => return Ok(()),
 		// Every frame is still held downstream. The camera waits for a free slot,
 		// and the next frame it delivers tries again.
-		Ok(AcquireResult::MaxImagesAcquired) => {
+		AcquireResult::MaxImagesAcquired => {
 			tracing::debug!("every captured frame is still held; skipping one");
-			return;
+			return Ok(());
 		}
-		Err(err) => return chan.fail(reader_err("acquire an image", err)),
 	};
-	let delivered = image
+	let nanos = image
 		.timestamp()
-		.map_err(|e| reader_err("read an image's timestamp", e))
-		.and_then(|nanos| Ok(Timestamp::from_micros(u64::try_from(nanos).unwrap_or(0) / 1_000)?))
-		.and_then(|timestamp| Ok((timestamp, HardwareBuffer::new(owner, image)?)));
-	match delivered {
-		// The sensor's clock, mapped onto the stream's so the frames keep the
-		// camera's own spacing.
-		Ok((timestamp, buffer)) => chan.push_native(Surface::HardwareBuffer(buffer), timestamp),
-		Err(err) => chan.fail(err),
-	}
+		.map_err(|e| reader_err("read an image's timestamp", e))?;
+	// The sensor's clock, mapped onto the stream's so the frames keep the
+	// camera's own spacing.
+	let timestamp = Timestamp::from_micros(u64::try_from(nanos).unwrap_or(0) / 1_000)?;
+	let buffer = HardwareBuffer::new(reader.clone(), image)?;
+	chan.push_native(Surface::HardwareBuffer(buffer), timestamp);
+	Ok(())
 }
 
 /// A connection to the camera service.

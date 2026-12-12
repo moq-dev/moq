@@ -29,9 +29,10 @@ Decided 2026-12-08 (maintainer, /quest-run):
   per frame; a Kotlin-only entry point, which splits the bindings).
   [Android screen capture](/quest/0.24/android-screen-capture.md) adds
   that object.
-- ✅ MediaProjection: Rust hands Kotlin the encoder's input `Surface` (an
-  `ImageReader` window through `ANativeWindow_toSurface`, via a JNI entry
-  beside the TLS bootstrap since UniFFI cannot pass a jobject), and the Kotlin
+- ✅ MediaProjection: Rust creates an `ImageReader` and hands Kotlin its window
+  as an `android.view.Surface` (through `ANativeWindow_toSurface`, via a JNI
+  entry beside the TLS bootstrap since UniFFI cannot pass a jobject), whose
+  `HardwareBuffer` frames reach the encoder's input surface, and the Kotlin
   wrapper owns consent, the foreground service, `createVirtualDisplay`, and
   closing the capture from `MediaProjection.Callback.onStop` (rejected: Kotlin
   owns the `ImageReader` and passes each `HardwareBuffer` in, a JNI call per

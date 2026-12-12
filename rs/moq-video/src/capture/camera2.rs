@@ -12,9 +12,9 @@
 use super::mode::{self, Candidate, Request};
 use crate::{FrameRate, Size};
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod device;
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "mediacodec"))]
 pub(super) use device::{cameras, modes, open};
 
 /// `AIMAGE_FORMAT_YUV_420_888`, the flexible 4:2:0 format every camera streams.
@@ -128,12 +128,15 @@ impl Streams {
 
 	/// The ranges `size` can sustain: those whose ceiling its shortest frame
 	/// duration allows. A size with no reported duration allows every range.
+	///
+	/// The rate is rounded to whole frames, since a HAL reports 60 fps as
+	/// 16_666_667 ns, which a floor would make 59.
 	fn ranges(&self, size: Size) -> impl Iterator<Item = Range> + '_ {
 		let fastest = self
 			.durations
 			.iter()
 			.find(|(listed, _)| *listed == size)
-			.map(|(_, nanos)| 1_000_000_000 / nanos);
+			.map(|(_, nanos)| (1_000_000_000 + nanos / 2) / nanos);
 		self.ranges
 			.iter()
 			.copied()
@@ -244,6 +247,23 @@ mod tests {
 		let (size, range) = phone().choose(request(3840, 2160, Some(60))).unwrap();
 		assert_eq!(size, Size::new(3840, 2160));
 		assert_eq!(range.max, 30);
+	}
+
+	/// A HAL rounds 1/60 s up to 16_666_667 ns, which still allows 60 fps, while
+	/// a duration that cannot reach it keeps the size at 30.
+	#[test]
+	fn a_rounded_frame_duration_keeps_its_rate() {
+		let configurations = [YUV_420_888, 1280, 720, OUTPUT, YUV_420_888, 1920, 1080, OUTPUT];
+		#[rustfmt::skip]
+		let durations = [
+			0x23, 1280, 720, 16_666_667,
+			0x23, 1920, 1080, 17_241_379,
+		];
+		let streams = Streams::parse(&configurations, &[30, 30, 60, 60], &durations);
+		let (_, range) = streams.choose(request(1280, 720, Some(60))).unwrap();
+		assert_eq!(range, Range { min: 60, max: 60 });
+		let (_, range) = streams.choose(request(1920, 1080, Some(60))).unwrap();
+		assert_eq!(range, Range { min: 30, max: 30 });
 	}
 
 	#[test]

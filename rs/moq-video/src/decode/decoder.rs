@@ -577,18 +577,17 @@ mod tests {
 		// Each picture is checked and dropped as it comes: a hardware decoder's
 		// frames hold slots in a fixed queue, and it stalls once all are held.
 		let mut micros = Vec::new();
-		let mut check = |frames: Vec<Frame>| {
-			for out in frames {
-				assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
-				micros.push(out.timestamp.as_micros().unwrap());
-			}
+		let mut check = |out: Frame| {
+			assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
+			micros.push(out.timestamp.as_micros().unwrap());
 		};
 		let mut decode = |encoded: crate::encode::Encoded| {
-			check(
-				decoder
-					.decode_all(encoded.payload, encoded.timestamp, encoded.keyframe)
-					.unwrap(),
-			);
+			decoder
+				.decode(encoded.payload, encoded.timestamp, encoded.keyframe)
+				.unwrap();
+			while let Some(out) = decoder.receive().unwrap() {
+				check(out);
+			}
 		};
 		for i in 0..10u64 {
 			if i == 0 {
@@ -603,7 +602,10 @@ mod tests {
 		for encoded in encoder.flush_all().unwrap() {
 			decode(encoded);
 		}
-		check(decoder.flush_all().unwrap());
+		decoder.flush().unwrap();
+		while let Some(out) = decoder.receive().unwrap() {
+			check(out);
+		}
 		assert!(!micros.is_empty(), "decoder produced no frames");
 
 		// The timestamp rides through the codec and comes back on each picture,
