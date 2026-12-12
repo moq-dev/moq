@@ -5,15 +5,17 @@
 A connection that negotiated multipath costs well under the first-pass
 budget of 8% more instructions per packet than one that did not, so the
 budget `bench/kuic.py` holds the `*_negotiated` rows to can tighten. At
-[failover](https://github.com/moq-dev/moq/pull/11395)'s head the tightest
-rows, a one-stream receive of two packets, read 7.92% to 7.94% over the
-one-path row at limits of one and four paths and with an idle backup open,
-leaving the next feature on the many-path route almost no room.
+[failover](https://github.com/moq-dev/moq/pull/11395)'s head the one-stream
+receive of two packets reads 5.90% over the one-path row at a limit of one
+path, 5.91% at four, and 7.95% with an idle backup open, about 1,600
+instructions under the budget, leaving the next feature on the many-path
+route almost no room.
 
 ## Plan
 
-The overhead is a near-constant 200K instructions on the two-packet receive
-rows, spread thin rather than in one place (Callgrind on moq-dev/moq#11395):
+The overhead is a near-constant 180K to 240K instructions on the two-packet
+receive rows, spread thin rather than in one place (Callgrind on
+https://github.com/moq-dev/moq/pull/11395):
 path lookups through `PathMap` (about 40K), the fold over paths in
 `poll_timeout`, `observe_waits` and `arm_keep_alive` visiting every path,
 and the `#[cold]` `many()` wrapper `forward.rs` routes each call through.
