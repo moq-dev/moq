@@ -64,7 +64,7 @@ fn live(epoch: u64, unavailable: bool) -> Change {
 fn queued(msg: Msg, existed: &[bool]) -> Queued<crate::Identity, Attr> {
 	Queued {
 		msg,
-		existed: existed.to_vec(),
+		existed: crate::route::relay::Held::Each(existed.into()),
 		cleared: false,
 	}
 }
@@ -607,30 +607,157 @@ fn only_cycles_can_break_handoff_order() {
 	}
 }
 
-/// What goes makes room before what arrives, so a peer near its cap stays under it, unless
-/// what arrives stands in for it at the same path.
+/// Resetting a route withdraws every claim it held, even when no explicit
+/// claim withdrawal is queued. Replacing the route's path preserves those claims.
+#[test]
+fn route_reset_waits_for_the_replacement() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	route(&mut outbox, Some(offer(&[hop(9, 0), hop(1, 2)])), true);
+	sent(&mut outbox);
+	let first = update(FAR, vec![(cast("a"), live(2, false))], &[false], 1);
+	outbox.flushed([
+		queued(
+			Msg::Route {
+				origin: FAR,
+				offer: Some(offer(&[hop(7, 0), hop(1, 3)])),
+			},
+			&[false],
+		),
+		first,
+	]);
+	route(&mut outbox, None, true);
+	route(&mut outbox, Some(offer(&[hop(9, 0), hop(1, 4)])), false);
+	claims(&mut outbox, vec![(cast("b"), live(2, false))], &[false], 0);
+	// An unrelated update puts FAR last in sequence order.
+	outbox.flushed([update(FAR, vec![(cast("c"), live(1, false))], &[false], 2)]);
+	let msgs = sent(&mut outbox);
+	assert_eq!(msgs.len(), 5);
+	assert!(matches!(&msgs[1], Msg::Claims { origin: FAR, changes, floor: 2 }
+		if changes.contains(&(cast("a"), live(2, false)))));
+	assert_eq!(
+		msgs[2],
+		Msg::Route {
+			origin: ORIGIN,
+			offer: None
+		}
+	);
+	assert!(matches!(
+		msgs[3],
+		Msg::Route {
+			origin: ORIGIN,
+			offer: Some(_)
+		}
+	));
+	assert!(matches!(
+		msgs[4],
+		Msg::Claims {
+			origin: ORIGIN,
+			floor: 0,
+			..
+		}
+	));
+}
+
+#[test]
+fn unrelated_route_end_frees_its_slot_before_an_offer() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["z"]);
+	route(&mut outbox, None, true);
+	let start = queued(
+		Msg::Route {
+			origin: FAR,
+			offer: Some(offer(&[hop(7, 0), hop(1, 3)])),
+		},
+		&[false],
+	);
+	outbox.flushed([
+		start.clone(),
+		update(FAR, vec![(cast("a"), live(1, false))], &[false], 1),
+	]);
+	assert_eq!(
+		outbox.pop(),
+		Some(Msg::Route {
+			origin: ORIGIN,
+			offer: None
+		})
+	);
+	assert_eq!(outbox.pop(), Some(start.msg));
+}
+
+#[test]
+fn routing_floor_frees_slots_before_starts() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["z"]);
+	claims(&mut outbox, vec![(cast("z"), Change::Ended)], &[true], 2);
+	claims(&mut outbox, vec![(cast("a"), live(1, false))], &[false], 3);
+	assert_eq!(
+		sent(&mut outbox),
+		[Msg::Claims {
+			origin: ORIGIN,
+			changes: vec![(cast("z"), Change::Ended), (cast("a"), live(1, false))],
+			floor: 3,
+		}]
+	);
+}
+
+fn announce_at(path: &str, identity: &str, change: Change, held: bool) -> Queued<crate::Identity, Attr> {
+	let changes = vec![((Path::new(path).unwrap(), identity.parse().unwrap()), change)];
+	queued(Msg::Announce { changes }, &[held])
+}
+
+fn announcements(msg: Msg) -> Vec<(Broadcast, Change)> {
+	let Msg::Announce { changes } = msg else {
+		panic!("expected an announcement")
+	};
+	changes
+}
+
+#[test]
+fn scoped_replacements_share_one_spare_slot() {
+	let mut outbox = eager();
+	let mut expected = Vec::new();
+	for path in ["p", "q"] {
+		let start = announce_at(path, "new", live(1, false), false);
+		let end = announce_at(path, "old", Change::Ended, true);
+		expected.extend(announcements(start.msg.clone()));
+		expected.extend(announcements(end.msg.clone()));
+		outbox.flushed([start, end]);
+	}
+	let sent: Vec<_> = sent(&mut outbox).into_iter().flat_map(announcements).collect();
+	assert_eq!(sent, expected);
+}
+
+#[test]
+fn scoped_updates_cannot_starve_a_replaced_departure() {
+	let mut outbox = eager();
+	let start = announce_at("p", "new", live(1, false), false);
+	let end = announce_at("p", "old", Change::Lost, true);
+	outbox.flushed([start.clone(), end.clone()]);
+	let mut changes = announcements(outbox.pop().unwrap());
+	assert_eq!(changes[0], announcements(start.msg)[0]);
+	for epoch in 2..=100 {
+		outbox.flushed([announce_at("q", "i", live(epoch, false), true)]);
+	}
+	changes.extend(sent(&mut outbox).into_iter().flat_map(announcements));
+	assert_eq!(changes[1], announcements(end.msg)[0]);
+	assert_eq!(
+		&changes[2..],
+		announcements(announce_at("q", "i", live(100, false), true).msg)
+	);
+}
+
+/// Free slots first, then share a spare slot between replacements before
+/// unrelated new starts can consume it.
 #[test]
 fn announcements_make_room_before_they_arrive() {
 	let mut outbox = eager();
-	let at = |path: &str, identity: &str| (Path::new(path).unwrap(), identity.parse().unwrap());
-	let announce = |outbox: &mut Outbox, broadcast: Broadcast, change, existed| {
-		let changes = vec![(broadcast, change)];
-		outbox.flushed([queued(Msg::Announce { changes }, &[existed])]);
-	};
-	announce(&mut outbox, at("a", "i"), Change::Ended, true);
-	announce(&mut outbox, at("b", "i"), live(1, false), false);
-	announce(&mut outbox, at("c", "j"), live(1, false), false);
-	announce(&mut outbox, at("c", "i"), Change::Ended, true);
-	let told = |broadcast, change| Msg::Announce {
-		changes: vec![(broadcast, change)],
-	};
-	assert_eq!(
-		sent(&mut outbox),
-		[
-			told(at("a", "i"), Change::Ended),
-			told(at("b", "i"), live(1, false)),
-			told(at("c", "j"), live(1, false)),
-			told(at("c", "i"), Change::Ended),
-		]
-	);
+	let end = announce_at("a", "i", Change::Ended, true);
+	let add = announce_at("b", "i", live(1, false), false);
+	let new = announce_at("c", "j", live(1, false), false);
+	let old = announce_at("c", "i", Change::Ended, true);
+	outbox.flushed([end.clone(), add.clone(), new.clone(), old.clone()]);
+	let expected: Vec<_> = [end, new, old, add]
+		.into_iter()
+		.flat_map(|item| announcements(item.msg))
+		.collect();
+	let sent: Vec<_> = sent(&mut outbox).into_iter().flat_map(announcements).collect();
+	assert_eq!(sent, expected);
 }

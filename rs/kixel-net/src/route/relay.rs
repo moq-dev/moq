@@ -575,8 +575,8 @@ pub enum Msg<I, A> {
 pub(super) struct Queued<I, A> {
 	pub msg: Msg<I, A>,
 	/// Whether the neighbour held each change's claim before it, for a [`Msg::Claims`]
-	/// or [`Msg::Announce`], or the route before it, for a [`Msg::Route`]. Empty otherwise.
-	pub existed: Vec<bool>,
+	/// or [`Msg::Announce`], or the route before it, for a [`Msg::Route`].
+	pub existed: Held,
 	/// An [`Msg::Edited`] at which both sides drop every route.
 	pub cleared: bool,
 }
@@ -585,8 +585,26 @@ impl<I, A> Queued<I, A> {
 	fn new(msg: Msg<I, A>) -> Self {
 		Self {
 			msg,
-			existed: Vec::new(),
+			existed: Held::Uniform(false),
 			cleared: false,
+		}
+	}
+}
+
+/// Keep single edits and fresh snapshots inline. All neighbours getting the
+/// same revision share its per-claim flags.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
+pub(super) enum Held {
+	Uniform(bool),
+	Each(Arc<[bool]>),
+}
+
+impl Held {
+	pub fn at(&self, index: usize) -> bool {
+		match self {
+			Self::Uniform(held) => *held,
+			Self::Each(flags) => flags[index],
 		}
 	}
 }
@@ -1772,7 +1790,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let sent = (self.peers.get_mut(&peer)).and_then(|state| state.sent.remove(&origin));
 			self.unsend(peer, origin, sent.flatten().as_ref());
 			let queued = Queued {
-				existed: vec![true],
+				existed: Held::Uniform(true),
 				..Queued::new(Msg::Route { origin, offer: None })
 			};
 			self.out.push((peer, queued));
@@ -2107,7 +2125,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 		let started = fresh && offer.is_some();
 		let queued = Queued {
-			existed: vec![!fresh],
+			existed: Held::Uniform(!fresh),
 			..Queued::new(Msg::Route { origin, offer })
 		};
 		self.out.push((peer, queued));
@@ -2120,7 +2138,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				.collect();
 			let floor = known.floor;
 			let queued = Queued {
-				existed: vec![false; changes.len()],
+				existed: Held::Uniform(false),
 				..Queued::new(Msg::Claims { origin, changes, floor })
 			};
 			self.out.push((peer, queued));
@@ -2303,6 +2321,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			self.unclaim(broadcast, origin);
 		}
 		// Even with nothing changed: the floor alone outranks an older copy elsewhere.
+		let existed = match existed.as_slice() {
+			[] => Held::Uniform(false),
+			[held] => Held::Uniform(*held),
+			_ => Held::Each(existed.into()),
+		};
 		for &peer in self.sent_to.get(&origin).into_iter().flatten() {
 			self.visit();
 			let queued = Queued {
@@ -3420,7 +3443,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		};
 		let changes = vec![((path.clone(), identity.clone()), change)];
 		let queued = Queued {
-			existed: vec![existed],
+			existed: Held::Uniform(existed),
 			..Queued::new(Msg::Announce { changes })
 		};
 		self.out.push((peer, queued));
