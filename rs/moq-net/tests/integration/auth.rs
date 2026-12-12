@@ -2,7 +2,7 @@
 
 //! In-band AUTH over the in-memory mock transport: both sides learn their grant,
 //! tokens union, and a publication outside the grant fails loud, on moq-lite-07.
-//! moq-transport carries tokens only on the requests that name them.
+//! moq-transport carries the session credential on its requests instead.
 
 use crate::WithMax as _;
 use crate::support;
@@ -420,6 +420,8 @@ struct Options {
 	client_token: Option<&'static [u8]>,
 	/// The handle the client builds its session on, when not its own.
 	client_auth: Option<auth::Handle>,
+	/// The URL the client dials, which may bring its own `?jwt=` credential.
+	client_url: Option<&'static str>,
 	/// The server's session limits, when not the defaults.
 	server_limits: Option<moq_net::session::Limits>,
 }
@@ -457,6 +459,9 @@ async fn connect(opts: Options) -> Pair {
 	}
 	if let Some(handle) = opts.client_auth {
 		client = client.with_auth(handle);
+	}
+	if let Some(url) = opts.client_url {
+		client = client.with_url(url.parse().unwrap());
 	}
 
 	let mut server = Server::new()
@@ -1315,6 +1320,254 @@ async fn a_prefix_grant_admits_its_broadcast(version: &'static str) {
 
 			assert_eq!(granted(&pair.client).await.subscribe, scope);
 			assert_eq!(pair.client_transport.close_reason(), None);
+		})
+		.await
+		.expect("timed out");
+	}
+}
+
+/// The moq-transport drafts we speak, each reading a token only from the requests carrying it.
+const MOQT_DRAFTS: [&str; 4] = [
+	"moq-transport-18",
+	"moq-transport-20",
+	"moq-transport-22",
+	"moq-transport-23",
+];
+
+/// A served track the client reads through a moq-transport server that grants only what a
+/// token on a request does, with the tokens those requests carried so far.
+struct Carried {
+	pair: Pair,
+	published: moq_net::track::Producer,
+	subscription: moq_net::track::Subscriber,
+	issued: futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
+	_broadcast: moq_net::origin::Route,
+}
+
+async fn connect_carried(version: &'static str, tokens: &auth::Tokens, opts: Options) -> Carried {
+	let publisher = produce_origin(1);
+	let broadcast = publisher
+		.route("room/x", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let published = broadcast.broadcast().create_track("video", timed()).unwrap();
+	broadcast.announce().unwrap();
+	let received = produce_origin(2);
+	let mut pair = connect(Options {
+		version: Some(version),
+		client_subscribe: Some(received.clone()),
+		client_auth: Some(tokens.handle()),
+		server_publish: Some(publisher),
+		server_requests: true,
+		..opts
+	})
+	.await;
+	// Nothing reaches the client but what a token grants.
+	pair.server.auth().authorize(&Grant::default());
+	let issued = serve(pair.requests.take().unwrap(), |_| Some(grant(&[], &["room"])));
+	let remote = received
+		.consume()
+		.follow("room/x", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let _group = published
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(0).unwrap(),
+			b"first".as_ref(),
+		))
+		.unwrap();
+	let mut subscription = remote
+		.track("video")
+		.unwrap()
+		.subscribe(moq_net::track::Subscription::default())
+		.await
+		.unwrap();
+	subscription.recv_group().await.unwrap().unwrap();
+	Carried {
+		pair,
+		published,
+		subscription,
+		issued,
+		_broadcast: broadcast,
+	}
+}
+
+/// Take the server's verdicts until one for `token`, returning every one taken.
+async fn issued_until(
+	issued: &mut futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
+	token: &[u8],
+) -> Vec<(Vec<u8>, auth::Issued)> {
+	let mut taken = Vec::new();
+	loop {
+		let next = issued.next().await.expect("the server stopped verifying");
+		let done = next.0 == token;
+		taken.push(next);
+		if done {
+			return taken;
+		}
+	}
+}
+
+/// A moq-transport dialer copies its session credential onto its requests, so a peer reading
+/// tokens only there admits it. Once the credential changes, REQUEST_UPDATE carries the new
+/// one on every live request: the subscription outlives the old one's revocation.
+#[kio::test]
+async fn a_moqt_dialer_carries_and_renews_its_session_credential() {
+	for version in MOQT_DRAFTS {
+		within(async {
+			let tokens = auth::Tokens::new(vec!["first".parse().unwrap()]);
+			let mut carried = connect_carried(
+				version,
+				&tokens,
+				Options {
+					client_token: Some(b"first"),
+					..Default::default()
+				},
+			)
+			.await;
+			let first = issued_until(&mut carried.issued, b"first").await;
+
+			tokens.set(vec!["second".parse().unwrap()]);
+			let mut renewed = issued_until(&mut carried.issued, b"second").await;
+			let _second = renewed.pop().expect("the renewal");
+			assert!(
+				renewed.iter().all(|(token, _)| token == b"first"),
+				"{version}: only the renewal reached the server"
+			);
+			// The old credential lapses: the renewal alone keeps the subscription.
+			for (_, issued) in first.into_iter().chain(renewed) {
+				issued.revoke(SessionError::Expired, "lapsed");
+			}
+
+			let _group = carried
+				.published
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(1).unwrap(),
+					b"renewed".as_ref(),
+				))
+				.unwrap();
+			carried
+				.subscription
+				.recv_group()
+				.await
+				.unwrap_or_else(|err| panic!("{version}: the renewal ended the subscription: {err:?}"))
+				.expect("a group");
+			assert_eq!(carried.pair.client_transport.close_reason(), None, "{version}");
+		})
+		.await
+		.expect("timed out");
+	}
+}
+
+/// A server that verifies no request tokens still serves a dialer carrying its credential on
+/// every request: one that never takes `requests()`, and one that refuses every token, as a
+/// public relay does. A token only adds to the scope, so a request the scope covers is served
+/// whatever its verdict.
+#[kio::test]
+async fn a_moqt_server_verifying_no_tokens_serves_a_carrying_client() {
+	for version in MOQT_DRAFTS {
+		for refuses in [false, true] {
+			within(async {
+				let publisher = produce_origin(1);
+				let broadcast = publisher
+					.route("room/x", moq_net::origin::RouteOptions::hidden())
+					.unwrap();
+				let published = broadcast.broadcast().create_track("video", timed()).unwrap();
+				broadcast.announce().unwrap();
+				let received = produce_origin(2);
+				let mut pair = connect(Options {
+					version: Some(version),
+					client_token: Some(b"jwt"),
+					client_subscribe: Some(received.clone()),
+					server_publish: Some(publisher),
+					server_requests: refuses,
+					..Default::default()
+				})
+				.await;
+				pair.server.auth().authorize(&Grant::all());
+				let consulted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+				if let Some(mut requests) = pair.requests.take() {
+					let consulted = consulted.clone();
+					drop(kio::clock::sim::spawn(async move {
+						while let Some(request) = requests.next().await {
+							consulted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+							request.reject(SessionError::Unsupported, "tokens are not verified in band");
+						}
+					}));
+				}
+				let remote = received
+					.consume()
+					.follow("room/x", None)
+					.unwrap()
+					.available()
+					.await
+					.unwrap()
+					.unwrap();
+				let _group = published
+					.append_group(Frame::new(
+						moq_net::Timestamp::from_millis(0).unwrap(),
+						b"first".as_ref(),
+					))
+					.unwrap();
+				let mut subscription = remote
+					.track("video")
+					.unwrap()
+					.subscribe(moq_net::track::Subscription::default())
+					.await
+					.unwrap_or_else(|err| panic!("{version} refuses={refuses}: refused: {err:?}"));
+				subscription
+					.recv_group()
+					.await
+					.unwrap_or_else(|err| panic!("{version} refuses={refuses}: {err:?}"))
+					.expect("a group");
+				if refuses {
+					assert!(
+						consulted.load(std::sync::atomic::Ordering::Relaxed) > 0,
+						"{version}: the request carried no token"
+					);
+				}
+				assert_eq!(pair.client_transport.close_reason(), None, "{version}");
+			})
+			.await
+			.expect("timed out");
+		}
+	}
+}
+
+/// A dial whose URL brings its own credential, as a cluster peer's does, carries that on its
+/// requests and keeps it when the tokens change.
+#[kio::test]
+async fn a_moqt_dial_keeps_the_credential_its_url_brought() {
+	for version in MOQT_DRAFTS {
+		within(async {
+			let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+			let mut carried = connect_carried(
+				version,
+				&tokens,
+				Options {
+					client_url: Some("moqt://relay.example.com/?jwt=peer"),
+					..Default::default()
+				},
+			)
+			.await;
+			let _peer = issued_until(&mut carried.issued, b"peer").await;
+
+			tokens.set(vec!["rotated".parse().unwrap()]);
+			let _group = carried
+				.published
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(1).unwrap(),
+					b"kept".as_ref(),
+				))
+				.unwrap();
+			carried.subscription.recv_group().await.unwrap().expect("a group");
+			let sent: Vec<Vec<u8>> =
+				std::iter::from_fn(|| futures::FutureExt::now_or_never(carried.issued.next()).flatten())
+					.map(|(token, _)| token)
+					.collect();
+			assert!(sent.iter().all(|token| token == b"peer"), "{version}: {sent:?}");
 		})
 		.await
 		.expect("timed out");

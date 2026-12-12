@@ -74,11 +74,7 @@ segment. Within one broadcast prefix:
 Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
 long groups between frames when needed. Groups, frame positions, timestamps,
-and payloads survive storage. Playback answers a key between stored groups
-the same whether read live or later: as skipped when the object records that
-the publisher skipped it, and otherwise as not found. Readers decode the object
-version that records skips; recorders keep writing the previous version, which
-records none, until a later release.
+and payloads survive storage.
 Run one recorder per prefix. The recorder writes `.info` and data objects
 create-only (`If-None-Match: *` on S3), so a write that would replace a `.info`
 or data object with different content fails instead.
@@ -92,12 +88,23 @@ instead of reporting it missing works too.
 With DVR pruning enabled, old superseded objects are deleted after the retention
 window and grace. Each track keeps its newest media object and any group-end
 record that follows it. Pruning runs while the recorder runs. Once it stops,
-objects stay until something else deletes them, such as a store lifecycle rule.
+objects stay until something else deletes them, such as a store lifecycle rule,
+which expires each object by its own age. A track's `.info` is written once, so
+a Rust host using such a rule sets `producer::Config::info_refresh` to have the
+recorder rewrite it while the track stores objects and before its end. `.info`
+can still become eligible to expire up to one interval, plus the upload time of
+the object that follows it, before the track's newest object, and a rule
+deletes in batches with no promised order. A server skips a track whose `.info`
+is gone and serves the rest. A restarted recorder skips one too, but fails if
+the broadcast still lists that track while its objects remain.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
-during a pause after the last frame has been stored. Use an older reader for a
-version 1 recording. See the [moq-archive rustdoc](https://docs.rs/moq-archive)
-for the storage format supported by your installed version.
+during a pause after the last frame has been stored. Readers also decode version
+3 objects and ignore sibling `.skips/` directories until replay surfaces
+persisted skip verdicts, while producers continue writing version 2 by default
+until version 3 rolls out. Use an older reader for a version 1 recording. See the
+[moq-archive rustdoc](https://docs.rs/moq-archive) for the storage format
+supported by your installed version.
 
 ## Serve from a host
 

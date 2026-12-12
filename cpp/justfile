@@ -1,7 +1,7 @@
 #!/usr/bin/env just --justfile
 #
 # The moq C++ package over rs/moq-ffi. Invoked from the repo root as `just cpp <recipe>` via
-# the `mod cpp` import. The OBS plugin has its own module, `just obs`.
+# the `mod cpp` import.
 
 set working-directory := '.'
 
@@ -15,7 +15,7 @@ check *args:
     python3 {{ quote(justfile_directory() / "sh/cpp/ffi.test.py") }}
     {{ quote(justfile_directory() / "sh/cpp/check.sh") }} "$@"
 
-# Format the handwritten C++ with clang-format (cpp/obs/.clang-format).
+# Format the handwritten C++ with clang-format (.clang-format).
 fix:
     bash ../sh/clang-format.sh cpp/moq
 

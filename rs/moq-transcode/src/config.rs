@@ -75,6 +75,11 @@ pub struct Encoder {
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).
 	pub device: moq_video::Device,
+
+	/// The quantizers every rung's rate control may pick between; see
+	/// [`encode::Config::qp`](moq_video::encode::Config::qp). The default keeps each backend's
+	/// own floor and no ceiling.
+	pub qp: moq_video::encode::Qp,
 }
 
 impl Config {
@@ -88,12 +93,13 @@ impl Config {
 		decoder
 	}
 
-	/// A rung encoder at `size` and `framerate`: the configured implementation and device,
-	/// scaling frames into the configured output on that same device.
+	/// A rung encoder at `size` and `framerate`: the configured implementation, device and
+	/// quantizers, scaling frames into the configured output on that same device.
 	pub(crate) fn encoder(&self, size: moq_video::Size, framerate: moq_video::FrameRate) -> moq_video::encode::Config {
 		let mut encoder = moq_video::encode::Config::new(size.width, size.height, framerate);
 		encoder.backend = self.encoder.backend.clone();
 		encoder.device = self.encoder.device.clone();
+		encoder.qp = self.encoder.qp;
 		// `Device::Auto` scales on the encoder's device, so the scaled frame imports without a copy.
 		let mut resize = moq_video::resize::Config::default();
 		resize.output = self.output;
@@ -203,5 +209,17 @@ mod tests {
 
 		finish.send(()).unwrap();
 		let _ = sessions.serve().await;
+	}
+
+	/// Every rung encoder takes the configured quantizers.
+	#[test]
+	fn a_rung_encoder_takes_the_configured_qp() {
+		let mut config = Config::default();
+		config.encoder.qp = moq_video::encode::Qp::default().with_min(30).with_max(30);
+		let encoder = config.encoder(
+			moq_video::Size::new(854, 480),
+			moq_video::FrameRate::new(30, 1).unwrap(),
+		);
+		assert_eq!(encoder.qp, config.encoder.qp);
 	}
 }

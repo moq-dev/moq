@@ -100,9 +100,15 @@ skipping inside the Nix shell.
   self-hosted runner). dotfiles' `quest/m0/runner-classes/nixos-slots.md`
   brings the class up.
 
+- Decided 2026-12-07 (maintainer, `/quest-import` of [#11060](https://github.com/moq-dev/moq/issues/11060), carrying forward retired `dotfiles` `nixos-slots.md` checks from `kixel-ai/dotfiles#720`): ✅ before turning the NVIDIA merge-queue job into a required gate, verify and record (1) `mq-nvidia`'s first real workflow job after `kixel-ai/dotfiles#707` allowlists the reusable workflow, and (2) that the full NVIDIA test suite passes on `mq-nvidia` while both `kixel.ai` nightly and the CARLA demo container are active concurrently on `nixos` (confirming VRAM and concurrent GPU load coexistence alongside `kixel-ai/dotfiles#738`'s NVENC session-cap patch; rejected: a separate quest).
+
 Public API: none. Wire: none.
+
+## Closes
+
+- [#11060](https://github.com/moq-dev/moq/issues/11060)
 
 ## Related
 
 - [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
-- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; `public-nvidia` admits only allowlisted queue workflows, so that quest's Waiting decides how its `nixos` row runs
+- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; its `nixos` row runs on `public-nvidia` once [GPU runners](/quest/m3/video-quality/gpu-runners.md) allowlists the video-quality workflow

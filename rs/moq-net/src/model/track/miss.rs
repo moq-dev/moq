@@ -383,7 +383,7 @@ pub(super) fn unsettled(state: &TrackState, hole: ops::Range<u64>, drift: &Drift
 	let mut left = RangeSet::new();
 	left.insert(hole.clone());
 	// Only what overlaps the hole, so judging every run costs each one the same.
-	for (run, gone) in state.drops.overlapping(&hole) {
+	for (run, gone) in state.cache_state().drops.map.overlapping(&hole) {
 		if drift.settles(run.start.max(hole.start), gone) {
 			left.remove(run.clone());
 		}
@@ -500,7 +500,7 @@ impl Misses {
 				Order::Descending => self.filled.last(),
 			}
 			.copied()?;
-			if let Some(slot) = state.lookup.get(&key).filter(|slot| slot.serves_end()) {
+			if let Some(slot) = state.cache_state().lookup.get(&key).filter(|slot| slot.serves_end()) {
 				return Some(slot.serving().clone());
 			}
 			self.filled.remove(&key);
@@ -508,7 +508,7 @@ impl Misses {
 			gone.insert(key..key + 1);
 			let unfit = self.unfit(&gone);
 			self.release(&gone);
-			match state.lookup.contains_key(&key) {
+			match state.cache_state().lookup.contains_key(&key) {
 				true => self.give_up(key..key + 1, given_up),
 				false => lost.extend(self.reask(state, gone, unfit, given_up)),
 			}
@@ -778,7 +778,7 @@ impl Misses {
 						let mut evicted = RangeSet::new();
 						if !unanswered.overlaps(&groups) {
 							let mut from = groups.start;
-							for &key in state.lookup.range(groups.clone()).map(|(key, _)| key) {
+							for &key in state.cache_state().lookup.range(groups.clone()).map(|(key, _)| key) {
 								if from < key {
 									evicted.insert(from..key);
 								}
@@ -791,7 +791,7 @@ impl Misses {
 						for run in evicted.gaps(&groups) {
 							retry.extend(self.settle(&state, run, given_up));
 						}
-						for (&key, slot) in state.lookup.range(groups) {
+						for (&key, slot) in state.cache_state().lookup.range(groups) {
 							if slot.serves_end() {
 								self.filled.insert(key);
 								taken.remove(key..key + 1);
@@ -801,7 +801,7 @@ impl Misses {
 						retry.extend(evicted);
 						// Seen cached, though judging may not run again before it is evicted.
 						if let Some(inbox) = &self.inbox {
-							inbox.saw(state.cached);
+							inbox.saw(state.cache_state().cached);
 						}
 					}
 					// Never produced: passed over, not lost, however soon the cache forgets the skip.
@@ -894,9 +894,14 @@ impl Misses {
 	/// does not settle. While the terms hold and the run it found still stands, only the runs
 	/// changed since are looked at, so a drop costs each reader the runs it touches.
 	fn unknown(&mut self, state: &TrackState, drift: &Drift) -> Option<u64> {
-		let above = |run: &ops::Range<u64>| state.newest_produced.is_none_or(|newest| run.end - 1 > newest);
+		let above = |run: &ops::Range<u64>| {
+			state
+				.cache_state()
+				.newest_produced
+				.is_none_or(|newest| run.end - 1 > newest)
+		};
 		let unsettled = |run: &ops::Range<u64>, hole| above(run) && !drift.settles(run.start, hole);
-		let revision = state.drops_changes.revision();
+		let revision = state.cache_state().drops.changes.revision();
 		let since = self
 			.unknown_at
 			.as_ref()
@@ -907,7 +912,9 @@ impl Misses {
 			.filter(|_| {
 				self.unknown.is_none_or(|top| {
 					state
+						.cache_state()
 						.drops
+						.map
 						.get_key_value(&top)
 						.is_some_and(|(run, hole)| unsettled(run, hole))
 				})
@@ -915,8 +922,8 @@ impl Misses {
 		self.unknown = match since {
 			Some(seen) => {
 				let mut unknown = self.unknown;
-				for changed in state.drops_changes.since(seen) {
-					for (run, hole) in state.drops.overlapping(&changed) {
+				for changed in state.cache_state().drops.changes.since(seen) {
+					for (run, hole) in state.cache_state().drops.map.overlapping(&changed) {
 						if unsettled(run, hole) {
 							unknown = unknown.max(Some(run.end - 1));
 						}
@@ -925,7 +932,9 @@ impl Misses {
 				unknown
 			}
 			None => state
+				.cache_state()
 				.drops
+				.map
 				.iter()
 				.rev()
 				.take_while(|(run, _)| above(run))
@@ -969,7 +978,7 @@ impl Misses {
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
 		// upstream range waiting past the live edge holds back none of them. A group the
 		// subscription already dropped can also be filled.
-		let unresolved = match (&state.start, &state.fed) {
+		let unresolved = match (&state.cache_state().upstream.start, &state.cache_state().upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
 			(super::FeedStart::Pending(_), _) => return asks,
 			_ => None,
@@ -984,14 +993,21 @@ impl Misses {
 		let unknown = self.unknown(state, drift);
 		// A subscription can account for a group without delivering it. A reader still
 		// owed it asks for history even if no group has arrived on the copy yet.
-		let dropped = state.lost.dropped.iter().next_back().map(|(run, _)| run.end - 1);
-		let Some(newest) = state.newest_produced.max(bound).max(unknown).max(dropped) else {
+		let dropped = state
+			.cache_state()
+			.eviction
+			.lost
+			.dropped
+			.iter()
+			.next_back()
+			.map(|(run, _)| run.end - 1);
+		let Some(newest) = state.cache_state().newest_produced.max(bound).max(unknown).max(dropped) else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still
 		// forces the next probe to judge whole.
-		let refed = self.fetch && self.fed_revision != state.fed_revision;
-		self.fed_revision = state.fed_revision;
+		let refed = self.fetch && self.fed_revision != state.cache_state().upstream.fed_revision;
+		self.fed_revision = state.cache_state().upstream.fed_revision;
 		let reawait = refed || self.awaited != awaited;
 		if reawait {
 			self.awaited = awaited.clone();
@@ -1007,7 +1023,7 @@ impl Misses {
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
-				for covered in state.lost.not_dropped(&run) {
+				for covered in state.cache_state().eviction.lost.not_dropped(&run) {
 					set.remove(covered.start..=covered.end - 1);
 				}
 			}
@@ -1018,15 +1034,15 @@ impl Misses {
 			id.1,
 			id.2,
 			Some(newest),
-			state.live_floor,
+			state.cache_state().upstream.live_floor,
 			// Whole, not just its key: a start resolving from a budget turns the history
 			// below it from unasked into fillable.
-			state.start,
-			state.drops_revision,
+			state.cache_state().upstream.start,
+			state.cache_state().drops.revision,
 		);
 		let ended = state.immediate_misses();
-		let ledger = state.arrivals.changes();
-		let drops = &state.drops_changes;
+		let ledger = state.cache_state().production.arrivals.changes();
+		let drops = &state.cache_state().drops.changes;
 		// Every reader probes on every poll, mostly with nothing changed since the last, so
 		// that answer costs neither the subscriptions' lock nor a clock read.
 		let unchanged = !reawait
@@ -1035,7 +1051,7 @@ impl Misses {
 			&& self.ended == ended
 			&& self.ledger_revision == ledger.revision()
 			&& self.drops_revision == drops.revision()
-			&& self.evictions == state.evictions;
+			&& self.evictions == state.cache_state().eviction.evictions;
 		// The grace only times deferred gaps, so with none a new one has nothing to move.
 		// It is judged once something else changes.
 		if unchanged && self.deferred.runs.is_empty() {
@@ -1117,7 +1133,7 @@ impl Misses {
 				}
 				// A received stale run settles this reader only under the terms it judged, so
 				// what it settled is judged again under new ones.
-				for (dropped, hole) in state.drops.overlapping(run) {
+				for (dropped, hole) in state.cache_state().drops.map.overlapping(run) {
 					if hole.stale_budget().is_some() {
 						let dropped = dropped.start.max(run.start)..dropped.end.min(run.end);
 						for judged in self.judged.overlapping(&dropped) {
@@ -1187,7 +1203,7 @@ impl Misses {
 		// A run the track forgot is unknown again, so what this reader judged inside it and has
 		// not taken is judged afresh: asked of a fill, or given up by its budget. What it gave up
 		// there, its own verdict, stays given up.
-		let (forgotten, revision) = state.forgotten.since(self.forgotten);
+		let (forgotten, revision) = state.cache_state().drops.forgotten.since(self.forgotten);
 		for run in forgotten {
 			let run = run.start.max(low)..run.end.min(top.saturating_add(1));
 			if run.is_empty() {
@@ -1212,6 +1228,7 @@ impl Misses {
 				.overlapping(&changed)
 				.flat_map(|run| {
 					state
+						.cache_state()
 						.lookup
 						.range(run.start.max(changed.start)..run.end.min(changed.end))
 						// An aborted or back-cut slot is still a hole, so its refusal stands.
@@ -1232,7 +1249,7 @@ impl Misses {
 			let mut settled = Vec::new();
 			for run in self.wanted.overlapping(&changed) {
 				let wanted = run.start.max(changed.start)..run.end.min(changed.end);
-				for (drop_run, hole) in state.drops.overlapping(&wanted) {
+				for (drop_run, hole) in state.cache_state().drops.map.overlapping(&wanted) {
 					let part = drop_run.start.max(wanted.start)..drop_run.end.min(wanted.end);
 					if !part.is_empty() && drift.settles(part.start, hole) {
 						settled.push(part);
@@ -1254,14 +1271,16 @@ impl Misses {
 		let inbox = self.inbox.get_or_insert_with(|| {
 			let inbox = Inbox::default();
 			state
+				.cache_state()
+				.eviction
 				.inboxes
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
 				.register(inbox.clone());
 			inbox
 		});
-		let evicted = inbox.judge(state.cached, inbox_floor(low, taken), top);
-		self.evictions = state.evictions;
+		let evicted = inbox.judge(state.cache_state().cached, inbox_floor(low, taken), top);
+		self.evictions = state.cache_state().eviction.evictions;
 		let mut refills = RangeSet::new();
 		for run in evicted.iter() {
 			let run = run.start.max(low)..run.end.min(top.saturating_add(1));
@@ -1318,14 +1337,14 @@ impl Misses {
 		for run in candidates.iter() {
 			self.deferred.remove(run.clone());
 		}
-		let start = state.start.key().unwrap_or(0);
+		let start = state.cache_state().upstream.start.key().unwrap_or(0);
 		// Below a start its publisher resolved from a budget, which an update may have changed
 		// in flight, every older group is history a fill may still find. A feed that began at
 		// the live edge or the floor the copy asked for leaves older groups as history only a
 		// reader naming them asked for.
-		let unasked = state.fills_from_start
-			|| !matches!(state.start, super::FeedStart::Resolved(_))
-				&& state.anchors.received()
+		let unasked = state.cache_state().upstream.fills_from_start
+			|| !matches!(state.cache_state().upstream.start, super::FeedStart::Resolved(_))
+				&& state.cache_state().upstream.anchors.received()
 				&& named.is_none_or(|named| named >= start);
 		if unasked && start > 0 {
 			candidates.remove(0..start);
@@ -1387,16 +1406,22 @@ impl Misses {
 			state.cache.watch_wall(at, waiter);
 		}
 		// A local track with no fill handler waits on one attaching rather than a timer.
-		if !self.deferred.runs.is_empty() && !state.anchors.received() && !state.fills.read().has_handlers() {
-			let _ = state.fills.poll(waiter, |fills| match fills.has_handlers() {
-				true => std::task::Poll::Ready(()),
-				false => std::task::Poll::Pending,
-			});
+		if !self.deferred.runs.is_empty()
+			&& !state.cache_state().upstream.anchors.received()
+			&& !state.cache_state().fills.read().has_handlers()
+		{
+			let _ = state
+				.cache_state()
+				.fills
+				.poll(waiter, |fills| match fills.has_handlers() {
+					true => std::task::Poll::Ready(()),
+					false => std::task::Poll::Pending,
+				});
 		}
 
 		// An old cache's floor is a boundary inside a missing run, not a drift verdict
 		// for that whole run. Discard only its prefix before asking for the fresh suffix.
-		let floor = drift.budget.floor(state.live_floor);
+		let floor = drift.budget.floor(state.cache_state().upstream.live_floor);
 		let old: Vec<_> = asks
 			.overlapping(&(0..floor))
 			.map(|run| run.start..run.end.min(floor))
@@ -1463,8 +1488,8 @@ impl Misses {
 			|| self.budget.as_ref() != Some(&drift.budget)
 			|| self.grace != Some(grace)
 			|| self.ended != ended
-			|| self.drops_revision != state.drops_changes.revision()
-			|| self.evictions != state.evictions
+			|| self.drops_revision != state.cache_state().drops.changes.revision()
+			|| self.evictions != state.cache_state().eviction.evictions
 			|| self.view.as_ref() != view
 		{
 			return false;
@@ -1487,7 +1512,7 @@ impl Misses {
 		}
 		let walked = fresh.iter().all(|run| {
 			let mut next = run.start;
-			for (&key, slot) in state.lookup.range(run.clone()) {
+			for (&key, slot) in state.cache_state().lookup.range(run.clone()) {
 				if key != next || !slot.is_walked() {
 					return false;
 				}
@@ -1509,7 +1534,7 @@ impl Misses {
 			}
 			self.stale.remove(0..low);
 		}
-		let evicted = inbox.judge(state.cached, inbox_floor(low, taken), top);
+		let evicted = inbox.judge(state.cache_state().cached, inbox_floor(low, taken), top);
 		debug_assert!(evicted.is_empty(), "an eviction landed without counting");
 		for run in fresh.iter() {
 			self.judged.insert(run.clone());
@@ -1597,7 +1622,7 @@ impl Misses {
 		self.release(&released);
 		// Below an old cache's floor is a boundary, not a drift verdict; above it, a stretch
 		// went stale under this reader's budget.
-		let floor = drift.budget.floor(state.live_floor);
+		let floor = drift.budget.floor(state.cache_state().upstream.live_floor);
 		for run in stale.iter() {
 			self.give_up(run.start..run.end.min(floor), given_up);
 			for (run, budget) in drift.budget.runs(run.start.max(floor)..run.end) {
@@ -1614,7 +1639,7 @@ impl Misses {
 		waiter: &kio::Waiter,
 		wall: &mut Option<crate::clock::Instant>,
 	) -> (RangeSet<u64>, RangeSet<u64>, bool) {
-		let floor = drift.budget.floor(state.live_floor);
+		let floor = drift.budget.floor(state.cache_state().upstream.live_floor);
 		// A floor raised after this fill was asked can cut through its wanted run.
 		let mut stale: RangeSet<u64> = self
 			.wanted
@@ -1634,7 +1659,7 @@ impl Misses {
 			// An unfinished or hidden slot can change its own end or become a nearer
 			// presentation successor without a track write. Reuse only gaps with no slot
 			// before their already-started arrival, and keys this pass hands back to the feed.
-			let first = state.lookup.range(from..).next();
+			let first = state.cache_state().lookup.range(from..).next();
 			let own = first.is_some_and(|(&key, _)| key == from);
 			// A resumed group can adopt an earlier prefix without a track write.
 			let stable = first.is_none_or(|(&key, slot)| {
@@ -1686,11 +1711,13 @@ impl Misses {
 		arrived: &mut RangeSet<u64>,
 	) -> Option<u64> {
 		let walked = |lo: u64, hi: u64| {
-			state
-				.visible
-				.range(lo..hi)
-				.copied()
-				.find(|key| state.lookup.get(key).is_some_and(|slot| slot.serves_end()))
+			state.cache_state().visible.range(lo..hi).copied().find(|key| {
+				state
+					.cache_state()
+					.lookup
+					.get(key)
+					.is_some_and(|slot| slot.serves_end())
+			})
 		};
 		// Where the visit is, and whether a stretch started below it is still running there.
 		let (mut at, mut within) = (keys.start, false);
@@ -1730,7 +1757,7 @@ impl Misses {
 				None => {
 					// Fresh up to the next group the live feed holds, or the bound: every stretch
 					// starting below either is fresh too, holding no arrival.
-					let next = state.visible.range(run.end..).next().copied();
+					let next = state.cache_state().visible.range(run.end..).next().copied();
 					let leap = next.into_iter().chain(bound).fold(keys.end, u64::min);
 					// A run holding the leap from below it is a stretch already running there.
 					within = self.wanted.get(&leap).is_some_and(|held| held.start < leap);
@@ -1858,7 +1885,7 @@ impl Misses {
 			let asking = asking();
 			match asks.is_empty() {
 				false => {
-					let fills = state.read().fills.clone();
+					let fills = state.read().cache_state().fills.clone();
 					self.ask(state, &fills, asks, &asking, given_up);
 				}
 				// What the reader asks with still reaches the fills it joined.
@@ -1870,7 +1897,7 @@ impl Misses {
 				if retry.is_empty() && !self.can_promote() {
 					break;
 				}
-				let fills = state.read().fills.clone();
+				let fills = state.read().cache_state().fills.clone();
 				self.ask(state, &fills, &retry, &asking, given_up);
 			}
 		}
@@ -1972,8 +1999,14 @@ impl Misses {
 			}
 			for run in left.iter() {
 				self.refused.insert(run.clone());
-				self.deferred
-					.insert(run.clone(), state.arrivals.folds_at(run.start, state.arrival_grace()));
+				self.deferred.insert(
+					run.clone(),
+					state
+						.cache_state()
+						.production
+						.arrivals
+						.folds_at(run.start, state.arrival_grace()),
+				);
 			}
 		}
 		lost
@@ -2022,7 +2055,7 @@ impl Misses {
 	/// nothing is reported here.
 	fn adopt_drops(&mut self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift) {
 		let mut adopted = false;
-		for (run, gone) in state.drops.overlapping(&hole) {
+		for (run, gone) in state.cache_state().drops.map.overlapping(&hole) {
 			let run = run.start.max(hole.start)..run.end.min(hole.end);
 			if !run.is_empty() && drift.settles(run.start, gone) {
 				let stale = gone.stale_budget().map(|budget| Stale {
@@ -2216,7 +2249,7 @@ impl TrackState {
 		let Some(bound) = bound else {
 			return (None, awaited);
 		};
-		let fed = match &self.fed {
+		let fed = match &self.cache_state().upstream.fed {
 			super::Fed::All if bound.fetch && self.fills_fetches() => return (bound.end.checked_sub(1), awaited),
 			super::Fed::All => return (None, awaited),
 			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() => fed,
@@ -2230,17 +2263,20 @@ impl TrackState {
 			None => bound.end,
 		};
 		let end = bound.end.min(reached);
-		let from = self.newest_produced.map_or(0, |newest| newest.saturating_add(1));
+		let from = self
+			.cache_state()
+			.newest_produced
+			.map_or(0, |newest| newest.saturating_add(1));
 		if from < end {
 			for run in fed.overlapping(&(from..end)) {
 				awaited.insert(run.start.max(from)..run.end.min(end));
 			}
 			// A run the subscription gave up never arrives on it, so a fetch judges it rather
 			// than wait: a stale verdict it does not settle on is asked again.
-			for (dropped, _) in self.drops.overlapping(&(from..end)) {
+			for (dropped, _) in self.cache_state().drops.map.overlapping(&(from..end)) {
 				awaited.remove(dropped.clone());
 			}
-			for (dropped, _) in self.lost.dropped.overlapping(&(from..end)) {
+			for (dropped, _) in self.cache_state().eviction.lost.dropped.overlapping(&(from..end)) {
 				awaited.remove(dropped.clone());
 			}
 		}
@@ -2251,7 +2287,7 @@ impl TrackState {
 	/// its session holds no subscription that feeds it, so nothing more reaches the cache
 	/// but what fills answer, or [`Self::misses_unfed`].
 	pub(super) fn immediate_misses(&self) -> bool {
-		self.fed.is_none() || self.misses_unfed()
+		self.cache_state().upstream.fed.is_none() || self.misses_unfed()
 	}
 
 	/// Whether holes are misses at once whatever a subscription would feed: the track was
@@ -2259,7 +2295,7 @@ impl TrackState {
 	fn misses_unfed(&self) -> bool {
 		self.outcome.aborted().is_some()
 			|| self.is_complete()
-			|| (!self.anchors.received() && self.fills.read().has_handlers())
+			|| (!self.cache_state().upstream.anchors.received() && self.cache_state().fills.read().has_handlers())
 	}
 
 	/// The keys of `groups`, evicted before a reader took them, that a fill could not hold
@@ -2275,7 +2311,7 @@ impl TrackState {
 			out.insert(groups);
 			return out;
 		}
-		for (key, size) in self.lost.sizes(groups) {
+		for (key, size) in self.cache_state().eviction.lost.sizes(groups) {
 			if !pool.hold_room(size) {
 				out.insert(key..key + 1);
 			}
@@ -2302,11 +2338,16 @@ impl TrackState {
 		rest.insert(hole.clone());
 		// What the feed's own subscription dropped is asked again, wherever the feed starts, as
 		// is a group it delivered whose copies were given up for now, before the cache reclaims it.
-		for run in self.lost.within(hole.clone(), now, grace).iter() {
+		for run in self.cache_state().eviction.lost.within(hole.clone(), now, grace).iter() {
 			rest.remove(run.clone());
 			out.lost.insert(run.clone());
 		}
-		for (&key, _) in self.lookup.range(hole.clone()).filter(|(_, slot)| slot.is_abandoned()) {
+		for (&key, _) in self
+			.cache_state()
+			.lookup
+			.range(hole.clone())
+			.filter(|(_, slot)| slot.is_abandoned())
+		{
 			rest.remove(key..key + 1);
 			out.lost.insert(key..key + 1);
 		}
@@ -2322,12 +2363,17 @@ impl TrackState {
 			}
 			return out;
 		}
-		let judge = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.folds_at(groups.start, grace) {
+		let judge = |groups: ops::Range<u64>, out: &mut Unfed| match self
+			.cache_state()
+			.production
+			.arrivals
+			.folds_at(groups.start, grace)
+		{
 			Some(at) if at <= now => out.never.insert(groups),
 			folds => out.awaited.push((groups, folds)),
 		};
 		// A gap across what a proven ledger forgot is given up only below it: the feed still owes the rest.
-		let gap = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.forgotten() {
+		let gap = |groups: ops::Range<u64>, out: &mut Unfed| match self.cache_state().production.arrivals.forgotten() {
 			Some(below) if groups.start < below && below < groups.end => {
 				judge(groups.start..below, out);
 				judge(below..groups.end, out);
@@ -2336,7 +2382,7 @@ impl TrackState {
 		};
 		// The groups no subscription's ranges cover never arrive but by a fill. Only a fetch
 		// judges by them: a subscriber's own ranges feed it once the upstream catches up.
-		if let super::Fed::Groups(groups) = &self.fed
+		if let super::Fed::Groups(groups) = &self.cache_state().upstream.fed
 			&& fetch
 		{
 			let mut unfed = rest.clone();
@@ -2350,7 +2396,7 @@ impl TrackState {
 		}
 		// The upstream accounted for a received stale run, so the feed brings none of it unless
 		// a new upstream subscription supersedes the run.
-		for (run, given) in self.drops.overlapping(&hole) {
+		for (run, given) in self.cache_state().drops.map.overlapping(&hole) {
 			if given.stale_budget().is_some() {
 				let run = run.start.max(hole.start)..run.end.min(hole.end);
 				rest.remove(run.clone());
@@ -2359,7 +2405,7 @@ impl TrackState {
 		}
 		for hole in rest.iter() {
 			let mut from = hole.start;
-			for arrived in self.arrivals.accounted(hole.clone()) {
+			for arrived in self.cache_state().production.arrivals.accounted(hole.clone()) {
 				if from < arrived.start {
 					gap(from..arrived.start, &mut out);
 				}
@@ -2554,6 +2600,7 @@ fn inbox_floor(low: u64, taken: &Delivered) -> u64 {
 
 fn backfill(state: &TrackState, run: ops::Range<u64>) -> RangeSet<u64> {
 	state
+		.cache_state()
 		.lookup
 		.range(run)
 		.filter(|(_, slot)| !slot.is_walked() && slot.serves_end())
@@ -2568,7 +2615,7 @@ pub(super) fn holes(state: &TrackState, run: ops::Range<u64>) -> Vec<ops::Range<
 	if from >= run.end {
 		return holes;
 	}
-	for (&key, slot) in state.lookup.range(from..run.end) {
+	for (&key, slot) in state.cache_state().lookup.range(from..run.end) {
 		if !slot.serves_end() {
 			continue;
 		}

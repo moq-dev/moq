@@ -44,7 +44,8 @@ const MOVED: Record<string, string> = {
 	"/lib/swift/moq": "/lib/swift/",
 	"/lib/go/moq": "/lib/go/",
 	"/lib/go/moq-ffi": "/lib/go/",
-	"/lib/dart/moq": "/lib/dart/",
+	"/lib/dart": "/lib/",
+	"/lib/dart/moq": "/lib/",
 };
 
 // Whole directories that were flattened one level.

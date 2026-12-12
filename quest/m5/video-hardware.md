@@ -43,7 +43,7 @@ whole hardware set is on hand).
   before `SET_D3D_MANAGER` before the cut, an untested change of its own).
 - **Windows.Graphics.Capture beyond one monitor**: run `just rs wgc` on a
   machine with two monitors and on a hybrid-GPU laptop (a monitor on each
-  adapter), checking that each display id `moq devices` lists opens that display and that the
+  adapter), checking that `display:N` follows `moq devices` and that the
   monitor on the integrated GPU captures. Unplug a captured monitor: WGC
   raised no `Closed` for a destroyed window on Windows 11 25H2, and displays
   have no poll to fall back on, so confirm the stream fails rather than
@@ -54,11 +54,6 @@ whole hardware set is on hand).
   panel reports no readback on an Apple Silicon Mac.
 - **A live camera run per platform**: capture needs device permission that a
   headless or agent process cannot grant itself.
-- **OBS follows its grant on a shaped uplink**: stream from a real OBS build
-  through `tc netem` (or `rs/moq-shaper`), narrow and reopen the link, and
-  confirm the Stats tab's video target drops at once, climbs back over a few
-  seconds, and the encoder output follows (the grant handling in
-  `cpp/obs/src/moq-output.cpp`).
 
 ### PipeWire DMA-BUF capture on KDE
 

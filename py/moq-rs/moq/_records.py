@@ -410,7 +410,7 @@ class QuicConfig:
     ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
     an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
     PING interval is refused. ``gso`` and ``mtu_discovery`` leave the
-    choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs BBR v3. ``qlog`` is a
+    choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs KBR. ``qlog`` is a
     directory, which must exist, for qlog traces.
     ``keylog=True`` writes TLS session secrets to the file ``SSLKEYLOGFILE`` names, for
     decrypting a capture; without ``SSLKEYLOGFILE`` the client or server refuses to build.

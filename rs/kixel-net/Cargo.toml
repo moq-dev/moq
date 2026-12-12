@@ -1,0 +1,44 @@
+[package]
+name = "kixel-net"
+description = "Media-agnostic networking primitives, poll transport traits, and sans-IO path-vector router"
+authors = ["Luke Curley"]
+repository = "https://github.com/moq-dev/moq"
+license = "MIT OR Apache-2.0"
+
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+keywords = ["quic", "networking", "routing", "mesh", "transport"]
+categories = ["network-programming"]
+
+[package.metadata.docs.rs]
+features = ["async"]
+
+[features]
+default = []
+# Runtime-backed driver helpers and async wrappers for poll methods. Off by default:
+# the sans-IO router, poll transport traits, and data types stay available without it.
+async = ["kio/async", "kio/runtime"]
+
+# Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
+fuzz = ["async", "kio/sim"]
+
+# Test-only constants and helpers for downstream crates' dev-dependencies. Off by default.
+test-support = []
+
+[dependencies]
+arrayvec = "0.7"
+bytes = { workspace = true }
+kio = { workspace = true, features = ["macros"] }
+rand = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+serde_json = { workspace = true }
+workspace-hack = { path = "../workspace-hack" }
+
+[lints]
+workspace = true

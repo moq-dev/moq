@@ -10,8 +10,7 @@ use kodecs_v4l::buffer::Type as BufType;
 use kodecs_v4l::capability::Flags;
 use kodecs_v4l::frameinterval::FrameIntervalEnum;
 use kodecs_v4l::framesize::FrameSizeEnum;
-use kodecs_v4l::io::mmap::Stream as MmapStream;
-use kodecs_v4l::io::traits::CaptureStream;
+use kodecs_v4l::io::mmap::{Stream as MmapStream, Streaming};
 use kodecs_v4l::video::Capture;
 use kodecs_v4l::video::capture::Parameters;
 use kodecs_v4l::{Device, Format, FourCC};
@@ -65,45 +64,10 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 			}
 
 			let name = node.name().filter(|name| !name.is_empty()).unwrap_or(capabilities.card);
-			let kind = kind(&capabilities.driver, node.path());
-			Some(super::Camera { id: path, name, kind })
+			Some(super::Camera { id: path, name })
 		})
 		.collect();
 	Ok(cameras)
-}
-
-/// What kind of camera a V4L2 node is, as its driver and the kernel's device
-/// model say: a driver that makes frames in software is virtual, and a USB
-/// camera's port says whether it is wired into the computer or plugged in.
-fn kind(driver: &str, path: &std::path::Path) -> Option<super::CameraKind> {
-	if VIRTUAL.contains(&driver) {
-		return Some(super::CameraKind::Virtual);
-	}
-	let device = std::fs::canonicalize(
-		std::path::Path::new("/sys/class/video4linux")
-			.join(path.file_name()?)
-			.join("device"),
-	)
-	.ok()?;
-	// A UVC node's device is a USB interface, whose parent is the USB device.
-	if !device.to_string_lossy().contains("/usb") {
-		return None;
-	}
-	removable(&std::fs::read_to_string(device.parent()?.join("removable")).ok()?)
-}
-
-/// The V4L2 drivers that make frames in software rather than from a sensor.
-const VIRTUAL: [&str; 2] = ["vivid", "v4l2 loopback"];
-
-/// A USB device's `removable` attribute as a camera kind: its port is wired
-/// into the computer, or one a device is plugged into. Ports the firmware does
-/// not describe read `unknown`, which says nothing.
-fn removable(value: &str) -> Option<super::CameraKind> {
-	match value.trim() {
-		"fixed" => Some(super::CameraKind::BuiltIn),
-		"removable" => Some(super::CameraKind::External),
-		_ => None,
-	}
 }
 
 /// Whether the device offers a capture format [`Source`] converts.
@@ -368,7 +332,7 @@ impl Source {
 }
 
 pub(crate) struct Camera {
-	stream: MmapStream,
+	stream: MmapStream<Streaming>,
 	source: Source,
 	width: u32,
 	height: u32,
@@ -403,6 +367,9 @@ impl Camera {
 		let mut stream = MmapStream::with_buffers(&device, BufType::VideoCapture, BUFFER_COUNT)
 			.map_err(|e| Error::codec(anyhow::anyhow!("V4L2 stream init: {e}")))?;
 		stream.set_timeout(READ_TIMEOUT);
+		let stream = stream
+			.start()
+			.map_err(|(e, _)| Error::SourceUnavailable(format!("V4L2 camera {name}: stream on: {e}")))?;
 
 		tracing::info!(device = %name, width, height, "opened V4L2 capture");
 		Ok(Self {
@@ -419,7 +386,7 @@ impl Camera {
 	/// Pull the next frame. Blocks one frame interval, or at most [`READ_TIMEOUT`];
 	/// the pump thread calls this in a loop and checks its stop flag between calls.
 	fn read(&mut self) -> Result<pump::Read, Error> {
-		let (buf, meta) = match CaptureStream::next(&mut self.stream) {
+		let (buf, meta) = match self.stream.next_frame() {
 			Ok(next) => next,
 			// No frame yet. The stream stays open, so a slow camera can still start.
 			Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(pump::Read::Idle),

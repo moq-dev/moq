@@ -70,6 +70,14 @@ cmaf name url='http://localhost:4443' *args:
     cargo build --bin moq
     just ffmpeg-cmaf "media/{{ name }}.mp4" | cargo run --bin moq -- "${@:3}" --connect "{{ url }}" --broadcast "{{ name }}.hang" import fmp4
 
+# Publish the looped CEA-608 fixture as cc608.hang; the import extracts its CC1 captions into a
+# cea608 text track, which moq-watch shows when its `captions` attribute names that track.
+[positional-arguments]
+cc608-pub url='http://localhost:4443' *args:
+    [ -f media/cc608-avc1.mp4 ] || just cc608
+    cargo build --bin moq
+    just ffmpeg-cmaf media/cc608-avc1.mp4 | cargo run --bin moq -- "${@:2}" --connect "$1" --broadcast cc608.hang import fmp4
+
 # Publish a test picture, two audio tracks, and WebVTT captions over fMP4 (requires GPAC).
 [positional-arguments]
 audio-languages url='http://localhost:4443' *args:
@@ -145,6 +153,57 @@ serve-hls name port="8000":
 [positional-arguments]
 clock action url="http://localhost:4443" *args:
     cargo run -p moq-tokio --example clock -- --connect "{{ url }}" --broadcast "clock" "${@:3}" "{{ action }}"
+
+# --- Fixtures ---
+
+# Generate CEA-608 CC1 caption fixtures and check them with ffmpeg's 608 decoder.
+# cc608.mp4 keeps the encoder's in-band SPS/PPS; cc608-avc1.mp4 is a strict avc1 shape with
+# parameter sets only in avcC. Both carry a caption SEI on every frame, one frame per fragment
+# (-frag_duration in microseconds), and an AAC beep track. The files land in `out`, by default the
+# gitignored media/.
+[positional-arguments]
+cc608 out='media':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    out="$1"
+    # The oracle quotes the path inside an ffmpeg filtergraph, where a single quote cannot appear.
+    if [[ "$out" == *"'"* ]]; then
+    	echo "cc608: the output directory must not contain a single quote: $out" >&2
+    	exit 1
+    fi
+    mkdir -p "$out"
+
+    # -bf 0 keeps decode order equal to display order, which the injector relies on.
+    ffmpeg -hide_banner -v warning -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 30 -an \
+    	-c:v libx264 -bf 0 -g 30 -keyint_min 30 -sc_threshold 0 \
+    	-bsf:v h264_mp4toannexb -f h264 "$tmp/base.h264"
+    bun ../../test/cc608/inject.ts "$tmp/base.h264" "$tmp/cc608.h264" --srt "$tmp/expected.srt"
+
+    # A 440 Hz beep for the first 100 ms of every second, so A/V sync is easy to check by ear.
+    ffmpeg -hide_banner -v warning -y -f lavfi -i "aevalsrc='0.5*sin(2*PI*440*t)*lt(mod(t,1),0.1)':s=48000:d=30" \
+    	-c:a aac -b:a 96k "$tmp/audio.m4a"
+
+    # Raw H.264 has no timestamps; setts gives frame N the time N/30 s.
+    ts='setts=pts=N/(30*TB):dts=N/(30*TB)'
+    ffmpeg -hide_banner -v warning -y -i "$tmp/cc608.h264" -i "$tmp/audio.m4a" -map 0:v -map 1:a -c copy -bsf:v "$ts" \
+    	-f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 "$out/cc608.mp4"
+    ffmpeg -hide_banner -v warning -y -i "$tmp/cc608.h264" -i "$tmp/audio.m4a" -map 0:v -map 1:a -c copy \
+    	-bsf:v "$ts,filter_units=remove_types=7|8" -tag:v avc1 \
+    	-f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 "$out/cc608-avc1.mp4"
+
+    # The oracle: ffmpeg's 608 decoder must report the script's text at its frame times.
+    for file in "$out/cc608.mp4" "$out/cc608-avc1.mp4"; do
+    	ffmpeg -hide_banner -v warning -y -f lavfi -i "movie='$file'[out0+subcc]" -map 0:1 -c:s srt "$tmp/decoded.srt"
+    	# Drop the styling ffmpeg wraps around each cue.
+    	sed -e 's/<font face="Monospace">{\\an7}//' -e 's#</font>##' "$tmp/decoded.srt" > "$tmp/actual.srt"
+    	if ! diff -u "$tmp/expected.srt" "$tmp/actual.srt"; then
+    		echo "$file: ffmpeg's 608 decoder does not match the caption script" >&2
+    		exit 1
+    	fi
+    	echo "$file: captions match"
+    done
 
 # --- GStreamer ---
 

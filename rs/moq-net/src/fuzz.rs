@@ -4,7 +4,7 @@
 //!
 //! Each codec target takes raw fuzzer bytes, drives a decoder, and checks that whatever
 //! came out survives a re-encode; the session targets are described in `session`. The bodies live in the crate
-//! rather than in `fuzz/fuzz_targets/` because the `lite` and `ietf` modules are
+//! rather than in the root `fuzz/` package's shims because the `lite` and `ietf` modules are
 //! private modules, so an outside harness cannot reach a single decoder. Keeping them
 //! here also lets the tests in `src/fuzz/tests.rs` replay them on stable, which is what turns a crash
 //! the fuzzer found into a regression `just check` runs.
@@ -21,6 +21,9 @@ pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite};
 
+/// Lite-07 claims and request edits for the claims bench.
+#[cfg(feature = "fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 
@@ -266,7 +269,7 @@ impl Standbys {
 	}
 }
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-net/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("lite", lite_wire),
 	("announce", announce_stream),
@@ -608,7 +611,7 @@ pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::C
 /// A fresh identity as a session mints one for a route an older wire delivered, for tests
 /// outside the crate that route one without an older session.
 pub fn minted_identity() -> crate::Identity {
-	crate::Identity::minted()
+	crate::identity::minted()
 }
 
 /// A peer's wire route: its hop ids, cost, and identity at an epoch, as a session
@@ -699,6 +702,8 @@ fn route_port(role: crate::route::relay::Role) -> crate::route::relay::Port {
 		cost: 1,
 		priority: 0,
 		upstream: false,
+		local: false,
+		view_local: false,
 		role,
 	}
 }
@@ -755,7 +760,7 @@ impl RouteNode {
 		for i in 0..claims {
 			let path = Path::new(&format!("live/{i}")).unwrap();
 			let live = crate::route::relay::Change::Live(route_claim(0, 0));
-			node.own(false, (path, identity.clone()), live);
+			node.own(Default::default(), (path, identity.clone()), live);
 		}
 		let streams = (streams.iter().enumerate())
 			.map(|(i, prefix)| {
@@ -781,7 +786,7 @@ impl RouteNode {
 			false => crate::route::relay::Change::Ended,
 		};
 		let broadcast = (Path::new(path).unwrap(), self.identity.clone());
-		self.node.own(false, broadcast, change);
+		self.node.own(Default::default(), broadcast, change);
 	}
 
 	/// Take every output queued on the streams, returning how many there were.
@@ -1108,6 +1113,19 @@ impl ProbeTarget {
 			std::task::Poll::Ready(target) => Some(target.as_bps()),
 			std::task::Poll::Pending => None,
 		}
+	}
+}
+
+/// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
+/// counts the subscription as its own reader, for the bandwidth bench.
+pub fn watch(track: &crate::track::Producer, allocator: &crate::bandwidth::Allocator) -> crate::track::Subscriber {
+	let scope = crate::stats::Session::default()
+		.with_audience(allocator.audience())
+		.egress(crate::Path::default());
+	let pending = track.consume().with_stats(scope).subscribe(None).into_inner();
+	match pending.poll_ok(&kio::Waiter::noop()) {
+		std::task::Poll::Ready(Ok(subscriber)) => subscriber,
+		_ => panic!("a local track resolves at once"),
 	}
 }
 

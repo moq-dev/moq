@@ -13,7 +13,7 @@ import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
-import type { Limits } from "../util/limits.ts";
+import { LIMITS, type Limits } from "../util/limits.ts";
 import { wireOf } from "../wire.ts";
 import { DatagramsInfo } from "./datagram.ts";
 import { Publisher } from "./publisher.ts";
@@ -295,7 +295,7 @@ test("a peer's malformed listing closes the session", async () => {
 
 test("a listing past the announces cap is reset, and the session stays", async () => {
 	const cap = 3;
-	const { subscriber, listed, closing } = handPlayed({ limits: { announces: cap } });
+	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, announces: cap } });
 	const tracks = subscriber.consume(Path.from("room")).tracks();
 	const peer = await listed();
 	// Read in step: the reset withdraws whatever adds are still unread.

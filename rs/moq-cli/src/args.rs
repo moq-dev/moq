@@ -407,6 +407,19 @@ impl Invocation {
 					output.display()
 				);
 			}
+			if let ExportSink::Ts(ts) = &export.sink
+				&& let Some(url) = &ts.rtp
+			{
+				let Some(rate) = ts.rtp_rate else {
+					anyhow::bail!("--rtp needs --rtp-rate: the multiplex's exact rate, the same on every leg");
+				};
+				moq_mux::container::ts::rtp::Packetizer::new(rate, 0)?;
+				crate::subscribe::rtp_destination(url)?;
+				anyhow::ensure!(
+					!Duration::from(ts.delay).is_zero(),
+					"--rtp needs a --delay: without one no clock paces the datagrams"
+				);
+			}
 			if let Some(stdout) = export.sink.container()
 				&& matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265)
 			{
@@ -848,6 +861,9 @@ pub enum ImportSource {
 	H264,
 	/// Fragmented MP4 / CMAF from stdin.
 	Fmp4(Fmp4Import),
+	/// Regular or fragmented MP4 from stdin, with its `moov` before or after its media. One with
+	/// its `moov` last is refused past 64 MiB of media; `ffmpeg -movflags +faststart` moves it.
+	Mp4,
 	/// MPEG-TS from stdin.
 	Ts(TsImport),
 	/// FLV / RTMP container from stdin.
@@ -879,6 +895,7 @@ impl ImportSource {
 		Some(match self {
 			Self::H264 => PublishFormat::H264,
 			Self::Fmp4(args) => PublishFormat::Fmp4 { cmaf: args.cmaf },
+			Self::Mp4 => PublishFormat::Mp4,
 			Self::Ts(args) if args.passthrough => PublishFormat::TsPassthrough {
 				pcr_pid: args.pcr_pid.map(|pid| pid.0),
 			},
@@ -924,6 +941,7 @@ impl ImportSource {
 			Self::Capture(_) => Some("`import capture` has no clean end"),
 			Self::H264
 			| Self::Fmp4(_)
+			| Self::Mp4
 			| Self::Ts(_)
 			| Self::Flv
 			| Self::Hls(_)
@@ -1048,7 +1066,8 @@ pub struct Export {
 
 	/// Publish feedback where the broadcast's catalog solicits it: a `<NAME>.echo` broadcast
 	/// under the catalog's `echo` path, reporting what each rendition this export reads has
-	/// received. One path segment, not starting with `.`. The stdout container exports only.
+	/// received. One path segment, not starting with `.`. Container exports to stdout or
+	/// `--rtp` only.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 
@@ -1145,9 +1164,12 @@ impl ExportSink {
 		}
 	}
 
-	/// Whether this sink writes to stdout (the container formats but `mp4`, and the report sinks).
+	/// Whether this sink writes to stdout (the container formats but `mp4` and `ts --rtp`, and the
+	/// report sinks).
 	pub fn is_stdout(&self) -> bool {
-		self.container().is_some_and(|container| container.output.is_none()) || self.report().is_some()
+		self.container()
+			.is_some_and(|container| container.output.is_none() && container.rtp.is_none())
+			|| self.report().is_some()
 	}
 
 	/// The container format and its options, when this sink is one. The fragment cap is
@@ -1162,6 +1184,7 @@ impl ExportSink {
 			mux_rate: None,
 			passthrough: false,
 			output: None,
+			rtp: None,
 		};
 		let buffered = |format, args: &Buffered| ContainerSink {
 			format,
@@ -1172,6 +1195,7 @@ impl ExportSink {
 			mux_rate: None,
 			passthrough: false,
 			output: None,
+			rtp: None,
 		};
 		Some(match self {
 			Self::Fmp4(args) => ContainerSink {
@@ -1196,6 +1220,11 @@ impl ExportSink {
 				mux_rate: args.mux_rate,
 				passthrough: args.passthrough,
 				output: None,
+				rtp: args.rtp.clone().map(|destination| crate::subscribe::RtpArgs {
+					destination,
+					rate: args.rtp_rate.unwrap_or_default(),
+					ssrc: args.ssrc,
+				}),
 			},
 			Self::Flv(args) => buffered(SubscribeFormat::Flv, args),
 			Self::H264(args) => container(SubscribeFormat::H264, args),
@@ -1221,6 +1250,8 @@ pub struct ContainerSink {
 	pub passthrough: bool,
 	/// The file a recording writes (`mp4` only); the rest write to stdout.
 	pub output: Option<PathBuf>,
+	/// Send the passthrough multiplex as RTP instead of stdout (`ts` only).
+	pub rtp: Option<crate::subscribe::RtpArgs>,
 }
 
 /// Staleness options for stdout sinks without a fixed release delay.
@@ -1257,8 +1288,9 @@ impl Container {
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Buffered {
-	/// How long after its decode time each frame is written (e.g. `500ms`); late frames are dropped.
-	/// The same delay bounds source staleness. Zero writes each frame as soon as it is read and
+	/// How long after its decode time each frame is written (e.g. `500ms`); frames a stall made
+	/// late are dropped, while a source that pauses past it re-anchors the output a delay behind
+	/// its frames after the pause. The same delay bounds source staleness. Zero writes each frame as soon as it is read and
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
 	#[usage(long, default = "500ms")]
 	pub delay: moq_tokio::cli::Duration,
@@ -1301,9 +1333,9 @@ pub struct BufferedFragmented {
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Transport {
 	/// How far behind the source the output runs (e.g. `2s`), like an SRT receiver's latency,
-	/// including how far ahead of its decode time each frame is sent. A frame that arrives
-	/// later than this is dropped, and a stalled group is skipped once it falls this far
-	/// behind the newest content.
+	/// including how far ahead of its decode time each frame is sent. A frame a stall made later
+	/// than this is dropped (a source that pauses past it re-anchors the output instead), and a
+	/// stalled group is skipped once it falls this far behind the newest content.
 	#[usage(long, default = "1s")]
 	pub delay: moq_tokio::cli::Duration,
 
@@ -1329,11 +1361,38 @@ pub struct Transport {
 	pub mux_rate: Option<u64>,
 
 	/// Write the multiplex an `import ts --passthrough` published back out byte-identical,
-	/// paced on its own PCR, `--delay` behind it. Packets that arrive later than that are
+	/// paced on its own PCR, `--delay` behind it. Packets a stall made later than that are
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
 	/// packets verbatim from its first group, so the seam shows as each PID's continuity break.
 	#[usage(long, conflicts("--mux-rate"))]
 	pub passthrough: bool,
+
+	/// Send `--passthrough`'s multiplex as RTP (RFC 2250) to `udp://HOST:PORT` instead of
+	/// stdout, for an SMPTE ST 2022-7 pair: seven packets a datagram, numbered and stamped by
+	/// their place on the source's PCR at `--rtp-rate`, so exports of one constant-rate source
+	/// through independent importers and relays send the same datagrams. A datagram the export
+	/// cannot place as its partner does, at a join, a loss or a clock break, is withheld. Each
+	/// goes out about 125 ms after the time of its last packet, the most a PCR interval runs with
+	/// margin for a late run; one already past that when the PCRs confirm it, as while the export
+	/// anchors, is withheld. A PCR stepping back, as a looped playout does, jumps the sequence
+	/// numbers and timestamps back alike on every leg. Every
+	/// leg needs the same `--rtp-rate` and `--ssrc` and a wall clock within a minute of the
+	/// others', from which each counts the PCR's wraps.
+	#[usage(long, value_name = "URL", requires = "--passthrough")]
+	pub rtp: Option<String>,
+
+	/// The exact constant rate of the multiplex, in bits per second, at which `--rtp` places its
+	/// packets on the PCR. The export fails once the PCRs show it runs at another.
+	#[usage(long, requires = "--rtp")]
+	pub rtp_rate: Option<u64>,
+
+	/// The SSRC `--rtp` sends under. Defaults to an FNV-1a hash of the broadcast's path from the
+	/// relay's root, `--connect`'s URL path as written, percent-encoding included, joined with
+	/// `--broadcast`: alike on every leg naming that broadcast by the same path. Legs reaching it
+	/// by different paths, such as through relay grants mounting it under different roots, must
+	/// set the same `--ssrc`.
+	#[usage(long, requires = "--rtp")]
+	pub ssrc: Option<u32>,
 
 	/// The released spelling of [`Self::follow`].
 	#[usage(long = "linger", hide = true)]
@@ -1640,6 +1699,90 @@ mod tests {
 		};
 		let stdout = export.sink.container().unwrap();
 		assert_eq!((stdout.follow, stdout.stitch), (Duration::from_secs(10), true));
+	}
+
+	/// `export ts --passthrough --rtp` sends RTP at the rate it is told and leaves stdout to
+	/// another stage; it needs that rate, filling a datagram a second at least, a UDP destination
+	/// with a port and a delay to pace by,
+	/// refused before anything dials, and `--mux-rate` stays refused beside it.
+	#[test]
+	fn export_ts_passthrough_rtp_needs_a_rate_and_leaves_stdout() {
+		let parse = |args: &[&str]| {
+			let mut argv = vec!["moq", "export", "--broadcast", "b", "ts", "--passthrough"];
+			argv.extend_from_slice(args);
+			Invocation::try_parse_from(argv)
+		};
+		let rtp = ["--rtp", "udp://239.1.1.1:5004", "--rtp-rate", "26000000"];
+		let cli = parse(&[&rtp[..], &["--ssrc", "7"]].concat()).unwrap();
+		cli.validate().unwrap();
+		let Command::Export(export) = &cli.stages[0] else {
+			panic!("not an export");
+		};
+		let sink = export.sink.container().unwrap();
+		assert_eq!(
+			sink.rtp,
+			Some(crate::subscribe::RtpArgs {
+				destination: "udp://239.1.1.1:5004".into(),
+				rate: 26_000_000,
+				ssrc: Some(7),
+			})
+		);
+		assert!(!export.sink.is_stdout());
+		parse(&rtp).unwrap().validate().unwrap();
+		parse(&["--rtp", "udp://[::1]:5004", "--rtp-rate", "1000000"])
+			.unwrap()
+			.validate()
+			.unwrap();
+
+		assert!(parse(&[&rtp[..], &["--mux-rate", "26000000"]].concat()).is_err());
+		let err = parse(&["--rtp", "udp://239.1.1.1:5004"])
+			.unwrap()
+			.validate()
+			.unwrap_err();
+		assert!(err.to_string().contains("--rtp needs --rtp-rate"), "{err}");
+		for rate in ["0", "10527"] {
+			let err = parse(&["--rtp", "udp://239.1.1.1:5004", "--rtp-rate", rate])
+				.unwrap()
+				.validate()
+				.unwrap_err();
+			assert!(
+				err.to_string().contains("less than a datagram a second"),
+				"{rate}: {err}"
+			);
+		}
+		for url in [
+			"239.1.1.1:5004",
+			"udp://239.1.1.1",
+			"udp://239.1.1.1:0",
+			"udp://:5004",
+			"rtp://h:5004",
+		] {
+			let err = parse(&["--rtp", url, "--rtp-rate", "26000000"])
+				.unwrap()
+				.validate()
+				.unwrap_err();
+			assert!(err.to_string().contains("udp://HOST:PORT"), "{url}: {err}");
+		}
+		let err = parse(&[&rtp[..], &["--delay", "0s"]].concat())
+			.unwrap()
+			.validate()
+			.unwrap_err();
+		assert!(err.to_string().contains("--rtp needs a --delay"), "{err}");
+		for flags in [&["--rtp-rate", "26000000"][..], &["--ssrc", "7"]] {
+			assert!(parse(flags).is_err(), "{flags:?} without --rtp must not start a run");
+		}
+		let argv = [
+			"moq",
+			"export",
+			"--broadcast",
+			"b",
+			"ts",
+			"--rtp",
+			"udp://h:5004",
+			"--rtp-rate",
+			"1",
+		];
+		assert!(Invocation::try_parse_from(argv).is_err(), "--rtp without --passthrough");
 	}
 
 	fn export(flags: &[&str]) -> Result<Invocation, ParseError> {

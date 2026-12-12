@@ -1,18 +1,19 @@
 # Fuzzing moq-mux
 
 Coverage-guided fuzzing of the media parsers an untrusted publisher reaches: the fMP4,
-Matroska, MPEG-TS, and FLV importers (fMP4, HLS, SRT, and RTMP ingest), the Annex-B and
-AV1 OBU splitters, the CMAF fragment decoder, the hang and MSF catalog consumers
-(catalog subscription), the LOC frame decoder (every LOC subscriber), and the repair of
-a crashed MP4 recording (`moq repair`).
+regular MP4, Matroska, MPEG-TS, and FLV importers (fMP4, HLS, SRT, and RTMP ingest, and
+media files), the regular MP4 sample index, the Annex-B and AV1 OBU splitters, the CMAF
+fragment decoder, the hang and MSF catalog consumers (catalog subscription), the LOC
+frame decoder (every LOC subscriber), and the repair of a crashed MP4 recording
+(`moq repair`).
 
 ```bash
 cargo install --locked cargo-fuzz
 just rs fuzz fmp4
 ```
 
-The targets are `fmp4`, `mkv`, `ts`, `flv`, `cmaf`, `annexb`, `catalog`, `mp4_repair`,
-and `loc`. Extra arguments pass through to libFuzzer, so
+The targets are `fmp4`, `mp4`, `mkv`, `ts`, `flv`, `cmaf`, `annexb`, `catalog`,
+`mp4_repair`, and `loc`. Extra arguments pass through to libFuzzer, so
 `just rs fuzz fmp4 -- -max_total_time=300` bounds a run.
 
 The Nightly workflow runs every target for five minutes, resumes from the previous run's
@@ -20,8 +21,8 @@ minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
 
-The target bodies are not in `fuzz_targets/`; they are in `moq-mux`'s `fuzz`
-module (`src/fuzz.rs`), and the files here are shims that also register its counting
+The target bodies are not in the shims in `fuzz/fuzz_targets/moq-mux/`; they are in `moq-mux`'s `fuzz`
+module (`src/fuzz.rs`), and the shims also register its counting
 allocator. `just check` replays the same bodies on the pinned stable toolchain, bound
 included, so a failure found here becomes a regression test that CI runs without anyone
 installing cargo-fuzz.
@@ -29,18 +30,19 @@ installing cargo-fuzz.
 `just rs fuzz` regenerates `seeds/` from `moq_mux::fuzz::seeds()` before each run: the
 crate's media fixtures, wrapped in each target's framing. libFuzzer writes what it
 discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/` and `artifacts/`. `just rs fuzz --minimize <target>` shrinks the corpus once it
+`seeds/`. `just rs fuzz --minimize <target>` shrinks the corpus once it
 has grown.
 
-Calling `cargo fuzz` directly skips `just rs fuzz`, which turns off the release
-profile's fat LTO (it drops the sanitizer-coverage globals, so the link fails) and
-symbol stripping. Prefix direct calls with
-`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=none`.
+Every target is a binary of the one `fuzz/` package at the repository root, its own
+workspace so nothing else compiles libFuzzer. Call `cargo fuzz` directly from the root
+with `--fuzz-dir fuzz`, after `cp Cargo.lock fuzz/Cargo.lock` so the dependencies resolve
+as the root workspace pins them, as `just rs fuzz` does.
 
 ## Input framing
 
-- `fmp4`, `mkv`, `ts`, `flv`: a write size byte (0 for the whole input), then the
-  container bytes, written in pieces of that size as ingest reads a socket.
+- `fmp4`, `mp4`, `mkv`, `ts`, `flv`: a write size byte (0 for the whole input), then the
+  container bytes, written in pieces of that size as ingest reads a socket. `mp4` also
+  indexes the same bytes through a seekable reader first.
 - `annexb`: a selector byte whose remainder modulo 3 picks H.264, H.265, or AV1 and whose
   quotient is the write size, then the stream.
 - `cmaf`: a big-endian `u16` init segment length, the init segment, then one moof+mdat
@@ -63,11 +65,11 @@ every box of it decodes, ending with the `moov` the repair appended.
 
 ## When something fails
 
-libFuzzer writes the input to `artifacts/<target>/crash-<hash>` and prints the `cargo fuzz`
-command to reproduce it (add the prefix above). Fix the bug, then commit the input:
+libFuzzer writes the input to `fuzz/artifacts/<target>/crash-<hash>` and prints the `cargo fuzz`
+command to reproduce it. Fix the bug, then commit the input:
 
 ```bash
-cp rs/moq-mux/fuzz/artifacts/fmp4/crash-<hash> rs/moq-mux/fuzz/regressions/fmp4/
+cp fuzz/artifacts/fmp4/crash-<hash> rs/moq-mux/fuzz/regressions/fmp4/
 ```
 
 `fuzz::tests::regressions` replays everything under `regressions/<target>/` as part of
