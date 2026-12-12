@@ -3,7 +3,7 @@ import type { Session as Qmux, SessionOptions as QmuxOptions, Version as QmuxVer
 import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
 import { vacant } from "../auth_session.ts";
-import type { Viewers } from "../bandwidth.ts";
+import { type Allocator, audience, type Viewers } from "../bandwidth.ts";
 import {
 	ConnectTimeout,
 	error,
@@ -306,6 +306,13 @@ export interface ConnectProps {
 	viewers?: Viewers;
 
 	/**
+	 * The send allocator whose reservations claim only for the tracks this session's peer reads.
+	 *
+	 * @internal Set by `Connection.Reload`, which owns it across reconnects.
+	 */
+	allocator?: Allocator;
+
+	/**
 	 * Maximum time for one connect, covering the dial and the MoQ handshake, which has no
 	 * deadline of its own (default: 30 s). `null` waits forever. Past it, the connect rejects
 	 * with {@link ConnectTimeout} and closes whatever it had opened.
@@ -534,6 +541,7 @@ async function connectInner(
 		carry: carried(presented, signed),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
+		audience: props.allocator && audience(props.allocator),
 		...link(props),
 	});
 

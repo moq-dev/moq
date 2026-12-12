@@ -52,6 +52,10 @@ exclude = [
     { path = "**/target/**", format = "sdist" },
     # Media fixtures are only read by Rust tests, not source installs.
     { path = "**/test_data/**", format = "sdist" },
+    # The Nix build plan (and its --check scratch) is for nix/crates.nix alone.
+    { path = "rs/Cargo.nix", format = "sdist" },
+    { path = "rs/.Cargo-check.*", format = "sdist" },
+    { path = "rs/crate-hashes.json", format = "sdist" },
 ]
 
 # Listed explicitly (not `py/*`) so build output like py/dist isn't mistaken

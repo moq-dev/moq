@@ -9,15 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `broadcast::Producer::reserve_unlisted_track`, a reservation no track listing ever names, read only by a subscriber who knows its name.
-- `track::Producer::abort_handle`, a `track::AbortHandle` that aborts the track, unlisting it first, without keeping it open, for an owner that hands the producer out and ends the track on its own shutdown.
-- `transport::SETUP_RECEIVE_WINDOW`, the connection credit a server offers before it admits a session: enough for the SETUP and one in-band AUTH.
-- `Server::with_allocator`, the accepting mirror of `Client::with_allocator`: every session the server accepts reserves into one `bandwidth::Allocator` and probes for the sum, instead of each starting an empty registry.
-- `stats::Session::tracks` and `stats::Session::carries`: the tracks one session serves its peer, each with its open subscriptions and the payload sent on it (`stats::TrackEntry`). Kept on the session only, so published stats gain no per-track rows.
+- `server::Handshake::without_publisher` and `without_subscriber` clear an origin the `Server` builder set, for a session admitted for only one direction.
+- `stats::Session::tracks` and `stats::Session::track`: the tracks one session serves its peer, stream and datagram alike, each with its egress counts (`stats::TrackEntry`, `stats::TrackTraffic`). Kept on the session only, so published stats gain no per-track rows.
 
 ### Deprecated
 
 - `Versions::filter` and `Versions::select`. Use `Versions::contains` (or iterate the set) instead.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-net-v0.3.24...moq-net-v0.22.0) - 2026-12-06
+
+### Added
+
+- `broadcast::Producer::reserve_unlisted_track`, a reservation no track listing ever names, read only by a subscriber who knows its name.
+- `transport::SETUP_RECEIVE_WINDOW`, the connection credit a server offers before it admits a session: enough for the SETUP and one in-band AUTH.
+- `Server::with_allocator`, the accepting mirror of `Client::with_allocator`: every session the server accepts reserves into one `bandwidth::Allocator` and probes for the sum, instead of each starting an empty registry.
 
 ## [0.3.24](https://github.com/moq-dev/moq/compare/moq-net-v0.3.23...moq-net-v0.3.24) - 2026-11-23
 

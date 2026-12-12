@@ -562,8 +562,8 @@ fn report_returns_detail_and_prunes() {
 	assert!(drain(&stats).traffic.is_empty(), "nothing left after the prune");
 }
 
-#[test]
-fn report_keeps_idle_but_announced_entry() {
+#[kio::test]
+async fn report_keeps_idle_but_announced_entry() {
 	// A broadcast with a live announce guard but no traffic must stay in
 	// the registry indefinitely: announces_started != announces_ended means a
 	// subscription could still begin at any moment.
@@ -876,8 +876,8 @@ fn retag_moves_presence() {
 	assert_eq!(snap(&gold), Some((1, 1)), "the session closes on its current tier");
 }
 
-#[test]
-fn retag_moves_subsequent_traffic() {
+#[kio::test]
+async fn retag_moves_subsequent_traffic() {
 	let stats = test_stats();
 	let gold = Tier::new(crate::Path::from_static("gold"));
 	let ctx = stats
@@ -1300,8 +1300,8 @@ fn fetch_counts_separately_from_subscriptions() {
 	assert_eq!(r.broadcasts_started, 0);
 }
 
-#[test]
-fn announce_guard_records_bytes_on_open_and_close() {
+#[kio::test]
+async fn announce_guard_records_bytes_on_open_and_close() {
 	// The announce guard bumps `announces_started` + the path length on open, and
 	// `announces_ended` + the path length again on drop.
 	let stats = test_stats();

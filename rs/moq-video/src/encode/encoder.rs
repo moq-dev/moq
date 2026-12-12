@@ -50,6 +50,25 @@ impl Codec {
 	}
 }
 
+impl std::fmt::Display for Codec {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.as_str())
+	}
+}
+
+/// Parses the lowercase name [`Codec::as_str`] writes.
+impl std::str::FromStr for Codec {
+	type Err = Error;
+
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		match s {
+			"h264" => Ok(Self::H264),
+			"h265" => Ok(Self::H265),
+			other => Err(Error::UnsupportedConfig(format!("unknown video codec: {other}"))),
+		}
+	}
+}
+
 /// Which encoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -156,7 +175,7 @@ pub struct Applied {
 
 impl Applied {
 	// A confirmed preset disables frame reordering even when the bitstream omits its bound.
-	fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
+	pub(crate) fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
 		self.preset.map(|_| 0).or(parsed)
 	}
 
@@ -404,9 +423,7 @@ pub struct Config {
 	/// [`Sink`](super::Sink) is its own thread: a caller fanning one decoded
 	/// picture out to several encoders (a transcode ladder) hands each the
 	/// native frame and keeps the per-encoder pixel work off its own threads.
-	/// On Apple platforms a `Sink` encodes inline, so the scale runs on the
-	/// caller there. External Vulkan inputs the backend scales on the GPU are
-	/// left to it.
+	/// External Vulkan inputs the backend scales on the GPU are left to it.
 	///
 	/// A scaled frame keeps its source's space, and an unlabelled one is labelled
 	/// with what [`Color::infer`] guesses for its original size. Set
@@ -974,6 +991,14 @@ mod tests {
 	use super::*;
 
 	use crate::{I420, Surface};
+
+	#[test]
+	fn codec_names_round_trip() {
+		for codec in [Codec::H264, Codec::H265] {
+			assert_eq!(codec.to_string().parse::<Codec>().unwrap(), codec);
+		}
+		assert!(matches!("vp9".parse::<Codec>(), Err(Error::UnsupportedConfig(_))));
+	}
 
 	#[test]
 	fn reorder_is_declared_only_for_confirmed_controls() {

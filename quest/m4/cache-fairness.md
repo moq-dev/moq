@@ -42,8 +42,9 @@ as per-tenant accounts in the pool with debt charged to the tenant over its
 share, before building.
 
 Open, for the design: what keys a tenant, such as the grant root, which
-exists today. Pick the same key as
-[broadcast fairness](/quest/m5/broadcast-fairness.md)'s tenant keying.
+exists today (cluster broadcast fairness in
+[moq-dev/moq#11267](https://github.com/moq-dev/moq/issues/11267) was closed as
+speculative until auth carries tenant identity).
 
 Decided 2026-11-22 (/quest-plan on evicting the latest group and reordering
 the LRU; the maintainer confirmed that goal, then asked the agent to judge
@@ -110,6 +111,8 @@ replaced it.
 
 Note (2026-12-06): [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md) will unpin already-read live-group bytes (Tiers 1-3) on reflyable copies from `Pool::pinned`, keeping Tier 0 (unread pacing bytes) plus origin floors and consumer pins protected and retaining per-session `live_edges` to bound Tier 0. That supersedes the 2026-11-22 notes above calling for recency-only eviction across all tiers and removing `live_edges`; the measurement here runs once `dynamic-tail` (part of `unbounded-groups`) lands.
 
+Decided 2026-12-07 (maintainer, `/quest-import` of [#11121](https://github.com/moq-dev/moq/issues/11121)): ✅ fold cross-track tier-ordered shedding into this quest's post-`dynamic-tail` mixed-workload measurement (rejected: a standalone quest introducing pool-wide per-tier LRU queues ahead of measurement, which also collides with [moq-dev/moq#2526](https://github.com/moq-dev/moq/pull/2526)'s removal of write-path global locks). Include cross-track tier inversion (an active live track shedding its Tier 2/3 under `pay_debt` while a quiet track keeps Tier 4/5) in the measurement, and propose a lock-free cross-track mechanism only if measurements show real harm.
+
 Public API: likely a relay cache setting if per-tenant shares need a knob.
 Wire: none.
 
@@ -117,7 +120,10 @@ Wire: none.
 
 - [Unbounded groups](/quest/m3/unbounded-groups/README.md) - waits for all children, including `dynamic-tail`'s Tier 0-4 unpinning and eviction order
 
+## Closes
+
+- [#11121](https://github.com/moq-dev/moq/issues/11121)
+
 ## Related
 
 - [Tiered RAM-governed live-group cache and warm-start head](/quest/m3/unbounded-groups/dynamic-tail.md) - will unpin already-read live-group bytes into Tier 1-3 eviction
-- [Broadcast fairness](/quest/m5/broadcast-fairness.md) - the same tenant fair share on cluster links

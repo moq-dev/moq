@@ -37,8 +37,10 @@ server, client), moq-relay (web, shutdown, uring), moq-mux's container
 consumer, moq-hls's server (its path follower and each
 broadcaster's driver), moq-rtmp, moq-rtsp, moq-srt, moq-webrtc, moq-transcode,
 moq-video's encode producer, moq-cli's play path, moq-bench, and qmux's
-transport. Recount with `rg 'tokio::spawn|spawn_local|task::spawn'` outside
-tests, benches, and binaries before starting.
+transport. `sh/rs/spawn.allow` lists the remaining ones per file, and
+`sh/rs/spawn.py` (`just rs check`) fails until each converted spawn lowers its
+count there. It matches only `tokio::`/`task::` spawn calls, so also recount
+runtime-handle spawns (`handle.spawn(..)`) before starting.
 
 Convert where an owner already polls the work; report the rest. Split per
 crate group if the PR gets large, keeping one problem per PR.
@@ -65,7 +67,7 @@ Changed 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and r
 
 Settled 2026-11-08: the public entry points that leave a task running past their call
 are kept, each on a dependency that already needs a tokio runtime, with the reason at
-the site: moq-hls `Server::broadcaster` (axum), moq-auth `Client::connect` and
+the site: moq-hls `Server::broadcaster` (axum; superseded 2026-12-09 for `0.23` by [hls-server-no-tokio-spawn](/quest/0.23/hls-server-no-tokio-spawn.md)), moq-auth `Client::connect` and
 `attach` (reqwest), moq-webrtc as a whole (moq-tokio, axum, tokio sockets; see its
 crate docs), and moq-video `capture::open` on Linux PipeWire (ashpd), whose portal
 session task closes the session after the returned stream drops. Every other non-test

@@ -310,6 +310,45 @@ impl Error {
 			_ => None,
 		}
 	}
+
+	/// What to do after a connection attempt failed with this error.
+	///
+	/// A dial that never got an answer, timed out, or ran out of retries asks again
+	/// ([`moq_net::Retry::Same`]), as does a local stop. A configuration this client can't use,
+	/// a URL none of its transports dials, a refused GOAWAY redirect, an HTTP status the server
+	/// settled on (see [`Self::status`]), and an HTTP auth rejection never work. A MoQ session error
+	/// keeps moq-net's own verdict, which answers `Same` for any session close whatever its
+	/// code, so check [`Self::is_auth`] first before reconnecting.
+	pub fn retry(&self) -> moq_net::Retry {
+		use moq_net::Retry;
+		if let Self::MoqNet(err) = self {
+			return err.retry();
+		}
+		if self.connect_error().is_some() || self.status().is_some_and(|status| !status_retryable(status)) {
+			return Retry::Never;
+		}
+		match self {
+			// One transport failing says nothing about the other, so the race asks again
+			// unless both halves never work.
+			Self::TransportRace { quic, websocket } => match (quic.retry(), websocket.retry()) {
+				(Retry::Never, Retry::Never) => Retry::Never,
+				_ => Retry::Same,
+			},
+			Self::Io(_)
+			| Self::ConnectFailed
+			| Self::ConnectTimeout(_)
+			| Self::InvalidStatusCode
+			| Self::Reconnect(_)
+			| Self::Stopped => Retry::Same,
+			// A URL the backend can never dial is settled; any other backend failure may pass.
+			Self::Quic(err) => err.retry(),
+			Self::WebSocket(err) => err.retry(),
+			Self::Tcp(err) => err.retry(),
+			#[cfg(unix)]
+			Self::Unix(_) => Retry::Same,
+			_ => Retry::Never,
+		}
+	}
 }
 
 /// What a connection reports when moq-net's reconnect policy fails an attempt or gives up.
@@ -391,6 +430,51 @@ mod tests {
 		assert!(Error::MoqNet(moq_net::Error::Expired).is_auth());
 		assert!(Error::MoqNet(moq_net::SessionError::Expired.into()).is_auth());
 		assert!(Error::MoqNet(moq_net::SessionError::MalformedAuthToken.into()).is_auth());
+	}
+
+	/// A dial that got no answer asks again; one that never works, or that the peer settled, does not.
+	#[test]
+	fn retry_separates_failed_dials_from_settled_ones() {
+		use moq_net::Retry;
+		let websocket = |status| {
+			Error::from(crate::websocket::Error::Connect {
+				message: "upgrade".into(),
+				status,
+			})
+		};
+		let race = |quic: Error, websocket: Error| Error::TransportRace {
+			quic: Arc::new(quic),
+			websocket: Arc::new(websocket),
+		};
+		let cases = [
+			(Error::ConnectFailed, Retry::Same),
+			(Error::ConnectTimeout(std::time::Duration::from_secs(1)), Retry::Same),
+			(Error::Reconnect("gave up".into()), Retry::Same),
+			(Error::Stopped, Retry::Same),
+			(websocket(None), Retry::Same),
+			(websocket(Some(503)), Retry::Same),
+			(websocket(Some(404)), Retry::Never),
+			(crate::ConnectError::Unauthorized.into(), Retry::Never),
+			(Error::PinnedRedirect, Retry::Never),
+			(Error::RefusedRedirect("bad url".into()), Retry::Never),
+			(Error::NoBackend("none"), Retry::Never),
+			(Error::ClientCertScheme("ws".into()), Retry::Never),
+			(Error::Panic, Retry::Never),
+			(Error::MoqNet(moq_net::Error::Closed), Retry::Same),
+			(Error::MoqNet(moq_net::SessionError::Unauthorized.into()), Retry::Same),
+			(Error::MoqNet(moq_net::Error::ProtocolViolation), Retry::Never),
+			(race(Error::ConnectFailed, Error::NoBackend("none")), Retry::Same),
+			(race(Error::PinnedRedirect, Error::NoBackend("none")), Retry::Never),
+			(crate::tcp::Error::MissingPort.into(), Retry::Never),
+			(crate::tcp::Error::MissingHostname.into(), Retry::Never),
+			(crate::tcp::Error::NoAddresses.into(), Retry::Same),
+			(crate::websocket::Error::MissingHostname.into(), Retry::Never),
+			(crate::quic::Error::InvalidDnsName.into(), Retry::Never),
+			(crate::quic::Error::NoDnsEntries.into(), Retry::Same),
+		];
+		for (err, retry) in cases {
+			assert_eq!(err.retry(), retry, "{err}");
+		}
 	}
 
 	#[test]

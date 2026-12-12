@@ -11,11 +11,11 @@ Non-goals: adding per-stream-id passphrase lookup tables to `moq-cli` (that rema
 Decided 2026-12-05 (maintainer, `/quest-import` of [moq-dev/moq#10761](https://github.com/moq-dev/moq/issues/10761)):
 
 - ✅ Add `ffmpeg`/`libsrt` passphrase interop tests and expose SRT passphrases in `moq-cli` via `--passphrase` with `env = "MOQ_SRT_PASSPHRASE"` plus `?passphrase=` in `--connect` SRT URLs (redacted via `RedactedUrl`) (rejected: env/file-only with no CLI flag or URL query; dropping the CLI flag and keeping only libsrt tests).
-- Require [SRT handshake panics](/quest/m1/srt-handshake-panics.md) first so the `pbkeylen`-less libsrt caller panic is fixed on `kodecs-srt` before adding full encrypted interop tests against `libsrt`.
+- Require SRT handshake panics first so the `pbkeylen`-less libsrt caller panic is fixed on `kodecs-srt` before adding full encrypted interop tests against `libsrt` (done by [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185)).
 
 Guidance:
 
-- **libsrt interop tests:** [moq-dev/moq#10729](https://github.com/moq-dev/moq/pull/10729) tested `moq-srt` passphrases only `srt-tokio` vs `srt-tokio`. Add tests exercising real `libsrt` (via `ffmpeg` or `srt-live-transmit` already available in the dev shell) against `moq-srt` covering:
+- **libsrt interop tests:** [moq-dev/moq#10729](https://github.com/moq-dev/moq/pull/10729) tested `moq-srt` passphrases only `srt-tokio` vs `srt-tokio`, and [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185) only `kodecs-srt` vs `kodecs-srt`. Add tests exercising real `libsrt` (via `ffmpeg` or `srt-live-transmit` already available in the dev shell) against `moq-srt` covering:
   - matching passphrase with explicit `pbkeylen` and without `pbkeylen` (libsrt's default AES-128 wrap),
   - wrong passphrase rejected cleanly,
   - missing passphrase on either side rejected cleanly while the listener keeps serving.
@@ -27,14 +27,6 @@ Guidance:
 
 Public API: additive (`moq-cli` `--passphrase` flag, `MOQ_SRT_PASSPHRASE` env var, and `srt://...?passphrase=` support; `moq-srt` library API unchanged). Wire: none.
 
-## Required
-
-- [No SRT caller can crash moq-srt's listener](/quest/m1/srt-handshake-panics.md) - fixes the libsrt `pbkeylen`-less handshake panic in `kodecs-srt`
-
 ## Closes
 
 - [#10761](https://github.com/moq-dev/moq/issues/10761)
-
-## Related
-
-- [The SRT stack lives in kodecs as kodecs-srt](/quest/m3/srt-fork.md) - trims the forked SRT stack

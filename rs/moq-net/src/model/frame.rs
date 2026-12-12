@@ -1294,6 +1294,7 @@ impl FrameBuf {
 /// for a large frame, each allocated whole by its first byte, or grown as bytes arrive
 /// once the frames in flight pass the origin's budget. Nothing is allocated past the
 /// segment being written, whatever size was declared.
+#[must_use = "dropping an unfinished frame aborts its group; call `finish()` or `abort()`"]
 pub struct Producer {
 	group: Option<group::Producer>,
 	buf: FrameBuf,

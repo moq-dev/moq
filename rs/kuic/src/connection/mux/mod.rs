@@ -932,7 +932,7 @@ impl Connection {
 				}
 				if self
 					.datagrams
-					.received(datagram, &Some(self.config.datagram_receive_buffer_size))?
+					.received(&datagram.data, self.config.datagram_receive_buffer_size)
 				{
 					self.streams.waits.wake_datagram();
 				}

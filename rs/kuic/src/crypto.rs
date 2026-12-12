@@ -11,7 +11,7 @@ use ::rustls::pki_types::CertificateDer;
 use bytes::BytesMut;
 
 use crate::{
-	Side, TransportError, Version, endpoint::ConnectError, path, shared::ConnectionId,
+	Side, TransportError, Version, endpoint::ConnectError, packet::SpaceId, path, shared::ConnectionId,
 	transport_parameters::TransportParameters,
 };
 
@@ -56,13 +56,13 @@ pub(crate) trait Session: Send + Sync + 'static {
 
 	/// Read bytes of handshake data
 	///
-	/// This should be called with the contents of `CRYPTO` frames. If it returns `Ok`, the
-	/// caller should call `write_handshake()` to check if the crypto protocol has anything
-	/// to send to the peer. This method will only return `true` the first time that
+	/// This should be called with the contents of `CRYPTO` frames received in `space`. If it
+	/// returns `Ok`, the caller should call `write_handshake()` to check if the crypto protocol
+	/// has anything to send to the peer. This method will only return `true` the first time that
 	/// handshake data is available. Future calls will always return false.
 	///
 	/// On success, returns `true` iff `self.handshake_data()` has been populated.
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
 	/// The peer's QUIC transport parameters
 	///
@@ -118,7 +118,6 @@ pub(crate) trait ClientConfig: Send + Sync {
 
 	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
 	/// multipath needs
-	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
 	fn multipath(&self) -> bool;
 }
 
@@ -148,7 +147,6 @@ pub(crate) trait ServerConfig: Send + Sync {
 
 	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
 	/// multipath needs
-	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
 	fn multipath(&self) -> bool;
 }
 

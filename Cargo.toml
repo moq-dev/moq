@@ -5,22 +5,11 @@
 exclude = ["rs/moq-loc", "rs/moq-sock"]
 # Keep source-only members discoverable in Maturin's dependency-pruned archive,
 # including the separately packaged UniFFI generator.
-members = [
-    "rs/*",
-    "rs/kio/macros",
-    "rs/kuic-sock/fuzz",
-    "rs/kuic/fuzz",
-    "rs/moq-archive/fuzz",
-    "rs/moq-auth/fuzz",
-    "rs/moq-mux/fuzz",
-    "rs/moq-net/fuzz",
-    "rs/moq-uring/fuzz",
-    "rs/qmux/fuzz",
-]
+members = ["rs/*", "rs/kio/macros"]
 default-members = [
-    "rs/bench-harness",
     "rs/kio",
     "rs/kio/macros",
+    "rs/kixel-net",
     "rs/kongest",
     "rs/kuic",
     "rs/kuic-sock",
@@ -50,7 +39,6 @@ default-members = [
     "rs/moq-stats",
     "rs/moq-tokio",
     "rs/moq-transcode",
-    "rs/moq-transcribe",
     "rs/moq-uring",
     "rs/moq-video",
     "rs/moq-webrtc",
@@ -77,6 +65,10 @@ rust-version = "1.91"
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
+# A guard held across an `.await` blocks every other task on its lock while this one sleeps,
+# and deadlocks one that takes it on the same thread; clippy.toml names kio's guards.
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -124,27 +116,30 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
-# An exhaustive model checker for pure state machines, published from kixel-ai/rust2.
-kla = "0.3.0"
+kixel-net = { version = "0.1.0", path = "rs/kixel-net", default-features = false }
+# An exhaustive model checker for pure state machines, published from kixel-ai/kla.
+kla = "0.4.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
-kodecs-h264 = "0.3.0"
+kodecs-h264 = "0.4.0"
 # H.265 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h265 = "0.2.2"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
-kodecs-nvenc = "0.3.0"
+kodecs-nvenc = "0.4.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
 kodecs-opus = "0.1.5"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
-kodecs-rtmp = "0.2.2"
+kodecs-rtmp = "0.3.0"
+# Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.
+kodecs-srt = "0.4.0"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
-kodecs-v4l = "0.2.2"
+kodecs-v4l = "0.3.0"
 # Fork of cros-libva + cros-codecs (moq-dev/kodecs) with the libva bindings
 # checked in. dlopen's libva at runtime (no libva-dev at build, no NEEDED libva
 # in the binary).
-kodecs-vaapi = "0.3.0"
+kodecs-vaapi = "0.4.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
@@ -234,6 +229,10 @@ slab = "0.4.12"
 socket2 = "0.6"
 # default-features off drops str0m's aws-lc-rs crypto provider; rind-str0m supplies rind's.
 str0m = { version = "0.26", default-features = false }
+# The benchmark harness, a git dependency at the flake's swole runner revision
+# (swole's runner refuses another release's harness). The rev keeps crate2nix
+# from reusing a stale source hash when a bump keeps swole's version.
+swole = { git = "https://github.com/kixel-ai/swole", rev = "e231929f3e1ebf64e76d79ff19837999b02a17ae" }
 tempfile = "3"
 thiserror = "2"
 time = "0.3"

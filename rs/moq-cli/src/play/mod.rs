@@ -22,7 +22,6 @@ mod args;
 mod buffer;
 mod layout;
 mod playback;
-mod timeline;
 
 #[cfg(all(test, feature = "play"))]
 mod fake;
@@ -34,6 +33,8 @@ mod media;
 mod metrics;
 #[cfg(feature = "play")]
 mod output;
+#[cfg(feature = "play")]
+mod timeline;
 #[cfg(feature = "play")]
 mod video;
 #[cfg(feature = "play")]
