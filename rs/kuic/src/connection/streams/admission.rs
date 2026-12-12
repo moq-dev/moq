@@ -161,11 +161,14 @@ impl Admission {
 		let (own, shared) = match &mut self.line {
 			None => (0, room),
 			Some(line) => {
-				line.unblock(id, blocked);
-				let own = line.take_grant(id).unwrap_or(0);
+				let changed = line.unblock(id, blocked);
+				let own = line.take_grant(id);
 				let free = room.saturating_sub(line.granted);
+				if changed || own.is_some() {
+					self.settle();
+				}
+				let own = own.unwrap_or(0);
 				let own = own.min(free);
-				self.settle();
 				(own, free - own)
 			}
 		};
@@ -205,9 +208,11 @@ impl Admission {
 		let Some(line) = &mut self.line else {
 			return false;
 		};
-		line.unblock(id, blocked);
+		let unblocked = line.unblock(id, blocked);
 		let granted = line.take_grant(id).is_some();
-		self.settle();
+		if unblocked || granted {
+			self.settle();
+		}
 		granted
 	}
 
@@ -311,15 +316,17 @@ impl Line {
 		Some(grant.bytes)
 	}
 
-	fn unblock(&mut self, id: StreamId, blocked: &mut Blocked) {
+	/// End a writer's wait, returning whether it was waiting.
+	fn unblock(&mut self, id: StreamId, blocked: &mut Blocked) -> bool {
 		match std::mem::take(blocked) {
-			Blocked::No => {}
+			Blocked::No => return false,
 			Blocked::Polled => self.polled -= 1,
 			Blocked::Waiting => {
 				let place = self.places.remove(&id).expect("a waiting writer has a place");
 				self.queue.remove(&place);
 			}
 		}
+		true
 	}
 }
 
