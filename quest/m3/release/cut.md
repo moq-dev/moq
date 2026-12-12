@@ -41,13 +41,10 @@ kio moved back ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)); s
 match before publishing either or a crate that depends on them.
 `kodecs-opus` and `kodecs-rtmp` publish from moq-dev/kodecs on their own version lines; check that the
 versions `moq-audio` and `moq-rtmp` require are on crates.io before publishing them.
-Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
-`0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
-trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those
-of `@moq/clock` and `@moq/libav` (which were claimed as `0.0.0` placeholders on 2026-11-24; `@moq/stats` and `@moq/video` were also claimed on 2026-11-24, but [moq-dev/moq#10683](https://github.com/moq-dev/moq/pull/10683) marked both private before `0.22.0`, so they are no longer published). npm expires a trusted publisher that no OIDC
+Also before publishing, recreate the trusted publishers of `@moq/clock` and `@moq/libav` (which were claimed as `0.0.0` placeholders on 2026-11-24; `@moq/stats` and `@moq/video` were also claimed on 2026-11-24, but [moq-dev/moq#10683](https://github.com/moq-dev/moq/pull/10683) marked both private before `0.22.0`, so they are no longer published; `@moq/obs` now publishes from [moq-dev/obs](https://github.com/moq-dev/obs)). npm expires a trusted publisher that no OIDC
 exchange has validated about 48 hours after it is created, and only the
 package's Settings page shows it as Expired. Revoke each existing one (`npm trust list`,
-`npm trust revoke --id`; `@moq/obs` has none yet) and, for the remaining published ones (`@moq/obs`, `@moq/clock`, `@moq/libav`), run `npm trust github @moq/<name> --file
+`npm trust revoke --id`) and run `npm trust github @moq/<name> --file
 release-js.yml --repository moq-dev/moq --environment npm --allow-publish
 --allow-stage-publish`, then publish within 48 hours.
 Before publishing, confirm moq-dev/web-transport's release config no longer
@@ -259,8 +256,8 @@ From the 2026-10-25 pre-cut run:
   `.info` already exists cannot hide a missing `@v/list` entry from a rerun of `backfill`), and
   explicit versioned verification passes (`just infra go backfill && just infra go verify --proxy direct v0.4.28`
   plus any later mirror-only tags).
-  The whole `go-module-proxy` quest is intentionally not in `Required` below because its final mirror-archival
-  step happens after `0.22.0`'s `moq-ffi` release publishes through `go.moq.dev`.
+  The mirror is archived. Only release tooling cleanup remains in the proxy
+  quest, so it stays outside the cut's `Required` list.
 
 From [moq-dev/moq#7702](https://github.com/moq-dev/moq/pull/7702), which
 merged moq-e2ee and moq-sign into moq-crypto (decided 2026-11-02, no yank):

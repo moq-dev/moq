@@ -86,7 +86,7 @@ the Linux dispatcher to run every module.
   removed dependencies, target and optional edges, and workspace consumers.
   That resolver is not worth maintaining for so few attempts.
 - Keep flake inputs scoped to their consumers: Nix checks, browser version pins,
-  OBS inputs, and the quest validator. A flake edit is not already a blanket
+  and the quest validator. A flake edit is not already a blanket
   Rust-workspace trigger. Workflow edits retain repository-wide workflow and
   tooling checks; the platform query deliberately treats CI configuration more
   broadly. Neither is evidence that the Linux merge queue always rebuilds all

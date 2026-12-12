@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `ci` audit: `quest audit ci` prints what it checks, what each finding becomes, and how to plan its next run.
+Scheduled, release-gate, and dispatched CI runs only essential signal, and every CI job runs warm (other workflows, test timing, the dev loop, and artifact size belong to [audit-cost](/quest/m3/audit-cost.md)). Table every scheduled, release-gate, and dispatch job by 30-day pass rate, p50 duration, cache hit % per layer (Nix binary cache, `mbx`, `quest test` task cache), 30-day job-hours, unique bugs caught in 90 days, runner class, and non-scheduled dispatch/bisect job-hours, read from the forge API. Treat every cold build where a cache should hit, and every full-workflow bisect or agent dispatch, as a bug fixed in this PR. Root-cause always-red jobs or add follow-ups. Keep nightly within a 5-15 minute warm budget, optimize weekly suites and promote those that fit with stable verdicts, and delete redundant jobs another job on the same branch covers (release-gate jobs only when another required check on the same candidate covers them), noting measured job-hours and bugs caught. Vet speedups and regressions with `quest context perf`. Dropping a platform, feature, or release target, or changing `release-gate` membership, is a maintainer decision. Record baselines (nightly p50/p90, cache hit % per layer, job-hours), exclusions, and each weekly suite's warm time and gap in the next run's Plan. Run per [Recurring audits](/quest/README.md).
 
 ## Plan
 
@@ -21,9 +21,9 @@ Check first next run:
 
 Owned elsewhere, so recheck rather than refile: Nightly's always-red jobs and daily triage ([scheduled CI passes](/quest/m3/ci/nightly/README.md)), Interop ([interop green](/quest/m3/interop-green/README.md)), the 6-hour scoped batches, tiers, and the 15-minute budget ([nightly batch](/quest/m3/ci/nightly-batch.md)), B2 throttling ([mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md), [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296)), release-candidate checks ([release checks](/quest/m3/ci/release-checks.md)), fuzz build sharing ([moq-dev/moq#10258](https://github.com/moq-dev/moq/issues/10258)).
 
-## Audit
+## Role
 
-- ci
+- advice
 
 ## Required
 

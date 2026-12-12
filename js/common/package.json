@@ -12,10 +12,10 @@
 	},
 	"dependencies": {
 		"@moq/clock": "workspace:^",
-		"@babel/parser": "^8.1.3",
+		"@babel/parser": "^8.1.5",
 		"publint": "^0.3.25",
-		"rolldown": "^1.3.4",
+		"rolldown": "^1.4.0",
 		"typedoc": "^0.28.20",
-		"vite": "^8.4.0"
+		"vite": "^8.4.1"
 	}
 }

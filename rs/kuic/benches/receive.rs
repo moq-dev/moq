@@ -230,7 +230,17 @@ fn receive_lease_counted((case, pair, data): &mut (Ingest, Pair, Bytes)) {
 
 /// [`lease_warmed`] on a connection that negotiated multipath at a limit of one path.
 fn lease_warmed_negotiated(case: Lease) -> (Ingest, Pair, Bytes) {
-	let mut pair = Pair::new(Setup::negotiated());
+	lease_warmed_paths(case, 1)
+}
+
+/// [`lease_warmed`] on a connection that negotiated multipath at a limit of four paths.
+fn lease_warmed_negotiated4(case: Lease) -> (Ingest, Pair, Bytes) {
+	lease_warmed_paths(case, 4)
+}
+
+/// [`lease_warmed`] on a connection that negotiated multipath at a limit of `paths` paths.
+fn lease_warmed_paths(case: Lease, paths: u8) -> (Ingest, Pair, Bytes) {
+	let mut pair = Pair::new(Setup::negotiated(paths));
 	pair.server.sink = if case.lease { Sink::Lease(1) } else { Sink::Read };
 	let data = payload(case.ingest.packets * PACKET);
 	for _ in 0..LEASE_WARM {
@@ -247,6 +257,19 @@ fn lease_warmed_negotiated(case: Lease) -> (Ingest, Pair, Bytes) {
 	bytes = |case: Lease| LEASE_COUNTED * case.ingest.bytes()
 )]
 fn receive_lease_counted_negotiated((case, pair, data): &mut (Ingest, Pair, Bytes)) {
+	for _ in 0..LEASE_COUNTED {
+		receive(pair, data, case.streams);
+	}
+}
+
+/// `receive_lease_counted` on a connection that negotiated multipath at a limit of four paths,
+/// on path 0.
+#[bench(
+	args = counted_leases(),
+	setup = lease_warmed_negotiated4,
+	bytes = |case: Lease| LEASE_COUNTED * case.ingest.bytes()
+)]
+fn receive_lease_counted_negotiated4((case, pair, data): &mut (Ingest, Pair, Bytes)) {
 	for _ in 0..LEASE_COUNTED {
 		receive(pair, data, case.streams);
 	}

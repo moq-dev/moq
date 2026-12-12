@@ -130,7 +130,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   tag writes, so later releases keep the baseline check (found re-reviewing
   [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)).
 - **No Dart target** (decided 2026-12-10, `/quest-plan` feature audit): Dart
-  bindings are deleted in [delete-dart](/quest/0.22.0/delete-dart.md), so
+  bindings are deleted in [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332), so
   `rust2`'s exporter does not configure or publish a Dart package here.
 - **Kotlin FFI release and Android debug symbols** (from
   [kixel-ai/rust2#1104](https://github.com/kixel-ai/rust2/pull/1104), folded

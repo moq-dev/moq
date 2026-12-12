@@ -65,6 +65,125 @@ pub struct Ordered {
 	/// The read that last parked or ended, answered again until something it registered on
 	/// fires.
 	pub(super) idle: Option<Box<idle::Idle<Rest>>>,
+	/// Opt-in cursor for [`Self::poll_next_skip`], allocated on the first poll.
+	pub(super) skips: Option<Box<SkipCursor>>,
+}
+
+/// Heap kept per run in [`SkipCursor`], doubled for half-full `BTreeMap` nodes as
+/// [`Record`](super::super::record::Record) bills its runs.
+const SKIP_RUN_OVERHEAD: u64 = 2 * size_of::<ops::Range<u64>>() as u64;
+
+/// Source-specific incremental scan state for [`SkipCursor`].
+pub(in super::super) enum SkipSource {
+	Plain {
+		/// The plain track's [`Drops::changes`] revision last folded in.
+		seen: u64,
+		/// The `(span, window_revision)` last scanned under.
+		scanned: Option<(ops::Range<u64>, u64)>,
+	},
+	Resume {
+		/// The front's [`Skips`] revision last folded in.
+		seen: u64,
+		/// The front's last scanned view: `(span, placed groups)` so widening or moving rescans.
+		view: Option<(ops::Range<u64>, Cover)>,
+	},
+}
+
+/// Opt-in cursor for [`Ordered::poll_next_skip`], decoupled from [`Record`](super::super::record::Record)
+/// so late skips overriding an already-returned gap or passed key are still reported.
+pub(in super::super) struct SkipCursor {
+	/// Incremental scan state for either a plain track or a front/resume reader.
+	pub(in super::super) source: SkipSource,
+	/// Skip runs clipped to this reader's placed ranges and waiting to be returned, lowest first.
+	pub(in super::super) queued: RangeSet<u64>,
+	/// Keys already yielded by [`Ordered::poll_next_skip`], billed to the track's cache pool so
+	/// memory stays bounded under pool pressure.
+	pub(in super::super) reported: RangeSet<u64>,
+	/// Pool bill for [`Self::queued`] and [`Self::reported`], opened on the first run.
+	bill: Option<cache::Reader>,
+}
+
+impl SkipCursor {
+	pub(in super::super) fn plain() -> Self {
+		Self {
+			source: SkipSource::Plain { seen: 0, scanned: None },
+			queued: RangeSet::new(),
+			reported: RangeSet::new(),
+			bill: None,
+		}
+	}
+
+	pub(in super::super) fn resume() -> Self {
+		Self {
+			source: SkipSource::Resume { seen: 0, view: None },
+			queued: RangeSet::new(),
+			reported: RangeSet::new(),
+			bill: None,
+		}
+	}
+
+	/// Queue the parts of `run` within `span` and `placed` that have not already been reported.
+	pub(in super::super) fn queue(&mut self, run: ops::Range<u64>, span: &ops::Range<u64>, window: &Window) {
+		queue_skips(&mut self.queued, &self.reported, run, span, window);
+	}
+
+	/// Pop the lowest queued skip run, recording it as reported.
+	pub(in super::super) fn pop(&mut self) -> Option<ops::Range<u64>> {
+		let run = self.queued.iter().next()?.clone();
+		self.queued.remove(run.clone());
+		self.reported.insert(run.clone());
+		Some(run)
+	}
+
+	/// Bill [`Self::queued`] and [`Self::reported`] to `account`, shedding the lowest reported
+	/// runs if the pool owes debt. Call with no track lock held.
+	pub(in super::super) fn settle(&mut self, account: impl FnOnce() -> Arc<cache::Track>) {
+		let bytes = (self.reported.len() + self.queued.len()) as u64 * SKIP_RUN_OVERHEAD;
+		let bill = match &mut self.bill {
+			Some(bill) => bill,
+			None if bytes == 0 => return,
+			None => self.bill.insert(account().reader()),
+		};
+		bill.set(bytes);
+		let debt = bill.debt();
+		if debt == 0 {
+			return;
+		}
+		let drop_runs = usize::try_from(debt.div_ceil(SKIP_RUN_OVERHEAD)).unwrap_or(usize::MAX);
+		let shed: Vec<_> = self.reported.iter().take(drop_runs).cloned().collect();
+		for run in shed {
+			self.reported.remove(run);
+		}
+		let bytes = (self.reported.len() + self.queued.len()) as u64 * SKIP_RUN_OVERHEAD;
+		bill.set(bytes);
+	}
+}
+
+/// Queue the parts of `run` within `span` and `window`'s placed ranges not yet in `reported`.
+pub(in super::super) fn queue_skips(
+	queued: &mut RangeSet<u64>,
+	reported: &RangeSet<u64>,
+	run: ops::Range<u64>,
+	span: &ops::Range<u64>,
+	window: &Window,
+) {
+	let start = run.start.max(span.start);
+	let end = run.end.min(span.end);
+	if start >= end {
+		return;
+	}
+	for placed in window.placed(start) {
+		if *placed.start() >= end {
+			break;
+		}
+		let part = (*placed.start()).max(start)..placed.end().saturating_add(1).min(end);
+		if part.is_empty() {
+			continue;
+		}
+		for fresh in reported.gaps(&part) {
+			queued.insert(fresh);
+		}
+	}
 }
 
 /// The answer an [`Ordered`] read repeats while nothing it registered on fired.
@@ -490,6 +609,25 @@ impl Ordered {
 	/// edge. A reader that asks once treats such a group as one with something before it.
 	pub fn is_skipped(&self, groups: ops::Range<u64>) -> bool {
 		self.inner.is_skipped(groups)
+	}
+
+	/// The next run of group keys the publisher declared skipped (`SUBSCRIBE_SKIP`,
+	/// [`crate::group::Producer::skip`], or [`Requests::skip_groups`]), within this subscription's
+	/// placed ranges.
+	///
+	/// Opt-in: readers that never poll this keep no skip cursor. Unlike [`Self::poll_next_item`],
+	/// this channel is independent of the key-ordered cursor, so a late skip (one replacing an
+	/// earlier drop or aged-out gap below a group already handed out) is still reported here and
+	/// may lie below keys already returned, overriding the earlier gap. Each skipped key is
+	/// normally yielded once; under pool pressure a coalesced run may overlap an earlier one, so
+	/// callers should union returned runs idempotently.
+	///
+	/// Returns `Poll::Ready(Some(range))` for each declared skip run, `Poll::Pending` while the
+	/// track is open and no new skip run is available, and `Poll::Ready(None)` once the track has
+	/// closed and every recorded skip has been drained.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next_skip(&mut self, waiter: &kio::Waiter) -> Poll<Option<ops::Range<u64>>> {
+		self.inner.poll_next_skip(&mut self.skips, waiter)
 	}
 
 	/// Whether `other` reads the same underlying track state.

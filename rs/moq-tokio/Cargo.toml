@@ -33,7 +33,7 @@ test-support = ["kio/sim", "kuic/sim", "moq-net/test-support"]
 _relay = ["moq-net/_relay"]
 # Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
 # it, those files are read once at startup.
-watch = ["dep:notify"]
+watch = ["moq-crypto/watch"]
 # Read TOML files: a config file merged under the command line and environment
 # (`cli::Merge`), and a QUIC-LB peers file.
 toml = ["dep:toml"]
@@ -59,29 +59,22 @@ kongest = { workspace = true }
 kuic = { workspace = true, features = ["_quiesce"] }
 kuic-sock = { workspace = true }
 mdns-sd = { workspace = true }
-# The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`.
-# Needs no moq-net.
-moq-crypto = { workspace = true, features = ["provider"] }
+# The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
+# and the TLS configs, re-exported as `tls`. Needs no moq-net.
+moq-crypto = { workspace = true, features = ["provider", "tls"] }
 moq-net = { workspace = true, features = ["async"] }
-notify = { version = "9", optional = true }
 qmux = { workspace = true }
 rand = { workspace = true }
-rcgen = { workspace = true }
 reqwest = { workspace = true }
 rind = { workspace = true }
-rind-rcgen = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-# OS-native server-cert verifier for the rustls backend.
-rustls-platform-verifier = "0.7"
-rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 serde = { workspace = true }
 serde_with = { workspace = true, features = ["hex"] }
 thiserror = { workspace = true }
 # `stats` builds jemalloc's counters, which each SIGUSR1 logs as the exact live heap.
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
-time = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 # The TLS stream `tcp::TlsAcceptor` accepts from a listener sharing its port.
 tokio-rustls = { workspace = true }
@@ -93,15 +86,9 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 usage-rs = { workspace = true, features = ["config"] }
 web-transport-proto = { workspace = true }
-x509-parser = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# Android's platform verifier needs a JNI handle to the app Context (see
-# `tls::init_android`); jni is the bridge. Until init runs, verification falls
-# back to the bundled Mozilla roots.
-jni = { workspace = true }
 tracing-android = "0.2"
-webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 # Errno constants for classifying an `accept(2)` failure (`accept::Failure`).
@@ -136,8 +123,6 @@ serde_json = { workspace = true }
 socket2 = { workspace = true, features = ["all"] }
 swole = { workspace = true }
 tempfile = { workspace = true }
-# Runs the tests that need a variable set in a child process given it.
-test-env = { path = "../test-env" }
 # test-util adds tokio::time::pause/auto-advance for the time-dependent tests.
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }

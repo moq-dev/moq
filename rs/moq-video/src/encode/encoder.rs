@@ -50,6 +50,25 @@ impl Codec {
 	}
 }
 
+impl std::fmt::Display for Codec {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.as_str())
+	}
+}
+
+/// Parses the lowercase name [`Codec::as_str`] writes.
+impl std::str::FromStr for Codec {
+	type Err = Error;
+
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		match s {
+			"h264" => Ok(Self::H264),
+			"h265" => Ok(Self::H265),
+			other => Err(Error::UnsupportedConfig(format!("unknown video codec: {other}"))),
+		}
+	}
+}
+
 /// Which encoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -301,8 +320,10 @@ impl Qp {
 		self
 	}
 
-	/// Refuses a bound past [`Self::LIMIT`] or a floor above the ceiling.
-	fn validate(&self) -> Result<(), Error> {
+	/// Refuses a bound past 51, the coarsest quantizer H.264 and H.265 define, or a
+	/// floor above the ceiling: bounds no backend opens with. [`Encoder::new`] checks
+	/// them itself, so call this only to refuse them before an encoder opens.
+	pub fn validate(&self) -> Result<(), Error> {
 		if let Some(bound) = [self.min, self.max]
 			.into_iter()
 			.flatten()
@@ -972,6 +993,14 @@ mod tests {
 	use super::*;
 
 	use crate::{I420, Surface};
+
+	#[test]
+	fn codec_names_round_trip() {
+		for codec in [Codec::H264, Codec::H265] {
+			assert_eq!(codec.to_string().parse::<Codec>().unwrap(), codec);
+		}
+		assert!(matches!("vp9".parse::<Codec>(), Err(Error::UnsupportedConfig(_))));
+	}
 
 	#[test]
 	fn reorder_is_declared_only_for_confirmed_controls() {

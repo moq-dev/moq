@@ -5,6 +5,16 @@ use moq_net::frame::Frame;
 use crate::Result;
 use crate::refresh::Refresh;
 
+/// Lock a producer's shared publishing state, recovering if a panic poisoned it.
+///
+/// Every producer serializes the caller's value before it changes any state, so a panic under the
+/// lock (a `Serialize` impl, or an unwinding [`snapshot::Guard`](crate::snapshot::Guard) edit,
+/// which is discarded) leaves the state as the last call that returned left it, except a stream,
+/// whose lost record ends the log first. Poisoning would only turn the next call into a panic.
+pub(crate) fn lock<T>(inner: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+	inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The open half of a producer lifecycle, holding the live track and any open group state.
 pub(crate) trait OpenTrack {
 	fn track(&self) -> &moq_net::track::Producer;

@@ -192,6 +192,15 @@ pub struct PathStats {
 }
 
 impl PathStats {
+	/// Take the RTT, window, estimate, and MTU of the 4-tuple `data` a path runs on now
+	pub(super) fn set_gauges(&mut self, data: &super::PathData) {
+		self.rtt = data.rtt.get();
+		self.min_rtt = data.rtt.min();
+		self.cwnd = data.congestion.window();
+		self.bandwidth_estimate = data.congestion.metrics().bandwidth_estimate;
+		self.current_mtu = data.mtud.current_mtu();
+	}
+
 	/// Add `other`'s counters to these, leaving the RTT, window, estimate, and MTU
 	pub(crate) fn add_counters(&mut self, other: &Self) {
 		// Named in full, so a counter added later cannot be left out of the sum unnoticed
@@ -251,7 +260,9 @@ pub struct Stats {
 	pub frame_tx: FrameStats,
 	/// Statistics about frames received on a connection
 	pub frame_rx: FrameStats,
-	/// Statistics related to the current transmission path
+	/// The paths' statistics: every path's counters summed, those of paths a multipath connection
+	/// has since freed included, with the RTT, window, bandwidth estimate, and MTU of the path
+	/// carrying data
 	pub path: PathStats,
 	/// Connection-level receive flow control
 	pub credit: CreditStats,

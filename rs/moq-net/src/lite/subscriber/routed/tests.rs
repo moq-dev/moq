@@ -1,3 +1,4 @@
+use crate::discovery::Change::{Close, Open};
 use crate::lite::{AnnounceBroadcast as Wire, PathRef, test_transport::SinkSession};
 use crate::{
 	Error, Identity, Path,
@@ -92,7 +93,7 @@ fn pump(routed: &mut Routed, subscriber: &Subscriber) {
 /// A session with a peer that declared no Node ID, asked for everything.
 fn asking(subscriber: &Subscriber, permit: &Permit) -> Routed {
 	let mut routed = Routed::new(subscriber, 1, permit, None, None).unwrap();
-	routed.want(Path::empty(), subscriber.origin.snapshot(""));
+	routed.update([Open(Path::empty(), subscriber.origin.snapshot(""))]);
 	pump(&mut routed, subscriber);
 	routed
 }
@@ -179,7 +180,7 @@ async fn a_session_asks_for_what_its_readers_want() {
 	assert_eq!(stream.try_wire(), None, "nothing is wanted yet");
 
 	let room = Path::from_static("room");
-	routed.want(room.clone(), subscriber.origin.snapshot("room"));
+	routed.update([Open(room.clone(), subscriber.origin.snapshot("room"))]);
 	let Some(Msg::Ask(edit)) = stream.try_wire() else {
 		panic!("the node asks for the prefix");
 	};
@@ -198,7 +199,7 @@ async fn a_session_asks_for_what_its_readers_want() {
 	);
 	routed.receive(Wire::Ok).unwrap();
 
-	routed.unwant(&room);
+	routed.update([Close(room)]);
 	let Some(Msg::Ask(edit)) = stream.try_wire() else {
 		panic!("the node stops asking for the prefix");
 	};
@@ -220,7 +221,7 @@ async fn interest_changes_wait_for_the_unanswered_edit() {
 	let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
 	let stream = routed.stream();
 	let room = Path::from_static("room");
-	routed.want(room.clone(), subscriber.origin.snapshot("room"));
+	routed.update([Open(room.clone(), subscriber.origin.snapshot("room"))]);
 	let Some(Msg::Ask(edit)) = stream.try_wire() else {
 		panic!("the node asks for the prefix");
 	};
@@ -229,10 +230,10 @@ async fn interest_changes_wait_for_the_unanswered_edit() {
 	// Unanswered: readers come and go, and nothing more is asked.
 	let other = Path::from_static("other");
 	for _ in 0..8 {
-		routed.want(other.clone(), subscriber.origin.snapshot("other"));
-		routed.unwant(&other);
+		routed.update([Open(other.clone(), subscriber.origin.snapshot("other"))]);
+		routed.update([Close(other.clone())]);
 	}
-	routed.want(other.clone(), subscriber.origin.snapshot("other"));
+	routed.update([Open(other.clone(), subscriber.origin.snapshot("other"))]);
 	assert_eq!(stream.try_wire(), None, "an edit is still unanswered");
 	assert_eq!(routed.edits.len(), 1);
 
@@ -255,7 +256,7 @@ async fn an_answered_edit_drops_the_claims_of_a_removed_prefix() {
 	pump(&mut routed, &subscriber);
 	assert_eq!(served(&routed), ["room"]);
 
-	routed.unwant(&Path::empty());
+	routed.update([Close(Path::empty())]);
 	pump(&mut routed, &subscriber);
 	assert!(served(&routed).is_empty());
 	let again = routed.receive(Wire::End { id: 0, lost: false });
@@ -342,6 +343,35 @@ async fn a_claim_broader_than_the_limit_is_filed_at_the_limit() {
 	assert_eq!((above("customer/a/b"), above("other"), above("other/x")), (3, 1, 0));
 }
 
+/// A grant can split one want across several requests. A sibling sorting
+/// between the want and its descendants neither blocks nor releases it.
+#[kio::test]
+async fn a_reader_waits_for_every_granted_child() {
+	let (subscriber, consumer) = subscriber();
+	let permit = Permit::granting(
+		["room/a/x", "room/a/y", "room/a!"]
+			.map(|path| crate::Prefix::try_from(path).unwrap())
+			.into_iter()
+			.collect(),
+	);
+	let mut routed = Routed::new(&subscriber, 1, &permit, None, None).unwrap();
+	let mut watch = |path: &'static str| {
+		let routes = consumer.scope(path, &crate::Prefixes::all()).unwrap().routes();
+		routed.update([Open(Path::from_static(path), subscriber.origin.snapshot(path))]);
+		routes
+	};
+	let parent = watch("room/a");
+	let sibling = watch("room/a!");
+	pump(&mut routed, &subscriber);
+	let synced = |reader: &crate::origin::Routes| reader.poll_synced(&kio::Waiter::noop()).is_ready();
+	for (prefix, expected) in [(1, (false, false)), (0, (true, false)), (2, (true, true))] {
+		routed.receive(Wire::Synced { prefix }).unwrap();
+		routed.release();
+		assert_eq!((synced(&parent), synced(&sibling)), expected);
+	}
+	routed.receive(Wire::Synced { prefix: 0 }).unwrap_err();
+}
+
 /// A grant change holds unsynced only the readers whose prefix it newly shows something
 /// in, until an answer after it is in; a reader it misses, and every reader on a
 /// narrowing, stays synced, since nothing new can arrive there.
@@ -367,7 +397,7 @@ async fn a_grant_change_unsyncs_only_the_readers_it_can_show_more() {
 	};
 
 	let mut routed = Routed::new(&subscriber, 1, &granting(&["a"]), None, None).unwrap();
-	routed.want(Path::empty(), subscriber.origin.snapshot(""));
+	routed.update([Open(Path::empty(), subscriber.origin.snapshot(""))]);
 	answer(&mut routed, 0);
 	assert!(synced(&everything) && synced(&a));
 
@@ -419,7 +449,7 @@ async fn a_grant_change_under_a_coarsened_ask_holds_the_readers_that_arrive() {
 	let mut routed = Routed::new(&subscriber, 1, &granting(&[]), None, None).unwrap();
 	// Too many to ask for one by one: the session asks for `a`.
 	for want in wants.iter().cloned() {
-		routed.want(want.clone(), subscriber.origin.snapshot(want));
+		routed.update([Open(want.clone(), subscriber.origin.snapshot(want))]);
 	}
 	pump(&mut routed, &subscriber);
 	let asked: Vec<u64> = routed.asked.keys().copied().collect();
@@ -431,7 +461,7 @@ async fn a_grant_change_under_a_coarsened_ask_holds_the_readers_that_arrive() {
 	let fresh = Path::from_static("a/new/x");
 	let reader = consumer.scope(fresh.as_str(), &crate::Prefixes::all());
 	let reader = reader.unwrap().routes();
-	routed.want(fresh.clone(), subscriber.origin.snapshot(fresh));
+	routed.update([Open(fresh.clone(), subscriber.origin.snapshot(fresh))]);
 	routed.release();
 	let synced = |routes: &crate::origin::Routes| routes.poll_synced(&kio::Waiter::noop()).is_ready();
 	assert!(!synced(&reader), "the change's answer is still to come");
@@ -456,8 +486,8 @@ async fn grant_changes_hold_only_what_the_grant_still_shows() {
 	};
 	let held = ["a".to_string(), "c".to_string()];
 	let mut routed = Routed::new(&subscriber, 1, &granting(&held[..1]), None, None).unwrap();
-	routed.want(Path::empty(), subscriber.origin.snapshot(""));
-	routed.want(Path::from_static("a"), subscriber.origin.snapshot("a"));
+	routed.update([Open(Path::empty(), subscriber.origin.snapshot(""))]);
+	routed.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
 	pump(&mut routed, &subscriber);
 	let stream = routed.stream();
 	// The answer never comes.
@@ -752,8 +782,8 @@ fn a_set_past_one_request_is_asked_for_more_coarsely() {
 async fn an_unresolved_claim_outlives_another_prefixs_removal() {
 	let (subscriber, _consumer) = subscriber();
 	let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
-	routed.want(Path::from_static("a"), subscriber.origin.snapshot("a"));
-	routed.want(Path::from_static("b"), subscriber.origin.snapshot("b"));
+	routed.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
+	routed.update([Open(Path::from_static("b"), subscriber.origin.snapshot("b"))]);
 	pump(&mut routed, &subscriber);
 
 	// A base and a rest that each fit a path, and together do not.
@@ -777,12 +807,12 @@ async fn an_unresolved_claim_outlives_another_prefixs_removal() {
 	routed.receive(unresolved()).unwrap();
 	assert!(routed.claims[&1].relative.is_none() && routed.claims[&2].relative.is_none());
 
-	routed.unwant(&Path::from_static("b"));
+	routed.update([Close(Path::from_static("b"))]);
 	pump(&mut routed, &subscriber);
 	routed.receive(Wire::End { id: 1, lost: false }).unwrap();
 
 	// Once no earlier prefix is left for it to lie in, it goes with the rest.
-	routed.unwant(&Path::from_static("a"));
+	routed.update([Close(Path::from_static("a"))]);
 	pump(&mut routed, &subscriber);
 	assert!(routed.claims.is_empty());
 	let ended = routed.receive(Wire::End { id: 2, lost: false });

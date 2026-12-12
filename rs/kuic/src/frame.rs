@@ -442,6 +442,29 @@ impl<'a> IntoIterator for &'a Ack {
 }
 
 impl Ack {
+	/// The size of an ACK, or a PATH_ACK of `path`, of the `newest` range alone, without receive
+	/// timestamps: the least an acknowledgement leaving out its oldest ranges takes
+	pub(crate) fn newest_size(
+		path: Option<crate::path::Id>,
+		delay: u64,
+		newest: Range<u64>,
+		ecn: Option<&EcnCounts>,
+	) -> usize {
+		let var = |x: u64| VarInt::from_u64(x).map_or(8, VarInt::size);
+		let ty = match (path, ecn.is_some()) {
+			(None, false) => FrameType::ACK,
+			(None, true) => FrameType::ACK_ECN,
+			(Some(_), false) => FrameType::PATH_ACK,
+			(Some(_), true) => FrameType::PATH_ACK_ECN,
+		};
+		var(ty.0)
+			+ path.map_or(0, |path| var(path.0.into()))
+			+ var(newest.end - 1)
+			+ var(delay)
+			+ 1 + var(newest.end - newest.start - 1)
+			+ ecn.map_or(0, |ecn| var(ecn.ect0) + var(ecn.ect1) + var(ecn.ce))
+	}
+
 	/// Writes the frame, leaving the Receive Timestamps field to [`ReceiveTimestamps::encode`]
 	/// when `timestamps` makes it an ACK_RECEIVE_TIMESTAMPS frame
 	pub(crate) fn encode<W: BufMut>(
@@ -536,10 +559,6 @@ impl PathAck {
 	}
 
 	/// Writes a PATH_ACK of `path`'s packets in `ranges`
-	#[allow(
-		dead_code,
-		reason = "only tests send PATH_ACK until /quest/m3/quic-multipath/path-lifecycle.md lands"
-	)]
 	pub(crate) fn encode<W: BufMut>(
 		path: crate::path::Id,
 		delay: u64,
@@ -1408,10 +1427,6 @@ impl RetireConnectionId {
 /// Smallest number of bytes PATH_ABANDON, PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP,
 /// MAX_PATH_ID, PATHS_BLOCKED, and PATH_CIDS_BLOCKED are guaranteed to fit within: a two-byte
 /// type and up to two varints
-#[allow(
-	dead_code,
-	reason = "only tests send these frames until /quest/m3/quic-multipath/path-lifecycle.md lands"
-)]
 pub(crate) const PATH_FRAME_SIZE_BOUND: usize = 2 + 8 + 8;
 
 /// A PATH_ABANDON frame
@@ -1422,10 +1437,6 @@ pub(crate) struct PathAbandon {
 }
 
 impl PathAbandon {
-	#[allow(
-		dead_code,
-		reason = "only tests send PATH_ABANDON until /quest/m3/quic-multipath/path-lifecycle.md lands"
-	)]
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(FrameType::PATH_ABANDON);
 		out.write(self.path);
@@ -1451,7 +1462,7 @@ impl PathStatus {
 
 	#[allow(
 		dead_code,
-		reason = "only tests send PATH_STATUS frames until /quest/m3/quic-multipath/failover-and-api.md lands"
+		reason = "only tests and the fuzz target send PATH_STATUS frames until /quest/m3/quic-multipath/failover-and-api.md lands"
 	)]
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(self.ty());
@@ -1461,30 +1472,18 @@ impl PathStatus {
 }
 
 /// Writes a MAX_PATH_ID frame raising the largest path ID the peer may use to `max`
-#[allow(
-	dead_code,
-	reason = "only tests send MAX_PATH_ID until /quest/m3/quic-multipath/path-lifecycle.md lands"
-)]
 pub(crate) fn encode_max_path_id<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::MAX_PATH_ID);
 	out.write(VarInt::from(max));
 }
 
 /// Writes a PATHS_BLOCKED frame, saying the peer's limit of `max` kept a path from opening
-#[allow(
-	dead_code,
-	reason = "only tests send PATHS_BLOCKED until /quest/m3/quic-multipath/path-lifecycle.md lands"
-)]
 pub(crate) fn encode_paths_blocked<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::PATHS_BLOCKED);
 	out.write(VarInt::from(max));
 }
 
 /// Writes a PATH_CIDS_BLOCKED frame
-#[allow(
-	dead_code,
-	reason = "only tests send PATH_CIDS_BLOCKED until /quest/m3/quic-multipath/path-lifecycle.md lands"
-)]
 pub(crate) fn encode_path_cids_blocked<W: BufMut>(path: crate::path::Id, next: VarInt, out: &mut W) {
 	out.write(FrameType::PATH_CIDS_BLOCKED);
 	out.write(VarInt::from(path));

@@ -88,8 +88,10 @@ class Bounds(unittest.TestCase):
 
 
 NEGOTIATED = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negotiated"
+NEGOTIATED4 = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negotiated4"
 LEASE = "rs/kuic/benches/receive.rs::receive_lease_counted[read/streams_1/packets_2]"
 LEASE_NEGOTIATED = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated[read/streams_1/packets_2]"
+LEASE_NEGOTIATED4 = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated4[read/streams_1/packets_2]"
 
 
 class Negotiated(unittest.TestCase):
@@ -98,9 +100,31 @@ class Negotiated(unittest.TestCase):
 
     def test_one_path_names(self):
         self.assertEqual(kuic.one_path(NEGOTIATED), HANDSHAKE)
+        self.assertEqual(kuic.one_path(NEGOTIATED4), HANDSHAKE)
         self.assertEqual(kuic.one_path(LEASE_NEGOTIATED), LEASE)
+        self.assertEqual(kuic.one_path(LEASE_NEGOTIATED4), LEASE)
         self.assertIsNone(kuic.one_path(HANDSHAKE))
         self.assertIsNone(kuic.one_path(LEASE))
+
+    def test_the_four_path_handshake_has_its_own_budget(self):
+        # Within its own budget, over the one every other negotiated row shares
+        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1300)})
+        self.assertFalse(result["endpoint_handshake::plaintext_negotiated4"].miss)
+        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED4: (None, 1351)})
+        self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
+
+    def test_a_count_exactly_at_its_budget_is_inside_it(self):
+        # 35% of this one-path count is a whole number, which a float product lands just under
+        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155803)})
+        self.assertFalse(result["endpoint_handshake::plaintext_negotiated4"].miss)
+        result = self.judge({HANDSHAKE: (10485780, 10485780), NEGOTIATED4: (None, 14155804)})
+        self.assertTrue(result["endpoint_handshake::plaintext_negotiated4"].miss)
+
+    def test_a_four_path_packet_row_keeps_the_per_packet_budget(self):
+        result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED4: (None, 1081)})
+        self.assertTrue(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
+        result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED4: (None, 1080)})
+        self.assertFalse(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
 
     def test_a_negotiated_row_pairs_with_its_one_path_row_at_the_head(self):
         result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1085)})

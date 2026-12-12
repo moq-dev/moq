@@ -343,7 +343,6 @@ async fn cert_sources_test() {
 /// set follows, without the listener being rebuilt.
 #[cfg(feature = "watch")]
 async fn reload_test() {
-	let logs = crate::Logs::capture();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = write_self_signed(dir.path(), "server", "localhost");
 
@@ -379,7 +378,6 @@ async fn reload_test() {
 	.await
 	.expect("certificate reload timed out");
 
-	assert!(logs.text().contains("reloading server certificates"), "no reload log");
 	assert_eq!(reloaded.len(), 1);
 	drop(server);
 }

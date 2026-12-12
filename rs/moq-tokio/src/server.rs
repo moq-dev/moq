@@ -360,9 +360,6 @@ impl Server {
 				(None, false) => None,
 			}
 		};
-		if parts.quic() && !build_quic && !tcp_tls && tls.as_ref().is_some_and(crate::tls::Serve::client_auth) {
-			return Err(Error::MtlsUnsupported);
-		}
 
 		// The member is a serving handle released by a complete reuseport group,
 		// so the backend may take it only once.
@@ -475,7 +472,7 @@ impl Server {
 			return quic.certificates();
 		}
 		// No QUIC backend (e.g. a stream-only `--listen-tcp-bind`): no certificates.
-		crate::tls::Certificates::empty()
+		crate::tls::Certificates::default()
 	}
 
 	/// The accept-loop health of every listener this server owns that performs a real
@@ -1129,7 +1126,7 @@ fn spawn_tcp_loop(
 			let setup = setup.clone();
 			let tx = tx.clone();
 			let tls = tls.clone();
-			handshakes.spawn(crate::panic::isolate(async move {
+			handshakes.spawn(crate::runtime::boxed(crate::panic::isolate(async move {
 				match within(deadline, pending).await {
 					Ok((session, remote)) => {
 						let incoming = Incoming::tcp(&session, tls.as_ref(), Some(remote), local, deadline, active);
@@ -1139,7 +1136,7 @@ fn spawn_tcp_loop(
 					// classify and pace, and never surfaces here.
 					Err(err) => tracing::warn!(%err, "tcp qmux handshake failed"),
 				}
-			}));
+			})));
 		}
 	})
 }
@@ -1166,7 +1163,7 @@ fn spawn_unix_loop(
 			let deadline = setup.deadline();
 			let setup = setup.clone();
 			let tx = tx.clone();
-			handshakes.spawn(crate::panic::isolate(async move {
+			handshakes.spawn(crate::runtime::boxed(crate::panic::isolate(async move {
 				match within(deadline, pending).await {
 					Ok((session, _cred)) => {
 						stream_request(session, &setup, tx, Incoming::new(Transport::Unix, deadline, active)).await;
@@ -1174,7 +1171,7 @@ fn spawn_unix_loop(
 					// Per-connection, as in `spawn_tcp_loop`.
 					Err(err) => tracing::warn!(%err, "unix qmux handshake failed"),
 				}
-			}));
+			})));
 		}
 	})
 }
@@ -1687,7 +1684,7 @@ mod tests {
 		let (tx, rx) = tokio::sync::mpsc::channel(1);
 		drop(tx);
 		// Not polled until `recv` yields on this single-threaded runtime.
-		let tasks = vec![tokio::spawn(async { panic!("injected") })];
+		let tasks = vec![tokio::spawn(crate::runtime::boxed(async { panic!("injected") }))];
 		streams.phase = StreamPhase::Serving { rx, tasks };
 
 		let died = streams.recv().await;
@@ -1697,12 +1694,7 @@ mod tests {
 	/// A shared identity on a plaintext-only server would be dropped silently.
 	#[tokio::test]
 	async fn a_shared_identity_needs_a_tls_listener() {
-		let tls = crate::tls::Listen {
-			generate: vec!["localhost".into()],
-			..Default::default()
-		}
-		.load()
-		.unwrap();
+		let tls = crate::tls::generated().load().unwrap();
 		let mut config = Config::default();
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.tls = Some(tls);
@@ -2090,8 +2082,9 @@ mod tests {
 			server_name: Some("example.com".into()),
 			alpn: Some("qmux-01.moq-lite-06".into()),
 		};
-		options.identity = Some(crate::tls::PeerIdentity::from_chain(Vec::new()));
-		let accept = tokio::spawn(crate::websocket::accept_request(server, options));
+		let serve = crate::tls::generated().load().unwrap();
+		options.identity = Some(serve.peer(Vec::new()));
+		let accept = tokio::spawn(crate::runtime::boxed(crate::websocket::accept_request(server, options)));
 		let client = crate::spawn_qmux(
 			qmux::ws::Upgraded::new(client, "qmux-01.moq-lite-06")
 				.connect()
@@ -2167,7 +2160,7 @@ mod tests {
 					admission.enter().unwrap(),
 				);
 				options.link.alpn = Some(protocol.into());
-				let accept = tokio::spawn(crate::websocket::accept_request(server, options));
+				let accept = tokio::spawn(crate::runtime::boxed(crate::websocket::accept_request(server, options)));
 				let client = crate::spawn_qmux(qmux::ws::Upgraded::new(client, protocol).connect().await.unwrap());
 				// A single Path parameter, including the empty value: lite uses a
 				// counted parameter bag; IETF uses a u16-sized SETUP option block.
@@ -2393,7 +2386,7 @@ mod tests {
 		// `ok()`; a newer lite version is answered during accept instead. The client
 		// then waits on a reply that never comes.
 		let recorder = Scripted::new("moql");
-		let client = tokio::spawn({
+		let client = tokio::spawn(crate::runtime::boxed({
 			let recorder = recorder.clone();
 			async move {
 				let _ = moq_net::Client::new()
@@ -2401,7 +2394,7 @@ mod tests {
 					.connect(moq_net::clock::Instant::now(), recorder)
 					.await;
 			}
-		});
+		}));
 		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
 		client.abort();
 		let bytes = std::mem::take(&mut *recorder.written.lock().unwrap());
@@ -2455,21 +2448,21 @@ mod tests {
 		let deadline = setup.deadline();
 
 		let transport = client.clone();
-		let connect = tokio::spawn(async move {
+		let connect = tokio::spawn(crate::runtime::boxed(async move {
 			let (session, driver) = moq_net::Client::new()
 				.connect(moq_net::clock::Instant::now(), transport)
 				.await
 				.expect("client handshake");
-			tokio::spawn(moq_net::clock::run(driver));
+			tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
 			session
-		});
+		}));
 
 		let accept = setup.server.handshake(moq_net::clock::Instant::now(), server);
 		let Ok(request) = accept.with_deadline(deadline).await else {
 			panic!("a prompt SETUP was refused");
 		};
 		let (_session, driver) = request.ok().await.expect("server handshake");
-		tokio::spawn(moq_net::clock::run(driver));
+		tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
 		let _client = connect.await.unwrap();
 
 		kio::clock::sleep(timeout * 2).await;
@@ -2494,7 +2487,7 @@ mod tests {
 		let mut listener = config.init_streams().unwrap().listen().await.unwrap();
 
 		let _stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
-		let client = tokio::spawn(async move {
+		let client = tokio::spawn(crate::runtime::boxed(async move {
 			let session = crate::spawn_qmux(
 				qmux::ws::Client::new()
 					.with_protocol("moq-lite-06", &[qmux::Version::QMux01])
@@ -2507,7 +2500,7 @@ mod tests {
 				.await
 				.expect("client handshake");
 			moq_net::clock::run(driver).await
-		});
+		}));
 
 		let request = kio::clock::timeout(std::time::Duration::from_secs(5), listener.accept())
 			.await
@@ -2646,10 +2639,10 @@ mod tests {
 		.init_streams()
 		.expect("server init");
 		let mut listener = server.listen().await.expect("listen");
-		let serve = tokio::spawn(async move {
+		let serve = tokio::spawn(crate::runtime::boxed(async move {
 			let session = listener.accept().await.expect("accept").ok().await.expect("handshake");
 			session.closed().await
-		});
+		}));
 
 		const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2716,7 +2709,9 @@ mod tests {
 		let StreamPhase::Serving { tasks, .. } = &mut listener.server.streams.phase else {
 			panic!("listen starts the accept loops");
 		};
-		tasks.push(tokio::spawn(async { panic!("injected accept loop panic") }));
+		tasks.push(tokio::spawn(crate::runtime::boxed(async {
+			panic!("injected accept loop panic")
+		})));
 		assert!(
 			crate::panic::isolate(listener.accept()).await.is_none(),
 			"the panic resumes in accept"
@@ -2757,10 +2752,7 @@ mod tests {
 	async fn close_releases_quic_socket() {
 		let config = crate::listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let server = config.init(Default::default()).expect("server");
@@ -2790,10 +2782,7 @@ mod tests {
 		for named in [None, Some(wider)] {
 			let config = crate::listen::Config {
 				bind: Some("[::]:0".parse().unwrap()),
-				tls: crate::tls::Listen {
-					generate: vec!["localhost".into()],
-					..Default::default()
-				},
+				tls: crate::tls::generated(),
 				..Default::default()
 			};
 			let mut listener = config
@@ -2836,10 +2825,7 @@ mod tests {
 	async fn a_stopped_quic_endpoint_fails_accept() {
 		let config = crate::listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let mut listener = config

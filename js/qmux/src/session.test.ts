@@ -3057,7 +3057,7 @@ async function firstStreamId(peer: FakePeer): Promise<Stream.Id> {
 }
 
 describe("Session.accept (server role)", () => {
-	for (const protocol of ["", "webtransport", "unknown", "qmux-99"]) {
+	for (const protocol of ["", "webtransport", "unknown", "qmux-99", "qmux-02.", "qmux-01.", "qmux-00."]) {
 		test(`refuses unsupported subprotocol ${JSON.stringify(protocol)}`, async () => {
 			const { session, peer } = accept({ protocol });
 			expect(await settleTo(session.ready)).toBeInstanceOf(Error);

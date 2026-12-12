@@ -145,6 +145,14 @@ impl BandwidthProbe {
 		self.target
 	}
 
+	/// Keep feedback dense through the probe round, including media sent between
+	/// duplicates. A busy sender may never try another duplicate to end the attempt.
+	pub(super) fn sampling(&self, acked: Option<u64>) -> bool {
+		self.attempt
+			.as_ref()
+			.is_some_and(|attempt| acked.is_none_or(|pn| pn < attempt.round))
+	}
+
 	/// Probe up to `bytes_per_second`, retrying a changed target at once
 	pub(super) fn set_target(&mut self, bytes_per_second: u64) {
 		if bytes_per_second != self.target {
@@ -186,6 +194,19 @@ impl BandwidthProbe {
 			}
 		}
 		probing && self.resume.is_none_or(|resume| now >= resume)
+	}
+
+	/// Start over on a path that now carries data, keeping the target
+	///
+	/// What the probe kept counts packet numbers and estimates of the path it left, which number
+	/// and estimate apart from the new one's (RFC 10069 numbers each path's packets on its own).
+	pub(super) fn move_path(&mut self) {
+		self.attempt = None;
+		self.misses = 0;
+		self.resume = None;
+		self.cursor = 0;
+		self.floor = 0;
+		self.pacing.tokens = self.pacing.capacity;
 	}
 
 	/// Count a packet of `size` bytes in flight against the target
@@ -302,6 +323,15 @@ impl<R: Route> Conn<R> {
 	#[cfg(test)]
 	pub(crate) fn app_limited(&self) -> bool {
 		self.paths[R::data_path(self)].app_limited
+	}
+
+	/// The bytes the probe may send now, its credit earned up to `now` as it would be
+	#[cfg(test)]
+	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
+		let mtu = self.paths[R::data_path(self)].data.current_mtu();
+		let probe = &mut self.bandwidth_probe;
+		probe.pacing.delay(probe.target, 0, mtu, now);
+		probe.pacing.tokens
 	}
 
 	#[cfg(test)]

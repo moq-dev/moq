@@ -6,8 +6,9 @@
 #   libmoq's build script here.
 # - moq-ffi.hpp: the UniFFI surface every binding is generated from, rendered as
 #   the C++ header uniffi-bindgen-cpp writes for it, which declares each exported
-#   item with its full signature. The baseline comes from the newest `moq-ffi-v*`
-#   release's Linux library, which carries the UniFFI metadata.
+#   item with its full signature. The baseline comes from the Linux library in
+#   the newest `moq-ffi-v*` release's C++ native archive, which carries the
+#   UniFFI metadata.
 #
 # The preprocessor strips comments from both, so a doc edit is not a change.
 # <out>/surfaces.tsv lists each surface, its baseline version, and its file.
@@ -57,7 +58,8 @@ strip c "$c_out/include/moq.h" "$out/current/moq.h"
 
 # uniffi-bindgen-cpp reads the metadata from a library for any target, so the
 # x86_64 release library works on any host.
-gh release download "$ffi_tag" --repo moq-dev/moq --pattern '*-x86_64-unknown-linux-gnu-libmoq_ffi.so' --output "$work/libmoq_ffi.so"
+gh release download "$ffi_tag" --repo moq-dev/moq --pattern 'moq-ffi-default-*-x86_64-unknown-linux-gnu.tar.gz' --dir "$work/ffi"
+tar -xzf "$work"/ffi/*.tar.gz -C "$work/ffi" lib/libmoq_ffi.so
 lib=$(cargo build-ffi --lib --message-format=json |
     jq -r 'select(.reason == "compiler-artifact" and .target.name == "moq_ffi") | .filenames[] | select(test("\\.(so|dylib)$"))' | tail -1)
 if [[ -z "$lib" ]]; then
@@ -66,7 +68,7 @@ if [[ -z "$lib" ]]; then
 fi
 
 for side in baseline current; do
-    source=$work/libmoq_ffi.so
+    source=$work/ffi/lib/libmoq_ffi.so
     [[ "$side" == baseline ]] || source=$lib
     uniffi-bindgen-cpp --library "$source" --config cpp/moq/uniffi.toml --out-dir "$work/cpp-$side" >&2
     # Named after the UniFFI namespace; the other headers are generator plumbing.

@@ -8595,3 +8595,50 @@ for (const { name, claim, lost, delivered } of [
 		a.close();
 	});
 }
+
+test("Ordered.nextSkip follows front route switches including late skips", async () => {
+	const front = new Front();
+	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.receiveTrack(ta.producer);
+	hooks.receiveTrack(tb.producer);
+	const reqA = ta.producer.requests();
+	const reqB = tb.producer.requests();
+	front.serve(a.consume());
+
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe({ ranges: [{ order: "ascending" }] })
+		.ordered();
+	await settle();
+
+	ta.write(0n);
+	reqA.skipGroups(1n, 4n);
+	ta.write(4n);
+	expect(await ordered.nextSkip()).toEqual({ start: 1n, end: 4n });
+	expect((await ordered.nextGroup())?.start).toBe(0n);
+	expect((await ordered.nextGroup())?.start).toBe(4n);
+
+	front.serve(b.consume());
+	await settle();
+	const next = ordered.nextSkip();
+	reqB.skipGroups(5n, 8n);
+	tb.write(8n);
+	expect(await next).toEqual({ start: 5n, end: 8n });
+
+	// Late skip below cursor on route B still arrives.
+	const late = ordered.nextSkip();
+	reqB.skipGroups(0n, 1n);
+	expect(await late).toEqual({ start: 0n, end: 1n });
+
+	reqA.close();
+	reqB.close();
+	ta.producer.close();
+	tb.producer.close();
+	front.conclude();
+	expect(await ordered.nextSkip()).toBeUndefined();
+	front.consumer.close();
+	a.close();
+	b.close();
+});

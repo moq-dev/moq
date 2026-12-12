@@ -143,7 +143,7 @@ winget install moq-dev.moq
 ```
 
 The OBS plugin ships as a zip for Windows x64 and macOS arm64 on the
-[`obs-moq` releases](https://github.com/moq-dev/moq/releases?q=obs-moq); see
+[`obs-moq-v0.6.28` release](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28); see
 [OBS](/bin/obs). To build the repository itself on Windows, see
 [Development](/setup/dev#windows).
 

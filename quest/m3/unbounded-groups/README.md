@@ -66,7 +66,7 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   shedding on pool debt alone let one live group grow without bound once the
   group caps went. The 32 MB counts a group copy's live tail (its
   `kio::log` run), and nothing is kept below it: no head, no refilled runs.
-  (Superseded 2026-12-06 by [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md),
+  (Superseded 2026-12-06 by [moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988),
   which adds an evictable ~1 MiB warm-start `Head` on reflyable uncompressed
   `offset == 0` `latest_group` copies, ordered Tier 1b refresh-eligible before
   Tier 1a non-refreshing with superseded still-open groups moving to Tier 4, and
@@ -84,7 +84,7 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   its fastest rider, and hands over to the copy ahead at the same frame once
   it gets within 16 MB of that copy's fastest rider. (Fixed 16 MB `ADMIT`
   superseded 2026-12-06 by dynamic `ADMIT` bounded by actual retained bytes in
-  [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md).) Without a handler it
+  [moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988).) Without a handler it
   asks for a new group on tracks that opt into refresh, else gets `Evicted`.
   This replaces in-place refill into runs below the log, and reopens
   2026-10-24's rejection of paced trains.
@@ -94,7 +94,7 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   or keyframe (delta compression), as HLS joiners start at a segment.
   Keeping a group's head for joiners (middle eviction) was dropped for the
   same reason. (Reopened 2026-12-06 for the evictable ~1 MiB warm-start `Head`
-  prefix in [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md); tail
+  prefix in [moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988); tail
   joins remain out of scope.)
 - Compressed groups are not special: they shed under the same rules as
   plain groups, with no separate budget or carve-out.
@@ -167,7 +167,7 @@ Decided 2026-10-16 (maintainer interview):
 - Whole cold groups are still evicted first. A group loses part of itself
   only when it is the protected live edge or is being read. (Superseded
   2026-12-06 by Tier 3 -> Tier 4 -> Tier 2 -> Tier 1b -> Tier 1a eviction on
-  reflyable copies in [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md).)
+  reflyable copies in [moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988).)
 - Over moq-transport, a flight starts only at an object boundary; a reader
   inside a shed object refreshes or gets `Evicted`.
 - `GroupTooLarge` and `FrameTooLarge` stay, raised only when an allocation

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Nightly and the release checks build and run `c/moq` (`c/moq/test/probe.c`) and `cpp/moq` (`cpp/moq/test/probe.cpp`) under AddressSanitizer, LeakSanitizer, and UndefinedBehaviorSanitizer beside `OBS TSan`, catching memory-safety UB and handle/callback leaks across the C and C++ FFI boundary before release.
+Nightly and the release checks build and run `c/moq` (`c/moq/test/probe.c`) and `cpp/moq` (`cpp/moq/test/probe.cpp`) under AddressSanitizer, LeakSanitizer, and UndefinedBehaviorSanitizer, catching memory-safety UB and handle/callback leaks across the C and C++ FFI boundary before release.
 
 Non-goals: instrumenting retiring `rs/libmoq` (`0.22.x` only), duplicating `tsan-ffi-media-relay`'s ThreadSanitizer coverage, adding Miri coverage for `moq-net::util::cell::SendCell` (which holds only type-level `unsafe impl Send/Sync` checked by `compile_fail` doctests), or gating per-PR `just ci` on sanitizer builds.
 
@@ -11,14 +11,14 @@ Non-goals: instrumenting retiring `rs/libmoq` (`0.22.x` only), duplicating `tsan
 Decided 2026-12-07 (maintainer, `/quest-plan` on verification and coverage gaps):
 
 - ✅ Add ASan/LSan/UBSan on `c/moq` and `cpp/moq` now in `0.22.x-later` rather than waiting for `ffi-exporter`, so C/C++ boundary UB and leaks are caught immediately and the harness carries over to `rust2-ffi` (rejected: gating C/C++ sanitizers on `ffi-exporter` in `0.24.0`).
-- ✅ Skip retiring `rs/libmoq` and run ASan/LSan/UBSan as a Nightly batch and release-check member beside `OBS TSan` (rejected: weekly/signal-only for ASan/LSan/UBSan; instrumenting retiring `rs/libmoq` C fixtures).
+- ✅ Skip retiring `rs/libmoq` and run ASan/LSan/UBSan as a Nightly batch and release-check member (rejected: weekly/signal-only for ASan/LSan/UBSan; instrumenting retiring `rs/libmoq` C fixtures).
 
 Implementation guidance:
 
 - Add sanitizer check recipes in `c/justfile` and `cpp/justfile` (or a sanitizer mode in `sh/c/check.sh` and `sh/cpp/check.sh`) that compile and link the C and C++ probes (and the `c/moq` and `cpp/moq` wrapper sources) with `-fsanitize=address,undefined -fno-omit-frame-pointer` (LSan enabled by default on Linux) against the `moq-ffi` library, failing loudly on any ASan, LSan, or UBSan error.
 - Decide cleanly how the sanitizer runtime links across the C/C++ consumer and Rust `moq-ffi` staticlib (either instrumenting `moq-ffi` with `-Zsanitizer=address` on nightly when needed for Rust-side allocations, or linking Clang/GCC's ASan+LSan+UBSan runtime cleanly around C/C++ callers and verifying with a negative-control leak and out-of-bounds read test that both ASan and LSan fire).
 - Fix any real leaks or UB surfaced in `c/moq`, `cpp/moq`, or `moq-ffi` rather than suppressing them; if an external native dependency (such as OpenH264 or aws-lc) requires a narrow LSan suppression, document the exact symbol and reason in a checked-in `.supp` file.
-- Wire the new sanitizer lane into `.github/workflows/nightly.yml` (on Linux, beside `OBS TSan`) and update `/quest/m3/ci/release-checks.md` / `.github/workflows/release-checks.yml` (whichever is live) and `/quest/m3/ci/nightly-batch.md` so it runs as a batch and release-check member.
+- Wire the new sanitizer lane into `.github/workflows/nightly.yml` (on Linux) and update `/quest/m3/ci/release-checks.md` / `.github/workflows/release-checks.yml` (whichever is live) and `/quest/m3/ci/nightly-batch.md` so it runs as a batch and release-check member.
 
 Public API: none. Wire: none.
 
@@ -30,5 +30,5 @@ Public API: none. Wire: none.
 
 - [Run ThreadSanitizer on moq-ffi, moq-audio, moq-transcode, and moq-relay](/quest/m3/tsan-ffi-media-relay.md) - sibling TSan coverage excluding retiring `rs/libmoq`
 - [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - replaces UniFFI C/C++ bindings; this sanitizer lane carries over
-- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - release-check membership alongside `OBS TSan`
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - release-check membership
 - [Nightly batches scoped to what changed](/quest/m3/ci/nightly-batch.md) - batch vs weekly tier placement

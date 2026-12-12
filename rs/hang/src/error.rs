@@ -64,6 +64,10 @@ pub enum Error {
 	/// An application catalog section's name collides with a member either catalog reserves.
 	#[error("reserved catalog section: {0}")]
 	ReservedSection(String),
+
+	/// A catalog number is NaN or infinite, which JSON writes as `null` and readers refuse.
+	#[error("catalog {0} must be finite")]
+	NotFinite(&'static str),
 }
 
 /// A Result type alias for hang operations.

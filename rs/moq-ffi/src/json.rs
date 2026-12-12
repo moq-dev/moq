@@ -36,8 +36,8 @@ pub struct MoqJsonSnapshotConfig {
 /// [`moq_json::snapshot::consumer::Config`].
 ///
 /// A null config means priority 0 and a zero delay. Uniffi can't default a duration, so Kotlin
-/// and Dart name `delay` in a config they build, while the Python, Go, and Swift wrappers default
-/// it to zero.
+/// names `delay` in a config it builds, while the Python, Go, and Swift wrappers default it to
+/// zero.
 #[derive(Clone, Copy, Debug, uniffi::Record)]
 pub struct MoqJsonSnapshotConsumerConfig {
 	/// Delivery priority of the subscription, higher first, as

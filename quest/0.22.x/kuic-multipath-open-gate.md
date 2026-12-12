@@ -6,7 +6,7 @@ In `kuic`, one shared send-readiness gate (`Conn::sends_on`, extended with peer 
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, on [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7316735826)) and confirmed 2026-12-10 (`/quest-import` of [moq-dev/moq#11243](https://github.com/moq-dev/moq/issues/11243)): ✅ keep `open_path` callable once the handshake completes with no new public API, and refine the timer gate here as a follow-up to [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md) (placed in `0.22.x` matching [moq-dev/moq#11248](https://github.com/moq-dev/moq/pull/11248); PR `#11240` is actively landing `path-lifecycle.md` in the `0.22.x` additive phase, as its quest states it lands in either phase).
+Decided 2026-12-01 (maintainer, on [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7316735826)) and confirmed 2026-12-10 (`/quest-import` of [moq-dev/moq#11243](https://github.com/moq-dev/moq/issues/11243)): ✅ keep `open_path` callable once the handshake completes with no new public API, and refine the timer gate here as a follow-up to [the path lifecycle](https://github.com/moq-dev/moq/pull/11240) (placed in `0.22.x` matching [moq-dev/moq#11248](https://github.com/moq-dev/moq/pull/11248); PR `#11240` is actively landing `path-lifecycle.md` in the `0.22.x` additive phase, as its quest states it lands in either phase).
 
 Guidance:
 
@@ -31,5 +31,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [kuic opens, validates, and abandons extra paths](/quest/m3/quic-multipath/path-lifecycle.md) - introduces `open_path`, `insert_path`, and `sends_on`
+- [kuic opens, validates, and abandons extra paths](https://github.com/moq-dev/moq/pull/11240) - introduces `open_path`, `insert_path`, and `sends_on`
 - [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - later multipath failover and public API work

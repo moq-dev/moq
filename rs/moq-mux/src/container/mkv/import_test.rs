@@ -179,13 +179,17 @@ fn track_entry_video_vp9(number: u64, width: u64, height: u64) -> MatroskaSpec {
 }
 
 fn run(data: &[u8]) -> crate::catalog::hang::Catalog {
+	try_run(data).expect("decode")
+}
+
+fn try_run(data: &[u8]) -> crate::Result<crate::catalog::hang::Catalog> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
 	let buf = bytes::BytesMut::from(data);
-	mkv.decode(&buf).expect("decode");
+	mkv.decode(&buf)?;
 	let _finished = mkv.finish().expect("finish");
-	catalog.snapshot()
+	Ok(catalog.snapshot())
 }
 
 // A supported malformed track must fail the import, even beside a usable track.
@@ -250,11 +254,7 @@ fn numeric_range_sampling_frequency() {
 
 #[test]
 fn numeric_range_representable_values_keep_existing_conversion() {
-	for (size, rate, channels) in [
-		(0, 0.0, 0),
-		(u32::MAX, f64::from(u32::MAX), u32::MAX),
-		(1920, 44_100.5, 2),
-	] {
+	for (size, rate, channels) in [(u32::MAX, f64::from(u32::MAX), u32::MAX), (1920, 44_100.5, 2)] {
 		let data = MkvBuilder::new()
 			.header("matroska")
 			.segment_start()
@@ -271,6 +271,32 @@ fn numeric_range_representable_values_keep_existing_conversion() {
 		let audio = catalog.audio.renditions.values().next().unwrap();
 		assert_eq!((audio.sample_rate, audio.channel_count), (rate as u32, channels));
 	}
+
+	// Zero converts, but a catalog no reader would decode is refused rather than published. Each
+	// alone, so one track's refusal can't mask another's.
+	for (track, what) in [
+		(track_entry_video_vp9(1, 0, 0), "a zero coded size"),
+		(track_entry_audio_mp3(1, 0.0, 2), "a zero sample rate"),
+		(track_entry_audio_mp3(1, 44_100.0, 0), "a zero channel count"),
+	] {
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![track])
+			.segment_end()
+			.build();
+		try_run(&data).expect_err(what);
+	}
+	// The same lone audio track with both fields set imports, so the refusals above are the zero.
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![track_entry_audio_mp3(1, 44_100.0, 2)])
+		.segment_end()
+		.build();
+	assert_eq!(run(&data).audio.renditions.len(), 1);
 }
 
 #[test]
@@ -670,9 +696,7 @@ fn container_aspect_absent_preserves_pixel_dimensions() {
 	use MatroskaSpec::*;
 	for (fields, expected) in [
 		(vec![], (None, None)),
-		(vec![PixelWidth(0), PixelHeight(1080)], (Some(0), Some(1080))),
 		(vec![PixelWidth(1440)], (Some(1440), None)),
-		(vec![PixelHeight(0)], (None, Some(0))),
 		// A crop with default display dimensions is never read, so it is not validated.
 		(
 			vec![PixelWidth(1440), PixelHeight(1080), PixelCropRight(u64::MAX)],
@@ -707,7 +731,6 @@ fn container_aspect_uncropped_display_needs_no_pixel_size() {
 	use MatroskaSpec::*;
 	for fields in [
 		vec![DisplayWidth(16), DisplayHeight(9)],
-		vec![PixelWidth(0), PixelHeight(1080), DisplayWidth(16), DisplayHeight(9)],
 		vec![DisplayUnit(1), DisplayWidth(16), DisplayHeight(9)],
 	] {
 		let data = MkvBuilder::new()

@@ -51,8 +51,7 @@ env:
 jobs:
   windows:
     name: Windows
-    # OBS uses the Visual Studio 17 2022 CMake generator.
-    runs-on: windows-2022
+    runs-on: windows-latest
     permissions:
       contents: read
       id-token: write
@@ -105,10 +104,6 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just cpp check
-      - name: OBS
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        shell: bash
-        run: just obs package --target x86_64-pc-windows-msvc --output "$RUNNER_TEMP/obs"
 
   macos:
     name: macOS
@@ -157,9 +152,6 @@ jobs:
         run: |
           just swift bench
           test -s target/bench/ffi/swift.json
-      - name: OBS
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: just obs package --target aarch64-apple-darwin --output "$RUNNER_TEMP/obs"
       - name: Installer fixtures
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just infra moq-sh test

@@ -34,8 +34,8 @@ impl From<moq_net::track::Position> for MoqPosition {
 ///
 /// Construct with the fields you care about; the rest use raw-track defaults
 /// (priority 0, untimed, uncompressed). A null record uses moq-net's zero `max_age` too.
-/// Uniffi can't default a duration, so Kotlin and Swift name `max_age`, the Python, Go, and
-/// Dart wrappers default an omitted one to zero, and a bare C++ record leaves it unset, as
+/// Uniffi can't default a duration, so Kotlin and Swift name `max_age`, the Python and Go
+/// wrappers default an omitted one to zero, and a bare C++ record leaves it unset, as
 /// [`MoqDelay`](crate::consumer::MoqDelay) does.
 #[derive(Clone, uniffi::Record)]
 pub struct MoqTrackInfo {

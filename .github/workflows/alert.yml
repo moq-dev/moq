@@ -32,8 +32,6 @@ on:
       - release-brew
       - Release C
       - Release Cpp
-      - Release Dart
-      - Release Dart FFI
       - Release FFI
       - Release Go
       - Release Go FFI

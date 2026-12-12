@@ -184,7 +184,7 @@ const (
 	ProtocolKindTooManyRequests = ffi.MoqProtocolKindTooManyRequests
 	// ProtocolKindMalformedAuthToken identifies an unparseable authorization token.
 	ProtocolKindMalformedAuthToken = ffi.MoqProtocolKindMalformedAuthToken
-	// ProtocolKindUnsupported identifies a requested feature, token, or grant the peer cannot support (session only).
+	// ProtocolKindUnsupported identifies a requested feature, token, or grant the peer cannot support (session or stream).
 	ProtocolKindUnsupported = ffi.MoqProtocolKindUnsupported
 	// ProtocolKindControlTimeout identifies a control request that took too long to answer (stream only).
 	ProtocolKindControlTimeout = ffi.MoqProtocolKindControlTimeout

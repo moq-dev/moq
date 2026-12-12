@@ -26,6 +26,6 @@ Public API: additive (new field(s) on `#[non_exhaustive] transport::Config`). Wi
 
 ## Related
 
-- [kuic sends adaptive ACK_FREQUENCY frames after Startup](/quest/0.22.x/quic-adaptive-ack-frequency.md) - owns sender-driven adaptive `ACK_FREQUENCY` thresholds
+- [Adaptive ACK frequency for application-limited flows](/quest/0.22.x/quic-ack-frequency-app-limited.md) - extends the sender policy in [moq-dev/moq#11325](https://github.com/moq-dev/moq/pull/11325) to flows that stay in Startup
 - [Per-stream deadlines and proactive TLP](/quest/m4/quic-deadline.md) - proactive TLP ahead of PTO for deadline-bearing streams
 - [Packet, ACK, and syscall count tracking](/quest/m4/quic-packet-count-metrics.md) - guards packet and ACK ratios across sim and `moq-bench`

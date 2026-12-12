@@ -414,8 +414,7 @@ fn path_cid_frames_act_as_their_rfc9000_forms() {
 fn max_path_id_below_the_initial_limit_is_refused() {
 	let _guard = subscribe();
 	let (mut pair, config) = pair(ONE, ONE);
-	// `set_server_config` skips the check that refuses a limit over one, so the server advertises
-	// path ID 2 as its initial limit
+	// The server advertises path ID 2 as its initial limit
 	let mut server_config = server_config();
 	with_paths(&mut server_config.transport, NonZeroU8::new(3));
 	pair.server.endpoint.set_server_config(Some(server_config));
@@ -671,9 +670,10 @@ fn multipath_configs_are_refused_where_checked() {
 	with_paths(&mut timestamps.transport, None);
 	dial(&mut endpoint, &timestamps).unwrap();
 
+	// A limit over one path is served
 	let mut more = client_config();
-	with_paths(&mut more.transport, NonZeroU8::new(2));
-	refused(dial(&mut endpoint, &more));
+	with_paths(&mut more.transport, NonZeroU8::new(4));
+	dial(&mut endpoint, &more).unwrap();
 
 	let empty = || -> Box<dyn ConnectionIdGenerator> { Box::new(RandomConnectionIdGenerator::new(0)) };
 	let mut empty_cids = Endpoint::new(
@@ -1090,6 +1090,405 @@ fn off_path_datagrams_after_migration_on_one_path() {
 fn off_path_datagrams_after_migration_on_the_many_path_route() {
 	let _guard = subscribe();
 	off_path_datagrams_after_migration(ONE);
+}
+
+/// Small authenticated packets carrying only a PATH_CHALLENGE, from an address the client never
+/// showed it receives at, draw answers there of no more than three times what came from it, however
+/// many arrive (RFC 9000 section 8.2.2)
+fn off_path_challenges(paths: Option<NonZeroU8>, per_packet: u8) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let client = pair.client.addr;
+	let elsewhere = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
+	let (mut heard, mut sent) = (0, 0);
+	for token in 0..8 {
+		let mut challenge = Vec::new();
+		for i in 0..per_packet {
+			challenge.push(0x1a);
+			challenge.extend_from_slice(&[token; 7]);
+			challenge.push(i);
+		}
+		let now = pair.time;
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Data, &challenge);
+		heard += packet.len() as u64;
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.server.drive(now, elsewhere);
+		sent += sent_to(&mut pair, elsewhere);
+		sent += sent_through_timers(&mut pair, client, elsewhere);
+		// At every point, not only overall
+		assert!(sent <= 3 * heard, "sent {sent} for {heard} heard");
+	}
+	assert_eq!(pair.server_conn_mut(server_ch).is_many(), paths.is_some());
+	assert!(sent > 0, "answered none");
+}
+
+/// A second PATH_CHALLENGE in one packet, left unanswered when the reply had room for one, from
+/// an address the path then leaves before validating it, goes unanswered rather than off the
+/// path with no credit, whether the path returns to the address it left or moves on, and the
+/// server never sends an unvalidated address more than three times what came from it
+fn off_path_challenge_without_credit(paths: Option<NonZeroU8>, back: bool) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let first = pair.client.addr;
+	let second = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let third = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let mut heard = std::collections::HashMap::<SocketAddr, u64>::new();
+	let mut sent = std::collections::HashMap::<SocketAddr, u64>::new();
+	let mut send = |pair: &mut Pair, frames: &[u8], from: SocketAddr, arrives: bool| {
+		pair.time = pair.time.saturating_add(Duration::from_micros(200));
+		let now = pair.time;
+		let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, frames);
+		if !arrives {
+			return;
+		}
+		*heard.entry(from).or_default() += packet.len() as u64;
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.server.drive(now, from);
+		for (transmit, datagram) in pair.server.outbound.drain(..) {
+			*sent.entry(transmit.remote).or_default() += datagram.len() as u64;
+		}
+		// At every point, for each address never validated
+		for addr in [second, third] {
+			let (sent, heard) = (
+				sent.get(&addr).copied().unwrap_or(0),
+				heard.get(&addr).copied().unwrap_or(0),
+			);
+			assert!(sent <= 3 * heard, "sent {sent} to {addr} for {heard} heard");
+		}
+	};
+	// Forty ACK ranges the client never lets the server drop
+	for _ in 0..40 {
+		send(&mut pair, &[0x01], first, true);
+		send(&mut pair, &[0x01], first, false);
+	}
+	// The client moves, then challenges twice in one packet, and the reply has room for one
+	send(&mut pair, &[0x01], second, true);
+	send(&mut pair, &[0x01], second, false);
+	let challenges = [
+		0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x1a, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0,
+	];
+	let before = pair.server_conn_mut(server_ch).stats().frame_tx.path_response;
+	send(&mut pair, &challenges, second, true);
+	let answered = pair.server_conn_mut(server_ch).stats().frame_tx.path_response - before;
+	assert_eq!(answered, 1, "the reply had room for both");
+	// Back to the address it left, or on to another: the second challenge goes unanswered
+	let to = if back { first } else { third };
+	send(&mut pair, &[0x01], to, false);
+	send(&mut pair, &[0x01], to, true);
+	let server = pair.server_conn_mut(server_ch);
+	assert!(!server.is_closed());
+	assert_eq!(server.stats().frame_tx.path_response - before, 1);
+}
+
+/// [`off_path_challenge_without_credit`] on the one-path route
+#[test]
+fn off_path_challenge_without_credit_on_one_path() {
+	let _guard = subscribe();
+	off_path_challenge_without_credit(None, true);
+	off_path_challenge_without_credit(None, false);
+}
+
+/// [`off_path_challenge_without_credit`] on the many-path route
+#[test]
+fn off_path_challenge_without_credit_on_the_many_path_route() {
+	let _guard = subscribe();
+	off_path_challenge_without_credit(ONE, true);
+	off_path_challenge_without_credit(ONE, false);
+}
+
+/// An ACK too large for a datagram the anti-amplification limit shrank leaves out its oldest
+/// ranges rather than going missing, so no datagram goes out as padding alone
+fn ack_within_a_small_budget(paths: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let first = pair.client.addr;
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let send = |pair: &mut Pair, from: SocketAddr, arrives: bool| {
+		pair.time = pair.time.saturating_add(Duration::from_micros(200));
+		let now = pair.time;
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Data, &[0x01]);
+		if arrives {
+			pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+			pair.server.drive(now, from);
+			pair.server.outbound.clear();
+		}
+	};
+	// Sixty ACK ranges the client never lets the server drop
+	for _ in 0..60 {
+		send(&mut pair, first, true);
+		send(&mut pair, first, false);
+	}
+	// The client moves; each PING from there earns the server three times its size to answer in
+	send(&mut pair, moved, true);
+	let before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+	for _ in 0..4 {
+		send(&mut pair, moved, false);
+		let stats = pair.server_conn_mut(server_ch).stats();
+		let (datagrams, acks) = (stats.udp_tx.datagrams, stats.frame_tx.acks);
+		send(&mut pair, moved, true);
+		let stats = pair.server_conn_mut(server_ch).stats();
+		assert!(
+			stats.frame_tx.acks - acks >= stats.udp_tx.datagrams - datagrams,
+			"{} datagrams, {} ACKs",
+			stats.udp_tx.datagrams - datagrams,
+			stats.frame_tx.acks - acks
+		);
+	}
+	// And the budgets let ACKs through, trimmed, rather than holding every one back
+	let after = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+	assert!(after > before, "no ACK went within the budget");
+}
+
+/// [`ack_within_a_small_budget`] on the one-path route
+#[test]
+fn ack_within_a_small_budget_on_one_path() {
+	let _guard = subscribe();
+	ack_within_a_small_budget(None);
+}
+
+/// [`ack_within_a_small_budget`] on the many-path route
+#[test]
+fn ack_within_a_small_budget_on_the_many_path_route() {
+	let _guard = subscribe();
+	ack_within_a_small_budget(ONE);
+}
+
+/// The frames besides acknowledgements `frames` counts
+pub(super) fn non_ack_frames(frames: &crate::connection::FrameStats) -> u64 {
+	frames.ack_frequency
+		+ frames.crypto
+		+ frames.connection_close
+		+ frames.data_blocked
+		+ frames.datagram
+		+ u64::from(frames.handshake_done)
+		+ frames.immediate_ack
+		+ frames.max_data
+		+ frames.max_stream_data
+		+ frames.max_streams_bidi
+		+ frames.max_streams_uni
+		+ frames.new_connection_id
+		+ frames.new_token
+		+ frames.path_challenge
+		+ frames.path_response
+		+ frames.ping
+		+ frames.reset_stream
+		+ frames.retire_connection_id
+		+ frames.stream_data_blocked
+		+ frames.streams_blocked_bidi
+		+ frames.streams_blocked_uni
+		+ frames.stop_sending
+		+ frames.stream
+}
+
+/// Send what the server has now, a datagram at a time, checking that each packet it tracks as
+/// ack-eliciting carries a frame besides acknowledgements (RFC 9002 section 7)
+fn eliciting_packets_carry_frames(pair: &mut Pair, server_ch: ConnectionHandle) {
+	let now = pair.time;
+	let mut buf = Vec::new();
+	for _ in 0..16 {
+		let server = pair.server_conn_mut(server_ch);
+		let before = non_ack_frames(&server.stats().frame_tx);
+		buf.clear();
+		if server.transmit(now, 1, &mut buf).is_none() {
+			return;
+		}
+		let frames = non_ack_frames(&server.stats().frame_tx) - before;
+		if server.newest_ack_eliciting(PathId::ZERO) == Some(true) {
+			assert!(frames > 0, "a packet of ACKs alone tracked as ack-eliciting");
+		}
+	}
+}
+
+/// Forge a packet of the client's with `frames` and hand it to the server from `from`, unless
+/// it is lost, the server sending at once when `drive`, or else only taking it
+fn client_forges(
+	pair: &mut Pair,
+	client_ch: ConnectionHandle,
+	frames: &[u8],
+	from: SocketAddr,
+	arrives: bool,
+	drive: bool,
+) {
+	pair.time = pair.time.saturating_add(Duration::from_micros(200));
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, frames);
+	if !arrives {
+		return;
+	}
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	match drive {
+		true => {
+			pair.server.drive(now, from);
+			pair.server.outbound.clear();
+		}
+		false => pair.server.receive_only(now, from),
+	}
+}
+
+/// A challenge answered once a path moved to an address and validated it with a short challenge,
+/// one more still to come, gives nothing to send once the path falls back to the address it left,
+/// so no packet of ACKs alone goes as ack-eliciting then
+fn only_acks_after_falling_back(paths: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let first = pair.client.addr;
+	let second = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	for _ in 0..40 {
+		client_forges(&mut pair, client_ch, &[0x01], first, true, true);
+		client_forges(&mut pair, client_ch, &[0x01], first, false, true);
+	}
+	client_forges(&mut pair, client_ch, &[0x01], second, true, true);
+	client_forges(&mut pair, client_ch, &[0x01], second, false, true);
+	let challenges = [
+		0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x1a, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0,
+	];
+	let before = pair.server_conn_mut(server_ch).stats().frame_tx.path_response;
+	client_forges(&mut pair, client_ch, &challenges, second, true, true);
+	let answered = pair.server_conn_mut(server_ch).stats().frame_tx.path_response - before;
+	assert_eq!(answered, 1, "the reply had room for both");
+	// The client answers the server's short challenge: validated, with a full one to come
+	let token = pair
+		.server_conn_mut(server_ch)
+		.path_challenge_token(PathId::ZERO)
+		.expect("second challenged");
+	let mut response = vec![0x1b];
+	response.extend_from_slice(&token.to_be_bytes());
+	client_forges(&mut pair, client_ch, &response, second, true, true);
+	let next = pair.server_conn_mut(server_ch).path_challenge_token(PathId::ZERO);
+	assert!(next.is_some_and(|next| next != token), "validated in full at once");
+	// Back to the address it left, past a gap the server acknowledges at once
+	client_forges(&mut pair, client_ch, &[0x01], first, false, false);
+	client_forges(&mut pair, client_ch, &[0x01], first, true, false);
+	eliciting_packets_carry_frames(&mut pair, server_ch);
+}
+
+/// A NEW_TOKEN for an address the path left, which the server drops as it writes, leaves a
+/// packet it planned to elicit an acknowledgement with ACKs alone, which then carries a PING
+#[test]
+fn only_acks_beside_a_stale_token() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(None, None);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let first = pair.client.addr;
+	let elsewhere = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	pair.server_conn_mut(server_ch).requeue_lost_new_token(elsewhere);
+	// Two PINGs past a gap, which the server acknowledges at once
+	client_forges(&mut pair, client_ch, &[0x01], first, true, false);
+	client_forges(&mut pair, client_ch, &[0x01], first, false, false);
+	client_forges(&mut pair, client_ch, &[0x01], first, true, false);
+	eliciting_packets_carry_frames(&mut pair, server_ch);
+}
+
+/// An address the path moved to with an anti-amplification budget its due ACK fits but its
+/// challenge does not leaves no packet of ACKs alone going as ack-eliciting, at any budget
+fn only_acks_in_a_tight_budget(paths: Option<NonZeroU8>) {
+	for budget in (40..=120).step_by(2) {
+		let (mut pair, config) = pair(paths, paths);
+		let (client_ch, server_ch) = pair.connect_with(config);
+		pair.drive();
+		let first = pair.client.addr;
+		let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+		for _ in 0..26 {
+			client_forges(&mut pair, client_ch, &[0x01], first, true, true);
+			client_forges(&mut pair, client_ch, &[0x01], first, false, true);
+		}
+		// The client moves with a padded PING, past a gap
+		client_forges(&mut pair, client_ch, &[0x01], moved, false, false);
+		let mut ping = vec![0x01];
+		ping.extend_from_slice(&[0; 40]);
+		client_forges(&mut pair, client_ch, &ping, moved, true, false);
+		pair.server_conn_mut(server_ch).set_anti_amplification_budget(budget);
+		eliciting_packets_carry_frames(&mut pair, server_ch);
+	}
+}
+
+/// [`only_acks_after_falling_back`] and [`only_acks_in_a_tight_budget`] on the one-path route
+#[test]
+fn only_acks_go_as_acks_on_one_path() {
+	let _guard = subscribe();
+	only_acks_after_falling_back(None);
+	only_acks_in_a_tight_budget(None);
+}
+
+/// [`only_acks_after_falling_back`] and [`only_acks_in_a_tight_budget`] on the many-path route
+#[test]
+fn only_acks_go_as_acks_on_the_many_path_route() {
+	let _guard = subscribe();
+	only_acks_after_falling_back(ONE);
+	only_acks_in_a_tight_budget(ONE);
+}
+
+/// A path that falls back to the address it left expects the stateless reset from there again,
+/// on either route
+fn reset_token_after_falling_back(paths: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let real = pair.client.addr;
+	let spoofed = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	// One packet from elsewhere moves the path there, to a fresh connection ID of the client's
+	client_forges(&mut pair, client_ch, &[0x01], spoofed, true, true);
+	assert_eq!(pair.server_conn_mut(server_ch).path_remote(PathId::ZERO), Some(spoofed));
+	// Nothing answers its challenge, so it falls back to the address it left
+	let deadline = pair.time.saturating_add(Duration::from_secs(5));
+	while pair.server_conn_mut(server_ch).path_remote(PathId::ZERO) != Some(real) {
+		assert!(pair.time < deadline, "never fell back");
+		pair.time = pair.server.next_wakeup().unwrap().max(pair.time);
+		let now = pair.time;
+		pair.server.drive(now, real);
+		pair.server.outbound.clear();
+	}
+	let token = pair.server_conn_mut(server_ch).reset_token(PathId::ZERO).unwrap();
+	let mut reset = vec![0x40; 64];
+	reset[64 - crate::RESET_TOKEN_SIZE..].copy_from_slice(&token);
+	assert!(pair.server.endpoint.is_stateless_reset(real, &reset));
+	assert!(!pair.server.endpoint.is_stateless_reset(spoofed, &reset));
+}
+
+/// [`reset_token_after_falling_back`] on the one-path route
+#[test]
+fn reset_token_after_falling_back_on_one_path() {
+	let _guard = subscribe();
+	reset_token_after_falling_back(None);
+}
+
+/// [`reset_token_after_falling_back`] on the many-path route
+#[test]
+fn reset_token_after_falling_back_on_the_many_path_route() {
+	let _guard = subscribe();
+	reset_token_after_falling_back(ONE);
+}
+
+/// [`off_path_challenges`] on the one-path route
+#[test]
+fn off_path_challenges_on_one_path() {
+	let _guard = subscribe();
+	off_path_challenges(None, 1);
+}
+
+/// Several PATH_CHALLENGEs in one packet from an address not yet validated earn no more padding
+/// than one: the packet counts once toward three times what came from there
+#[test]
+fn off_path_challenges_packed_in_one_packet() {
+	let _guard = subscribe();
+	off_path_challenges(None, 10);
+	off_path_challenges(ONE, 10);
+}
+
+/// [`off_path_challenges`] on the many-path route
+#[test]
+fn off_path_challenges_on_the_many_path_route() {
+	let _guard = subscribe();
+	off_path_challenges(ONE, 1);
 }
 
 /// A client's Finished coalesced behind its first Initial completes the server's handshake inside

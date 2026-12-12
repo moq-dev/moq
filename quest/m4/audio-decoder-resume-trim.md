@@ -2,7 +2,7 @@
 
 ## Goal
 
-Move rendition-switch audio resume trimming into `moq-audio`'s decoder (keyed on publisher identity so sibling broadcast restarts are never trimmed), expose the option through `moq-ffi` and every language binding under mirrored names, and remove the duplicate per-player trims from `moq play` and the OBS plugin.
+Move rendition-switch audio resume trimming into `moq-audio`'s decoder (keyed on publisher identity so sibling broadcast restarts are never trimmed), expose the option through `moq-ffi` and every language binding under mirrored names, and remove the duplicate per-player trim from `moq play`. The OBS plugin in [moq-dev/obs](https://github.com/moq-dev/obs) drops its own trim once it bumps to the release carrying this.
 
 ## Plan
 

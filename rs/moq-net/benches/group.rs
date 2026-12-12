@@ -25,14 +25,21 @@
 //! holds (a small pool's debt, or the 32 MiB live tail) and the frames it sheds, so
 //! shedding the front stays a flat cost per frame.
 //!
+//! `group_shed_readers` writes a live group on a track that reflies under a small pool's debt,
+//! swept over readers, frame size, and whether they stall at frame 0 or take each frame as it
+//! lands: each write pays the debt by tier, which should cost the frames it sheds, never a
+//! scan of readers that stall or of the frames before the warm head ends. Readers that keep
+//! up cost each write their own reads.
+//!
 //! `group_paced` keeps a writer one frame past the 16 MiB window ahead of its fastest
 //! reader, as a paced ingest runs, swept over readers: each frame read reports progress,
 //! and the fastest reader's read wakes the parked writer.
 //!
 //! `group_flights` replays a live group half again past its 32 MiB tail to late readers
-//! through flights, swept over readers and how far apart they join: within the 16 MiB a
-//! flight admits they share one, further apart each asks its own. Each reader hands over
-//! to the live copy once it catches up, and its flight stops.
+//! through flights, swept over readers and how far apart they join: within what a flight
+//! admits behind its fastest reader (its tail less the 2 MiB its local writer runs ahead)
+//! they share one, further apart each asks its own. Each reader hands over to the live copy
+//! once it catches up, and its flight stops.
 //!
 //! `group_compressed_updates` republishes single-frame compressed groups, swept over
 //! tracks and overlapping groups, to expose encoder allocation on the update path.
@@ -1381,6 +1388,92 @@ fn group_shed((mut ctx, payload, frames): (Ctx, Bytes, usize)) -> Ctx {
 	ctx
 }
 
+/// One `group_shed_readers` case: readers, whether they take each frame, and the bytes per
+/// frame.
+#[derive(Clone, Copy)]
+struct Stalled {
+	readers: usize,
+	reading: bool,
+	payload: usize,
+}
+
+impl fmt::Display for Stalled {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		let mode = if self.reading { "reading" } else { "stalled" };
+		write!(f, "{mode}/size={}/readers={}", self.payload, self.readers)
+	}
+}
+
+/// Bytes each `group_shed_readers` call writes: four times its pool, so most writes owe debt.
+const STALLED_BYTES: usize = 4 << 20;
+
+fn stalled_cases() -> Vec<Stalled> {
+	// Readers that keep up only at 16 KiB, so a call's reads stay within a quarter million.
+	[(false, 256), (false, 16 * 1024), (true, 16 * 1024)]
+		.into_iter()
+		.flat_map(|(reading, payload)| {
+			[1, 64, 1_024].map(|readers| Stalled {
+				readers,
+				reading,
+				payload,
+			})
+		})
+		.collect()
+}
+
+/// A live group on a track whose handler refills part of one, in a 1 MiB pool, with its
+/// readers.
+struct Reflying {
+	ctx: Ctx,
+	_requests: track::Requests,
+	readers: Vec<group::Consumer>,
+	reading: bool,
+	payload: Bytes,
+}
+
+fn reflying(case: Stalled) -> Reflying {
+	let mut info = broadcast::Info::default();
+	info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1 << 20));
+	let broadcast = broadcast::Producer::new(info);
+	let track = broadcast.create_track("bench", timed()).unwrap();
+	let requests = track.requests().partial_groups();
+	let group = track.append_group(Frame::new(Timestamp::ZERO, Bytes::new())).unwrap();
+	let readers = (0..case.readers).map(|_| group.consume()).collect();
+	Reflying {
+		ctx: Ctx {
+			_broadcast: broadcast,
+			_track: track,
+			group,
+		},
+		_requests: requests,
+		readers,
+		reading: case.reading,
+		payload: Bytes::from(vec![0u8; case.payload]),
+	}
+}
+
+/// See `group_shed_readers` in the module docs. The time per frame should stay flat across
+/// stalled readers and frame size, and grow with readers that keep up only by their reads.
+#[bench(args = stalled_cases(), setup = reflying, items = |case: Stalled| STALLED_BYTES / case.payload)]
+fn group_shed_readers(mut reflying: Reflying) -> Reflying {
+	let waiter = kio::Waiter::noop();
+	for _ in 0..STALLED_BYTES / reflying.payload.len() {
+		reflying
+			.ctx
+			.group
+			.write_frame(Frame::new(Timestamp::ZERO, reflying.payload.clone()))
+			.unwrap();
+		if reflying.reading {
+			for reader in &mut reflying.readers {
+				while let Poll::Ready(frame) = reader.poll_read_frame(&waiter) {
+					black_box(frame.unwrap().expect("the live group is open"));
+				}
+			}
+		}
+	}
+	reflying
+}
+
 /// Counts wakes, so a bench can check that reads let a parked writer on.
 #[derive(Default)]
 struct Wakes(AtomicU64);
@@ -1478,7 +1571,7 @@ fn shed_live_group(payloads: &[Bytes]) -> Flights {
 	let pool = info.pool.clone();
 	let broadcast = broadcast::Producer::new(info);
 	let track = broadcast.create_track("bench", track::Info::default()).unwrap();
-	let requests = track.requests();
+	let requests = track.requests().partial_groups();
 	let mut live = track
 		.append_group(Frame::new(Timestamp::unscaled(0), payloads[0].clone()))
 		.unwrap();
@@ -1600,7 +1693,8 @@ impl fmt::Display for Joining {
 }
 
 fn joining_cases() -> Vec<Joining> {
-	// Joining together, 8 MiB apart (within reach), and 24 MiB apart (past it).
+	// Joining together, 8 MiB apart, and 24 MiB apart: past the 16 MiB a copy paced at
+	// `pace::AHEAD` admits, within the ~30 MiB a local writer's copy does.
 	[1, 4, 16]
 		.into_iter()
 		.flat_map(|readers| [0, 8, 24].map(|apart_mib| Joining { readers, apart_mib }))

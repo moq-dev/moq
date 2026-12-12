@@ -373,7 +373,8 @@ fn a_local_writer_waits_for_a_reader_and_room() {
 	assert!(flag.woken(), "a reader arriving wakes the writer");
 	assert_eq!(group.poll_ready(&waiter, &small), Poll::Ready(()));
 
-	for _ in 0..17 {
+	// Three frames run past a local writer's 2 MiB window, and two read leave it room.
+	for _ in 0..3 {
 		group
 			.write_frame(Frame::new(
 				crate::Timestamp::unscaled(group.start),
@@ -384,6 +385,7 @@ fn a_local_writer_waits_for_a_reader_and_room() {
 	assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "past the window");
 	read(&mut reader);
 	assert!(flag.woken(), "the reader's read wakes the writer");
+	read(&mut reader);
 	assert_eq!(group.poll_ready(&waiter, &small), Poll::Ready(()));
 
 	drop(reader);
@@ -412,27 +414,23 @@ fn a_local_writer_waits_for_room_for_its_frame() {
 		))
 		.unwrap();
 	read(&mut reader);
-	for _ in 0..8 {
-		group
-			.write_frame(Frame::new(
-				crate::Timestamp::unscaled(group.start),
-				Bytes::from(vec![0u8; MB]),
-			))
-			.unwrap();
-	}
+	group
+		.write_frame(Frame::new(
+			crate::Timestamp::unscaled(group.start),
+			Bytes::from(vec![0u8; MB / 2]),
+		))
+		.unwrap();
 	assert_eq!(
-		group.poll_ready(&waiter, &info(MB)),
+		group.poll_ready(&waiter, &info(MB / 4)),
 		Poll::Ready(()),
 		"a small frame fits"
 	);
 	assert_eq!(
-		group.poll_ready(&waiter, &info(8 * MB)),
+		group.poll_ready(&waiter, &info(2 * MB)),
 		Poll::Pending,
 		"a frame larger than the room left waits"
 	);
-	for _ in 0..8 {
-		read(&mut reader);
-	}
+	read(&mut reader);
 	assert_eq!(
 		group.poll_ready(&waiter, &info(20 * MB)),
 		Poll::Ready(()),
@@ -551,4 +549,38 @@ fn room_runs_from_the_fastest_reader() {
 	let _reader = group.consume();
 	group.handle().shed(u64::MAX, u64::MAX);
 	assert_eq!(group.room(0, AHEAD), None, "the reader fell off");
+}
+
+/// A writer paces at the window it last asked, ingest's [`AHEAD`] until it does, and how far
+/// behind a copy's fastest reader a rider may board follows it: a local writer, running only
+/// [`LOCAL`] ahead, leaves nearly the whole tail behind that reader.
+#[test]
+fn a_writer_paces_at_the_window_it_last_asked() {
+	let pace = Pace::default();
+	assert_eq!(pace.window(), AHEAD);
+	assert!(!pace.ahead(0, LOCAL));
+	assert_eq!(pace.window(), LOCAL);
+	assert!(group::admit(AHEAD) < AHEAD);
+	assert!(group::admit(LOCAL) > MAX_CACHE_BYTES - 2 * LOCAL);
+}
+
+/// A cursor leaving stops counting as the slowest at once, even while its registration lives
+/// on through the rest of its drop, and a move or a join makes the next look find the new one.
+#[test]
+fn the_slowest_forgets_a_leaving_cursor_at_once() {
+	let pace = Pace::default();
+	assert_eq!(pace.slowest(), None);
+	let slow = pace.join(3, 0);
+	let fast = pace.join(9, 0);
+	assert_eq!(pace.slowest(), Some(3));
+	pace.at(&slow, 5);
+	assert_eq!(pace.slowest(), Some(5));
+	pace.leave(&slow);
+	assert_eq!(pace.slowest(), Some(9), "gone before its registration drops");
+	drop(slow);
+	let late = pace.join(1, 0);
+	assert_eq!(pace.slowest(), Some(1));
+	pace.leave(&late);
+	pace.leave(&fast);
+	assert_eq!(pace.slowest(), None);
 }

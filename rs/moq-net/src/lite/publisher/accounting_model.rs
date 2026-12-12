@@ -647,7 +647,7 @@ fn check(peer: Peer) {
 	match kla::checker(Accounting::new(3, peer)).check() {
 		Ok(stats) => assert!(stats.distinct > 1_000, "{peer:?}: {stats:?}"),
 		Err(kla::Error::Violation(violation)) => {
-			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.event).collect();
+			let ops = &violation.trace.events;
 			panic!("{peer:?}: {} after {ops:?}", violation.rule);
 		}
 		Err(err) => panic!("{err:?}"),

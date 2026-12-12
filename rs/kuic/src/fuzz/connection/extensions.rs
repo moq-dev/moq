@@ -5,7 +5,7 @@ use crate::Rate;
 pub(in crate::fuzz) const PREFIX: &[u8] = b"kuic-extensions";
 
 #[derive(Arbitrary, Debug)]
-enum Op {
+pub(super) enum Op {
 	OpenGroup {
 		who: Who,
 		priority: i8,
@@ -82,7 +82,13 @@ pub(super) fn perturb_handshake(pair: &mut Pair, mode: u8) {
 }
 
 pub(super) fn apply(pair: &mut Pair, input: &mut Unstructured<'_>) -> arbitrary::Result<()> {
-	match Op::arbitrary(input)? {
+	perform(pair, Op::arbitrary(input)?);
+	Ok(())
+}
+
+/// Apply one op, then let both sides react
+pub(super) fn perform(pair: &mut Pair, op: Op) {
+	match op {
 		Op::OpenGroup { who, priority } => {
 			let peer = pair.peer(who);
 			if let Some(conn) = peer.conn() {
@@ -196,5 +202,4 @@ pub(super) fn apply(pair: &mut Pair, input: &mut Unstructured<'_>) -> arbitrary:
 	}
 	pair.poll(Side::Client);
 	pair.poll(Side::Server);
-	Ok(())
 }

@@ -98,7 +98,6 @@ impl PathTimerTable {
 		self.data[timer as usize] = Some(time);
 	}
 
-	#[cfg(test)]
 	pub(super) fn get(&self, timer: PathTimer) -> Option<Instant> {
 		self.data[timer as usize]
 	}

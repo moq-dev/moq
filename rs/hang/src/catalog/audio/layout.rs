@@ -81,4 +81,19 @@ mod test {
 		// An unknown layout puts no constraint on the channel count.
 		AudioLayout::Unknown("surround".to_string()).check(6).unwrap();
 	}
+
+	/// A catalog whose ambisonic rendition decoding would refuse fails to encode.
+	#[test]
+	fn catalog_with_bad_ambisonic_rendition_fails_to_serialize() {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		config.layout = Some(AudioLayout::Ambisonic);
+		let mut catalog = crate::Catalog::<()>::default();
+		catalog.audio.renditions.insert("audio".into(), config);
+		let err = catalog.to_json().unwrap_err();
+		assert!(err.to_string().contains("malformed entry audio"), "{err}");
+
+		catalog.audio.renditions.get_mut("audio").unwrap().channel_count = 4;
+		let json = catalog.to_json().unwrap();
+		crate::Catalog::<()>::from_str(&json).unwrap();
+	}
 }

@@ -109,7 +109,7 @@ per ledger, which let the globally oldest entries survive, and
 [PIP-430](https://github.com/apache/pulsar/blob/master/pip/pip-430.md)
 replaced it.
 
-Note (2026-12-06): [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md) will unpin already-read live-group bytes (Tiers 1-3) on reflyable copies from `Pool::pinned`, keeping Tier 0 (unread pacing bytes) plus origin floors and consumer pins protected and retaining per-session `live_edges` to bound Tier 0. That supersedes the 2026-11-22 notes above calling for recency-only eviction across all tiers and removing `live_edges`; the measurement here runs once `dynamic-tail` (part of `unbounded-groups`) lands.
+Note (2026-12-06): the tiered live-group cache ([moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988)) unpins already-read live-group bytes (Tiers 1-3) on reflyable copies from `Pool::pinned`, keeping Tier 0 (unread pacing bytes) plus origin floors and consumer pins protected and retaining per-session `live_edges` to bound Tier 0. That supersedes the 2026-11-22 notes above calling for recency-only eviction across all tiers and removing `live_edges`; the measurement here runs once `unbounded-groups` closes. Tiers order shedding within one track only; pool-wide tier queues are [moq-dev/moq#11121](https://github.com/moq-dev/moq/issues/11121).
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [#11121](https://github.com/moq-dev/moq/issues/11121)): ✅ fold cross-track tier-ordered shedding into this quest's post-`dynamic-tail` mixed-workload measurement (rejected: a standalone quest introducing pool-wide per-tier LRU queues ahead of measurement, which also collides with [moq-dev/moq#2526](https://github.com/moq-dev/moq/pull/2526)'s removal of write-path global locks). Include cross-track tier inversion (an active live track shedding its Tier 2/3 under `pay_debt` while a quiet track keeps Tier 4/5) in the measurement, and propose a lock-free cross-track mechanism only if measurements show real harm.
 
@@ -118,7 +118,7 @@ Wire: none.
 
 ## Required
 
-- [Unbounded groups](/quest/m3/unbounded-groups/README.md) - waits for all children, including `dynamic-tail`'s Tier 0-4 unpinning and eviction order
+- [Unbounded groups](/quest/m3/unbounded-groups/README.md) - waits for all children, including `dynamic-tail`'s two-relay measurement of the Tier 0-4 eviction order
 
 ## Closes
 
@@ -126,4 +126,4 @@ Wire: none.
 
 ## Related
 
-- [Tiered RAM-governed live-group cache and warm-start head](/quest/m3/unbounded-groups/dynamic-tail.md) - will unpin already-read live-group bytes into Tier 1-3 eviction
+- [Two-relay mixed-workload measurement](/quest/m3/unbounded-groups/dynamic-tail.md) - measures the Tier 0-4 eviction order under bulk and live load

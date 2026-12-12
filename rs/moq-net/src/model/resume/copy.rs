@@ -78,6 +78,8 @@ pub(super) struct Copy {
 	/// one it held then: once one no longer drains here, or the copy is let go, the serving
 	/// route is asked for it after all (see [`Reader::rescan_drains`]).
 	pub(super) drains: BTreeSet<u64>,
+	/// How far [`Reader::poll_next_skip`] read this copy's skips.
+	pub(super) skips_seen: track::SkipsSeen,
 }
 
 // Boxed: a copy holds one for its whole life, and neither arm should pad every copy.

@@ -4,9 +4,9 @@
 
 C programs use moq through a C API generated from moq-ffi, shipped as the
 `moq-c` package with CMake target `moq::c`, so C replaces the hand-written ABI
-and tracks every moq-ffi change the way Go, Swift, Kotlin, Python, Dart, and
-C++ already do. The C++ package (`cpp/moq`) and the OBS plugin are out of
-scope; they already sit on moq-ffi through the generated C++.
+and tracks every moq-ffi change the way Go, Swift, Kotlin, Python, and
+C++ already do. The C++ package (`cpp/moq`) is out of scope; it already sits
+on moq-ffi through the generated C++.
 
 ## Plan
 

@@ -247,6 +247,12 @@ impl Waits {
 		}
 	}
 
+	/// Wake who waits for the connection's loss, as a connection moving routes does for whoever
+	/// waited for a path event there
+	pub(crate) fn wake_closed(&mut self) {
+		self.closed.wake();
+	}
+
 	/// Why the connection was lost, if it was
 	pub(crate) fn lost(&self) -> Option<&Error> {
 		self.lost.as_ref()

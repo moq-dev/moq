@@ -48,7 +48,7 @@ What needs judgment, to settle by measurement rather than up front:
 - Acknowledgments go on the fastest live path, so one slow path does not
   delay the others' loss detection. Outbound data on an active slower upload
   path already refreshes its NAT mapping, but because
-  [the protocol](/quest/m3/quic-multipath/path-lifecycle.md) resets a path's
+  [the protocol](https://github.com/moq-dev/moq/pull/11240) resets a path's
   idle deadline only when a packet is received on that path, routing all
   `PATH_ACK`s over the fastest path would starve the slower path's liveness
   and abandon it on its idle timeout, though the acknowledgements keep it

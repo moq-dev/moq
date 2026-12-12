@@ -447,6 +447,19 @@ pub fn seeds() -> Vec<Seed> {
 					target,
 					data: multipath,
 				});
+				// The run that opens and abandons extra paths
+				seeds.push(Seed {
+					target,
+					data: [connection::PATHS, &data].concat(),
+				});
+				// The hostile run at whatever its noise drew for the mode, and honest
+				seeds.push(Seed {
+					target,
+					data: [connection::HOSTILE, &data].concat(),
+				});
+				let mut honest = [connection::HOSTILE, &data].concat();
+				honest[connection::HOSTILE.len()] |= connection::HONEST;
+				seeds.push(Seed { target, data: honest });
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -594,7 +607,11 @@ mod tests {
 				target(&data);
 				// The plain run negotiates multipath since the many-path route landed, and the
 				// inputs found before then crashed the one-path route, so each replays on both
-				if *name == "connection" && !data.starts_with(connection::EXTENSIONS) {
+				if *name == "connection"
+					&& !data.starts_with(connection::EXTENSIONS)
+					&& !data.starts_with(connection::PATHS)
+					&& !data.starts_with(connection::HOSTILE)
+				{
 					connection::connection_on_one_path(&data);
 				}
 			}

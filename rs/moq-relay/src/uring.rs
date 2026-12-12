@@ -1171,7 +1171,7 @@ mod tests {
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		ready.wait().await.expect("relay ready");
 
 		let mut client = moq_tokio::connect::Config::default();
@@ -1180,7 +1180,9 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/drain").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
+		let connecting = tokio::spawn(crate::task::boxed(async move {
+			client.with_reconnect(false).connect(url).await
+		}));
 		let mut admission = admissions.next().await.unwrap();
 
 		// Only timers decide what follows; the embedded admission's own timeout
@@ -1239,7 +1241,7 @@ mod tests {
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		ready.wait().await.expect("relay ready");
 
 		let mut client = moq_tokio::connect::Config::default();
@@ -1248,7 +1250,9 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/deadline").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
+		let connecting = tokio::spawn(crate::task::boxed(async move {
+			client.with_reconnect(false).connect(url).await
+		}));
 		let mut admission = admissions.next().await.unwrap();
 
 		// The handshake deadline is an io_uring timer, which a paused tokio clock cannot

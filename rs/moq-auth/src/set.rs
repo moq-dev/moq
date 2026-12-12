@@ -10,6 +10,8 @@ use std::sync::Arc;
 ///
 /// No two keys share a `kid`: a token selects its key by `kid`, so a duplicate would make the
 /// verifying key depend on the order the set happens to list them in.
+///
+/// `Debug` prints each key's redacted `Debug`, never its secret.
 #[derive(Default, Clone, Debug)]
 pub struct KeySet {
 	keys: Vec<Arc<Key>>,

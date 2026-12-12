@@ -23,9 +23,8 @@ crate-type = ["staticlib", "cdylib"]
 # codec opens, and it is the only encoder on the Apple simulators, so every
 # release build carries it.
 openh264 = ["moq-video/openh264"]
-# Test-only hooks for the host suites: control of the runtime clock (`just py test`) and a
-# count of moq's heap (the Dart leak tests). Released builds leave it off, so they never
-# carry the `moq_ffi_test_*` symbols or the counting allocator.
+# Test-only hooks for the host suites: control of the runtime clock (`just py test`).
+# Released builds leave it off, so they never carry the `moq_ffi_test_*` symbols.
 testing = ["kio/manual"]
 
 [dependencies]

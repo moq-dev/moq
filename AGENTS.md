@@ -41,8 +41,8 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 
 # Upstreams & Downstreams
 
-- **Upstreams**: `moq-dev/web-transport`, `moq-dev/kodecs`, `kixel-ai/rind`, `kixel-ai/swole`, `kixelated/mp4-atom`, and `kixel-ai/quest`.
-- **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet & dashboard), `moq-dev/studio`, `moq-dev/moq.dev`, `moq-dev/hang.live`, `kixel-ai/kixel.ai` (private), `kixel-ai/code` (private), and `kixel-ai/rust2` (`moq-net` consumer).
+- **Upstreams**: `moq-dev/web-transport`, `moq-dev/kodecs`, `kixel-ai/rind`, `kixel-ai/swole`, `kixel-ai/kla`, `kixelated/mp4-atom`, and `kixel-ai/quest`.
+- **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet & dashboard), `moq-dev/obs` (OBS plugin, `@moq/obs`, and `moq-ingest`), `moq-dev/studio`, `moq-dev/moq.dev`, `moq-dev/hang.live`, `kixel-ai/kixel.ai` (private), `kixel-ai/code` (private), and `kixel-ai/rust2` (`moq-net` consumer).
 
 Quests: before any work, run `quest context` and follow it, unless this session already holds its rules.
 The `quest` binary and its skills come from the kixel-ai/quest flake input; change them upstream and bump the input.

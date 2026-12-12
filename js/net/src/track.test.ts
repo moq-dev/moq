@@ -555,6 +555,22 @@ test("a join over the refresh ratio wants the group after the newest", async () 
 	}
 });
 
+// A frame still arriving weighs what it wrote so far against frame 0.
+test("a streamed frame counts toward the refresh ratio as it arrives", () => {
+	const producer = new TrackProducer("test", { refresh: { ratio: 1 } });
+	const group = hooks.appendNext(producer);
+	group.writeFrame({ payload: enc.encode("key"), timestamp: Timestamp.unscaled(group.start) });
+	const frame = group.createFrame({ size: 4, timestamp: Timestamp.unscaled(group.start) });
+	frame.write(new Uint8Array(2));
+	const early = producer.subscribe();
+	expect(asked(producer)).toBeUndefined();
+	early.close();
+	frame.write(new Uint8Array(2));
+	const late = producer.subscribe();
+	expect(asked(producer)).toBe(1n);
+	late.close();
+});
+
 test("joins coalesce until the group lands", () => {
 	const producer = new TrackProducer("test", { refresh: { ratio: 1 } });
 	refreshGroup(producer, 4);
@@ -4559,7 +4575,7 @@ test.each([
 	hooks.abortGroup(first, failed);
 	if (kind === "observed") {
 		let closed: Error | null | undefined;
-		reader.closed.then((value) => {
+		void reader.closed.then((value) => {
 			closed = value;
 		});
 		await settle();
@@ -4601,7 +4617,7 @@ test.each([
 		for (const payload of ["a", "b", "c"])
 			again.writeFrame({ payload: enc.encode(payload), timestamp: Timestamp.unscaled(again.start) });
 		let closed: Error | null | undefined;
-		reader.closed.then((value) => {
+		void reader.closed.then((value) => {
 			closed = value;
 		});
 		await settle();

@@ -233,6 +233,7 @@ export namespace Connection {
 		readonly auth: Auth.Handle;
 		close(): Promise<void>;
 		readonly closed: Signals.GetPromise<Error | null>;
+		consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
 		readonly draining: Signals.GetPromise<Connection.Goaway>;
 		readonly liveness: Signals.Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;
@@ -287,6 +288,7 @@ export class Connection {
 	close(abort?: Error): void;
 	get closed(): Signals.GetPromise<Error | null>;
 	static readonly connect: (props: Connection.ConnectProps) => Promise<Connection.Session>;
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined;
 	enabled: Signals.Signal<boolean>;
 	readonly error: Signals.Getter<Error | undefined>;
 	readonly failure: Signals.Getter<Error | undefined>;
@@ -821,6 +823,7 @@ export namespace Track {
 		readonly name: string;
 		nextGroup(): Promise<Group.Consumer | undefined>;
 		nextItem(): Promise<Track.Item | undefined>;
+		nextSkip(): Promise<Track.Skip | undefined>;
 		readFrame(): Promise<undefined | {
 			frame: number;
 			group: bigint;
@@ -829,6 +832,7 @@ export namespace Track {
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		tryNextGroup(): Group.Consumer | undefined;
 		tryNextItem(): Track.Item | undefined;
+		tryNextSkip(): Track.Skip | undefined;
 		update(options: Track.Subscription): void;
 	}
 	export interface Position {
@@ -876,6 +880,10 @@ export namespace Track {
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;
 		skipGroups(start: bigint, end: bigint): void;
+	}
+	export interface Skip {
+		end: bigint;
+		start: bigint;
 	}
 	export type Start = bigint | {
 		live: Track.Live;

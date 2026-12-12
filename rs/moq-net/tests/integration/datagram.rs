@@ -968,3 +968,39 @@ async fn an_ietf_datagram_burst_sent_with_its_end_arrives() {
 		assert!(recv(&mut consumer).await.unwrap().is_none(), "{version}");
 	}
 }
+
+/// Direct and discovered sources can subscribe to the same legacy name independently.
+#[kio::test]
+async fn direct_and_announced_sources_each_receive_datagrams() {
+	for version in ["moq-lite-05", "moq-lite-06"] {
+		let chain = Chain::new(&[version]).await;
+		let broadcast = chain.publication.broadcast();
+		let _track = broadcast
+			.create_track(TRACK, moq_net::track::Info::default().with_timescale(Timescale::MILLI))
+			.unwrap();
+		let mut producer = broadcast.create_datagrams(TRACK, timed()).unwrap();
+		let announced = chain.remote().await;
+		let direct = chain.pairs[0].server.consume_broadcast("room").unwrap();
+		let mut readers = Vec::new();
+		for (priority, source) in [(0, announced), (1, direct)] {
+			let stream = source
+				.track(TRACK)
+				.unwrap()
+				.subscribe(moq_net::track::Subscription::default().prioritized(priority))
+				.await
+				.unwrap();
+			let datagrams = source.datagrams(TRACK).unwrap();
+			datagrams.info().await.unwrap();
+			kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(priority)))
+				.await
+				.unwrap();
+			readers.push((source, stream, datagrams));
+		}
+		producer
+			.write(datagram::Datagram::new(millis(1), &b"both"[..]))
+			.unwrap();
+		for (_, _, reader) in &mut readers {
+			assert_eq!(&recv(reader).await.unwrap().unwrap().payload[..], b"both", "{version}");
+		}
+	}
+}

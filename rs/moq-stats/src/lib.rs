@@ -256,40 +256,46 @@ pub fn parse_bucket_track(name: &str) -> Option<(Path, Epoch)> {
 	Some((Path::new(key).ok()?, epoch.parse().ok()?))
 }
 
-/// The name of `bucket`'s run that `broadcast` lists now, or a name it does not
-/// list, whose subscription fails like any unlisted track's.
+/// The name of `bucket`'s run that `broadcast` lists now.
+///
+/// Fails with the listing's own error, with [`NotFound`](moq_net::StreamError::NotFound) once the
+/// listing synced without the bucket, or with [`Unroutable`](moq_net::StreamError::Unroutable) when
+/// the broadcast ended before it synced.
 #[cfg(test)]
-pub(crate) async fn listed_bucket_track(broadcast: &moq_net::broadcast::Consumer, bucket: &Path) -> String {
+pub(crate) async fn listed_bucket_track(
+	broadcast: &moq_net::broadcast::Consumer,
+	bucket: &Path,
+) -> std::result::Result<String, moq_net::Error> {
 	use moq_net::broadcast::{Kind, Listed, TracksEvent};
 	let mut listed = None;
-	if let Ok(mut tracks) = broadcast.tracks() {
-		while let Ok(Some(event)) = tracks.next().await {
-			match event {
-				TracksEvent::Added {
-					name,
-					info: Listed::Track(_),
-					..
-				} if parse_bucket_track(&name).is_some_and(|(b, _)| b == *bucket) => {
-					listed = Some(name.to_string());
-				}
-				TracksEvent::Removed {
-					kind: Kind::Track,
-					name,
-					..
-				}
-				| TracksEvent::Finished {
-					kind: Kind::Track,
-					name,
-					..
-				} if listed.as_deref() == Some(&*name) => {
-					listed = None;
-				}
-				TracksEvent::Synced => break,
-				_ => {}
+	let mut tracks = broadcast.tracks()?;
+	while let Some(event) = tracks.next().await? {
+		match event {
+			TracksEvent::Added {
+				name,
+				info: Listed::Track(_),
+				..
+			} if parse_bucket_track(&name).is_some_and(|(b, _)| b == *bucket) => {
+				listed = Some(name.to_string());
 			}
+			TracksEvent::Removed {
+				kind: Kind::Track,
+				name,
+				..
+			}
+			| TracksEvent::Finished {
+				kind: Kind::Track,
+				name,
+				..
+			} if listed.as_deref() == Some(&*name) => {
+				listed = None;
+			}
+			TracksEvent::Synced => return listed.ok_or(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+			_ => {}
 		}
 	}
-	listed.unwrap_or_else(|| bucket_track(bucket.clone(), &"unlisted".parse().expect("an epoch")))
+	// The broadcast ended before the listing synced, so only another route can say.
+	Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 }
 
 /// `<key>/<kind>`, or `<kind>` for the empty key.

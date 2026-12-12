@@ -13,12 +13,9 @@ mod py
 mod kt
 mod swift
 mod go
-mod dart
 # The C and C++ packages over moq-ffi.
 mod c
 mod cpp
-# OBS Studio plugin (C++). See doc/bin/obs.md.
-mod obs 'cpp/obs'
 # Cross-language tests (`just test interop`, `just test drill`, ...).
 mod test
 # Demos and infra.

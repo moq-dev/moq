@@ -49,7 +49,7 @@ Agent's choices, for the implementer to revisit:
   tokio's `select!` order replay from the seed too, with each case and each
   proptest shrink step in its own fresh process.
 - Keep host time out of the run: the QUIC fixture's certificate takes its
-  validity from `now_utc()` (`rs/moq-tokio/src/tls.rs`), which can change the
+  validity from `now_utc()` (`rs/moq-crypto/src/tls/mod.rs`), which can change the
   certificate's length and so the datagram sizes the simulated links
   schedule. Use fixed certificate material and simulated TLS time.
 

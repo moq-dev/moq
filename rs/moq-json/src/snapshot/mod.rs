@@ -1096,6 +1096,31 @@ mod test {
 		assert_eq!(drain(track).last().unwrap(), &json!({ "a": 3 }));
 	}
 
+	/// A guard a cleanup `Drop` opens while a panic unwinds holds a whole edit, so it publishes.
+	#[test]
+	fn an_edit_opened_while_unwinding_publishes() {
+		let (mut producer, track) = producer(cfg(false));
+		producer
+			.update(&json!({ "live": true }), moq_net::Timestamp::unscaled(0))
+			.unwrap();
+
+		struct Cleanup(Producer<serde_json::Value>);
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				*self.0.modify(moq_net::Timestamp::unscaled(1)).unwrap() = json!({ "live": false });
+			}
+		}
+		let cleanup = Cleanup(producer.clone());
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+			let _cleanup = cleanup;
+			panic!("the task failed");
+		}));
+		assert!(panicked.is_err());
+
+		let _finished = producer.finish().unwrap();
+		assert_eq!(drain(track).last().unwrap(), &json!({ "live": false }));
+	}
+
 	/// A rejected edit never reached the wire, so the next `modify` starts from the last value that
 	/// did: neither erased (every other field dropped) nor carrying the rejected edit, which would
 	/// fail again, or publish something its owner was told failed, under whoever edits next.

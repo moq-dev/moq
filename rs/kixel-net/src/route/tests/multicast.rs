@@ -3,8 +3,8 @@
 //! [`RelaySim`] wires one router per relay through [`MultiSim`]'s ordered, holdable
 //! queues, so the bake-off's [`Lab`] measures it beside the prototype. The interest
 //! exchange that opens a session (ANNOUNCE_REQUEST, its marker, and SYNCED) crosses at
-//! once and is not counted, as it travels with the session's setup; everything after
-//! it waits its turn. Each round of deliveries takes [`HOP`] on a mocked clock, which
+//! once and counts only in [`RelaySim::mesh`]. Everything after it waits its turn.
+//! Each round of deliveries takes [`HOP`] on a mocked clock, which
 //! only the readers' debounce reads.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -12,6 +12,7 @@ use std::hash::Hash;
 
 use kio::clock::Instant;
 
+use crate::route::node::Attr;
 use crate::route::prefix::within;
 use crate::route::relay::{self, Claim, Msg, Next, NodeName, Port, Role};
 
@@ -20,8 +21,24 @@ use super::compare::{Arm, Chan, Faults, Held, Lab, Mesh, Net, Sent, churn, run, 
 use super::multi::{self, Seen, Tie};
 use super::*;
 
-pub(super) type Router = relay::Router<Node, Id, ()>;
-type Message = Msg<Id, ()>;
+pub(super) type Router = relay::Router<Node, Id, Attr>;
+type Message = Msg<Id, Attr>;
+
+impl Stats {
+	fn record(&mut self, msg: &Message) {
+		match msg {
+			Msg::Route { .. } | Msg::Dead { .. } | Msg::Drain { .. } => {
+				self.route_msgs += 1;
+				self.route_items += 1;
+			}
+			Msg::Claims { changes, .. } | Msg::Announce { changes } => {
+				self.claim_msgs += 1;
+				self.claim_items += changes.len();
+			}
+			Msg::Ask(_) | Msg::Edited | Msg::Synced(_) => self.interest_msgs += 1,
+		}
+	}
+}
 
 /// What sits at a simulated node.
 #[derive(Clone, Debug)]
@@ -32,7 +49,7 @@ enum Spot {
 		/// The Identity its next claim serves.
 		id: Option<Id>,
 		/// Its claims, each with the Identity it serves.
-		claims: BTreeSet<(Path, Id)>,
+		claims: BTreeMap<(Path, Id), Attr>,
 		/// What each relay asked it for.
 		asked: BTreeMap<Node, BTreeSet<Path>>,
 	},
@@ -45,7 +62,8 @@ pub(super) struct Told {
 	pub from: Node,
 	pub to: Node,
 	pub claim: Path,
-	pub change: relay::Change<()>,
+	pub id: Id,
+	pub change: relay::Change<Attr>,
 }
 
 /// A network of [`relay::Router`]s and endpoints.
@@ -53,14 +71,16 @@ pub(super) struct Told {
 pub(super) struct RelaySim {
 	spots: Vec<Spot>,
 	restarts: Vec<u32>,
-	/// Each side's cost and mark, keyed from that side.
-	ports: BTreeMap<(Node, Node), (Metric, bool)>,
+	/// Each side's cost, priority and mark, keyed from that side.
+	ports: BTreeMap<(Node, Node), (Metric, i8, bool)>,
 	ties: BTreeMap<(Node, Node), Tie>,
 	up: BTreeSet<(Node, Node)>,
 	queues: BTreeMap<(Node, Node), VecDeque<Message>>,
 	held: BTreeSet<(Node, Node)>,
 	lives: BTreeMap<multi::Broadcast, u64>,
 	pub stats: Stats,
+	/// Only traffic between relays, including edits even when they cross immediately.
+	pub mesh: Stats,
 	/// Messages each node sent, the interest exchange left out.
 	pub sent: BTreeMap<Node, usize>,
 	pub events: Vec<Seen>,
@@ -69,7 +89,7 @@ pub(super) struct RelaySim {
 	now: Instant,
 	debounce: Duration,
 	/// Each forwarding node's claims at every revision, kept past its restart.
-	histories: BTreeMap<NodeName, Vec<relay::Claims<Id, ()>>>,
+	histories: BTreeMap<NodeName, Vec<relay::Claims<Id, Attr>>>,
 	/// Whether each router rebuilds its indexes after every input to compare.
 	checked: bool,
 	/// Every router sends what it has after each change to the network, as the bake-off
@@ -82,9 +102,9 @@ fn pair(a: Node, b: Node) -> (Node, Node) {
 }
 
 /// A claim as its publisher makes it.
-fn own() -> Claim<()> {
+fn own(item: Attr) -> Claim<Attr> {
 	Claim {
-		item: (),
+		item,
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,
@@ -107,6 +127,7 @@ impl RelaySim {
 			held: BTreeSet::new(),
 			lives: BTreeMap::new(),
 			stats: Stats::default(),
+			mesh: Stats::default(),
 			sent: BTreeMap::new(),
 			events: Vec::new(),
 			told: Vec::new(),
@@ -152,7 +173,7 @@ impl RelaySim {
 	}
 
 	/// `origin`'s claims at revision `floor`, as it announced them.
-	pub fn truth(&self, origin: NodeName, floor: Rev) -> Option<&relay::Claims<Id, ()>> {
+	pub fn truth(&self, origin: NodeName, floor: Rev) -> Option<&relay::Claims<Id, Attr>> {
 		let current = (0..self.spots.len())
 			.filter_map(|node| self.router(node))
 			.find_map(|router| router.history(origin));
@@ -207,8 +228,13 @@ impl RelaySim {
 		&self.up
 	}
 
+	/// What a request crossing an open link from `a` to `b` costs.
+	pub fn cost(&self, a: Node, b: Node) -> Option<Metric> {
+		self.up.contains(&pair(a, b)).then(|| self.ports[&(a, b)].0)
+	}
+
 	/// The claims the publisher at `node` makes now, each with its Identity.
-	pub fn claims(&self, node: Node) -> &BTreeSet<(Path, Id)> {
+	pub fn claims(&self, node: Node) -> &BTreeMap<(Path, Id), Attr> {
 		match &self.spots[node] {
 			Spot::Endpoint { claims, .. } => claims,
 			Spot::Relay(_) => panic!("node {node} is a relay"),
@@ -251,16 +277,20 @@ impl RelaySim {
 	}
 
 	pub fn link(&mut self, a: Node, b: Node, cost: Metric, tie: Tie) {
+		self.priced(a, b, (cost, 0), tie);
+	}
+
+	pub fn priced(&mut self, a: Node, b: Node, (cost, priority): (Metric, i8), tie: Tie) {
 		// Each side's port describes the node at the other end.
-		self.ports.insert((a, b), (cost, tie == Tie::Up));
-		self.ports.insert((b, a), (cost, false));
+		self.ports.insert((a, b), (cost, priority, tie == Tie::Up));
+		self.ports.insert((b, a), (cost, priority, false));
 		self.ties.insert(pair(a, b), tie);
 		self.open(a, b);
 	}
 
 	/// How `x` sees `y` on the session opening now.
 	fn port(&self, x: Node, y: Node) -> Port {
-		let (cost, upstream) = self.ports[&(x, y)];
+		let (cost, priority, upstream) = self.ports[&(x, y)];
 		let role = match (&self.spots[y], self.ties[&pair(x, y)]) {
 			(Spot::Endpoint { .. }, _) => Role::Endpoint,
 			(_, Tie::Scoped) => Role::Scoped(vec![Path::empty()]),
@@ -268,7 +298,7 @@ impl RelaySim {
 		};
 		Port {
 			cost,
-			priority: 0,
+			priority,
 			upstream,
 			local: false,
 			view_local: false,
@@ -373,7 +403,7 @@ impl RelaySim {
 	pub fn client(&mut self, node: Node) {
 		self.spots[node] = Spot::Endpoint {
 			id: None,
-			claims: BTreeSet::new(),
+			claims: BTreeMap::new(),
 			asked: BTreeMap::new(),
 		};
 	}
@@ -386,27 +416,32 @@ impl RelaySim {
 	}
 
 	pub fn claim(&mut self, node: Node, claim: &str, live: bool) {
+		self.announce(node, claim, live.then_some(Attr { epoch: 0, above: 0 }));
+	}
+
+	/// Start or update a claim, or end it with `None`. Reopening a session replays its latest attributes.
+	pub fn announce(&mut self, node: Node, claim: &str, item: Option<Attr>) {
 		let claim = p(claim);
 		let Spot::Endpoint { id, claims, asked } = &mut self.spots[node] else {
 			panic!("node {node} is a relay");
 		};
-		let change = match live {
-			true if !claims.iter().any(|(path, _)| *path == claim) => {
-				let id = id.expect("a publisher");
-				claims.insert((claim.clone(), id));
-				*self.lives.entry((id, claim.clone())).or_default() += 1;
-				(id, relay::Change::Live(own()))
-			}
-			false => match claims.iter().find(|(path, _)| *path == claim).cloned() {
-				Some(gone) => {
-					claims.remove(&gone);
-					(gone.1, relay::Change::Ended)
+		let held = claims.keys().find(|(path, _)| *path == claim).cloned();
+		let (id, change) = match item {
+			Some(item) => {
+				let key = held.unwrap_or_else(|| (claim.clone(), id.expect("a publisher")));
+				match claims.insert(key.clone(), item.clone()) {
+					Some(old) if old == item => return,
+					Some(_) => {}
+					None => *self.lives.entry((key.1, claim.clone())).or_default() += 1,
 				}
-				None => return,
-			},
-			_ => return,
+				(key.1, relay::Change::Live(own(item)))
+			}
+			None => {
+				let Some(gone) = held else { return };
+				claims.remove(&gone);
+				(gone.1, relay::Change::Ended)
+			}
 		};
-		let (id, change) = change;
 		let tell: Vec<Node> = (asked.iter())
 			.filter(|(_, prefixes)| prefixes.iter().any(|prefix| within(&claim, prefix)))
 			.map(|(peer, _)| *peer)
@@ -423,16 +458,9 @@ impl RelaySim {
 		if !self.up.contains(&pair(from, to)) {
 			return;
 		}
-		match &msg {
-			Msg::Route { .. } | Msg::Dead { .. } | Msg::Drain { .. } => {
-				self.stats.route_msgs += 1;
-				self.stats.route_items += 1;
-			}
-			Msg::Claims { changes, .. } | Msg::Announce { changes } => {
-				self.stats.claim_msgs += 1;
-				self.stats.claim_items += changes.len();
-			}
-			Msg::Ask(_) | Msg::Edited | Msg::Synced(_) => unreachable!("the interest exchange crosses at once"),
+		self.stats.record(&msg);
+		if self.router(from).is_some() && self.router(to).is_some() {
+			self.mesh.record(&msg);
 		}
 		*self.sent.entry(from).or_default() += 1;
 		self.queues.entry((from, to)).or_default().push_back(msg);
@@ -441,6 +469,9 @@ impl RelaySim {
 	/// Hand `to` a message of the interest exchange, and answer it at once if `to` is a
 	/// publisher.
 	fn exchange(&mut self, from: Node, to: Node, msg: Message) {
+		if self.router(from).is_some() && self.router(to).is_some() {
+			self.mesh.record(&msg);
+		}
 		let Spot::Endpoint { claims, asked, .. } = &mut self.spots[to] else {
 			let router = self.relay(to).expect("a relay");
 			if let Err(err) = router.recv(from, msg.clone()) {
@@ -458,8 +489,8 @@ impl RelaySim {
 		}
 		asks.extend(edit.add.iter().cloned());
 		let changes: Vec<_> = (claims.iter())
-			.filter(|(claim, _)| edit.add.iter().any(|prefix| within(claim, prefix)))
-			.map(|claim| (claim.clone(), relay::Change::Live(own())))
+			.filter(|((claim, _), _)| edit.add.iter().any(|prefix| within(claim, prefix)))
+			.map(|(claim, item)| (claim.clone(), relay::Change::Live(own(item.clone()))))
 			.collect();
 		self.exchange(to, from, Msg::Edited);
 		if !changes.is_empty() {
@@ -472,10 +503,17 @@ impl RelaySim {
 
 	/// The endpoint at `node` asks `relay` for `prefix`.
 	pub fn ask(&mut self, node: Node, relay: Node, prefix: &str) {
-		let edit = relay::Edit {
-			remove: Vec::new(),
-			add: vec![p(prefix)],
-		};
+		self.edit(
+			node,
+			relay,
+			relay::Edit {
+				remove: Vec::new(),
+				add: vec![p(prefix)],
+			},
+		);
+	}
+
+	pub fn edit(&mut self, node: Node, relay: Node, edit: relay::Edit) {
 		self.exchange(node, relay, Msg::Ask(edit));
 		if self.auto {
 			self.flush();
@@ -502,13 +540,14 @@ impl RelaySim {
 			return false;
 		};
 		if let Msg::Announce { changes } = &msg {
-			for ((claim, _), change) in changes {
+			for ((claim, id), change) in changes {
 				let (at, claim, change) = (self.now, claim.clone(), change.clone());
 				self.told.push(Told {
 					at,
 					from,
 					to,
 					claim,
+					id: *id,
 					change,
 				});
 			}
@@ -528,7 +567,7 @@ impl RelaySim {
 	fn live(&self, broadcast: &multi::Broadcast) -> bool {
 		self.spots.iter().enumerate().any(|(node, spot)| match spot {
 			Spot::Endpoint { claims, .. } => {
-				claims.contains(&(broadcast.1.clone(), broadcast.0)) && !self.peers(node).is_empty()
+				claims.contains_key(&(broadcast.1.clone(), broadcast.0)) && !self.peers(node).is_empty()
 			}
 			Spot::Relay(_) => false,
 		})
@@ -610,7 +649,10 @@ impl RelaySim {
 		while hops.len() <= self.spots.len() {
 			let router = match &self.spots[at] {
 				Spot::Endpoint { claims, .. } => {
-					return Some((hops, claims.contains(&(claim.clone(), id))));
+					return Some((
+						hops,
+						claims.keys().any(|(path, named)| *named == id && within(claim, path)),
+					));
 				}
 				Spot::Relay(router) => router,
 			};
