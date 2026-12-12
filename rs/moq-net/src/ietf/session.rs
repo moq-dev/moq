@@ -211,6 +211,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 	// Default and budget the subscribe origin once here so direct single-session
 	// broadcasts share the exact same cache pool, budgets, and stats without pinning
 	// the origin's driver.
+	let collect = subscribe.is_none();
 	let subscribe = subscribe
 		.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()))
 		.with_own_budgets(limits.live_edges);
@@ -238,6 +239,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		kinds: false,
 		meta: false,
 		live: Default::default(),
+		collect,
 		declared: {
 			let peer_setup = peer_setup.clone();
 			std::sync::Arc::new(move || match peer_setup.poll_get(&kio::Waiter::noop()) {
@@ -294,8 +296,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 /// Close and drain a direct broadcast request queue so any unserved sources close cleanly.
 fn close_direct_queue(queue: &kio::Queue<crate::session::DirectRequest>) {
 	queue.close();
-	let noop = kio::Waiter::noop();
-	while let Poll::Ready(Ok(_)) = queue.poll_pop(&noop) {}
+	while let Ok(Some(_)) = queue.try_pop() {}
 }
 
 /// What [`start`] hands the session to build on its first poll.

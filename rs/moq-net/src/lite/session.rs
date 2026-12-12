@@ -297,6 +297,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// (and answers the peer's announce-interest with an empty set), and an empty
 	// subscribe origin issues no ANNOUNCE_PLEASE.
 	let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
+	let collect = subscribe.is_none();
 	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
 	// Budgets of its own, so what the peer publishes crowds out no other session.
 	let subscribe = subscribe.with_own_budgets(limits.live_edges);
@@ -398,6 +399,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		kinds: version.has_datagram_tracks(),
 		meta: version.has_meta(),
 		live: Default::default(),
+		collect,
 		declared: {
 			let peer_setup = peer_setup.clone();
 			std::sync::Arc::new(move || match peer_setup.poll_hop(&kio::Waiter::noop()) {

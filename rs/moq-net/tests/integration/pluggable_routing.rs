@@ -187,7 +187,9 @@ async fn single_session_direct_subscribe_and_fetch_without_announcements() {
 
 		// Closing the session rejects subsequent consume_broadcast calls.
 		pair.client.abort(Error::Stream(StreamError::Cancel));
-		let _ = kio::clock::timeout(TIMEOUT, pair.client.closed()).await;
+		kio::clock::timeout(TIMEOUT, pair.client.closed())
+			.await
+			.expect("{version}: the aborted session never closed");
 		assert!(
 			pair.client.consume_broadcast("live/cam").is_err(),
 			"{version}: closed session should reject consume_broadcast"
@@ -591,7 +593,7 @@ async fn custom_router_refusal_peer_exclusion_and_kixel_adapter() {
 		.err()
 		.expect("must fail");
 	assert!(
-		matches!(err, Error::Stream(StreamError::Unauthorized)),
+		err.stream() == Some(&StreamError::Unauthorized),
 		"expected Unauthorized, got {err:?}"
 	);
 
@@ -630,7 +632,7 @@ async fn custom_router_refusal_peer_exclusion_and_kixel_adapter() {
 	.expect("peer sub timeout");
 	let peer_err = peer_res.err();
 	assert!(
-		matches!(peer_err, Some(Error::Stream(StreamError::Unroutable))),
+		peer_err.as_ref().and_then(Error::stream) == Some(&StreamError::Unroutable),
 		"excluded peer must not loop back onto route 1, got {peer_err:?}"
 	);
 	{
@@ -848,14 +850,27 @@ async fn follow_tracks_router_selection_without_announcements() {
 			.expect("follow timeout")
 			.expect("follow ok")
 	}
-	assert!(next(&mut following).await.is_some(), "first selection");
+	let identity = |broadcast: Option<broadcast::Consumer>| broadcast.expect("a broadcast").info().identity.clone();
+	assert_eq!(
+		identity(next(&mut following).await),
+		Some(id_a.clone()),
+		"first selection"
+	);
 	router.set(Some(ResolvedRoute::new(2, b.consume(), id_b.clone())));
 	assert!(next(&mut following).await.is_none(), "identity A ends");
-	assert!(next(&mut following).await.is_some(), "identity B serves");
+	assert_eq!(
+		identity(next(&mut following).await),
+		Some(id_b.clone()),
+		"identity B serves"
+	);
 	router.set(None);
 	assert!(next(&mut following).await.is_none(), "offline");
-	router.set(Some(ResolvedRoute::new(3, a.consume(), id_a)));
-	assert!(next(&mut following).await.is_some(), "identity A serves again");
+	router.set(Some(ResolvedRoute::new(3, a.consume(), id_a.clone())));
+	assert_eq!(
+		identity(next(&mut following).await),
+		Some(id_a),
+		"identity A serves again"
+	);
 
 	drop((following, origin, a, b));
 }
@@ -875,7 +890,7 @@ async fn single_session_router_refuses_carried_pin() {
 		.expect("request timeout")
 		.err()
 		.expect("a carried pin is unroutable");
-	assert!(matches!(err, Error::Stream(StreamError::Unroutable)), "{err:?}");
+	assert_eq!(err.stream(), Some(&StreamError::Unroutable), "{err:?}");
 	drop((origin, pair));
 }
 
@@ -973,7 +988,7 @@ async fn single_session_router_excludes_peer_by_declared_hop() {
 	.expect("subscribe timeout")
 	.err()
 	.expect("the upstream is excluded");
-	assert!(matches!(err, Error::Stream(StreamError::Unroutable)), "{err:?}");
+	assert_eq!(err.stream(), Some(&StreamError::Unroutable), "{err:?}");
 	drop((back, pair, relay, upstream, broadcast));
 }
 

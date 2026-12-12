@@ -1250,8 +1250,7 @@ impl SubscriberDriver {
 	/// sources close immediately.
 	pub fn close_direct(&self) {
 		self.subscriber.direct.close();
-		let noop = kio::Waiter::noop();
-		while let Poll::Ready(Ok(_)) = self.subscriber.direct.poll_pop(&noop) {}
+		while let Ok(Some(_)) = self.subscriber.direct.try_pop() {}
 	}
 
 	/// End every active subscription with the error that ended the session.

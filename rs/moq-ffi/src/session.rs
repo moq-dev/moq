@@ -1248,8 +1248,8 @@ impl MoqSession {
 	/// consumer go directly to the peer even when the peer sent no `PUBLISH_NAMESPACE` or
 	/// `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
 	///
-	/// Fails with `Closed` while a reconnecting client session has no live connection or
-	/// once the session has ended.
+	/// Fails with `Closed` while a reconnecting client session has no live connection, and
+	/// with the recorded close error (such as `Protocol`) once an accepted session has ended.
 	pub fn consume_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let broadcast = match &self.inner {

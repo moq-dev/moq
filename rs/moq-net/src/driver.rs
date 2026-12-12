@@ -31,6 +31,8 @@ pub struct Driver {
 	// instead of walking into the box (which overflows the recursion limit).
 	state: std::cell::Cell<Box<State>>,
 	clock: Deadlines,
+	/// The direct broadcasts' cache pool, when no origin driver collects it.
+	pool: Option<crate::cache::Pool>,
 }
 
 // An executor may catch the panic and only drop the future after unwinding ended. Publish at
@@ -77,11 +79,12 @@ pub(crate) struct State {
 }
 
 impl Driver {
-	pub(crate) fn new(clock: Deadlines, state: State) -> Self {
+	pub(crate) fn new(clock: Deadlines, state: State, pool: Option<crate::cache::Pool>) -> Self {
 		Self {
 			not_sync: std::marker::PhantomData,
 			state: std::cell::Cell::new(Box::new(state)),
 			clock,
+			pool,
 		}
 	}
 
@@ -95,7 +98,10 @@ impl Driver {
 			match state.0.poll(waiter) {
 				Poll::Ready(Ok(())) => Err(Error::Closed),
 				Poll::Ready(Err(err)) => Err(err),
-				Poll::Pending => Ok(self.clock.park(waiter)),
+				Poll::Pending => {
+					let gc = self.pool.as_ref().and_then(|pool| pool.poll(now, waiter));
+					Ok(self.clock.park(waiter).into_iter().chain(gc).min())
+				}
 			}
 		})
 	}
@@ -186,10 +192,16 @@ const _: () = {
 	fn assert_send<T: Send>(_: &T) {}
 	#[allow(dead_code, reason = "only type-checked, never called")]
 	fn fields(driver: &Driver) {
-		let Driver { not_sync, state, clock } = driver;
+		let Driver {
+			not_sync,
+			state,
+			clock,
+			pool,
+		} = driver;
 		assert_send(not_sync);
 		assert_send(state);
 		assert_send(clock);
+		assert_send(pool);
 	}
 };
 

@@ -312,6 +312,10 @@ pub(crate) struct Direct {
 	/// The [`Hop`](crate::Hop) the peer's SETUP declared, once it arrived: what a session
 	/// serving this peer excludes in place of [`Session::peer_node`].
 	pub declared: Arc<dyn Fn() -> Option<crate::Hop> + Send + Sync>,
+	/// No origin driver collects `params.pool`, since the caller attached no subscribe
+	/// origin, so the session driver does, or a read parked on a stalled group's
+	/// wall-clock deadline never wakes.
+	pub collect: bool,
 }
 
 /// A [`Session`]'s direct broadcasts without its close handle, so holding it never keeps
@@ -331,6 +335,13 @@ impl DirectView {
 	) -> Result<crate::broadcast::Consumer, Error> {
 		let path = crate::path::convert(path)?;
 		crate::origin::validate_direct_path(&path)?;
+		// An ended session hands out nothing, not even a shared broadcast still closing.
+		if let Poll::Ready(err) = self.poll_closed(&kio::Waiter::noop()) {
+			return Err(err);
+		}
+		// Wakes from the push go out once `live` is unlocked, since a woken task may run inline
+		// and consume another broadcast.
+		let _hold = kio::hold();
 		let mut live = self.direct.live.lock().expect("direct broadcasts lock poisoned");
 		if let Some(shared) = live.get(&path).map(|weak| weak.consume())
 			&& !shared.is_closed()
@@ -665,7 +676,11 @@ impl Session {
 	/// Track subscriptions (`SUBSCRIBE`), fetches (`FETCH`), datagrams, and track listings
 	/// (`TRACKS`) opened on the returned [`broadcast::Consumer`](crate::broadcast::Consumer)
 	/// are sent directly to the peer on this session, even when the peer sent no
-	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
+	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. This skips
+	/// discovery only: the peer still authorizes each request, and track listings fail with
+	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) on moq-lite-06 and
+	/// older. On moq-lite-07, the peer accepts them only if this session granted it publish
+	/// rights, which a session attaching a publish origin but no subscribe origin does not.
 	///
 	/// Repeat calls for a path while a handle to it is still held share that broadcast, so
 	/// its tracks share one subscription each. The broadcast ends with the session.
@@ -867,6 +882,7 @@ impl Session {
 				supervisor: Some(supervisor),
 				result: None,
 			},
+			session.direct.collect.then(|| session.direct.params.pool.clone()),
 		);
 
 		(session, driver)

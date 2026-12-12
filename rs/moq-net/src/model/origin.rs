@@ -2816,7 +2816,8 @@ impl Producer {
 			pool: self.pool.clone(),
 			cache_duration: self.cache_duration,
 			frames: self.frames.clone(),
-			edges: self.edges.clone(),
+			// As `create_source` does, so a peer's or upstream's broadcast is cached as one.
+			edges: self.edges.clone().with_link(self.link),
 			stats: self.stats.clone(),
 		}
 	}
