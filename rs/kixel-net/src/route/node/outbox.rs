@@ -93,7 +93,7 @@ struct Origin {
 	route: Route,
 	/// The peer's copy of the claims starts empty before these: the route starts here.
 	fresh: bool,
-	claims: BTreeMap<Broadcast, Pending>,
+	claims: Claims,
 	/// How many of `claims` are live.
 	lives: usize,
 	/// The newest floor queued, and the one queued before it, which the arrivals may go
@@ -102,6 +102,45 @@ struct Origin {
 	mid: Option<Rev>,
 	/// When its newest claims message was queued.
 	seq: u64,
+}
+
+/// The claim changes to send one forwarding node's peer.
+enum Claims {
+	/// One message's, as the router queued it, each claim once: what a peer that keeps up
+	/// is sent, unchanged.
+	One(Vec<(Broadcast, Change)>, Vec<bool>),
+	/// Several messages', coalesced per claim.
+	Many(BTreeMap<Broadcast, Pending>),
+}
+
+impl Default for Claims {
+	fn default() -> Self {
+		Self::Many(BTreeMap::new())
+	}
+}
+
+impl Claims {
+	fn len(&self) -> usize {
+		match self {
+			Self::One(changes, _) => changes.len(),
+			Self::Many(claims) => claims.len(),
+		}
+	}
+
+	/// The changes coalesced per claim.
+	fn many(&mut self) -> &mut BTreeMap<Broadcast, Pending> {
+		if let Self::One(changes, held) = self {
+			let changes = std::mem::take(changes).into_iter().zip(std::mem::take(held));
+			let claims = changes
+				.map(|((broadcast, change), held)| (broadcast, Pending { change, held }))
+				.collect();
+			*self = Self::Many(claims);
+		}
+		match self {
+			Self::Many(claims) => claims,
+			Self::One(..) => unreachable!("coalesced above"),
+		}
+	}
 }
 
 struct Pending {
@@ -125,7 +164,7 @@ impl Origin {
 		Self {
 			route,
 			fresh,
-			claims: BTreeMap::new(),
+			claims: Claims::default(),
 			lives: 0,
 			floor: None,
 			mid: None,
@@ -135,18 +174,39 @@ impl Origin {
 
 	/// The peer drops its copy of the claims.
 	fn clear(&mut self) {
-		self.claims.clear();
+		self.claims = Claims::default();
 		self.lives = 0;
 		self.floor = None;
 		self.mid = None;
 		self.fresh = true;
 	}
 
+	/// Queue one claims message's changes, with whether the peer held each claim before
+	/// it as the router sees it.
+	fn queue(&mut self, changes: Vec<(Broadcast, Change)>, mut existed: Vec<bool>) {
+		existed.resize(changes.len(), true);
+		// The first since the last sent goes as it came, unless a claim in it never reached
+		// the peer and goes.
+		if self.claims.len() == 0 {
+			let held: Vec<bool> = existed.iter().map(|existed| *existed && !self.fresh).collect();
+			let gone = |((_, change), held): (&(Broadcast, Change), &bool)| !held && !matches!(change, Change::Live(_));
+			if !changes.iter().zip(&held).any(gone) {
+				self.lives = (changes.iter()).filter(|(_, change)| matches!(change, Change::Live(_))).count();
+				self.claims = Claims::One(changes, held);
+				return;
+			}
+		}
+		for ((broadcast, change), existed) in changes.into_iter().zip(existed) {
+			self.change(broadcast, change, existed);
+		}
+	}
+
 	fn change(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
 		let live = matches!(change, Change::Live(_));
-		match self.claims.entry(broadcast) {
+		let fresh = self.fresh;
+		match self.claims.many().entry(broadcast) {
 			Entry::Vacant(entry) => {
-				let held = existed && !self.fresh;
+				let held = existed && !fresh;
 				if live || held {
 					self.lives += usize::from(live);
 					entry.insert(Pending { change, held });
@@ -166,17 +226,21 @@ impl Origin {
 
 	/// Take every claim, or only the live ones, as changes to send.
 	fn take(&mut self, lives: bool) -> Vec<(Broadcast, Change)> {
-		let claims = match lives {
-			false => std::mem::take(&mut self.claims),
-			true => {
-				let (live, gone) = std::mem::take(&mut self.claims)
+		self.lives = 0;
+		let claims = match (std::mem::take(&mut self.claims), lives) {
+			(Claims::One(changes, _), false) => return changes,
+			(claims, false) => claims,
+			(mut claims, true) => {
+				let (live, gone) = std::mem::take(claims.many())
 					.into_iter()
 					.partition(|(_, pending)| matches!(pending.change, Change::Live(_)));
-				self.claims = gone;
-				live
+				self.claims = Claims::Many(gone);
+				Claims::Many(live)
 			}
 		};
-		self.lives = 0;
+		let Claims::Many(claims) = claims else {
+			unreachable!("returned above")
+		};
 		claims.into_iter().map(|(broadcast, pending)| (broadcast, pending.change)).collect()
 	}
 
@@ -243,7 +307,8 @@ impl Epoch {
 		// Claims of a route the peer does not hold say nothing to it.
 		self.origins.retain(|id, origin| {
 			if !wire.contains_key(id) && !matches!(origin.route, Route::End) {
-				origin.claims.clear();
+				origin.claims = Claims::default();
+				origin.lives = 0;
 				origin.floor = None;
 			}
 			!origin.idle()
@@ -324,7 +389,18 @@ impl Epoch {
 impl Outbox {
 	/// Whether nothing is left to send.
 	pub fn is_empty(&self) -> bool {
-		self.asks.is_empty() && self.epochs.iter().all(|epoch| epoch.is_empty() && epoch.markers.is_empty())
+		self.asks.is_empty() && self.epochs.is_empty()
+	}
+
+	/// Drop the epochs at either end left with nothing to send, so none is ever held.
+	fn trim(&mut self) {
+		let spent = |epoch: &Epoch| epoch.is_empty() && epoch.markers.is_empty();
+		while self.epochs.front().is_some_and(spent) {
+			self.epochs.pop_front();
+		}
+		while self.epochs.back().is_some_and(spent) {
+			self.epochs.pop_back();
+		}
 	}
 
 	/// The epoch what is queued now joins.
@@ -347,6 +423,11 @@ impl Outbox {
 
 	/// Take what the router queued for the peer.
 	pub fn push(&mut self, queued: Queued<crate::Identity, super::Attr>) {
+		self.queue(queued);
+		self.trim();
+	}
+
+	fn queue(&mut self, queued: Queued<crate::Identity, super::Attr>) {
 		if self.muted {
 			return;
 		}
@@ -367,10 +448,7 @@ impl Outbox {
 				}
 				pending.mid = pending.floor.replace(floor);
 				pending.seq = seq;
-				let existed = existed.into_iter().chain(std::iter::repeat(true));
-				for ((broadcast, change), existed) in changes.into_iter().zip(existed) {
-					pending.change(broadcast, change, existed);
-				}
+				pending.queue(changes, existed);
 			}
 			Msg::Dead { hop, far } => {
 				// Only a route the peer holds by the time it is sent can be named: a route
@@ -450,6 +528,12 @@ impl Outbox {
 
 	/// The next message to send, if any.
 	pub fn pop(&mut self) -> Option<Msg> {
+		let msg = self.next();
+		self.trim();
+		msg
+	}
+
+	fn next(&mut self) -> Option<Msg> {
 		if let Some(edit) = self.asks.pop_front() {
 			return Some(Msg::Ask(edit));
 		}
