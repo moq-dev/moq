@@ -77,8 +77,6 @@ pub(crate) struct Cubic {
     state: State,
     /// Copy of the controller state to restore when a spurious congestion event is detected.
     pre_congestion_state: Option<State>,
-    /// Whether a congestion event ended the initial slow start
-    left_slow_start: bool,
     /// The transport's smoothed RTT as of the last ACK, which also sets the pacing rate.
     rtt: Duration,
     pacer: Pacer,
@@ -98,7 +96,6 @@ impl Cubic {
             },
             current_mtu,
             pre_congestion_state: None,
-            left_slow_start: false,
             rtt: init.rtt,
             pacer: Pacer::new(init.rtt, window, init.mtu, init.now),
         }
@@ -207,7 +204,6 @@ impl Cubic {
         }
 
         self.state.recovery_start_time = Some(now);
-        self.left_slow_start = true;
         let window = self.state.window as f64;
 
         // Fast convergence lowers W_max first; the 0.7 loss reduction still
@@ -275,10 +271,9 @@ impl Controller for Cubic {
         self.state.window = self.state.window.max(self.minimum_window());
     }
 
-    /// Slow start until the first congestion event sets ssthresh; an undo that restores the
-    /// unbounded ssthresh does not count as a return
+    /// Slow start until a congestion event sets ssthresh, and again after an undo restores it
     fn in_startup(&self) -> bool {
-        !self.left_slow_start
+        self.state.ssthresh == u64::MAX
     }
 
     fn window(&self) -> u64 {

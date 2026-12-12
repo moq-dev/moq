@@ -1,5 +1,4 @@
-//! [`Controller::in_startup`] reports the Startup each controller begins in, and stays `false`
-//! once it ends, even when the controller later returns to a Startup-like phase.
+//! [`Controller::in_startup`] reports each controller's Startup, or slow start, as it stands.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,8 +43,8 @@ fn bbr3_leaves_startup_at_full_bandwidth() {
     assert!(!bbr.in_startup());
 }
 
-/// CUBIC is in slow start until its first congestion event, and stays out of it when that event
-/// proves spurious and restores the unbounded slow start threshold
+/// CUBIC is in slow start until its first congestion event, and back in it when that event proves
+/// spurious and restores the unbounded slow start threshold
 #[test]
 fn cubic_leaves_slow_start_at_first_loss() {
     let start = Instant::ZERO;
@@ -65,5 +64,5 @@ fn cubic_leaves_slow_start_at_first_loss() {
 
     cubic.on_spurious_loss();
     assert_eq!(cubic.metrics().ssthresh, Some(u64::MAX));
-    assert!(!cubic.in_startup());
+    assert!(cubic.in_startup());
 }

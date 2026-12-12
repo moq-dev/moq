@@ -2375,6 +2375,9 @@ impl<R: Route> Conn<R> {
 	/// than on every transmit.
 	fn check_ack_frequency(&mut self, path: R::Path) {
 		if self.highest_space == SpaceId::Data && self.peer_supports_ack_frequency() {
+			// Each change to the controller's state ends in a check, so this sees any exit
+			let data = &mut self.paths[path].data;
+			data.left_startup |= !data.congestion.in_startup();
 			// A lost frame already queued its retransmission, which this must not clear
 			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
 				&self.paths[path].data,
@@ -4867,6 +4870,11 @@ impl<R: Route> Conn<R> {
 	#[cfg(test)]
 	pub(crate) fn disable_peer_ack_frequency(&mut self) {
 		self.peer_params.min_ack_delay = None;
+	}
+
+	#[cfg(test)]
+	pub(crate) fn set_reordering(&mut self, packets: u32) {
+		self.paths[R::ZERO].data.reordering = packets;
 	}
 
 	#[cfg(test)]

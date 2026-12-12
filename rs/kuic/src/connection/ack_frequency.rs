@@ -137,7 +137,7 @@ impl AckFrequencyState {
 			});
 		}
 		let requested = self.requested.map(|requested| requested.ack_eliciting_threshold);
-		let ack_eliciting_threshold = if path.congestion.in_startup() {
+		let ack_eliciting_threshold = if !path.left_startup && path.congestion.in_startup() {
 			requested.map(|_| 1)?
 		} else {
 			match path.congestion.window() / (4 * u64::from(path.mtud.current_mtu())) {

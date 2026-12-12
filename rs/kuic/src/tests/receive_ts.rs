@@ -86,6 +86,11 @@ impl Controller for Recorder {
 
 	fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
+	/// Startup keeps the default dense ACKs for the cases that ask for no ACK frequency
+	fn in_startup(&self) -> bool {
+		true
+	}
+
 	fn window(&self) -> u64 {
 		u64::from(u32::MAX)
 	}

@@ -527,6 +527,12 @@ impl Connection {
 		route!(&mut self.inner, c => c.disable_peer_ack_frequency())
 	}
 
+	/// Raises the first path's packet threshold, as late ACKs showing that much reordering would
+	#[cfg(test)]
+	pub(crate) fn set_reordering(&mut self, packets: u32) {
+		route!(&mut self.inner, c => c.set_reordering(packets))
+	}
+
 	/// Pretends the peer advertised `delay` as its min_ack_delay, as a stack with a coarser timer
 	/// does
 	#[cfg(test)]

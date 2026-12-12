@@ -272,7 +272,8 @@ fn ping(pair: &mut Pair, client_ch: ConnectionHandle) -> Vec<(u64, u64)> {
 /// No ACK_FREQUENCY leaves during the initial Startup, so bandwidth and RTT discovery keep
 /// RFC 9000's ACK every other packet. Once it ends, the request asks for an ACK about four times
 /// a congestion window, from 2 to 10 packets, and the Reordering Threshold of the packet
-/// threshold.
+/// threshold. A later return to Startup, as BBR3's after ProbeRTT, keeps that request rather than
+/// ask for 1, which quicly reads as every packet.
 #[test]
 fn adaptive_waits_for_startup() {
 	let _guard = subscribe();
@@ -283,6 +284,8 @@ fn adaptive_waits_for_startup() {
 	let window = quarters(pair.client_conn_mut(client_ch), 6);
 	scripts.set(0, false, window);
 	assert_eq!(ping(&mut pair, client_ch), [(6, 3)]);
+	scripts.set(0, true, window);
+	assert_eq!(ping(&mut pair, client_ch), []);
 }
 
 /// A window too small for a threshold of 2 leaves the peer on RFC 9000's defaults rather than ask
@@ -319,8 +322,9 @@ fn adaptive_hysteresis_and_bounds() {
 }
 
 /// A move to another address builds a fresh controller in Startup, while the peer still holds
-/// the old path's raised threshold in the shared packet number space: the server asks for an ACK
-/// every other packet again. A rebinding keeps the controller, so its request stands.
+/// the old path's raised thresholds in the shared packet number space: the server asks for an ACK
+/// every other packet again, at the new path's packet threshold. A rebinding keeps the
+/// controller and the threshold, so its request stands.
 #[test]
 fn migration_restores_startup_feedback() {
 	let _guard = subscribe();
@@ -330,8 +334,9 @@ fn migration_restores_startup_feedback() {
 	pair.drive();
 	let window = quarters(pair.server_conn_mut(server_ch), 8);
 	scripts.set(0, false, window);
+	pair.server_conn_mut(server_ch).set_reordering(6);
 	pair.server_conn_mut(server_ch).ping();
-	assert_eq!(thresholds(&received_ack_frequency(&mut pair, Pair::drive)), [(8, 3)]);
+	assert_eq!(thresholds(&received_ack_frequency(&mut pair, Pair::drive)), [(8, 6)]);
 
 	// The client's port changes: NAT rebinding keeps the path's state
 	let port = pair.next_port();
