@@ -17,13 +17,14 @@ trip, the first Rust hit took 40 ms and the first miss took 680 ms.
 - Reproduce with mocked time in `rs/moq-net` and `js/net`. Deliver A's
   `SYNCED` while unrelated B awaits `ANNOUNCE_OK`. Hold B's reply and
   assert A completes, including an empty A and a new reader of an already
-  complete A. Keep the one-unanswered-edit rule and same-turn batching.
+  complete A. Exercise a Rust `request` waiting on A's snapshot too.
+  Keep the one-unanswered-edit rule and same-turn batching.
 - In Rust's `lite/subscriber/routed.rs` and JS's `lite/routed.ts`, prove
   coverage from the current authorized requests that remain live. A
   covering parent or all relevant granted children must have synced.
   An empty list of missing replies cannot prove that an unsent request
   completed. Apply preceding claims and withdrawals before releasing
-  readers. A positive lookup can still resolve immediately.
+  readers. Keep existing lookup eligibility and ranking rules.
 - With demand changing mid-edit, reconsider a deferred completion once
   coverage is known. A retiring request can receive late messages but
   cannot certify its replacement. Test parent/child swaps, hidden paths,
@@ -39,4 +40,5 @@ trip, the first Rust hit took 40 ms and the first miss took 680 ms.
 
 ## Related
 
+- [Request waits for route sync](/quest/0.22.0/request-waits-route-sync.md) - relies on timely completion before choosing a local claim
 - [Fetch on sync](/quest/0.22.x/fetch-synced.md) - uses the same completeness signal

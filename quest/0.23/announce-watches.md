@@ -16,11 +16,17 @@ watches that prototype held 26.3 MiB across the two Rust endpoints,
 versus 4.5 MiB on lite-07. Reject serializing independent opens behind
 an edit acknowledgement. With 1,024 disjoint live watches arriving 10 ms
 apart on a simulated 40 ms round trip, a JS experiment pipelining opens
-matched the separate streams at 40 ms p95 to sync. Scoped readiness on
-lite-07 took 80 ms. The experiment covered opens only.
+matched the separate streams at 40 ms p95 to sync. An experimental JS
+lite-07 readiness fix took 80 ms. These local prototypes covered opens
+only. Reproduce the comparison with the landed fix and the repository
+benchmarks before relying on those figures.
 
-- On opt-in `moq-lite-08-wip`, one request opens one `(prefix, Hidden)`
-  watch. Keep lite-07's implicit, increasing IDs in request order.
+- Apply the new framing to non-routing sessions only. Until the Kixel
+  service removes routing from `moq-lite-08-wip`, two peers negotiating
+  routing via Node IDs keep the existing lite-07 edits and route batches.
+  Test both setup outcomes. Never mix routing floors with watch IDs.
+- On the edge, one request opens one `(prefix, Hidden)` watch. Keep
+  lite-07's implicit, increasing IDs in request order.
   Cancel by watch ID. Replace prefix-set edits, `More`, `ANNOUNCE_OK`
   and the one-unanswered-edit restriction. Batch writes without making
   unrelated requests one transaction.
@@ -29,14 +35,19 @@ lite-07 took 80 ms. The experiment covered opens only.
   its state immediately. Never reuse a watch ID. Skip in-flight replies
   for cancelled watches without retaining their histories. Reject unknown
   future IDs, invalid live claim references and duplicate completion.
-  Share identical local watches. Overlap must not duplicate a visible
-  claim or withdraw another watch's copy when one reader leaves.
-- Preserve identity, minted time, epoch, covering depth, availability
+  Share identical local watches. A narrower reader reuses a live covering
+  watch when its grant and hidden coverage suffice, including immediate
+  completion if already synced. Overlap must not duplicate a visible claim
+  or withdraw another watch's copy when one reader leaves.
+- Preserve identity, the `Minted` flag, epoch, covering depth, availability
   and hidden-path filtering. Apply initial claims and any intervening
   updates or withdrawals before exactly one `SYNCED` for the entire
-  authorized watch. A relay awaiting an upstream snapshot needed to
-  answer the watch cannot report absence yet. Unrelated changes cannot
-  postpone completion. Stream failure before sync proves no absence.
+  authorized watch. Keep `poll_synced` relative to the immediate peer.
+  A relay answers from what it currently holds without waiting on its
+  upstreams. Test an empty snapshot while an upstream stalls, followed
+  by a live claim when it recovers. The consumer still waits for each
+  session feeding its scope and drains the preceding events. Unrelated
+  changes cannot postpone completion. Failure before sync proves no absence.
 - ✅ On grant widening reopen only affected watches under fresh IDs and
   wait for their new `SYNCED`. Reject the lite-07 empty edit handshake
   here. Filter revoked coverage immediately. Exercise stale replies,
@@ -54,11 +65,12 @@ lite-07 took 80 ms. The experiment covered opens only.
   depending on a Kixel session. Run `just check`, `just drafts check`
   and `just test interop --all`.
 - Compare against the fixed lite-07 baseline on the same Rust and
-  Chromium workloads, including bursts, staggered demand, churn and a
-  large snapshot beside a small one. Report memory across both ends,
-  CPU time, bytes, stream use, first claim, negative lookup and sync
-  latency. Separate local work from simulated network time. Require an
-  improvement over that baseline before promoting the new framing.
+  Chromium workloads, including bursts, staggered demand, nested and
+  overlapping watches, churn and a large snapshot beside a small one.
+  Report memory across both ends, CPU time, bytes, stream use, first
+  claim, negative lookup and sync latency. Separate local work from
+  simulated network time. Require an improvement over that baseline
+  before promoting the new framing.
 
 Public API stays unchanged. Only the unpublished lite-08 wire changes.
 
