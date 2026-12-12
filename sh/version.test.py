@@ -418,6 +418,78 @@ class Versions(unittest.TestCase):
             self.assertEqual(manifest["package"]["version"], expected)
         self.check()
 
+    def test_drifted_groups_repair_one_at_a_time_in_either_order(self):
+        # Two groups whose minors both differ: pair (independent 0.6.0, grouped 0.7.1)
+        # and duo (left 0.3.0, right 0.4.1), each also locked by a standalone project.
+        self.grouped()
+        self.crate("grouped", "0.7.1")
+        self.crate("left", "0.3.0")
+        self.crate("right", "0.4.1")
+        self.call("cargo", "generate-lockfile", "--offline")
+        self.config["groups"]["rust"]["duo"] = ["left", "right"]
+        self.write("version.json", json.dumps(self.config))
+        self.write(
+            "demo/bridge/Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "independent"\nversion = "0.6.0"\n'
+            '\n[[package]]\nname = "left"\nversion = "0.3.0"\n',
+        )
+        self.commit("chore: two drifted groups")
+        drifted = self.snapshot()
+        stderr = self.check(ok=False).stderr
+        self.assertIn("version group pair: members must share a minor", stderr)
+        self.assertIn("version group duo: members must share a minor", stderr)
+        # A repair still refuses and rolls back when an unrelated check fails.
+        self.write("version.json", json.dumps({**self.config, "phase": "bogus"}))
+        self.assertIn("invalid phase", self.group_cut("pair", "0.7.0", ok=False).stderr)
+        self.assertEqual(self.snapshot(), {**drifted, "version.json": (self.root / "version.json").read_bytes()})
+        self.write("version.json", json.dumps(self.config))
+        repairs = {"pair": "0.7.0", "duo": "0.4.0"}
+        before = {g: self.member_versions(g) for g in repairs}
+        after = {
+            "pair": {"independent": ("0.7.0", "0.7.0"), "grouped": ("0.7.1", None)},
+            "duo": {"left": ("0.4.0", "0.4.0"), "right": ("0.4.1", None)},
+        }
+        for first, second in (("pair", "duo"), ("duo", "pair")):
+            with self.subTest(first=first):
+                self.call("git", "reset", "-q", "--hard")
+                self.call("git", "clean", "-fdq")
+                self.assertEqual(self.snapshot(), drifted)
+                result = self.group_cut(first, repairs[first])
+                self.assertIn(f"version group {second}: members must share a minor", result.stderr)
+                # The repair moves only its own group's manifests and lock entries.
+                self.assertEqual(self.member_versions(first), after[first])
+                self.assertEqual(self.member_versions(second), before[second])
+                # Plain checks still reject the remaining group, and only it.
+                stderr = self.check(ok=False).stderr
+                self.assertIn(f"version group {second}: members must share a minor", stderr)
+                self.assertNotIn(f"version group {first}:", stderr)
+                # Drift is held only while the group's versions are exactly as found.
+                metadata = module.cargo_metadata(self.root)
+                versions = module.published_versions(metadata)
+                held = {n: versions[n] for n in self.config["groups"]["rust"][second]}
+                module.check_groups(self.config, metadata, {second: held})
+                moved = {**held, next(iter(held)): "0.1.0"}
+                with self.assertRaisesRegex(ValueError, f"version group {second}: members must share"):
+                    module.check_groups(self.config, metadata, {second: moved})
+                self.group_cut(second, repairs[second])
+                self.assertEqual({g: self.member_versions(g) for g in repairs}, after)
+                self.assertIn("duo, pair each share a minor", self.check().stdout)
+                self.assertEqual((self.root / "rs/shared/Cargo.toml").read_bytes(), drifted["rs/shared/Cargo.toml"])
+
+    def member_versions(self, group):
+        """Each member's manifest version (matching Cargo.lock) and standalone lock entry, if any."""
+        lock = {p["name"]: p["version"] for p in tomllib.loads((self.root / "Cargo.lock").read_text())["package"]}
+        bridge = {
+            p["name"]: p["version"]
+            for p in tomllib.loads((self.root / "demo/bridge/Cargo.lock").read_text())["package"]
+        }
+        result = {}
+        for name in self.config["groups"]["rust"][group]:
+            manifest = tomllib.loads((self.root / f"rs/{name}/Cargo.toml").read_text())["package"]["version"]
+            self.assertEqual(lock[name], manifest)
+            result[name] = (manifest, bridge.get(name))
+        return result
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -174,8 +174,19 @@ def lock_version(root, package):
     return matches[0][1]
 
 
-def check_groups(config, metadata):
-    """Each named group of Rust crates shares its own minor, off the shared one; patches stay independent."""
+def published_versions(metadata):
+    members = set(metadata["workspace_members"])
+    return {p["name"]: p["version"] for p in metadata["packages"] if p["id"] in members and p["publish"] != []}
+
+
+def check_groups(config, metadata, held=None):
+    """Each named group of Rust crates shares its own minor, off the shared one; patches stay independent.
+
+    `held` maps a group to its members' versions before another group's repair. Such a
+    group may keep its minor drift while its versions are unchanged, so drifted groups
+    can be repaired one at a time; every other error still fails.
+    """
+    held = held or {}
     groups = config.get("groups", {})
     if unknown := set(groups) - {"rust"}:
         raise ValueError(f"version groups support only rust, got {sorted(unknown)}")
@@ -183,10 +194,10 @@ def check_groups(config, metadata):
     if not groups:
         return
     named = set(config["exemptions"].get("rust", []))
-    members = set(metadata["workspace_members"])
-    versions = {p["name"]: p["version"] for p in metadata["packages"] if p["id"] in members and p["publish"] != []}
+    versions = published_versions(metadata)
     names = [n for group in groups.values() for n in group]
     errors = [f"{n} is in more than one version group" for n in sorted({n for n in names if names.count(n) > 1})]
+    remaining = {}
     for group, names in sorted(groups.items()):
         if missing := sorted(set(names) - set(versions)):
             errors.append(f"version group {group}: names missing or unpublished crates {missing}")
@@ -194,23 +205,29 @@ def check_groups(config, metadata):
             errors.append(f"version group {group}: drop {listed} from exemptions.rust; membership already exempts them")
         elif len({".".join(versions[n].split(".")[:2]) for n in names}) != 1:
             found = ", ".join(f"{n} {versions[n]}" for n in names)
-            errors.append(f"version group {group}: members must share a minor, found {found}")
+            drift = f"version group {group}: members must share a minor, found {found}"
+            if held.get(group) == {n: versions[n] for n in names}:
+                remaining[group] = f"{drift}; repair it next with just version --group {group}"
+            else:
+                errors.append(drift)
     if errors:
         raise ValueError("\n".join(errors))
-    print(f"version groups: {', '.join(sorted(groups))} each share a minor")
+    for drift in remaining.values():
+        print(drift, file=sys.stderr)
+    print(f"version groups: {', '.join(sorted(set(groups) - set(remaining)))} each share a minor")
 
 
 # The release cycle's phase, which the API diff reads: `additive` denies breaks.
 PHASES = (None, "additive", "breaking")
 
 
-def check(root, config):
+def check(root, config, held=None):
     if config["phase"] not in PHASES:
         raise ValueError(f"invalid phase {config['phase']!r}: expected one of {PHASES}")
     minor = config["minor"]
     metadata = cargo_metadata(root) if config.get("groups") or minor is not None else None
     if config.get("groups"):
-        check_groups(config, metadata)
+        check_groups(config, metadata, held)
     if minor is None:
         print("shared version: disabled until the release cut runs just version")
         return
@@ -308,9 +325,14 @@ def bump_group(root, config, group, target):
     behind = sorted(n for n, v in current.items() if v[:2] < (major, minor))
     if not behind:
         raise ValueError(f"version group {group}: every member is already on {major}.{minor}")
+    # Other groups may already have drifted; each is repaired by its own run, so only
+    # their drift exactly as found here may remain, and the final check rejects it.
+    versions = published_versions(metadata)
+    groups = config["groups"]["rust"]
+    held = {g: {n: versions.get(n) for n in members} for g, members in groups.items() if g != group}
     with restoring(root, metadata, {}):
         set_rust(root, behind, target)
-        check(root, config)
+        check(root, config, held)
 
 
 @contextlib.contextmanager

@@ -44,6 +44,10 @@ form `kio`. Group membership alone takes a crate off the shared minor, so
 `exemptions` lists only crates in no group, and `just version` rejects a
 grouped crate listed there too. When one member breaks,
 set the whole group's next minor on `main` before the cut (`just version --group kuic 0.2.0`); `just version` rejects a group whose minors differ.
+The target may equal the newest member's minor, which moves only the members behind it.
+When several groups have drifted, repair them one `--group` run at a time, in any order: each run
+still applies every other check and rolls back on any failure, except that another group's drift,
+with its versions exactly as found, may remain (it is printed). Plain `just version` still rejects it until repaired.
 moq-dev/kodecs publishes `kodecs-opus` on its own version line too. New experiments start at `0.0.x`.
 A published library's normal or build dependency on an experimental package
 in the same ecosystem promotes that package into the shared minor, including
