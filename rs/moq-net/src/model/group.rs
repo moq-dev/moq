@@ -5479,7 +5479,7 @@ impl Consumer {
 		Idle::disarm(&mut self.idle);
 		let (start, end) = super::subscription::key_bounds(frames);
 		let from = self.position();
-		self.cursor.start_at(start);
+		self.advance(start, Cursor::start_at);
 		self.skipped(from);
 		self.cursor.end = end.map(|end| usize::try_from(end).unwrap_or(usize::MAX));
 		self
@@ -5507,8 +5507,21 @@ impl Consumer {
 	pub fn skip_to(&mut self, index: u64) {
 		Idle::disarm(&mut self.idle);
 		let from = self.position();
-		self.cursor.skip_to(index);
+		self.advance(index, Cursor::skip_to);
 		self.skipped(from);
+	}
+
+	/// Move the frame read next forward to `index` through `cursor`, or, while a flight's
+	/// rider still drops the frames it started on below its own, by dropping through to it:
+	/// its writer paces on frames taken, so the rider skips none of them.
+	fn advance(&mut self, index: u64, cursor: fn(&mut Cursor, u64)) {
+		let ahead = usize::try_from(index)
+			.unwrap_or(usize::MAX)
+			.saturating_sub(self.position());
+		match self.ride_mut().filter(|ride| ride.skip > 0) {
+			Some(ride) => ride.skip = ride.skip.saturating_add(ahead),
+			None => cursor(&mut self.cursor, index),
+		}
 	}
 
 	/// The number of frames written so far (completed plus any in-flight), independent of

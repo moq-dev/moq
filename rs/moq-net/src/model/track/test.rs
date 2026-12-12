@@ -26584,6 +26584,93 @@ fn joiners_a_few_frames_apart_share_a_pending_flight() {
 	}
 }
 
+/// A later joiner still dropping the frames a shared flight started it on positions by the
+/// frame it returns next: a skip to it or below keeps it, a skip past it lands there, and a
+/// range from it yields it once, as on a reader with no flight.
+#[test]
+#[cfg(feature = "async")]
+fn positioning_a_rider_catching_up_keeps_its_own_frame() {
+	// What a read returns now: `Some(Some(frame))`, `Some(None)` at its cap, `None` parked.
+	fn read(reader: &mut group::Consumer) -> Option<Option<u32>> {
+		let frame = reader.read_frame().now_or_never()?.expect("read failed");
+		Some(frame.map(|frame| u32::from_le_bytes(frame.payload[..4].try_into().unwrap())))
+	}
+
+	type Position = fn(group::Consumer, u64) -> group::Consumer;
+	let cases: [(&str, Position, &[Option<u32>]); 6] = [
+		(
+			"skip to its own frame",
+			|mut near, own| {
+				near.skip_to(own);
+				near
+			},
+			&[Some(5), Some(6)],
+		),
+		(
+			"skip below it",
+			|mut near, own| {
+				near.skip_to(own - 2);
+				near
+			},
+			&[Some(5), Some(6)],
+		),
+		(
+			"skip past it",
+			|mut near, own| {
+				near.skip_to(own + 2);
+				near
+			},
+			&[Some(7), Some(8)],
+		),
+		(
+			"range of its own frame",
+			|near, own| near.with_range(own..own + 1),
+			&[Some(5), None],
+		),
+		(
+			"range from below it",
+			|near, own| near.with_range(own - 3..own + 2),
+			&[Some(5), Some(6), None],
+		),
+		("range ending at it", |near, own| near.with_range(..own), &[None]),
+	];
+	for (case, position, expect) in cases {
+		let (_producer, requests, live, _reader) = shed_live_group(3_000);
+		let mut first = live.consume();
+		let warm = read_warm(&mut first);
+		assert_eq!(read_numbered(&mut first), None, "boarding");
+		let mut near = live.consume();
+		let own = u64::from(warm) + 5;
+		near.skip_to(own);
+		assert_eq!(read_numbered(&mut near), None, "boarding the same flight");
+		let mut flight = asked(&requests)
+			.expect("the shared flight")
+			.accept(0, None)
+			.unwrap()
+			.expect("a fresh group");
+		let mut write = |index: u32| {
+			flight
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
+				.unwrap();
+		};
+		write(warm);
+		assert_eq!(read_numbered(&mut first), Some(warm));
+		assert_eq!(read_numbered(&mut near), None, "{case}: still catching up");
+		assert_eq!(near.index(), own, "{case}");
+
+		let mut near = position(near, own);
+		for index in warm + 1..warm + 10 {
+			write(index);
+		}
+		let got: Vec<_> = expect.iter().map(|_| read(&mut near)).collect();
+		let expect: Vec<_> = expect
+			.iter()
+			.map(|frame| Some(frame.map(|frame| warm + frame)))
+			.collect();
+		assert_eq!(got, expect, "{case}");
+	}
+}
+
 /// What a read returns right now: `Some(Some(key))` for a group, `Some(None)` for
 /// its end, `None` while it parks.
 fn read_now(subscriber: &mut Subscriber, ordered: bool) -> Option<Option<u64>> {
