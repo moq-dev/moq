@@ -1400,8 +1400,8 @@ impl fmt::Display for Stalled {
 	}
 }
 
-/// Frames each `group_shed_readers` call writes.
-const STALLED_FRAMES: usize = 2_048;
+/// Bytes each `group_shed_readers` call writes: four times its pool, so most writes owe debt.
+const STALLED_BYTES: usize = 4 << 20;
 
 fn stalled_cases() -> Vec<Stalled> {
 	[256, 16 * 1024]
@@ -1441,9 +1441,9 @@ fn reflying(case: Stalled) -> Reflying {
 
 /// See `group_shed_readers` in the module docs. The time per frame should stay flat across
 /// readers and frame size.
-#[bench(args = stalled_cases(), setup = reflying, items = |_: Stalled| STALLED_FRAMES)]
+#[bench(args = stalled_cases(), setup = reflying, items = |case: Stalled| STALLED_BYTES / case.payload)]
 fn group_shed_readers(mut reflying: Reflying) -> Reflying {
-	for _ in 0..STALLED_FRAMES {
+	for _ in 0..STALLED_BYTES / reflying.payload.len() {
 		reflying
 			.ctx
 			.group
