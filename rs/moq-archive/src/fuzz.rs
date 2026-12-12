@@ -9,7 +9,7 @@
 
 use bytes::Bytes;
 
-use crate::layout::{At, End, Entry, Frame, Name, Object, Start, parse_track};
+use crate::layout::{At, End, Entry, Frame, Name, Object, SkipRecord, Start, parse_skip, parse_track, skip_name};
 use crate::path::encode_track;
 
 /// One fuzz target body: it returns whether the input decoded.
@@ -29,15 +29,18 @@ enum Kind {
 	End,
 	/// The last segment of a key, as a track's directory or an entry under it.
 	Key,
+	/// A skip-only record.
+	Skip,
 }
 
-const KINDS: [Kind; 4] = [Kind::Untimed, Kind::Timed, Kind::End, Kind::Key];
+const KINDS: [Kind; 5] = [Kind::Untimed, Kind::Timed, Kind::End, Kind::Key, Kind::Skip];
 
 /// Something a consumer reads from the store, picked by the leading byte.
 ///
 /// - An object that decodes encodes to one that decodes back the same, and its key, resume
 ///   position, and weight are defined.
 /// - An `end` that decodes encodes to one that decodes back the same.
+/// - A skip-only record that decodes encodes to one that decodes back the same.
 /// - A key segment that parses is the one its parse names: no two segments parse the same.
 pub fn archive(data: &[u8]) -> bool {
 	let Some((&selector, data)) = data.split_first() else {
@@ -48,6 +51,7 @@ pub fn archive(data: &[u8]) -> bool {
 		Kind::Timed => object(data, true),
 		Kind::End => end(data),
 		Kind::Key => key(data),
+		Kind::Skip => skip(data),
 	}
 }
 
@@ -55,8 +59,12 @@ fn object(data: &[u8], timed: bool) -> bool {
 	let Ok(object) = Object::decode(data, timed) else {
 		return false;
 	};
+	let version = match object.skips {
+		None => 2,
+		Some(_) => 3,
+	};
 	let encoded = object
-		.encode(timed)
+		.encode(version, timed)
 		.unwrap_or_else(|err| panic!("{object:?} does not encode: {err}"));
 	let again =
 		Object::decode(encoded.clone(), timed).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
@@ -88,9 +96,14 @@ fn key(data: &[u8]) -> bool {
 	};
 	let mut accepted = false;
 	if let Ok(name) = Name::parse(segment) {
-		if let Name::Object(start) = name {
-			assert_eq!(start.name().expect("a parsed start is within the IDs"), segment);
+		match name {
+			Name::Object(start) => assert_eq!(start.name().expect("a parsed start is within the IDs"), segment),
+			Name::Info | Name::End => {}
 		}
+		accepted = true;
+	}
+	if let Ok(seq) = parse_skip(segment) {
+		assert_eq!(skip_name(seq).expect("a parsed skip seq is within the IDs"), segment);
 		accepted = true;
 	}
 	if let Ok(track) = parse_track(segment) {
@@ -98,6 +111,18 @@ fn key(data: &[u8]) -> bool {
 		accepted = true;
 	}
 	accepted
+}
+
+fn skip(data: &[u8]) -> bool {
+	let Ok(record) = SkipRecord::decode(data) else {
+		return false;
+	};
+	let encoded = record
+		.encode(3)
+		.unwrap_or_else(|err| panic!("{record:?} does not encode: {err}"));
+	let again = SkipRecord::decode(encoded.clone()).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
+	assert_eq!(again, record, "{data:?}");
+	true
 }
 
 /// One input to start a target from.
@@ -139,8 +164,14 @@ pub fn seeds() -> Vec<Seed> {
 				frames: vec![frame(Some(crate::ID_MAX), b"ccc")],
 			},
 		],
+		skips: None,
 	};
-	push(Kind::Timed, &timed.encode(true).expect("a seed encodes"));
+	push(Kind::Timed, &timed.encode(2, true).expect("a seed encodes"));
+	let v3_timed = Object {
+		skips: Some(std::iter::once(4..6).collect()),
+		..timed.clone()
+	};
+	push(Kind::Timed, &v3_timed.encode(3, true).expect("a seed encodes"));
 	let untimed = Object {
 		frame_start: 0,
 		entries: vec![Entry {
@@ -148,8 +179,14 @@ pub fn seeds() -> Vec<Seed> {
 			end: None,
 			frames: vec![frame(None, b"x"), frame(None, b"yz")],
 		}],
+		skips: None,
 	};
-	push(Kind::Untimed, &untimed.encode(false).expect("a seed encodes"));
+	push(Kind::Untimed, &untimed.encode(2, false).expect("a seed encodes"));
+	let v3_untimed = Object {
+		skips: Some(vec![0..2, 5..crate::ID_MAX]),
+		..untimed.clone()
+	};
+	push(Kind::Untimed, &v3_untimed.encode(3, false).expect("a seed encodes"));
 	let end_only = Object {
 		frame_start: 3,
 		entries: vec![Entry {
@@ -157,8 +194,14 @@ pub fn seeds() -> Vec<Seed> {
 			end: Some(u64::MAX),
 			frames: Vec::new(),
 		}],
+		skips: None,
 	};
-	push(Kind::Untimed, &end_only.encode(false).expect("a seed encodes"));
+	push(Kind::Untimed, &end_only.encode(2, false).expect("a seed encodes"));
+	let v3_end_only = Object {
+		skips: Some(Vec::new()),
+		..end_only.clone()
+	};
+	push(Kind::Untimed, &v3_end_only.encode(3, false).expect("a seed encodes"));
 
 	for at in [
 		At { group: 5, frame: 3 },
@@ -170,11 +213,17 @@ pub fn seeds() -> Vec<Seed> {
 		push(Kind::End, &End::Finish(at).encode().expect("a seed encodes"));
 	}
 
+	let skip_record = SkipRecord {
+		skips: vec![0..2, 5..8, crate::ID_MAX..crate::ID_MAX + 1],
+	};
+	push(Kind::Skip, &skip_record.encode(3).expect("a seed encodes"));
+
 	let start = Start {
 		group: crate::ID_MAX,
 		frame: 2,
 	};
 	push(Kind::Key, start.name().expect("a seed names").as_bytes());
+	push(Kind::Key, skip_name(crate::ID_MAX).expect("a seed names").as_bytes());
 	push(Kind::Key, b".info");
 	push(Kind::Key, b"end");
 	push(

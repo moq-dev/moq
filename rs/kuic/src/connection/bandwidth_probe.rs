@@ -188,6 +188,19 @@ impl BandwidthProbe {
 		probing && self.resume.is_none_or(|resume| now >= resume)
 	}
 
+	/// Start over on a path that now carries data, keeping the target
+	///
+	/// What the probe kept counts packet numbers and estimates of the path it left, which number
+	/// and estimate apart from the new one's (RFC 10069 numbers each path's packets on its own).
+	pub(super) fn move_path(&mut self) {
+		self.attempt = None;
+		self.misses = 0;
+		self.resume = None;
+		self.cursor = 0;
+		self.floor = 0;
+		self.pacing.tokens = self.pacing.capacity;
+	}
+
 	/// Count a packet of `size` bytes in flight against the target
 	pub(super) fn on_transmit(&mut self, size: u16) {
 		self.pacing.on_transmit(size);
@@ -302,6 +315,15 @@ impl<R: Route> Conn<R> {
 	#[cfg(test)]
 	pub(crate) fn app_limited(&self) -> bool {
 		self.paths[R::data_path(self)].app_limited
+	}
+
+	/// The bytes the probe may send now, its credit earned up to `now` as it would be
+	#[cfg(test)]
+	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
+		let mtu = self.paths[R::data_path(self)].data.current_mtu();
+		let probe = &mut self.bandwidth_probe;
+		probe.pacing.delay(probe.target, 0, mtu, now);
+		probe.pacing.tokens
 	}
 
 	#[cfg(test)]

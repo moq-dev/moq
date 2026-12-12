@@ -800,7 +800,7 @@ impl<S: Stream> Publish<S> {
 				.map_err(|_| crate::Error::Session("timed out flushing RTMP publish acceptance".into()))??;
 		}
 
-		tracing::info!(peer = %self.peer, app = %without_query(&self.app), "rtmp publish opened");
+		tracing::info!(peer = %self.peer, "rtmp publish opened");
 
 		Ok(Published {
 			state: State::Live(Box::new(Live {
@@ -1559,10 +1559,6 @@ fn fourcc_label(fourcc: &[u8; 4]) -> String {
 	String::from_utf8_lossy(fourcc).into_owned()
 }
 
-fn without_query(value: &str) -> &str {
-	value.split_once('?').map_or(value, |(prefix, _)| prefix)
-}
-
 /// The app minus one trailing `/`. kodecs-rtmp reports the app verbatim, and FFmpeg and librtmp
 /// dialing `rtmp://host/live//key` send `live/`, which names the same app as `rtmp://host/live/key`.
 fn trim_app(mut app: String) -> String {
@@ -1604,7 +1600,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 				ServerSessionResult::RaisedEvent(event) => match event {
 					// Accept every connect; authorization happens at publish/play time.
 					ServerSessionEvent::ConnectionRequested {
-						app_name,
+						app_name: _,
 						tc_url: dialed,
 						caps_ex,
 						video_fourccs,
@@ -1612,10 +1608,16 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 					} => {
 						client_capabilities = ClientCapabilities::new(caps_ex, video_fourccs, audio_fourccs);
 						tc_url = dialed;
+						let tc_url_host = tc_url
+							.as_deref()
+							.and_then(|dialed| url::Url::parse(dialed).ok())
+							.and_then(|dialed| dialed.host_str().map(str::to_owned));
+						// `app` and `tcUrl` can carry the encoder's token (OBS's Server field takes a
+						// full URL), so log only the dialed host; the embedder gets the rest through
+						// `Request` and redacts what it logs.
 						tracing::debug!(
 							%peer,
-							app_name = %without_query(&app_name),
-							tc_url = without_query(tc_url.as_deref().unwrap_or("")),
+							tc_url_host = ?tc_url_host,
 							caps_ex,
 							client_multitrack = client_capabilities.multitrack,
 							client_video_fourccs = client_capabilities.video.fourccs.len(),
@@ -2123,19 +2125,6 @@ mod tests {
 
 	mod identity;
 
-	#[test]
-	fn without_query_keeps_only_the_prefix() {
-		assert_eq!(without_query("live"), "live");
-		assert_eq!(without_query("live?token=sample"), "live");
-		assert_eq!(
-			without_query("rtmps://example.test/live?token=a?b"),
-			"rtmps://example.test/live"
-		);
-		assert_eq!(without_query("live?"), "live");
-		assert_eq!(without_query("?token=sample"), "");
-		assert_eq!(without_query(""), "");
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn a_silent_peer_cannot_hold_a_handshake() {
 		let (_client, server) = tokio::io::duplex(4096);
@@ -2508,6 +2497,64 @@ mod tests {
 			})
 			.await
 			.unwrap();
+	}
+
+	/// Encoders carry tokens in `app` and `tcUrl` (OBS's Server field takes a full URL), so no
+	/// log event may repeat either, whether in the query, the path, or the userinfo.
+	#[tokio::test(start_paused = true)]
+	#[tracing_test::traced_test]
+	async fn connect_logs_leak_no_credentials() {
+		const SECRET: &str = "s3cr3t-tok3n";
+
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let client = async move {
+			let mut stream = client;
+			let remaining = client_handshake(&mut stream).await;
+			let mut config = ClientSessionConfig::new();
+			config.tc_url = Some(format!(
+				"rtmp://user:{SECRET}@ingest.test:1935/live/{SECRET}?jwt={SECRET}"
+			));
+			let mut session = ClientSession::new(config);
+			let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
+			work.extend(session.handle_input(&remaining).unwrap());
+			work.push_back(
+				session
+					.request_connection(format!("live/{SECRET}?jwt={SECRET}"))
+					.unwrap(),
+			);
+			let mut buffer = [0u8; 4096];
+			loop {
+				while let Some(result) = work.pop_front() {
+					match result {
+						ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await.unwrap(),
+						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
+							.push_back(
+								session
+									.request_publishing("cam0".to_string(), PublishMode::Live)
+									.unwrap(),
+							),
+						_ => {}
+					}
+				}
+				match stream.read(&mut buffer).await {
+					Ok(0) | Err(_) => return,
+					Ok(n) => work.extend(session.handle_input(&buffer[..n]).unwrap()),
+				}
+			}
+		};
+		let server = async move {
+			let peer = "127.0.0.1:1935".parse().unwrap();
+			let Some(Request::Publish(publish)) = Request::handshake(server, peer).await.unwrap() else {
+				panic!("expected a publish request");
+			};
+			drop(publish.open().await.unwrap());
+		};
+		tokio::join!(client, server);
+
+		assert!(logs_contain("rtmp connect"), "the connect event never logged");
+		assert!(logs_contain("rtmp publish opened"), "the publish event never logged");
+		assert!(logs_contain("ingest.test"), "the dialed host should still be logged");
+		assert!(!logs_contain(SECRET), "a credential reached the logs");
 	}
 
 	/// An unpublish is a clean end: the finished broadcast stays up for the linger, then

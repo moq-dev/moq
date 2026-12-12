@@ -34,6 +34,7 @@ tracing = { workspace = true }
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
 tracing-subscriber = { workspace = true }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [lints]

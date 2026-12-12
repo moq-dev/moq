@@ -6,12 +6,12 @@ use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
-	spaces::{NumberSpace, PacketNumberFilter, SentPacket},
+	spaces::{NumberSpace, PacketNumberFilter, PathFrames, SentPacket},
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
-	ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, frame, packet::SpaceId, path::Id as PathId,
-	transport,
+	ConnectionId, Duration, Instant, MIN_INITIAL_SIZE, TIMER_GRANULARITY, congestion, frame, packet::SpaceId,
+	path::Id as PathId, transport,
 };
 
 use qlog::events::{ExData, quic::RecoveryMetricsUpdated};
@@ -306,8 +306,13 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn on_heard(&mut self, now: Instant);
 	/// When the peer was last heard on the path, given when it was on any, `connection`
 	fn heard(&self, connection: Instant) -> Instant;
+	/// Take the multipath frames its 1-RTT packet `pn` carried, once acknowledged or lost
+	fn take_sent(&mut self, pn: u64) -> Option<PathFrames>;
 	/// The earliest of the route's own timers for the path
 	fn next_timeout(&self) -> Option<Instant>;
+	/// When the route's own pacing deadline for the path releases its sends, if it keeps one
+	#[cfg(test)]
+	fn pacing(&self) -> Option<Instant>;
 	/// Stop the route's own timers for the path
 	fn stop_timers(&mut self);
 }
@@ -332,7 +337,17 @@ impl PathState for () {
 	}
 
 	#[inline(always)]
+	fn take_sent(&mut self, _: u64) -> Option<PathFrames> {
+		None
+	}
+
+	#[inline(always)]
 	fn next_timeout(&self) -> Option<Instant> {
+		None
+	}
+
+	#[cfg(test)]
+	fn pacing(&self) -> Option<Instant> {
 		None
 	}
 
@@ -426,13 +441,14 @@ impl<R: Route> Path<R> {
 	/// The timeout doubles with each probe (RFC 9002 §6.2.1), up to 2^`MAX_BACKOFF_EXPONENT` times
 	/// its base, so after an outage the backed-off timer can leave a path that is back idle for
 	/// seconds. A packet that acknowledged anything new has already reset the backoff, and one
-	/// that migrated the connection left a path with nothing in flight to probe for.
-	pub(super) fn on_heard(&mut self, now: Instant, closed: bool) {
+	/// that migrated the connection left a path with nothing in flight to probe for. A `silent`
+	/// path, of a closed connection or abandoned, sends no probe.
+	pub(super) fn on_heard(&mut self, now: Instant, silent: bool) {
 		self.heard_since_sent = true;
 		if mem::take(&mut self.probe_when_heard)
 			&& self.pto_count > 0
 			&& self.data.in_flight.ack_eliciting > 0
-			&& !closed
+			&& !silent
 		{
 			self.timers.set(PathTimer::LossDetection, now);
 		}
@@ -558,13 +574,18 @@ impl<T> PathMap<T> {
 		self.first.0
 	}
 
+	/// The lowest ID's value, which is the only one when one is held
+	#[inline]
+	pub(super) fn first(&self) -> &T {
+		&self.first.1
+	}
+
 	/// The lowest ID held above `id`, which need not be held itself
 	pub(super) fn after(&self, id: PathId) -> Option<PathId> {
 		self.ids().find(|&p| p > id)
 	}
 
 	/// Insert `value` for `id`, which must be absent
-	#[cfg(test)]
 	pub(super) fn insert(&mut self, id: PathId, value: T) -> &mut T {
 		debug_assert!(self.get(id).is_none(), "{id:?} inserted twice");
 		if id < self.first.0 {
@@ -578,7 +599,6 @@ impl<T> PathMap<T> {
 	}
 
 	/// Remove `id`'s entry, unless it is the last, which the map keeps
-	#[cfg(test)]
 	pub(super) fn remove(&mut self, id: PathId) -> Option<T> {
 		if self.first.0 != id {
 			let at = self.rest.iter().position(|(p, _)| *p == id)?;
@@ -592,7 +612,13 @@ impl<T> PathMap<T> {
 		Some(mem::replace(&mut self.first, next).1)
 	}
 
-	fn ids(&self) -> impl Iterator<Item = PathId> + '_ {
+	/// How many entries it holds
+	pub(super) fn len(&self) -> usize {
+		1 + self.rest.len()
+	}
+
+	/// Every ID held, in order
+	pub(super) fn ids(&self) -> impl Iterator<Item = PathId> + '_ {
 		std::iter::once(self.first.0).chain(self.rest.iter().map(|(p, _)| *p))
 	}
 
@@ -792,15 +818,26 @@ impl PathResponses {
 	/// several before we transmit, so each one on the current path is queued. Off it, each answer
 	/// is padded to a full datagram toward an address not yet shown to receive, so only the newest
 	/// per address is kept and a burst of challenges cannot multiply what goes back.
-	pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr, path: SocketAddr) {
+	///
+	/// `heard` is the size of the packet that carried the challenge, which an answer off the path
+	/// may be padded to three times of at most, as all that address is known to have sent
+	/// (RFC 9000 section 8.2.2).
+	pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr, path: SocketAddr, heard: u64) {
 		/// Arbitrary permissive limit to prevent abuse
 		const MAX_PATH_RESPONSES: usize = 16;
-		let response = PathResponse { packet, token, remote };
+		let response = PathResponse {
+			packet,
+			token,
+			remote,
+			heard,
+		};
 		if remote != path
 			&& let Some(existing) = self.pending.iter_mut().find(|x| x.remote == remote)
 		{
+			existing.heard = existing.heard.saturating_add(heard);
 			if existing.packet <= packet {
-				*existing = response;
+				existing.packet = packet;
+				existing.token = token;
 			}
 			return;
 		}
@@ -813,21 +850,53 @@ impl PathResponses {
 		}
 	}
 
-	/// Take the newest queued answer to a challenge from the first address other than `remote`,
-	/// dropping that address's other answers
+	/// Take the newest queued answer to a challenge from the first address other than `remote`
+	/// that may still get one, dropping that address's other answers, with the size its datagram
+	/// may be padded to
 	///
+	/// That is the smallest maximum datagram size for `validated`, the 4-tuple the path left after
+	/// validating it, and otherwise three times the bytes of the packets that carried the
+	/// challenges, all that address is known to have sent (RFC 9000 section 8.2.2). An address
+	/// whose answers carry none of those bytes gets no answer, as no datagram fits that limit.
 	/// Challenges queued while that address was the current path were all kept, so a migration
 	/// before we transmit would otherwise send each as its own padded datagram.
-	pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
-		let off = self.pending.iter().find(|x| x.remote != remote)?.remote;
-		let newest = self
-			.pending
-			.iter()
-			.filter(|x| x.remote == off)
-			.max_by_key(|x| x.packet)?
-			.token;
-		self.pending.retain(|x| x.remote != off);
-		Some((newest, off))
+	pub(crate) fn pop_off_path(
+		&mut self,
+		remote: SocketAddr,
+		validated: Option<SocketAddr>,
+	) -> Option<(u64, SocketAddr, u16)> {
+		loop {
+			let off = self.pending.iter().find(|x| x.remote != remote)?.remote;
+			let newest = self
+				.pending
+				.iter()
+				.filter(|x| x.remote == off)
+				.max_by_key(|x| x.packet)?
+				.token;
+			let heard = self
+				.pending
+				.iter()
+				.filter(|x| x.remote == off)
+				.fold(0u64, |sum, x| sum.saturating_add(x.heard));
+			self.pending.retain(|x| x.remote != off);
+			let pad = match validated == Some(off) {
+				true => MIN_INITIAL_SIZE,
+				false => {
+					u16::try_from(heard.saturating_mul(3)).map_or(MIN_INITIAL_SIZE, |limit| limit.min(MIN_INITIAL_SIZE))
+				}
+			};
+			if pad > 0 {
+				return Some((newest, off, pad));
+			}
+			trace!(%off, "no anti-amplification credit left for an off-path PATH_RESPONSE");
+		}
+	}
+
+	/// Drop the answers queued to `remote`, an address the path left before validating it: the
+	/// bytes that came from there counted toward the path's own anti-amplification limit, which
+	/// already spent them
+	pub(crate) fn forget(&mut self, remote: SocketAddr) {
+		self.pending.retain(|x| x.remote != remote);
 	}
 
 	/// Take the oldest queued answer to a challenge from `remote`
@@ -848,6 +917,8 @@ struct PathResponse {
 	token: u64,
 	/// The address the corresponding PATH_CHALLENGE was received from
 	remote: SocketAddr,
+	/// The bytes of the packets that carried challenges from `remote`
+	heard: u64,
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet
@@ -892,6 +963,7 @@ mod tests {
 
 	const PATH: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443);
 	const OTHER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4433);
+	const THIRD: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4434);
 
 	/// The map stays in ID order whichever entry comes and goes, the inline first one included,
 	/// and `after` steps through it from any ID, held or not.
@@ -934,9 +1006,9 @@ mod tests {
 	#[test]
 	fn answers_every_challenge_on_the_path() {
 		let mut responses = PathResponses::default();
-		responses.push(1, 0xa, PATH, PATH);
-		responses.push(2, 0xb, PATH, PATH);
-		assert_eq!(responses.pop_off_path(PATH), None);
+		responses.push(1, 0xa, PATH, PATH, 40);
+		responses.push(2, 0xb, PATH, PATH, 40);
+		assert_eq!(responses.pop_off_path(PATH, None), None);
 		assert_eq!(responses.pop_on_path(PATH), Some(0xa));
 		assert_eq!(responses.pop_on_path(PATH), Some(0xb));
 		assert!(responses.is_empty());
@@ -946,11 +1018,11 @@ mod tests {
 	#[test]
 	fn answers_the_newest_challenge_off_the_path() {
 		let mut responses = PathResponses::default();
-		responses.push(2, 0xb, OTHER, PATH);
-		responses.push(1, 0xa, OTHER, PATH);
-		responses.push(3, 0xc, OTHER, PATH);
+		responses.push(2, 0xb, OTHER, PATH, 40);
+		responses.push(1, 0xa, OTHER, PATH, 40);
+		responses.push(3, 0xc, OTHER, PATH, 40);
 		assert_eq!(responses.pop_on_path(PATH), None);
-		assert_eq!(responses.pop_off_path(PATH), Some((0xc, OTHER)));
+		assert_eq!(responses.pop_off_path(PATH, None), Some((0xc, OTHER, 360)));
 		assert!(responses.is_empty());
 	}
 
@@ -958,11 +1030,11 @@ mod tests {
 	#[test]
 	fn answers_once_after_migrating() {
 		let mut responses = PathResponses::default();
-		responses.push(1, 0xa, PATH, PATH);
-		responses.push(2, 0xb, PATH, PATH);
-		responses.push(3, 0xc, OTHER, OTHER);
-		assert_eq!(responses.pop_off_path(OTHER), Some((0xb, PATH)));
-		assert_eq!(responses.pop_off_path(OTHER), None);
+		responses.push(1, 0xa, PATH, PATH, 40);
+		responses.push(2, 0xb, PATH, PATH, 40);
+		responses.push(3, 0xc, OTHER, OTHER, 40);
+		assert_eq!(responses.pop_off_path(OTHER, None), Some((0xb, PATH, 240)));
+		assert_eq!(responses.pop_off_path(OTHER, None), None);
 		assert_eq!(responses.pop_on_path(OTHER), Some(0xc));
 		assert!(responses.is_empty());
 	}
@@ -971,12 +1043,31 @@ mod tests {
 	#[test]
 	fn drains_both_kinds_in_any_order() {
 		let mut responses = PathResponses::default();
-		responses.push(1, 0xa, PATH, PATH);
-		responses.push(2, 0xb, OTHER, PATH);
-		responses.push(3, 0xc, PATH, PATH);
+		responses.push(1, 0xa, PATH, PATH, 40);
+		responses.push(2, 0xb, OTHER, PATH, 40);
+		responses.push(3, 0xc, PATH, PATH, 40);
 		assert_eq!(responses.pop_on_path(PATH), Some(0xa));
 		assert_eq!(responses.pop_on_path(PATH), Some(0xc));
-		assert_eq!(responses.pop_off_path(PATH), Some((0xb, OTHER)));
+		assert_eq!(responses.pop_off_path(PATH, None), Some((0xb, OTHER, 120)));
+		assert!(responses.is_empty());
+	}
+
+	/// An address whose answers carry no credit gets none, the next one still does, and the
+	/// 4-tuple the path left validated is padded in full
+	#[test]
+	fn answers_off_the_path_only_with_credit() {
+		let mut responses = PathResponses::default();
+		responses.push(1, 0xa, OTHER, PATH, 0);
+		responses.push(2, 0xb, THIRD, PATH, 40);
+		assert_eq!(responses.pop_off_path(PATH, None), Some((0xb, THIRD, 120)));
+		assert!(responses.is_empty());
+		responses.push(3, 0xc, OTHER, PATH, 0);
+		assert_eq!(
+			responses.pop_off_path(PATH, Some(OTHER)),
+			Some((0xc, OTHER, MIN_INITIAL_SIZE))
+		);
+		responses.push(4, 0xd, OTHER, OTHER, 40);
+		responses.forget(OTHER);
 		assert!(responses.is_empty());
 	}
 
@@ -985,7 +1076,7 @@ mod tests {
 	fn bounds_the_queue() {
 		let mut responses = PathResponses::default();
 		for n in 0..100 {
-			responses.push(n, n, PATH, PATH);
+			responses.push(n, n, PATH, PATH, 40);
 		}
 		let mut answered = 0;
 		while responses.pop_on_path(PATH).is_some() {

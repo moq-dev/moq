@@ -1,6 +1,7 @@
 use std::{
 	collections::{BTreeMap, HashMap},
 	path::PathBuf,
+	pin::Pin,
 	sync::{
 		Arc, Mutex, PoisonError,
 		atomic::{AtomicU64, Ordering},
@@ -2954,16 +2955,25 @@ impl Cluster {
 		let _ = commands.try_push(DialCommand::Api(desired));
 	}
 
-	async fn supervise_remote(self, credential: Credential, target: DialTarget, dial: crate::nodes::Dial) {
-		let log_peer = target.key.clone();
-		let dialers = self.shared.dialers.clone();
-		dialers
-			.supervise(async move {
-				if let Err(err) = self.run_remote(&target, credential, &dial).await {
-					tracing::warn!(%err, peer = %log_peer, "cluster peer connection ended");
-				}
-			})
-			.await;
+	/// Boxed as `dyn Send`, as is each session in [`Self::run_remote_once`]: proving
+	/// the nested dial futures `Send` in one piece exceeds rustc's recursion limit.
+	fn supervise_remote(
+		self,
+		credential: Credential,
+		target: DialTarget,
+		dial: crate::nodes::Dial,
+	) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+		Box::pin(async move {
+			let log_peer = target.key.clone();
+			let dialers = self.shared.dialers.clone();
+			dialers
+				.supervise(async move {
+					if let Err(err) = self.run_remote(&target, credential, &dial).await {
+						tracing::warn!(%err, peer = %log_peer, "cluster peer connection ended");
+					}
+				})
+				.await;
+		})
 	}
 
 	#[tracing::instrument("remote", skip_all, err, fields(remote = %target.key))]
@@ -3023,7 +3033,9 @@ impl Cluster {
 		// accepted connection runs under, so both directions log the same way.
 		let id = self.next_connection_id();
 		// A panic fails this attempt like any other error, so the peer is redialed.
-		moq_tokio::panic::isolate(self.run_remote_session(id, addrs, target, credential, dial, connected))
+		let session: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> =
+			Box::pin(self.run_remote_session(id, addrs, target, credential, dial, connected));
+		moq_tokio::panic::isolate(session)
 			.instrument(tracing::info_span!("conn", id))
 			.await
 			.context("cluster peer session panicked")?
@@ -3472,11 +3484,11 @@ impl Cluster {
 	/// test edge runs it. A failed driver panics its task.
 	pub(crate) fn spawn(options: Options) -> anyhow::Result<Self> {
 		let (cluster, driver) = Self::new(options)?;
-		tokio::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			if let Err(err) = driver.run().await {
 				panic!("cluster driver failed: {err:#}");
 			}
-		});
+		}));
 		Ok(cluster)
 	}
 }
@@ -5098,16 +5110,16 @@ mod tests {
 		// The id the acceptor's session assigns the dialer, pinned so the route it lands
 		// can be matched against it.
 		let accepted_node = moq_net::NodeId::random();
-		tokio::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			let mut listener = listener;
 			while let Ok(request) = listener.accept().await {
 				let request = request.with_peer_node(accepted_node);
 				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
-				tokio::spawn(async move {
+				tokio::spawn(crate::task::boxed(async move {
 					conn.run().await;
-				});
+				}));
 			}
-		});
+		}));
 
 		let connect = moq_tokio::connect::Config::default();
 		let fingerprint = fingerprint
@@ -5219,12 +5231,12 @@ mod tests {
 		let token = ClusterToken(Some(path.clone()));
 		let files = moq_tokio::watch::Files::new(std::slice::from_ref(&path)).expect("watch");
 		let (rotated, mut current) = tokio::sync::watch::channel(token.read().unwrap());
-		let watch = tokio::spawn(Cluster::run_token_rotation(
+		let watch = tokio::spawn(crate::task::boxed(Cluster::run_token_rotation(
 			token,
 			files,
 			rotated,
 			crate::shutdown::Observer::disabled(),
-		));
+		)));
 
 		std::fs::write(&path, "second").unwrap();
 		current
@@ -5591,7 +5603,7 @@ mod tests {
 		quic.idle_timeout = Some((IDLE).into());
 		let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
 		let started = cluster.clone().start().await.expect("start");
-		let running = tokio::spawn(started.run());
+		let running = tokio::spawn(crate::task::boxed(started.run()));
 
 		let _conn = kio::clock::timeout(TIMEOUT, server.accept())
 			.await
@@ -5640,7 +5652,7 @@ mod tests {
 			.spawn(async move {
 				let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
 				let started = cluster.clone().start().await.expect("start");
-				(cluster, tokio::spawn(started.run()))
+				(cluster, tokio::spawn(crate::task::boxed(started.run())))
 			})
 			.await
 			.expect("dialer task");
@@ -5686,10 +5698,10 @@ mod tests {
 			})),
 			DialersPhase::Closing(_) => panic!("closed"),
 		}
-		let first = tokio::spawn({
+		let first = tokio::spawn(crate::task::boxed({
 			let dialers = dialers.clone();
 			async move { dialers.close().await }
-		});
+		}));
 		while matches!(*dialers.lock(), DialersPhase::Open(_)) {
 			tokio::task::yield_now().await;
 		}
@@ -5733,13 +5745,13 @@ mod tests {
 		let listener = server.listen().await.expect("listen");
 		node.set_lan_credential("listener-proof");
 		let accept = node.clone();
-		tokio::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			let mut listener = listener;
 			while let Ok(request) = listener.accept().await {
 				let conn = crate::Connection::new(request, accept.clone(), crate::auth::Auth::refuse("test"));
-				tokio::spawn(conn.run());
+				tokio::spawn(crate::task::boxed(conn.run()));
 			}
-		});
+		}));
 
 		let url: Url = format!("moqt://127.0.0.1:{port}{CLUSTER_PATH}/listener-proof")
 			.parse()
@@ -5772,7 +5784,9 @@ mod tests {
 					.expect("create");
 				let dial = dialer.shared.nodes.dial(&target.key);
 				let credential = Credential::new(&target, no_token(), &no_token());
-				tokio::spawn(dialer.clone().supervise_remote(credential, target, dial));
+				tokio::spawn(crate::task::boxed(
+					dialer.clone().supervise_remote(credential, target, dial),
+				));
 				(dialer, broadcast)
 			})
 			.await

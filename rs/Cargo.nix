@@ -15593,9 +15593,9 @@ rec {
       };
       "kla" = rec {
         crateName = "kla";
-        version = "0.3.0";
+        version = "0.4.0";
         edition = "2024";
-        sha256 = "16gjn3lb6hzvghbhdblmk4kpgi22clhsmfp3j74mlk508rjr6y40";
+        sha256 = "1lypy906gas1f55209r14a81wa7n4pmgisxgarssx8xqcq4icx3g";
         dependencies = [
           {
             name = "hashbrown";
@@ -21004,6 +21004,10 @@ rec {
           {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
+          }
+          {
+            name = "tracing-test";
+            packageId = "tracing-test";
           }
           {
             name = "workspace-hack";

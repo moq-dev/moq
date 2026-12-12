@@ -458,7 +458,7 @@ fn cid_issuance_stops_before_the_space_is_held() {
 	let ConnectionEventInner::Other(event) = event.0 else {
 		panic!("expected identifiers");
 	};
-	let OtherEvent::NewIdentifiers(_, ids, _) = *event else {
+	let OtherEvent::NewIdentifiers(_, ids, ..) = *event else {
 		panic!("expected identifiers");
 	};
 	// 256 IDs, an eighth held in reserve

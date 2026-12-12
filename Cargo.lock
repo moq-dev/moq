@@ -3597,9 +3597,9 @@ dependencies = [
 
 [[package]]
 name = "kla"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8078936546a04c5ac991e3baaa216542c477279995ae06177cfb43b3e8b0f299"
+checksum = "6f74160966b8a3ae7556afebf8ea25f6281e90222127204a7141ab6740f2d7d3"
 dependencies = [
  "hashbrown 0.17.2",
  "siphasher",
@@ -4770,6 +4770,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tracing-test",
  "workspace-hack",
 ]
 

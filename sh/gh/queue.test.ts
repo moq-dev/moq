@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 const workflow = async (name: string) => Bun.YAML.parse(await Bun.file(`.github/workflows/${name}.yml`).text());
 const platform = await workflow("platform");
-const dart = await workflow("release-dart-ffi");
+const sharedFfi = await workflow("release-shared-ffi");
 const nightly = await workflow("nightly");
 
 // No workflow lands around the merge queue.
@@ -272,14 +272,12 @@ for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "featur
 	);
 }
 // The Kotlin wrapper stages inside release-shared-ffi's Kotlin package job.
-for (const job of ["release-swift-lib", "release-shared-ffi", "release-dart", "release-js"]) {
+for (const job of ["release-swift-lib", "release-shared-ffi", "release-js"]) {
 	assert.ok(nightly.jobs[job], `nightly must dry-run ${job}`);
 }
 
-assert.deepEqual((await workflow("obs")).on.push.branches, ["release"]);
-
-// Release Dart FFI only runs nightly and on tags, so it packages every platform.
-const targets = JSON.parse(dart.jobs.ffi.with.targets);
+// Release FFI only runs nightly and on tags, so it builds every platform.
+const targets = JSON.parse(sharedFfi.jobs.native.with.targets);
 assert.ok(targets.some((target: string) => target.includes("-apple-")));
 assert.ok(targets.some((target: string) => target.includes("-windows-")));
 
