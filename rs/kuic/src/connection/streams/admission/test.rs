@@ -7,9 +7,10 @@ use crate::{
 	Dir, Side, StreamId, VarInt,
 	connection::{
 		spaces::Retransmits,
-		streams::{Streams, send, state::StreamsState},
+		streams::{Streams, admission::Blocked, send, state::StreamsState},
 		waits::Counter,
 	},
+	frame::{StreamMeta, StreamMetaVec},
 	transport_parameters::TransportParameters,
 };
 
@@ -100,6 +101,27 @@ impl Conn {
 				written => total += written,
 			}
 		}
+	}
+
+	/// Send every queued byte, returning the STREAM frames sent.
+	fn send_all(&mut self) -> Vec<StreamMeta> {
+		let mut sent = Vec::new();
+		loop {
+			let mut frames = StreamMetaVec::new();
+			self.state.write_frames(&mut Vec::new(), 0..1200, true, &mut frames);
+			if frames.is_empty() {
+				return sent;
+			}
+			sent.extend(frames);
+		}
+	}
+
+	/// Acknowledge `frames` in one ACK frame.
+	fn ack(&mut self, frames: Vec<StreamMeta>) {
+		for frame in frames {
+			self.state.received_ack_of(frame);
+		}
+		self.state.end_ack_batch();
 	}
 
 	/// Free `bytes` of the saturated limit in one credit event.
@@ -293,6 +315,85 @@ fn idle_or_ended_top_writer_passes_credit() {
 	}
 }
 
+/// One ACK acknowledging many STREAM frames is one credit event: the writer its first frame
+/// woke keeps its grant, and is topped up from the frames after it before anyone below.
+#[test]
+fn one_ack_of_many_frames_keeps_priority() {
+	let mut s = Session::new(Limit::SendWindow);
+	let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+	s.conn.fill(s.video, &video);
+	s.conn.fill(s.audio, &audio);
+	s.conn.fill(s.control, &control);
+	let frames = s.conn.send_all();
+	assert!(frames.len() > 3, "the window went out in many frames");
+	// Every writer asks again: control for a little, audio and video for plenty
+	assert_eq!(s.conn.poll(s.video, &video, 2 * WINDOW), 0);
+	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), 0);
+	assert_eq!(s.conn.poll(s.control, &control, 3 * BASE), 0);
+
+	s.conn.ack(frames);
+	assert_eq!((control.wakes(), audio.wakes(), video.wakes()), (1, 1, 0));
+	// Audio leaves one base free and video, left only that, gets nothing; control, keeping no
+	// headroom, takes that base on top of its grant
+	assert_eq!(
+		s.conn.poll(s.video, &video, 1),
+		0,
+		"video cannot take the grants above it"
+	);
+	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), 4 * BASE);
+	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), WINDOW - 4 * BASE);
+}
+
+/// A waiting writer moves in line when its stream priority changes.
+#[test]
+fn stream_priority_moves_a_waiting_writer() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let (a, b) = (conn.open(None, 0), conn.open(None, 0));
+		let (wa, wb) = (Counter::new(), Counter::new());
+		conn.fill(a, &wa);
+		assert_eq!(conn.poll(a, &wa, 1), 0);
+		assert_eq!(conn.poll(b, &wb, 1), 0);
+		conn.send(b).set_priority(1).unwrap();
+		conn.free(1);
+		assert_eq!((wa.wakes(), wb.wakes()), (0, 1), "{limit:?}: b now outranks a");
+	}
+}
+
+/// A waiting writer moves in line when its group's priority changes, or it leaves its group.
+#[test]
+fn group_changes_move_waiting_writers() {
+	#[derive(Debug, Clone, Copy)]
+	enum Change {
+		GroupPriority,
+		Ungroup,
+	}
+	for limit in LIMITS {
+		for change in [Change::GroupPriority, Change::Ungroup] {
+			let mut s = Session::new(limit);
+			let (video, audio) = (Counter::new(), Counter::new());
+			s.conn.fill(s.video, &video);
+			s.conn.fill(s.audio, &audio);
+			// Video waits before audio, which outranks it
+			assert_eq!(s.conn.poll(s.video, &video, 2 * WINDOW), 0);
+			assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), 0);
+			match change {
+				Change::GroupPriority => send::Groups {
+					state: &mut s.conn.state,
+				}
+				.set_priority(&s._groups[1], 2),
+				Change::Ungroup => s.conn.send(s.video).set_group(None).unwrap(),
+			}
+			s.conn.free(1);
+			assert_eq!(
+				(video.wakes(), audio.wakes()),
+				(1, 0),
+				"{limit:?} {change:?}: video now goes first"
+			);
+		}
+	}
+}
+
 /// Among equal ranks the writer that waited longest goes first.
 #[test]
 fn equal_ranks_go_oldest_first() {
@@ -316,6 +417,10 @@ enum Op {
 	Forget(usize),
 	/// Credit frees up
 	Free(u64),
+	/// A writer's stream moves to this priority
+	Reprioritize(usize, i64),
+	/// The video group moves to this priority
+	Regroup(i64),
 }
 
 fn op() -> impl proptest::strategy::Strategy<Value = Op> {
@@ -324,6 +429,8 @@ fn op() -> impl proptest::strategy::Strategy<Value = Op> {
 		4 => (0..4usize, 1..3 * BASE).prop_map(|(writer, bytes)| Op::Poll(writer, bytes)),
 		1 => (0..4usize).prop_map(Op::Forget),
 		2 => (1..2 * BASE).prop_map(Op::Free),
+		1 => (0..4usize, -2..3i64).prop_map(|(writer, priority)| Op::Reprioritize(writer, priority)),
+		1 => (-1..3i64).prop_map(Op::Regroup),
 	]
 }
 
@@ -347,19 +454,29 @@ proptest::proptest! {
 				}
 				Op::Forget(i) => waiters[i] = Counter::new(),
 				Op::Free(bytes) => s.conn.free(bytes),
+				Op::Reprioritize(i, priority) => s.conn.send(ids[i]).set_priority(priority).unwrap(),
+				Op::Regroup(priority) => send::Groups { state: &mut s.conn.state }.set_priority(&s._groups[1], priority),
 			}
 			let state = &mut s.conn.state;
 			let room = state.write_limit();
 			proptest::prop_assert!(state.admission.granted() <= room);
 			let idle = state.admission.is_empty() && state.admission.granted() == 0;
 			proptest::prop_assert_eq!(state.admission.is_idle(), idle);
+			let rank = |id| state.send[&id].as_ref().map(|stream| (stream.rank(&state.pending), stream.blocked));
 			for (i, waiter) in waiters.iter().enumerate() {
 				if waiter.wakes() > before[i] {
 					proptest::prop_assert!(state.admission.holds_grant(ids[i]), "woke {i} without a grant");
+					// No writer still in line for credit outranks one just granted it
+					let (granted, _) = rank(ids[i]).unwrap();
+					for &other in &ids {
+						if let Some((other_rank, Blocked::Waiting)) = rank(other) {
+							proptest::prop_assert!(other_rank <= granted, "{other} outranks granted {}", ids[i]);
+						}
+					}
 				}
 			}
 			let free = room - state.admission.granted();
-			if let Some(top) = state.admission.top().filter(|_| free > 0) {
+			if let Some((top, _)) = state.admission.top().filter(|_| free > 0) {
 				let base = state.headroom_base();
 				let headroom = top.headroom(base, |p, cap| state.pending.levels_above(p, cap));
 				let window = state.send_window - state.buffered_data - state.admission.granted();

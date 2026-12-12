@@ -21,7 +21,7 @@
 use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, BTreeSet, btree_map},
-	mem,
+	ops::Bound,
 };
 
 use slab::Slab;
@@ -193,10 +193,8 @@ pub(super) struct Schedule<K, D> {
 	streams: usize,
 	/// Datagrams [`Self::defer_datagram`] took out of line until [`Self::restore`].
 	deferred: Vec<(Option<usize>, Key, Item<K, D>)>,
-	/// The distinct priorities of the groups some stream names, highest first, rebuilt on
-	/// demand once `levels_stale`, which only a writer short of credit asks for.
-	member_levels: Vec<i64>,
-	levels_stale: bool,
+	/// How many groups some stream names at each priority.
+	member_levels: BTreeMap<i64, usize>,
 	/// Streams that name a group.
 	grouped: u32,
 }
@@ -214,8 +212,7 @@ impl<K: Copy, D> Schedule<K, D> {
 			frames: BTreeMap::new(),
 			streams: 0,
 			deferred: Vec::new(),
-			member_levels: Vec::new(),
-			levels_stale: false,
+			member_levels: BTreeMap::new(),
 			grouped: 0,
 		}
 	}
@@ -283,15 +280,25 @@ impl<K: Copy, D> Schedule<K, D> {
 	}
 
 	/// How many distinct priorities above `priority` have a group some stream names, up to `cap`.
-	pub(super) fn levels_above(&mut self, priority: i64, cap: usize) -> usize {
-		if mem::take(&mut self.levels_stale) {
-			self.member_levels.clear();
-			let named = self.groups.iter().filter(|(_, g)| g.members > 0);
-			self.member_levels.extend(named.map(|(_, g)| g.priority));
-			self.member_levels.sort_unstable_by_key(|&p| Reverse(p));
-			self.member_levels.dedup();
+	pub(super) fn levels_above(&self, priority: i64, cap: usize) -> usize {
+		let above = (Bound::Excluded(priority), Bound::Unbounded);
+		self.member_levels.range(above).take(cap).count()
+	}
+
+	/// Count a group gaining its first member at `priority`.
+	fn add_level(&mut self, priority: i64) {
+		*self.member_levels.entry(priority).or_default() += 1;
+	}
+
+	/// Count a group at `priority` losing its last member.
+	fn remove_level(&mut self, priority: i64) {
+		let btree_map::Entry::Occupied(mut level) = self.member_levels.entry(priority) else {
+			unreachable!("a group with members counts at its priority");
+		};
+		*level.get_mut() -= 1;
+		if *level.get() == 0 {
+			level.remove();
 		}
-		self.member_levels.partition_point(|&p| p > priority).min(cap)
 	}
 
 	/// Move a group to another priority level, keeping its credit.
@@ -300,7 +307,10 @@ impl<K: Copy, D> Schedule<K, D> {
 			return;
 		}
 
-		self.levels_stale = true;
+		if self.groups[group].members > 0 {
+			self.remove_level(self.groups[group].priority);
+			self.add_level(priority);
+		}
 		self.unindex(Some(group));
 		let ringed = self.groups[group].ring.is_some();
 		if ringed {
@@ -329,7 +339,9 @@ impl<K: Copy, D> Schedule<K, D> {
 		slot.group = group;
 		if let Some(group) = group {
 			self.groups[group].members += 1;
-			self.levels_stale |= self.groups[group].members == 1;
+			if self.groups[group].members == 1 {
+				self.add_level(self.groups[group].priority);
+			}
 			self.grouped += 1;
 		}
 		if queued {
@@ -656,7 +668,9 @@ impl<K: Copy, D> Schedule<K, D> {
 	fn release(&mut self, slot: &mut Slot) {
 		if let Some(group) = slot.group.take() {
 			self.groups[group].members -= 1;
-			self.levels_stale |= self.groups[group].members == 0;
+			if self.groups[group].members == 0 {
+				self.remove_level(self.groups[group].priority);
+			}
 			self.grouped -= 1;
 			self.free_group(group);
 		}

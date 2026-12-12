@@ -874,7 +874,7 @@ impl<'a> Stream<'a> {
 		// The stream ended, and a writer waiting on it learns it is closed.
 		self.state.waits.wake(self.id, Wait::End);
 		self.state.waits.wake(self.id, Wait::Write);
-		self.state.unblock();
+		self.state.pass_credit();
 
 		Ok(())
 	}
@@ -888,6 +888,7 @@ impl<'a> Stream<'a> {
 		let stream = StreamsState::send_mut(&mut self.state.send, self.id, max_data)?;
 		stream.priority = priority;
 		self.state.pending.set_stream_priority(&mut stream.slot, priority);
+		self.state.reranked(self.id);
 		Ok(())
 	}
 
@@ -913,6 +914,7 @@ impl<'a> Stream<'a> {
 		self.state
 			.pending
 			.join(self.id, &mut stream.slot, group, stream.priority);
+		self.state.reranked(self.id);
 		Ok(())
 	}
 }
@@ -988,7 +990,7 @@ impl Groups<'_> {
 	/// - when `group` was opened on another connection
 	pub fn set_priority(&mut self, group: &Group, priority: i64) {
 		let index = group.index(self.state.tag);
-		self.state.pending.set_group_priority(index, priority);
+		self.state.set_group_priority(index, priority);
 	}
 
 	/// The group's priority

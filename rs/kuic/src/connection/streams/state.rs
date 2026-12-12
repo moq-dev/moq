@@ -74,6 +74,8 @@ pub(crate) struct StreamsState {
 	/// Writers waiting for connection-level flow control or send window space, in priority order,
 	/// and the credit granted to the ones woken
 	pub(super) admission: Admission,
+	/// Acknowledged stream data freed send window since the last [`Self::end_ack_batch`]
+	credit_freed: bool,
 	/// Connection-level flow control budget dictated by the peer
 	pub(super) max_data: u64,
 	/// The initial receive window
@@ -234,6 +236,7 @@ impl StreamsState {
 			pending: Schedule::new(),
 			waits: Waits::default(),
 			admission: Admission::default(),
+			credit_freed: false,
 			max_data: 0,
 			receive_window: receive_window.into(),
 			local_max_data: receive_window.into(),
@@ -626,7 +629,7 @@ impl StreamsState {
 		if waiting {
 			self.waits.wake(id, Wait::Acked);
 		}
-		self.unblock();
+		self.pass_credit();
 		Ok(reset)
 	}
 
@@ -1166,14 +1169,18 @@ impl StreamsState {
 		if acked {
 			self.waits.wake(id, Wait::Acked);
 		}
-		self.unblock();
+		// One ACK frame acknowledges many STREAM frames: credit passes on with each, and grants age
+		// once per ACK, in `Self::credit_event`
+		self.credit_freed = true;
 		if let Some(held) = held {
+			self.pass_credit();
 			return held;
 		}
 
 		if let Some(stream) = freed {
 			self.send_freed(id, stream);
 		}
+		self.pass_credit();
 		self.stream_freed(id, StreamHalf::Send);
 		if !reset {
 			self.waits.wake(id, Wait::End);
@@ -1272,12 +1279,20 @@ impl StreamsState {
 
 	/// Hand credit to the writers blocked on the connection window, once it has room
 	///
-	/// Called wherever the room grows: the peer raising `MAX_DATA`, or buffered data leaving the
-	/// send window. Each such event also revokes grants their writers left unpolled since the
-	/// event before.
+	/// Called once per credit event: the peer raising `MAX_DATA`, the send window changing, or an
+	/// ACK batch freeing some of it. Each also revokes grants their writers left unpolled since
+	/// the event before; room freed piecemeal within an event passes on with [`Self::pass_credit`].
 	pub(super) fn unblock(&mut self) {
 		self.admission.age();
 		self.pass_credit();
+	}
+
+	/// End a batch of acknowledgements, such as one ACK frame's: one credit event however many
+	/// STREAM frames it acknowledged, so a writer woken by the first keeps its grant until it runs
+	pub(crate) fn end_ack_batch(&mut self) {
+		if std::mem::take(&mut self.credit_freed) {
+			self.unblock();
+		}
 	}
 
 	/// Grant the credit nobody holds to the waiting writers, highest rank first, waking each
@@ -1297,7 +1312,7 @@ impl StreamsState {
 		loop {
 			let granted = self.admission.granted();
 			let free = self.write_limit().saturating_sub(granted);
-			let Some(rank) = self.admission.top().filter(|_| free > 0) else {
+			let Some((rank, id)) = self.admission.top().filter(|_| free > 0) else {
 				return;
 			};
 			let window = self.window_room().saturating_sub(granted);
@@ -1306,20 +1321,24 @@ impl StreamsState {
 			if allowed == 0 {
 				return;
 			}
-			let (id, demand) = self.admission.pop().expect("a writer is waiting");
-			let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
-				continue;
-			};
-			stream.blocked = admission::Blocked::No;
+			// A waiting writer's state is allocated, and freeing it ends the wait.
+			let stream = self
+				.send
+				.get_mut(&id)
+				.and_then(|s| s.as_mut())
+				.expect("a waiting writer's stream");
 			// If it's no longer sensible to write to a stream (even to detect an error) then don't
-			// report it. A writer nobody polls for any more waits again on its next poll.
+			// report it. A writer nobody polls for any more waits again on its next poll, unless
+			// it was woken for a grant it has yet to take.
 			if stream.is_writable()
 				&& !stream.peer_stopped()
 				&& stream.max_data > stream.offset()
-				&& self.waits.is_waiting(id, Wait::Write)
+				&& (self.waits.is_waiting(id, Wait::Write) || self.admission.holds_grant(id))
 			{
-				self.admission.grant(id, demand.min(allowed));
+				self.admission.grant_top(id, &mut stream.blocked, allowed);
 				self.waits.wake(id, Wait::Write);
+			} else {
+				self.admission.remove(id, &mut stream.blocked);
 			}
 		}
 	}
@@ -1342,12 +1361,15 @@ impl StreamsState {
 		};
 		let need = demand.min(stream.max_data - stream.offset());
 		let rank = stream.rank(&self.pending);
+		let stream = self.send.get_mut(&id).and_then(|s| s.as_mut()).expect("checked above");
+		let was_waiting = stream.blocked == admission::Blocked::Waiting;
+		// The poll ends its wait first, so the grant it trims passes to the writers behind it
+		self.admission.end_wait(id, &mut stream.blocked);
 		if self.admission.trim(id, need) {
 			self.pass_credit();
 		}
 		let base = self.headroom_base();
 		let stream = self.send.get_mut(&id).and_then(|s| s.as_mut()).expect("checked above");
-		let was_waiting = stream.blocked == admission::Blocked::Waiting;
 		let pending = &mut self.pending;
 		let admitted = self.admission.admit(
 			id,
@@ -1361,6 +1383,33 @@ impl StreamsState {
 			was_waiting,
 			..admitted
 		}
+	}
+
+	/// Move the waiting writer of `id` to its rank after its priority or group changed, and pass
+	/// on the credit the changed group levels may free up
+	pub(super) fn reranked(&mut self, id: StreamId) {
+		if let Some(Some(stream)) = self.send.get(&id)
+			&& stream.blocked == admission::Blocked::Waiting
+		{
+			self.admission.rerank(id, stream.rank(&self.pending));
+		}
+		self.pass_credit();
+	}
+
+	/// Move a send group to `priority`, its waiting writers with it
+	pub(super) fn set_group_priority(&mut self, group: usize, priority: i64) {
+		let old = self.pending.group_priority(group);
+		if old == priority {
+			return;
+		}
+		self.pending.set_group_priority(group, priority);
+		// Writers of other groups at the old priority keep their rank
+		for id in self.admission.waiting_in_groups_at(old) {
+			if let Some(Some(stream)) = self.send.get(&id) {
+				self.admission.rerank(id, stream.rank(&self.pending));
+			}
+		}
+		self.pass_credit();
 	}
 
 	/// The headroom base for this connection's send window.

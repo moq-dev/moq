@@ -12,11 +12,16 @@
 //!   grants holds, and a higher-priority writer takes the next credit the peer gives.
 //! - **Ordered grants.** Writers that found no credit wait here in rank order. Credit that frees
 //!   up is granted top-down, each writer up to what it tried to write, and only the writers
-//!   granted something are woken. A grant is the writer's alone until it next polls, its stream
-//!   ends, or a second credit event passes without it polling, so a slow-to-run writer keeps its
-//!   place while one that gave up stops holding credit forever.
+//!   granted something are woken. A writer granted less than it asked for keeps its place, so
+//!   credit freed piecemeal, one acknowledged frame at a time, still tops it up before anyone
+//!   below. A grant is the writer's alone until it next polls, its stream ends, or a second
+//!   credit event (an ACK frame, a `MAX_DATA`, a send window change) passes without it polling,
+//!   so a slow-to-run writer keeps its place while one that gave up stops holding credit forever.
 
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{
+	cmp::Reverse,
+	collections::{BTreeMap, hash_map},
+};
 
 use rustc_hash::FxHashMap;
 
@@ -98,7 +103,6 @@ struct Waiting {
 
 #[derive(Debug)]
 struct Grant {
-	id: StreamId,
 	bytes: u64,
 	/// A credit event passed since the grant, so the next one revokes it.
 	aged: bool,
@@ -123,8 +127,8 @@ struct Line {
 	places: FxHashMap<StreamId, Place>,
 	/// Writers [`Blocked::Polled`].
 	polled: usize,
-	/// Only the writers woken and yet to poll, so a handful.
-	grants: Vec<Grant>,
+	/// The writers woken and yet to poll.
+	grants: FxHashMap<StreamId, Grant>,
 	/// The sum of `grants`.
 	granted: u64,
 	/// Increases with every wait, so equal ranks go oldest first.
@@ -195,7 +199,7 @@ impl Admission {
 		let Some(line) = &mut self.line else {
 			return false;
 		};
-		let Some(grant) = line.grants.iter_mut().find(|grant| grant.id == id) else {
+		let Some(grant) = line.grants.get_mut(&id) else {
 			return false;
 		};
 		let excess = grant.bytes.saturating_sub(need);
@@ -238,37 +242,68 @@ impl Admission {
 		granted
 	}
 
-	/// The rank of the first writer in line.
-	pub(super) fn top(&self) -> Option<Rank> {
+	/// The rank and stream of the first writer in line.
+	pub(super) fn top(&self) -> Option<(Rank, StreamId)> {
 		let line = self.line.as_ref()?;
-		line.queue.last_key_value().map(|(&(rank, _), _)| rank)
+		line.queue
+			.last_key_value()
+			.map(|(&(rank, _), waiting)| (rank, waiting.id))
 	}
 
-	/// Take the first writer in line and the bytes it asked for. The caller marks it no longer
-	/// [`Blocked`].
-	pub(super) fn pop(&mut self) -> Option<(StreamId, u64)> {
-		let line = self.line.as_mut()?;
-		let (_, waiting) = line.queue.pop_last()?;
-		line.places.remove(&waiting.id);
-		self.busy -= 1;
-		Some((waiting.id, waiting.demand))
-	}
-
-	/// Hold `bytes` of credit for the woken writer of `id`.
-	pub(super) fn grant(&mut self, id: StreamId, bytes: u64) {
-		let line = self.line.get_or_insert_default();
+	/// Grant the first writer in line, of `id`, up to `bytes` of what it asked for. It leaves the
+	/// line only once that is met, so credit freed later tops it up before any writer below.
+	pub(super) fn grant_top(&mut self, id: StreamId, blocked: &mut Blocked, bytes: u64) {
+		let line = self.line.as_mut().expect("a writer is waiting");
+		let mut top = line.queue.last_entry().expect("a writer is waiting");
+		debug_assert_eq!(top.get().id, id);
+		let bytes = bytes.min(top.get().demand);
+		top.get_mut().demand -= bytes;
+		if top.get().demand == 0 {
+			top.remove();
+			line.places.remove(&id);
+			*blocked = Blocked::No;
+			self.busy -= 1;
+		}
 		line.granted += bytes;
 		// A writer granted credit can wait again before it polls, when its stream credit rises.
-		match line.grants.iter_mut().find(|grant| grant.id == id) {
-			Some(grant) => {
-				grant.bytes += bytes;
-				grant.aged = false;
-			}
-			None => {
-				line.grants.push(Grant { id, bytes, aged: false });
+		match line.grants.entry(id) {
+			// A top-up keeps the grant's age, so a writer that never polls still loses it
+			hash_map::Entry::Occupied(mut grant) => grant.get_mut().bytes += bytes,
+			hash_map::Entry::Vacant(grant) => {
+				grant.insert(Grant { bytes, aged: false });
 				self.busy += 1;
 			}
 		}
+	}
+
+	/// Move the waiting writer of `id` to `rank`, keeping its age among equals.
+	pub(super) fn rerank(&mut self, id: StreamId, rank: Rank) {
+		let Some(line) = &mut self.line else {
+			return;
+		};
+		let Some(place) = line.places.get_mut(&id) else {
+			return;
+		};
+		if place.0 == rank {
+			return;
+		}
+		let waiting = line.queue.remove(place).expect("a waiting writer has a place");
+		place.0 = rank;
+		line.queue.insert(*place, waiting);
+	}
+
+	/// The writers waiting in groups of priority `group`.
+	pub(super) fn waiting_in_groups_at(&self, group: i64) -> Vec<StreamId> {
+		let Some(line) = &self.line else {
+			return Vec::new();
+		};
+		let rank = |stream| Rank {
+			ungrouped: false,
+			group,
+			stream,
+		};
+		let places = (rank(i64::MIN), Reverse(u64::MAX))..=(rank(i64::MAX), Reverse(0));
+		line.queue.range(places).map(|(_, waiting)| waiting.id).collect()
 	}
 
 	/// Mark a credit event: grants from before the last one are revoked.
@@ -278,13 +313,22 @@ impl Admission {
 		};
 		let before = line.grants.len();
 		let granted = &mut line.granted;
-		line.grants.retain_mut(|grant| {
+		line.grants.retain(|_, grant| {
 			if grant.aged {
 				*granted -= grant.bytes;
 			}
 			!std::mem::replace(&mut grant.aged, true)
 		});
 		self.busy -= before - line.grants.len();
+	}
+
+	/// End the wait of the writer of `id`, as its poll does.
+	pub(super) fn end_wait(&mut self, id: StreamId, blocked: &mut Blocked) {
+		if let Some(line) = &mut self.line
+			&& line.unblock(id, blocked)
+		{
+			self.busy -= 1;
+		}
 	}
 
 	/// Whether no writer is blocked and none holds a grant.
@@ -325,18 +369,15 @@ impl Admission {
 		self.line.as_ref().map_or(0, |line| line.queue.len() + line.polled)
 	}
 
-	#[cfg(test)]
+	/// Whether the writer of `id` holds a grant it has yet to poll for.
 	pub(super) fn holds_grant(&self, id: StreamId) -> bool {
-		self.line
-			.as_ref()
-			.is_some_and(|line| line.grants.iter().any(|grant| grant.id == id))
+		self.line.as_ref().is_some_and(|line| line.grants.contains_key(&id))
 	}
 }
 
 impl Line {
 	fn take_grant(&mut self, id: StreamId) -> Option<u64> {
-		let index = self.grants.iter().position(|grant| grant.id == id)?;
-		let grant = self.grants.swap_remove(index);
+		let grant = self.grants.remove(&id)?;
 		self.granted -= grant.bytes;
 		Some(grant.bytes)
 	}
