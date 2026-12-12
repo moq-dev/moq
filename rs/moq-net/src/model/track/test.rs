@@ -26355,7 +26355,10 @@ fn a_pool_shed_front_alone_never_sets_the_floor() {
 	let mut reader = live.consume();
 	write_numbered(&mut live, 0..200, Some(&mut reader));
 	let handle = live.handle();
-	assert!(handle.shed_read(u64::MAX, u64::MAX) > 0, "a pool sheds what the reader took");
+	assert!(
+		handle.shed_read(u64::MAX, u64::MAX) > 0,
+		"a pool sheds what the reader took"
+	);
 	assert!(handle.warm() > 0);
 	drop(reader);
 	let used = producer.broadcast.pool.used();
