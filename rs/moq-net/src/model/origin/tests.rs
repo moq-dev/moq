@@ -11110,6 +11110,14 @@ fn scope_exact_only_narrows() {
 		producer.consume().scope_exact("x", &[deep]),
 		Err(Error::BoundsExceeded(_))
 	));
+	// Within the segment limit, but past it on the wire, where an escaped `/` counts as one more.
+	let mut parts = vec!["d"; Path::MAX_PARTS - 1];
+	parts.push(r"a\/b");
+	let escaped = Path::new(parts.join("/").as_str()).unwrap();
+	assert!(matches!(
+		producer.consume().scope_exact("", &[escaped]),
+		Err(Error::BoundsExceeded(_))
+	));
 	assert!(matches!(
 		producer.consume().scope_exact("", &exact_paths(&["a*"])),
 		Err(Error::Path(path::Error::Wildcard))
@@ -11447,6 +11455,24 @@ fn scope_exact_refuses_paths_it_cannot_reach() {
 	mounted.scope_exact("", &exact_paths(&["view"])).unwrap();
 }
 
+/// A handle whose prefix lies beneath an exact mount's point reaches nothing there: the mount
+/// shows only its target, at its point, so neither a request nor a listing finds the broadcast
+/// beneath the target.
+#[kio::test]
+async fn scope_beneath_an_exact_mount_point_reaches_nothing() {
+	let producer = origin(1).produce();
+	let _beneath = producer.route("room/x", RouteOptions::default()).unwrap();
+	let _covering = producer.forward("room", RouteInfo::new()).unwrap();
+	let mounted = producer.mount_exact("view", "room").unwrap();
+	let consumer = mounted
+		.consume()
+		.scope("", &"view/x".parse::<crate::Prefix>().unwrap().into())
+		.unwrap();
+	assert!(!permits(&consumer, "view/x"));
+	consumer.routes().assert_next_wait();
+	consumer.clone().covering().routes().assert_next_wait();
+}
+
 /// A handle limited to exact paths never routes for the whole tree, even when its exact path is
 /// the root.
 #[test]
@@ -11497,6 +11523,12 @@ fn exact_paths_are_found_among_their_neighbours() {
 	assert!(exact.admits(&Path::from_static("room")));
 	assert!(exact.admits(&Path::from_static("room/a/b")));
 	assert!(!exact.admits(&Path::from_static("room/a")));
+
+	// Without `room` itself, the neighbours `room-x/a` and `room2` sort between `room` and the
+	// paths beneath it, which are still found.
+	let exact = Exact::of(exact_paths(&["room-x/a", "room/a/b", "room2"])).unwrap();
+	assert!(exact.reaches(&Path::from_static("room")));
+	assert!(!exact.reaches(&Path::from_static("room-")));
 }
 
 /// A large exact set narrows and answers by lookup.
