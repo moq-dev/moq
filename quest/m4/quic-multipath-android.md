@@ -20,7 +20,7 @@ Recommended:
   it, so this needs a socket per path, bound with the NDK's
   `android_setsocknetwork` to a network handle the app obtained from
   `ConnectivityManager`. The
-  [protocol quest](/quest/m3/quic-multipath/failover-and-api.md)'s opaque local handle
+  [path API quest](/quest/m3/quic-multipath/path-api.md)'s opaque local handle
   exists for this.
 - The Kotlin API takes a network and a role, mirroring the Rust session
   handle's names. `AGENTS.md` asks that a binding feature reach every
