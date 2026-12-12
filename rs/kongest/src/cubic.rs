@@ -271,6 +271,11 @@ impl Controller for Cubic {
         self.state.window = self.state.window.max(self.minimum_window());
     }
 
+    /// Slow start until a congestion event sets ssthresh, and again after an undo restores it
+    fn in_startup(&self) -> bool {
+        self.state.ssthresh == u64::MAX
+    }
+
     fn window(&self) -> u64 {
         self.state.window
     }

@@ -129,8 +129,8 @@ pub struct Config {
 	/// Defaults to `true`. When disabled, connections start with a 1200-byte UDP payload limit.
 	pub mtu_discovery: bool,
 
-	/// Fixed acknowledgement frequency parameters to request of the peer, or `None` (the default)
-	/// to adapt them to each path's congestion window
+	/// Test override for acknowledgement frequency, or `None` (the default) to adapt to the
+	/// data path's congestion window after initial Startup
 	///
 	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. The
 	/// local side always supports the extension.
@@ -153,10 +153,11 @@ pub struct Config {
 	/// A connection negotiates multipath only when both ends set this, and then runs the many-path
 	/// route from authenticated handshake completion on; otherwise it sends exactly what it would
 	/// without. It needs non-empty local connection IDs and a TLS provider that protects packets
-	/// per path, and a client cannot also ask for receive timestamps. Until the path lifecycle
-	/// lands, a limit over one path is refused, as this end could not serve the paths it would
-	/// advertise. Crate-private until then: kuic's tests set it, and its benches through
-	/// `fuzz::set_max_paths`, under the `fuzz` and private `_multipath` features.
+	/// per path, and a client cannot also ask for receive timestamps. What a peer can make a
+	/// connection hold (paths, path IDs, connection IDs, retirements, per-path recovery state)
+	/// scales with this limit, whatever the peer sends. Crate-private until the public path API
+	/// lands: kuic's tests set it, and its benches through `fuzz::set_max_paths`, under the `fuzz`
+	/// and private `_multipath` features.
 	///
 	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
 	pub(crate) max_paths: Option<NonZeroU8>,
@@ -213,9 +214,6 @@ impl Config {
 			.is_some_and(|timeout| timeout.as_millis() == 0 || VarInt::try_from(timeout.as_millis()).is_err())
 		{
 			return Err(ConfigError::IdleTimeout);
-		}
-		if self.max_paths.is_some_and(|paths| paths.get() > 1) {
-			return Err(ConfigError::Multipath);
 		}
 		Ok(())
 	}

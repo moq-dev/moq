@@ -199,6 +199,54 @@ guide's Follow-ups say, to start after that driver lands (the reference
 drafted `quest/m3/quic-multipath/interop.md`, and the maintainer left the
 choice of picoquic as its peer open on 2026-11-29).
 
+Left to this piece by the path lifecycle's bug hunts
+(https://github.com/moq-dev/moq/pull/11240), each a case its ranking and
+failover handle:
+
+- Crossing abandons close an honest connection with `NO_VIABLE_PATH`.
+  `on_path_idle` counts a validated but silent path as live, so in a total
+  outage each end keeps the path it heard last; when those differ and the
+  links heal just before the idle timeout, each receives PATH_ABANDON for
+  its last path and closes. Two applications abandoning different paths
+  at once do the same. Failover keeps the last path heard open until
+  another is heard, or ranks the path the peer still uses first.
+- An abandon ahead of the peer's validation closes an honest connection
+  with `NO_VIABLE_PATH` too (the round-4 outside review, claude-fable-5-2,
+  in under 0.1% of lossy honest runs): a client abandons path 0 once it
+  sees path 1 live, while the server still validates path 1, and the
+  server's validation then fails, leaving it no path. Failover should not
+  abandon the path it leaves until the peer has validated the one it moves
+  to.
+- `open_path` returns `Limit` when every slot is held by dead or draining
+  paths: one dead open path and abandoned paths waiting on a PATH_ABANDON
+  that cannot get through leave a client unable to open a path on a
+  healthy network. A double failure; consider a path ID held spare for
+  failover.
+- Handshake CRYPTO goes out only on the data path, so ranking a path but 0
+  first before the handshake is confirmed stalls it (only the test-only
+  `set_data_path` can today): ranking keeps path 0 the data path until
+  confirmation.
+- The data path can sit in the rebinding stall that
+  `quest/0.22.0/kuic-rebinding-challenge-stall.md` fixes (on
+  https://github.com/moq-dev/moq/pull/11248): after a client rebinds and
+  sends only small packets, the server's PATH_CHALLENGE waits on the pacer
+  while a lone ACK spends the anti-amplification budget, validation falls
+  back to the address the client left, and server-to-client data stops
+  while both ends stay alive. Pre-existing on `main`, on one path too.
+- A CONNECTION_CLOSE goes out only on the data path, which moves only once
+  it is abandoned, so a close while the data path is silent and another
+  path is live is lost, and the peer waits out its own idle timeout (the
+  counted review, claude-fable-5-2). Failover sends the close on a path
+  that answers.
+- With two paths open and none abandoned, every 1-RTT packet still calls
+  the `#[cold]` `populate_abandoned_acks` twice and every transmit goes
+  through the `#[cold]` `transmit_paths`, which the `*_negotiated4` rows,
+  holding one path open, cannot show (the counted review). Before the path
+  API publishes, gate the abandoned-path ACK calls on an abandoned path
+  existing, keep `transmit_paths` for every open path (it carries their
+  challenges and frames, so a gated one could not validate a new path),
+  and count a row with two paths open to measure what it costs.
+
 The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the
 property test and fuzz target, and the negotiated budget.
@@ -215,10 +263,6 @@ change.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind
-
-## Required
-
-- [kuic opens, validates, and abandons extra paths](/quest/m3/quic-multipath/path-lifecycle.md) - several paths with their own IDs, validation, and abandonment
 
 ## Related
 

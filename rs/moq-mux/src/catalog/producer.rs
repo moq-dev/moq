@@ -314,9 +314,9 @@ fn shifted(
 /// Take the shared state, ignoring a poisoned lock.
 ///
 /// A panic under this lock comes from code we hand the catalog to: a [`RenditionConfig::insert`]
-/// implementation, or serializing an extension during a publish. Neither leaves the state
-/// inconsistent (at worst the catalog is missing an entry, while `owned` and `gate` still
-/// describe exactly what is live), so poisoning protects nothing here. It would only turn the next
+/// implementation, or serializing an extension during a publish. At worst the catalog keeps a
+/// partial entry that the next publish sends, while `owned` and `gate` still describe exactly what
+/// is live, so poisoning protects nothing here. It would only turn the next
 /// [`Rendition`](super::Rendition) drop into a panic during unwinding, which aborts the process.
 fn take<E: CatalogExt>(state: &Mutex<State<E>>) -> MutexGuard<'_, State<E>> {
 	state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -829,8 +829,10 @@ impl<E: CatalogExt> Producer<E> {
 	/// stale catalog, and the next `modify` returns the error here.
 	/// Call [`Guard::commit`] to get the error back immediately instead.
 	///
-	/// The in-memory catalog is already mutated, so a panic while the guard is held still
-	/// publishes: skipping would leave `snapshot` ahead of the wire with no dirty flag to catch up.
+	/// A panic that unwinds through the guard while it is held publishes nothing and puts the
+	/// catalog back as the guard found it, so a torn edit never reaches the wire. A panic in the
+	/// extension's own `Clone` or `Serialize` while the guard publishes on drop is not undone. A
+	/// guard opened while already unwinding, such as in a cleanup `Drop`, publishes as usual.
 	///
 	/// The `sync.clock` is the producer's [`clock`](Self::clock). Writing a different one re-bases
 	/// the clock on it until something fixes the clock ([`Config::with_clock`], taking
@@ -841,6 +843,7 @@ impl<E: CatalogExt> Producer<E> {
 	/// verbatim, so they mean something only under the mapping they were written for.
 	pub fn modify(&mut self, timestamp: impl Into<Option<moq_net::Timestamp>>) -> crate::Result<Guard<'_, E>> {
 		let mut guard = self.edit()?;
+		guard.undo = Undo::Armed;
 		if let Some(timestamp) = timestamp.into() {
 			guard.stamp(timestamp)?;
 		}
@@ -876,6 +879,8 @@ impl<E: CatalogExt> Producer<E> {
 			hold: None,
 			updated: false,
 			stamp: Stamp::Unstamped,
+			undo: Undo::Internal,
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -1412,7 +1417,10 @@ impl<E: CatalogExt> Producer<E> {
 /// end with [`Dropped`](moq_net::Error::Dropped) rather than wait on a stale catalog, and the next
 /// [`Producer::modify`] returns the error. A stamp [refused](Producer::modify) on publishing is
 /// the exception: the edit is undone, so it is logged and the tracks stay open. Call
-/// [`commit`](Self::commit) when the caller can act on the failure itself.
+/// [`commit`](Self::commit) when the caller can act on the failure itself. A panic while the guard
+/// is held publishes nothing and puts the catalog back as the guard found it, so a torn edit never
+/// reaches the wire. That costs one copy of the catalog on the guard's first edit. A guard opened
+/// while the thread is already unwinding publishes as usual.
 pub struct Guard<'a, E: CatalogExt = ()> {
 	state: MutexGuard<'a, State<E>>,
 	/// Holds back the wakes a publish or a failure (dropping the tracks) causes until `state`
@@ -1422,6 +1430,22 @@ pub struct Guard<'a, E: CatalogExt = ()> {
 	hold: Option<kio::Hold>,
 	updated: bool,
 	stamp: Stamp<E>,
+	/// What an unwinding panic restores.
+	undo: Undo<E>,
+	/// Whether the guard opened during an unwind, as a cleanup `Drop` does: that edit is whole and
+	/// publishes as usual. Only a panic that began while the guard was held tears an edit.
+	unwinding: bool,
+}
+
+/// What a guard puts back if a panic unwinds it mid-edit.
+enum Undo<E> {
+	/// A crate-internal edit, which keeps the catalog whole on its own: nothing is copied, and
+	/// the edit goes out with the next publish.
+	Internal,
+	/// A caller's edit that has not begun, so nothing is copied yet.
+	Armed,
+	/// The catalog as it was before the caller's first edit.
+	Saved(Box<Catalog<E>>),
 }
 
 /// When a guard's publish lands, and whether that was checked yet.
@@ -1452,6 +1476,21 @@ impl<E> Stamp<E> {
 }
 
 impl<E: CatalogExt> Guard<'_, E> {
+	/// The catalog to edit, marked for publishing, and copied first for a caller's guard so an
+	/// unwinding panic can put it back.
+	fn catalog_mut(&mut self) -> &mut Catalog<E> {
+		self.save();
+		self.updated = true;
+		&mut self.state.catalog
+	}
+
+	/// Copy the catalog as a caller's guard found it, once, before its first edit.
+	fn save(&mut self) {
+		if let Undo::Armed = self.undo {
+			self.undo = Undo::Saved(Box::new(self.state.catalog.clone()));
+		}
+	}
+
 	/// Update the MSFTS track in the same revision as its Hang passthrough entry.
 	pub(crate) fn mpeg2ts(&mut self, track: Option<moq_msf::Track>) {
 		self.state.msf.mpeg2ts = track;
@@ -1671,6 +1710,8 @@ impl<E: CatalogExt> Guard<'_, E> {
 		self.state.msf.hints.remove(&owner_key::<C>(name));
 
 		if present {
+			// Not saved for an unwind to restore: the name is already free, so an entry put back
+			// would strand it, while a half-removed entry goes out with the next edit.
 			C::remove(&mut self.state.catalog, name);
 			self.updated = true;
 		}
@@ -1687,8 +1728,7 @@ impl<E: CatalogExt> Deref for Guard<'_, E> {
 
 impl<E: CatalogExt> DerefMut for Guard<'_, E> {
 	fn deref_mut(&mut self) -> &mut Self::Target {
-		self.updated = true;
-		&mut self.state.catalog
+		self.catalog_mut()
 	}
 }
 
@@ -1699,6 +1739,7 @@ impl Guard<'_, Extra> {
 	/// `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`, and `timeline`) or an
 	/// MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or `initDataList`).
 	pub fn set_section(&mut self, name: impl Into<String>, value: serde_json::Value) -> crate::Result<()> {
+		self.save();
 		self.state.catalog.ext.set(name, value)?;
 		self.updated = true;
 		Ok(())
@@ -1708,26 +1749,29 @@ impl Guard<'_, Extra> {
 	///
 	/// Returns the section's previous value, or `None` if it was absent.
 	pub fn remove_section(&mut self, name: &str) -> Option<serde_json::Value> {
-		let removed = self.state.catalog.ext.remove(name);
-		if removed.is_some() {
-			self.updated = true;
-		}
-		removed
+		self.state.catalog.ext.get(name)?;
+		self.catalog_mut().ext.remove(name)
 	}
 }
 
 impl<E: CatalogExt> Drop for Guard<'_, E> {
 	fn drop(&mut self) {
 		self.hold.get_or_insert_with(kio::hold);
+		if std::thread::panicking() && !self.unwinding {
+			// The edit may be half done: publish nothing, and put back a caller's edit so the next
+			// publish doesn't carry it either.
+			if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
+				self.state.catalog = *before;
+			}
+			return;
+		}
 		if let Err(err) = self.publish() {
 			if matches!(self.stamp, Stamp::Refused) {
 				// Undone, so the catalog is as it was: the next edit can go out.
 				tracing::error!(%err, "refused a catalog edit on guard drop");
 				return;
 			}
-			if !std::thread::panicking() {
-				tracing::error!(%err, "failed to publish the catalog on guard drop, dropping its tracks");
-			}
+			tracing::error!(%err, "failed to publish the catalog on guard drop, dropping its tracks");
 			self.state.fail(err);
 		}
 	}
@@ -2299,6 +2343,70 @@ mod test {
 			other => panic!("expected a catalog, got {other:?}"),
 		};
 		assert_eq!(got, expected);
+	}
+
+	/// A panic while the guard is held publishes nothing, and puts back what it had edited so the
+	/// next edit doesn't publish the torn half either.
+	#[test]
+	fn a_panicking_edit_is_discarded() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		catalog
+			.mutate(
+				|c| {
+					c.video.renditions.insert("video0".to_string(), h264_config());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		let published = catalog.snapshot();
+		assert_eq!(sent(&catalog), Some(0));
+
+		let at = catalog.next_timestamp();
+		let mut edited = catalog.clone();
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let mut guard = edited.modify(at).unwrap();
+			guard.video.renditions.clear();
+			panic!("half way through an edit");
+		}));
+		assert!(panicked.is_err());
+		assert_eq!(sent(&catalog), Some(0), "the torn edit never published");
+		assert_eq!(catalog.snapshot(), published, "the torn edit was put back");
+
+		catalog.mutate(|_| {}, catalog.next_timestamp()).unwrap();
+		assert_eq!(sent(&catalog), Some(0), "nothing left over to publish");
+	}
+
+	/// A guard a cleanup `Drop` opens while a panic unwinds holds a whole edit, so it publishes.
+	#[test]
+	fn an_edit_opened_while_unwinding_publishes() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		catalog
+			.mutate(
+				|c| {
+					c.video.renditions.insert("video0".to_string(), h264_config());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		assert_eq!(sent(&catalog), Some(0));
+
+		struct Cleanup(Producer);
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let at = self.0.next_timestamp();
+				self.0.mutate(|c| c.video.renditions.clear(), at).unwrap();
+			}
+		}
+		let cleanup = Cleanup(catalog.clone());
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+			let _cleanup = cleanup;
+			panic!("the task failed");
+		}));
+		assert!(panicked.is_err());
+		assert_eq!(sent(&catalog), Some(1), "the cleanup published");
+		assert!(catalog.snapshot().video.renditions.is_empty());
 	}
 
 	#[test]
@@ -3671,7 +3779,7 @@ mod test {
 			Producer::new(&mut broadcast, config),
 			Err(crate::Error::UnmappableTimestamp(_))
 		));
-		broadcast
+		let _ = broadcast
 			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 			.expect("a refused seed leaves the broadcast untouched");
 	}

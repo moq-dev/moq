@@ -13,7 +13,7 @@ use super::assembler::Assembler;
 use super::sent_packets::SentPackets;
 use super::slots::Slots;
 use crate::{
-	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, cid_queue::CidQueue, congestion,
+	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue, congestion,
 	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, path::Id as PathId, range_set::ArrayRangeSet,
 	shared::IssuedCid,
 };
@@ -205,7 +205,7 @@ impl NumberSpace {
 	}
 
 	/// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet, taking
-	/// what it retransmits into `pending`
+	/// what it retransmits into `pending` when its path carries `data`
 	///
 	/// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
 	/// deem a packet lost until we receive an ACK that should have included it, but if a trailing
@@ -222,6 +222,7 @@ impl NumberSpace {
 		pending: &mut Retransmits,
 		request_immediate_ack: bool,
 		has_ack_eliciting_data: bool,
+		data: bool,
 		streams: &mut StreamsState,
 	) {
 		if self.loss_probes == 0 {
@@ -232,6 +233,14 @@ impl NumberSpace {
 			// The probe should be ACKed without delay (should only be used in the Data space and
 			// when the peer supports the acknowledgement frequency extension)
 			self.immediate_ack_pending = true;
+		}
+
+		// A path that carries no data has none to probe with, so it probes with a PING
+		if !data {
+			if !self.immediate_ack_pending {
+				self.ping_pending = true;
+			}
+			return;
 		}
 
 		if !pending.is_empty(streams) {
@@ -287,6 +296,20 @@ impl NumberSpace {
 		// anti-amplification.
 		if !self.immediate_ack_pending {
 			self.ping_pending = true;
+		}
+	}
+
+	/// Queue everything in flight here to go out again, on whichever path carries data next:
+	/// retransmittable frames move to `pending`, and STREAM data is queued again while it stays
+	/// on its packet, so an ACK of either copy credits it
+	pub(super) fn resend_in_flight(&mut self, pending: &mut Retransmits, streams: &mut StreamsState) {
+		for packet in self.sent_packets.values_mut() {
+			*pending |= mem::take(&mut packet.retransmits);
+			if !packet.bandwidth_probe {
+				for frame in packet.stream_frames.iter() {
+					streams.retransmit(frame.clone());
+				}
+			}
 		}
 	}
 
@@ -354,6 +377,7 @@ pub(crate) trait NumberSpaces: Index<SpaceId, Output = NumberSpace> + IndexMut<S
 	fn with_handshake(now: Instant) -> Self;
 	/// `space`, unless the path no longer has it
 	fn get(&self, space: SpaceId) -> Option<&NumberSpace>;
+
 	/// The Initial and Handshake spaces, while the path has them
 	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)>;
 	/// Drop the handshake's spaces, once both are discarded, where the route frees them
@@ -410,6 +434,14 @@ pub(crate) struct Spaces {
 }
 
 impl Spaces {
+	/// Another path's, which runs no handshake
+	pub(super) fn new(now: Instant) -> Self {
+		Self {
+			data: NumberSpace::new(now),
+			handshake: None,
+		}
+	}
+
 	/// Path 0's, taken from a one-path connection's as it moves to the many-path route, with the
 	/// handshake's while their keys are still kept
 	pub(super) fn from_one(spaces: [NumberSpace; 3], handshake: bool) -> Self {
@@ -555,11 +587,13 @@ pub(crate) struct Retransmits {
 }
 
 impl Retransmits {
-	/// Queue the retirement of the peer's `cids` on `path`
-	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>) -> Result<(), TransportError> {
+	/// Queue the retirement of the peer's `cids` on `path`, for a connection that keeps up to
+	/// `paths` paths, each with the peer's connection IDs
+	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>, paths: u64) -> Result<(), TransportError> {
 		// We don't bother counting in-flight frames because those are bounded by congestion control.
 		let num = cids.end.saturating_sub(cids.start);
-		if (self.retire_cids.len() as u64).saturating_add(num) > Self::MAX_PENDING_RETIRED_CIDS {
+		let max = Self::MAX_PENDING_RETIRED_CIDS.saturating_mul(paths);
+		if (self.retire_cids.len() as u64).saturating_add(num) > max {
 			return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
 				"queued too many retired CIDs",
 			));
@@ -567,6 +601,12 @@ impl Retransmits {
 
 		self.retire_cids.extend(cids.map(|seq| (path, seq)));
 		Ok(())
+	}
+
+	/// Drop what is queued only for `path`, which is gone
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		self.new_cids.retain(|cid| cid.path != path);
+		self.retire_cids.retain(|&(p, _)| p != path);
 	}
 
 	pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
@@ -592,10 +632,57 @@ impl Retransmits {
 			&& self.new_tokens.is_empty()
 	}
 
-	/// Ensure `pending_retired` cannot grow without bound
+	/// Ensure `pending_retired` cannot grow without bound, per path the connection may keep: the
+	/// peer may retire the connection IDs of every path ID at once
 	///
 	/// Limit is somewhat arbitrary but very permissive.
 	const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
+}
+
+/// RFC 10069's frames due, each at most once, or those a packet carried
+///
+/// Only the many-path route sends them, so it keeps them apart from [`Retransmits`], which every
+/// route's packets carry.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PathFrames {
+	/// Each path to send PATH_ABANDON for, with its error code
+	pub(super) abandon: Vec<(PathId, VarInt)>,
+	/// Whether a MAX_PATH_ID with the current limit is due
+	pub(super) max_path_id: bool,
+	/// Whether a PATHS_BLOCKED with the peer's current limit is due
+	pub(super) paths_blocked: bool,
+	/// Each path to send PATH_CIDS_BLOCKED for
+	pub(super) cids_blocked: Vec<PathId>,
+}
+
+impl PathFrames {
+	/// Queue `path`'s PATH_ABANDON, once
+	pub(super) fn abandon(&mut self, path: PathId, code: VarInt) {
+		if !self.abandon.iter().any(|&(p, _)| p == path) {
+			self.abandon.push((path, code));
+		}
+	}
+
+	/// Queue `path`'s PATH_CIDS_BLOCKED, once
+	pub(super) fn cids_blocked(&mut self, path: PathId) {
+		if !self.cids_blocked.contains(&path) {
+			self.cids_blocked.push(path);
+		}
+	}
+
+	/// Drop `path`'s PATH_CIDS_BLOCKED, now that it has a connection ID of the peer's
+	pub(super) fn cids_unblocked(&mut self, path: PathId) {
+		self.cids_blocked.retain(|&p| p != path);
+	}
+
+	pub(super) fn is_empty(&self) -> bool {
+		self.abandon.is_empty() && !self.max_path_id && !self.paths_blocked && self.cids_blocked.is_empty()
+	}
+
+	/// Drop what is queued only for `path`, which is gone, but its PATH_ABANDON
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		self.cids_blocked.retain(|&p| p != path);
+	}
 }
 
 /// Queue CRYPTO frames in offset order, so the lowest the peer may be missing goes first
@@ -705,6 +792,11 @@ impl Dedup {
 	/// Construct an empty window positioned at the start.
 	pub(super) fn new() -> Self {
 		Self { window: 0, next: 0 }
+	}
+
+	/// Whether any packet authenticated here yet
+	pub(super) fn any(&self) -> bool {
+		self.next != 0
 	}
 
 	/// Highest packet number authenticated.
@@ -888,6 +980,18 @@ impl PendingAcks {
 		self.reordering_threshold = frame.reordering_threshold.into_inner();
 	}
 
+	/// The ACK-eliciting and reordering thresholds it acknowledges by
+	#[cfg(test)]
+	pub(super) fn thresholds(&self) -> (u64, u64) {
+		(self.ack_eliciting_threshold, self.reordering_threshold)
+	}
+
+	/// Take `other`'s ACK_FREQUENCY thresholds, which the peer set for every path
+	pub(super) fn follow(&mut self, other: &Self) {
+		self.ack_eliciting_threshold = other.ack_eliciting_threshold;
+		self.reordering_threshold = other.reordering_threshold;
+	}
+
 	pub(super) fn set_immediate_ack_required(&mut self) {
 		self.immediate_ack_required = true;
 	}
@@ -904,6 +1008,11 @@ impl PendingAcks {
 	/// Whether any ACK frames can be sent even if doing so requires a dedicated packet
 	pub(super) fn can_send(&self) -> bool {
 		self.immediate_ack_required && !self.ranges.is_empty()
+	}
+
+	/// Whether an ack-eliciting packet arrived since the last ACK frame went out
+	pub(super) fn heard_since_sent(&self) -> bool {
+		self.ack_eliciting_since_last_ack_sent > 0
 	}
 
 	/// Whether any ACK frames can be sent in data-initiated packets
@@ -1011,6 +1120,29 @@ impl PendingAcks {
 		self.non_ack_eliciting_since_last_ack_sent = 0;
 		self.earliest_ack_eliciting_since_last_ack_sent = None;
 		self.largest_acked = self.largest_ack_eliciting_packet;
+	}
+
+	/// Hold `count` packets numbered far enough apart that each gap takes an eight-byte varint, as
+	/// a peer skipping packet numbers leaves them, ACK-eliciting and `due` now or only heard
+	#[cfg(test)]
+	pub(super) fn spread(&mut self, count: u64, due: bool, now: Instant) {
+		for i in 0..count {
+			self.insert_one(i << 31, now);
+		}
+		self.ack_eliciting_since_last_ack_sent = 1;
+		self.immediate_ack_required = due;
+	}
+
+	/// Hold one range, due, whose largest packet number, length, and delay since `received` each
+	/// take an eight-byte varint
+	#[cfg(test)]
+	pub(super) fn widest(&mut self, received: Instant) {
+		let end = (1 << 40) + (1 << 31);
+		self.ranges = ArrayRangeSet::new();
+		self.ranges.insert((1 << 40)..end);
+		self.largest_packet = Some((end - 1, received));
+		self.ack_eliciting_since_last_ack_sent = 1;
+		self.immediate_ack_required = true;
 	}
 
 	/// Insert one packet that needs to be acknowledged

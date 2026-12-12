@@ -95,12 +95,14 @@ pub(crate) struct Setup {
 }
 
 impl Setup {
-	/// Both ends negotiating multipath at a limit of one path, which runs the many-path route on
-	/// path 0: a `*_negotiated` row's setup, judged against the one-path row of its workload.
-	pub(crate) fn negotiated() -> Self {
+	/// Both ends negotiating multipath at a limit of `paths` paths, which runs the many-path route
+	/// on path 0: a `*_negotiated` row's setup at a limit of one path, a `*_negotiated4` row's at
+	/// four, each judged against the one-path row of its workload.
+	pub(crate) fn negotiated(paths: u8) -> Self {
+		let paths = NonZeroU8::new(paths);
 		Self {
-			server_paths: Some(NonZeroU8::MIN),
-			client_paths: Some(NonZeroU8::MIN),
+			server_paths: paths,
+			client_paths: paths,
 			..Self::default()
 		}
 	}

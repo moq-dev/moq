@@ -483,12 +483,16 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    first applied to the base, so rows they add count on both sides; when they
    do not apply or do not build there, those rows show as head only and
    nothing judges them. A `*_negotiated` row counts a connection that
-   negotiated multipath (at a limit of one path, on the many-path route) and is
-   held to no merge-base bound: it is paired with the one-path row of its
-   workload at the head, the row named without `_negotiated`, and may cost
-   at most 8% more than that row (the maintainer's budget, per packet and per
-   handshake at a limit of one path). A negotiated row without that one-path
-   row is refused.
+   negotiated multipath at a limit of one path, and a `*_negotiated4` row at a
+   limit of four, both on the many-path route with one path open, and is held
+   to no merge-base bound: it is paired with the one-path row of its workload
+   at the head, the row named without the suffix, and may cost at most 8% more
+   than that row (the maintainer's budget, per packet at either limit and per
+   handshake at a limit of one path), or 35% for the handshake at a limit of
+   four, which issues a connection ID and its stateless reset token for each
+   path ID either end may open (set on
+   [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717)). A
+   negotiated row without that one-path row is refused.
    `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
    server (or client) a path limit, so a count shows multipath advertised by
    one end costing a connection that stays on the one-path route nothing;
@@ -674,7 +678,7 @@ metrics retain absolute deltas when their percentage ratio is undefined.
 
 Each wrapper carries a runner of the binding benchmark, which measures what the
 binding adds over Rust: `just go bench`, `just py bench`, `just kt bench`,
-`just cpp bench`, `just dart bench`, and `just swift bench` (macOS), beside the
+`just cpp bench`, and `just swift bench` (macOS), beside the
 Rust baselines in `rs/moq-ffi/src/bench.rs`. Every runner runs the same
 in-process rounds with no network: each publisher writes one group from the
 driving thread while every subscriber reads it on its own task, and a round
@@ -1153,6 +1157,13 @@ comparison's base as a second observation of that commit (`just gh
 benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of
 its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full Nightly
 writes about 0.87 MiB, so the step fails rather than upload more.
+
+## JS edit loop
+
+`quest gate python3 bench/js-loop.py` times `sh/js/workspace.py check` and `test`
+(wall and child CPU) after a one-line `@moq/net` edit that keeps its declarations,
+one that changes them, and one from a clean build, restoring the file after each
+sample. `--actions`, `--scenarios` and `--samples` narrow a run.
 
 ## Local check capacity
 

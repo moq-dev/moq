@@ -40,6 +40,7 @@ serve = ["async", "dep:axum", "dep:tokio", "dep:tracing", "tokio/net"]
 [dependencies]
 axum = { workspace = true, optional = true }
 base64 = { workspace = true }
+hashbrown = { workspace = true, features = ["default-hasher"] }
 jsonwebtoken = { workspace = true }
 kio = { workspace = true, features = ["serde"] }
 moq-crypto = { workspace = true, optional = true }

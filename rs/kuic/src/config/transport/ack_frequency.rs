@@ -2,12 +2,11 @@
 
 use crate::{Duration, VarInt};
 
-/// Fixed parameters for controlling the peer's acknowledgement frequency, overriding the adaptive
-/// requests a connection makes without them
+/// Test override for the adaptive sender's acknowledgement policy
 ///
-/// The parameters provided in this config will be sent to the peer at the beginning of the
-/// connection, so it can take them into account when sending acknowledgements (see each parameter's
-/// description for details on how it influences acknowledgement frequency).
+/// With 1-RTT keys and peer support, this pins the ack-eliciting threshold even during Startup.
+/// The effective delay and reordering threshold still follow the path. A reordering change or
+/// a delay change of more than 25% triggers another request.
 ///
 /// The implementation follows
 /// [draft-ietf-quic-ack-frequency-14](https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-14.html),
@@ -50,9 +49,8 @@ pub struct Config {
 	/// to send an ACK, without waiting for `ack_eliciting_threshold` to be exceeded or for
 	/// `max_ack_delay` to be elapsed.
 	///
-	/// A value of 0 indicates out-of-order packets do not elicit an immediate ACK. A value of 1
-	/// immediately acknowledges any packets that are received out of order (this is also the
-	/// behavior when the extension is disabled).
+	/// A value of 0 indicates out-of-order packets do not elicit an immediate ACK. A nonzero value
+	/// sets a lower bound on the threshold requested of the peer.
 	///
 	/// It is recommended to set this value to the initial loss detection packet threshold of 3,
 	/// so the ACK a gap elicits lets us declare the missing packet lost; a smaller value elicits it

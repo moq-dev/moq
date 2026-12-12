@@ -15,6 +15,14 @@ pub(super) struct Request {
 	pub(super) reordering_threshold: u64,
 }
 
+impl Request {
+	/// Keep the controller's offload budget in step with the peer's ACK policy.
+	pub(super) fn apply(self, path: &mut PathData) {
+		path.congestion
+			.on_ack_frequency_update(self.ack_eliciting_threshold, self.max_ack_delay);
+	}
+}
+
 /// State associated to ACK frequency
 pub(super) struct AckFrequencyState {
 	//
@@ -53,6 +61,13 @@ impl AckFrequencyState {
 
 			last_ack_frequency_frame: None,
 			max_ack_delay: default_max_ack_delay,
+		}
+	}
+
+	/// A new controller inherits the last request even when hysteresis suppresses an update.
+	pub(super) fn sync_controller(&self, path: &mut PathData) {
+		if let Some(request) = self.requested {
+			request.apply(path);
 		}
 	}
 
@@ -131,6 +146,11 @@ impl AckFrequencyState {
 				},
 			});
 		}
+		// Keep dense feedback during initial discovery. Once the peer has a request,
+		// even a fresh controller after migration adapts the policy it inherited.
+		if self.requested.is_none() && path.congestion.in_startup() {
+			return None;
+		}
 		let ack_eliciting_threshold = match path.congestion.window() / (4 * u64::from(path.mtud.current_mtu())) {
 			packets @ 2.. => packets.min(MAX_THRESHOLD),
 			_ => self.requested.map(|_| 2)?,
@@ -149,10 +169,16 @@ impl AckFrequencyState {
 	/// [`MAX_DELAY_ERROR`]. Any change of the Reordering Threshold is sent.
 	pub(super) fn should_send_ack_frequency(
 		&self,
+		pending: bool,
 		path: &PathData,
 		config: Option<&ack_frequency::Config>,
 		peer_params: &TransportParameters,
 	) -> bool {
+		// A lost frame already queued its retransmission. Before the first send,
+		// a change of data path can put a queued request back behind the Startup gate.
+		if pending && self.requested.is_some() {
+			return true;
+		}
 		let Some(desired) = self.request(path, config, peer_params) else {
 			return false;
 		};
@@ -212,6 +238,14 @@ impl AckFrequencyState {
 		self.lost = Some(self.lost.map_or((sequence, delay), |(lost, longest)| {
 			(lost.max(sequence), longest.max(delay))
 		}));
+	}
+
+	/// Forget the frames in flight on `path`, which is gone, as if they were lost: the peer may
+	/// have received them
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		while let Some(&(_, pn, ..)) = self.in_flight.iter().find(|&&(p, ..)| p == path) {
+			self.on_lost(path, pn);
+		}
 	}
 
 	/// Notifies the [`AckFrequencyState`] that an ACK_FREQUENCY frame was received

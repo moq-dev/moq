@@ -265,14 +265,14 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 }
 
 /// List a track's directory after `cursor`, refusing anything the layout does not name, and
-/// read its `end` when `end` is set. `.info` sorts before every object key and `end` after,
-/// so listing after `.info` lists everything else. Object stores promise no listing order, so
-/// it is sorted here.
+/// read its `end` when `end` is set. `.info` sorts before every object key and `end` sorts after,
+/// so listing after `.info` lists everything else. Object stores promise no listing order, so it
+/// is sorted here.
 pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, end: bool) -> Result<Listed> {
 	let metas: Vec<_> = store.list_with_offset(Some(dir), cursor).try_collect().await?;
-	let (objects, found) = parse(dir, metas)?;
+	let (objects, end_path) = parse(dir, metas)?;
 	let mut listed = Listed { objects, end: None };
-	if end && let Some(path) = found {
+	if end && let Some(path) = end_path {
 		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
 		// one stopped without finishing.
 		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
@@ -284,7 +284,7 @@ pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, e
 /// refusing anything the layout does not name.
 fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Option<Path>)> {
 	let mut objects = Vec::new();
-	let mut found = None;
+	let mut end = None;
 	for meta in metas {
 		// A listing is recursive; anything deeper than the track's own entries is foreign.
 		if meta.location.prefix_match(dir).is_none_or(|parts| parts.count() != 1) {
@@ -296,16 +296,34 @@ fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Option<Pat
 			.ok_or_else(|| Error::Path(meta.location.to_string()))?;
 		match Name::parse(filename)? {
 			Name::Info => {}
-			Name::End => found = Some(meta.location),
+			Name::End => end = Some(meta.location),
 			Name::Object(start) => objects.push(((start.group, start.frame), meta.location)),
 		}
 	}
 	objects.sort();
-	Ok((objects, found))
+	Ok((objects, end))
 }
 
-/// A track's `.info`.
-pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path) -> Result<Info> {
+/// A track's `.info`, or `None` when it expired, as under a store lifecycle rule. `expired` says
+/// an earlier call confirmed that already, so a failed GET alone keeps it so.
+///
+/// A store scoped to a prefix may refuse a GET of a missing key rather than report it missing,
+/// so only a listing of the directory that ends without `.info` confirms it gone, as in
+/// [`pruned`]; one that holds it lets the GET's error stand.
+pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path, expired: bool) -> Result<Option<Info>> {
 	let path = crate::path::push(dir, layout::TRACK_INFO)?;
-	Info::decode(&store.get(&path).await?.bytes().await?)
+	let got = match store.get(&path).await {
+		Ok(got) => got,
+		Err(_) if expired => return Ok(None),
+		Err(err) => {
+			let mut listing = store.list(Some(dir));
+			while let Some(meta) = listing.try_next().await? {
+				if meta.location == path {
+					return Err(err.into());
+				}
+			}
+			return Ok(None);
+		}
+	};
+	Ok(Some(Info::decode(&got.bytes().await?)?))
 }

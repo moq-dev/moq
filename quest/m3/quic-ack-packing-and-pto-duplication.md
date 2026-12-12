@@ -12,7 +12,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the `kuic` audit + packet-count
 - ✅ Default `max_ack_delay = 50 ms` (configurable), reserve tail room to piggyback ACKs at `max_ack_delay / 2`, pair with PTO `STREAM` duplication so +25 ms `max_ack_delay` doesn't cost an extra full RTT on tail loss, and expose `ack_eliciting_threshold` keeping its default at `1` (rejected: keeping 25 ms default; raising default `ack_eliciting_threshold` to 10/cwnd-scaled now).
 - Additive config field on `#[non_exhaustive] pub struct transport::Config` + internal packet-packing and PTO improvements. Moved from `m1` to `m3` on 2026-11-28, since it need not block `0.22.0`.
 
-Amended 2026-12-08 (maintainer, `/quest-plan`): ✅ drop the public `ack_eliciting_threshold` knob and sender-side `ack_frequency.rs` clamp change from this quest; sender-driven adaptive `ACK_FREQUENCY` (cwnd-scaled, internal and on by default) is covered by [moq-dev/moq#11325](https://github.com/moq-dev/moq/pull/11325) (superseding the 2026-11-26 deferral of cwnd-scaled thresholds and public threshold knob; rejected: keeping the public threshold knob here). This quest owns local receiver `max_ack_delay` (default 50 ms), tail-room ACK piggybacking, exact `SendBuffer::fit` varint sizing, and `self.arrival` ACK delay.
+Amended 2026-12-08 (maintainer, `/quest-plan`): ✅ drop the public `ack_eliciting_threshold` knob and sender-side `ack_frequency.rs` clamp change from this quest; sender-driven adaptive `ACK_FREQUENCY` (cwnd-scaled after Startup, internal and on by default) now lives in `/quest/0.22.x/quic-adaptive-ack-frequency.md` (superseding the 2026-11-26 deferral of cwnd-scaled thresholds and public threshold knob; rejected: keeping the public threshold knob here). This quest owns local receiver `max_ack_delay` (default 50 ms), tail-room ACK piggybacking, exact `SendBuffer::fit` varint sizing, and `self.arrival` ACK delay.
 
 Guidance:
 
@@ -26,6 +26,6 @@ Public API: additive (new field(s) on `#[non_exhaustive] transport::Config`). Wi
 
 ## Related
 
-- [Adaptive ACK frequency](https://github.com/moq-dev/moq/pull/11325) - requests fewer ACKs from a supporting peer, including on application-limited paths
+- [Adaptive ACK frequency for application-limited flows](/quest/0.22.x/quic-ack-frequency-app-limited.md) - extends the sender policy in [moq-dev/moq#11325](https://github.com/moq-dev/moq/pull/11325) to flows that stay in Startup
 - [Per-stream deadlines and proactive TLP](/quest/m4/quic-deadline.md) - proactive TLP ahead of PTO for deadline-bearing streams
 - [Packet, ACK, and syscall count tracking](/quest/m4/quic-packet-count-metrics.md) - guards packet and ACK ratios across sim and `moq-bench`

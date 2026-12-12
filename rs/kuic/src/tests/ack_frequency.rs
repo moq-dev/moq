@@ -359,26 +359,45 @@ fn fast_video() -> Workload {
 	}
 }
 
-/// At both rates require half as many ACKs, no extra deadline misses and p99 within
+/// At 3 Mbit/s require half as many ACKs, no extra deadline misses and p99 within
 /// one maximum ACK delay (25 ms).
 #[test]
 fn video_halves_acks() {
-	for (label, workload) in [("video", video(4)), ("video 50 Mbit/s", fast_video())] {
+	let trial = &compare("video", video(4), 1..=1)[0];
+	let (a, b) = (&trial.adaptive, &trial.baseline);
+	assert!(
+		a.received * 2 <= b.received,
+		"{} ACK packets, {} before",
+		a.received,
+		b.received
+	);
+	assert!(a.late <= b.late, "{} late frames, {} before", a.late, b.late);
+	assert!(
+		a.percentile(0.99) <= b.percentile(0.99) + Duration::from_millis(25),
+		"p99 {:?}, {:?} before",
+		a.percentile(0.99),
+		b.percentile(0.99)
+	);
+}
+
+/// An application-limited viewer and a long-RTT cold start both stay in Startup.
+/// Preserve feedback while the first keyframe spans several flights.
+#[test]
+fn startup_keeps_dense_feedback() {
+	let long = Workload {
+		latency: Duration::from_millis(100),
+		buffer: Some(300_000),
+		..video(4)
+	};
+	for (label, workload) in [("video 50 Mbit/s", fast_video()), ("video rtt 200ms", long)] {
 		let trial = &compare(label, workload, 1..=1)[0];
 		let (a, b) = (&trial.adaptive, &trial.baseline);
-		assert!(
-			a.received * 2 <= b.received,
-			"{} ACK packets, {} before",
-			a.received,
-			b.received
-		);
-		assert!(a.late <= b.late, "{} late frames, {} before", a.late, b.late);
-		assert!(
-			a.percentile(0.99) <= b.percentile(0.99) + Duration::from_millis(25),
-			"p99 {:?}, {:?} before",
-			a.percentile(0.99),
-			b.percentile(0.99)
-		);
+		assert_eq!(a.ack_frequency, 0);
+		assert_eq!(a.received, b.received);
+		// The control also omits IMMEDIATE_ACK on MTU probes, so compare the
+		// cold-start tail and missed deadlines, not individual packet timings.
+		assert_eq!(a.percentile(0.99), b.percentile(0.99));
+		assert_eq!(a.late, b.late);
 	}
 }
 
@@ -395,7 +414,10 @@ fn sparse_audio_never_doubles_acks() {
 		};
 		for trial in compare("audio", workload, 1..=1) {
 			let (a, b) = (&trial.adaptive, &trial.baseline);
-			assert!(a.ack_frequency > 0, "no ACK_FREQUENCY was sent");
+			match congestion {
+				Congestion::Bbr => assert_eq!(a.ack_frequency, 0),
+				Congestion::Unlimited => assert!(a.ack_frequency > 0, "no ACK_FREQUENCY was sent"),
+			}
 			assert!(a.acks <= b.acks, "{} ACKs, {} before", a.acks, b.acks);
 			assert_eq!(a.delays, b.delays);
 			assert_eq!(a.late, 0);
