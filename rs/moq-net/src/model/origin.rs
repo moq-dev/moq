@@ -2315,6 +2315,13 @@ impl Exact {
 		(!paths.is_empty()).then(|| Self(Some(paths.into())))
 	}
 
+	/// The limit to `paths`, already sorted and without repeats, as a filtered limit is. `None`
+	/// when there are none.
+	fn sorted(paths: Vec<Path>) -> Option<Self> {
+		debug_assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "exact paths unsorted");
+		(!paths.is_empty()).then(|| Self(Some(paths.into())))
+	}
+
 	/// Whether no exact path limits anything.
 	fn is_whole(&self) -> bool {
 		self.0.is_none()
@@ -2354,12 +2361,15 @@ impl Exact {
 		let Some(kept) = paths.or(self.0.as_deref()) else {
 			return Some(Self(None));
 		};
-		Self::of(
-			(kept.iter())
-				.filter(|path| allowed.matches(path.as_str()) && self.admits(path))
-				.cloned()
-				.collect(),
-		)
+		let kept = (kept.iter())
+			.filter(|path| allowed.matches(path.as_str()) && self.admits(path))
+			.cloned()
+			.collect();
+		// Filtering the limit's own sorted paths keeps them sorted; new paths are sorted here.
+		match paths {
+			Some(_) => Self::of(kept),
+			None => Self::sorted(kept),
+		}
 	}
 
 	/// The exact paths as prefixes: what `allowed` narrows to, so it names no prefix the
@@ -2380,7 +2390,8 @@ impl Exact {
 			return Some(Self(None));
 		};
 		// A path above the mount point is not the mount's; one at or beneath it resolves there.
-		Self::of(exact.iter().filter_map(|path| mount.resolve(path)).collect())
+		// All share the mount point, so swapping it for the target keeps them sorted.
+		Self::sorted(exact.iter().filter_map(|path| mount.resolve(path)).collect())
 	}
 }
 
