@@ -142,6 +142,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	})
@@ -603,6 +604,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			declared: None,
 			end: None,
 			wanted: None,
+			fed_dirty: true,
 			unanswered: None,
 			_working: crate::session::Work::default().start(),
 		});
@@ -1067,6 +1069,7 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1132,6 +1135,7 @@ async fn a_probe_answered_before_a_restate_is_asked_afresh() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1201,6 +1205,7 @@ async fn a_join_range_retuned_wider_before_its_answer_is_probed() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1270,6 +1275,7 @@ async fn the_owed_floor_follows_the_demand() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1391,6 +1397,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1462,6 +1469,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -3370,6 +3378,7 @@ async fn serving_at(
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	});
@@ -5800,6 +5809,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	});
@@ -7884,6 +7894,43 @@ async fn refresh_joins_coalesce_upstream() {
 	let _urgent = track.subscribe(Subscription::default().prioritized(9)).await.unwrap();
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
 	assert_eq!(wanted(&h), [1, 2, 2], "every update restates the wanted group");
+}
+
+/// A refresh asked before the upstream edge is known stays unsent: no SUBSCRIBE_UPDATE can
+/// carry it yet, so its caller is not told it went out.
+#[kio::test]
+async fn a_refresh_before_the_upstream_edge_stays_unsent() {
+	let h = Harness::new(Version::Lite07);
+	let request = h._broadcast.reserve_track("refresh").unwrap();
+	let mut serving = ServeLoop::new(
+		&h.serve,
+		request,
+		track::Info::default().with_refresh(crate::track::Refresh::default().with_interval(Duration::ZERO)),
+	);
+	let track = h._broadcast.consume().track("refresh").unwrap();
+	let reader = track.subscribe(None).await.unwrap();
+	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
+	assert!(matches!(serving.sub, Sub::Active(_)), "the reader opens the upstream");
+	let established = h.wire().len();
+
+	// A group lands before SUBSCRIBE_START, so a refresh is admitted with no largest known.
+	serving.serving.set_idle();
+	let mut group = serving.serving.create_empty(group::Info { start: 0 }).unwrap();
+	group
+		.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"key"[..]))
+		.unwrap();
+	group.finish().unwrap();
+	let mut refreshing = reader.refresh();
+	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
+	assert_eq!(
+		h.wire().len(),
+		established,
+		"no SUBSCRIBE_UPDATE without a largest group"
+	);
+	assert!(
+		refreshing.poll(&kio::Waiter::noop()).is_pending(),
+		"the refresh resolves only once sent"
+	);
 }
 
 /// The copy records the narrowest live join's max age its SUBSCRIBE and each update asked,

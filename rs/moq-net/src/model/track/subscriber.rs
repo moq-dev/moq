@@ -699,16 +699,44 @@ impl Subscriber {
 	pub(in super::super) fn take(&mut self, reserved: Reserved) -> Result<group::Consumer> {
 		let meter = self.stats.meter();
 		let ordered = reserved.ordered();
+		let mut handed = false;
 		let res = match (&mut self.inner, reserved) {
 			(Inner::Plain(cursor), Reserved::Plain(peeked)) => Ok(cursor.take(peeked)),
+			(Inner::Resume(resume, logical), Reserved::Resume(candidate)) if !ordered => {
+				handed = true;
+				resume.take_unordered(*candidate, &mut logical.record.delivered)
+			}
 			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.take(*candidate),
 			_ => unreachable!("a reservation is taken from the subscriber that made it"),
 		};
-		if let Ok(group) = &res {
+		if !handed && let Ok(group) = &res {
 			self.hand_out(group.start, ordered);
 		}
 		self.count_stale(&meter);
 		res.map(|group| group.with_meter(meter))
+	}
+
+	/// [`Self::take`] for a single-copy resume reader, folding both this subscriber's and the
+	/// logical reader's `Delivered` in one pass when backed by a plain cursor.
+	pub(in super::super) fn take_with_logical(
+		&mut self,
+		reserved: Reserved,
+		logical_delivered: &mut Delivered,
+		logical_terms: FoldTerms<'_>,
+	) -> Result<(group::Consumer, bool)> {
+		let meter = self.stats.meter();
+		match (&mut self.inner, reserved) {
+			(Inner::Plain(cursor), Reserved::Plain(peeked)) => {
+				let group = cursor.take(peeked);
+				cursor.hand_out_with_logical(group.start, logical_delivered, logical_terms);
+				self.count_stale(&meter);
+				Ok((group.with_meter(meter), true))
+			}
+			(inner, reserved) => {
+				let _ = inner;
+				self.take(reserved).map(|group| (group, false))
+			}
+		}
 	}
 
 	/// How many groups this read's track cached so far, fetched ones included; see
@@ -828,7 +856,12 @@ impl Subscriber {
 	/// landing there would be written off. The terms are the reader's whose `delivered` this is,
 	/// which a front's copy, its ranges raised to a resume point, cannot judge by its own. No gap
 	/// at or above `keep` is forgotten.
-	pub(in super::super) fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms, keep: Option<u64>) {
+	pub(in super::super) fn forget_past_budget(
+		&self,
+		delivered: &mut Delivered,
+		terms: FoldTerms<'_>,
+		keep: Option<u64>,
+	) {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.forget_past_budget(delivered, terms, keep),
 			Inner::Resume(resume, _) => resume.forget_past(delivered, terms, keep),
@@ -862,17 +895,20 @@ impl Subscriber {
 	/// Bill what this reader settled, retire the gaps its ranges left behind, and pay what it
 	/// can of the debt its track left its readers.
 	pub(in super::super) fn settle_record(&mut self, handed: Option<u64>) {
-		let from = self.floor().unwrap_or(0);
 		let held = self.held;
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				let window = &cursor.filter.window;
+				let from = window.start().map_or(0, |start| start.max(cursor.min_key));
 				let state = &cursor.state;
 				let reader = Standing {
 					from,
 					handed,
 					held,
-					ranges: window.is_settled().then(|| window.groups().cloned()).flatten(),
+					ranges: window
+						.is_settled()
+						.then(|| window.groups().map(std::borrow::Cow::Borrowed))
+						.flatten(),
 				};
 				let skips: Option<&dyn SkipLookup> = cursor.drops.is_none().then_some(state);
 				match cursor.misses.as_deref_mut() {
@@ -885,17 +921,8 @@ impl Subscriber {
 				}
 			}
 			Inner::Resume(resume, logical) => {
-				let reader = Standing {
-					from,
-					handed,
-					held,
-					ranges: resume.ranges(),
-				};
 				let state = &logical.state;
-				let skips: Option<&dyn SkipLookup> = Some(&**resume);
-				logical
-					.record
-					.settle_with(|| state.read().cache.clone(), &mut (), reader, skips)
+				resume.settle_record(handed, held, &mut logical.record, || state.read().cache.clone());
 			}
 		}
 	}
@@ -2623,6 +2650,7 @@ pub struct Request {
 
 	// The previous subscription that was combined, used to detect changes.
 	pub(super) prev_subscription: Option<Subscription>,
+	pub(super) seen_demand: Option<(u64, Option<Duration>)>,
 
 	// Shared with the accepted [`Producer`] and every [`Requests`]: its `Drop` is the
 	// teardown, and it stays inert until a producer is minted.
@@ -2702,6 +2730,7 @@ impl Request {
 			broadcast,
 			state,
 			prev_subscription: None,
+			seen_demand: None,
 			alive,
 			_dynamic: dynamic,
 			stats: stats::Scope::default(),
@@ -2902,6 +2931,7 @@ impl Request {
 				broadcast: self.broadcast,
 				state: self.state,
 				prev_subscription: None,
+				seen_demand: None,
 				alive: self.alive,
 			}),
 			_dynamic: self._dynamic,
@@ -2957,7 +2987,7 @@ impl Request {
 		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
 		drop(state);
 
-		poll_combined_changed(&subs, bound, &mut self.prev_subscription, waiter)
+		poll_combined_changed(&subs, bound, &mut self.prev_subscription, &mut self.seen_demand, waiter)
 	}
 
 	pub(in super::super) fn weak(&self) -> TrackWeak {

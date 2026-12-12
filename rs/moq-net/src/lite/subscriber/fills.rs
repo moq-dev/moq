@@ -159,6 +159,19 @@ impl RangeFills {
 		self.held.is_empty() && self.ask.is_empty() && self.recoveries.is_empty()
 	}
 
+	/// Whether [`Self::poll`] would do no work at all.
+	pub fn is_idle(&self) -> bool {
+		self.held.is_empty()
+			&& self.recover.is_empty()
+			&& self.recoveries.is_empty()
+			&& self.ask.is_empty()
+			&& self.refused.is_empty()
+			&& self.recovering.is_empty()
+			&& self.recovered.is_empty()
+			&& self.reading.is_empty()
+			&& self.draining.is_empty()
+	}
+
 	pub fn push(&mut self, fill: track::FillGroups) {
 		self.held.push(fill);
 	}
@@ -166,6 +179,9 @@ impl RangeFills {
 	/// The subscription will not deliver `groups`: a fill owing one is answered with `refusal`,
 	/// or recovered once when the refusal says another request may still get it.
 	pub fn refuse(&mut self, groups: Range<u64>, refusal: Refusal) {
+		if self.ask.groups.is_empty() {
+			return;
+		}
 		// Only what a fill asked for: a fill asks for nothing the subscription dropped
 		// before it.
 		let asked: Vec<_> = self
@@ -311,6 +327,14 @@ impl RangeFills {
 		read: bool,
 		waiter: &kio::Waiter,
 	) -> Result<bool, Error> {
+		if self.held.is_empty() && self.recover.is_empty() && self.recoveries.is_empty() && self.ask.is_empty() {
+			self.refused.clear();
+			self.recovering.clear();
+			self.recovered.clear();
+			self.reading.clear();
+			self.draining.clear();
+			return Ok(false);
+		}
 		// What the copy records skipped is never produced, such as the starts inside a whole
 		// group's span, which its GROUP_END names rather than a SUBSCRIBE_SKIP: a fill owing one
 		// is answered as a SUBSCRIBE_SKIP answers it, rather than asked or recovered again.
