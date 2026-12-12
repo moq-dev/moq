@@ -2080,3 +2080,45 @@ async fn a_late_skip_record_supersedes_the_drops_it_covers() {
 		fetch_verdicts(broadcast, "t", &expected).await;
 	}
 }
+
+/// A group whose head is gone, continued by a later object, drops only itself: the groups that
+/// object holds whole stay readable.
+#[tokio::test(start_paused = true)]
+async fn a_continued_group_without_its_head_drops_only_itself() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object("t", 0, groups(&[5])).await;
+	archive
+		.object("t", 3, vec![frames(false, 7, 3..4), frames(false, 8, 0..1)])
+		.await;
+	archive.object("t", 0, groups(&[9])).await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&broadcast, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(5));
+	assert_eq!(next(&mut reader).await, Some((8, expected(false, 8, 0..1))));
+}
+
+/// Pruning a single object, as the first read to find it gone does, still drops the runs of the
+/// skip-only records retention deleted with it.
+#[tokio::test(start_paused = true)]
+async fn a_single_pruned_object_drops_its_pruned_skip_records() {
+	use Verdict::NotFound;
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.skip_record("t", 1, std::iter::once(6..7).collect()).await;
+	archive.object_v3("t", groups(&[3, 8]), vec![]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	archive.prune("t", 0).await;
+	let dir = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let path = crate::path::push(&dir, &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&path).await.unwrap();
+	not_found(fetch(&broadcast, "t", 0).await);
+	sleep(REFRESH * 2).await;
+	assert!(indexes["t"].lock().unwrap().skips.within(0..3).next().is_none());
+	fetch_verdicts(&broadcast, "t", &[(1, NotFound)]).await;
+}

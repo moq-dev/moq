@@ -123,15 +123,21 @@ impl Index {
 			Some(*start) > through || found.binary_search_by_key(start, |(start, _)| *start).is_ok()
 		});
 		if self.objects.len() < before {
-			// Retention prunes skip-only records along with the objects they sit among.
-			self.skips_due = true;
-			// A hole below the oldest object retained lost the bound that made it version 3.
-			let oldest = self.objects.first_key_value().map_or(0, |(start, _)| start.0);
-			self.lost.remove(0..oldest);
+			self.dropped();
 		}
 		self.add(found);
 		self.listed = self.objects.len();
 		self.added = 0;
+	}
+
+	/// Note that objects were dropped as pruned.
+	fn dropped(&mut self) {
+		// Retention prunes skip-only records along with the objects they sit among.
+		self.skips_due = true;
+		// The keys below the oldest object retained are expired history, so a record retention
+		// kept that covers them only that late is passed over, which keeps the set bounded.
+		let oldest = self.objects.first_key_value().map_or(0, |(start, _)| start.0);
+		self.lost.remove(0..oldest);
 	}
 
 	/// The newest object, which holds the newest stored sequence.
@@ -363,6 +369,7 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 	};
 	let mut index = index.lock().unwrap();
 	index.objects.remove(&failed);
+	index.dropped();
 	match listed {
 		Ok(objects) => index.reconcile(through, &objects),
 		// It is gone either way; the next read that finds another gone lists again.

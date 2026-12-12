@@ -762,14 +762,19 @@ async fn serve_stored<S: ObjectStore>(
 	let Some(position) = first.entries.iter().position(|entry| entry.sequence >= sequence) else {
 		// A gap after the object's last entry.
 		let last = first.entries.last().map_or(0, |entry| entry.sequence + 1);
-		match after {
-			Some(after) => hole_below(shared, index, fill, key, last, Some(first), after).await,
+		match (holding.get(1), after) {
+			// The objects after it continue the group, whose head is gone, and bound the gap.
+			(Some((continued, _)), _) => {
+				fill.drop_groups(sequence..sequence + 1);
+				hole_below(shared, index, fill, key, last, Some(first), *continued).await;
+			}
+			(None, Some(after)) => hole_below(shared, index, fill, key, last, Some(first), after).await,
 			// The tail, which the newest object alone bounds, as the live feed's end answers it.
-			None if ended => {
+			(None, None) if ended => {
 				let hole = Hole::new(last..sequence + 1, Some(first), None, &mut index.lock().unwrap());
 				fill.hole(hole);
 			}
-			None => return false,
+			(None, None) => return false,
 		}
 		return true;
 	};
