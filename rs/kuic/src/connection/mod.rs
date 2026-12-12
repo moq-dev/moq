@@ -2997,6 +2997,7 @@ impl<R: Route> Conn<R> {
 	///
 	/// Each path's timer runs from its own last hearing, so re-arming a quiet one for a packet on
 	/// another would put its deadline back in the past and fire it again for each such packet.
+	#[inline]
 	fn arm_keep_alive(&mut self, heard: Option<R::Path>) {
 		let Some(interval) = self.probe_interval() else {
 			self.paths.for_each_mut(|p| p.timers.stop(PathTimer::KeepAlive));
