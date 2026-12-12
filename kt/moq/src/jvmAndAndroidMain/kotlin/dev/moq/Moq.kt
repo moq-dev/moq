@@ -61,6 +61,12 @@ internal constructor(
         session.consume().request(path, identity)
 
     /**
+     * Consume a named broadcast directly over this session without waiting for prior announcements
+     * or discovery.
+     */
+    fun consumeBroadcast(path: String): BroadcastConsumer = session.consumeBroadcast(path)
+
+    /**
      * The session's bandwidth allocator.
      *
      * Every call returns a handle to the same registry. [Allocator.reserve] a share for an

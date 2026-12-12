@@ -1120,8 +1120,8 @@ test("a fetch abandoned while its token waits never reaches the wire", async () 
 	}
 });
 
-// The peer refuses a listing its token has not yet authorized, so the request waits for it.
-test("a listing waits for its token before reaching the wire", async () => {
+// The peer would refuse metadata requests before it authorizes the path.
+test("a listing and direct track info wait for their token before reaching the wire", async () => {
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room/x"));
 	const broadcast = broadcastRoute.broadcast;
@@ -1138,10 +1138,20 @@ test("a listing waits for its token before reaching the wire", async () => {
 		if (!unanswered) throw new Error("missing token");
 		const opened = transport.sendStreams.bidi.length;
 		const tracks = wireOf(client).consume(Path.from("room/x")).tracks();
+		const direct = client.consumeBroadcast("room/x");
+		const video = direct.track("video");
+		const abort = new AbortController();
+		const abandoned = video.info({ signal: abort.signal });
+		await yieldNow();
+		abort.abort(new Error("left"));
+		await expect(abandoned).rejects.toBe(abort.signal.reason);
+		const info = video.info();
 		for (let i = 0; i < 10; i++) await yieldNow();
 		expect(transport.sendStreams.bidi.length).toBe(opened);
 		const issued = unanswered.accept(grant([], ["room"]));
 		await adding;
+		expect(await info).toBeDefined();
+		direct.close();
 		expect(await tracks.next()).toMatchObject({ kind: "added", name: "video" });
 		expect(await tracks.next()).toEqual({ kind: "synced" });
 		tracks.close();

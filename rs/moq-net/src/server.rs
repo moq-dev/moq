@@ -285,6 +285,7 @@ impl Server {
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
+				direct: start.direct,
 			},
 		))
 	}
@@ -848,6 +849,7 @@ impl PausedIetf {
 			peer_implementation: peer_implementation.clone(),
 		})?;
 		tracing::debug!(?version, "connected");
+		let direct = protocol.direct();
 		Ok(Session::new(
 			runtime,
 			session,
@@ -866,6 +868,7 @@ impl PausedIetf {
 				viewers: Default::default(),
 				peer_implementation,
 				datagrams_unrouted: None,
+				direct,
 			},
 		))
 	}

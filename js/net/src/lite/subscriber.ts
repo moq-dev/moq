@@ -1082,6 +1082,37 @@ export class Subscriber {
 		return this.#consumes.get(path, identity) ?? this.#createConsume(path, identity);
 	}
 
+	/** Consume a named broadcast directly over this session without coupling to announcement state. */
+	consumeDirect(path: Path.Valid): broadcast.Consumer {
+		const consumed = {
+			identity: undefined,
+			id: this.#consumeNext++,
+			valid: undefined,
+			answering: undefined,
+		};
+		const consumer = new ConsumeBroadcast(this, path, consumed);
+		// Registered before anyone can list the broadcast, so no reader syncs without the peer.
+		void this.#runListing(path, consumed, wireOf(consumer).lister());
+
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requested();
+				if (!request) break;
+				void this.#runSubscribe(path, consumed, request, consumer);
+			}
+		})();
+
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requestedDatagrams();
+				if (!request) return;
+				void this.#runDatagramRequest(path, consumed, consumer, request);
+			}
+		})();
+
+		return consumer;
+	}
+
 	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
 		const consumed = {
 			identity: identity.route.identity,
@@ -2156,6 +2187,9 @@ export class Subscriber {
 		if (!hasTrackStream(this.version)) {
 			throw new Error("track info requires moq-lite-05 or newer");
 		}
+		await this.#auth?.ready(broadcast, "subscribe", { signal: hold });
+		hold?.throwIfAborted();
+		if (this.#denied(broadcast)) throw unauthorized(broadcast);
 		const deadline = new Deadline();
 		const { info, stream } = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
 		if (hold && !hold.aborted) hold.addEventListener("abort", () => stream.close(), { once: true });

@@ -66,16 +66,38 @@ pub(super) struct SubscriberConfig {
 
 /// A session's subscriber half, a handle every machine and track holds its own clone of.
 ///
-/// One `Arc` rather than the fields themselves: they are hundreds of bytes, and each of the
-/// session's idle machines would hold a copy.
+/// The session state is shared by every source. Only the legacy datagram map is source-specific.
 #[derive(Clone)]
-pub(super) struct Subscriber(Arc<Shared>);
+pub(super) struct Subscriber {
+	shared: Arc<Shared>,
+	/// Lite-05/06 carry both kinds on one SUBSCRIBE. Direct and announced
+	/// sources can coexist at the same path, so each source owns its own map.
+	legacy_datagrams: Lock<HashMap<String, DatagramEntry>>,
+}
+
+#[derive(Clone)]
+struct LegacyTarget {
+	tracks: Lock<HashMap<String, DatagramEntry>>,
+	name: String,
+}
+
+impl LegacyTarget {
+	fn remove(&self, producer: &datagram::Producer) {
+		let mut tracks = self.tracks.lock();
+		if tracks
+			.get(&self.name)
+			.is_some_and(|entry| entry.producer.is_clone(producer))
+		{
+			tracks.remove(&self.name);
+		}
+	}
+}
 
 impl std::ops::Deref for Subscriber {
 	type Target = Shared;
 
 	fn deref(&self) -> &Shared {
-		&self.0
+		&self.shared
 	}
 }
 
@@ -83,7 +105,7 @@ impl std::ops::Deref for Subscriber {
 #[cfg(test)]
 impl std::ops::DerefMut for Subscriber {
 	fn deref_mut(&mut self) -> &mut Shared {
-		Arc::get_mut(&mut self.0).expect("a test configures its subscriber before cloning it")
+		Arc::get_mut(&mut self.shared).expect("a test configures its subscriber before cloning it")
 	}
 }
 
@@ -115,9 +137,6 @@ pub(super) struct Shared {
 	/// The datagram tracks subscribed upstream, by Subscribe ID, once their datagrams can be
 	/// read.
 	datagrams: Lock<HashMap<u64, DatagramEntry>>,
-	/// Lite-05/06: the datagram tracks taking the datagrams of their name's stream track
-	/// subscription, by broadcast and name. One SUBSCRIBE carries both kinds there.
-	legacy_datagrams: Lock<HashMap<(Path, String), DatagramEntry>>,
 	/// The datagram tracks ended, and on lite-05/06 the subscriptions carrying them, while the
 	/// driver routes the datagrams received with their end; see [`Self::end_datagrams`].
 	datagram_ends: Lock<DatagramEnds>,
@@ -141,6 +160,8 @@ pub(super) struct Shared {
 	/// Sources minted by the announce half, drained by the driver into
 	/// [`SourceServe`] machines.
 	sources: kio::Queue<MintedSource>,
+	/// Direct unannounced broadcasts requested through [`crate::Session::consume_broadcast`].
+	pub(super) direct: kio::Queue<crate::session::DirectRequest>,
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
 	/// allows the peer one.
 	announce_streams: kio::Queue<route_stream::Reader>,
@@ -207,10 +228,10 @@ struct DatagramEnds {
 	/// Lite-07: the datagram tracks the publisher finished, by Subscribe ID.
 	tracks: Vec<(u64, datagram::Producer)>,
 	/// Lite-05/06: the datagram tracks whose stream track finished, by broadcast and name.
-	shared: Vec<((Path, String), datagram::Producer)>,
+	shared: Vec<(LegacyTarget, datagram::Producer)>,
 	/// Lite-05/06: the subscriptions finished, by Subscribe ID, with the broadcast and name
 	/// whose datagram track takes their datagrams.
-	subscribes: Vec<(u64, (Path, String))>,
+	subscribes: Vec<(u64, LegacyTarget)>,
 	/// Closed once these ends apply. Each serve that queued one keeps its stream until then, so
 	/// the peer's stream credit bounds what a datagram flood can leave queued.
 	applied: kio::Producer<()>,
@@ -244,7 +265,7 @@ struct TrackEntry {
 	first: Option<Position>,
 	/// Lite-05/06: the broadcast and name whose datagram track takes the datagrams this
 	/// subscription carries.
-	legacy: Option<(Path, String)>,
+	legacy: Option<LegacyTarget>,
 }
 
 /// Target for a single-group one-shot SUBSCRIBE fill (`SubFillRun`).
@@ -690,6 +711,13 @@ impl TrackEntry {
 }
 
 impl Subscriber {
+	fn legacy_target(&self, name: &str) -> LegacyTarget {
+		LegacyTarget {
+			tracks: self.legacy_datagrams.clone(),
+			name: name.to_owned(),
+		}
+	}
+
 	pub fn new(config: SubscriberConfig) -> Self {
 		// Identity for incoming-hop loop detection. Derived from the local
 		// origin we publish into so it matches the relay identity across
@@ -714,7 +742,7 @@ impl Subscriber {
 			}
 			false => config.origin,
 		};
-		Self(Arc::new(Shared {
+		let shared = Arc::new(Shared {
 			session: config.session,
 			runtime: config.runtime,
 			origin,
@@ -723,7 +751,6 @@ impl Subscriber {
 			peer_node: config.peer_node,
 			subscribes: Default::default(),
 			datagrams: Default::default(),
-			legacy_datagrams: Default::default(),
 			datagram_ends: Default::default(),
 			datagrams_unrouted: Default::default(),
 			ended: Default::default(),
@@ -734,6 +761,7 @@ impl Subscriber {
 			park_waits: Default::default(),
 			cost: config.cost,
 			sources: kio::Queue::new(),
+			direct: kio::Queue::new(),
 			announce_streams: kio::Queue::new(),
 			draining,
 			auth: config.auth,
@@ -741,7 +769,11 @@ impl Subscriber {
 			announce_bytes: config.announce_bytes,
 			viewers: config.viewers,
 			minted: Default::default(),
-		}))
+		});
+		Self {
+			shared,
+			legacy_datagrams: Default::default(),
+		}
 	}
 
 	/// Record the error that ended the session. The first one wins: a later cancel
@@ -1085,11 +1117,7 @@ impl Subscriber {
 			producer.finish();
 		}
 		for (key, producer) in ends.shared {
-			let mut shared = self.legacy_datagrams.lock();
-			if shared.get(&key).is_some_and(|entry| entry.producer.is_clone(&producer)) {
-				shared.remove(&key);
-			}
-			drop(shared);
+			key.remove(&producer);
 			producer.finish();
 		}
 	}
@@ -1139,8 +1167,8 @@ impl Subscriber {
 				ends.subscribes.iter().find(|(ended, _)| *ended == id)?.1.clone()
 			}
 		};
-		let legacy = self.legacy_datagrams.lock();
-		let entry = legacy.get(&key)?;
+		let legacy = key.tracks.lock();
+		let entry = legacy.get(&key.name)?;
 		Some((entry.producer.clone(), entry.timescale))
 	}
 
@@ -1241,6 +1269,13 @@ impl SubscriberDriver {
 			sources: kio::Tasks::new(),
 			subscriber,
 		}
+	}
+
+	/// Close the direct broadcast request queue and drop any unserved requests so their
+	/// sources close immediately.
+	pub fn close_direct(&self) {
+		self.subscriber.direct.close();
+		while let Ok(Some(_)) = self.subscriber.direct.try_pop() {}
 	}
 
 	/// End every active subscription with the error that ended the session.
@@ -1349,10 +1384,23 @@ impl SubscriberDriver {
 			return Poll::Ready(Err(err));
 		}
 
-		// Sources minted by the announce half; their completion never ends the
-		// session (the origin delivers the unannounce itself).
+		// Sources minted by the announce half and direct single-session requests; their
+		// completion never ends the session.
 		while let Poll::Ready(Ok(minted)) = self.subscriber.sources.poll_pop(waiter) {
 			self.sources.push(SourceServe::new(self.subscriber.clone(), minted));
+		}
+		while let Poll::Ready(Ok(req)) = self.subscriber.direct.poll_pop(waiter) {
+			self.sources.push(SourceServe::new(
+				self.subscriber.clone(),
+				MintedSource {
+					path: req.path,
+					identity: None,
+					node: None,
+					source: req.source,
+					handlers: req.handlers,
+					route: None,
+				},
+			));
 		}
 		let _ = self.sources.poll(waiter);
 
@@ -1385,6 +1433,7 @@ impl SubscriberDriver {
 
 impl Drop for SubscriberDriver {
 	fn drop(&mut self) {
+		self.close_direct();
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
 		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
@@ -2861,8 +2910,9 @@ struct MintedSource {
 	source: crate::model::broadcast::SourceGuard,
 	/// The source's handlers, registered before its requester could ask it for anything.
 	handlers: crate::model::broadcast::SourceHandlers,
-	/// Closes when the route that minted the source goes.
-	route: kio::Consumer<()>,
+	/// Closes when the route that minted the source goes, or `None` for a direct
+	/// single-session broadcast with no announcing route.
+	route: Option<kio::Consumer<()>>,
 }
 
 /// Serves the origin's track requests for one minted source until it closes: its
@@ -2878,7 +2928,7 @@ struct SourceServe {
 	node: Option<crate::route::NodeName>,
 	source: crate::model::broadcast::SourceGuard,
 	dynamic: crate::broadcast::Requests,
-	route: kio::Consumer<()>,
+	route: Option<kio::Consumer<()>>,
 	// A dedicated close-watch handle, since each pending operation needs its own.
 	closed: Transport,
 	tracks: kio::Tasks<TrackServeRun>,
@@ -3032,7 +3082,10 @@ impl TracksRecv {
 }
 
 impl SourceServe {
-	fn new(subscriber: Subscriber, minted: MintedSource) -> Self {
+	fn new(mut subscriber: Subscriber, minted: MintedSource) -> Self {
+		if subscriber.version.has_datagrams() && !subscriber.version.has_datagram_tracks() {
+			subscriber.legacy_datagrams = Default::default();
+		}
 		let closed = subscriber.session.clone();
 		Self {
 			lister: minted.handlers.lister,
@@ -3148,7 +3201,7 @@ impl kio::Task for SourceServe {
 				Poll::Ready(Ok(request)) => {
 					let serve = TrackServe {
 						validity: self.dynamic.validity().clone(),
-						route: Some(self.route.clone()),
+						route: self.route.clone(),
 						source: Some((*self.source).clone()),
 						subscriber: self.subscriber.clone(),
 						path: self.path.clone(),
@@ -3169,7 +3222,11 @@ impl kio::Task for SourceServe {
 				}
 				Poll::Pending => {
 					// The route that minted the source went: close it now.
-					if self.route.poll_closed(waiter).is_ready() {
+					if self
+						.route
+						.as_ref()
+						.is_some_and(|route| route.poll_closed(waiter).is_ready())
+					{
 						self.source.close();
 						continue;
 					}
@@ -3305,21 +3362,12 @@ impl DatagramServe {
 	/// Lite-05/06: route the datagrams of the name's stream track subscription to `producer`.
 	fn register_shared(&self, producer: &datagram::Producer, timescale: Option<Timescale>) {
 		self.subscriber.legacy_datagrams.lock().insert(
-			(self.path.clone(), producer.name().to_string()),
+			producer.name().to_string(),
 			DatagramEntry {
 				producer: producer.clone(),
 				timescale,
 			},
 		);
-	}
-
-	/// Stop routing to `producer`, unless another track took the name since.
-	fn unregister_shared(&self, producer: &datagram::Producer) {
-		let mut shared = self.subscriber.legacy_datagrams.lock();
-		let key = (self.path.clone(), producer.name().to_string());
-		if shared.get(&key).is_some_and(|entry| entry.producer.is_clone(producer)) {
-			shared.remove(&key);
-		}
 	}
 
 	/// Yield to the driver once the route is registered, so it routes the datagrams it held
@@ -3491,7 +3539,7 @@ impl DatagramServe {
 						else {
 							unreachable!()
 						};
-						let key = (self.path.clone(), producer.name().to_string());
+						let key = self.subscriber.legacy_target(producer.name());
 						let mut ends = self.subscriber.datagram_ends.lock();
 						ends.shared.push((key, producer));
 						self.state = DatagramState::Ending {
@@ -3577,7 +3625,7 @@ impl DatagramServe {
 				producer.abort(err);
 			}
 			DatagramState::Shared { producer, .. } => {
-				self.unregister_shared(&producer);
+				self.subscriber.legacy_target(producer.name()).remove(&producer);
 				producer.abort(err);
 			}
 			DatagramState::Ending { .. } | DatagramState::Finish { .. } | DatagramState::Done => {}
@@ -4671,7 +4719,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 			node,
 			source,
 			handlers,
-			route: entry.live.consume(),
+			route: Some(entry.live.consume()),
 		});
 	}
 }
@@ -5217,7 +5265,7 @@ impl TrackServe {
 		}
 		let version = self.subscriber.version;
 		if version.has_datagrams() && !version.has_datagram_tracks() {
-			entry.legacy = Some((self.path.clone(), self.name.clone()));
+			entry.legacy = Some(self.subscriber.legacy_target(&self.name));
 		}
 		self.subscriber.subscribes.lock().insert(id, entry);
 
@@ -5717,7 +5765,7 @@ impl FinishedServe {
 /// datagram reader left behind asks for the track again.
 struct SharedDatagrams {
 	subscriber: Subscriber,
-	key: (Path, String),
+	key: LegacyTarget,
 	producer: Option<datagram::Producer>,
 }
 
@@ -5736,9 +5784,9 @@ impl SharedDatagrams {
 			.source
 			.as_ref()?
 			.create_unlisted_datagrams(serve.name.as_str(), info)?;
-		let key = (serve.path.clone(), serve.name.clone());
-		serve.subscriber.legacy_datagrams.lock().insert(
-			key.clone(),
+		let key = serve.subscriber.legacy_target(&serve.name);
+		key.tracks.lock().insert(
+			key.name.clone(),
 			DatagramEntry {
 				producer: producer.clone(),
 				timescale: info.timescale,
@@ -5767,14 +5815,7 @@ impl SharedDatagrams {
 				.push((self.key.clone(), producer));
 			return;
 		};
-		let mut shared = self.subscriber.legacy_datagrams.lock();
-		if shared
-			.get(&self.key)
-			.is_some_and(|entry| entry.producer.is_clone(&producer))
-		{
-			shared.remove(&self.key);
-		}
-		drop(shared);
+		self.key.remove(&producer);
 		producer.abort(err);
 	}
 }

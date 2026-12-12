@@ -3360,10 +3360,8 @@ impl kio::Task for RunRoute {
 				source.close();
 			}
 
-			let mut this = this.clone();
-			this.validity = handlers.tracks.validity().clone();
 			self.broadcasts
-				.push(RunBroadcast::new(this, requested, source, handlers, route));
+				.push(RunBroadcast::new(this.clone(), requested, source, handlers, route));
 		}
 	}
 }
@@ -3371,7 +3369,7 @@ impl kio::Task for RunRoute {
 /// Serves one minted source's track requests, taken through its `broadcast` handler,
 /// until it closes: its namespace is retracted (`route` closes), the peer stops
 /// selecting its identity, nothing holds it any more, or the session dies.
-struct RunBroadcast {
+pub(super) struct RunBroadcast {
 	datagrams: broadcast::DatagramRequests,
 	this: Subscriber,
 	path: Path,
@@ -3387,13 +3385,14 @@ struct RunBroadcast {
 }
 
 impl RunBroadcast {
-	fn new(
-		this: Subscriber,
+	pub(super) fn new(
+		mut this: Subscriber,
 		path: Path,
 		source: crate::model::broadcast::SourceGuard,
 		handlers: crate::model::broadcast::SourceHandlers,
 		route: Option<kio::Consumer<()>>,
 	) -> Self {
+		this.validity = handlers.tracks.validity().clone();
 		let lister = std::sync::Arc::new(handlers.lister);
 		Self {
 			this,
@@ -3407,6 +3406,11 @@ impl RunBroadcast {
 			listening: None,
 			draining: false,
 		}
+	}
+
+	/// Close this broadcast's source when the session ends.
+	pub(super) fn close_source(&self) {
+		self.source.close();
 	}
 
 	/// The next track requested of the source, or `None` once the session is gone.
@@ -3559,6 +3563,47 @@ impl RunSubscribe {
 			group_fetches: TaskSet::owned(),
 			step: RunStep::Admit(Some(request)),
 		}
+	}
+}
+
+impl Drop for RunSubscribe {
+	fn drop(&mut self) {
+		// Until setup hands the request to State, a session abort cannot find
+		// it there. In particular, opening a stream may still be waiting for credit.
+		let request = match &mut self.step {
+			RunStep::Admit(request) => {
+				let Some(request) = request.take() else { return };
+				request
+			}
+			RunStep::Subscribe(once) => {
+				let target = match std::mem::replace(&mut once.step, OnceStep::Done) {
+					OnceStep::Adopt { target, .. } | OnceStep::Open { target, .. } | OnceStep::Write { target, .. } => {
+						target
+					}
+					_ => return,
+				};
+				let Target::Request(request) = target else { return };
+				request
+			}
+			RunStep::Status(TrackStatus {
+				step: StatusStep::Learn(status),
+				..
+			}) => match std::mem::replace(&mut status.step, LearnStep::Done) {
+				LearnStep::Open { asked, .. }
+				| LearnStep::Response { asked, .. }
+				| LearnStep::Answered { asked, .. }
+				| LearnStep::Fetching { asked, .. } => asked.request,
+				_ => return,
+			},
+			_ => return,
+		};
+		let err = self
+			.this
+			.session
+			.closing()
+			.cause(crate::Version::ietf(self.this.version))
+			.unwrap_or(Error::Session(SessionError::Cancel));
+		request.reject(err);
 	}
 }
 

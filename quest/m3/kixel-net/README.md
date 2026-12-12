@@ -28,4 +28,3 @@ This epic's own closing work, once all children merge:
 - [Routing guide](/quest/m3/routing-guide.md) - standing route-layer decisions that move under `rs/kixel-net`
 - [Cache-aware routing](/quest/m3/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs
 - [Route health](/quest/m3/route-health/README.md) - metadata-only standby failover on MoQ tracks
-- [Standards announcements note](/quest/0.22.x/ietf-require-announcements-doc.md) - `0.22` caveat superseded by single-session `moq-net`
