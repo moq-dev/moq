@@ -25,6 +25,11 @@
 //! holds (a small pool's debt, or the 32 MiB live tail) and the frames it sheds, so
 //! shedding the front stays a flat cost per frame.
 //!
+//! `group_shed_readers` writes a live group on a track that reflies under a small pool's debt
+//! while every reader stalls at frame 0, swept over readers and frame size: each write pays
+//! the debt by tier, which should cost the frames it sheds, never a scan of every reader or of
+//! the frames before the warm head ends.
+//!
 //! `group_paced` keeps a writer one frame past the 16 MiB window ahead of its fastest
 //! reader, as a paced ingest runs, swept over readers: each frame read reports progress,
 //! and the fastest reader's read wakes the parked writer.
@@ -1380,6 +1385,72 @@ fn group_shed((mut ctx, payload, frames): (Ctx, Bytes, usize)) -> Ctx {
 			.unwrap();
 	}
 	ctx
+}
+
+/// One `group_shed_readers` case: stalled readers, and the bytes per frame.
+#[derive(Clone, Copy)]
+struct Stalled {
+	readers: usize,
+	payload: usize,
+}
+
+impl fmt::Display for Stalled {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "size={}/readers={}", self.payload, self.readers)
+	}
+}
+
+/// Frames each `group_shed_readers` call writes.
+const STALLED_FRAMES: usize = 2_048;
+
+fn stalled_cases() -> Vec<Stalled> {
+	[256, 16 * 1024]
+		.into_iter()
+		.flat_map(|payload| [1, 64, 1_024].map(|readers| Stalled { readers, payload }))
+		.collect()
+}
+
+/// A live group on a track whose handler refills part of one, in a 1 MiB pool, with readers
+/// that never read.
+struct Reflying {
+	ctx: Ctx,
+	_requests: track::Requests,
+	_readers: Vec<group::Consumer>,
+	payload: Bytes,
+}
+
+fn reflying(case: Stalled) -> Reflying {
+	let mut info = broadcast::Info::default();
+	info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1 << 20));
+	let broadcast = broadcast::Producer::new(info);
+	let track = broadcast.create_track("bench", timed()).unwrap();
+	let requests = track.requests().partial_groups();
+	let group = track.append_group(Frame::new(Timestamp::ZERO, Bytes::new())).unwrap();
+	let readers = (0..case.readers).map(|_| group.consume()).collect();
+	Reflying {
+		ctx: Ctx {
+			_broadcast: broadcast,
+			_track: track,
+			group,
+		},
+		_requests: requests,
+		_readers: readers,
+		payload: Bytes::from(vec![0u8; case.payload]),
+	}
+}
+
+/// See `group_shed_readers` in the module docs. The time per frame should stay flat across
+/// readers and frame size.
+#[bench(args = stalled_cases(), setup = reflying, items = |_: Stalled| STALLED_FRAMES)]
+fn group_shed_readers(mut reflying: Reflying) -> Reflying {
+	for _ in 0..STALLED_FRAMES {
+		reflying
+			.ctx
+			.group
+			.write_frame(Frame::new(Timestamp::ZERO, reflying.payload.clone()))
+			.unwrap();
+	}
+	reflying
 }
 
 /// Counts wakes, so a bench can check that reads let a parked writer on.
