@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `deps` audit: `quest audit deps` prints what it checks, what each finding becomes, and how to plan its next run.
+Direct dependencies across all ecosystems (manifests, flake inputs, toolchains, CI actions, container images, vendored code, forks, pins) are current, healthy, and worth their weight. Look for new releases since the last baseline (major/minor at or above 1.0, minor/patch below; skip commit-hash pins like nixpkgs) and read their notes for useful features, used deprecations, and removable workarounds; archived or unmaintained upstreams (research alternatives only for those); fork and vendored drift both ways (port worthwhile fixes, drop landed patches, replace forks with no local patches, link upstream issues for the rest); held-back majors and what blocks them; and unused or replaceable dependencies. Non-trivial upgrades, adoptions, workaround removals, fork ports, and replacements are follow-ups. Record the cutoff date as the next run's baseline. Run per [Recurring audits](/quest/README.md).
 
 ## Plan
 
@@ -20,9 +20,9 @@ Baseline: 2026-11-23 at `890ea4e531` (before the 0.22.0 cut). Both `cargo deny c
 - Most duplicate versions in `Cargo.lock` come from upstream ecosystem transitions; check the consumer before calling one removable. Fix a transitive Bun advisory with a targeted `bun update <pkg> --lockfile-only --ignore-scripts`, not a regenerated lockfile.
 - Kept on purpose: `tracing-android`, `humantime-serde`, `hex`, `send_wrapper`, `byteorder`, `assert_matches`, `cpu-time`, `stats_alloc`, the QUIC/UDP, V4L2, NVIDIA, VA-API, libopus, UniFFI, and LibAV forks ([vendor-sync](/quest/m3/vendor-sync/README.md) ports upstream), and JS's Zod, pako, and UUIDv7. `moq-gst` keeps its Rust 1.92 floor for GStreamer.
 
-## Audit
+## Role
 
-- deps
+- advice
 
 ## Scheduled
 

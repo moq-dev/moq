@@ -91,6 +91,21 @@ closed 2026-12-05 with no children left), except that an Interop flake goes to
 plan a reported flake without asking whether or where; the planning PR's review
 is the check.
 
+**Recurring audits** (`audit-*.md`, `## Role` `advice`): each quest's Goal
+says what it checks and its Plan holds repo-specific baselines, exclusions, and
+check-first notes. The run fixes mechanical or already-decided findings in its
+own PR, plus what let each class of finding in (a gate check, test, simpler
+design, or an `AGENTS.md` rule proposed under `## Waiting`). Work needing its
+own PR becomes follow-up quests (cross-repo work becomes issues), and each
+decision the PR's own changes need goes under PR `## Waiting` with a
+recommendation. The same PR plans the next run: it rewrites the quest in place
+(or moves it with `quest mv` when its milestone changes), keeping Goal and
+Role, carrying forward only baselines, exclusions, and check-first notes in
+Plan, setting `## Required` on the release or cycle cut it follows, and
+setting `## Scheduled` one week out. Until 2026-12-11 `quest audit <name>`
+shipped these prompts; `quest` v0.39.6 removed it
+([kixel-ai/quest#1825](https://github.com/kixel-ai/quest/pull/1825)).
+
 Settled backlog rules (2026-12-02 to 2026-12-10; older pre-`0.22.0` milestone
 history lives in git):
 
