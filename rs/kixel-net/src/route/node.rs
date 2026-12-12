@@ -60,6 +60,7 @@ impl Filing {
 
 /// What a claim's publisher says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub struct Attr {
 	/// Publisher run epoch; higher epochs supersede lower ones.
 	pub epoch: u64,

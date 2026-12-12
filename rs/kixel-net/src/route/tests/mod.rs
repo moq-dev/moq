@@ -4,6 +4,7 @@
 //! them late. Each round of deliveries takes [`HOP`] on a mocked clock.
 
 mod algebra;
+mod anycast;
 mod bakeoff;
 mod compare;
 mod multi;
@@ -39,6 +40,8 @@ pub(super) fn hop(node: Node, restarts: u32) -> Id {
 /// Messages sent, as protocol counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
+	/// Interest edits, markers and syncs between relays.
+	pub interest_msgs: usize,
 	/// Route messages: ROUTE and DEAD.
 	pub route_msgs: usize,
 	/// Routes those messages name: a DEAD counts itself and each route it moved.
