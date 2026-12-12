@@ -678,7 +678,7 @@ metrics retain absolute deltas when their percentage ratio is undefined.
 
 Each wrapper carries a runner of the binding benchmark, which measures what the
 binding adds over Rust: `just go bench`, `just py bench`, `just kt bench`,
-`just cpp bench`, `just dart bench`, and `just swift bench` (macOS), beside the
+`just cpp bench`, and `just swift bench` (macOS), beside the
 Rust baselines in `rs/moq-ffi/src/bench.rs`. Every runner runs the same
 in-process rounds with no network: each publisher writes one group from the
 driving thread while every subscriber reads it on its own task, and a round

@@ -2235,17 +2235,33 @@ fn idle_timeout() {
 	let (client_ch, server_ch) = pair.connect();
 	pair.client_conn_mut(client_ch).ping();
 	let start = pair.time;
+	let mut client_closed = None;
+	let mut client_sent = (start, 0);
 
 	while !pair.client_conn_mut(client_ch).is_closed() || !pair.server_conn_mut(server_ch).is_closed() {
+		// A step handles its time, then advances to the next wakeup.
+		let at = pair.time;
 		if !pair.step()
 			&& let Some(t) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
 		{
 			pair.time = t;
 		}
 		pair.client.inbound.clear(); // Simulate total S->C packet loss
+		if client_closed.is_none() && pair.client_conn_mut(client_ch).is_closed() {
+			client_closed = Some(at - start);
+		}
+		let sent = pair.client_conn_mut(client_ch).stats().path.sent_packets;
+		if sent != client_sent.1 {
+			client_sent = (at, sent);
+		}
 	}
 
-	assert!(pair.time - start < Duration::from_millis(2 * IDLE_TIMEOUT));
+	// Each side idles out at its deadline, the idle timeout floored at three probe timeouts: the
+	// client a deadline after the start, unheard since, and the server a deadline after the last
+	// probe it heard, which the client may send as late as it closes.
+	let deadline = Duration::from_millis(IDLE_TIMEOUT * 3 / 2);
+	assert!(client_closed.unwrap() < deadline);
+	assert!(pair.time - client_sent.0 < deadline);
 	assert_matches!(pair.client_conn_mut(client_ch).error(), Some(ConnectionError::TimedOut));
 	assert_matches!(pair.server_conn_mut(server_ch).error(), Some(ConnectionError::TimedOut));
 }
@@ -2842,10 +2858,11 @@ fn keep_alive_floors_a_tiny_peer_idle_timeout_at_three_ptos() {
 	const IDLE: Duration = Duration::from_millis(50);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
-	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay.
+	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay,
+	// and a connection's jitter probes up to an eighth of the interval early.
 	let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
 	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
-	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10;
+	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10 * 7 / 8;
 	assert!(
 		gaps.len() as f64 <= (20 * IDLE).div_duration_f64(floor) + 1.0,
 		"{floor:?}: {gaps:?}"

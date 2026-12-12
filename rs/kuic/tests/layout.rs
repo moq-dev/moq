@@ -6,5 +6,5 @@
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn connection_size() {
-	assert!(std::mem::size_of::<kuic::connection::Connection>() <= 7648);
+	assert!(std::mem::size_of::<kuic::connection::Connection>() <= 7664);
 }

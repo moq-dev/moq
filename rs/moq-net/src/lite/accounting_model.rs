@@ -327,7 +327,7 @@ fn the_reader_gets_every_start() {
 	match kla::checker(init).check() {
 		Ok(stats) => assert!(stats.distinct > 500, "{stats:?}"),
 		Err(kla::Error::Violation(violation)) => {
-			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.event).collect();
+			let ops = &violation.trace.events;
 			panic!("{} after {ops:?}", violation.rule);
 		}
 		Err(err) => panic!("{err:?}"),

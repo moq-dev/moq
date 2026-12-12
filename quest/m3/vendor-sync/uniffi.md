@@ -13,7 +13,7 @@ check that moq's generated bindings need, and moq pins the updated forks:
 - [kixelated/uniffi-bindgen-cpp](https://github.com/kixelated/uniffi-bindgen-cpp)
   from [livekit/uniffi-bindgen-cpp](https://github.com/livekit/uniffi-bindgen-cpp)
 
-(`kixelated/uniffi-dart` dropped 2026-12-10 per [delete-dart](/quest/0.22.0/delete-dart.md).)
+(`kixelated/uniffi-dart` dropped 2026-12-10 per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332).)
 
 ## Plan
 
