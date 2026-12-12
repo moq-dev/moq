@@ -52,7 +52,7 @@ use kodecs_nvenc::sys::nvEncodeAPI::{
 };
 use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 
-use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, cuda, interleave_uv, vulkan};
@@ -280,6 +280,9 @@ impl Nvenc {
 					vui.colourPrimaries = primaries;
 					vui.transferCharacteristics = transfer;
 					vui.colourMatrix = matrix;
+					// State that pictures leave in decode order. Without it a decoder sizes its
+					// reorder buffer from the level, and Chrome's holds pictures for most of a GOP.
+					vui.bitstreamRestrictionFlag = 1;
 				}
 				Codec::H265 => {
 					cfg.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
@@ -325,13 +328,16 @@ impl Nvenc {
 		Ok(Box::new(Self {
 			session,
 			// Every control above is checked, so a session that started has them all.
+			// NVENC's rate control has no frame skip: under VBV pressure it raises the
+			// quantizer, and every picture still yields a bitstream.
 			applied: Applied::new(
 				config.preset,
 				format!(
-					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV",
+					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV, no frame skipping",
 					target_quality(config.codec)
 				),
-			),
+			)
+			.with_frame_drops(FrameDrops::Never),
 			converter: config
 				.input
 				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
@@ -743,6 +749,28 @@ mod tests {
 		assert!(types.contains(&8), "forced IDR is missing inline PPS: {types:?}");
 	}
 
+	/// Real-hardware: the H.264 SPS declares that no picture is reordered, so a
+	/// decoder outputs each one as it decodes it. Same skip rule as the other
+	/// hardware tests.
+	#[test]
+	fn nvenc_h264_sps_declares_no_reordering() {
+		if !driver_available() {
+			return;
+		}
+		let config = crate::encode::Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+			return;
+		};
+
+		encoder.cut().unwrap();
+		let encoded = encoder.encode_all(&gray_frame(&gray_rgba(320, 240), 0)).unwrap();
+		let keyframe: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
+		assert_eq!(super::super::test_util::declared_reorder(&keyframe), Some(0));
+	}
+
 	/// Every preset opens a session for both codecs on real hardware, and none
 	/// holds a frame: each packet comes back from the call that submitted it,
 	/// which is what lets the presets differ in effort alone. Same skip rule as
@@ -776,6 +804,25 @@ mod tests {
 					assert_eq!(encoded.len(), 1, "{codec:?} {preset:?} held frame {i}");
 				}
 			}
+		}
+	}
+
+	/// Rate control never drops a frame, even under a cap far below what fresh
+	/// noise costs. Skips without an NVIDIA GPU.
+	#[test]
+	fn nvenc_codes_every_frame_under_a_tight_cap() {
+		use super::super::test_util::noise_units;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			config.codec = codec;
+			config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
+			config.frame_drops = FrameDrops::Never;
+			let Some((fed, units)) = noise_units(&config, 30) else {
+				return;
+			};
+			assert_eq!(units, fed, "{codec:?} dropped a frame");
 		}
 	}
 

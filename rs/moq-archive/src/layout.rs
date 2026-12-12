@@ -2,6 +2,9 @@
 //!
 //! See the [crate docs](crate#layout) for the layout itself.
 
+use std::collections::BTreeMap;
+use std::ops;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moq_net::track::Position;
 use moq_net::varint;
@@ -11,8 +14,17 @@ use serde::{Deserialize, Serialize};
 use crate::path::{check_id, decode_track, encode_track, push};
 use crate::{Error, ID_MAX, ID_WIDTH, Result, VERSION};
 
+/// The oldest binary object version readers decode.
+pub(crate) const MIN_VERSION: u64 = 2;
+/// The newest binary object version readers decode.
+pub(crate) const MAX_VERSION: u64 = 3;
+/// The default binary object version a producer writes.
+pub(crate) const WRITE_VERSION: u64 = VERSION;
+
 /// The broadcast's completion marker, beside its track segments.
 pub(crate) const BROADCAST_END: &str = ".end";
+/// Sibling directory under the broadcast prefix holding per-track skip-only records.
+pub(crate) const SKIPS_DIR: &str = ".skips";
 /// A track's properties, which sort before every object key.
 pub(crate) const TRACK_INFO: &str = ".info";
 /// A track's completion marker, which sorts after every object key.
@@ -23,7 +35,17 @@ pub(crate) fn track_dir(prefix: &Path, track: &str) -> Result<Path> {
 	push(prefix, &encode_track(track)?)
 }
 
-/// What one entry under a track's directory is.
+/// The broadcast's sibling skip-record directory (`<prefix>/.skips`).
+pub(crate) fn skips_root(prefix: &Path) -> Result<Path> {
+	push(prefix, SKIPS_DIR)
+}
+
+/// A track's skip-only record directory (`<prefix>/.skips/<track>`).
+pub(crate) fn track_skips_dir(prefix: &Path, track: &str) -> Result<Path> {
+	push(&skips_root(prefix)?, &encode_track(track)?)
+}
+
+/// What one entry under a track's media directory is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Name {
 	/// `.info`
@@ -35,7 +57,7 @@ pub(crate) enum Name {
 }
 
 impl Name {
-	/// Parse the last segment of a key under a track's directory, refusing anything else.
+	/// Parse the last segment of a key under a track's media directory, refusing anything else.
 	pub(crate) fn parse(name: &str) -> Result<Self> {
 		match name {
 			TRACK_INFO => Ok(Self::Info),
@@ -43,6 +65,16 @@ impl Name {
 			name => Ok(Self::Object(Start::parse(name)?)),
 		}
 	}
+}
+
+/// `<seq>`, 19-digit zero-padded so skip-only records under `.skips/<track>/` sort in write order.
+pub(crate) fn skip_name(seq: u64) -> Result<String> {
+	id(seq)
+}
+
+/// Parse one skip-only record filename under `.skips/<track>/`, refusing anything else.
+pub(crate) fn parse_skip(name: &str) -> Result<u64> {
+	parse_id(name).ok_or_else(|| Error::Path(name.to_string()))?
 }
 
 /// Decode a track directory's segment back into its name, refusing a non-canonical one.
@@ -162,6 +194,8 @@ pub(crate) struct Object {
 	/// The first entry's first frame index, or the next index for an end-only object.
 	pub frame_start: u64,
 	pub entries: Vec<Entry>,
+	/// Disjoint, non-adjacent upstream skip runs carried by a v3 object, or `None` for v2.
+	pub skips: Option<Vec<ops::Range<u64>>>,
 }
 
 impl Object {
@@ -187,7 +221,8 @@ impl Object {
 	/// Its payload bytes plus a small per-frame overhead, for a byte-bounded cache.
 	pub(crate) fn weight(&self) -> u64 {
 		let frames = self.entries.iter().flat_map(|entry| &entry.frames);
-		frames.map(|frame| frame.payload.len() as u64 + 32).sum::<u64>() + 64
+		let skips = self.skips.as_ref().map_or(0, |skips| skips.len() as u64 * 16);
+		frames.map(|frame| frame.payload.len() as u64 + 32).sum::<u64>() + skips + 64
 	}
 
 	/// Where recording resumes: after the last frame or, if its end is known, after its group.
@@ -206,12 +241,19 @@ impl Object {
 		))
 	}
 
-	/// The version, first frame index, and entry tables, followed by every payload in order.
-	pub(crate) fn encode(&self, timed: bool) -> Result<Bytes> {
+	/// The version, first frame index, entry table, optional v3 skip table, and payloads in order.
+	pub(crate) fn encode(&self, version: u64, timed: bool) -> Result<Bytes> {
+		if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
+			return Err(Error::Version(version));
+		}
+		match (version, &self.skips) {
+			(2, None) | (3, Some(_)) => {}
+			_ => return Err(Error::Version(version)),
+		}
 		self.validate(timed)?;
 
 		let mut table = BytesMut::new();
-		write(&mut table, VERSION)?;
+		write(&mut table, version)?;
 		write(&mut table, self.frame_start)?;
 		write(&mut table, self.entries.len() as u64)?;
 
@@ -238,6 +280,10 @@ impl Object {
 			}
 		}
 
+		if let Some(skips) = &self.skips {
+			encode_skips(&mut table, skips)?;
+		}
+
 		table.extend_from_slice(&payload);
 		Ok(table.freeze())
 	}
@@ -246,7 +292,7 @@ impl Object {
 	/// declares a timescale, which says whether each frame stores a timestamp.
 	pub(crate) fn decode(mut buf: impl Buf, timed: bool) -> Result<Self> {
 		let version = read(&mut buf)?;
-		if !(2..=VERSION).contains(&version) {
+		if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
 			return Err(Error::Version(version));
 		}
 		let frame_start = read(&mut buf)?;
@@ -285,6 +331,11 @@ impl Object {
 			raw.push((sequence, end, timestamps));
 		}
 
+		let skips = match version >= 3 {
+			true => Some(decode_skips(&mut buf)?),
+			false => None,
+		};
+
 		let mut payload = buf.copy_to_bytes(buf.remaining());
 		let total = lengths
 			.iter()
@@ -313,7 +364,11 @@ impl Object {
 			})
 			.collect();
 
-		let object = Self { frame_start, entries };
+		let object = Self {
+			frame_start,
+			entries,
+			skips,
+		};
 		object.validate(timed)?;
 		Ok(object)
 	}
@@ -349,8 +404,219 @@ impl Object {
 				}
 			}
 		}
+		if let Some(skips) = &self.skips {
+			validate_skips(skips)?;
+			let first = self.entries[0].sequence;
+			let last = self.entries.last().expect("entries is non-empty").sequence;
+			let mut entry_idx = 0;
+			for run in skips {
+				if run.end > last {
+					return Err(Error::Sequence);
+				}
+				if self.frame_start > 0 && run.start <= first {
+					return Err(Error::Sequence);
+				}
+				while entry_idx < self.entries.len() && self.entries[entry_idx].sequence < run.start {
+					entry_idx += 1;
+				}
+				if entry_idx < self.entries.len() && self.entries[entry_idx].sequence < run.end {
+					return Err(Error::Sequence);
+				}
+			}
+		}
 		Ok(())
 	}
+}
+
+/// One skip-only record: upstream skip runs that could not ride on a media object.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SkipRecord {
+	pub skips: Vec<ops::Range<u64>>,
+}
+
+impl SkipRecord {
+	pub(crate) fn encode(&self, version: u64) -> Result<Bytes> {
+		if !(3..=MAX_VERSION).contains(&version) {
+			return Err(Error::Version(version));
+		}
+		self.validate()?;
+		let mut buf = BytesMut::new();
+		write(&mut buf, version)?;
+		encode_skips(&mut buf, &self.skips)?;
+		Ok(buf.freeze())
+	}
+
+	pub(crate) fn decode(mut buf: impl Buf) -> Result<Self> {
+		let version = read(&mut buf)?;
+		if !(3..=MAX_VERSION).contains(&version) {
+			return Err(Error::Version(version));
+		}
+		let skips = decode_skips(&mut buf)?;
+		if buf.has_remaining() {
+			return Err(Error::Table);
+		}
+		let record = Self { skips };
+		record.validate()?;
+		Ok(record)
+	}
+
+	fn validate(&self) -> Result<()> {
+		if self.skips.is_empty() {
+			return Err(Error::Empty);
+		}
+		validate_skips(&self.skips)
+	}
+}
+
+/// Disjoint, non-adjacent half-open skip runs, coalesced on insert.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SkipSet {
+	runs: BTreeMap<u64, u64>,
+}
+
+impl SkipSet {
+	pub(crate) fn is_empty(&self) -> bool {
+		self.runs.is_empty()
+	}
+
+	pub(crate) fn insert(&mut self, run: ops::Range<u64>) {
+		if run.start >= run.end {
+			return;
+		}
+		let mut start = run.start;
+		let mut end = run.end;
+		if let Some((&prev_start, &prev_end)) = self.runs.range(..=start).next_back()
+			&& prev_end >= start
+		{
+			self.runs.remove(&prev_start);
+			start = prev_start;
+			end = end.max(prev_end);
+		}
+		let keys: Vec<u64> = self.runs.range(start..=end).map(|(&s, _)| s).collect();
+		for key in keys {
+			let existing_end = self.runs.remove(&key).expect("key came from map");
+			end = end.max(existing_end);
+		}
+		self.runs.insert(start, end);
+	}
+
+	pub(crate) fn remove(&mut self, run: ops::Range<u64>) {
+		if run.start >= run.end {
+			return;
+		}
+		if let Some((&start, &end)) = self.runs.range(..run.start).next_back()
+			&& end > run.start
+		{
+			self.runs.remove(&start);
+			self.runs.insert(start, run.start);
+			if end > run.end {
+				self.runs.insert(run.end, end);
+				return;
+			}
+		}
+		let keys: Vec<u64> = self.runs.range(run.start..run.end).map(|(&s, _)| s).collect();
+		for start in keys {
+			let end = self.runs.remove(&start).expect("key came from map");
+			if end > run.end {
+				self.runs.insert(run.end, end);
+			}
+		}
+	}
+
+	pub(crate) fn take_range(&mut self, range: ops::Range<u64>) -> Vec<ops::Range<u64>> {
+		if range.start >= range.end {
+			return Vec::new();
+		}
+		let mut taken = Vec::new();
+		if let Some((&start, &end)) = self.runs.range(..range.start).next_back()
+			&& end > range.start
+		{
+			self.runs.remove(&start);
+			self.runs.insert(start, range.start);
+			if end > range.end {
+				taken.push(range.start..range.end);
+				self.runs.insert(range.end, end);
+				return taken;
+			}
+			taken.push(range.start..end);
+		}
+		let keys: Vec<u64> = self
+			.runs
+			.range(range.start..range.end)
+			.map(|(&start, _)| start)
+			.collect();
+		for start in keys {
+			let end = self.runs.remove(&start).expect("key came from map");
+			if end <= range.end {
+				taken.push(start..end);
+			} else {
+				taken.push(start..range.end);
+				self.runs.insert(range.end, end);
+			}
+		}
+		taken
+	}
+
+	pub(crate) fn into_vec(self) -> Vec<ops::Range<u64>> {
+		self.runs.into_iter().map(|(start, end)| start..end).collect()
+	}
+}
+
+fn encode_skips(table: &mut BytesMut, skips: &[ops::Range<u64>]) -> Result<()> {
+	write(table, skips.len() as u64)?;
+	let mut prev_end: Option<u64> = None;
+	for run in skips {
+		let start = match prev_end {
+			None => run.start,
+			Some(prev) => run.start - prev - 1,
+		};
+		let count = run.end - run.start - 1;
+		write(table, start)?;
+		write(table, count)?;
+		prev_end = Some(run.end);
+	}
+	Ok(())
+}
+
+fn decode_skips(buf: &mut impl Buf) -> Result<Vec<ops::Range<u64>>> {
+	// Each skip run encodes a start delta and a count varint.
+	let count = read_count(buf, 2)?;
+	let mut skips = Vec::with_capacity(count);
+	let mut prev_end: Option<u64> = None;
+	for _ in 0..count {
+		let delta = read(buf)?;
+		let start = match prev_end {
+			None => delta,
+			Some(prev) => prev
+				.checked_add(1)
+				.and_then(|next| next.checked_add(delta))
+				.ok_or(Error::Overflow)?,
+		};
+		check_id(start)?;
+		let len = read(buf)?;
+		let last = start.checked_add(len).ok_or(Error::Overflow)?;
+		check_id(last)?;
+		let end = last + 1;
+		skips.push(start..end);
+		prev_end = Some(end);
+	}
+	Ok(skips)
+}
+
+fn validate_skips(skips: &[ops::Range<u64>]) -> Result<()> {
+	let mut prev_end: Option<u64> = None;
+	for run in skips {
+		if run.start >= run.end {
+			return Err(Error::Table);
+		}
+		check_id(run.start)?;
+		check_id(run.end - 1)?;
+		if prev_end.is_some_and(|prev| run.start <= prev) {
+			return Err(Error::Sequence);
+		}
+		prev_end = Some(run.end);
+	}
+	Ok(())
 }
 
 fn write(buf: &mut impl BufMut, value: u64) -> Result<()> {
@@ -408,6 +674,22 @@ mod tests {
 		let name = start.name().unwrap();
 		assert_eq!(Name::parse(&name).unwrap(), Name::Object(start));
 
+		let skip = skip_name(ID_MAX).unwrap();
+		assert_eq!(parse_skip(&skip).unwrap(), ID_MAX);
+		assert!(skip_name(0).unwrap() < skip_name(1).unwrap());
+		for bad_skip in [
+			"",
+			"7",
+			"000000000000000000x",
+			"0009007199254740992",
+			"skip-0000000000000000000",
+		] {
+			assert!(
+				matches!(parse_skip(bad_skip), Err(Error::Path(_)) | Err(Error::Id(_))),
+				"{bad_skip}"
+			);
+		}
+
 		assert_eq!(Name::parse(".info").unwrap(), Name::Info);
 		assert_eq!(Name::parse("end").unwrap(), Name::End);
 		for bad in [
@@ -418,6 +700,7 @@ mod tests {
 			"0009007199254740992-0000000000000000000",
 			// Main builds before the format shipped added the first frame's timestamp.
 			"0000000000000000007-0000000000000000002-0000000000000000009",
+			"skip-0000000000000000000",
 		] {
 			assert!(
 				matches!(Name::parse(bad), Err(Error::Path(_)) | Err(Error::Id(_))),
@@ -459,8 +742,9 @@ mod tests {
 					frames: vec![frame(Some(12), b"ccc")],
 				},
 			],
+			skips: None,
 		};
-		let bytes = object.encode(true).unwrap();
+		let bytes = object.encode(2, true).unwrap();
 		assert_eq!(Object::decode(bytes.clone(), true).unwrap(), object);
 		assert!(Object::decode(bytes, false).is_err());
 		assert_eq!(object.start().unwrap(), Start { group: 3, frame: 4 });
@@ -470,6 +754,7 @@ mod tests {
 		let split = Object {
 			frame_start: 4,
 			entries: vec![object.entries[0].clone()],
+			skips: None,
 		};
 		assert_eq!(split.next().unwrap(), Position::group(4));
 	}
@@ -483,12 +768,14 @@ mod tests {
 				end: None,
 				frames: vec![frame(None, b"x"), frame(None, b"yz")],
 			}],
+			skips: None,
 		};
-		let bytes = object.encode(false).unwrap();
+		let bytes = object.encode(2, false).unwrap();
 		// Version, frame start, one entry: sequence 2, no end, two frame lengths, then payloads.
 		assert_eq!(bytes.as_ref(), &[VERSION as u8, 0, 1, 2, 0, 2, 1, 2, b'x', b'y', b'z']);
 		assert_eq!(Object::decode(bytes.clone(), false).unwrap(), object);
-		assert!(matches!(object.encode(true), Err(Error::Timing)));
+		assert!(matches!(object.encode(2, true), Err(Error::Timing)));
+		assert!(matches!(object.encode(3, false), Err(Error::Version(3))));
 	}
 
 	#[test]
@@ -500,18 +787,19 @@ mod tests {
 				frames: Vec::new(),
 				end: Some(12),
 			}],
+			skips: None,
 		};
 		for timed in [false, true] {
-			let bytes = object.encode(timed).unwrap();
+			let bytes = object.encode(2, timed).unwrap();
 			assert_eq!(bytes.as_ref(), &[2, 3, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
 			assert_eq!(Object::decode(bytes, timed).unwrap(), object);
 		}
 		assert_eq!(object.start().unwrap(), Start { group: 7, frame: 3 });
 		assert_eq!(object.next().unwrap(), Position::group(8));
 		object.entries[0].end = Some(u64::MAX);
-		assert_eq!(Object::decode(object.encode(true).unwrap(), true).unwrap(), object);
+		assert_eq!(Object::decode(object.encode(2, true).unwrap(), true).unwrap(), object);
 		object.entries[0].end = Some(6);
-		assert!(object.encode(true).is_err());
+		assert!(object.encode(2, true).is_err());
 		assert!(Object::decode(&[2, 3, 1, 7, 2, 12, 0][..], true).is_err());
 		assert!(Object::decode(&[2, 0, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0][..], true).is_err());
 	}
@@ -519,7 +807,7 @@ mod tests {
 	#[test]
 	fn malformed_objects_are_refused() {
 		let empty = Object::default();
-		assert!(matches!(empty.encode(true), Err(Error::Empty)));
+		assert!(matches!(empty.encode(2, true), Err(Error::Empty)));
 
 		let descending = Object {
 			frame_start: 0,
@@ -535,8 +823,9 @@ mod tests {
 					frames: vec![frame(None, b"b")],
 				},
 			],
+			skips: None,
 		};
-		assert!(matches!(descending.encode(false), Err(Error::Sequence)));
+		assert!(matches!(descending.encode(2, false), Err(Error::Sequence)));
 
 		let no_frames = Object {
 			frame_start: 0,
@@ -545,8 +834,9 @@ mod tests {
 				end: None,
 				frames: Vec::new(),
 			}],
+			skips: None,
 		};
-		assert!(matches!(no_frames.encode(false), Err(Error::Table)));
+		assert!(matches!(no_frames.encode(2, false), Err(Error::Table)));
 
 		let good = Object {
 			frame_start: 0,
@@ -555,8 +845,9 @@ mod tests {
 				end: None,
 				frames: vec![frame(None, b"abc")],
 			}],
+			skips: None,
 		}
-		.encode(false)
+		.encode(2, false)
 		.unwrap();
 		// Truncated payload, trailing bytes, and an absurd count.
 		assert!(Object::decode(&good[..good.len() - 1], false).is_err());
@@ -567,8 +858,8 @@ mod tests {
 			Object::decode(&[VERSION as u8, 0, 0x7f][..], false),
 			Err(Error::Table)
 		));
-		// Release wrote version 1, and main builds before the format shipped wrote 3 and 4.
-		for version in [1, 3, 4] {
+		// Version 1 predates declared group ends, and version 4 is unknown.
+		for version in [1, 4] {
 			assert!(matches!(
 				Object::decode(&[version, 0, 0][..], false),
 				Err(Error::Version(v)) if v == version as u64
@@ -583,17 +874,143 @@ mod tests {
 				end: None,
 				frames: vec![frame(None, b"abc")],
 			}],
+			skips: None,
 		};
-		let at_max = past.encode(false).unwrap();
+		let at_max = past.encode(2, false).unwrap();
 		assert_eq!(Object::decode(at_max, false).unwrap(), past);
 		past.frame_start = ID_MAX + 1;
-		assert!(matches!(past.encode(false), Err(Error::Id(_))));
+		assert!(matches!(past.encode(2, false), Err(Error::Id(_))));
 		let mut table = BytesMut::new();
 		for value in [VERSION, ID_MAX + 1, 1, 1, 0, 1, 3] {
 			write(&mut table, value).unwrap();
 		}
 		table.extend_from_slice(b"abc");
 		assert!(matches!(Object::decode(table.freeze(), false), Err(Error::Id(_))));
+	}
+
+	#[test]
+	fn v3_objects_store_inline_skips_before_payload() {
+		let object = Object {
+			frame_start: 0,
+			entries: vec![
+				Entry {
+					sequence: 2,
+					end: None,
+					frames: vec![frame(None, b"a")],
+				},
+				Entry {
+					sequence: 10,
+					end: None,
+					frames: vec![frame(None, b"bb")],
+				},
+			],
+			skips: Some(vec![0..2, 3..5, 7..10]),
+		};
+		let bytes = object.encode(3, false).unwrap();
+		assert!(matches!(object.encode(2, false), Err(Error::Version(2))));
+		// Version 3, frame_start 0, 2 entries, then skip table (3 runs), then payloads "abb".
+		assert_eq!(bytes[0], 3);
+		assert_eq!(&bytes[bytes.len() - 3..], b"abb");
+		assert_eq!(Object::decode(bytes, false).unwrap(), object);
+
+		// A v3 object with no skips preserves the v3 distinction from v2 (`None`).
+		let empty_skips = Object {
+			frame_start: 0,
+			entries: vec![Entry {
+				sequence: 0,
+				end: None,
+				frames: vec![frame(None, b"x")],
+			}],
+			skips: Some(Vec::new()),
+		};
+		let bytes = empty_skips.encode(3, false).unwrap();
+		assert_eq!(bytes.as_ref(), &[3, 0, 1, 0, 0, 1, 1, 0, b'x']);
+		assert_eq!(Object::decode(bytes, false).unwrap(), empty_skips);
+
+		// A continuation object allows skips after its first entry and refuses ones at or below it.
+		let mut continuation = Object {
+			frame_start: 2,
+			entries: vec![
+				Entry {
+					sequence: 3,
+					end: Some(4),
+					frames: vec![frame(None, b"a")],
+				},
+				Entry {
+					sequence: 8,
+					end: None,
+					frames: vec![frame(None, b"b")],
+				},
+			],
+			skips: Some(std::iter::once(5..8).collect()),
+		};
+		let bytes = continuation.encode(3, false).unwrap();
+		assert_eq!(Object::decode(bytes, false).unwrap(), continuation);
+		continuation.skips = Some(std::iter::once(0..3).collect());
+		assert!(matches!(continuation.encode(3, false), Err(Error::Sequence)));
+		continuation.skips = Some(std::iter::once(3..4).collect());
+		assert!(matches!(continuation.encode(3, false), Err(Error::Sequence)));
+
+		// Invalid inline skip tables are refused.
+		let invalid_cases = [
+			std::iter::once(5..5).collect(),  // empty
+			vec![1..3, 3..5],                 // adjacent (uncoalesced)
+			vec![4..6, 2..3],                 // unsorted
+			std::iter::once(2..4).collect(),  // overlaps entry 2
+			std::iter::once(9..11).collect(), // past last entry 10
+		];
+		for bad in invalid_cases {
+			let mut candidate = object.clone();
+			candidate.skips = Some(bad);
+			assert!(candidate.encode(3, false).is_err());
+		}
+	}
+
+	#[test]
+	fn skip_records_roundtrip_and_validate() {
+		let record = SkipRecord {
+			skips: vec![0..1, 2..5, ID_MAX..ID_MAX + 1],
+		};
+		let bytes = record.encode(3).unwrap();
+		assert_eq!(bytes[0], 3);
+		assert_eq!(SkipRecord::decode(bytes.clone()).unwrap(), record);
+		assert!(matches!(record.encode(2), Err(Error::Version(2))));
+
+		// Trailing bytes, empty record, and unsupported versions are refused.
+		let mut trailing = bytes.to_vec();
+		trailing.push(0);
+		assert!(matches!(SkipRecord::decode(&trailing[..]), Err(Error::Table)));
+		assert!(matches!(SkipRecord::default().encode(3), Err(Error::Empty)));
+		assert!(matches!(SkipRecord::decode(&[3, 0][..]), Err(Error::Empty)));
+		for version in [1, 2, 4] {
+			assert!(matches!(
+				SkipRecord::decode(&[version, 1, 0, 0][..]),
+				Err(Error::Version(v)) if v == version as u64
+			));
+		}
+		assert!(matches!(
+			SkipRecord {
+				skips: std::iter::once(ID_MAX + 1..ID_MAX + 2).collect(),
+			}
+			.encode(3),
+			Err(Error::Id(_))
+		));
+	}
+
+	#[test]
+	fn skip_set_coalesces_splits_and_removes() {
+		let mut set = SkipSet::default();
+		set.insert(5..8);
+		set.insert(2..5);
+		set.insert(8..10);
+		set.insert(12..15);
+		assert_eq!(set.clone().into_vec(), vec![2..10, 12..15]);
+
+		set.remove(4..6);
+		assert_eq!(set.clone().into_vec(), vec![2..4, 6..10, 12..15]);
+
+		assert_eq!(set.take_range(3..8), vec![3..4, 6..8]);
+		assert_eq!(set.into_vec(), vec![2..3, 8..10, 12..15]);
 	}
 
 	/// An end position past the format's IDs is refused, so replaying it can't overflow.

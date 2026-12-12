@@ -10,13 +10,25 @@ use crate::auth;
 pub struct Accepted {
 	handshake: moq_net::server::Handshake,
 	transport: moq_auth::Transport,
+	identity: Option<String>,
 }
 
 #[cfg(feature = "test-support")]
 impl Accepted {
-	/// Wrap `handshake`, reported to the auth decider as arriving over `transport`.
+	/// Wraps `handshake`, reported to the auth decider as arriving over `transport`.
 	pub fn new(handshake: moq_net::server::Handshake, transport: moq_auth::Transport) -> Self {
-		Self { handshake, transport }
+		Self {
+			handshake,
+			transport,
+			identity: None,
+		}
+	}
+
+	/// Reports `identity`, the peer the transport's own handshake verified, to the decider
+	/// as [`moq_auth::Request::identity`]. The relay's own listeners verify no such peer.
+	pub fn with_identity(mut self, identity: impl Into<String>) -> Self {
+		self.identity = Some(identity.into());
+		self
 	}
 }
 
@@ -71,6 +83,10 @@ pub(crate) trait Incoming: Sized {
 	fn with_limits(self, limits: moq_net::session::Limits) -> Self;
 	fn with_publisher(self, publish: moq_net::origin::Consumer) -> Self;
 	fn with_subscriber(self, subscribe: moq_net::origin::Producer) -> Self;
+	/// Publish nothing, clearing any origin the server's config set.
+	fn without_publisher(self) -> Self;
+	/// Subscribe to nothing, clearing any origin the server's config set.
+	fn without_subscriber(self) -> Self;
 
 	/// Answer the SETUP. A MoQ failure comes back as a bare [`moq_net::Error`].
 	async fn ok(self) -> anyhow::Result<(moq_net::Session, Self::Driver)>;
@@ -84,7 +100,7 @@ impl Incoming for moq_tokio::server::Request {
 	type Driver = ();
 
 	fn remote(&self) -> Option<std::net::SocketAddr> {
-		self.remote_addr()
+		self.link().remote
 	}
 
 	fn transport(&self) -> &'static str {
@@ -148,6 +164,14 @@ impl Incoming for moq_tokio::server::Request {
 		moq_tokio::server::Request::with_subscriber(self, subscribe)
 	}
 
+	fn without_publisher(self) -> Self {
+		moq_tokio::server::Request::without_publisher(self)
+	}
+
+	fn without_subscriber(self) -> Self {
+		moq_tokio::server::Request::without_subscriber(self)
+	}
+
 	async fn ok(self) -> anyhow::Result<(moq_net::Session, Self::Driver)> {
 		match moq_tokio::server::Request::ok(self).await {
 			Ok(session) => Ok((session, ())),
@@ -175,7 +199,9 @@ impl Incoming for Accepted {
 	}
 
 	fn admission(&self, auth: &auth::Auth) -> moq_auth::Request {
-		auth::request_for_setup(auth, &self.handshake, self.transport)
+		let mut request = auth::request_for_setup(auth, &self.handshake, self.transport);
+		request.identity = self.identity.clone();
+		request
 	}
 
 	async fn expired(&mut self) {
@@ -219,6 +245,16 @@ impl Incoming for Accepted {
 
 	fn with_subscriber(mut self, subscribe: moq_net::origin::Producer) -> Self {
 		self.handshake = self.handshake.with_subscriber(subscribe);
+		self
+	}
+
+	fn without_publisher(mut self) -> Self {
+		self.handshake = self.handshake.without_publisher();
+		self
+	}
+
+	fn without_subscriber(mut self) -> Self {
+		self.handshake = self.handshake.without_subscriber();
 		self
 	}
 

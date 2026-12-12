@@ -24,6 +24,7 @@ harness_browser_tests := '''
     ./harness.browser.ts
     ./net-cleanups.browser.ts
     ./open-gop.browser.ts
+    ./priming.browser.ts
     ./publish-ui.browser.ts
     ./qmux-datagrams.browser.ts
     ./source-selection.browser.ts
@@ -56,6 +57,7 @@ harness:
     python3 interop/report.test.py
     python3 interop/tone.test.py
     python3 mesh-replay/replay.test.py
+    python3 video-quality/analyze.test.py
     cd .. && bun test {{ replace(harness_compat_tests, "\n", " ") }}
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && bash ../../../../sh/local.sh bun test {{ replace(harness_browser_tests, "\n", " ") }}
@@ -68,21 +70,10 @@ harness:
 # `just test interop --publishers rust,python --subscribers rust,c`.
 # Finite track tails run too; `--tail` selects just the CLI FETCH close and Rust/Node/Bun tail checks.
 # `--versions ietf` reruns them with every client pinned to each even moq-transport draft.
-# Both runs first check the Rust/JS wire and session interop suites, in both directions.
+# `--changed BASE` picks clients based on the branch diff. Local `--all` overlaps matrix and tails.
 [positional-arguments]
 interop *args:
-    uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-net --features moq-net/async --lib \
-        auth_unsupported_interop \
-        ietf_compression_fallback_interop \
-        ietf_datagram_interop \
-        ietf_track_status_interop \
-        ietf_range_updates_interop \
-        tracks_interop \
-        meta_interop \
-        varint_interop \
-        --run-ignored all
-    ./interop/interop.sh "$@"
+    bash interop/run.sh "$@"
 
 # The harnesses append one record per case to HARNESS_RESULTS; flags link the page to its
 # workflow run. See interop/report.py.
@@ -124,9 +115,9 @@ smoke *args:
 portrait:
     ./portrait/run.sh
 
-# Import a VR180 MP4 with ambisonic Opus and check demo/vr lays it out by the catalog's VR fields.
-vr:
-    ./vr/run.sh
+# Publish the generated CEA-608 fixture and check moq-watch draws its extracted CC1 track on time.
+cc608:
+    ./cc608/run.sh
 
 # Negative control: no publisher, every subscriber must time out (proves the
 
@@ -177,6 +168,17 @@ native-play:
 [positional-arguments]
 audio-quality *args:
     ./audio-quality/run.sh "$@"
+
+# Encodes and transcodes each corpus clip through moq-video and moq-transcode, scores every
+# output frame with VMAF against its source, and grades each row's VMAF floors and GoP pop
+# ceilings in video-quality/budgets.json. Narrow it with `--clips screen --kinds encode`;
+# `--list` prints the rows, and `--enforce --host <host>` fails on a breach, as nightly does.
+# See video-quality/README.md.
+
+# Score encoded and transcoded video against its source with VMAF.
+[positional-arguments]
+video-quality *args:
+    cd {{ quote(invocation_directory()) }} && {{ quote(source_directory() / "video-quality" / "run.sh") }} "$@"
 
 # Measure 22 push-to-talk presses on the browser defaults over an ideal local path.
 push-to-talk:

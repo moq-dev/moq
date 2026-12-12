@@ -20,10 +20,20 @@
 //! `VariableBitRate` with `VBVMaxBitRate` let a second run 15% over, and the
 //! low-latency rate control ignores `DataRateLimits`.
 //!
+//! VideoToolbox holds the limit by dropping frames, a frame that would break it
+//! coming back with no sample. [`Config::frame_drops`] set to
+//! [`FrameDrops::Never`] leaves the limit off and keeps the average alone, which
+//! VideoToolbox aims at without dropping but overshoots under a scene that needs
+//! more (noise under 250 kbit/s ran to 720). Apple promises neither: that
+//! `Never` holds is measured. Apple also says a QP ceiling may drop frames "to
+//! maintain bitrate and QP goals", but with only the average set, an M5 Pro
+//! coded every frame under a held ceiling of 20, 30, or 40 (H.264 and H.265,
+//! noise and still pictures, 320x240 and 720p, caps of 50 kbit/s to 1 Mbit/s),
+//! running over the cap instead, so `Never` keeps the ceiling.
+//!
 //! Hand-written on the raw `objc2-video-toolbox` bindings; there's no
 //! higher-level crate we trust. The backend is `!Send` and a direct `Encoder` is
-//! thread-bound with it; only the Apple `Sink::Inner` keeps the serialized
-//! `Send` wrapper, safe because `Sink` serializes every call.
+//! thread-bound with it; a `Sink` builds, drives, and drops it on its own thread.
 
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
@@ -59,7 +69,7 @@ use objc2_video_toolbox::{
 	kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
 };
 
-use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, keyframe_nal};
 use crate::color::{Matrix, Primaries, Transfer};
 use crate::frame::Surface;
@@ -167,14 +177,25 @@ impl Drop for Session {
 	}
 }
 
+/// `kVTInvalidSessionErr`: the system tore the session down under us, as iOS
+/// does to a hardware encoder while its app is in the background.
+const INVALID_SESSION: i32 = -12903;
+
 pub(crate) struct VideoToolbox {
 	session: Session,
+	/// What the session was opened with, to open it again after the system
+	/// invalidates it.
+	config: Config,
+	/// The rate last set, which a reopened session takes over.
+	bitrate: u64,
 	/// `{ ForceKeyFrame: true }`, built once and reused for forced IDRs.
 	force_keyframe: CFRetained<CFDictionary>,
 	framerate_numerator: i32,
 	framerate_denominator: i64,
 	/// The limit's short window, [`BURST_FRAMES`] at the frame rate.
 	burst: Duration,
+	/// Whether the limit is set, which is what lets VideoToolbox drop a frame.
+	frame_drops: FrameDrops,
 	frame_index: i64,
 	/// A cut whose frame VideoToolbox dropped, carried to the next frame so the
 	/// group it asked for still opens.
@@ -229,12 +250,17 @@ impl VideoToolbox {
 			f64::from(BURST_FRAMES) * f64::from(config.framerate.denominator())
 				/ f64::from(config.framerate.numerator()),
 		);
-		set_rate(&session, config.resolved_bitrate().as_bps(), burst)?;
+		let frame_drops = config.frame_drops;
+		set_rate(&session, config.resolved_bitrate().as_bps(), burst, frame_drops)?;
+		let limit = match frame_drops {
+			FrameDrops::Allowed => format!("a {BURST_FRAMES}-frame and 1 s limit at the bitrate"),
+			FrameDrops::Never => "an average at the bitrate, no frame dropping".to_string(),
+		};
 		// The floor is the quality; without one (before macOS 13 and iOS 16) the
 		// limit alone holds the rate, still never past the bitrate.
 		let rate = match set_qp(&session, config)? {
-			Some(qp) => format!("{qp} under a {BURST_FRAMES}-frame and 1 s limit at the bitrate"),
-			None => format!("{BURST_FRAMES}-frame and 1 s limit at the bitrate"),
+			Some(qp) => format!("{qp} under {limit}"),
+			None => limit,
 		};
 		set_number(
 			&session,
@@ -296,19 +322,34 @@ impl VideoToolbox {
 			.map_err(|_| Error::codec(anyhow::anyhow!("VideoToolbox frame-rate numerator exceeds i32")))?;
 		Ok(Self {
 			session,
+			config: config.clone(),
+			bitrate: config.resolved_bitrate().as_bps(),
 			force_keyframe,
 			framerate_numerator,
 			framerate_denominator: i64::from(config.framerate.denominator()),
 			burst,
+			frame_drops,
 			frame_index: 0,
 			keyframe_pending: false,
-			applied: Applied::new(preset, format!("{controls}, {rate}")),
+			applied: Applied::new(preset, format!("{controls}, {rate}")).with_frame_drops(frame_drops),
 		})
 	}
 }
 
-impl Backend for VideoToolbox {
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+impl VideoToolbox {
+	/// Open the session again with the same settings and the current rate,
+	/// after the system invalidated the last one. The next frame opens a group,
+	/// since the new session carries no reference frames.
+	fn reopen(&mut self) -> Result<(), Error> {
+		let bitrate = self.bitrate;
+		*self = Self::new(&self.config)?;
+		self.bitrate = bitrate;
+		set_rate(&self.session, bitrate, self.burst, self.frame_drops)
+	}
+
+	/// Encode one frame, or return `Ok(false)` when the system had invalidated
+	/// the session, leaving nothing encoded.
+	fn encode_once(&mut self, frame: &Frame, cut: bool) -> Result<bool, Error> {
 		self.session.sink.error = None;
 		// `complete_frames` below forces this frame out before returning, so every
 		// access unit the callback sees until then came from it.
@@ -346,6 +387,9 @@ impl Backend for VideoToolbox {
 				ptr::null_mut(),
 			)
 		};
+		if status == INVALID_SESSION {
+			return Ok(false);
+		}
 		if status != 0 {
 			return Err(Error::codec(anyhow::anyhow!(
 				"VTCompressionSessionEncodeFrame failed: {status}"
@@ -367,7 +411,23 @@ impl Backend for VideoToolbox {
 		}
 		// A dropped frame comes back with no packet and no error.
 		self.keyframe_pending = cut && self.session.sink.ready.len() == before;
-		Ok(())
+		Ok(true)
+	}
+}
+
+impl Backend for VideoToolbox {
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+		if self.encode_once(frame, cut)? {
+			return Ok(());
+		}
+		tracing::info!("VideoToolbox session invalidated; reopening it");
+		self.reopen()?;
+		match self.encode_once(frame, true)? {
+			true => Ok(()),
+			false => Err(Error::codec(anyhow::anyhow!(
+				"VideoToolbox invalidated a newly opened session ({INVALID_SESSION})"
+			))),
+		}
 	}
 
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
@@ -382,7 +442,9 @@ impl Backend for VideoToolbox {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// Both rate keys are settable on a live session and take effect without
 		// an IDR, which is exactly what the rate control loop wants.
-		set_rate(&self.session, bitrate, self.burst)
+		set_rate(&self.session, bitrate, self.burst, self.frame_drops)?;
+		self.bitrate = bitrate;
+		Ok(())
 	}
 
 	fn can_cut(&self) -> bool {
@@ -400,13 +462,22 @@ impl Backend for VideoToolbox {
 
 /// Hold every second of output, and every `burst`, to `bitrate`, the average
 /// aimed at too, as Apple asks alongside a limit (VideoToolbox still aims about
-/// 30% below the limit).
-fn set_rate(session: &VTCompressionSession, bitrate: u64, burst: Duration) -> Result<(), Error> {
+/// 30% below the limit). With `frame_drops` ruled out, only the average is set,
+/// since the limit is what VideoToolbox drops frames to hold.
+fn set_rate(
+	session: &VTCompressionSession,
+	bitrate: u64,
+	burst: Duration,
+	frame_drops: FrameDrops,
+) -> Result<(), Error> {
 	set_number(
 		session,
 		unsafe { kVTCompressionPropertyKey_AverageBitRate },
 		clamp_i32(bitrate),
 	)?;
+	if frame_drops == FrameDrops::Never {
+		return Ok(());
+	}
 	let bytes = |window: Duration| CFNumber::new_f64(bitrate as f64 / 8.0 * window.as_secs_f64());
 	let limits = [burst, Duration::from_secs(1)].map(|window| [bytes(window), CFNumber::new_f64(window.as_secs_f64())]);
 	let limits: Vec<&CFNumber> = limits.iter().flatten().map(|number| &**number).collect();
@@ -711,6 +782,34 @@ mod tests {
 		value.downcast_ref::<CFNumber>().unwrap().as_i32().unwrap()
 	}
 
+	/// iOS invalidates a hardware session while its app is in the background.
+	/// The next frame reopens it at the rate last set and opens a group, rather
+	/// than failing the stream.
+	#[test]
+	fn an_invalidated_session_reopens_at_the_current_rate_with_a_keyframe() {
+		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let size = config.size();
+		let frame = |index: u64| {
+			Frame::new(
+				moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+				Surface::I420(I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap()),
+			)
+		};
+		let mut encoder = VideoToolbox::new(&config).unwrap();
+		assert_eq!(encoder.encode_all(&frame(0), false).unwrap().len(), 1);
+		assert!(!encoder.encode_all(&frame(1), false).unwrap()[0].keyframe);
+		encoder.set_bitrate(123_000).unwrap();
+		unsafe { encoder.session.invalidate() };
+
+		let packets = encoder.encode_all(&frame(2), false).unwrap();
+		assert_eq!(packets.len(), 1);
+		assert!(packets[0].keyframe, "a reopened session has no reference frame");
+		assert_eq!(
+			read_number(&encoder.session, unsafe { kVTCompressionPropertyKey_AverageBitRate }),
+			123_000
+		);
+	}
+
 	/// Opening says whether VideoToolbox chose hardware, so a software fallback shows in logs.
 	#[test]
 	#[tracing_test::traced_test]
@@ -901,6 +1000,35 @@ mod tests {
 				moved.peak <= 250_000,
 				"{codec:?}: the limit did not follow set_bitrate: {moved:?}"
 			);
+		}
+	}
+
+	/// With frame drops ruled out, every frame comes out under a cap far below
+	/// what fresh noise costs, with or without a QP ceiling, which reaches the
+	/// session.
+	#[test]
+	fn with_frame_drops_ruled_out_every_frame_comes_out() {
+		use super::super::test_util::noise_units;
+
+		let ceiling_key = CFString::from_static_str(MAX_QP);
+		for codec in [Codec::H264, Codec::H265] {
+			for max in [None, Some(20), Some(40)] {
+				let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+				config.backend = crate::encode::Backend::Named(NAME.into());
+				config.codec = codec;
+				config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
+				config.frame_drops = FrameDrops::Never;
+				config.qp = Qp::default().with_max(max);
+				let encoder = VideoToolbox::new(&config).unwrap();
+				assert_eq!(encoder.applied().frame_drops, FrameDrops::Never, "{codec:?}");
+				if let Some(max) = max
+					&& supports(&encoder.session, &ceiling_key).unwrap()
+				{
+					assert_eq!(read_number(&encoder.session, &ceiling_key), i32::from(max), "{codec:?}");
+				}
+				let (fed, units) = noise_units(&config, 30).unwrap();
+				assert_eq!(units, fed, "{codec:?} under {max:?} dropped a frame");
+			}
 		}
 	}
 

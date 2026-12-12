@@ -393,6 +393,7 @@ trait Rendition<R>: Send + Sync {
 	fn set(&mut self, config: R) -> crate::Result<()>;
 	fn config(&self) -> crate::Result<R>;
 	fn replace(&mut self, config: R) -> crate::Result<()>;
+	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
 	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()>;
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
 	fn fresh(
@@ -435,6 +436,10 @@ where
 
 	fn replace(&mut self, config: R) -> crate::Result<()> {
 		self.replace(config)
+	}
+
+	fn replace_on_drop(&mut self, config: R) -> crate::Result<()> {
+		self.replace_on_drop(config)
 	}
 
 	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()> {
@@ -588,6 +593,7 @@ where
 		Ok(Guard {
 			rendition: rendition.as_mut(),
 			config: Some(config),
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -629,9 +635,15 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 }
 
 /// A published rendition config edited in place.
+///
+/// Dropping it publishes the edit as a dropped [`catalog::Guard`](crate::catalog::Guard) does: a
+/// failed publish drops the catalog tracks, and a panic while it is held publishes nothing. Call
+/// [`commit`](Self::commit) to get the error instead.
 pub struct Guard<'a, R> {
 	rendition: &'a mut dyn Rendition<R>,
 	config: Option<R>,
+	/// Whether the guard opened during an unwind, whose edit is whole and publishes as usual.
+	unwinding: bool,
 }
 
 impl<R> Guard<'_, R> {
@@ -675,8 +687,13 @@ impl<R> Drop for Guard<'_, R> {
 		let Some(config) = self.config.take() else {
 			return;
 		};
-		if let Err(err) = self.rendition.replace(config) {
-			tracing::error!(%err, "failed to publish modified rendition");
+		// A panic that began while the guard was held may have torn the edit: discard it, as the
+		// catalog's own guard does.
+		if std::thread::panicking() && !self.unwinding {
+			return;
+		}
+		if let Err(err) = self.rendition.replace_on_drop(config) {
+			tracing::error!(%err, "refused a modified rendition on guard drop");
 		}
 	}
 }
@@ -813,6 +830,13 @@ where
 	/// would sidestep group/keyframe invariants.
 	pub fn track(&self) -> &moq_net::track::Producer {
 		&self.inner
+	}
+
+	/// The start of the newest group the track holds, in its timescale, a discontinuity's marker
+	/// included: a group starting below it would be a rewind.
+	pub(crate) fn newest_start(&self) -> Option<moq_net::Timestamp> {
+		let scale = self.inner.info().timescale?;
+		moq_net::Timestamp::new(self.inner.largest()?.group, scale).ok()
 	}
 
 	/// The exclusive presentation end earlier groups have reached, if any.

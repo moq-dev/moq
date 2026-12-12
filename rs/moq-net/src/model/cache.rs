@@ -1,14 +1,17 @@
 //! A shared byte budget for cached groups, repaid by write-time eviction.
 //!
 //! Every group charges its cached bytes into a [`Pool`] through a crate-internal
-//! `Charge`, billed to its track's `Track` account. The pool itself never evicts: it is
-//! a handful of atomic counters. While the pool is over capacity, each track accrues
+//! `Charge`, billed to its track's `Track` account. Charging is a handful of atomic
+//! counters. While the pool is over capacity, each track accrues
 //! eviction debt as it writes (`accrue`),
 //! sized proportionally to what it wrote, and pays that debt by aborting its own oldest
 //! groups with `Error::Stream(StreamError::Evicted)`. Reclamation is therefore
 //! distributed across every writing track and converges on the capacity without any
 //! global eviction task. A capacity below what the pool pins (each live track's newest
 //! group) converges on the pins instead: nothing owes debt for bytes no eviction can free.
+//! The one eviction the pool runs itself is on [`Pool::resize`]: a shrink evicts the
+//! stalest whole groups across its tracks at once, so idle tracks give back what the
+//! new target no longer fits rather than waiting for writes that may never come.
 //!
 //! Cross-track ordering comes from one statistic: the mean last-access time of the
 //! evictable population (every cached group except each live track's protected latest).
@@ -39,6 +42,18 @@
 //! ingests bills its live edge there, and a session past its budget pays with its own
 //! live edges in delivery's priority order, never another session's.
 //!
+//! Two more kinds of group outlast pressure, though never idle expiry. A pool with a floor
+//! ([`Config::with_floor`]) keeps the recent groups behind the live edge of every track that
+//! entered on an [`origin::Link::Local`](crate::origin::Link::Local) handle (an in-process
+//! publisher or a client session), never a peer's or upstream's copy, which a cache can fetch
+//! again. A session's floors bill its live-edge budget: a session past it first gives up its
+//! floors' protection, then sheds live edges. Floors with no budget over them are kept only
+//! while they fit the capacity beside everything else the pool spares. And a consumer in this
+//! process can [`Pin`] cached groups it still needs (a segmenter's listed segments, a
+//! recorder's unwritten groups), within the pool's pin budget ([`Config::with_pins`]), for as
+//! long as it holds the pin. A pin never stops idle expiry, so a consumer that stalls holding
+//! one keeps only what idle expiry spares anyway, such as a live track's latest group.
+//!
 //! A bare pool is inert by default ([`Pool::unbounded`]): publishers and subscribers
 //! that never set a capacity or expiry pay only a couple of atomic counters, and
 //! register nothing. A standalone [`origin`](crate::origin::Config) enables
@@ -49,11 +64,12 @@ use crate::util::SendCell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use super::origin::Link;
 use super::track::{self, Position, TrackState};
 use super::{expiry, flate, group};
 
@@ -102,6 +118,8 @@ pub const DEFAULT_EXPIRY: Duration = Duration::from_secs(30);
 pub struct Config {
 	capacity: Option<u64>,
 	expiry: Option<Duration>,
+	pins: Option<u64>,
+	floor: Duration,
 }
 
 impl Config {
@@ -129,16 +147,45 @@ impl Config {
 		self.expiry = expiry.into();
 		self
 	}
+
+	/// Set the bytes consumer [`Pin`]s may hold in all. `None` leaves them unbounded.
+	///
+	/// A pin that would take the pool past this budget is refused. Pinned groups that grow
+	/// afterwards (an open group still being written) can carry it past the budget until
+	/// their pins drop. Live edges and floors cost it nothing themselves, though a pin over one
+	/// spends it like any other.
+	pub fn with_pins(mut self, budget: impl Into<Option<u64>>) -> Self {
+		self.pins = budget.into();
+		self
+	}
+
+	/// Keep about `floor` of recent groups behind the live edge of every track that entered on
+	/// an [`origin::Link::Local`](crate::origin::Link::Local) handle, past cache pressure. Zero,
+	/// the default, keeps none.
+	///
+	/// The floor is the newest groups whose successors arrived within `floor`, never spanning
+	/// longer than the cache retains the track. A peer's or upstream's copy keeps none: a cache
+	/// can fetch it again. Floors bill their session's `session::Limits::live_edges`, and a
+	/// session past it first gives up its floors' protection (leaving those groups to
+	/// eviction), then sheds a live edge. Floors with no such budget over them are kept only
+	/// while they fit the capacity beside what pressure always spares. Idle expiry still
+	/// reclaims them.
+	pub fn with_floor(mut self, floor: Duration) -> Self {
+		self.floor = floor;
+		self
+	}
 }
 
 /// A shared cache policy and byte budget; cloning shares both.
 ///
 /// The pool tracks how many payload bytes are cached across every registered group,
-/// plus the mean last-access time of the evictable groups. It never
-/// evicts on its own: tracks accrue eviction debt as they write and evict their own
-/// oldest groups to pay it. Idle expiration runs during [`Self::poll`]. The capacity is
+/// plus the mean last-access time of the evictable groups. Tracks accrue eviction debt
+/// as they write and evict their own oldest groups to pay it; a shrinking
+/// [`Self::resize`] evicts across them at once. Idle expiration runs during
+/// [`Self::poll`]. The capacity is
 /// therefore a target usage converges toward, not a hard limit: carried debt, capped
-/// payments, and the always-protected live edge all let usage transiently exceed it.
+/// payments, and what pressure never evicts (live edges, consumer [`Pin`]s, and floors) all
+/// let usage exceed it.
 #[derive(Clone)]
 pub struct Pool {
 	// Every track and handoff registry reaches back into group state, so the cell
@@ -155,12 +202,30 @@ impl Default for Pool {
 struct Inner {
 	// Total bytes currently charged, including per-entry overhead.
 	used: AtomicU64,
+	// Every byte ever charged, never decremented: what [`Pool::poll_charged`] waits on.
+	charged: AtomicU64,
+	// The least total a [`Pool::poll_charged`] waiter waits for; u64::MAX while none does, so
+	// a charge checks one atomic before taking `charge_waiters`.
+	charge_wake: AtomicU64,
+	charge_waiters: Mutex<kio::WaiterList>,
 	// u64::MAX means unbounded.
 	capacity: AtomicU64,
 	// The part of `used` no eviction can reclaim while its track lives: each track's live
-	// edge (see [`Footprint`]) and spare encoder. Signed: a footprint that flips while one of its bytes is
-	// mid-update pins it an instant early or late, which may dip this below zero.
+	// edge (see [`Footprint`]) and spare encoder, the floors of sessions with a live-edge budget,
+	// and consumer pins. Signed: a footprint that flips while one of its bytes is mid-update
+	// pins it an instant early or late, which may dip this below zero.
 	pinned: AtomicI64,
+	// Bytes consumer pins hold, which their budget bounds, all within `pinned` whatever else
+	// keeps them. Signed as `pinned` is.
+	pins: AtomicI64,
+	// What consumer pins may hold in all; `None` is unbounded.
+	pin_budget: Option<u64>,
+	// The recent groups a local track keeps past pressure; zero keeps none.
+	floor: Duration,
+	// The part of `used` the floors of sessions with no live-edge budget hold, apart from
+	// `pinned`: only spared while it fits the capacity beside the pins (see
+	// [`Pool::floors_fit`]). Signed as `pinned` is.
+	floating: AtomicI64,
 	// The part of `used` fills hold for their readers, apart from `pinned`: only spared while
 	// it fits the capacity beside the pins (see [`Pool::holds_fit`]). Signed as `pinned` is.
 	fill_held: AtomicI64,
@@ -177,8 +242,8 @@ struct Inner {
 	access_sum: AtomicU64,
 	access_count: AtomicU64,
 	// Live track accounts, so [`Pool::sweep`] can expire idle groups in a track that
-	// has stopped writing. Empty and never touched when expiry is disabled: the byte
-	// budget needs no registry, since a track that never writes never grows the pool.
+	// has stopped writing and [`Pool::resize`] can evict from one. Empty and never touched
+	// while the pool has neither a capacity nor an expiry.
 	// Weak, because a track owns its account and the account must not outlive it.
 	tracks: kio::Lock<BTreeMap<Id, Weak<Track>>>,
 	// The first instant a driver supplied, and the latest as micros past it, so reading
@@ -236,8 +301,15 @@ impl Pool {
 		Self {
 			inner: Arc::new(SendCell::new(Inner {
 				used: AtomicU64::new(0),
+				charged: AtomicU64::new(0),
+				charge_wake: AtomicU64::new(u64::MAX),
+				charge_waiters: Mutex::default(),
 				capacity: AtomicU64::new(config.capacity.unwrap_or(u64::MAX)),
 				pinned: AtomicI64::new(0),
+				pins: AtomicI64::new(0),
+				pin_budget: config.pins,
+				floor: config.floor,
+				floating: AtomicI64::new(0),
 				fill_held: AtomicI64::new(0),
 				recorded: AtomicU64::new(0),
 				expiry,
@@ -272,10 +344,31 @@ impl Pool {
 		self.inner.used.load(Ordering::Relaxed)
 	}
 
-	/// The part of [`Self::used`] no eviction can reclaim while its tracks live: every live
-	/// track's newest group and spare encoder.
+	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
+	/// track's newest group and spare encoder, floors while they are protected, and
+	/// consumer [`Pin`]s.
 	pub fn pinned(&self) -> u64 {
+		match self.floors_fit() {
+			true => self.kept().saturating_add(self.floating()),
+			false => self.kept(),
+		}
+	}
+
+	/// What pressure spares whatever the capacity: live edges, the floors a live-edge budget
+	/// bounds, and consumer pins.
+	fn kept(&self) -> u64 {
 		self.inner.pinned.load(Ordering::Relaxed).max(0).unsigned_abs()
+	}
+
+	/// Bytes consumer pins hold.
+	#[cfg(test)]
+	pub(super) fn pins(&self) -> u64 {
+		self.inner.pins.load(Ordering::Relaxed).max(0).unsigned_abs()
+	}
+
+	/// Bytes the floors of sessions with no live-edge budget hold.
+	fn floating(&self) -> u64 {
+		self.inner.floating.load(Ordering::Relaxed).max(0).unsigned_abs()
 	}
 
 	/// Bytes fills hold for their readers, apart from what live edges pin.
@@ -287,13 +380,56 @@ impl Pool {
 	fn count(&self, class: Class, n: u64, add: bool) {
 		let counter = match class {
 			Class::Pinned => &self.inner.pinned,
+			Class::Floor => &self.inner.floating,
 			Class::Held => &self.inner.fill_held,
 			Class::Free => return,
 		};
+		Self::bump(counter, n, add);
+	}
+
+	/// Count `n` bytes a consumer pin holds into, or out of, the pin budget, whatever class
+	/// they count in: a pin over a live edge or a floor still spends it.
+	fn count_pins(&self, n: u64, add: bool) {
+		Self::bump(&self.inner.pins, n, add);
+	}
+
+	fn bump(counter: &AtomicI64, n: u64, add: bool) {
 		match add {
 			true => counter.fetch_add(n.cast_signed(), Ordering::Relaxed),
 			false => counter.fetch_sub(n.cast_signed(), Ordering::Relaxed),
 		};
+	}
+
+	/// Whether the floors of sessions with no live-edge budget fit the capacity beside what
+	/// pressure always spares, so eviction spares them too. Past that, their groups are
+	/// evicted like any other: such floors never keep the pool past its capacity.
+	pub(super) fn floors_fit(&self) -> bool {
+		self.kept().saturating_add(self.floating()) <= self.inner.capacity.load(Ordering::Relaxed)
+	}
+
+	/// Reserve `size` bytes of the pin budget for a pin about to mark its groups, or `false`
+	/// when they would take consumer pins past it. Release it with [`Self::unreserve_pins`]
+	/// once the groups count: the reservation only keeps two racing pins from both fitting.
+	pub(super) fn reserve_pins(&self, size: u64) -> bool {
+		let Some(budget) = self.inner.pin_budget else {
+			return true;
+		};
+		self.inner
+			.pins
+			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pins| {
+				let fits = pins.max(0).unsigned_abs().saturating_add(size) <= budget;
+				fits.then(|| pins.saturating_add(size.min(i64::MAX.unsigned_abs()).cast_signed()))
+			})
+			.is_ok()
+	}
+
+	/// Release a reservation [`Self::reserve_pins`] made.
+	pub(super) fn unreserve_pins(&self, size: u64) {
+		if self.inner.pin_budget.is_some() {
+			self.inner
+				.pins
+				.fetch_sub(size.min(i64::MAX.unsigned_abs()).cast_signed(), Ordering::Relaxed);
+		}
 	}
 
 	/// Whether what fills hold fits the capacity beside the pins, so eviction spares it. Past
@@ -336,10 +472,11 @@ impl Pool {
 		self.inner.recorded.load(Ordering::Relaxed)
 	}
 
-	/// What usage converges toward: the capacity, or the pinned bytes when they are more,
-	/// since nothing can reclaim those. Holds never raise it: they fit within the capacity.
+	/// What usage converges toward: the capacity, or what pressure always spares when that is
+	/// more, since nothing can reclaim it. Holds and unbudgeted floors never raise it: they fit
+	/// within the capacity.
 	fn target(&self) -> u64 {
-		self.inner.capacity.load(Ordering::Relaxed).max(self.pinned())
+		self.inner.capacity.load(Ordering::Relaxed).max(self.kept())
 	}
 
 	/// How far usage is past [`Self::target`], if it is: all that eviction, shedding, and
@@ -350,11 +487,58 @@ impl Pool {
 
 	/// Change the capacity. `None` makes the pool unbounded.
 	///
-	/// Takes effect as tracks write: a shrink leaves the pool over budget, which every
-	/// subsequent write pays down proportionally. Nothing is reclaimed synchronously.
+	/// A capacity below what is cached evicts the stalest unprotected groups before
+	/// returning, tracks idle or not, until usage is back within the target or nothing
+	/// evictable is left: every live track's newest group stays, as do consumer [`Pin`]s and
+	/// floors (unbudgeted ones only while they fit the new capacity). A resize to the same
+	/// capacity retries what aged since. Only tracks opened while the pool had a capacity
+	/// or an expiry are reached; the rest pay as they write. Takes track locks: call with
+	/// none held.
 	pub fn resize(&self, capacity: impl Into<Option<u64>>) {
 		let capacity = capacity.into().unwrap_or(u64::MAX);
 		self.inner.capacity.store(capacity, Ordering::Relaxed);
+		self.reclaim();
+	}
+
+	/// Evict toward [`Self::target`] across every registered track, without waiting for a
+	/// write: what a shrink owes is paid even while publishers are idle.
+	///
+	/// Each round splits the excess among the tracks that paid in the last and offers every
+	/// track that share, paid stalest first and only with whole groups past the pool's mean
+	/// access time, never readers' records, frames being read, or a live edge. Every track
+	/// stays in the rounds: evicting raises the mean, so a track with nothing stale in one
+	/// round may have some in the next. Pinned groups and floors are passed over as live edges
+	/// are. A track's last victim may overshoot its share, but
+	/// each pays at most what is still owed and the pass stops at the first track that finds
+	/// the pool within its target, so the whole pass overshoots by at most one group. Once a
+	/// round frees nothing, what remains is fresh or protected, and writes pay it as they come.
+	fn reclaim(&self) {
+		if self.excess().is_none() {
+			return;
+		}
+		self.reclaim_held();
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
+		let mut payers = tracks.len();
+		while payers > 0
+			&& let Some(excess) = self.excess()
+			&& self.reclaimable() > 0
+		{
+			let share = excess.div_ceil(u64::try_from(payers).unwrap_or(u64::MAX));
+			payers = 0;
+			for track in &tracks {
+				let Some(owed) = self.excess() else {
+					return;
+				};
+				if track.reclaim(share.min(owed)) > 0 {
+					payers += 1;
+				}
+			}
+		}
+	}
+
+	/// How much recent history each local track keeps past pressure; see [`Config::with_floor`].
+	pub(super) fn floor(&self) -> Duration {
+		self.inner.floor
 	}
 
 	/// The wall-clock LRU window, or `None` when idle content is never reclaimed.
@@ -613,8 +797,8 @@ impl Pool {
 		}
 	}
 
-	/// Enter a track account into the sweep registry, which only a pool with idle
-	/// reclamation keeps, so a bare pool stays free of bookkeeping.
+	/// Enter a track account into the sweep registry, which only a pool with a capacity or an
+	/// expiry keeps, so a bare pool stays free of bookkeeping.
 	fn register(&self, track: &Arc<Track>) {
 		self.inner.tracks.lock().insert(track.id, Arc::downgrade(track));
 	}
@@ -640,6 +824,17 @@ impl Pool {
 	/// Charge `n` more cached bytes.
 	pub(super) fn add(&self, n: u64) {
 		self.inner.used.fetch_add(n, Ordering::Relaxed);
+		// SeqCst pairs with `poll_charged`: either this sees its threshold, or it sees this total.
+		let charged = self.inner.charged.fetch_add(n, Ordering::SeqCst).saturating_add(n);
+		if charged >= self.inner.charge_wake.load(Ordering::SeqCst) {
+			self.inner.wake_charged();
+		}
+	}
+
+	/// Every byte ever charged into the pool, never decremented as groups go: what
+	/// [`PoolWeak::poll_charged`] waits on.
+	pub fn charged(&self) -> u64 {
+		self.inner.charged.load(Ordering::SeqCst)
 	}
 
 	/// Release `n` cached bytes.
@@ -732,6 +927,53 @@ impl PoolWeak {
 	pub fn upgrade(&self) -> Option<Pool> {
 		self.inner.upgrade().map(|inner| Pool { inner })
 	}
+
+	/// Wait until [`Pool::charged`] reaches `at`, resolving to the total then, or to `None`
+	/// once every strong handle has dropped.
+	///
+	/// Waits without keeping the pool alive, so a background resizer can wake on the pool's
+	/// growth and still stop with it.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_charged(&self, waiter: &kio::Waiter, at: u64) -> Poll<Option<u64>> {
+		let Some(inner) = self.inner.upgrade() else {
+			return Poll::Ready(None);
+		};
+		let charged = inner.charged.load(Ordering::SeqCst);
+		if charged >= at {
+			return Poll::Ready(Some(charged));
+		}
+		{
+			let mut waiters = inner.charge_waiters.lock().unwrap_or_else(PoisonError::into_inner);
+			waiter.register(&mut waiters);
+			inner.charge_wake.fetch_min(at, Ordering::SeqCst);
+		}
+		// A charge that crossed `at` before the threshold was stored never saw it.
+		let charged = inner.charged.load(Ordering::SeqCst);
+		if charged >= at {
+			return Poll::Ready(Some(charged));
+		}
+		Poll::Pending
+	}
+}
+
+impl Inner {
+	/// Wake every [`PoolWeak::poll_charged`] waiter, which re-arms the least threshold it
+	/// still waits for.
+	fn wake_charged(&self) {
+		let mut waiters = {
+			let mut waiters = self.charge_waiters.lock().unwrap_or_else(PoisonError::into_inner);
+			self.charge_wake.store(u64::MAX, Ordering::SeqCst);
+			waiters.take()
+		};
+		waiters.wake();
+	}
+}
+
+impl Drop for Inner {
+	fn drop(&mut self) {
+		// A waiter holds only a weak handle: tell it the pool is gone.
+		self.wake_charged();
+	}
 }
 
 impl std::fmt::Debug for PoolWeak {
@@ -757,8 +999,15 @@ const EDGE_SLACK: usize = 64;
 /// the session causing it. Each edge first sheds the frames its readers took, then
 /// everything; the one being written keeps its newest frame. The default is unbounded and
 /// costs nothing.
+///
+/// The session's floors bill here too: before shedding any live edge, a session past its
+/// limit gives up its floors' protection, leaving their groups to eviction.
 #[derive(Clone, Default)]
-pub(crate) struct Edges(Option<Arc<EdgesInner>>);
+pub(crate) struct Edges {
+	budget: Option<Arc<EdgesInner>>,
+	// The link the tracks entered on: only a local one keeps the pool's floor.
+	link: Link,
+}
 
 /// Where a live edge pays in its session's order: its track's rank, lowest first, then the
 /// session's count of edge moves when it last moved, oldest first.
@@ -785,6 +1034,9 @@ struct EdgesInner {
 	// Held through a reclaim, so one that finds no taken frame listed never sheds a whole
 	// edge while another is still shedding the taken frames it popped.
 	reclaiming: Mutex<()>,
+	// The tracks with a floor billing here, which a reclaim releases before it sheds
+	// any live edge.
+	floors: Mutex<BTreeMap<Id, Weak<Track>>>,
 	// Run once when a reclaim's whole-edge pass starts, so a test can move edges mid-pass.
 	#[cfg(test)]
 	started: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -796,8 +1048,9 @@ type TakenKey = (EdgeKey, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "sessions set it"))]
 	pub(crate) fn new(limit: Option<u64>) -> Self {
-		Self(limit.map(|limit| {
+		let budget = limit.map(|limit| {
 			Arc::new(EdgesInner {
 				limit,
 				used: AtomicI64::new(0),
@@ -806,16 +1059,68 @@ impl Edges {
 				tracks: AtomicUsize::new(0),
 				taken: Mutex::default(),
 				reclaiming: Mutex::default(),
+				floors: Mutex::default(),
 				#[cfg(test)]
 				started: Mutex::default(),
 			})
-		}))
+		});
+		Self {
+			budget,
+			link: Link::Local,
+		}
+	}
+
+	/// The same budget for tracks that entered on `link`: only a local one keeps a floor.
+	pub(crate) fn with_link(mut self, link: Link) -> Self {
+		self.link = link;
+		self
+	}
+
+	/// Whether a budget bounds the session, which its floors then bill.
+	fn bounded(&self) -> bool {
+		self.budget.is_some()
+	}
+
+	/// Whether `size` more bytes fit the session's budget.
+	fn room(&self, size: u64) -> bool {
+		self.budget.as_ref().is_none_or(|inner| {
+			let used = inner.used.load(Ordering::Relaxed).max(0).unsigned_abs();
+			used.saturating_add(size) <= inner.limit
+		})
+	}
+
+	/// List `track` as holding a floor, for a reclaim to release.
+	fn floored(&self, track: &Arc<Track>) {
+		if let Some(inner) = &self.budget {
+			inner
+				.floors
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.insert(track.id, Arc::downgrade(track));
+		}
+	}
+
+	/// Release floors, one track at a time, until the session is back within its budget.
+	/// Takes track locks: call with none held.
+	fn release_floors(&self) {
+		let Some(inner) = &self.budget else {
+			return;
+		};
+		while self.excess().is_some() {
+			let track = inner.floors.lock().unwrap_or_else(PoisonError::into_inner).pop_first();
+			let Some((_, track)) = track else {
+				return;
+			};
+			if let Some(track) = track.upgrade() {
+				track.release_floor();
+			}
+		}
 	}
 
 	/// Whether a reclaim holds the session's reclaim lock now.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn reclaiming(&self) -> bool {
-		self.0
+		self.budget
 			.as_ref()
 			.is_some_and(|inner| inner.reclaiming.try_lock().is_err())
 	}
@@ -823,7 +1128,7 @@ impl Edges {
 	/// Run `hook` once the next reclaim's whole-edge pass starts.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn on_pass(&self, hook: impl FnOnce() + Send + 'static) {
-		if let Some(inner) = &self.0 {
+		if let Some(inner) = &self.budget {
 			*inner.started.lock().unwrap() = Some(Box::new(hook));
 		}
 	}
@@ -831,45 +1136,47 @@ impl Edges {
 	/// Bytes the session's live edges bill now.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(super) fn used(&self) -> u64 {
-		self.0
+		self.budget
 			.as_ref()
 			.map_or(0, |inner| inner.used.load(Ordering::Relaxed).max(0).unsigned_abs())
 	}
 
 	fn add(&self, n: u64) {
-		if let Some(inner) = &self.0 {
+		if let Some(inner) = &self.budget {
 			inner.used.fetch_add(n.cast_signed(), Ordering::Relaxed);
 		}
 	}
 
 	fn sub(&self, n: u64) {
-		if let Some(inner) = &self.0 {
+		if let Some(inner) = &self.budget {
 			inner.used.fetch_sub(n.cast_signed(), Ordering::Relaxed);
 		}
 	}
 
 	/// How far past its limit the session is, if it is.
 	fn excess(&self) -> Option<u64> {
-		let inner = self.0.as_ref()?;
+		let inner = self.budget.as_ref()?;
 		let used = inner.used.load(Ordering::Relaxed).max(0).unsigned_abs();
 		used.checked_sub(inner.limit).filter(|excess| *excess > 0)
 	}
 
-	/// Pay the session's excess with its live edges in order, lowest rank and oldest first,
-	/// in two passes. The first sheds the frames readers took, which no reader is owed,
+	/// Pay the session's excess with its floors' protection, then its live edges in order,
+	/// lowest rank and oldest first, in two passes. The first sheds the frames readers took, which no reader is owed,
 	/// visiting only the edges a reader took one of since a reclaim last visited them. Only
 	/// once none is left does the second shed every frame of an edge (aborting a copy still
 	/// receiving one), which then leaves the order until it grows again. `writer`'s edge,
 	/// being written, instead sheds its older frames in its turn and stays queued.
 	/// Takes track locks: call with none held.
 	fn reclaim(&self, writer: &Track) {
-		let Some(inner) = &self.0 else {
+		let Some(inner) = &self.budget else {
 			return;
 		};
 		// Opened first, so it drops last: a shed's wakes go out once the lock is released,
 		// since a woken task polled inline may settle a write here and reclaim again.
 		let _hold = kio::hold();
 		let _reclaiming = inner.reclaiming.lock().unwrap_or_else(PoisonError::into_inner);
+		// Floors go first: giving up their protection costs no reader anything now.
+		self.release_floors();
 		while self.excess().is_some() {
 			let track = {
 				let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
@@ -940,7 +1247,7 @@ impl Edges {
 	/// so the two always agree. Drops the entries of tracks gone since once they clearly
 	/// outnumber the live ones, as [`Self::queue`] does.
 	fn list(&self, track: &Arc<Track>, again: bool) {
-		let Some(inner) = &self.0 else {
+		let Some(inner) = &self.budget else {
 			return;
 		};
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
@@ -965,7 +1272,7 @@ impl Edges {
 
 	/// The first current entry in the order from `from` on, dropping the stale ones before it.
 	fn next(&self, mut from: Bound<EdgeKey>) -> Option<(EdgeKey, Arc<Track>, u64)> {
-		let inner = self.0.as_ref()?;
+		let inner = self.budget.as_ref()?;
 		let mut order = inner.order.lock().unwrap_or_else(PoisonError::into_inner);
 		loop {
 			let (key, (weak, moves)) = order.range((from, Bound::Unbounded)).next()?;
@@ -983,7 +1290,7 @@ impl Edges {
 	/// Queue `track`'s live edge at its rank and last move, replacing nothing: an entry it
 	/// left at another rank or move turns stale.
 	fn queue(&self, track: &Arc<Track>) {
-		let Some(inner) = &self.0 else {
+		let Some(inner) = &self.budget else {
 			return;
 		};
 		let mut order = inner.order.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1005,7 +1312,7 @@ impl Edges {
 
 	/// Move `track`'s live edge to a newer group, queued as the session's newest.
 	fn moved(&self, track: &Arc<Track>) {
-		let Some(inner) = &self.0 else {
+		let Some(inner) = &self.budget else {
 			track.moves.fetch_add(1, Ordering::Relaxed);
 			return;
 		};
@@ -1023,7 +1330,7 @@ impl Edges {
 
 	/// Drop `track`'s listing, if it has one: the edge whose readers took frames left it.
 	fn unlist(&self, track: &Arc<Track>) {
-		let Some(inner) = &self.0 else {
+		let Some(inner) = &self.budget else {
 			return;
 		};
 		if !track.taken.load(Ordering::SeqCst) {
@@ -1039,7 +1346,7 @@ impl Edges {
 
 impl std::fmt::Debug for Edges {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match &self.0 {
+		match &self.budget {
 			Some(inner) => f
 				.debug_struct("Edges")
 				.field("used", &inner.used.load(Ordering::Relaxed))
@@ -1130,8 +1437,9 @@ pub(super) struct Track {
 
 	// What keys this account in the pool's deadlines, sweep registry, and edge lists.
 	id: Id,
-	// Whether this account is in the pool's sweep registry: not when the pool has no
-	// expiry window (nothing is registered) or for the detached default account.
+	// Whether this account is in the pool's sweep registry: not when the pool had neither a
+	// capacity nor an expiry as the track opened (nothing is registered) or for the
+	// detached default account.
 	swept: bool,
 
 	// The track's reads parked on their drift budget. Here because this account is the
@@ -1196,6 +1504,7 @@ struct Readers {
 #[derive(Default)]
 struct Largest {
 	position: Option<Position>,
+	reported: Option<Position>,
 	status: LargestGroup,
 	// The track ended, so no newer position can follow.
 	ended: bool,
@@ -1255,6 +1564,12 @@ impl Track {
 		self.largest.read().position
 	}
 
+	/// The source's greatest reported frame position, independent of cached writes.
+	#[cfg(feature = "async")]
+	pub(super) fn reported_largest(&self) -> Option<Position> {
+		self.largest.read().reported
+	}
+
 	/// Whether the largest group's content may still grow.
 	pub(super) fn largest_open(&self) -> bool {
 		let largest = self.largest.read();
@@ -1270,6 +1585,7 @@ impl Track {
 	/// The source reported `position` as its largest, its group ended there when `finished`.
 	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) {
 		let mut largest = self.largest.lock();
+		largest.reported = largest.reported.max(Some(position));
 		if largest.position.is_none_or(|current| position > current) {
 			largest.advance(position);
 		}
@@ -1284,10 +1600,7 @@ impl Track {
 
 	/// End the largest stream once the track ends: no newer frame can follow.
 	pub(super) fn end_largest(&self) {
-		let mut largest = self.largest.lock();
-		if !largest.ended {
-			largest.ended = true;
-		}
+		self.largest.lock().ended = true;
 	}
 
 	/// Poll for a largest location within `bounds` newer than `seen`, recording it there.
@@ -1338,10 +1651,11 @@ impl Track {
 		edges: Edges,
 		state: kio::Weak<TrackState>,
 	) -> Arc<Self> {
-		if let Some(inner) = &edges.0 {
+		if let Some(inner) = &edges.budget {
 			inner.tracks.fetch_add(1, Ordering::Relaxed);
 		}
-		let pool_expires = pool.expiry().is_some();
+		// A capacity can shrink under an idle track, which `Pool::resize` then reaches here.
+		let pool_expires = pool.expiry().is_some() || pool.capacity().is_some();
 		let track = Arc::new(Self {
 			pool,
 			frames,
@@ -1390,6 +1704,45 @@ impl Track {
 	/// The track holding this account's groups, while it is still open.
 	pub(super) fn track(&self) -> Option<kio::Producer<TrackState>> {
 		self.state.upgrade()
+	}
+
+	/// How much recent history the track keeps past pressure as a floor behind its live edge,
+	/// zero for none: the pool's for a track that entered on a local link, none for a copy.
+	pub(super) fn floor(&self) -> Duration {
+		match self.edges.link {
+			Link::Local => self.pool.floor(),
+			Link::Peer | Link::Upstream => Duration::ZERO,
+		}
+	}
+
+	/// Admit `size` bytes more to the track's floor: always while its session has no budget, in
+	/// which case the pool decides what fits ([`Pool::floors_fit`]), and otherwise only while
+	/// they fit that budget, so a floor never costs a live edge. Lists the track for a reclaim
+	/// past the budget to release its floor.
+	pub(super) fn floor_admit(self: &Arc<Self>, size: u64, listed: bool) -> bool {
+		if !self.edges.room(size) {
+			return false;
+		}
+		if !listed {
+			self.edges.floored(self);
+		}
+		true
+	}
+
+	/// Whether the track's floor is spared now: always within its session's budget, and
+	/// otherwise only while the pool's unbudgeted floors fit its capacity.
+	pub(super) fn floor_kept(&self) -> bool {
+		self.edges.bounded() || self.pool.floors_fit()
+	}
+
+	/// Give up the track's floor, its session past its budget. Takes the track lock: call
+	/// with none held.
+	fn release_floor(&self) {
+		if let Some(state) = self.state.upgrade()
+			&& let Ok(mut state) = state.write()
+		{
+			state.release_floor();
+		}
 	}
 
 	/// The live edge moved to a newer group: queue it as its session's newest. Called under
@@ -1522,7 +1875,7 @@ impl Track {
 	/// How a group's reader progress reaches this track's session, `None` while it has no
 	/// live-edge budget to shed taken frames toward.
 	pub(super) fn report(self: &Arc<Self>, charge: &Charge) -> Option<Report> {
-		self.edges.0.as_ref()?;
+		self.edges.budget.as_ref()?;
 		Some(Report {
 			track: self.clone(),
 			footprint: charge.footprint.clone(),
@@ -1537,6 +1890,7 @@ impl Track {
 			track: Some(self.clone()),
 			bytes: ENTRY_OVERHEAD,
 			access,
+			demoted: false,
 			counted: false,
 			footprint: Arc::new(Footprint {
 				content: AtomicU64::new(0),
@@ -1545,7 +1899,7 @@ impl Track {
 			}),
 			content: 0,
 			whole: false,
-			held: AtomicBool::new(false),
+			marks: AtomicU8::new(0),
 		}
 	}
 
@@ -1635,6 +1989,20 @@ impl Track {
 		}
 	}
 
+	/// Pay up to `share` bytes of the pool's excess with this track's stale whole groups,
+	/// without waiting for a write. Returns what it freed. An ended track pays nothing: its
+	/// channel no longer grants the lock, and the sweep expires what stale consumers still
+	/// hold. Takes the track lock: call with none held.
+	pub(super) fn reclaim(&self, share: u64) -> u64 {
+		let Some(state) = self.state.upgrade() else {
+			return 0;
+		};
+		let Ok(mut state) = state.write() else {
+			return 0;
+		};
+		state.reclaim(share)
+	}
+
 	/// Settle from [`Pool::sweep`], dating activity and expiring every idle candidate.
 	pub(super) fn sweep(&self) {
 		self.settle_inner(None, true);
@@ -1717,8 +2085,13 @@ impl Track {
 
 impl Drop for Track {
 	fn drop(&mut self) {
-		if let Some(inner) = &self.edges.0 {
+		if let Some(inner) = &self.edges.budget {
 			inner.tracks.fetch_sub(1, Ordering::Relaxed);
+			inner
+				.floors
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.remove(&self.id);
 		}
 		if self
 			.encoder
@@ -1737,6 +2110,43 @@ impl Drop for Track {
 		if let Some(at) = self.wakes.wall_armed() {
 			self.pool.inner.wall.lock().due.remove(&(at, self.id));
 		}
+	}
+}
+
+/// A consumer's hold on cached groups of one track, which pressure eviction passes over until
+/// this drops or the track ends.
+///
+/// Made by [`crate::track::Consumer::pin`]. It protects the groups only in this process's
+/// cache, never on the relays upstream. Idle expiry still reclaims a pinned group nobody
+/// touches for the pool's window, so a consumer pinning what it is about to read loses nothing
+/// to it. Pinned bytes count toward [`Pool::pinned`] and the pool's pin budget
+/// ([`Config::with_pins`]).
+#[must_use = "dropping a pin releases it"]
+pub struct Pin {
+	track: Arc<Track>,
+	id: u64,
+}
+
+impl Pin {
+	pub(super) fn new(track: Arc<Track>, id: u64) -> Self {
+		Self { track, id }
+	}
+}
+
+impl Drop for Pin {
+	fn drop(&mut self) {
+		// An ended track takes no write: its groups go with their consumers, pins and all.
+		if let Some(state) = self.track.state.upgrade()
+			&& let Ok(mut state) = state.write()
+		{
+			state.unpin(self.id);
+		}
+	}
+}
+
+impl std::fmt::Debug for Pin {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Pin").field("id", &self.id).finish_non_exhaustive()
 	}
 }
 
@@ -1769,41 +2179,99 @@ const EDGE: u64 = 1 << 63;
 const FINAL: u64 = 1 << 62;
 /// The flag bit in a [`Footprint`]'s counts: set while a fill holds its group for a reader.
 const HELD: u64 = 1 << 61;
+/// The flag bit in a [`Footprint`]'s counts: set while a consumer [`Pin`] holds its group.
+const PIN: u64 = 1 << 59;
+/// The flag bit in a [`Footprint`]'s counts: set while its group is in its track's floor.
+const FLOOR: u64 = 1 << 58;
 /// The byte count under a [`Footprint`]'s flags.
-const BYTES: u64 = !(EDGE | FINAL | HELD);
+const BYTES: u64 = !(EDGE | FINAL | HELD | PIN | FLOOR);
+
+/// Why eviction passes over a cached group beside its being the live edge, which a group's
+/// copies share through their [`Siblings`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+	/// A fill holds it for a reader: spared only while the holds fit.
+	Held,
+	/// A consumer [`Pin`] holds it.
+	Pinned,
+	/// It is in its track's floor.
+	Floor,
+}
+
+impl Mark {
+	pub(super) const ALL: [Self; 3] = [Self::Held, Self::Pinned, Self::Floor];
+
+	/// Its bit in a set of marks.
+	fn bit(self) -> u8 {
+		match self {
+			Self::Held => 1,
+			Self::Pinned => 2,
+			Self::Floor => 4,
+		}
+	}
+
+	/// Its flag in a [`Footprint`]'s counts.
+	fn flag(self) -> u64 {
+		match self {
+			Self::Held => HELD,
+			Self::Pinned => PIN,
+			Self::Floor => FLOOR,
+		}
+	}
+}
 
 /// Which of the [`Pool`]'s counters a byte counts in, if any.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
-	/// A live edge's, which no eviction reclaims while its track lives.
+	/// A live edge's, a consumer pin's, or the floor of a session whose budget bounds it: no
+	/// eviction reclaims it while its track lives.
 	Pinned,
+	/// The floor of a session with no budget, spared only while such floors fit.
+	Floor,
 	/// A group a fill holds for a reader, spared only while the holds fit.
 	Held,
 	/// Anything eviction may take.
 	Free,
 }
 
-/// Which counter content counted under `flags` falls in: a whole live edge's is pinned, and
-/// any other held group's held.
-fn content_class(flags: u64) -> Class {
-	if flags & (EDGE | FINAL) == EDGE | FINAL {
-		Class::Pinned
-	} else if flags & HELD != 0 {
-		Class::Held
-	} else {
-		Class::Free
-	}
+/// Which part of a group's bytes a [`Footprint`] count holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+	/// Its frames, which a live edge sheds as it grows.
+	Content,
+	/// Its entry overhead and codec state.
+	Fixed,
 }
 
-/// Which counter fixed bytes counted under `flags` fall in: a live edge's are pinned, and any
-/// other held group's held.
-fn fixed_class(flags: u64) -> Class {
-	if flags & EDGE != 0 {
-		Class::Pinned
-	} else if flags & HELD != 0 {
-		Class::Held
-	} else {
-		Class::Free
+impl Part {
+	/// Which counter bytes of this part counted under `flags` fall in, for a track whose session
+	/// has a budget when `bounded`: a live edge's fixed bytes and a whole one's content are
+	/// pinned, as are a consumer's pin and a budgeted floor, then an unbudgeted floor and a
+	/// fill's hold, in that order. The pin budget counts pinned bytes apart (see
+	/// [`Pool::count_pins`]).
+	fn class(self, flags: u64, bounded: bool) -> Class {
+		let edge = match self {
+			Self::Content => flags & (EDGE | FINAL) == EDGE | FINAL,
+			Self::Fixed => flags & EDGE != 0,
+		};
+		let floor = flags & FLOOR != 0;
+		if edge || flags & PIN != 0 || (floor && bounded) {
+			Class::Pinned
+		} else if floor {
+			Class::Floor
+		} else if flags & HELD != 0 {
+			Class::Held
+		} else {
+			Class::Free
+		}
+	}
+
+	/// Whether bytes of this part counted under `flags` bill the session's budget: a live
+	/// edge's content, and every byte of a floor. A live edge's fixed costs never do: they
+	/// scale with the tracks a session holds, which its stream credit bounds, and shedding can
+	/// never free them. A floor's scale with its groups, so the budget bounds them.
+	fn billed(self, flags: u64) -> bool {
+		flags & FLOOR != 0 || (self == Self::Content && flags & EDGE != 0)
 	}
 }
 
@@ -1813,11 +2281,10 @@ fn fixed_class(flags: u64) -> Class {
 ///
 /// Its content bills the session, and is pinned once its group finished: a live edge still
 /// growing sheds its front under pool debt, while a whole one is what a new reader starts
-/// from. Its fixed costs, the [`ENTRY_OVERHEAD`] and codec state, are always pinned and
-/// never bill the session: they scale with the tracks a session holds, which its stream
-/// credit bounds, and shedding can never free them.
+/// from. Its fixed costs, the [`ENTRY_OVERHEAD`] and codec state, are always pinned; see
+/// [`Part`] for what else counts where.
 ///
-/// Each count is one atomic holding its flags in its top bits (no group bills 2^62 bytes),
+/// Each count is one atomic holding its flags in its top bits (no group bills 2^58 bytes),
 /// so a byte added while a flag flips is counted exactly once, by whichever came last.
 #[derive(Default)]
 pub(super) struct Footprint {
@@ -1834,41 +2301,55 @@ impl Footprint {
 		self.slot.load(Ordering::Relaxed)
 	}
 
-	/// Count `n` more content bytes, returning whether they bill the session.
+	fn count(&self, part: Part) -> &AtomicU64 {
+		match part {
+			Part::Content => &self.content,
+			Part::Fixed => &self.fixed,
+		}
+	}
+
+	/// Count `n` bytes of `part` counted under `flags` in, or out of, the session and pool.
+	fn tally(track: &Track, part: Part, flags: u64, n: u64, add: bool) {
+		if part.billed(flags) {
+			match add {
+				true => track.edges.add(n),
+				false => track.edges.sub(n),
+			}
+		}
+		if flags & PIN != 0 {
+			track.pool.count_pins(n, add);
+		}
+		track.pool.count(part.class(flags, track.edges.bounded()), n, add);
+	}
+
+	/// Count `n` more content bytes, returning whether they are the live edge's.
 	fn add(&self, track: &Track, n: u64) -> bool {
 		let prior = self.content.fetch_add(n, Ordering::Relaxed);
-		let edge = prior & EDGE != 0;
-		if edge {
-			track.edges.add(n);
-		}
-		track.pool.count(content_class(prior), n, true);
-		edge
+		Self::tally(track, Part::Content, prior, n, true);
+		prior & EDGE != 0
 	}
 
 	/// Count `n` fewer content bytes, no more than it holds.
 	fn sub(&self, track: &Track, n: u64) {
 		let (prior, taken) = Self::take(&self.content, n);
-		if prior & EDGE != 0 {
-			track.edges.sub(taken);
-		}
-		track.pool.count(content_class(prior), taken, false);
+		Self::tally(track, Part::Content, prior, taken, false);
 	}
 
 	/// Count `n` more fixed bytes.
 	fn add_fixed(&self, track: &Track, n: u64) {
 		let prior = self.fixed.fetch_add(n, Ordering::Relaxed);
-		track.pool.count(fixed_class(prior), n, true);
+		Self::tally(track, Part::Fixed, prior, n, true);
 	}
 
 	/// Count `n` fewer fixed bytes, no more than it holds.
 	fn sub_fixed(&self, track: &Track, n: u64) {
 		let (prior, taken) = Self::take(&self.fixed, n);
-		track.pool.count(fixed_class(prior), taken, false);
+		Self::tally(track, Part::Fixed, prior, taken, false);
 	}
 
 	/// The group finished, so its content no longer grows.
 	fn finish(&self, track: &Track) {
-		self.flag_content(track, FINAL, true);
+		self.flag_part(track, Part::Content, FINAL, true);
 	}
 
 	fn promote(&self, track: &Track) {
@@ -1879,52 +2360,43 @@ impl Footprint {
 		self.flag(track, EDGE, false);
 	}
 
-	/// Count every byte held while a fill holds the group for a reader, or stop.
-	fn hold(&self, track: &Track, held: bool) {
-		self.flag(track, HELD, held);
+	/// Count every byte as `mark` says, or stop.
+	fn mark(&self, track: &Track, mark: Mark, on: bool) {
+		self.flag(track, mark.flag(), on);
 	}
 
 	/// Set or clear `flag` on both counts, moving their bytes between the session's edges and
 	/// the pool's counters as they change.
 	fn flag(&self, track: &Track, flag: u64, on: bool) {
-		self.flag_content(track, flag, on);
-		let prior = Self::set(&self.fixed, flag, on);
-		let now = Self::flagged(prior, flag, on);
-		Self::reclass(track, prior & BYTES, fixed_class(prior), fixed_class(now));
+		self.flag_part(track, Part::Content, flag, on);
+		self.flag_part(track, Part::Fixed, flag, on);
 	}
 
-	/// Move `bytes` from the pool's counter for `from` to the one for `to`.
-	fn reclass(track: &Track, bytes: u64, from: Class, to: Class) {
-		if from != to {
-			track.pool.count(from, bytes, false);
-			track.pool.count(to, bytes, true);
-		}
-	}
-
-	fn flag_content(&self, track: &Track, flag: u64, on: bool) {
-		let prior = Self::set(&self.content, flag, on);
-		let now = Self::flagged(prior, flag, on);
+	fn flag_part(&self, track: &Track, part: Part, flag: u64, on: bool) {
+		let prior = match on {
+			true => self.count(part).fetch_or(flag, Ordering::Relaxed),
+			false => self.count(part).fetch_and(!flag, Ordering::Relaxed),
+		};
+		let now = match on {
+			true => prior | flag,
+			false => prior & !flag,
+		};
 		let bytes = prior & BYTES;
-		match (prior & EDGE != 0, now & EDGE != 0) {
+		match (part.billed(prior), part.billed(now)) {
 			(false, true) => track.edges.add(bytes),
 			(true, false) => track.edges.sub(bytes),
 			_ => {}
 		}
-		Self::reclass(track, bytes, content_class(prior), content_class(now));
-	}
-
-	/// Set or clear `flag` on `count`, returning its prior value.
-	fn set(count: &AtomicU64, flag: u64, on: bool) -> u64 {
-		match on {
-			true => count.fetch_or(flag, Ordering::Relaxed),
-			false => count.fetch_and(!flag, Ordering::Relaxed),
+		match (prior & PIN != 0, now & PIN != 0) {
+			(false, true) => track.pool.count_pins(bytes, true),
+			(true, false) => track.pool.count_pins(bytes, false),
+			_ => {}
 		}
-	}
-
-	fn flagged(prior: u64, flag: u64, on: bool) -> u64 {
-		match on {
-			true => prior | flag,
-			false => prior & !flag,
+		let bounded = track.edges.bounded();
+		let (from, to) = (part.class(prior, bounded), part.class(now, bounded));
+		if from != to {
+			track.pool.count(from, bytes, false);
+			track.pool.count(to, bytes, true);
 		}
 	}
 
@@ -1947,7 +2419,8 @@ impl Footprint {
 /// So they bill the session together: while one copy is itself its track's cached live
 /// edge, they all do, a copy that aborted included, since its frames may still be what the
 /// live copy holds; once none is, none does. Once one finished the whole group, they are all
-/// whole. While a fill holds one, they are all held, for the same reason.
+/// whole. While a fill holds one, a consumer pins one, or a floor keeps one, they all are, for
+/// the same reason.
 #[derive(Default)]
 pub(super) struct Siblings(Mutex<Vec<Sibling>>);
 
@@ -1958,8 +2431,8 @@ struct Sibling {
 	edge: bool,
 	// Whether this copy finished the whole group, not just a range a transport bound cut.
 	whole: bool,
-	// Whether a fill holds this copy itself, not pinned for a sibling.
-	held: bool,
+	// The [`Mark`]s on this copy itself, not on a sibling.
+	marks: u8,
 }
 
 impl Siblings {
@@ -1977,14 +2450,14 @@ impl Siblings {
 			Some(sibling) => {
 				sibling.edge = charge.footprint.slot();
 				sibling.whole = charge.whole;
-				sibling.held = charge.is_held();
+				sibling.marks = charge.marks();
 			}
 			None => siblings.push(Sibling {
 				track: track.clone(),
 				footprint: charge.footprint.clone(),
 				edge: charge.footprint.slot(),
 				whole: charge.whole,
-				held: charge.is_held(),
+				marks: charge.marks(),
 			}),
 		}
 		Self::bill(&mut siblings);
@@ -2001,12 +2474,12 @@ impl Siblings {
 	}
 
 	/// Bill every copy while any is the live edge, pin every copy's content once any finished
-	/// the whole group, and count every byte held while a fill holds any, since a copy's frames
-	/// may be what that sibling holds. Forgets copies nothing bills any more.
+	/// the whole group, and mark every copy as any is marked, since a copy's frames may be what
+	/// that sibling holds. Forgets copies nothing bills any more.
 	fn bill(siblings: &mut Vec<Sibling>) {
 		siblings.retain(|sibling| Arc::strong_count(&sibling.footprint) > 1);
 		let edge = siblings.iter().any(|sibling| sibling.edge);
-		let held = siblings.iter().any(|sibling| sibling.held);
+		let marks = siblings.iter().fold(0, |marks, sibling| marks | sibling.marks);
 		if siblings.iter().any(|sibling| sibling.whole) {
 			for sibling in siblings.iter() {
 				sibling.footprint.finish(&sibling.track);
@@ -2017,7 +2490,9 @@ impl Siblings {
 				true => sibling.footprint.promote(&sibling.track),
 				false => sibling.footprint.demote(&sibling.track),
 			}
-			sibling.footprint.hold(&sibling.track, held);
+			for mark in Mark::ALL {
+				sibling.footprint.mark(&sibling.track, mark, marks & mark.bit() != 0);
+			}
 		}
 	}
 }
@@ -2039,9 +2514,16 @@ pub(super) struct Charge {
 	// The group's last-access stamp, shared with the handles that read it during a
 	// track scan. Only ever written here, under the group's state lock.
 	access: Arc<Access>,
-	// Whether `access` is currently a sample in the pool's access mean, i.e. the
-	// group is in the evictable population. A plain bool: it is only read while
-	// updating the mean, which the owning state's lock already serializes.
+	// Whether the group entered the evictable population: demoted from the live edge, or
+	// inserted behind it.
+	demoted: bool,
+	// Whether `access` is currently a sample in the pool's access mean: the group is in the
+	// evictable population and pressure does not always spare it (a consumer pin, or a floor
+	// its session's budget bounds), so old kept groups never drag the mean below every group
+	// pressure may take. An unbudgeted floor or a fill's hold stays sampled: each is spared
+	// only while it fits, and evicted against the mean like any other group past that. A plain bool: it only changes through
+	// `&mut self` and is only read while updating the mean, which the owning state's lock
+	// already serializes.
 	counted: bool,
 	// Every byte the group bills, its extras' included, and whether they bill its session's
 	// live edges.
@@ -2050,9 +2532,9 @@ pub(super) struct Charge {
 	content: u64,
 	// Whether this copy finished the whole group, which makes its siblings whole too.
 	whole: bool,
-	// Whether a fill holds this copy for a reader, which holds its siblings too. Atomic, since a
-	// hold goes through a shared guard.
-	held: AtomicBool,
+	// The [`Mark`]s on this copy, which mark its siblings too. Atomic, since a mark goes
+	// through a shared guard.
+	marks: AtomicU8,
 }
 
 /// The tick of one cached group's last cache access: its creation, every write, and
@@ -2200,13 +2682,28 @@ impl Charge {
 	/// or inserted behind it), sampling its access time into the pool's mean.
 	/// Idempotent.
 	pub(super) fn demote(&mut self) {
-		if let Some(track) = &self.track
-			&& !self.counted
-		{
-			track.pool.access_insert(self.accessed());
-			self.counted = true;
+		if self.track.is_some() {
+			self.demoted = true;
+			self.resample();
 		}
 		self.leave_edge();
+	}
+
+	/// Sample the group into the pool's access mean while it is evictable and pressure does not
+	/// always spare it, or take the sample out.
+	fn resample(&mut self) {
+		let Some(track) = &self.track else {
+			return;
+		};
+		let marks = self.marks();
+		let kept = marks & Mark::Pinned.bit() != 0 || (marks & Mark::Floor.bit() != 0 && track.edges.bounded());
+		let counted = self.demoted && !kept;
+		match (self.counted, counted) {
+			(false, true) => track.pool.access_insert(self.accessed()),
+			(true, false) => track.pool.access_remove(self.accessed()),
+			_ => {}
+		}
+		self.counted = counted;
 	}
 
 	/// Stop billing the session, as the group leaves the cache, without entering the
@@ -2223,26 +2720,47 @@ impl Charge {
 	/// demoted.
 	pub(super) fn promote(&mut self) {
 		if let Some(track) = &self.track
-			&& !self.counted
+			&& !self.demoted
 		{
 			self.footprint.promote(track);
 			self.footprint.slot.store(true, Ordering::Relaxed);
 		}
 	}
 
-	/// Count every byte the group bills held while a fill holds it for a reader, which eviction
-	/// and shedding pass over until the reader takes it, while the holds fit, or stop. Frames a sibling copy wrote first
-	/// bill that copy, so update its [`Siblings`] after.
+	/// Count every byte the group bills as `mark` says, or stop: held while a fill holds it for
+	/// a reader, pinned by a consumer, or in its track's floor, each of which eviction and
+	/// shedding pass over (see [`Part::class`]). A pinned group, or one in a floor its session's
+	/// budget bounds, also leaves the pool's access mean while marked. Frames a sibling copy wrote first bill that copy, so
+	/// update its [`Siblings`] after.
+	pub(super) fn mark(&mut self, mark: Mark, on: bool) {
+		self.flag(mark, on);
+		self.resample();
+	}
+
+	/// [`Self::mark`] a fill's hold through a shared guard, which wakes no reader: a held
+	/// group stays in the access mean, so no sample moves.
 	pub(super) fn hold(&self, held: bool) {
-		self.held.store(held, Ordering::Relaxed);
+		self.flag(Mark::Held, held);
+	}
+
+	fn flag(&self, mark: Mark, on: bool) {
+		match on {
+			true => self.marks.fetch_or(mark.bit(), Ordering::Relaxed),
+			false => self.marks.fetch_and(!mark.bit(), Ordering::Relaxed),
+		};
 		if let Some(track) = &self.track {
-			self.footprint.hold(track, held);
+			self.footprint.mark(track, mark, on);
 		}
 	}
 
-	/// Whether a fill holds this copy for a reader.
-	fn is_held(&self) -> bool {
-		self.held.load(Ordering::Relaxed)
+	/// Whether this copy itself carries `mark`.
+	pub(super) fn marked(&self, mark: Mark) -> bool {
+		self.marks() & mark.bit() != 0
+	}
+
+	/// The marks on this copy.
+	fn marks(&self) -> u8 {
+		self.marks.load(Ordering::Relaxed)
 	}
 
 	/// This copy finished, the `whole` group or only a range a transport bound cut: pin its
@@ -2301,21 +2819,21 @@ impl Charge {
 		self.track.as_ref()
 	}
 
-	/// Release everything this charge holds: bytes, overhead, a fill's hold, and the
-	/// access sample. Idempotent; used when the group aborts and clears its frames.
+	/// Release everything this charge holds: bytes, overhead, its marks, and the access
+	/// sample. Idempotent; used when the group aborts and clears its frames.
 	pub(super) fn clear(&mut self) {
 		self.leave_edge();
-		self.hold(false);
+		// Out of the evictable population first, so clearing the marks samples nothing back.
+		self.demoted = false;
+		for mark in Mark::ALL {
+			self.mark(mark, false);
+		}
 		if let Some(track) = &self.track {
 			self.footprint.sub(track, self.content);
 			self.footprint.sub_fixed(track, self.bytes - self.content);
 			self.content = 0;
 			track.pool.sub(self.bytes);
 			self.bytes = 0;
-			if self.counted {
-				track.pool.access_remove(self.accessed());
-				self.counted = false;
-			}
 		}
 	}
 }
@@ -2561,632 +3079,4 @@ impl Drop for Extra {
 }
 
 #[cfg(test)]
-mod test {
-	use super::*;
-
-	fn charge(pool: &Pool) -> Charge {
-		// No track behind the account: nothing here settles debt, it just accounts.
-		Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new()).charge()
-	}
-
-	fn bounded(capacity: u64) -> Pool {
-		let config = Config::default().with_capacity(capacity).with_expiry(DEFAULT_EXPIRY);
-		Pool::new(config)
-	}
-
-	/// Reuse transfers existing heap, concurrent users allocate separately, and only
-	/// one finished encoder stays parked until the account's final owner drops.
-	#[test]
-	fn encoder_spare_transfers_its_charge_without_write_debt() {
-		let pool = Pool::unbounded();
-		let charge = charge(&pool);
-		let first = charge.extra();
-		let second = charge.extra();
-		let account = charge.track.as_ref().unwrap();
-		account.take_written();
-		let encoder = first.take_encoder();
-		let concurrent = second.take_encoder();
-		assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
-		assert_eq!(account.take_written(), 2 * flate::ENCODER_HEAP);
-
-		first.park_encoder(encoder);
-		assert_eq!(first.size(), 0);
-		assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
-		let encoder = first.take_encoder();
-		assert_eq!(first.size(), flate::ENCODER_HEAP);
-		assert_eq!(account.take_written(), 0, "reuse must not inflate write debt");
-		first.park_encoder(encoder);
-		second.park_encoder(concurrent);
-		assert_eq!(second.size(), 0);
-		assert_eq!(pool.used(), ENTRY_OVERHEAD + flate::ENCODER_HEAP, "only one spare");
-
-		// A group and its inflated copy may outlive the track. They still own its
-		// account, so the parked encoder stays billed until that last owner drops.
-		drop(charge);
-		assert_eq!(pool.used(), flate::ENCODER_HEAP);
-		drop(first);
-		assert_eq!(pool.used(), flate::ENCODER_HEAP);
-		drop(second);
-		assert_eq!(pool.used(), 0);
-	}
-
-	struct Flag(std::sync::atomic::AtomicBool);
-
-	impl std::task::Wake for Flag {
-		fn wake(self: Arc<Self>) {
-			self.0.store(true, Ordering::SeqCst);
-		}
-	}
-
-	fn flag() -> (Arc<Flag>, kio::Waiter) {
-		let flag = Arc::new(Flag(Default::default()));
-		let waiter = kio::Waiter::new(std::task::Waker::from(flag.clone()));
-		(flag, waiter)
-	}
-
-	/// A wall-clock deadline armed after the driver collected wakes it to collect again by
-	/// then, and that collection releases the read parked on it. Before any collection,
-	/// nothing would release it, so the read waits for the first one to arm it then.
-	#[test]
-	fn wall_deadlines_wake_the_driver_and_then_the_read() {
-		let pool = Pool::unbounded();
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let now = super::super::clock::wall();
-		let at = now.saturating_add(Duration::from_secs(1));
-		let (read, reading) = flag();
-		track.watch_wall(at, &reading);
-
-		let (driver, driving) = flag();
-		assert_eq!(pool.poll(now, &driving), None, "an undriven pool indexes nothing");
-		assert!(
-			read.0.load(Ordering::SeqCst),
-			"the first collection never woke the read"
-		);
-		read.0.store(false, Ordering::SeqCst);
-		track.watch_wall(at, &reading);
-		assert!(
-			driver.0.load(Ordering::SeqCst),
-			"the driver slept through an earlier deadline"
-		);
-		assert_eq!(pool.poll(now, &driving), Some(at));
-
-		pool.poll(at.saturating_sub(Duration::from_millis(1)), &driving);
-		assert!(!read.0.load(Ordering::SeqCst), "released early");
-		assert_eq!(pool.poll(at, &driving), None);
-		assert!(read.0.load(Ordering::SeqCst), "the read was never released");
-	}
-
-	/// A fresh driver must hear deadlines armed after an empty collection, including
-	/// after the previous driver was dropped or a prior deadline drained its wake list.
-	#[test]
-	fn replacement_drivers_hear_new_deadlines() {
-		let pool = Pool::unbounded();
-		let now = super::super::clock::wall();
-		pool.poll(now, &kio::Waiter::noop());
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let (read, reading) = flag();
-		let (driver, driving) = flag();
-		assert_eq!(pool.poll(now, &driving), None);
-		let at = now.saturating_add(Duration::from_secs(1));
-		track.watch_wall(at, &reading);
-		assert!(driver.0.swap(false, Ordering::SeqCst));
-		assert_eq!(pool.poll(at, &driving), None);
-		assert!(read.0.swap(false, Ordering::SeqCst));
-		track.watch_wall(at.saturating_add(Duration::from_secs(1)), &reading);
-		assert!(driver.0.load(Ordering::SeqCst), "the drained list was never rearmed");
-	}
-
-	/// Wall time can lead a lagging driver's sample, while another driver can supply
-	/// future time. Neither a new driver nor a backward sample may rewind expiration.
-	#[kio::test]
-	async fn wall_deadlines_use_the_later_of_ambient_and_driven_time() {
-		let pool = Pool::unbounded();
-		let now = kio::clock::now();
-		let waiter = kio::Waiter::noop();
-		pool.poll(now, &waiter);
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let (read, reading) = flag();
-		let at = now.saturating_add(Duration::from_secs(1));
-		track.watch_wall(at, &reading);
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		assert_eq!(pool.poll(now, &waiter), None);
-		assert!(read.0.swap(false, Ordering::SeqCst), "ambient time was ignored");
-
-		let future = at.saturating_add(Duration::from_secs(1));
-		track.watch_wall(future, &reading);
-		assert_eq!(pool.poll(future, &waiter), None);
-		assert!(read.0.swap(false, Ordering::SeqCst), "driven time was ignored");
-		let tick = pool.now();
-		pool.poll(now, &waiter);
-		assert_eq!(pool.now_wall(), future);
-		assert_eq!(pool.now(), tick);
-	}
-
-	/// A track indexes one wall-clock deadline, its earliest, and takes it along when dropped.
-	#[test]
-	fn a_dropped_track_leaves_the_wall_index() {
-		let pool = Pool::unbounded();
-		let now = super::super::clock::wall();
-		pool.poll(now, &kio::Waiter::noop());
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let (_read, reading) = flag();
-		track.watch_wall(now.saturating_add(Duration::from_secs(2)), &reading);
-		track.watch_wall(now.saturating_add(Duration::from_secs(1)), &reading);
-		assert_eq!(pool.inner.wall.lock().due.len(), 1, "the later deadline lingers");
-
-		drop(track);
-		assert!(pool.inner.wall.lock().due.is_empty(), "the dropped track lingers");
-	}
-
-	#[test]
-	fn unbounded_never_accrues() {
-		let pool = Pool::unbounded();
-		let mut charge = charge(&pool);
-		charge.add(1 << 40);
-		assert_eq!(pool.accrue(1 << 30), None);
-		assert_eq!(pool.used(), (1 << 40) + ENTRY_OVERHEAD);
-		drop(charge);
-		assert_eq!(pool.used(), 0);
-	}
-
-	#[test]
-	fn weak_follows_the_last_strong_handle() {
-		let pool = bounded(1000);
-		let clone = pool.clone();
-		let weak = pool.downgrade();
-
-		drop(pool);
-		let upgraded = weak.upgrade().expect("a strong handle remains");
-		assert!(upgraded.same_pool(&clone));
-
-		drop(upgraded);
-		drop(clone);
-		assert!(weak.upgrade().is_none());
-	}
-
-	#[test]
-	fn accrue_none_under_capacity() {
-		let pool = bounded(ENTRY_OVERHEAD + 1000);
-		let mut charge = charge(&pool);
-		charge.add(500);
-		assert_eq!(pool.accrue(100), None);
-	}
-
-	#[test]
-	fn accrue_proportional_over_capacity() {
-		let pool = bounded(1000);
-		let mut charge = charge(&pool);
-		charge.add(2000 - ENTRY_OVERHEAD); // used = 2000, twice the capacity
-
-		// Debt exceeds what was written by the overshoot ratio, so the pool drains.
-		assert_eq!(pool.accrue(100), Some(200));
-		// Zero written accrues zero: an idle track takes on no debt.
-		assert_eq!(pool.accrue(0), Some(0));
-	}
-
-	#[test]
-	fn average_tracks_evictable_population() {
-		let pool = bounded(1000);
-		assert_eq!(pool.average(), None);
-
-		pool.access_insert(10);
-		pool.access_insert(20);
-		assert_eq!(pool.average(), Some(15));
-
-		// A refresh moves one member's contribution, exactly.
-		pool.access_refresh(10, 40);
-		assert_eq!(pool.average(), Some(30));
-
-		pool.access_remove(40);
-		assert_eq!(pool.average(), Some(20));
-		pool.access_remove(20);
-		assert_eq!(pool.average(), None);
-	}
-
-	#[test]
-	fn charge_raii() {
-		let pool = bounded(1000);
-		let mut charge = charge(&pool);
-		assert_eq!(pool.used(), ENTRY_OVERHEAD);
-
-		charge.add(100);
-		assert_eq!(pool.used(), ENTRY_OVERHEAD + 100);
-
-		charge.clear();
-		assert_eq!(pool.used(), 0);
-		// Idempotent: a second clear (and the eventual drop) releases nothing more.
-		charge.clear();
-		drop(charge);
-		assert_eq!(pool.used(), 0);
-	}
-
-	#[test]
-	fn detached_charge_is_noop() {
-		let mut charge = Charge::default();
-		charge.add(123);
-		charge.clear();
-	}
-
-	#[test]
-	fn accrue_saturates() {
-		// A huge overshoot against a tiny capacity must saturate, not wrap.
-		let pool = bounded(1);
-		let mut c = charge(&pool);
-		c.add(1 << 40);
-		assert_eq!(pool.accrue(1 << 40), Some(u64::MAX));
-	}
-
-	/// A live edge pins its fixed costs at once and its content once it finished, moving the
-	/// pins with every byte it or its extras gain or shed, until it is demoted. A pool held past
-	/// its capacity by pins alone has no excess, and no room to give.
-	#[test]
-	fn a_live_edge_pins_what_no_eviction_reclaims() {
-		let pool = bounded(0);
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-
-		let mut charge = track.charge();
-		charge.add(1_000);
-		assert_eq!(pool.pinned(), 0, "not the live edge yet");
-		charge.promote();
-		assert_eq!(
-			pool.pinned(),
-			ENTRY_OVERHEAD,
-			"a growing edge may still shed its content"
-		);
-		let extra = charge.extra();
-		extra.add(500);
-		extra.add_state(100);
-		assert_eq!(pool.pinned(), ENTRY_OVERHEAD + 100);
-		charge.finish(true);
-		assert_eq!(pool.pinned(), ENTRY_OVERHEAD + 1_600);
-		assert_eq!(pool.pinned(), pool.used());
-		assert_eq!(pool.excess(), None, "held past its capacity by pins alone");
-		assert!(!pool.hold_room(1), "no room for a hold");
-		assert_eq!(pool.accrue(1_000), None);
-
-		charge.sub(400);
-		extra.sub_state(100);
-		assert_eq!(pool.pinned(), ENTRY_OVERHEAD + 1_100);
-		let mut cold = track.charge();
-		cold.add(200);
-		cold.demote();
-		assert_eq!(
-			pool.excess(),
-			Some(ENTRY_OVERHEAD + 200),
-			"only what eviction can reclaim"
-		);
-
-		charge.demote();
-		assert_eq!(pool.pinned(), 0);
-		drop(extra);
-		drop(charge);
-		drop(cold);
-		assert_eq!(pool.used(), 0);
-		assert_eq!(pool.pinned(), 0);
-	}
-
-	/// A copy's content pins once any sibling sharing it finished the whole group, since its
-	/// frames may be what the finished copy holds; a copy a transport bound cut does not.
-	#[test]
-	fn a_finished_sibling_pins_the_shared_content() {
-		let pool = bounded(0);
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let siblings = Siblings::default();
-		let mut live = track.charge();
-		live.add(1_000);
-		live.promote();
-		siblings.update(&live);
-		let mut head = track.charge();
-		siblings.update(&head);
-		assert_eq!(pool.pinned(), 2 * ENTRY_OVERHEAD, "the shared frames still grow");
-		head.finish(false);
-		siblings.update(&head);
-		assert_eq!(
-			pool.pinned(),
-			2 * ENTRY_OVERHEAD,
-			"a copy a transport bound cut finished only its range"
-		);
-		head.finish(true);
-		siblings.update(&head);
-		assert_eq!(pool.pinned(), 2 * ENTRY_OVERHEAD + 1_000);
-		assert_eq!(pool.excess(), None);
-	}
-
-	/// A held copy holds the frames it shares with a sibling that wrote them first, which still
-	/// bills them after leaving the cache, and stops once the hold ends. Holds never raise the
-	/// pool's target: past the capacity, they are what is over.
-	#[test]
-	fn a_held_sibling_holds_the_shared_content() {
-		let pool = bounded(0);
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let siblings = Siblings::default();
-		let mut evicted = track.charge();
-		evicted.add(1_000);
-		let shared = evicted.transfer(1_000);
-		siblings.update(&evicted);
-		evicted.clear();
-		siblings.update(&evicted);
-		let held = track.charge();
-		siblings.update(&held);
-		held.hold(true);
-		siblings.update(&held);
-		assert_eq!(
-			pool.held(),
-			ENTRY_OVERHEAD + 1_000,
-			"the shared frames are what it holds"
-		);
-		assert_eq!(pool.pinned(), 0, "a hold pins nothing");
-		assert!(!pool.holds_fit(), "nor fits a capacity of nothing");
-		assert_eq!(pool.excess(), Some(pool.used()));
-
-		held.hold(false);
-		siblings.update(&held);
-		assert_eq!(pool.held(), 0);
-		drop((shared, evicted, held));
-		assert_eq!(pool.used(), 0);
-	}
-
-	/// A live edge bills its session for every byte it holds, its extras included (shared
-	/// content a transfer moved out, inflated copies, codec state), whichever order they and
-	/// the promotion come in, and stops on demotion or abort, its extras outliving it or not.
-	#[test]
-	fn a_live_edge_bills_its_extras_to_the_session() {
-		let edges = Edges::new(Some(1 << 30));
-		let track = Track::new(Pool::unbounded(), Default::default(), edges.clone(), kio::Weak::new());
-
-		let mut charge = track.charge();
-		charge.add(100);
-		let early = charge.extra();
-		early.add(10);
-		assert_eq!(edges.used(), 0, "not the live edge yet");
-		charge.promote();
-		assert_eq!(edges.used(), 110, "the overhead is left out");
-		let shared = charge.transfer(60);
-		let late = charge.extra();
-		late.add(5);
-		assert_eq!(edges.used(), 115, "a transfer keeps its bytes billed");
-		shared.sub(20);
-		assert_eq!(edges.used(), 95);
-		charge.demote();
-		assert_eq!(edges.used(), 0);
-		drop((shared, late));
-		assert_eq!(edges.used(), 0);
-
-		// Aborted while its extras live on: they stop billing with it.
-		let mut charge = track.charge();
-		let extra = charge.extra();
-		extra.add(10);
-		charge.promote();
-		charge.clear();
-		assert_eq!(edges.used(), 0);
-		drop(extra);
-		assert_eq!(edges.used(), 0);
-	}
-
-	#[test]
-	fn charge_counts_gross_writes() {
-		let track = Track::new(bounded(1000), Default::default(), Default::default(), kio::Weak::new());
-		let mut c = track.charge();
-		c.add(100);
-		assert_eq!(track.take_written(), ENTRY_OVERHEAD + 100);
-		assert_eq!(track.take_written(), 0, "taking it drains the counter");
-	}
-
-	#[test]
-	fn charge_owns_access_sample() {
-		let pool = bounded(1000);
-		let mut c = charge(&pool);
-		assert_eq!(pool.average(), None, "not evictable until demoted");
-
-		c.demote();
-		c.demote(); // idempotent
-		assert!(pool.average().is_some());
-
-		// Clearing (an abort, from anyone) removes the sample with the bytes.
-		c.clear();
-		assert_eq!(pool.average(), None, "aborted groups leave no ghost sample");
-		drop(c);
-		assert_eq!(pool.average(), None);
-	}
-
-	#[test]
-	fn refresh_updates_a_counted_sample() {
-		let pool = bounded(1000);
-		let mut c = charge(&pool);
-		c.demote();
-		c.refresh();
-		// The sample in the pool mean moved with the stamp, so releasing the charge
-		// removes exactly what was inserted and leaves no residue.
-		assert_eq!(pool.average(), Some(c.accessed()));
-		c.clear();
-		assert_eq!(pool.average(), None);
-	}
-
-	#[test]
-	fn refresh_protects_within_a_tick() {
-		let pool = bounded(1000);
-		let mut c = charge(&pool);
-		c.demote();
-		let average = pool.average().unwrap();
-		// A refresh in the same coarse tick still lifts the group above the mean.
-		c.refresh();
-		assert!(c.accessed() > average);
-		assert_eq!(c.access().tick(None), None, "undated access is protected until cleanup");
-		assert_eq!(
-			c.access().tick(Some(pool.now())),
-			Some(pool.now()),
-			"cleanup dates the access"
-		);
-		// Repeated same-tick refreshes are idempotent, not runaway.
-		let stamped = c.accessed();
-		c.refresh();
-		assert_eq!(c.accessed(), stamped);
-	}
-
-	#[test]
-	fn expiry_config() {
-		// A bare pool preserves the unbounded contract in both dimensions.
-		let pool = Pool::unbounded();
-		assert_eq!(pool.expiry(), None);
-
-		let pool = Pool::new(Config::default().with_expiry(Duration::from_secs(1)));
-		assert_eq!(pool.expiry(), Some(Duration::from_secs(1)));
-		assert_eq!(pool.expiry_ticks(), 10);
-
-		let pool = Pool::new(Config::default().with_expiry(Duration::from_millis(1)));
-		assert_eq!(pool.expiry(), Some(Duration::from_millis(TICK_MS)));
-		assert_eq!(pool.expiry_ticks(), 1);
-
-		// Disabled: never reclaimed by idleness, but readers still re-stamp on a
-		// bounded cadence for byte-eviction protection.
-		let pool = Pool::new(Config::default());
-		assert_eq!(pool.expiry(), None);
-		assert_eq!(pool.expiry_ticks(), u64::MAX);
-	}
-
-	#[test]
-	fn expiry_gate_reuses_a_supplied_tick() {
-		let pool = Pool::new(Config::default().with_expiry(Duration::from_secs(1)));
-		let track = Track::new(pool, Default::default(), Default::default(), kio::Weak::new());
-		// A supplied tick drives the gate on its own: claimed immediately, closed
-		// until the interval elapses, claimable again on the tick it reopens.
-		assert!(track.expiry_due(Some(0)));
-		assert!(!track.expiry_due(Some(9)));
-		assert!(track.expiry_due(Some(10)));
-		// Without one the gate samples the pool clock, frozen here at tick 0, so it
-		// stays closed rather than inheriting the caller's tick 10.
-		assert!(!track.expiry_due(None));
-	}
-
-	#[test]
-	fn sweep_interval_is_half_the_window() {
-		assert_eq!(Pool::unbounded().sweep_interval(), None);
-		let pool = Pool::new(Config::default().with_expiry(Duration::from_secs(4)));
-		assert_eq!(pool.sweep_interval(), Some(Duration::from_secs(2)));
-	}
-
-	#[test]
-	fn cache_gc_idle_bound_at_the_scheduled_cadence() {
-		// A read just after a sweep waits nearly an extra half-window to be dated.
-		// At the 100 ms minimum, 50 ms sweeps share a tick, which can delay expiry
-		// by one more sweep.
-		for (window_ms, read_ms, expires_ms) in [(30_000, 14_999, 60_000), (30_000, 15_001, 75_000), (100, 51, 300)] {
-			let pool = Pool::new(Config::default().with_expiry(Duration::from_millis(window_ms)));
-			let broadcast = Arc::new(crate::broadcast::Info {
-				pool: pool.clone(),
-				..Default::default()
-			});
-			let producer = track::Producer::new(broadcast, "test", track::Info::timed());
-			let mut group = producer.append_next().unwrap();
-			group
-				.write_frame(crate::frame::Frame::new(group.key_time(), b"x".as_slice()))
-				.unwrap();
-			let _live = producer.append_next().unwrap();
-			let mut reader = group.consume();
-			let waiter = kio::Waiter::noop();
-			let at = |ms| crate::clock::Instant::ZERO.saturating_add(Duration::from_millis(ms));
-			let interval_ms = window_ms / 2;
-			assert_eq!(pool.poll(at(0), &waiter), Some(at(interval_ms)));
-
-			for sweep_ms in (interval_ms..=expires_ms).step_by(interval_ms as usize) {
-				if (sweep_ms - interval_ms..sweep_ms).contains(&read_ms) {
-					pool.poll(at(read_ms), &waiter);
-					assert!(matches!(reader.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
-				}
-				assert_eq!(pool.poll(at(sweep_ms), &waiter), Some(at(sweep_ms + interval_ms)));
-				assert_eq!(
-					group.handle().is_released(),
-					sweep_ms == expires_ms,
-					"window {window_ms} ms, last read {read_ms} ms, sweep {sweep_ms} ms"
-				);
-			}
-		}
-	}
-
-	#[test]
-	fn the_sweep_registry_follows_account_lifetime() {
-		let pool = bounded(1000);
-		assert!(pool.inner.tracks.lock().is_empty());
-
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		assert_eq!(pool.inner.tracks.lock().len(), 1);
-
-		// A registered account whose track is already gone is swept harmlessly.
-		pool.sweep();
-
-		drop(track);
-		assert!(pool.inner.tracks.lock().is_empty(), "a dropped account leaves no entry");
-	}
-
-	#[test]
-	fn an_inert_pool_registers_nothing() {
-		// No window means no sweep, so a bare pool pays no registry cost.
-		let pool = Pool::unbounded();
-		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		assert!(pool.inner.tracks.lock().is_empty());
-		pool.sweep();
-		drop(track);
-	}
-
-	#[test]
-	fn expiry_gate_stays_closed_without_a_window() {
-		// No window means no time gate, and no clock read to reach it.
-		let track = Track::new(
-			Pool::unbounded(),
-			Default::default(),
-			Default::default(),
-			kio::Weak::new(),
-		);
-		assert!(!track.expiry_due(None));
-		assert!(!track.expiry_due(Some(u64::MAX)));
-	}
-
-	#[test]
-	fn collecting_before_the_deadline_does_not_postpone_it() {
-		let pool = Pool::new(Config::default().with_expiry(Duration::from_secs(2)));
-		let now = crate::clock::Instant::now();
-		let deadline = pool.poll(now, &kio::Waiter::noop());
-		assert_eq!(
-			pool.poll(now.saturating_add(Duration::from_millis(500)), &kio::Waiter::noop()),
-			deadline
-		);
-	}
-
-	#[test]
-	fn bounded_pools_sample_recency_without_expiration() {
-		let pool = Pool::unbounded();
-		let now = crate::clock::Instant::now();
-		assert_eq!(pool.poll(now, &kio::Waiter::noop()), None);
-		pool.resize(1024);
-		assert_eq!(
-			pool.poll(now, &kio::Waiter::noop()),
-			Some(now.saturating_add(DEFAULT_EXPIRY / 2))
-		);
-		pool.poll(now.saturating_add(DEFAULT_EXPIRY), &kio::Waiter::noop());
-		assert!(pool.now() > 0);
-		pool.resize(None);
-		assert_eq!(
-			pool.poll(now.saturating_add(DEFAULT_EXPIRY), &kio::Waiter::noop()),
-			None
-		);
-	}
-
-	#[test]
-	fn resize() {
-		let pool = Pool::unbounded();
-		assert_eq!(pool.capacity(), None);
-
-		let mut charge = charge(&pool);
-		charge.add(1000);
-
-		// Shrinking doesn't reclaim anything synchronously; writers accrue debt instead.
-		pool.resize(100);
-		assert_eq!(pool.capacity(), Some(100));
-		assert!(pool.used() > 100);
-		assert!(pool.accrue(50).unwrap() > 50);
-
-		pool.resize(None);
-		assert_eq!(pool.capacity(), None);
-		assert_eq!(pool.accrue(50), None);
-	}
-}
+mod test;

@@ -13,8 +13,12 @@ mod complete;
 mod devices;
 mod fetch;
 mod hls;
+#[cfg(test)]
+mod integration;
 mod moq;
 mod play;
+#[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
+mod portal;
 mod publish;
 mod repair;
 mod report;
@@ -721,7 +725,8 @@ fn spawn_stages(
 					claim("stdout", &mut stdout, &name)?;
 				}
 				let monitor = connection.map(moq_tokio::Connecting::monitor);
-				spawn_export(origin, export, name, monitor, tasks, recordings)?;
+				let ssrc = default_ssrc(moq.target.url.as_ref(), &name);
+				spawn_export(origin, export, name, ssrc, monitor, tasks, recordings)?;
 			}
 			other => unreachable!("`{}` is not a stage", other.name()),
 		}
@@ -927,13 +932,35 @@ fn spawn_import(
 	Ok(local)
 }
 
+/// The SSRC every leg exporting one broadcast over RTP derives alike: a hash of its path from
+/// the relay's root, however each leg splits that path between `--connect` and `--broadcast`.
+/// A `unix://` URL names that path in its `path` query, its own path being the socket's.
+fn default_ssrc(url: Option<&url::Url>, name: &str) -> u32 {
+	let root = match url {
+		Some(url) if url.scheme() == "unix" => url
+			.query_pairs()
+			.find(|(key, _)| key == "path")
+			.map(|(_, target)| target.split('?').next().unwrap_or_default().to_owned())
+			.unwrap_or_default(),
+		Some(url) => url.path().to_owned(),
+		None => String::new(),
+	};
+	let path: Vec<&str> = root
+		.split('/')
+		.chain(name.split('/'))
+		.filter(|part| !part.is_empty())
+		.collect();
+	moq_mux::container::ts::rtp::ssrc(&path.join("/"))
+}
+
 /// Route the shared Origin OUT to one stage's sink, filling it from the MoQ network.
-/// `connection` supplies an `--echo` report's transport measurements. A recording to a file
-/// joins `recordings`, the rest `tasks`.
+/// `ssrc` is an RTP export's SSRC unless it names one. `connection` supplies an `--echo`
+/// report's transport measurements. A recording to a file joins `recordings`, the rest `tasks`.
 fn spawn_export(
 	origin: &moq_net::origin::Producer,
 	export: Export,
 	name: String,
+	ssrc: u32,
 	connection: Option<moq_tokio::connection::Monitor>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	recordings: &mut Recordings,
@@ -957,6 +984,10 @@ fn spawn_export(
 			fragment_duration: container.fragment_duration,
 			mux_rate: container.mux_rate,
 			passthrough: container.passthrough,
+			rtp: container.rtp.map(|rtp| crate::subscribe::RtpArgs {
+				ssrc: Some(rtp.ssrc.unwrap_or(ssrc)),
+				..rtp
+			}),
 			output: container.output,
 			catalog: export.catalog_format,
 			select: export.select,
@@ -1826,11 +1857,33 @@ mod tests {
 			&origin,
 			export,
 			String::new(),
+			0,
 			None,
 			&mut tasks,
 			&mut Recordings::default(),
 		)
 		.expect("the root is a broadcast");
 		tasks.abort_all();
+	}
+
+	/// Legs naming one broadcast's path differently, in `--connect` or in `--broadcast`, derive
+	/// one SSRC, so a 2022-7 receiver pairs them; another broadcast derives another.
+	#[test]
+	fn rtp_legs_reaching_one_broadcast_share_an_ssrc() {
+		let url = |url: &str| url.parse::<url::Url>().unwrap();
+		let event = default_ssrc(Some(&url("https://relay/event")), "");
+		assert_eq!(default_ssrc(Some(&url("https://relay/")), "event"), event);
+		assert_eq!(default_ssrc(None, "event"), event);
+		assert_eq!(
+			default_ssrc(Some(&url("https://relay/anon")), "event/feed"),
+			default_ssrc(Some(&url("https://relay/anon/event/")), "feed")
+		);
+		assert_ne!(default_ssrc(Some(&url("https://relay/")), "other"), event);
+		assert_eq!(default_ssrc(Some(&url("unix:///run/moq.sock?path=/event")), ""), event);
+		assert_eq!(
+			default_ssrc(Some(&url("unix:///run/moq.sock?path=/event%3Fjwt%3Dabc")), ""),
+			event
+		);
+		assert_eq!(default_ssrc(Some(&url("unix:///run/moq.sock")), "event"), event);
 	}
 }

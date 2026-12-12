@@ -11,6 +11,7 @@ use crate::Result;
 enum ContainerImpl<E: crate::catalog::hang::CatalogExt = ()> {
 	// Boxed because it's a large struct and clippy complains about the size.
 	Fmp4(Box<crate::container::fmp4::Import<E>>),
+	Mp4(Box<crate::container::mp4::Import<E>>),
 	Mkv(Box<crate::container::mkv::Import<E>>),
 	Ts(Box<crate::container::ts::Import<E>>),
 	Flv(Box<crate::container::flv::Import<E>>),
@@ -24,11 +25,12 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 		format: ContainerFormat,
 		mpegts: Option<crate::container::ts::Access<E>>,
 	) -> Self {
-		use crate::container::{flv, fmp4, mkv, ts};
+		use crate::container::{flv, fmp4, mkv, mp4, ts};
 		match format {
 			ContainerFormat::Fmp4 => {
 				Self::Fmp4(Box::new(fmp4::Import::new(broadcast, reserved).with_timebase(timebase)))
 			}
+			ContainerFormat::Mp4 => Self::Mp4(Box::new(mp4::Import::new(broadcast, reserved).with_timebase(timebase))),
 			ContainerFormat::Mkv => Self::Mkv(Box::new(mkv::Import::new(broadcast, reserved).with_timebase(timebase))),
 			// Records an `mpegts` section only when the init opted in with `with_mpegts`.
 			ContainerFormat::Ts => Self::Ts(Box::new(
@@ -41,8 +43,9 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 	fn decode(&mut self, data: &[u8]) -> Result<()> {
 		match self {
 			ContainerImpl::Fmp4(decoder) => decoder.decode(data),
+			ContainerImpl::Mp4(decoder) => decoder.decode(data),
 			ContainerImpl::Mkv(decoder) => decoder.decode(data),
-			ContainerImpl::Ts(decoder) => Ok(decoder.decode(data)?),
+			ContainerImpl::Ts(decoder) => Ok(decoder.decode_at(data, None)?),
 			ContainerImpl::Flv(decoder) => decoder.decode(data),
 		}
 	}
@@ -50,6 +53,7 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 	fn finish(self) -> Result<FinishedImpl<E>> {
 		Ok(match self {
 			ContainerImpl::Fmp4(decoder) => FinishedImpl::Fmp4(Box::new(decoder.finish()?)),
+			ContainerImpl::Mp4(decoder) => FinishedImpl::Mp4(Box::new(decoder.finish()?)),
 			ContainerImpl::Mkv(decoder) => FinishedImpl::Mkv(Box::new(decoder.finish()?)),
 			ContainerImpl::Ts(decoder) => FinishedImpl::Ts(Box::new(decoder.finish()?)),
 			ContainerImpl::Flv(decoder) => FinishedImpl::Flv(Box::new(decoder.finish()?)),
@@ -90,7 +94,7 @@ impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 
 	/// Decode a chunk of container bytes.
 	///
-	/// An fMP4 or MKV decode error is terminal: replace the importer before feeding more input.
+	/// An fMP4, MP4, or MKV decode error is terminal: replace the importer before feeding more input.
 	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
 		self.inner.decode(data)
 	}
@@ -109,7 +113,7 @@ impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 	///
 	/// For a caller that knows the source's segmentation out of band (an HLS import following its
 	/// playlist). An fMP4 source that carries `styp` atoms declares its own, so this is only
-	/// needed when it doesn't. Ignored by container formats with no segment concept (MKV, TS, FLV).
+	/// needed when it doesn't. Ignored by container formats with no segment concept (MP4, MKV, TS, FLV).
 	pub fn cut(&mut self) -> Result<()> {
 		self.inner.cut()
 	}
@@ -120,6 +124,7 @@ impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 enum FinishedImpl<E: crate::catalog::hang::CatalogExt = ()> {
 	// Boxed like the importers they finished.
 	Fmp4(Box<crate::container::fmp4::Finished<E>>),
+	Mp4(Box<crate::container::mp4::Finished<E>>),
 	Mkv(Box<crate::container::mkv::Finished<E>>),
 	Ts(Box<crate::container::ts::Finished<E>>),
 	Flv(Box<crate::container::flv::Finished<E>>),
@@ -147,7 +152,7 @@ impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
 	pub fn failed(&self) -> &[String] {
 		match &self.inner {
 			FinishedImpl::Fmp4(finished) => finished.failed(),
-			FinishedImpl::Mkv(_) | FinishedImpl::Ts(_) | FinishedImpl::Flv(_) => &[],
+			FinishedImpl::Mp4(_) | FinishedImpl::Mkv(_) | FinishedImpl::Ts(_) | FinishedImpl::Flv(_) => &[],
 		}
 	}
 }

@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
-use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, PeerType};
 use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
@@ -305,6 +305,8 @@ impl<S: Stream> Client<S> {
 					ClientSessionResult::RaisedEvent(_) | ClientSessionResult::UnhandleableMessageReceived(_) => {}
 				}
 			}
+			// A buffering transport such as TLS can hold the request until flushed.
+			stream.flush().await?;
 			let n = stream.read(&mut buffer).await?;
 			if n == 0 {
 				return Err(crate::Error::Session("rtmp server closed during connect".into()));
@@ -382,11 +384,11 @@ impl<S: Stream> Client<S> {
 					}
 					// The broadcast finished: unpublish, so the remote's ingest ends cleanly too.
 					None => {
-						let results = self
+						let packet = self
 							.session
 							.stop_publishing()
 							.map_err(|e| crate::Error::Session(format!("rtmp stop publish: {e:?}")))?;
-						self.drain(results).await?;
+						self.stream.write_all(&packet.bytes).await?;
 						break;
 					}
 				},
@@ -407,6 +409,37 @@ impl<S: Stream> Client<S> {
 
 		self.stream.shutdown().await.ok();
 		Ok(())
+	}
+
+	/// Publish on `stream_key` at the remote for a [`Publish`](crate::Publish) to relay its
+	/// messages to, returning once the remote accepts.
+	///
+	/// Pass the call, still pending, to [`Publish::forward`](crate::Publish::forward). An error is the
+	/// remote refusing the publish, closing, or not answering within the request budget.
+	pub async fn forward(mut self, stream_key: &str) -> Result<Forward<S>> {
+		let request = self
+			.session
+			.request_publishing(stream_key.to_string(), PublishMode::Live)
+			.map_err(|e| crate::Error::Session(format!("rtmp request publish: {e:?}")))?;
+		self.work.push_back(request);
+		let deadline = kio::clock::Instant::now().saturating_add(crate::server::REQUEST_TIMEOUT);
+		self.await_event(Direction::Publish).await?;
+		// The stream key is the remote's ingest credential, so only the app is logged.
+		tracing::debug!(app = %self.app, "rtmp forward accepted by remote");
+
+		let mut forward = Forward {
+			stream: self.stream,
+			session: self.session,
+			work: self.work,
+			buffer: vec![0; READ_BUFFER].into_boxed_slice(),
+			failed: false,
+		};
+		// Answer what arrived alongside the acceptance, such as a ping, and fail on a
+		// status that already ended the publish, within the same request budget.
+		kio::clock::timeout_at(deadline, forward.flush())
+			.await
+			.map_err(|_| crate::Error::Session("RTMP forward request timed out".into()))??;
+		Ok(forward)
 	}
 
 	/// Pull a remote stream into an origin: request `play` on the [`Pull`]'s stream key,
@@ -595,6 +628,8 @@ impl<S: Stream> Client<S> {
 						ClientSessionResult::UnhandleableMessageReceived(_) => {}
 					}
 				}
+				// A buffering transport such as TLS can hold the request until flushed.
+				self.stream.flush().await?;
 				let n = self.stream.read(&mut buffer).await?;
 				if n == 0 {
 					return Err(crate::Error::Session(format!(
@@ -619,6 +654,167 @@ impl<S: Stream> Client<S> {
 				self.stream.write_all(&packet.bytes).await?;
 			}
 		}
+		Ok(())
+	}
+}
+
+/// A publish the remote accepted, waiting for [`Publish::forward`](crate::Publish::forward)
+/// to relay a client's messages to it. Dropping it closes the connection.
+///
+/// Build it with [`Client::forward`].
+pub struct Forward<S = Conn> {
+	stream: S,
+	session: ClientSession,
+	/// Remote input processed but not yet acted on: replies to write, statuses to check.
+	work: VecDeque<ClientSessionResult>,
+	buffer: Box<[u8]>,
+	/// The remote failed, or a write to it was cut short: set before each write and cleared
+	/// once it completes, so a write a timeout dropped midway reads as failed and every later
+	/// write is refused instead of appending to a partial RTMP message.
+	failed: bool,
+}
+
+/// The kind of RTMP message carried on a publish stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessageKind {
+	/// FLV audio tag body (RTMP message type 8).
+	Audio,
+	/// FLV video tag body (RTMP message type 9).
+	Video,
+	/// AMF0 script data payload (e.g. `onMetaData`, `onCaptionInfo`), sent as RTMP message type 18.
+	Data,
+}
+
+/// One RTMP message received from a [`Published`](crate::Published) stream or sent to a
+/// [`Forward`] or [`Importer`](crate::Importer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Message {
+	/// What kind of RTMP message this is.
+	pub kind: MessageKind,
+	/// Raw RTMP message payload bytes as sent on the wire.
+	pub data: Bytes,
+	/// RTMP message timestamp in milliseconds.
+	pub timestamp: u32,
+}
+
+impl Message {
+	/// Build an RTMP publish message from its kind, payload bytes, and millisecond timestamp.
+	pub fn new(kind: MessageKind, data: Bytes, timestamp: u32) -> Self {
+		Self { kind, data, timestamp }
+	}
+}
+
+impl<S: Stream> Forward<S> {
+	/// Relay one [`Message`], its payload and timestamp unchanged.
+	///
+	/// Call [`flush`](Self::flush) after sending a message or batch so buffering transports
+	/// such as TLS push the bytes onto the wire.
+	pub async fn send(&mut self, message: &Message) -> Result<()> {
+		self.check()?;
+		let timestamp = RtmpTimestamp::new(message.timestamp);
+		let data = message.data.clone();
+		let result = match message.kind {
+			MessageKind::Audio => self.session.publish_audio_data(data, timestamp, false),
+			MessageKind::Video => self.session.publish_video_data(data, timestamp, false),
+			MessageKind::Data => self.session.publish_data(data, timestamp),
+		}
+		.map_err(|e| crate::Error::Session(format!("rtmp forward {:?}: {e:?}", message.kind)))?;
+		if let ClientSessionResult::OutboundResponse(packet) = result {
+			self.failed = true;
+			self.stream.write_all(&packet.bytes).await?;
+			self.failed = false;
+		}
+		Ok(())
+	}
+
+	/// Read the remote's next input into the session, queueing what it produces for
+	/// [`flush`](Self::flush). Cancel-safe, so it can race other futures in a `select!`.
+	/// Returns an error if the remote closes the connection, or if the previous read's
+	/// input was not flushed yet, so a remote cannot queue replies without bound.
+	pub async fn read(&mut self) -> Result<()> {
+		let result = self.input().await;
+		self.failed |= result.is_err();
+		result
+	}
+
+	async fn input(&mut self) -> Result<()> {
+		if !self.work.is_empty() {
+			return Err(crate::Error::Session(
+				"the RTMP forward was read again before its input was flushed".into(),
+			));
+		}
+		let n = self.stream.read(&mut self.buffer).await?;
+		if n == 0 {
+			return Err(crate::Error::Session("remote closed the forwarded publish".into()));
+		}
+		let results = self
+			.session
+			.handle_input(&self.buffer[..n])
+			.map_err(|e| crate::Error::Session(format!("rtmp forward handle_input: {e:?}")))?;
+		self.work.extend(results);
+		Ok(())
+	}
+
+	/// Write the replies [`read`](Self::read) queued (acknowledgements, pings), failing on a
+	/// status that ends the publish, then flush everything written so far, since a TLS
+	/// stream can hold the tail of a record until flushed.
+	pub async fn flush(&mut self) -> Result<()> {
+		self.check()?;
+		self.failed = true;
+		while let Some(result) = self.work.pop_front() {
+			match result {
+				ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
+				ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+					if error || is_status_failure(&code) =>
+				{
+					return Err(crate::Error::Session(format!(
+						"remote ended the forwarded publish: {code}"
+					)));
+				}
+				ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected { code, description }) => {
+					return Err(crate::Error::Session(format!(
+						"remote ended the forwarded publish: {code}: {description}"
+					)));
+				}
+				ClientSessionResult::RaisedEvent(event) => {
+					tracing::trace!(?event, "ignoring RTMP event during forward")
+				}
+				ClientSessionResult::UnhandleableMessageReceived(_) => {}
+			}
+		}
+		self.stream.flush().await?;
+		self.failed = false;
+		Ok(())
+	}
+
+	/// Refuse to write once the remote failed or a write was cut short.
+	fn check(&self) -> Result<()> {
+		match self.failed {
+			true => Err(crate::Error::Session("the RTMP forward already failed".into())),
+			false => Ok(()),
+		}
+	}
+
+	/// Hand the remote what the transport already holds, such as a TLS record's tail, before
+	/// closing. Nothing more is written: a remote that failed is closed at once, and a queued
+	/// reply could follow one cut short.
+	pub async fn close(mut self) {
+		if !self.failed {
+			let _ = kio::clock::timeout(crate::server::HANDSHAKE_TIMEOUT, self.stream.flush()).await;
+		}
+	}
+
+	/// Unpublish at the remote (`deleteStream`) and shut down the transport cleanly.
+	pub async fn finish(mut self) -> Result<()> {
+		self.check()?;
+		let packet = self
+			.session
+			.stop_publishing()
+			.map_err(|e| crate::Error::Session(format!("rtmp forward stop publish: {e:?}")))?;
+		self.stream.write_all(&packet.bytes).await?;
+		self.stream.shutdown().await?;
 		Ok(())
 	}
 }
@@ -654,35 +850,14 @@ fn is_status_failure(code: &str) -> bool {
 /// Run the client handshake and return any bytes read past its end. The final
 /// handshake read can also carry the first RTMP chunks, so those `remaining_bytes`
 /// must be fed to the session or chunk parsing desyncs.
-async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
-	let mut handshake = Handshake::new(PeerType::Client);
-	let p0_p1 = handshake.generate_outbound_p0_and_p1();
+pub(crate) async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
+	let (handshake, p0_p1) = Handshake::new(PeerType::Client).generate_outbound_p0_and_p1();
 	stream.write_all(&p0_p1).await?;
-
-	let mut buffer = [0u8; 4096];
-	loop {
-		let n = stream.read(&mut buffer).await?;
-		anyhow::ensure!(n != 0, "rtmp server closed during handshake");
-		match handshake
-			.process_bytes(&buffer[..n])
-			.map_err(|e| anyhow::anyhow!("rtmp handshake: {e:?}"))?
-		{
-			HandshakeProcessResult::InProgress { response_bytes } => {
-				if !response_bytes.is_empty() {
-					stream.write_all(&response_bytes).await?;
-				}
-			}
-			HandshakeProcessResult::Completed {
-				response_bytes,
-				remaining_bytes,
-			} => {
-				if !response_bytes.is_empty() {
-					stream.write_all(&response_bytes).await?;
-				}
-				return Ok(remaining_bytes);
-			}
-		}
-	}
+	stream.flush().await?;
+	crate::server::drive_handshake(stream, |bytes| {
+		HandshakeInProgress::WaitingForP0(handshake).process_bytes(bytes)
+	})
+	.await
 }
 
 /// An active pull: the moq-mux FLV importer publishing into the origin. Mirrors the

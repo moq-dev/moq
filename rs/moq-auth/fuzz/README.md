@@ -15,7 +15,7 @@ inputs as workflow artifacts.
 
 ## How it fits together
 
-The target bodies are not in `fuzz_targets/`; they are in `moq-auth`'s `fuzz` module
+The target bodies are not in the shims in `fuzz/fuzz_targets/moq-auth/`; they are in `moq-auth`'s `fuzz` module
 (`src/fuzz.rs`), because they verify without the clock through a private method, and so
 `just check` replays them on the pinned stable toolchain.
 

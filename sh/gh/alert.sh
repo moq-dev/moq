@@ -142,7 +142,7 @@ check_coverage() {
 # across lines, and it runs both .yml and .yaml. A matcher covering only some of
 # those shapes reports "no non-PR triggers" for a workflow it did not actually
 # read, which is the silent gap this guard exists to close. bun is already a
-# hard dependency (jsDeps in flake.nix, `bun install` in CI), so its YAML parser
+# hard dependency (baseDeps in flake.nix, `bun install` in CI), so its YAML parser
 # costs nothing new. Bun parses a bare `on:` key as boolean true (YAML 1.1), so
 # both readers below fall back from `doc.on` to `doc.true`.
 #
@@ -167,7 +167,7 @@ const UNWATCHED = new Set(["pull_request", "pull_request_target", "merge_group",
 // These workflows validate branches or run an agent on request; none publishes.
 // A Queue (pull request) dispatch only reports the skipped merge queue context on a branch head.
 // QUIC interop runs on a schedule only as a call from Nightly, which alerts as Nightly.
-const CI_ONLY = new Set(["OBS", "Platform", "QUIC interop", "Quest", "Queue (pull request)", "Runner VM"]);
+const CI_ONLY = new Set(["Platform", "QUIC interop", "Quest", "Queue (pull request)", "Runner VM"]);
 const names = [];
 for (const file of files) {
     const doc = Bun.YAML.parse(await Bun.file(file).text());

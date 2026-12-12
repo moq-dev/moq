@@ -26,7 +26,7 @@ moq ... --broadcast event.hang export ts --passthrough > out.ts
 | --- | --- | --- |
 | On the wire | One track per elementary stream, plus the PSI and SI the import keeps, in the [`mpegts`](/draft/moq-mpegts) catalog section | One [passthrough](/concept/hang#transport-streams) track of raw 188-byte packets, listed in either catalog format |
 | Output | A rebuilt TS: same media, programs, descriptors and kept SI; new packetization, PCR and table cadence | The source's packets, byte for byte, from the first group on |
-| Browsers and `moq play` | Watch the video and AAC or Opus audio; MP2, AC-3 and E-AC-3 play only where the player has a decoder for them, which `moq play` does not | Have nothing to decode |
+| Browsers and `moq play` | Watch the video and AAC or Opus audio; MP2, AC-3 and E-AC-3 play only where the player has a decoder for them: `moq play` decodes AC-3 and E-AC-3 on macOS, and none of them elsewhere | Have nothing to decode |
 | A relay | Drops and prioritizes per track | Caches and drops whole runs of packets |
 | Scrambled services, CA, unlisted PIDs | Refused and counted | Carried |
 | Multi-program | One program per broadcast (`--program`) | The whole MPTS in one broadcast |
@@ -53,17 +53,19 @@ decoder for each codec. Everything else it keeps rides through whole:
 | Source | Carried as |
 | --- | --- |
 | H.264, H.265 | Video renditions, with each PID and its descriptors |
-| AAC (ADTS), MP2, AC-3, E-AC-3, Opus | Audio renditions. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
-| MPEG-2 video, LATM AAC, KLV and other metadata, DVB AC-3, subtitles, any other PES | Whole PES at their place on the program clock (PCR), PTS and DTS rebased. MPEG-2 video still paces the program, and a subscriber joins it at a sequence header |
+| AAC (ADTS), MP2, AC-3, E-AC-3 (ATSC or DVB), Opus | Audio renditions. E-AC-3 keeps its independent substream 0 and drops dependent substreams and other programs, so a 7.1 or wider E-AC-3 stream imports as 5.1. An AC-3 stream keeps only its AC-3 frames, so one a DVB AC-3 descriptor mislabels that carries an AC-3 core with E-AC-3 substreams imports as that core. A new channel layout or sample rate, including a changed AAC program config element, starts a new rendition. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
+| MPEG-2 video, LATM AAC, KLV and other metadata, subtitles, any other PES | Whole PES at their place on the program clock (PCR), PTS and DTS rebased. MPEG-2 video still paces the program, and a subscriber joins it at a sequence header |
 | SCTE-35, DSM-CC, private sections | Whole sections; SCTE-35 `pts_adjustment` rebased |
-| DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`; pending (`current_next_indicator` 0) sections are dropped |
+| DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`. Pending (`current_next_indicator` 0) sections, Stuffing Tables, and sections failing their CRC-32 are dropped. Every table together holds at most 16 MiB: past it, the largest table is refused for the rest of the import (its snapshot goes empty and leaves the catalog), while the other tables, such as the SDT, NIT, and EIT present/following, and the media carry on |
 | Program identity, program and ES descriptors | Recorded in the catalog and followed through each PMT revision |
 
 It refuses, with a warning and a `refused` count in the
 [stats](/concept/stats#mpeg-ts-sections): a scrambled stream; PES carrying an
 ESCR, pack header or TREF; a non-video PES with no length or a malformed
-header; `0x86` without a SCTE-35 registration, which may be DTS audio; and any
-stream in a program with no PCR. A PID no table claims, such as the CAT, conditional access or ATSC
+header; `0x86` without a SCTE-35 registration, which may be DTS audio; MP3 on
+an MPEG audio stream type (`0x03`/`0x04`); an AC-3 or E-AC-3 stream with none
+of the frames its track carries, such as pure E-AC-3 under a DVB AC-3 descriptor; ADTS frames of several raw data
+blocks without a CRC; and any stream in a program with no PCR. A PID no table claims, such as the CAT, conditional access or ATSC
 PSIP, is dropped with one warning and counted the same way.
 
 H.264/H.265 access units can span PES, and one PES can hold several. Each
@@ -118,20 +120,23 @@ audio, else a PCR-only PID), and PAT/PMT, every 100 ms while media flows and at
 each keyframe, with each SI table at half its DVB maximum, so the gaps an analyser
 measures stay inside TR 101 290's limits. Padded, a copy adds no packets while
 the same tables are still in the receiver's 1,536-byte system buffer, so frequent
-keyframes cost nothing extra, and PAT and PMT of more than two packets together
-repeat only on the 500 ms and keyframe cadence, since a revision must wait for a
-repeat still in that buffer. It pads to the source's constant mux rate when the
+keyframes cost nothing extra; a PMT spanning several packets repeats too, as fast
+as that buffer takes it. It pads to the source's constant mux rate when the
 catalog recorded one, plus 60,160 b/s (a packet every 25 ms) for its own clock
 and PES framing, since a source such as FFmpeg's default audio-only output has
 no null packets to make room for them. Below 50 ms of `--delay`, audio can't
 go out a slot ahead, so a padded AAC export runs at least at the rate each slot
-needs for two AAC frames. Or it pads to `--mux-rate`, which is used as given, on a schedule an IRD or groomer can lock to, with each PCR within 500 ns
-of its byte position. A variable-rate source exports unpadded, with no mux-rate
-or system-buffer claim.
+needs for two AAC frames. Set `--mux-rate` to pad to an explicit rate with
+each PCR within 500 ns of its byte position. Variable-rate sources export
+unpadded by default. Use `--mux-rate 0` to disable padding for any source.
 
-Each frame goes out as early as the receiver's buffers admit, up to `--delay`
-(default 1 s) ahead of its decode time, so the output trails the source by
-`--delay`. Audio's decoder buffer fills no faster than the multiplex, so a slow
+Each media frame is placed as early as the receiver's buffers admit, up to
+`--delay` (default 1 s) ahead of its decode time. The export trails the source
+by that delay and releases the multiplex across each PCR interval in runs of
+up to seven packets. A slot goes out whole with `--delay 0` or without an
+adjacent successor at the same rate. Send each run as it arrives, for example with
+`tsp --realtime --max-input-packets 7 -I file - -O ip HOST:PORT`.
+Audio's decoder buffer fills no faster than the multiplex, so a slow
 padded multiplex sends audio up to half of `--delay` ahead, spreading it across
 slots, and a source that sends its audio only at its decode time adds that much
 latency. A frame that cannot arrive in time at the rate fails the export, as
@@ -160,11 +165,12 @@ Each object is a run of whole 188-byte packets that ends at the next PCR on the 
 the next group start, stamped with the PCR time of its first byte. A group
 starts at a `random_access_indicator` on the video PID (or the clock PID with
 no video), at a PCR clock break, after a second without either, or where the
-next frame would take the group past the relay's cache bound. A flagged PCR
-jump forward carries its step into the timestamps. A step back, flagged or
-not, or an unflagged one more than 10 s forward, such as a switch between two
-unlocked encoders, is spliced instead: the timestamps carry on from where the
-clock was, and the bytes still go out unchanged, step and all.
+next frame would take the group past the relay's cache bound. A step of up to
+10 s forward is elapsed time. Any step `discontinuity_indicator` declares, a
+step back, or one more than 10 s forward, such as a switch between two unlocked
+encoders, is spliced instead: the timestamps carry on from where the clock was,
+so the groups before it stay within a subscriber's live window, and the bytes
+still go out unchanged, step and all.
 
 `export ts --passthrough` writes each run `--delay` after its time on the
 source clock, spread evenly up to the next run's time seven packets (a UDP
@@ -173,14 +179,60 @@ that each receive every run before it comes due emit the same bytes. A run
 whose successor has not arrived when it comes due, follows a loss,
 or is more than 100 ms on, goes out whole, so the timing matches between
 exporters only where each had the successor: a `--delay` longer than the
-arrival jitter by a PCR interval. Runs that come due while stdout blocks go
-out together once it drains, so a stalled reader sees a burst whatever the
-delay. It takes no `--mux-rate`.
+arrival jitter by a PCR interval. When stdout blocks for more than half the
+delay, the runs that came due meanwhile are dropped rather than written in a
+burst once it drains, and the output carries on with the runs still to come;
+the drop shows as a continuity break. Only what goes out counts toward the
+viewer's traffic. It takes no `--mux-rate`.
+
+`--rtp udp://HOST:PORT` sends it as RTP (RFC 2250) instead, for an SMPTE ST
+2022-7 pair from a constant-rate source. Each datagram carries seven packets,
+and which ones, its sequence number and its 90 kHz timestamp follow from their
+place on the source's PCR at `--rtp-rate`, the multiplex's exact rate in b/s.
+Two exports reading the source through independent importers and relays so send
+the same datagrams, under the same `--ssrc`. By default that is an FNV-1a hash
+of the broadcast's path from the relay's root: the `--connect` URL's path as
+written, percent-encoding included, joined with `--broadcast`, so a leg may
+split the path between the two either way. Legs that reach one broadcast by
+different paths, as when relay grants mount it under different roots, must set
+the same `--ssrc` themselves.
+
+The export anchors on eight consecutive PCRs, then sends each datagram once the
+next PCR confirms that no packet before it was lost, about 125 ms after its last
+packet's time: ISO 13818-1's longest PCR interval of 100 ms, with margin for
+the release clock's drift and a late run. A datagram it cannot place as its
+partner does, at a join, around a loss, after a clock break or where the PCRs'
+phase crosses a packet boundary, it withholds, for the receiver to take from the
+other leg, as it does one already past its time when a PCR confirms it: the
+packets an anchoring waited on. A loss so costs a leg from the PCR before it
+until about 125 ms short of the eighth PCR after it, when it anchors again: at
+40 ms PCR intervals, about 195 ms. A datagram carrying a packet flagged with a
+transport error is withheld too, with a warning, so the receiver keeps the
+partner's intact copy, and that packet's PCR is not read, nor one in a
+malformed adaptation field.
+
+A clock break that steps the PCR back, as a looped playout, a splice or an
+encoder restart does, re-anchors like one stepping forward: the sequence numbers
+and timestamps jump back by the same amount on every leg, so the pair still
+merges, and the export logs a warning. It counts the PCR's 26.5 h wraps from the
+wall clock, so the legs need clocks within a minute of each other, and it fails
+rather than number a multiplex apart from its partner: PCRs moving off
+`--rtp-rate` in step with the packets counted, or sitting within their jitter
+or their 500 ns accuracy of a packet boundary; or a source whose PCR sits within
+a minute of half a wrap from the wall clock, about one in 800, which every
+attempt refuses until the two drift apart. A leg withholding packets for a whole
+second without anchoring again logs a warning: losses that persist, or a
+multiplex off `--rtp-rate` by whole packets each PCR interval. It sends from the
+operating system's default interface, and to a multicast group with its default
+TTL of 1.
+
 `--follow` and `--stitch` carry it across the broadcast's returns and
 replacements: a restarted import is a new publisher identity, so `--stitch`
-writes its packets verbatim from the first group its live subscription delivers,
-after what the old one delivered, with no overlap window. The seam shows as each PID's
-continuity break, as a splice in the source would.
+keeps the old identity playing until the replacement's live subscription
+delivers the first object of a group, or for at most `--follow`, then writes what
+the old one delivered followed by the replacement's packets verbatim from that
+group start. The seam shows as each PID's continuity break, as a splice in the
+source would.
 
 Use `--catalog-format hang` or `--catalog-format msf` on export to select the
 catalog. The MSF catalog advertises an MSFTS `mpeg2ts` track in
@@ -199,7 +251,10 @@ An importer joining a live feed waits for what it needs before publishing.
   before it starts, so a variable-rate source costs it one wait. A subscriber
   joins at a keyframe, and the export puts a PAT and PMT ahead of it. From
   there a late exporter writes the same packets as a running one, but for
-  continuity counters.
+  continuity counters, as long as both saw the same mux rate history: after
+  the rate changes mid-stream, the running exporter counts the new rate's
+  packets on from the old rate's last byte to keep every PCR exact, so an
+  exporter that joins later lays its slots with a different packet phase.
 - **Passthrough:** nothing is published until the PAT, the clock program's
   PMT, a PCR, and a group start. Bytes before that, and bytes off the 188-byte
   grid, are dropped: the output equals the input over the *admitted interval*,
@@ -209,7 +264,9 @@ An importer joining a live feed waits for what it needs before publishing.
 A group boundary is where MoQ can start delivery; it is not a promise that a
 decoder can start there. The catalog's `randomAccess` is true only while the
 PAT lists one program with at most one video stream and every group so far
-began at a `random_access_indicator`. In an MPTS the programs' random access
+began at a `random_access_indicator`. A temporal video subset (stream type
+`0x25` or `0x34`) shares its base layer's random access points, so it counts
+as no video stream, here or for grouping. In an MPTS the programs' random access
 points rarely line up, so a group usually starts mid-GOP for some of them, and
 passthrough never inserts tables to help. Even a true `randomAccess` says
 nothing about whether the PAT, PMT, codec configuration, or clock reference has
@@ -218,24 +275,34 @@ arrived yet; a receiver acquires them from the packets that follow.
 ## Loss
 
 Loss here means MoQ content that never arrives: a group skipped or expired at a
-relay, a group cut short, or a frame later than `--delay`. QUIC retransmits
-what the network drops, so random packet loss alone loses no content.
+relay, a group cut short, or a frame that a stall made later than `--delay`.
+QUIC retransmits what the network drops, so random packet loss alone loses no
+content.
 
-- **Semantic:** a missing group leaves a hole in the media, not in the
-  multiplex: padding keeps the PCR on its continuous grid, unflagged. Only a
-  hole longer than the export can pad over skips PCR slots, and then the first
-  PCR after them flags the clock jump. PAT/PMT versions do not change either
-  way. A group cut short keeps what arrived. Video resumes at its next
+- **Semantic:** with a delay, the PCR continues on its grid through a media
+  hole while the source stays open. An empty slot carries its PCR and, if
+  padded, null packets. After a reader stall or a clock that stopped during a
+  publisher outage, the export skips overdue empty slots and flags the first
+  PCR after the jump. A group cut short keeps what arrived. Video resumes at its next
   keyframe, dropping H.264 and H.265 leading pictures that reference the group
   before; MPEG-2 video goes out whole. Other tracks carry on. On a path slower
-  than the media, whole groups are shed and the latency holds. After an outage that exhausts the buffered
-  media, overdue padding can arrive in a burst when media resumes.
+  than the media, whole groups are shed and the latency holds.
 - **Passthrough:** surviving packets go out unchanged, on their source schedule.
   A missing interval stays missing: the export never repairs continuity counters,
   inserts tables or stuffing, or closes the gap. Each skip counts in the
   `release` section's `gaps` and each late run in `dropped`
   ([stats](/concept/stats#mpeg-ts-sections)). Exact surviving bytes do not mean
   the output decodes, or meets the T-STD, across the gap.
+
+A source that pauses for longer than `--delay` and resumes where it stopped, as
+a stalled encoder or a playout server does, loses nothing: the export holds its
+late frames for up to `--delay` to tell the pause from a network stall, then
+re-anchors its clock a delay behind the frames after it, so the output pauses
+where the source did. A stall whose backlog catches up instead keeps the clock
+and drops what it made late. A source that falls that far behind again before
+the re-anchored clock has settled, a track that does while the others keep
+sending, or one that keeps falling further behind, ends the export with an
+error, so a supervisor can restart it rather than lose every frame.
 
 Damage in the source is the importer's concern, not MoQ's. In semantic mode a
 lost packet, or one the receiver flagged with the transport error indicator, is
@@ -264,9 +331,10 @@ details each grader and its negative controls.
 | --- | --- | --- |
 | H.264 and AAC decode to the source's frames and samples | `just test ts` ([decode.py](https://github.com/moq-dev/moq/blob/main/test/ts/decode.py)), `just test ts-controls` | Nightly |
 | H.264/H.265 survive repartitioned PES and POC-derived timing | [`import.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/import.rs) `video_poc_repartition_preserves_frames_timestamps_and_export` | PR |
-| MP2, AC-3, E-AC-3 round-trip byte-exact | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `mp2_kyrion_roundtrip_byte_exact`, `ac3_roundtrip_byte_exact`, `eac3_roundtrip_byte_exact` | PR |
+| MP2, AC-3, E-AC-3 round-trip byte-exact | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `mp2_kyrion_roundtrip_byte_exact`, `ac3_roundtrip_byte_exact`, `eac3_roundtrip_byte_exact`, `dvb_ac3_roundtrips_as_private_data` | PR |
+| Broadcast audio events: ADTS raw data blocks, E-AC-3 substreams, MP3 refused per PID, padding PES | [`audio_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/audio_test.rs) | PR |
 | Opus layouts export, and an unlabelled head refuses | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `opus_export_import_roundtrip`, `opus_export_refuses_a_head_it_cannot_label` | PR |
-| Whole PES (KLV, DVB AC-3) come back byte-equal outside PTS/DTS, at their placement | `just test ts --klv --strict`; [`pes_packet_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/pes_packet_test.rs) | Nightly, PR |
+| Whole PES (KLV) come back byte-equal outside PTS/DTS, at their placement | `just test ts --klv --strict`; [`pes_packet_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/pes_packet_test.rs) | Nightly, PR |
 | MPEG-2 video decodes to the source's pictures | `just test ts --mpeg2`; [`routes_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/routes_test.rs) `mpeg2_video_rides_whole_and_survives_a_round_trip` | Nightly, PR |
 | SCTE-35 and DSM-CC sections round-trip | [`export_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/export_test.rs) `scte35_fixtures_survive_roundtrip`; [`routes_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/routes_test.rs) `dsmcc_types_ride_as_sections` | PR |
 | Refusals: PES clock fields, scrambling, ambiguous `0x86`, unclaimed PIDs | [`pes_packet_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/pes_packet_test.rs) `a_pes_with_a_field_no_rebase_reaches_refuses_its_stream`; [`routes_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/routes_test.rs) `ambiguous_streams_are_refused_and_latm_rides_whole`, `unclaimed_pids_count_once_the_pmt_is_in`; [`import.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/import.rs) `scrambled_pes_is_refused_until_clear` | PR |
@@ -291,6 +359,8 @@ details each grader and its negative controls.
 | Scrambled input groups and paces like its clear twin | [`passthrough_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/passthrough_test.rs) `a_scrambled_twin_groups_and_paces_the_same` | PR |
 | `randomAccess` false for several programs or video streams | [`passthrough_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/passthrough_test.rs) `two_programs_on_one_clock_publish_no_random_access`, `two_video_streams_in_one_program_publish_no_random_access` | PR |
 | Clock: wrap, flagged jump, steps spliced, 192/204-byte packets refused | [`passthrough_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/passthrough_test.rs) | PR |
+| Bounded import: each object pins only its own bytes; objects waiting on a PCR bounded in count and bytes; a clock break keeps `muxRate`; another lane's `muxRate` kept | [`passthrough.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/passthrough.rs) tests | PR |
+| A stalled reader sheds what fell due rather than bursting, billing only what went out; a stitch keeps the old identity playing until the replacement's first group start; a return while the follower starts is followed | [`release_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/release_test.rs) `a_stalled_reader_sheds_what_fell_due_and_bills_what_went_out`, `a_stitch_keeps_the_old_identity_playing_until_the_replacement_starts_a_group`, `a_return_while_the_follower_is_built_is_followed` | PR |
 | Export releases each run byte-identical on its own PCR, whatever the delivery skew while each run arrives before it comes due, spread across its PCR interval where the next is buffered within 100 ms | [`release_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/release_test.rs) `a_capture_is_released_byte_identical_on_its_own_pcr`, `releases_fed_with_different_skew_write_the_same_bytes`, `an_object_is_spread_across_its_pcr_interval`, `runs_written_in_one_burst_fail_the_grade` | PR |
 
 ### Acquisition and loss

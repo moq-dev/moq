@@ -269,7 +269,7 @@ test("returning to a route reuses its subscription and held group", async () => 
 	held.close();
 });
 
-// Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track.rs: a pending
+// Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track/test.rs: a pending
 // refresh outlives the copy it asked, and only the logical track closing rejects it.
 test("a pending refresh moves to the next copy when the one it asked closes", async () => {
 	const { clock } = manual();
@@ -3029,72 +3029,31 @@ test("a group no route continues is given up once a newer one supersedes it", as
 	close();
 });
 
-// A read that moves a group onto a new route judges it within the reader's own window: newer groups
-// that route holds for others never expire it, and groups in the window do, even below where the new
-// route's subscription starts. Mirrors the Rust `a_recovered_group_expires_only_within_the_readers_window`.
-for (const [name, end, held, newer, expires] of [
-	["outside the window", 0n, undefined, 4n, false],
-	// The old route's group 4 puts the boundary past the window, so the new route's own subscription
-	// asks for nothing: its groups 1 to 3 are the reader's all the same.
-	["below the boundary", 3n, 4n, 3n, true],
+// A stalled group is judged within the reader's window, whether the new route already
+// holds it or is still being asked for it.
+for (const [name, ready] of [
+	["a recovered group expires only within the reader's window", true],
+	["a pending recovery expires within the reader's window", false],
 ] as const) {
-	test(`a recovered group expires only within the reader's window (${name})`, async () => {
+	test.each([
+		["outside the window", 0n, undefined, 4n, false],
+		// The old route's group 4 puts the boundary past the window: the new route's
+		// subscription asks for nothing, but groups 1 to 3 still belong to the reader.
+		["below the boundary", 3n, 4n, 3n, true],
+	] as const)(`${name} (%s)`, async (_name, end, held, newer, expires) => {
 		const { a, b, swap, active, close } = await setup();
 		const ta = timedCopy(a);
 		const tb = timedCopy(b);
-		// A live join from the first group, whose groups go stale past its max.
 		const sub = active
 			.track("seq")
 			.subscribe(withMax({ delay: { max: Duration.millis(2_000) }, ranges: [{ end }] }));
 		ta.write(0n, 1, false);
-		const group = sub.tryRecvGroup();
-		if (!group) throw new Error("expected group 0");
+		const group = defined(sub.tryRecvGroup());
 		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
 		if (held !== undefined) ta.write(held);
 
-		tb.write(0n, 1, false);
+		if (ready) tb.write(0n, 1, false);
 		await swap();
-		// The stalled read moves onto the new route's copy.
-		const next = group.readFrame();
-		next.catch(() => {});
-		expect(await isPending(next)).toBe(true);
-		for (let key = 1n; key <= newer; key++) tb.write(key);
-		if (expires) {
-			await expectOld(next);
-		} else {
-			expect(await isPending(next)).toBe(true);
-		}
-
-		group.close();
-		sub.close();
-		close();
-	});
-}
-
-// A stalled read still waiting for the new route to continue it is judged within the reader's window
-// too: the new route's groups in it expire the read, though its subscription starts past them, and
-// those it holds for others past the window never do. Mirrors the Rust
-// `a_pending_recovery_expires_within_the_readers_window`.
-for (const [name, end, held, newer, expires] of [
-	["outside the window", 0n, undefined, 4n, false],
-	["below the boundary", 3n, 4n, 3n, true],
-] as const) {
-	test(`a pending recovery expires within the reader's window (${name})`, async () => {
-		const { a, b, swap, active, close } = await setup();
-		const ta = timedCopy(a);
-		const tb = timedCopy(b);
-		// A live join from the first group, whose groups go stale past its max.
-		const sub = active
-			.track("seq")
-			.subscribe(withMax({ delay: { max: Duration.millis(2_000) }, ranges: [{ end }] }));
-		ta.write(0n, 1, false);
-		const group = sub.tryRecvGroup();
-		if (!group) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		if (held !== undefined) ta.write(held);
-
-		await swap();
-		// The new route never has group 0, so the read waits on it.
 		const next = group.readFrame();
 		next.catch(() => {});
 		expect(await isPending(next)).toBe(true);
@@ -3239,7 +3198,7 @@ for (const [name, before, after] of [
 	});
 }
 
-// Mirrors `a_replacement_aborted_without_history_keeps_the_incumbent` in rs/moq-net/src/model/origin.rs.
+// Mirrors `a_replacement_aborted_without_history_keeps_the_incumbent` in rs/moq-net/src/model/origin/tests.rs.
 test("a replacement that answers and then aborts before its first group leaves the incumbent serving", async () => {
 	const { a, b, swap, active, close } = await setup();
 	const ta = copy(a);
@@ -3290,7 +3249,7 @@ test("a replacement that aborts before its first group after the incumbent finis
 	close();
 });
 
-// Mirrors `readers_owed_nothing_below_the_incumbents_end_end_cleanly` in rs/moq-net/src/model/origin.rs:
+// Mirrors `readers_owed_nothing_below_the_incumbents_end_end_cleanly` in rs/moq-net/src/model/origin/tests.rs:
 // a reader owed nothing below the incumbent's end, and one joining while the replacement has yet
 // to deliver, end cleanly once the incumbent finished and the replacement aborted.
 test("readers owed nothing below the incumbent's end end cleanly when the replacement aborts", async () => {
@@ -3583,7 +3542,7 @@ test("a copy that fails mid-serve on a route still serving is subscribed afresh"
 	close();
 });
 
-// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front.rs.
+// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front/tests.rs.
 for (const delivered of [true, false]) {
 	test(`a copy that loses its route ${delivered ? "mid-serve" : "before delivering"} waits for the next route`, async () => {
 		const { a, b, active, swap, close } = await setup();
@@ -3610,7 +3569,7 @@ for (const delivered of [true, false]) {
 	});
 }
 
-// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front.rs:
+// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front/tests.rs:
 // the same route winning again once the table moves asks it afresh.
 test("a read stranded on a route asks it again once the table moves", async () => {
 	const { origin, a, b, active, request, close } = await setup();
@@ -3641,7 +3600,293 @@ test("a read stranded on a route asks it again once the table moves", async () =
 	close();
 });
 
-// Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front.rs:
+// Mirrors `a_loss_after_the_table_moved_asks_again_at_once` in rs/moq-net/src/model/front/tests.rs:
+// the route's news can overtake its loss, so a table that moved since the copy was asked is the news
+// the read would wait for, and it asks again at once; a loss with no move since still waits.
+test("a copy that loses its route after the table moved asks it again at once", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	first.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+
+	// The relay's route news lands before the reset it sent with it.
+	front.moved();
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	second.write(1n);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+
+	// No move since the read asked again: the next loss waits for one.
+	hooks.abortTrack(second.producer, new StreamError(StreamCode.Unroutable));
+	const third = copy(a);
+	third.write(2n);
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	front.moved();
+	await settle();
+	expect(drain(sub)).toEqual([2n]);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// Mirrors `a_minted_claim_strands_and_asks_again_on_unroutable` in rs/moq-net/src/model/front/tests.rs:
+// a lite-07 claim carrying a minted identity (bridged from lite-06) still strands on Unroutable and
+// asks again once the table moves, while non-unroutable errors after delivery still abort it.
+test("a minted claim strands on unroutable and asks again once the table moves", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	first.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+
+	// Unroutable after a table move asks again at once.
+	front.moved();
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	second.write(1n);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+
+	// Unroutable with no move since waits until the table moves.
+	hooks.abortTrack(second.producer, new StreamError(StreamCode.Unroutable));
+	const third = copy(a);
+	third.write(2n);
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	front.moved();
+	await settle();
+	expect(drain(sub)).toEqual([2n]);
+
+	// A non-unroutable failure after delivery still ends a minted identity rather than resubscribing.
+	hooks.abortTrack(third.producer, new StreamError(StreamCode.Cancel));
+	await expect(sub.recvGroup()).rejects.toBeInstanceOf(StreamError);
+	expect(sub.closed.peek()).toBeInstanceOf(StreamError);
+
+	// One-shot track.info() on a minted claim propagates non-unroutable failures at once.
+	const infoReq = wireOf(a).requested();
+	const info = front.consumer.track("other").info();
+	const asked = await infoReq;
+	if (!asked) throw new Error("expected track info request");
+	asked.reject(new StreamError(StreamCode.Cancel));
+	await expect(info).rejects.toBeInstanceOf(StreamError);
+
+	// One-shot track.info() also propagates Unroutable at once when the claim lost the path.
+	const lostFront = new Front(() => true);
+	lostFront.serve(a.consume(), false, true, {}, false);
+	const lostReq = wireOf(a).requested();
+	const lostInfo = lostFront.consumer.track("lost").info();
+	const lostAsked = await lostReq;
+	if (!lostAsked) throw new Error("expected lost track info request");
+	lostAsked.reject(new StreamError(StreamCode.Unroutable));
+	await expect(lostInfo).rejects.toBeInstanceOf(StreamError);
+	lostFront.consumer.close();
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A copy failing for good after it delivered ends the track for every reader of it, not only the
+// track cursor: a group still read and a completion wait settle with the failure too. That is any
+// loss under a minted claim's identity, and an unroutable one from the local broadcast. A carried
+// identity's loss resubscribes instead.
+for (const [kind, local, carried, code] of [
+	["minted claim", false, false, StreamCode.Cancel],
+	["local broadcast", true, true, StreamCode.Unroutable],
+	["carried claim", false, true, StreamCode.Cancel],
+] as const) {
+	for (const groupFirst of [true, false]) {
+		test(`a ${kind}'s copy failing after delivery (${groupFirst ? "group" : "track"} first) ${carried && !local ? "resubscribes" : "ends every read"}`, async () => {
+			const front = new Front();
+			const a = new BroadcastProducer();
+			const first = copy(a);
+			front.serve(a.consume(), local, !local, {}, carried);
+			const sub = front.consumer.track("seq").subscribe();
+			const open = first.write(0n, 1, false);
+			const group = await sub.recvGroup();
+			if (!group) throw new Error("expected group 0");
+			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+			const next = group.readFrame();
+			const finished = sub.finished();
+			// Handled before they settle; each is asserted below.
+			for (const read of [next, finished]) read.catch(() => {});
+			const failure = new StreamError(code);
+			const fail = [() => hooks.abortGroup(open, failure), () => hooks.abortTrack(first.producer, failure)];
+			for (const step of groupFirst ? fail : fail.reverse()) {
+				step();
+				await settle();
+			}
+
+			if (carried && !local) {
+				// The track waits for the route asked again, which the cursor's read asks.
+				expect(await isPending(finished)).toBe(true);
+				expect(sub.closed.peek()).toBeUndefined();
+				const again = copy(a);
+				const recv = sub.recvGroup();
+				again.write(1n);
+				again.producer.finish();
+				expect((await recv)?.start).toBe(1n);
+				expect(await finished).toBeDefined();
+			} else {
+				expect(await isPending(next)).toBe(false);
+				expect(await isPending(finished)).toBe(false);
+				await expect(next).rejects.toBeInstanceOf(Error);
+				await expect(finished).rejects.toBe(failure);
+				await expect(sub.recvGroup()).rejects.toBe(failure);
+				expect(sub.closed.peek()).toBe(failure);
+			}
+
+			sub.close();
+			front.consumer.close();
+			a.close();
+		});
+	}
+}
+
+// A copy a group's read moved onto delivered through that read alone: its later loss under a minted
+// claim's identity still ends the track, with no read of the track's own asking for a group.
+test("a minted claim's copy that delivered only to a moved group read ends the track once lost", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	const open = first.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	// The route loses it after the table moved, so the group's read asks it again.
+	front.moved();
+	await settle();
+	const moved = group.readFrame();
+	hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	const reopened = second.write(0n, 2, false);
+	expect(dec.decode((await moved)?.payload)).toBe("0.1");
+
+	const next = group.readFrame();
+	const finished = sub.finished();
+	for (const read of [next, finished]) read.catch(() => {});
+	const failure = new StreamError(StreamCode.Cancel);
+	hooks.abortGroup(reopened, failure);
+	hooks.abortTrack(second.producer, failure);
+	await settle();
+	expect(await isPending(next)).toBe(false);
+	expect(await isPending(finished)).toBe(false);
+	await expect(finished).rejects.toBe(failure);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A group still read continues from a replaced copy holding it whole, even once the minted claim's
+// copy it came from fails for good: the group's name fixes its content.
+test("a group a minted claim's lost copy left open continues from a replaced copy holding it", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const older = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	// Group 0 stays read, which keeps the older copy subscribed once the newer one serves.
+	older.write(0n, 1, false);
+	const leased = await sub.recvGroup();
+	if (leased?.start !== 0n) throw new Error("expected group 0");
+	const newer = copy(b);
+	front.serve(b.consume(), false, true, {}, false);
+	const open = newer.write(1n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 1n) throw new Error("expected group 1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
+	older.write(1n, 3);
+	await settle();
+
+	const next = group.readFrame();
+	const failure = new StreamError(StreamCode.Cancel);
+	hooks.abortGroup(open, failure);
+	hooks.abortTrack(newer.producer, failure);
+	expect(dec.decode((await next)?.payload)).toBe("1.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.2");
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
+// A reader reading a group's frames polls only the group, so the group read is what sees its copy
+// cut short: it still asks the route again once the table moved.
+test("a group cut short by a loss after the table moved continues on the route asked again", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	const open = first.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	front.moved();
+	await settle();
+	const next = group.readFrame();
+	// The group's reset lands before the subscription's.
+	hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	copy(a).write(0n, 3);
+	expect(dec.decode((await next)?.payload)).toBe("0.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
+	expect(await group.readFrame()).toBeUndefined();
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A track's properties asked outside any read follow the same rule: a loss after the table moved
+// since the ask is asked again at once.
+test("a properties request lost after the table moved asks the route again at once", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const requested = wireOf(a).requested();
+	front.serve(a.consume());
+	const info = front.consumer.track("seq").info();
+	const first = await requested;
+	if (!first) throw new Error("expected on-demand track request");
+
+	front.moved();
+	const again = wireOf(a).requested();
+	first.reject(new StreamError(StreamCode.Unroutable));
+	const second = await again;
+	if (!second) throw new Error("expected the route asked again");
+	second.accept();
+	expect(await info).toBeDefined();
+
+	front.consumer.close();
+	a.close();
+});
+
+// Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front/tests.rs:
 // the table moving toward a cheaper route that has yet to answer is no news for the stranded one.
 for (const answers of [true, false]) {
 	test(`a read stranded on a route waits out a takeover still pending, until it ${answers ? "answers" : "leaves"}`, async () => {
@@ -3724,7 +3969,7 @@ test("a read stranded on a route asks it again once a pending takeover leaves, a
 });
 
 // Mirrors the refusal half of `a_stranded_track_still_draining_asks_again_when_the_table_moves` in
-// rs/moq-net/src/model/front.rs: a replacement refusing the track as unroutable judged its route.
+// rs/moq-net/src/model/front/tests.rs: a replacement refusing the track as unroutable judged its route.
 test("a replacement that refuses a track as unroutable is asked again once the table moves, the replaced copy feeding meanwhile", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -3794,7 +4039,7 @@ test("a concluded front's copy that loses its route ends the read", async () => 
 	for (const broadcast of [a, b]) broadcast.close();
 });
 
-// Mirrors `a_stranded_track_still_draining_asks_again_when_the_table_moves` in rs/moq-net/src/model/front.rs.
+// Mirrors `a_stranded_track_still_draining_asks_again_when_the_table_moves` in rs/moq-net/src/model/front/tests.rs.
 test("a replacement that loses its route is asked again once the table moves, the replaced copy feeding meanwhile", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -3826,7 +4071,7 @@ test("a replacement that loses its route is asked again once the table moves, th
 	for (const broadcast of [a, b]) broadcast.close();
 });
 
-// Mirrors `a_drained_copy_lost_as_unroutable_waits_on_the_serving_source` in rs/moq-net/src/model/front.rs.
+// Mirrors `a_drained_copy_lost_as_unroutable_waits_on_the_serving_source` in rs/moq-net/src/model/front/tests.rs.
 test("a replaced copy that loses its route after its replacement did waits on the serving source", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -3862,7 +4107,7 @@ test("a replaced copy that loses its route after its replacement did waits on th
 	for (const broadcast of [a, b]) broadcast.close();
 });
 
-// Mirrors `a_drained_copy_lost_as_unroutable_leaves_the_serving_refusal_standing` in rs/moq-net/src/model/front.rs.
+// Mirrors `a_drained_copy_lost_as_unroutable_leaves_the_serving_refusal_standing` in rs/moq-net/src/model/front/tests.rs.
 test("a replaced copy that loses its route leaves its replacement's refusal standing", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -5570,7 +5815,7 @@ test("a group a draining copy gives up is backfilled", async () => {
 	}
 });
 
-// Mirrors `a_switch_before_any_group_drops_the_replaced_copy` in rs/moq-net/src/model/resume.rs, once
+// Mirrors `a_switch_before_any_group_drops_the_replaced_copy` in rs/moq-net/src/model/resume/test.rs, once
 // the new route delivers: the Rust front splices a replacement only then.
 test("a switch before any group drops the replaced copy once the new route delivers", async () => {
 	const front = new Front();
@@ -7278,7 +7523,7 @@ test("a front's listing leaves no registration behind per event", async () => {
 });
 
 test("only delivery codes are a route failing", () => {
-	// Mirrors `only_delivery_codes_are_a_route_failing` in rs/moq-net/src/model/resume.rs.
+	// Mirrors `only_delivery_codes_are_a_route_failing` in rs/moq-net/src/model/resume/test.rs.
 	const delivery = [0x0, 0x1, 0x3, 0x4, 0x31, 0x36];
 	const codes = [...Array.from({ length: 0x40 }, (_, code) => code), 64, 64 + 5, 0xffffffff];
 	for (const code of codes) {
@@ -7328,7 +7573,7 @@ for (const fetched of [false, true]) {
 	test.each(["another route", "conclusion"] as const)(
 		`an unroutable ${fetched ? "fetched" : "read"} group waits for %s`,
 		async (end) => {
-			// Mirrors `an_unroutable_group_waits_for_another_route` in rs/moq-net/src/model/resume.rs.
+			// Mirrors `an_unroutable_group_waits_for_another_route` in rs/moq-net/src/model/resume/test.rs.
 			const front = new Front();
 			const a = new BroadcastProducer();
 			const b = new BroadcastProducer();
@@ -7373,7 +7618,7 @@ for (const fetched of [false, true]) {
 }
 
 test("a fetch its route already answered continues the group past that route's abort", async () => {
-	// Mirrors `an_answered_fetch_outlives_the_serving_routes_abort` in rs/moq-net/src/model/resume.rs.
+	// Mirrors `an_answered_fetch_outlives_the_serving_routes_abort` in rs/moq-net/src/model/resume/test.rs.
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const ta = copy(a);
@@ -7418,7 +7663,7 @@ test("a fetch its route already answered continues the group past that route's a
 // A copy's upstream resetting a group's stream as too old judged that copy's subscription, not
 // whether the group exists: a reader wider than the budget the copy asked asks the route for the
 // rest, as the route would answer its own request, and one no wider takes the verdict. Mirrors
-// `a_copys_stale_reset_stands_only_for_a_reader_no_wider` in rs/moq-net/src/model/resume.rs.
+// `a_copys_stale_reset_stands_only_for_a_reader_no_wider` in rs/moq-net/src/model/resume/test.rs.
 const staleReaders: [string, track.Subscription][] = [
 	["bounded", { ranges: [{ start: 0n, end: 0n }] }],
 	["longer", withMax({ delay: { max: Duration.millis(10_000) } })],
@@ -7479,7 +7724,7 @@ for (const [reader, subscription, dropped] of [false, true].flatMap((dropped) =>
 
 // The reader's own fetch answers under the reader's own terms, so a group it delivered failing too
 // old ends the read rather than asking the route again. Mirrors `a_fetched_groups_stale_reset_stands`
-// in rs/moq-net/src/model/resume.rs.
+// in rs/moq-net/src/model/resume/test.rs.
 test("a fetched group's stale reset stands", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -7663,7 +7908,7 @@ test("a group an inner front hands out already failed still continues on the out
 	b.close();
 });
 
-// Mirrors `a_routed_reader_places_a_range_past_one_still_waiting` in rs/moq-net/src/model/resume.rs:
+// Mirrors `a_routed_reader_places_a_range_past_one_still_waiting` in rs/moq-net/src/model/resume/test.rs:
 // a range the copy placed is placed on the reader too while an earlier one still waits on a time
 // start, so a publisher names its start.
 test("a routed reader places a range past one still waiting", async () => {
@@ -7687,7 +7932,7 @@ test("a routed reader places a range past one still waiting", async () => {
 	expect(resolved[1]?.start).toBe(64n);
 });
 
-// Mirrors `an_ended_copy_leaves_a_time_start_to_the_serving_copy` in rs/moq-net/src/model/resume.rs:
+// Mirrors `an_ended_copy_leaves_a_time_start_to_the_serving_copy` in rs/moq-net/src/model/resume/test.rs:
 // a copy that failed holds nothing past its last group, so it reaches a time start past that group
 // back to its oldest. The copy continuing the track places it where the track holds it.
 test("a failed copy leaves a time start to the serving copy", async () => {
@@ -7758,36 +8003,6 @@ test("a failed copy hands out its buffered group under ranges no copy places", a
 // A failed copy holding a group back for a placement still reports its failure: a route still
 // serving is asked afresh, and that copy places the start, rather than the read waiting on a copy
 // that can deliver nothing more. It got a group, so its route did not refuse the track.
-test("a failed copy holding a group back is still subscribed afresh", async () => {
-	const { a, active, close } = await setup();
-	const ta = copy(a);
-	hooks.receiveTrack(ta.producer);
-	ta.write(64n);
-	const sub = active.track("seq").subscribe(withMax({ delay: { max: null }, ranges: [{ start: 66n }] }));
-	await settle();
-	expect(sub.tryRecvGroup()).toBeUndefined();
-
-	hooks.abortTrack(ta.producer, new StreamError(StreamCode.Internal));
-	const again = copy(a);
-	hooks.receiveTrack(again.producer);
-	again.write(66n);
-	again.write(67n);
-	const read: bigint[] = [];
-	for (let attempt = 0; attempt < 10 && read.length < 2; attempt++) {
-		await settle();
-		for (let group = sub.tryRecvGroup(); group; group = sub.tryRecvGroup()) {
-			read.push(group.start);
-			group.close();
-		}
-	}
-	expect(read).toEqual([67n, 66n]);
-	expect(sub.closed.peek()).toBeUndefined();
-
-	sub.close();
-	close();
-});
-
-// As above, with the fresh copy failing too while it holds a group back: the read asks again.
 test("failed copies holding groups back are each subscribed afresh", async () => {
 	const { a, active, close } = await setup();
 	const ta = copy(a);
@@ -8331,7 +8546,7 @@ test("a nested front answers from the inner front's kept skips", async () => {
 	expect(hooks.skippedIn(sub, 0n, 5n)).toEqual([{ start: 1n, end: 3n }]);
 });
 
-// Mirrors `a_superseded_claims_refusal_ends_the_track` in rs/moq-net/src/model/front.rs: a lite-07
+// Mirrors `a_superseded_claims_refusal_ends_the_track` in rs/moq-net/src/model/front/tests.rs: a lite-07
 // claim whose identity lost the path refusing a copy that delivered nothing ends the track,
 // whichever is learned first, rather than ask the claim again. A claim whose identity still wins,
 // another route's refusal, and a copy that delivered first wait for the table and ask again.
@@ -8380,3 +8595,50 @@ for (const { name, claim, lost, delivered } of [
 		a.close();
 	});
 }
+
+test("Ordered.nextSkip follows front route switches including late skips", async () => {
+	const front = new Front();
+	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.receiveTrack(ta.producer);
+	hooks.receiveTrack(tb.producer);
+	const reqA = ta.producer.requests();
+	const reqB = tb.producer.requests();
+	front.serve(a.consume());
+
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe({ ranges: [{ order: "ascending" }] })
+		.ordered();
+	await settle();
+
+	ta.write(0n);
+	reqA.skipGroups(1n, 4n);
+	ta.write(4n);
+	expect(await ordered.nextSkip()).toEqual({ start: 1n, end: 4n });
+	expect((await ordered.nextGroup())?.start).toBe(0n);
+	expect((await ordered.nextGroup())?.start).toBe(4n);
+
+	front.serve(b.consume());
+	await settle();
+	const next = ordered.nextSkip();
+	reqB.skipGroups(5n, 8n);
+	tb.write(8n);
+	expect(await next).toEqual({ start: 5n, end: 8n });
+
+	// Late skip below cursor on route B still arrives.
+	const late = ordered.nextSkip();
+	reqB.skipGroups(0n, 1n);
+	expect(await late).toEqual({ start: 0n, end: 1n });
+
+	reqA.close();
+	reqB.close();
+	ta.producer.close();
+	tb.producer.close();
+	front.conclude();
+	expect(await ordered.nextSkip()).toBeUndefined();
+	front.consumer.close();
+	a.close();
+	b.close();
+});

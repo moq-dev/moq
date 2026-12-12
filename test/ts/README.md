@@ -49,7 +49,7 @@ just test ts --headroom         # the same with four audio PIDs, muxed above the
 just test ts --leak             # 1080p video with no HRD, filling its level's 24 Mb/s leak
 just test ts --full             # the same with two audio PIDs, filling its multiplex with no nulls
 just test ts --fragment-pes    # legal headers split across packets, with FFmpeg/TSDuck grading
-just test ts --klv              # KLV and DVB AC-3 carried as whole PES, graded against the source
+just test ts --klv              # KLV carried as whole PES beside DVB AC-3, graded against the source
 just test ts --mpeg2            # MPEG-2 video carried as whole PES, decoded from the capture
 just test ts --revision         # the PMT revised mid-stream, a KLV stream joining and leaving
 just test ts --delay 2s         # pass the exporter's --delay
@@ -70,13 +70,14 @@ runs the same independent decode/content and transport checks as the default arm
 `--klv` muxes DVB AC-3 beside the AAC, several sync frames a PES, and `klv.py`
 fills null slots with asynchronous KLV (`stream_type` 0x06, `KLVA` registration, no
 PTS) and synchronous KLV (`stream_type` 0x15, `metadata_stream` 0xFC, a PTS per
-picture). The importer decodes none of them, so each PES rides its track whole.
+picture). The importer carries each KLV PES whole on its track, and decodes the
+AC-3 into its sync frames, which the export packs anew under its DVB descriptor.
 `klv.py grade` holds each KLV stream in the capture to its source: the same PID,
 `stream_type` and descriptors; every PES from the join to the end, in order and
 byte-equal outside its PTS and DTS, which move by one shift; none out before its
 source placement on the program clock, and none after its PTS; and FFmpeg reading
 each as KLV with the same PES and PTS. `holes.py` and the T-STD model grade the
-AC-3, whose buffer drains each sync frame at its own decode time.
+AC-3.
 
 `--mpeg2` publishes Main Profile at Main Level MPEG-2 video beside MPEG audio. The
 importer does not decode MPEG-2 video, so it rides its track whole while its PTS
@@ -90,7 +91,10 @@ one after drops it once its last packet is out. `revision.py grade` holds the
 capture's PMTs to the source's layouts in order, each at the version after the one
 before and the KLV entry byte-equal, every packet of the stream between the PMT
 listing it and the one dropping it, and every PES of the stream in order and
-byte-equal.
+byte-equal. The default revision arm runs the importer and exporter in one process
+on a paused clock driven by the input's constant bitrate. A host stall adds no
+media time to the decoded picture and audio comparisons. With `--rate`, the arm
+uses the live relay and shaper to grade the impaired path.
 
 `--live` swaps the analyzer, not the rig: the same round-trip runs, but the
 subscriber's stdout goes straight into `pcr-timing.py` instead of a capture file.
@@ -648,8 +652,8 @@ runs `overhead.py` on the source and capture before the compliance report.
 
 ffmpeg pads its multiplex with nulls, so `drop_nulls.py` removes them before the PCRs
 are restamped at the rate the rest fill. Restamping alone would move each packet by the
-nulls' uneven spread before it, tens of milliseconds, and the DVB AC-3 the export carries
-at its source placement would arrive after it decodes. So every PID but the video keeps
+nulls' uneven spread before it, tens of milliseconds, and audio sent just in time would
+arrive after it decodes. So every PID but the video keeps
 its time in the padded clip, and the video, sent most of a second ahead, absorbs the rest.
 
 ```bash

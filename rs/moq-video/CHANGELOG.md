@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The VideoToolbox decoder returns pictures in presentation order. It used to return them in decode order, so a stream with B-frames played out of order on macOS and iOS. VideoToolbox hands each picture back as it decodes, so the backend now holds pictures as deep as the SPS lets the stream reorder (none for a stream that cannot), releases them by timestamp, and returns the rest at a flush. A catalog `reorder` bounds that depth, which keeps VideoToolbox's own H.264 (whose SPS declares no depth, inferring the whole buffer) from being held back. It refuses an unscaled timestamp, which has no time to order by.
+- On macOS and iOS, `decode::Sink` and `encode::Sink` run the codec on their own thread, as on other platforms, so several VideoToolbox decodes or encodes no longer starve the executor that drives them ([#10335](https://github.com/moq-dev/moq/issues/10335)). The executor's share of a 1080p60 picture fell from 72-555 µs to 17-37 µs on an M4. Dropping a `decode::Sink` there returns at once, and the codec tears down on its own thread. Dropping an `encode::Sink` still waits for its teardown, so an encoder-session budget stays exact. Apple sinks now refuse every call after a cancelled one, as other platforms already did.
+
+### Added
+
+- `encode::Config::frame_drops` decides whether rate control may drop a frame to hold the cap: `FrameDrops::Allowed` (the default) keeps each backend's behavior, and `FrameDrops::Never` codes every frame, letting the stream run over the cap while a scene needs more than the cap at the coarsest quantizer `Config::qp` allows. `Never` is a guarantee: openh264 turns its frame skipping off, VideoToolbox keeps its average bitrate and leaves off the data-rate limit it drops frames to hold (measured rather than documented, and it keeps any `Qp::max` ceiling, which an M5 Pro never dropped a frame under), V4L2 disables the driver's frame-skip mode, and VA-API and NVENC never drop. A backend that cannot confirm it refuses to open: Media Foundation and MediaCodec always, and V4L2 on a driver without a frame-skip control. `Backend::Auto` then falls past it (to openh264 on Android), `Backend::Hardware` fails when no hardware confirms, and a named backend fails with the reason. `encode::Applied::frame_drops` reports what the backend rules out, `Never` from VA-API and NVENC whatever was asked.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-video-v0.1.25...moq-video-v0.22.0) - 2026-12-06
+
 ### Added
 
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.

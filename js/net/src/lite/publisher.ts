@@ -4,6 +4,7 @@ import type { Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { enforceGrant } from "../auth_session.ts";
+import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import { statsOf } from "../connection/stats.ts";
 import { Withdrawal } from "../connection/withdrawal.ts";
@@ -946,6 +947,8 @@ export class Publisher {
 	// Resolves once the tokens this session presented at setup are answered, so nothing is
 	// announced before the grant it would be checked against.
 	#ready: Promise<void>;
+	/** The connection this session serves for, whose allocator counts its subscriptions; see `bandwidth.audience`. */
+	#audience?: Audience;
 
 	// Lite-07: answers the prefixes the peer asks for, and its loop once the peer asked.
 	#answer?: Answer;
@@ -987,8 +990,10 @@ export class Publisher {
 		hop: Hop,
 		publish?: OriginConsumer,
 		auth?: { grant: Getter<Grant | undefined>; ready: Promise<void> },
+		audience?: Audience,
 	) {
 		this.#quic = quic;
+		this.#audience = audience;
 		this.#grant = auth?.grant;
 		this.#gate = new Gate(auth?.grant);
 		this.#ready = auth?.ready ?? Promise.resolve();
@@ -1341,7 +1346,7 @@ export class Publisher {
 			return;
 		}
 		// Parked past a bounded window's end: the peer reads this stream's end as the track's.
-		const track = hooks.parked(consumer.subscribe(subscription(ranges)));
+		const track = hooks.parked(hooks.consumeIn(consumer, subscription(ranges), this.#audience));
 		// Lite-07: how each live range counts toward a fetch, as its subscriber asked it: pinning a
 		// time start to the group it resolved to leaves it no fetch.
 		const exact = new ExactRanges(rangesOf(msg));
@@ -2593,6 +2598,8 @@ export class Publisher {
 						finished = true;
 						return true;
 					}
+					case "group":
+						break;
 				}
 
 				const group = recv.group;
@@ -2861,7 +2868,8 @@ export class Publisher {
 	}
 
 	// Hold `consumer`'s track from its position for the SUBSCRIBE alongside until `hold`
-	// aborts, as a passive observer in place of `consumer`.
+	// aborts, as a passive observer in place of `consumer`. The track holds each datagram for
+	// only 20 ms, so a SUBSCRIBE arriving later skips what expired.
 	#holdDatagrams(consumer: datagram.Consumer, hold: AbortSignal) {
 		const held = hooks.observeDatagramConsumer(consumer);
 		consumer.close();
@@ -3221,7 +3229,8 @@ export class Publisher {
 					closed?.catch(() => {});
 					break;
 				}
-				pendingRead ??= hooks.readGroupFrame(group, compress, 0, options.meta);
+				// From the requested start, so a reader its copy shed below it boards from there.
+				pendingRead ??= hooks.readGroupFrame(group, compress, startFrame, options.meta);
 				closed ??= stream.closed.then(() => undefined);
 				let disposeStop: Dispose | undefined;
 				let outcome: Awaited<ReturnType<typeof hooks.readGroupFrame>> | undefined | typeof stopWake;
@@ -3245,7 +3254,10 @@ export class Publisher {
 					// at, so this publisher can't serve the range at all. FINning here
 					// would claim an empty group under that index; reset so it reads
 					// as the gap it is.
-					if (!reached) throw new Error(`group ended before frame ${startFrame}`);
+					// The read skips the frames below the start itself, so the group's own frame count says
+					// whether it got there, whatever a copy that shed its prefix still holds.
+					if (!reached && group.frameCount < startFrame)
+						throw new Error(`group ended before frame ${startFrame}`);
 					whole = true;
 					break;
 				}

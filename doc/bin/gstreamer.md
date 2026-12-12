@@ -85,9 +85,11 @@ for FETCH or a late subscriber, so it is an application choice rather than the
 default.
 
 Caps that only change what the bitstream already carries (a video resolution)
-keep the track live. A run never publishes a track name it ended again: new
-codec config, a pad requested again, or a stream resumed after EOS publishes as
-`<track>/<n>`, which `track` reads back. Element properties:
+keep the track live. A publication never publishes a track name it ended again: new
+codec config, a pad requested again, or a pad's stream resumed after its EOS while
+siblings keep the publication open publishes as `<track>/<n>`, which `track` reads
+back. A publication started after the whole one ended (below) reuses the configured
+names. Element properties:
 `url`, `broadcast`, `linger`, `cache-expiry`, `connect-version`,
 `connect-websocket-enabled`, `connect-tls-insecure`, `connect-idle-timeout`,
 `quic-keylog`, `quic-ping-interval`, and read-only `status`, `connected`, `moq-version`, and
@@ -108,7 +110,8 @@ from the idle timeout and reads back as zero.
 Each run from `READY` publishes under a fresh
 [identity](/concept/moq-lite#publisher-identities), so viewers switch to a
 restarted pipeline at once instead of stalling on the old one; reconnects
-within a run keep it. The first catalog waits for a timed buffer
+within a run keep it. Each publication a flush or new stream starts after EOS
+(below) also gets a fresh identity. The first catalog waits for a timed buffer
 to place the shared wall clock and for every requested pad to negotiate its
 rendition, including any codec config carried in its first buffers. A linked pad
 that never negotiates holds back the whole catalog until
@@ -121,6 +124,20 @@ for `linger` milliseconds (default 30000), so a subscriber that arrives late
 still gets the tail, then closes it and posts EOS. `linger=0` closes it at once,
 and stopping the pipeline (`READY` or `NULL`) during the wait closes it early.
 
+A flush or a new stream after that EOS, such as a seek back into a finished
+file, starts a new publication without leaving `PLAYING`: the sink closes the
+finished broadcast (cutting its linger short, so its EOS is never posted if it
+was still pending) and publishes a fresh one under a new identity, with its own
+catalog, its own EOS once every pad ends again, and track names that start
+afresh. A resumed pad builds from any caps it sends before its next segment,
+or else from its sticky caps. The first catalog waits for every pad that was
+flushing; a pad that never resumes counts as ended. A pad's `track-status` and
+`track-error` reset as it joins. A flush that resets running time, as a
+flushing seek does, restarts the new publication's clock at the flush, and the
+sink posts `reset-time` so a pipeline paused across the seek resumes from
+there too. Without
+a flush or a new stream, buffers after EOS are refused with `EOS`.
+
 Every group the sink publishes stays in its cache until nobody has read it for
 `cache-expiry` milliseconds (default 30000, the idle window of any origin and
 the relay's `--cache-duration` default), whether or not anyone subscribes. Each
@@ -131,7 +148,8 @@ holds. It takes 100 to 600000; the cache rounds a window up to its 100 ms tick.
 All pads share one media timeline on one wall clock. The first timed buffer places
 it using UNIX or NTP reference timestamp metadata; other clock domains use the
 pipeline running time and local wall clock. Delayed buffers keep their media
-time. Pauses and flushes keep this mapping; starting a new run chooses a new one.
+time. Pauses and flushes keep this mapping; a new run or a publication restarted
+after EOS chooses a new one.
 
 `connection-stats` is null while disconnected. While connected it is a
 structure of the transport counters the active backend has (RTT, send and
