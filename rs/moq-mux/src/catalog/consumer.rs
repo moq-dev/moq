@@ -425,7 +425,10 @@ mod tests {
 		});
 		let mut asked = Vec::new();
 		for _ in 0..10 {
-			let retry = requests.requested_track().await.unwrap();
+			let retry = kio::clock::timeout(std::time::Duration::from_secs(600), requests.requested_track())
+				.await
+				.expect("hang is asked again")
+				.unwrap();
 			assert_eq!(retry.name(), hang::Catalog::DEFAULT_NAME);
 			asked.push(kio::clock::now().saturating_duration_since(started).as_secs());
 			retry.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
@@ -435,7 +438,10 @@ mod tests {
 		// MSF is still what is read after all those refusals.
 		let _second = track.append_group(msf_catalog("b", 900_000)).unwrap();
 		drop(track.clone().finish().unwrap());
-		let (consumer, names) = reader.await.unwrap();
+		let (consumer, names) = kio::clock::timeout(std::time::Duration::from_secs(600), reader)
+			.await
+			.expect("the reader ends with the MSF track")
+			.unwrap();
 		assert_eq!(names, ["b"]);
 		assert_eq!(consumer.format(), CatalogFormat::Msf);
 	}

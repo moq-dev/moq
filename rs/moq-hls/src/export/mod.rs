@@ -2406,7 +2406,9 @@ mod tests {
 			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		let msf = next("catalog").await.accept(hang::Catalog::default_track_info());
 		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"legacy","isLive":true,
-			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
+			{"name":"audio0","packaging":"legacy","isLive":true,"role":"audio","codec":"opus",
+			"samplerate":48000,"channelConfig":"2","maxGroupDuration":2000}]}"#;
 		let _group = msf
 			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
 			.unwrap();
@@ -2417,6 +2419,10 @@ mod tests {
 			None,
 			"MSF carries no clock"
 		);
+		let audio_from_msf = broadcaster
+			.rendition(Kind::Audio, "audio0")
+			.expect("audio read from MSF");
+		assert_eq!(audio_from_msf.wall_clock(moq_net::Timestamp::ZERO), None);
 
 		// The retry finds the hang catalog this time, with the same rendition and a clock.
 		let retried = next(hang::Catalog::DEFAULT_NAME).await;
@@ -2424,6 +2430,10 @@ mod tests {
 		let wall = moq_net::Timestamp::from_millis(175_184_640_000).unwrap();
 		snapshot.sync.clock = Some(hang::catalog::Clock::new(wall).unwrap());
 		snapshot.video.renditions.insert("video0".to_string(), video_config());
+		// As the MSF catalog described it, so the audio decodes the same.
+		let mut audio = opus();
+		audio.warmup = Some(moq_mux::codec::opus::WARMUP);
+		snapshot.audio.renditions.insert("audio0".to_string(), audio);
 		let mut json = moq_json::snapshot::Config::default();
 		json.deltas = false;
 		let mut catalog = moq_json::snapshot::Producer::new(retried.accept(hang::Catalog::default_track_info()), json);
@@ -2442,6 +2452,17 @@ mod tests {
 		.await
 		.expect("video0 takes hang's clock");
 		assert!(Arc::ptr_eq(&switched, &from_msf), "the same media keeps its rendition");
+		let audio = broadcaster
+			.rendition(Kind::Audio, "audio0")
+			.expect("audio after the switch");
+		assert!(
+			Arc::ptr_eq(&audio, &audio_from_msf),
+			"the same audio keeps its rendition"
+		);
+		assert!(
+			audio.wall_clock(moq_net::Timestamp::ZERO).is_some(),
+			"audio takes hang's clock"
+		);
 		assert!(msf.subscription().is_none(), "the MSF catalog is let go");
 	}
 
