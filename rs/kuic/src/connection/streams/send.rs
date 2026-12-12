@@ -514,10 +514,9 @@ impl<'a> Stream<'a> {
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
 			return Err(self.gone());
 		};
-		let fast = stream.blocked == Blocked::No && !stream.slot.is_grouped() && self.state.admission.granted() == 0;
-		let Admitted { own, limit } = match fast {
-			// A writer that was not waiting, of an ungrouped stream, which keeps no headroom, while
-			// nobody holds a grant: the usual case
+		let Admitted { own, limit } = match !stream.slot.is_grouped() && self.state.admission.is_idle() {
+			// No writer is blocked or holds a grant, and an ungrouped stream keeps no headroom:
+			// the usual case
 			true => Admitted { own: 0, limit: room },
 			false => {
 				let base = admission::headroom_base(self.state.send_window, self.state.peer_window);

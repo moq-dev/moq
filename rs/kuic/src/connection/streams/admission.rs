@@ -105,8 +105,19 @@ struct Grant {
 ///
 /// Allocated the first time a writer waits, so a connection that never runs out of credit
 /// carries one pointer for it.
-#[derive(Debug, Default)]
-pub(super) struct Admission(Option<Box<Line>>);
+#[derive(Debug)]
+pub(super) struct Admission {
+	line: Option<Box<Line>>,
+	/// No writer is blocked and none holds a grant, so every write may take what it likes
+	/// short of its headroom: kept beside the line so the write path reads one flag.
+	idle: bool,
+}
+
+impl Default for Admission {
+	fn default() -> Self {
+		Self { line: None, idle: true }
+	}
+}
 
 #[derive(Debug, Default)]
 struct Line {
@@ -147,13 +158,14 @@ impl Admission {
 		max_headroom: u64,
 		headroom: impl FnOnce() -> u64,
 	) -> Admitted {
-		let (own, shared) = match &mut self.0 {
+		let (own, shared) = match &mut self.line {
 			None => (0, room),
 			Some(line) => {
 				line.unblock(id, blocked);
 				let own = line.take_grant(id).unwrap_or(0);
 				let free = room.saturating_sub(line.granted);
 				let own = own.min(free);
+				self.settle();
 				(own, free - own)
 			}
 		};
@@ -172,7 +184,8 @@ impl Admission {
 	/// Wait for credit to write `demand` bytes, in line behind every writer of a higher rank
 	/// when something can wake it (`wakeable`).
 	pub(super) fn wait(&mut self, id: StreamId, blocked: &mut Blocked, rank: Rank, demand: u64, wakeable: bool) {
-		let line = self.0.get_or_insert_default();
+		self.idle = false;
+		let line = self.line.get_or_insert_default();
 		line.unblock(id, blocked);
 		if !wakeable {
 			line.polled += 1;
@@ -189,38 +202,42 @@ impl Admission {
 	/// Forget a writer whose stream can no longer write, returning whether it held a grant,
 	/// whose credit now passes on.
 	pub(super) fn remove(&mut self, id: StreamId, blocked: &mut Blocked) -> bool {
-		let Some(line) = &mut self.0 else {
+		let Some(line) = &mut self.line else {
 			return false;
 		};
 		line.unblock(id, blocked);
-		line.take_grant(id).is_some()
+		let granted = line.take_grant(id).is_some();
+		self.settle();
+		granted
 	}
 
 	/// The rank of the first writer in line.
 	pub(super) fn top(&self) -> Option<Rank> {
-		let line = self.0.as_ref()?;
+		let line = self.line.as_ref()?;
 		line.queue.last_key_value().map(|(&(rank, _), _)| rank)
 	}
 
 	/// Take the first writer in line and the bytes it asked for. The caller marks it no longer
 	/// [`Blocked`].
 	pub(super) fn pop(&mut self) -> Option<(StreamId, u64)> {
-		let line = self.0.as_mut()?;
+		let line = self.line.as_mut()?;
 		let (_, waiting) = line.queue.pop_last()?;
 		line.places.remove(&waiting.id);
+		self.settle();
 		Some((waiting.id, waiting.demand))
 	}
 
 	/// Hold `bytes` of credit for the woken writer of `id`.
 	pub(super) fn grant(&mut self, id: StreamId, bytes: u64) {
-		let line = self.0.get_or_insert_default();
+		self.idle = false;
+		let line = self.line.get_or_insert_default();
 		line.granted += bytes;
 		line.grants.push(Grant { id, bytes, aged: false });
 	}
 
 	/// Mark a credit event: grants from before the last one are revoked.
 	pub(super) fn age(&mut self) {
-		let Some(line) = &mut self.0 else {
+		let Some(line) = &mut self.line else {
 			return;
 		};
 		let granted = &mut line.granted;
@@ -230,30 +247,43 @@ impl Admission {
 			}
 			!std::mem::replace(&mut grant.aged, true)
 		});
+		self.settle();
+	}
+
+	/// Whether no writer is blocked and none holds a grant.
+	#[inline]
+	pub(super) fn is_idle(&self) -> bool {
+		self.idle
+	}
+
+	fn settle(&mut self) {
+		self.idle = self
+			.line
+			.as_ref()
+			.is_none_or(|line| line.queue.is_empty() && line.polled == 0 && line.grants.is_empty());
 	}
 
 	/// Credit held for woken writers.
-	#[inline]
 	pub(super) fn granted(&self) -> u64 {
-		self.0.as_ref().map_or(0, |line| line.granted)
+		self.line.as_ref().map_or(0, |line| line.granted)
 	}
 
 	/// Whether no writer waits in line.
 	#[inline]
 	pub(super) fn is_empty(&self) -> bool {
-		self.0.as_ref().is_none_or(|line| line.queue.is_empty())
+		self.line.as_ref().is_none_or(|line| line.queue.is_empty())
 	}
 
 	/// Whether some writer waits, in line or not.
 	pub(super) fn any_blocked(&self) -> bool {
-		self.0
+		self.line
 			.as_ref()
 			.is_some_and(|line| !line.queue.is_empty() || line.polled > 0)
 	}
 
 	/// Contract the place table after a burst of writers came and went.
 	pub(super) fn shrink(&mut self) {
-		if let Some(line) = &mut self.0
+		if let Some(line) = &mut self.line
 			&& line.places.capacity() > line.places.len().saturating_mul(4)
 		{
 			line.places.shrink_to_fit();
@@ -262,12 +292,12 @@ impl Admission {
 
 	#[cfg(test)]
 	pub(super) fn len(&self) -> usize {
-		self.0.as_ref().map_or(0, |line| line.queue.len() + line.polled)
+		self.line.as_ref().map_or(0, |line| line.queue.len() + line.polled)
 	}
 
 	#[cfg(test)]
 	pub(super) fn holds_grant(&self, id: StreamId) -> bool {
-		self.0
+		self.line
 			.as_ref()
 			.is_some_and(|line| line.grants.iter().any(|grant| grant.id == id))
 	}

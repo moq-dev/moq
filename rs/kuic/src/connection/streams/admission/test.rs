@@ -356,6 +356,8 @@ proptest::proptest! {
 			let state = &mut s.conn.state;
 			let room = state.write_limit();
 			proptest::prop_assert!(state.admission.granted() <= room);
+			let idle = state.admission.is_empty() && state.admission.granted() == 0;
+			proptest::prop_assert_eq!(state.admission.is_idle(), idle);
 			for (i, waiter) in waiters.iter().enumerate() {
 				if waiter.wakes() > before[i] {
 					proptest::prop_assert!(state.admission.holds_grant(ids[i]), "woke {i} without a grant");
