@@ -2221,7 +2221,7 @@ impl<R: Route> Conn<R> {
 		let spaces = &mut self.paths[path].spaces;
 		let has_handshake = spaces.has(SpaceId::Initial);
 		for space in SpaceId::iter().filter(|&space| has_handshake || space == SpaceId::Data) {
-			for info in spaces[space].sent_packets.values_mut() {
+			for info in spaces[space].sent_packets.values_mut(0) {
 				info.congestion = None;
 			}
 		}
@@ -2486,6 +2486,9 @@ impl<R: Route> Conn<R> {
 			p.data.congestion.on_ack(event, &mut p.data.delivery);
 		}
 		self.acked = acked;
+		if space == SpaceId::Data {
+			self.paths[path].route.on_acked();
+		}
 
 		if self.peer_completed_address_validation()
 			&& mem::take(&mut self.paths[path].pto_count) > 0
@@ -2718,7 +2721,7 @@ impl<R: Route> Conn<R> {
 		}
 		let mut recovered = VecDeque::new();
 		// Only path 0 runs the handshake
-		for packet in self.paths[R::ZERO].spaces[space_id].sent_packets.values_mut() {
+		for packet in self.paths[R::ZERO].spaces[space_id].sent_packets.values_mut(0) {
 			if packet.retransmits.get().is_some_and(|x| !x.crypto.is_empty()) {
 				recovered.extend(mem::take(&mut packet.retransmits.get_or_create().crypto));
 			}
@@ -2807,7 +2810,16 @@ impl<R: Route> Conn<R> {
 			let Some(last_ack_eliciting) = spaces[space].time_of_last_ack_eliciting_packet else {
 				continue;
 			};
-			let pto = last_ack_eliciting.saturating_add(duration);
+			// While another path could take over, a first probe timeout counts from the oldest
+			// packet the peer has not answered, which later sends would otherwise push back
+			let since = match space == SpaceId::Data && self.paths[path].pto_count == 0 && self.paths.len() > 1 {
+				true => self.paths[path]
+					.route
+					.unacked_since()
+					.map_or(last_ack_eliciting, |since| since.min(last_ack_eliciting)),
+				false => last_ack_eliciting,
+			};
+			let pto = since.saturating_add(duration);
 			if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
 				result = Some((pto, space));
 			}

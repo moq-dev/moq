@@ -34,7 +34,8 @@ use super::{
 	cid_state::{CidState, Cids},
 	paths::{PathMap, PathState},
 	route::{Many, One, OnePath, OneState, Route},
-	spaces::{PacketNumberFilter, PathFrames, Spaces},
+	spaces::{PacketNumberFilter, PathFrames, Retransmits, Spaces},
+	streams::StreamsState,
 };
 use crate::{
 	Duration, Instant, TransportError, TransportErrorCode, VarInt, frame,
@@ -198,6 +199,14 @@ pub(crate) struct ManyPath {
 	/// How this end wants it used, with the sequence number of the PATH_STATUS that last said so,
 	/// 0 before any did: each change takes the next (RFC 10069 section 3.3)
 	pub(super) status: (Status, u64),
+	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged one on it left,
+	/// which its first probe timeout counts from while another path could take over: each packet
+	/// sent after would otherwise push that timeout back, so a path that keeps sending, if only
+	/// keep-alive PINGs, would never fail over
+	pub(super) unacked_since: Option<Instant>,
+	/// The packet number below which what it held in flight already went again elsewhere, so
+	/// data leaving it again, as a peer flipping its status can make it, resends only what is new
+	pub(super) resent_below: u64,
 }
 
 impl PathState for ManyPath {
@@ -213,6 +222,8 @@ impl PathState for ManyPath {
 			sent: BTreeMap::new(),
 			pacing: None,
 			status: (Status::Available, 0),
+			unacked_since: None,
+			resent_below: 0,
 		}
 	}
 
@@ -237,6 +248,21 @@ impl PathState for ManyPath {
 			true => None,
 			false => self.sent.remove(&pn),
 		}
+	}
+
+	#[inline]
+	fn on_sent(&mut self, now: Instant) {
+		self.unacked_since.get_or_insert(now);
+	}
+
+	#[inline]
+	fn on_acked(&mut self) {
+		self.unacked_since = None;
+	}
+
+	#[inline]
+	fn unacked_since(&self) -> Option<Instant> {
+		self.unacked_since
 	}
 
 	#[inline]
@@ -277,6 +303,14 @@ impl Path<Many> {
 			Lifecycle::Open { .. } if self.data.validated && self.data.challenge.is_none() => State::Live,
 			Lifecycle::Open { .. } => State::Validating,
 		}
+	}
+
+	/// Queue again what it holds in flight that no earlier call queued, to go on whichever path
+	/// carries data next
+	fn resend_in_flight(&mut self, pending: &mut Retransmits, streams: &mut StreamsState) {
+		let numbers = &mut self.spaces[SpaceId::Data];
+		let from = mem::replace(&mut self.route.resent_below, numbers.next_packet_number);
+		numbers.resend_in_flight(from, pending, streams);
 	}
 }
 
@@ -572,30 +606,46 @@ impl Conn<Many> {
 			None => paths.ids().find(|&id| paths[id].is_open()).unwrap_or(current),
 		};
 		if chosen != current {
+			// Data leaving a path that stopped answering takes along what the path holds in
+			// flight, whether its first probe timeout found nowhere better to go or data came to
+			// it after that
+			let silent = paths.get(current).is_some_and(|p| p.is_open() && !p.is_answering());
 			self.switch_data_path(chosen);
+			if silent {
+				self.resend_silent(current);
+			}
 		}
 		chosen
 	}
 
 	/// `path` missed its first probe timeout since it last answered: rank the paths without it in
-	/// front, and once it carries no data, send what it has in flight again on the path that does,
-	/// once
+	/// front, and once it carries no data, send what it has in flight again on the path that does
+	///
+	/// Ranking resends what a path that carried the data holds as the data leaves it; this resends
+	/// what one that did not carry it holds.
+	#[cold]
+	#[inline(never)]
+	pub(super) fn on_first_pto(&mut self, path: PathId) {
+		let carried = self.route.data_path == path;
+		if self.rank_paths() != path && !carried {
+			self.resend_silent(path);
+		}
+	}
+
+	/// Send what silent `path` holds in flight again, on the path that carries data, but what an
+	/// earlier call already did
 	///
 	/// A silent path's in-flight data waits on loss detection it may never finish, so it goes
 	/// again now (RFC 10069 section 5.7), as do its multipath frames; datagrams are never sent
 	/// again. Its own probes keep running, so it is heard again once it heals.
 	#[cold]
 	#[inline(never)]
-	pub(super) fn on_first_pto(&mut self, path: PathId) {
-		if self.rank_paths() == path {
-			return;
-		}
-		debug!(%path, "resending what a silent path holds in flight");
+	fn resend_silent(&mut self, path: PathId) {
 		let Some(p) = self.paths.get_mut(path) else {
 			return;
 		};
-		let pending = &mut self.spaces[SpaceId::Data].pending;
-		p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+		debug!(%path, "resending what a silent path holds in flight");
+		p.resend_in_flight(&mut self.spaces[SpaceId::Data].pending, &mut self.streams);
 		self.resend_path_frames(path);
 		self.streams.waits.wake_transmit();
 	}
@@ -617,6 +667,7 @@ impl Conn<Many> {
 	pub(super) fn close_on(&mut self, path: PathId) {
 		if path != self.route.data_path
 			&& self.paths.get(path).is_some_and(Path::is_open)
+			&& self.sends_on(path)
 			&& self.cids.get(path).is_some_and(|cids| cids.remote.is_some())
 		{
 			self.switch_data_path(path);
@@ -878,7 +929,7 @@ impl Conn<Many> {
 			},
 		};
 		let pending = &mut self.spaces[SpaceId::Data].pending;
-		p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+		p.resend_in_flight(pending, &mut self.streams);
 		pending.forget_path(path);
 		self.resend_path_frames(path);
 		self.route.pending.update(|pending| {

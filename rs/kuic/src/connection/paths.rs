@@ -308,6 +308,13 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn heard(&self, connection: Instant) -> Instant;
 	/// Take the multipath frames its 1-RTT packet `pn` carried, once acknowledged or lost
 	fn take_sent(&mut self, pn: u64) -> Option<PathFrames>;
+	/// An ack-eliciting 1-RTT packet left on the path at `now`
+	fn on_sent(&mut self, now: Instant);
+	/// The peer acknowledged a 1-RTT packet on the path it had not before
+	fn on_acked(&mut self);
+	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged one on the path
+	/// left, if the route counts a first probe timeout from it
+	fn unacked_since(&self) -> Option<Instant>;
 	/// The earliest of the route's own timers for the path
 	fn next_timeout(&self) -> Option<Instant>;
 	/// When the route's own pacing deadline for the path releases its sends, if it keeps one
@@ -338,6 +345,17 @@ impl PathState for () {
 
 	#[inline(always)]
 	fn take_sent(&mut self, _: u64) -> Option<PathFrames> {
+		None
+	}
+
+	#[inline(always)]
+	fn on_sent(&mut self, _: Instant) {}
+
+	#[inline(always)]
+	fn on_acked(&mut self) {}
+
+	#[inline(always)]
+	fn unacked_since(&self) -> Option<Instant> {
 		None
 	}
 

@@ -3800,3 +3800,320 @@ fn close_goes_on_the_path_just_heard() {
 		"the client never heard the close"
 	);
 }
+
+/// One client stream written a little at a time and read at the server, tracking the longest the
+/// server waited for bytes the client had written
+struct Trickle {
+	s: StreamId,
+	written: usize,
+	read: usize,
+	/// When the server last read anything, or had read everything written
+	last: Instant,
+	stall: Duration,
+	/// When the client writes next
+	next: Instant,
+}
+
+impl Trickle {
+	fn new(pair: &mut Pair, client_ch: ConnectionHandle) -> Self {
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		Self {
+			s,
+			written: 0,
+			read: 0,
+			last: pair.time,
+			stall: Duration::ZERO,
+			next: pair.time,
+		}
+	}
+
+	/// Forget the stalls so far, from now on
+	fn restart(&mut self, pair: &Pair) {
+		self.stall = Duration::ZERO;
+		self.last = pair.time;
+	}
+
+	/// Write `len` bytes every `every` from the client until `until`, none when `len` is zero,
+	/// reading at the server
+	fn run(
+		&mut self,
+		pair: &mut Pair,
+		[client_ch, server_ch]: [ConnectionHandle; 2],
+		until: Instant,
+		len: usize,
+		every: Duration,
+	) {
+		let data = vec![0; len];
+		while pair.time < until {
+			if len > 0 && pair.time >= self.next {
+				if let Poll::Ready(Ok(n)) = pair.client_send(client_ch, self.s).try_write(&mut &data[..]) {
+					self.written += n;
+				}
+				self.next = pair.time.saturating_add(every);
+			}
+			pair.drive_client();
+			pair.drive_server();
+			let _ = pair.server_streams(server_ch).accept(Dir::Uni);
+			let mut got = 0;
+			let mut recv = pair.server_recv(server_ch, self.s);
+			let mut chunks = recv.test_reader();
+			while let Poll::Ready(Ok(Some(bytes))) = chunks.try_next(usize::MAX) {
+				got += bytes.len();
+			}
+			self.read += got;
+			if got > 0 || self.read == self.written {
+				self.last = pair.time;
+			}
+			self.stall = self.stall.max(pair.time - self.last);
+			let mut wake = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup());
+			if len > 0 {
+				wake = min_opt(wake, Some(self.next));
+			}
+			let step = pair.time.saturating_add(Duration::from_micros(50));
+			pair.time = wake.unwrap_or(until).max(step).min(until);
+		}
+	}
+}
+
+/// A sender that keeps writing re-arms its probe timeout with every packet, yet its path fails
+/// over one probe timeout after the peer stops acknowledging, not once the writes pause
+#[test]
+fn a_sender_that_keeps_writing_fails_over() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	let handles = [client_ch, server_ch];
+	let mut flow = Trickle::new(&mut pair, client_ch);
+	let start = pair.time;
+	let at = |millis: u64| start.saturating_add(Duration::from_millis(millis));
+	// A burst fills the path's history, then a steady trickle keeps it sending
+	flow.run(&mut pair, handles, at(2000), 60_000, Duration::from_millis(5));
+	let every = Duration::from_millis(20);
+	flow.run(&mut pair, handles, at(6000), 1200, every);
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	flow.run(&mut pair, handles, at(6500), 1200, every);
+	assert_eq!(
+		pair.client_conn_mut(client_ch).data_path_id(),
+		id,
+		"data still on the cut path"
+	);
+	flow.restart(&pair);
+	flow.run(&mut pair, handles, at(10_000), 0, every);
+	assert_eq!(flow.read, flow.written);
+}
+
+/// Keep-alive PINGs sent faster than the probe timeout each re-arm it, yet an idle path that
+/// stops answering fails over one probe timeout after its peer went silent
+#[test]
+fn keep_alives_do_not_hold_off_failover() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	// Under the path's probe timeout at a 40 ms round trip
+	let limits = Limits {
+		ping_interval: Some(Duration::from_millis(30)),
+		..Limits::default()
+	};
+	pair.client_conn_mut(client_ch).set_limits(limits).unwrap();
+	let handles = [client_ch, server_ch];
+	let mut flow = Trickle::new(&mut pair, client_ch);
+	let every = Duration::from_millis(10);
+	let cut = pair.time.saturating_add(Duration::from_millis(500));
+	flow.run(&mut pair, handles, cut, 0, every);
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), PathId::ZERO);
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	while pair.client_conn_mut(client_ch).data_path_id() != id {
+		assert!(
+			pair.time - cut < Duration::from_secs(1),
+			"no failover a second after the cut"
+		);
+		let until = pair.time.saturating_add(every);
+		flow.run(&mut pair, handles, until, 0, every);
+	}
+}
+
+/// The only path dies; a second later the application opens another, which takes the data, and
+/// what the dead path held in flight goes on the new one, as the first probe timeout found
+/// nowhere better to send it
+#[test]
+fn data_left_on_a_dead_path_goes_again_on_a_replacement() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let handles = [client_ch, server_ch];
+	let mut flow = Trickle::new(&mut pair, client_ch);
+	let start = pair.time;
+	let at = |millis: u64| start.saturating_add(Duration::from_millis(millis));
+	let every = Duration::from_millis(5);
+	flow.run(&mut pair, handles, at(500), 1500, every);
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	flow.run(&mut pair, handles, at(1500), 1500, every);
+	let open = to_server(&pair, SECOND);
+	let now = pair.time;
+	let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+	flow.restart(&pair);
+	flow.run(&mut pair, handles, at(3000), 1500, every);
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), id);
+	flow.run(&mut pair, handles, at(60_000), 0, every);
+	assert_eq!(flow.read, flow.written);
+	assert!(flow.stall < Duration::from_secs(3), "delivery stalled {:?}", flow.stall);
+}
+
+/// Path 0 dies and path 1 takes the data; path 1 dies too while path 0 is still down, so its first
+/// probe timeout finds nowhere better; path 0 heals and takes the data back, and what path 1 held
+/// goes on it
+#[test]
+fn data_left_on_a_path_cut_after_failover_goes_again_when_the_first_heals() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	let handles = [client_ch, server_ch];
+	let mut flow = Trickle::new(&mut pair, client_ch);
+	let start = pair.time;
+	let at = |millis: u64| start.saturating_add(Duration::from_millis(millis));
+	let every = Duration::from_millis(5);
+	flow.run(&mut pair, handles, at(500), 1500, every);
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	flow.run(&mut pair, handles, at(1500), 1500, every);
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), id);
+	pair.extra[0].to_server.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	flow.run(&mut pair, handles, at(2500), 1500, every);
+	pair.to_server.loss = 0.0;
+	pair.to_client.loss = 0.0;
+	flow.restart(&pair);
+	flow.run(&mut pair, handles, at(60_000), 0, every);
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), PathId::ZERO);
+	assert_eq!(flow.read, flow.written);
+	assert!(flow.stall < Duration::from_secs(5), "delivery stalled {:?}", flow.stall);
+}
+
+/// Available path 0 is dead and the backup carries an app-limited sender's data; the backup drops
+/// for 400 ms, so the dead available path outranks it and takes the data until the backup answers
+/// again, and what path 0 held meanwhile goes on the backup once it does
+#[test]
+fn data_left_on_a_dead_available_path_goes_again_after_a_backup_blip() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	pair.client_conn_mut(client_ch)
+		.set_path_status(id, Status::Backup)
+		.unwrap();
+	let handles = [client_ch, server_ch];
+	let mut flow = Trickle::new(&mut pair, client_ch);
+	let start = pair.time;
+	let at = |millis: u64| start.saturating_add(Duration::from_millis(millis));
+	// Under the window path 0 has left when it dies, so what goes on it leaves at once
+	let every = Duration::from_millis(200);
+	flow.run(&mut pair, handles, at(500), 1000, every);
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	flow.run(&mut pair, handles, at(1500), 1000, every);
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), id);
+	pair.extra[0].to_server.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	flow.run(&mut pair, handles, at(1900), 1000, every);
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), PathId::ZERO);
+	pair.extra[0].to_server.loss = 0.0;
+	pair.extra[0].to_client.loss = 0.0;
+	flow.restart(&pair);
+	flow.run(&mut pair, handles, at(4000), 1000, every);
+	flow.run(&mut pair, handles, at(60_000), 0, every);
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), id);
+	assert_eq!(flow.read, flow.written);
+	assert!(flow.stall < Duration::from_secs(1), "delivery stalled {:?}", flow.stall);
+}
+
+/// A client whose handshake completed and whose Finished the server heard, seeded with `seed`,
+/// and the server's reply, its HANDSHAKE_DONE among it, lost
+fn unconfirmed(seed: u64) -> (Pair, ConnectionHandle, ConnectionHandle) {
+	entropy::reseed(seed);
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.add_path(SECOND);
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let now = pair.time;
+	let (server_addr, client_addr) = (pair.server.addr, pair.client.addr);
+	pair.client.receive_only(now, server_addr);
+	// Through what the client paces out, its connection IDs for path 1 among it
+	for _ in 0..20 {
+		pair.drive_client();
+		let now = pair.time;
+		pair.server.drive(now, client_addr);
+		pair.server.outbound.clear();
+		pair.time = now.saturating_add(Duration::from_millis(1));
+	}
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	assert!(pair.server_conn_mut(server_ch).remote_cid(PathId(1)).is_some());
+	(pair, client_ch, server_ch)
+}
+
+/// A client closing before the handshake is confirmed, or closed by a frame on path 1, still sends
+/// its CONNECTION_CLOSE, on path 0, as only path 0 may send until confirmation
+#[test]
+fn close_before_confirmation_goes_on_path_zero() {
+	let _guard = subscribe();
+	const SEED: u64 = 7;
+	// The connection ID the server issues for path 1, which the same seed issues again
+	let issued = {
+		let (mut pair, client_ch, _) = unconfirmed(SEED);
+		pair.drive();
+		pair.client_conn_mut(client_ch).remote_cid(PathId(1)).unwrap()
+	};
+	for local_close in [false, true] {
+		let (mut pair, client_ch, server_ch) = unconfirmed(SEED);
+		let now = pair.time;
+		let (server_addr, second) = (pair.server.addr, pair.extra[0].addr);
+		// Path 1's connection ID reaches the client ahead of the HANDSHAKE_DONE
+		let mut frame = Vec::new();
+		NewConnectionId {
+			path: Some(VarInt::from_u32(1)),
+			sequence: 0,
+			retire_prior_to: 0,
+			id: issued,
+			reset_token: [0xcd; crate::RESET_TOKEN_SIZE].into(),
+		}
+		.encode(&mut frame);
+		let packet = pair.server_conn_mut(server_ch).forge_packet(now, SpaceId::Data, &frame);
+		pair.client.receive_from(now, None, &packet, server_addr);
+		pair.client.receive_only(now, server_addr);
+		let client = pair.client_conn_mut(client_ch);
+		assert!(peek(|waiter| client.poll_handshake_confirmed(waiter)).is_pending());
+		let id = client.open_path(now, path::Open::new(SECOND, server_addr)).unwrap();
+		// The server hears path 1 open, as from a client that sends on it early
+		let mut ping = vec![0x01];
+		ping.resize(1200, 0);
+		let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, id, &ping);
+		pair.server.receive_from(now, None, &packet, second);
+		pair.server.receive_only(now, second);
+		assert_eq!(pair.server_conn_mut(server_ch).path_state(id), Some(State::Validating));
+		if local_close {
+			pair.client_conn_mut(client_ch).close(now, VarInt(0), String::new());
+		}
+		// A packet on path 1: a PING after a local close, or a frame that closes the client
+		let payload = match local_close {
+			true => vec![0x01],
+			false => abandon(99, VarInt(0)),
+		};
+		let packet = pair.server_conn_mut(server_ch).forge_packet_on(now, id, &payload);
+		pair.client.receive_from(now, None, &packet, server_addr);
+		pair.client.drive(now, server_addr);
+		let client = pair.client_conn_mut(client_ch);
+		assert!(client.is_closed());
+		assert!(
+			!client.owes_close(),
+			"the close never went (local close: {local_close})"
+		);
+		assert!(
+			!pair.client.outbound.is_empty(),
+			"nothing went on path 0 (local close: {local_close})"
+		);
+	}
+}
