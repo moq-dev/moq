@@ -755,7 +755,11 @@ mod tests {
 		encoder.cut().unwrap();
 		for index in 0..BACKLOG {
 			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
-			units.extend(encoder.encode_all(&Frame::new(timestamp, Surface::I420(i420.clone()))).unwrap());
+			units.extend(
+				encoder
+					.encode_all(&Frame::new(timestamp, Surface::I420(i420.clone())))
+					.unwrap(),
+			);
 		}
 		units.extend(encoder.flush_all().unwrap());
 		let sent: Vec<Timestamp> = units.iter().map(|unit| unit.timestamp).collect();
