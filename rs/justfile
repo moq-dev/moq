@@ -458,6 +458,23 @@ lint-targets *args:
 gpu:
     sh/rs/gpu.sh
 
+# Exercise NVDEC, NVENC, and Vulkan/CUDA with the Linux host's NVIDIA driver.
+nvidia:
+    sh/rs/nvidia.sh
+
+# Report whether a merge group changes inputs to the NVIDIA tests.
+[positional-arguments]
+nvidia-affected base:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # The merge base lets a lockfile change select only the crates it reaches.
+    CHANGED_BASE=$(sh/changed.sh --merge-base "$1")
+    export CHANGED_BASE
+    changed=$(mktemp)
+    trap 'rm -f "$changed"' EXIT
+    sh/changed.sh "$CHANGED_BASE" > "$changed"
+    sh/rs/select.sh nvidia "$changed"
+
 # The media tasks run against a recorder rather than a device (see
 # `rs/moq-cli/src/play/fake.rs`), so this needs no speaker or display. Only the
 # binary's own tests: the `integration::` process tests spawn verbs `play`

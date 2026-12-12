@@ -14,6 +14,10 @@ name: Queue build
 # recipes only as of the last cut.
 on:
   workflow_call:
+    outputs:
+      nvidia:
+        description: Whether the group's diff can affect the NVIDIA tests.
+        value: ${{ jobs.build.outputs.nvidia }}
 
 permissions:
   contents: read
@@ -21,6 +25,8 @@ permissions:
 jobs:
   build:
     name: CI
+    outputs:
+      nvidia: ${{ steps.nvidia.outputs.affected }}
     # GitHub's workflow restriction matches this called workflow, not its
     # caller, so it admits only this repository's merge groups itself: a caller
     # run for any other event or repository gets no runner.
@@ -84,6 +90,14 @@ jobs:
         run: |
           rm -rf target/cargo-timings
           exec nix develop --command just ci "$BASE"
+
+      - name: NVIDIA test scope
+        id: nvidia
+        if: github.event.merge_group.base_ref == 'refs/heads/main'
+        run: |
+          affected=$(nix develop --command just rs nvidia-affected "$BASE")
+          [[ "$affected" == true || "$affected" == false ]]
+          printf 'affected=%s\n' "$affected" >> "$GITHUB_OUTPUT"
 
       # A `release` group (a cut, a backport, or a release-plz PR) runs every
       # module: what lands there publishes, and a backport or release-plz PR

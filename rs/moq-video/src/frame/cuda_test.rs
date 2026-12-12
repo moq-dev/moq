@@ -101,7 +101,7 @@ fn nvenc(size: Size, color: Color) -> crate::encode::Encoder {
 	crate::encode::Encoder::new(&config).expect("open NVENC")
 }
 
-/// Real hardware only, and loud about it: the opt-in `just rs gpu`
+/// Real hardware only, and loud about it: the opt-in `just rs nvidia`
 /// recipe runs this, and a machine without the GPU path fails rather than
 /// reporting a pass it did not earn.
 ///
@@ -111,7 +111,7 @@ fn nvenc(size: Size, color: Color) -> crate::encode::Encoder {
 /// stage against a CPU reference; they are instrumentation, the production API
 /// exposes no CPU pixel path.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_convert_resize_encode() {
 	// Both renditions clear NVENC's minimum encode width, which an RTX 3070 Ti
 	// reports as 145: 160x96 opens a session, 144x128 is refused with "Frame
@@ -381,7 +381,7 @@ impl Stage {
 /// only host traffic is each rendition's compressed bitstream; run the binary
 /// under `nsys profile --trace=cuda` to see that no `cuMemcpy` happens at all.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_three_view_workload() {
 	const VIEWS: usize = 3;
 	const WARMUP: u64 = 10;
@@ -552,7 +552,7 @@ fn auto_external_captures_are_distinguishable() {
 /// the CPU conversion and resize of what the producer uploaded, so stale,
 /// black, or channel-swapped output fails.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_auto_external_encode() {
 	let size = Size::new(320, 192);
 	let color = Color::BT709;
@@ -634,4 +634,43 @@ async fn vulkan_cuda_auto_external_encode() {
 			capture += 1;
 		}
 	}
+}
+
+/// GPU (box filter) and CPU (bilinear convolution) resizes agree on a smooth
+/// gradient.
+#[test]
+#[ignore = "requires a Linux NVIDIA GPU with CUDA; run just rs nvidia"]
+fn cuda_resize_matches_cpu() {
+	let ctx = CudaContext::new(0).expect("CUDA device 0");
+
+	let (w, h) = (322u32, 242u32); // odd-ish sizes: exercise pitch != width
+	let src_i420 = crate::frame::tests::gradient_i420(w, h);
+
+	// Upload as pitched NV12: Y rows, then interleaved UV rows.
+	let pitch = 512u32;
+	let frame = Frames::new(&ctx).alloc(Size::new(w, h), pitch).unwrap();
+	let mut host = vec![0u8; pitch as usize * h as usize * 3 / 2];
+	for row in 0..h as usize {
+		let dst = row * pitch as usize;
+		host[dst..dst + w as usize].copy_from_slice(&src_i420.y()[row * w as usize..(row + 1) * w as usize]);
+	}
+	let (cw, ch) = (w as usize / 2, h as usize / 2);
+	for row in 0..ch {
+		let dst = (h as usize + row) * pitch as usize;
+		for col in 0..cw {
+			host[dst + 2 * col] = src_i420.u()[row * cw + col];
+			host[dst + 2 * col + 1] = src_i420.v()[row * cw + col];
+		}
+	}
+	// SAFETY: the frame's buffer is exactly host.len() bytes.
+	unsafe { result::memcpy_htod_sync(frame.device_ptr(), &host) }.unwrap();
+
+	let scaled = frame.resize(Size::new(160, 120)).unwrap();
+	let gpu = scaled.download_i420().unwrap();
+	let cpu = src_i420.resize(Size::new(160, 120)).unwrap();
+
+	assert_eq!((gpu.width, gpu.height), (160, 120));
+	assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
+	assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
+	assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
 }
