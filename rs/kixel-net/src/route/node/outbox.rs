@@ -231,7 +231,7 @@ impl Epoch {
 
 	/// The next message of what was queued before the markers, or `None` once all of it
 	/// is sent or says nothing to the peer as `wire` stands.
-	fn next(&mut self, wire: &mut BTreeMap<NodeName, Wired>) -> Option<Msg> {
+	fn next(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
 		let live = |wire: &BTreeMap<NodeName, Wired>, named: &dyn Fn(&Hop) -> bool| {
 			(wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named))
 		};
@@ -239,9 +239,6 @@ impl Epoch {
 		// sent since come after it, and a route the peer no longer holds names nothing.
 		while let Some((hop, far)) = self.dead.pop_front() {
 			if live(wire, &|named| *named == hop) {
-				for wired in wire.values_mut() {
-					wired.ended |= wired.path.contains(&hop);
-				}
 				return Some(Msg::Dead { hop, far });
 			}
 		}
@@ -256,21 +253,17 @@ impl Epoch {
 			(self.origins.iter_mut()).find(|(_, origin)| matches!(origin.route, Route::Offer(_) | Route::Reset(_)));
 		if let Some((&id, origin)) = offered {
 			let msg = match std::mem::take(&mut origin.route) {
-				Route::Reset(offer) if wire.remove(&id).is_some() => {
+				Route::Reset(offer) if wire.contains_key(&id) => {
 					origin.route = Route::Offer(offer);
 					Msg::Route {
 						origin: id,
 						offer: None,
 					}
 				}
-				Route::Reset(offer) | Route::Offer(offer) => {
-					let path = offer.path.clone();
-					wire.insert(id, Wired { path, ended: false });
-					Msg::Route {
-						origin: id,
-						offer: Some(offer),
-					}
-				}
+				Route::Reset(offer) | Route::Offer(offer) => Msg::Route {
+					origin: id,
+					offer: Some(offer),
+				},
 				Route::Same | Route::End => unreachable!("found above"),
 			};
 			if origin.idle() {
@@ -292,7 +285,7 @@ impl Epoch {
 		}
 		// What goes, once what replaces it arrived.
 		while let Some((id, _)) = self.origins.pop_first() {
-			if wire.remove(&id).is_some() {
+			if wire.contains_key(&id) {
 				return Some(Msg::Route {
 					origin: id,
 					offer: None,
@@ -470,11 +463,14 @@ impl Outbox {
 				if matches!(pending.route, Route::End) {
 					return;
 				}
-				// The arrivals may go ahead under the floor before only where that floor is
-				// theirs: all queued before it arrives, and this message only takes away. A
-				// peer that heard that floor another way ignores what it says again.
+				// The arrivals may go ahead under the floor before only where they are all that
+				// changed up to it: all queued before it arrives, and this message only takes
+				// away claims none of them touch. A peer whose copy stands at that floor takes
+				// what follows as the change from it.
 				let lives = pending.lives == pending.claims.len() && pending.lives > 0;
-				let takes = (changes.iter()).all(|(_, change)| !matches!(change, Change::Live(_)));
+				let takes = (changes.iter()).all(|(broadcast, change)| {
+					!matches!(change, Change::Live(_)) && !pending.claims.contains_key(broadcast)
+				});
 				pending.mid = pending.floor.replace(floor).filter(|_| lives && takes);
 				pending.seq = seq;
 				pending.queue(changes, existed);
@@ -572,35 +568,31 @@ impl Outbox {
 		if let Some(edit) = self.asks.pop_front() {
 			return Some(Msg::Ask(edit));
 		}
-		if let Some(Queued {
-			msg,
-			existed: _,
-			cleared,
-		}) = self.raw.pop_front()
-		{
+		let (msg, cleared) = self.take()?;
+		self.sent(&msg, cleared);
+		Some(msg)
+	}
+
+	/// The next message, and whether it is an `Edited` at which both sides drop every route.
+	fn take(&mut self) -> Option<(Msg, bool)> {
+		if let Some(Queued { msg, cleared, .. }) = self.raw.pop_front() {
 			self.weight -= weight(&msg);
-			self.sent(&msg, cleared);
-			return Some(msg);
+			return Some((msg, cleared));
 		}
 		while let Some(epoch) = self.epochs.front_mut() {
-			if let Some(msg) = epoch.next(&mut self.wire) {
-				return Some(msg);
+			if let Some(msg) = epoch.next(&self.wire) {
+				return Some((msg, false));
 			}
 			match epoch.markers.pop_front() {
-				Some(Marker::Edited { cleared }) => {
-					if cleared {
-						self.wire.clear();
-					}
-					return Some(Msg::Edited);
-				}
-				Some(Marker::Synced(prefix)) => return Some(Msg::Synced(prefix)),
+				Some(Marker::Edited { cleared }) => return Some((Msg::Edited, cleared)),
+				Some(Marker::Synced(prefix)) => return Some((Msg::Synced(prefix), false)),
 				None => _ = self.epochs.pop_front(),
 			}
 		}
 		None
 	}
 
-	/// Track what the peer holds once `msg`, sent as the router queued it, reaches it.
+	/// Track what the peer holds once `msg` reaches it.
 	fn sent(&mut self, msg: &Msg, cleared: bool) {
 		match msg {
 			Msg::Route {

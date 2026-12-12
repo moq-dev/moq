@@ -376,6 +376,21 @@ fn arrivals_go_ahead_only_under_their_own_floor() {
 		sent(&mut outbox),
 		[claim(vec![(cast("a"), Change::Lost), (cast("b"), live(1, false))], 3)]
 	);
+	// Arrived at 2, then one of them went at 3: what is sent under 2 would lack it, so all
+	// of it goes under 3.
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	let arrive = vec![(cast("b"), live(1, false)), (cast("c"), live(1, false))];
+	claims(&mut outbox, arrive, &[false, false], 2);
+	claims(
+		&mut outbox,
+		vec![(cast("b"), Change::Ended), (cast("a"), Change::Lost)],
+		&[true, true],
+		3,
+	);
+	assert_eq!(
+		sent(&mut outbox),
+		[claim(vec![(cast("a"), Change::Lost), (cast("c"), live(1, false))], 3)]
+	);
 }
 
 /// What goes makes room before what arrives, so a peer near its cap stays under it, unless
