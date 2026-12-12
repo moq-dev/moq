@@ -176,23 +176,26 @@ impl Admission {
 		}
 	}
 
-	/// Wait for credit to write `demand` bytes, in line behind every writer of a higher rank
-	/// when something can wake it (`wakeable`).
-	pub(super) fn wait(&mut self, id: StreamId, blocked: &mut Blocked, rank: Rank, demand: u64, wakeable: bool) {
+	/// Wait in line for credit to write `demand` bytes, behind every writer of a higher rank.
+	pub(super) fn wait(&mut self, id: StreamId, blocked: &mut Blocked, rank: Rank, demand: u64) {
 		let line = self.line.get_or_insert_default();
 		if !line.unblock(id, blocked) {
 			self.busy += 1;
-		}
-		if !wakeable {
-			line.polled += 1;
-			*blocked = Blocked::Polled;
-			return;
 		}
 		line.seq += 1;
 		let place = (rank, Reverse(line.seq));
 		line.queue.insert(place, Waiting { id, demand });
 		line.places.insert(id, place);
 		*blocked = Blocked::Waiting;
+	}
+
+	/// Count a writer that found no credit but that nothing could wake, so it takes no place in
+	/// line. It is not [`Blocked`] yet: admission ended any earlier wait.
+	pub(super) fn polled(&mut self, blocked: &mut Blocked) {
+		debug_assert_eq!(*blocked, Blocked::No);
+		self.line.get_or_insert_default().polled += 1;
+		self.busy += 1;
+		*blocked = Blocked::Polled;
 	}
 
 	/// Forget a writer whose stream can no longer write, returning whether it held a grant,

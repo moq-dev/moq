@@ -514,6 +514,8 @@ impl<'a> Stream<'a> {
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
 			return Err(self.gone());
 		};
+		// Admission ends the wait, which a poll without a waiter keeps only for an earlier poll's.
+		let was_waiting = stream.blocked == Blocked::Waiting;
 		let Admitted { own, limit } = match !stream.slot.is_grouped() && self.state.admission.is_idle() {
 			// No writer is blocked or holds a grant, and an ungrouped stream keeps no headroom:
 			// the usual case
@@ -550,13 +552,13 @@ impl<'a> Stream<'a> {
 					stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
 					"write blocked by connection-level flow control or send window"
 				);
-				let rank = stream.rank(&self.state.pending);
-				let demand = data.remaining() as u64;
-				// An earlier poll's waiter still waits for this one's answer.
-				let wakeable = !waiter.is_noop() || self.state.waits.is_waiting(self.id, Wait::Write);
-				self.state
-					.admission
-					.wait(self.id, &mut stream.blocked, rank, demand, wakeable);
+				if waiter.is_noop() && !was_waiting {
+					self.state.admission.polled(&mut stream.blocked);
+				} else {
+					let rank = stream.rank(&self.state.pending);
+					let demand = data.remaining() as u64;
+					self.state.admission.wait(self.id, &mut stream.blocked, rank, demand);
+				}
 				// Only report the peer's limit, not our own send window.
 				if self.state.data_sent == self.state.max_data {
 					// A new episode wakes a transmit to date it, even with no new DATA_BLOCKED.

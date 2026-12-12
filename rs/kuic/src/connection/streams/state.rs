@@ -1257,8 +1257,9 @@ impl StreamsState {
 		let rank = stream.rank(&self.pending);
 		// What it tried to write is unknown, but the new stream credit bounds it.
 		let demand = stream.max_data - stream.offset();
-		let wakeable = self.waits.is_waiting(id, Wait::Write);
-		self.admission.wait(id, &mut stream.blocked, rank, demand, wakeable);
+		if self.waits.is_waiting(id, Wait::Write) {
+			self.admission.wait(id, &mut stream.blocked, rank, demand);
+		}
 		self.pass_credit();
 	}
 
