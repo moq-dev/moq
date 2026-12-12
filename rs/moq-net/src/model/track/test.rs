@@ -7230,7 +7230,8 @@ async fn stalled_under(producer: &mut Producer) -> Option<Duration> {
 }
 
 /// A drained group the budget gives up on fails with `Error::Stream(StreamError::Old)` on every probe,
-/// including [`group::Consumer::finished`]: the producer never finished it.
+/// including [`group::Consumer::finished`]: the producer never finished it. Capping the reader
+/// where it stands afterwards ends no probe cleanly either.
 #[kio::test]
 #[cfg(feature = "async")]
 async fn an_expired_group_stays_old_when_probed_again() {
@@ -7247,13 +7248,13 @@ async fn an_expired_group_stays_old_when_probed_again() {
 		let first = group.read_frame().await;
 		let second = group.read_frame().await;
 		let finished = group.finished().await;
-		(first, second, finished)
+		(first, second, finished, group)
 	});
 	kio::clock::sim::yield_now().await;
 
 	append_at(&mut producer, 1000);
 
-	let (first, second, finished) = probes.await.unwrap();
+	let (first, second, finished, group) = probes.await.unwrap();
 	assert!(
 		matches!(first, Err(Error::Stream(StreamError::Old))),
 		"the group fails: {first:?}"
@@ -7265,6 +7266,24 @@ async fn an_expired_group_stays_old_when_probed_again() {
 	assert!(
 		matches!(finished, Err(Error::Stream(StreamError::Old))),
 		"never finished: {finished:?}"
+	);
+
+	let index = group.index();
+	let mut group = group.with_range(..index);
+	let read = group.read_frame().await;
+	assert!(
+		matches!(read, Err(Error::Stream(StreamError::Old))),
+		"capped read: {read:?}"
+	);
+	let next = group.next_frame().await.map(|frame| frame.is_some());
+	assert!(
+		matches!(next, Err(Error::Stream(StreamError::Old))),
+		"capped next: {next:?}"
+	);
+	let finished = group.finished().await;
+	assert!(
+		matches!(finished, Err(Error::Stream(StreamError::Old))),
+		"capped end: {finished:?}"
 	);
 }
 

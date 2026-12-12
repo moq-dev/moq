@@ -5727,8 +5727,9 @@ impl Consumer {
 		mut read: impl FnMut(&mut Self, &kio::Waiter) -> Poll<Result<Option<T>>>,
 	) -> Poll<Result<Option<T>>> {
 		// Dropping frames never moves the reader's position, so a cap it has not reached here
-		// stays unreached through the catch-up below.
-		if self.capped() {
+		// stays unreached through the catch-up below. An expired reader stays `Old` regardless,
+		// as its copy read answers.
+		if !self.expired && self.capped() {
 			return Poll::Ready(Ok(None));
 		}
 		let mut boarded = false;
