@@ -149,6 +149,8 @@ impl Admission {
 	/// needs checking: credit is granted down the line whenever it frees up, so what is left
 	/// over is what the first waiter's headroom keeps, which a lower writer's headroom covers
 	/// too.
+	// Out of line, so the write path's usual case, which skips it, keeps its shape
+	#[inline(never)]
 	pub(super) fn admit(
 		&mut self,
 		id: StreamId,
@@ -186,6 +188,7 @@ impl Admission {
 
 	/// Wait for credit to write `demand` bytes, in line behind every writer of a higher rank
 	/// when something can wake it (`wakeable`).
+	#[inline(never)]
 	pub(super) fn wait(&mut self, id: StreamId, blocked: &mut Blocked, rank: Rank, demand: u64, wakeable: bool) {
 		self.idle = false;
 		let line = self.line.get_or_insert_default();
