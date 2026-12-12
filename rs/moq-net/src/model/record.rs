@@ -174,7 +174,7 @@ impl Accounted for Record {
 
 /// Where a reader stands, which shapes what its record's fold settles.
 #[derive(Clone, Default)]
-pub(super) struct Standing {
+pub(super) struct Standing<'a> {
 	/// The lowest key the reader's ranges name now.
 	pub from: u64,
 	/// The group this read hands out, which its publisher has yet to tell its wire of.
@@ -185,7 +185,7 @@ pub(super) struct Standing {
 	/// The groups the reader's ranges hold, once nothing in them is left to place: `None`
 	/// while a live join waits or a start is still being looked up, when no gap can be known
 	/// to lie outside them.
-	pub ranges: Option<Cover>,
+	pub ranges: Option<std::borrow::Cow<'a, Cover>>,
 }
 
 /// One past the declared skip run holding `key`, if `key` was declared skipped.
@@ -287,7 +287,7 @@ impl Record {
 		&mut self,
 		account: impl FnOnce() -> Arc<cache::Track>,
 		beside: &mut dyn Beside,
-		reader: Standing,
+		reader: Standing<'_>,
 	) {
 		self.settle_with(account, beside, reader, None);
 	}
@@ -299,14 +299,17 @@ impl Record {
 		&mut self,
 		account: impl FnOnce() -> Arc<cache::Track>,
 		beside: &mut dyn Beside,
-		reader: Standing,
+		reader: Standing<'_>,
 		skips: Option<&dyn SkipLookup>,
 	) {
-		let moved = reader.ranges.is_some() && reader.ranges != self.retired;
+		let moved = reader
+			.ranges
+			.as_deref()
+			.is_some_and(|ranges| self.retired.as_ref() != Some(ranges));
 		if moved {
-			self.retired = reader.ranges.clone();
+			self.retired = reader.ranges.as_deref().cloned();
 			// What a fold counted as handed out before any range held it, the ranges now owe.
-			if let Some(ranges) = &reader.ranges {
+			if let Some(ranges) = reader.ranges.as_deref() {
 				self.delivered.reopen(ranges);
 			}
 		}
@@ -381,8 +384,8 @@ impl Record {
 	/// Only a stretch through a retired gap is forgotten, and stale skips stop one: without a
 	/// debt, the record otherwise stays as it was, and a wider budget still offers a stale skip
 	/// again. Returns the runs it forgot.
-	fn retire(&mut self, reader: &Standing, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
-		let Some(ranges) = &reader.ranges else {
+	fn retire(&mut self, reader: &Standing<'_>, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
+		let Some(ranges) = reader.ranges.as_deref() else {
 			return Vec::new();
 		};
 		let gaps = self.walk(reader, beside, u64::MAX, false).gaps;
@@ -398,7 +401,7 @@ impl Record {
 
 	/// Walk each final stretch through the gaps the ranges left behind below `below`, from the
 	/// floor up, forgetting each when `fold` says so.
-	fn walk(&mut self, reader: &Standing, beside: &dyn Beside, below: u64, fold: bool) -> Walk {
+	fn walk(&mut self, reader: &Standing<'_>, beside: &dyn Beside, below: u64, fold: bool) -> Walk {
 		let mut walk = Walk::default();
 		let retire = Fold::Retire { below };
 		let floor = self.final_end(self.floor, reader, beside, retire);
@@ -441,9 +444,9 @@ impl Record {
 	/// Forget what the record holds of `stretch` outside the reader's ranges, above the
 	/// handed-out prefix: keys the ranges no longer hold, which they ask for afresh should they
 	/// cover them again. The prefix stays, as it bills nothing. Returns the runs it forgot.
-	fn forget_outside(&mut self, stretch: Range<u64>, reader: &Standing) -> Vec<Range<u64>> {
+	fn forget_outside(&mut self, stretch: Range<u64>, reader: &Standing<'_>) -> Vec<Range<u64>> {
 		let start = stretch.start.max(self.delivered.floor());
-		let Some(ranges) = reader.ranges.as_ref().filter(|_| start < stretch.end) else {
+		let Some(ranges) = reader.ranges.as_deref().filter(|_| start < stretch.end) else {
 			return Vec::new();
 		};
 		let forgot: Vec<Range<u64>> = (minus(start..=stretch.end - 1, ranges).into_iter())
@@ -469,7 +472,7 @@ impl Record {
 	/// should a group arrive there or its ranges widen. Folding past each key still owed, as a
 	/// miss its fills have yet to answer, bounds what is left by those keys, which the reader's
 	/// ask allowance bounds in turn. Returns the runs it folded, below the floor and above.
-	fn fold(&mut self, reader: &Standing, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
+	fn fold(&mut self, reader: &Standing<'_>, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
 		let mut folded = Vec::new();
 		// The runs copied from the track's drop set go first: the next scan folds in again
 		// whatever the track still holds.
@@ -650,8 +653,8 @@ impl Record {
 
 	/// One past the gap at `key` the reader's ranges left behind, which the walk from `start`
 	/// may settle (see [`Self::retire`]), if `key` starts one.
-	fn retirable(&self, key: u64, start: u64, reader: &Standing, beside: &dyn Beside, below: u64) -> Option<u64> {
-		let ranges = reader.ranges.as_ref()?;
+	fn retirable(&self, key: u64, start: u64, reader: &Standing<'_>, beside: &dyn Beside, below: u64) -> Option<u64> {
+		let ranges = reader.ranges.as_deref()?;
 		// Only between settled keys: the walk passed one, or starts on a raised floor.
 		if key >= below || key == start && (key != self.floor || self.floor == 0) {
 			return None;
@@ -695,7 +698,7 @@ impl Record {
 	/// The final stretch starting at `start`, which ends at `start` itself when its key is not
 	/// final, or is the group this read hands out. A retirement counts a gap the reader's
 	/// ranges left behind as final too (see [`Self::retire`]).
-	fn final_end(&self, start: u64, reader: &Standing, beside: &dyn Beside, fold: Fold) -> Stretch {
+	fn final_end(&self, start: u64, reader: &Standing<'_>, beside: &dyn Beside, fold: Fold) -> Stretch {
 		let mut end = start;
 		let mut runs = 0;
 		let mut gaps = Vec::new();

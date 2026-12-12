@@ -142,6 +142,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	})
@@ -603,6 +604,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			declared: None,
 			end: None,
 			wanted: None,
+			fed_dirty: true,
 			unanswered: None,
 			_working: crate::session::Work::default().start(),
 		});
@@ -1067,6 +1069,7 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1132,6 +1135,7 @@ async fn a_probe_answered_before_a_restate_is_asked_afresh() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1201,6 +1205,7 @@ async fn a_join_range_retuned_wider_before_its_answer_is_probed() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1270,6 +1275,7 @@ async fn the_owed_floor_follows_the_demand() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1391,6 +1397,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -1462,6 +1469,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	};
@@ -3370,6 +3378,7 @@ async fn serving_at(
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	});
@@ -5800,6 +5809,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		declared: None,
 		end: None,
 		wanted: None,
+		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
 	});

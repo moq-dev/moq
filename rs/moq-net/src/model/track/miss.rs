@@ -153,7 +153,8 @@ pub(super) struct Misses {
 struct Expiry {
 	track: kio::Watch<TrackState>,
 	budget: Budget,
-	edge: super::Edge,
+	presentation: Option<super::PresentationEdge>,
+	servable: super::Servable,
 	wall: Option<crate::clock::Instant>,
 	idle: kio::Bridge<Option<Box<Idle>>>,
 }
@@ -895,8 +896,18 @@ impl Misses {
 	/// changed since are looked at, so a drop costs each reader the runs it touches.
 	fn unknown(&mut self, state: &TrackState, drift: &Drift) -> Option<u64> {
 		let above = |run: &ops::Range<u64>| state.newest_produced.is_none_or(|newest| run.end - 1 > newest);
+		if state.drops.map.last_range_value().is_none_or(|(run, _)| !above(run)) {
+			self.unknown = None;
+			return None;
+		}
 		let unsettled = |run: &ops::Range<u64>, hole| above(run) && !drift.settles(run.start, hole);
 		let revision = state.drops.changes.revision();
+		if self.unknown.is_none()
+			&& self.unknown_at.as_ref().is_some_and(|(seen, budget, coverage)| {
+				*seen == revision && *budget == drift.budget && *coverage == drift.coverage
+			}) {
+			return None;
+		}
 		let since = self
 			.unknown_at
 			.as_ref()
@@ -1004,6 +1015,8 @@ impl Misses {
 		if reawait {
 			self.awaited = awaited.clone();
 		}
+		let awaited_empty = awaited.is_empty();
+		let has_unresolved = unresolved.is_some();
 		let mut target = move |span: RangeInclusive<u64>| {
 			let fed = *span.start()..span.end().saturating_add(1);
 			let mut set = target(span);
@@ -1052,7 +1065,21 @@ impl Misses {
 		let grace = state.arrival_grace();
 		// A gap the feed stopped covering may lie above every arrival, where the arrival walk never
 		// reaches, so a change in what is awaited is judged whole.
-		if !reawait && self.judge_arrivals(state, id, at, view, &mut target, taken, drift, grace, ended) {
+		if !reawait
+			&& self.judge_arrivals(
+				state,
+				id,
+				at,
+				view,
+				named,
+				awaited_empty,
+				has_unresolved,
+				&mut target,
+				taken,
+				drift,
+				grace,
+				ended,
+			) {
 			self.ledger_revision = ledger.revision();
 			return asks;
 		}
@@ -1451,6 +1478,9 @@ impl Misses {
 		id: (u64, u64, Option<u64>),
 		at: JudgedAt,
 		view: Option<&Cover>,
+		named: Option<u64>,
+		awaited_empty: bool,
+		has_unresolved: bool,
 		target: &mut impl FnMut(RangeInclusive<u64>) -> RangeInclusiveSet<u64>,
 		taken: &Delivered,
 		drift: &Drift,
@@ -1465,15 +1495,16 @@ impl Misses {
 		};
 		let only_arrivals = previous.0 <= at.0
 			&& judged_to <= newest
-			&& (previous.1, previous.2, previous.4, previous.5, previous.6) == (at.1, at.2, at.4, at.5, at.6);
+			&& (previous.1, previous.2, previous.4, previous.5) == (at.1, at.2, at.4, at.5);
 		if !only_arrivals
+			|| !self.wanted.is_empty()
 			|| !self.deferred.runs.is_empty()
 			|| !self.refused.is_empty()
 			|| self.budget.as_ref() != Some(&drift.budget)
 			|| self.grace != Some(grace)
 			|| self.ended != ended
-			|| self.drops_revision != state.drops.changes.revision()
 			|| self.evictions != state.eviction.evictions
+			|| self.forgotten != state.drops.forgotten.revision
 			|| self.view.as_ref() != view
 		{
 			return false;
@@ -1486,27 +1517,99 @@ impl Misses {
 		let low = id.0;
 		let top = newest;
 		let first = judged_to.saturating_add(1).max(low);
+		let start = state.upstream.start.key().unwrap_or(0);
+		let unasked = state.upstream.fills_from_start
+			|| !matches!(state.upstream.start, super::FeedStart::Resolved(_))
+				&& state.upstream.anchors.received()
+				&& named.is_none_or(|named| named >= start);
+		if unasked && start > 0 && first < start {
+			return false;
+		}
+		let drops_rev = state.drops.changes.revision();
+		let drops_changed = previous.6 != at.6 || self.drops_revision != drops_rev;
+		if drops_changed
+			&& state
+				.drops
+				.changes
+				.since(self.drops_revision)
+				.any(|run| run.start < first)
+		{
+			return false;
+		}
+
+		// Verify every fresh key is either a walked live group or a final skip/drop in `drops.gone`.
+		let mut first_gone: Option<ops::Range<u64>> = None;
+		let mut more_gone: Vec<ops::Range<u64>> = Vec::new();
+		let mut push_gone = |seg: ops::Range<u64>| {
+			if first_gone.is_none() {
+				first_gone = Some(seg);
+			} else {
+				more_gone.push(seg);
+			}
+		};
+		let mut check_run = |run: ops::Range<u64>| -> bool {
+			let mut next = state.span_end(run.start).max(run.start);
+			if next >= run.end {
+				return true;
+			}
+			for (&key, slot) in state.lookup.range(next..run.end) {
+				if next < key {
+					while next < key {
+						let Some(gone) = state.drops.gone.get(&next) else {
+							return false;
+						};
+						let stop = gone.end.min(key);
+						push_gone(next..stop);
+						next = stop;
+					}
+				}
+				if !slot.is_walked() || !slot.serves_end() {
+					return false;
+				}
+				next = slot.end().map_or(key + 1, |end| end.max(key + 1));
+				if next >= run.end {
+					return true;
+				}
+			}
+			while next < run.end {
+				let Some(gone) = state.drops.gone.get(&next) else {
+					return false;
+				};
+				let stop = gone.end.min(run.end);
+				push_gone(next..stop);
+				next = stop;
+			}
+			true
+		};
+
+		// Common case: `first..=top` is a single covered span not yet judged, so skip allocating sets.
+		let single = first <= top
+			&& top < u64::MAX
+			&& awaited_empty
+			&& !has_unresolved
+			&& id.2.is_none_or(|cap| top < cap)
+			&& view.is_none_or(|cover| {
+				cover
+					.first(first, top)
+					.is_some_and(|run| *run.start() <= first && *run.end() >= top)
+			}) && self.judged.overlapping(&(first..top + 1)).next().is_none();
+
 		let mut fresh = RangeSet::new();
-		if first <= top {
+		if single {
+			if !check_run(first..top + 1) {
+				return false;
+			}
+		} else if first <= top {
 			for run in target(first..=top).iter() {
 				for gap in self.judged.gaps(&(*run.start()..*run.end() + 1)) {
 					fresh.insert(gap);
 				}
 			}
-		}
-		let walked = fresh.iter().all(|run| {
-			let mut next = run.start;
-			for (&key, slot) in state.lookup.range(run.clone()) {
-				if key != next || !slot.is_walked() {
-					return false;
-				}
-				next = key + 1;
+			if !fresh.iter().all(|run| check_run(run.clone())) {
+				return false;
 			}
-			next == run.end
-		});
-		if !walked {
-			return false;
 		}
+
 		if low > 0 {
 			for set in [
 				&mut self.judged,
@@ -1520,9 +1623,19 @@ impl Misses {
 		}
 		let evicted = inbox.judge(state.cached, inbox_floor(low, taken), top);
 		debug_assert!(evicted.is_empty(), "an eviction landed without counting");
-		for run in fresh.iter() {
-			self.judged.insert(run.clone());
+		for seg in first_gone.into_iter().chain(more_gone) {
+			for gap in taken.gaps(seg) {
+				self.hold_verdict(gap, None);
+			}
 		}
+		if single {
+			self.judged.insert(first..top + 1);
+		} else {
+			for run in fresh.iter() {
+				self.judged.insert(run.clone());
+			}
+		}
+		self.drops_revision = drops_rev;
 		self.at = Some(at);
 		true
 	}
@@ -1544,18 +1657,24 @@ impl Misses {
 		given_up: &mut GivenUp,
 		waiter: &kio::Waiter,
 	) {
+		let presentation = drift.edge.presentation(&state.read());
 		let mut expiry = self.expiry.take().unwrap_or_else(|| {
 			Box::new(Expiry {
 				track: kio::Watch::new(state.clone()),
 				budget: drift.budget.clone(),
-				edge: drift.edge.clone(),
+				presentation,
+				servable: drift.edge.servable.clone(),
 				wall: None,
 				idle: kio::Bridge::default(),
 			})
 		});
-		if expiry.budget != drift.budget || expiry.edge != drift.edge {
+		if expiry.budget != drift.budget
+			|| expiry.presentation != presentation
+			|| expiry.servable != drift.edge.servable
+		{
 			expiry.budget = drift.budget.clone();
-			expiry.edge = drift.edge.clone();
+			expiry.presentation = presentation;
+			expiry.servable = drift.edge.servable.clone();
 			expiry.track.reset();
 		}
 		// Group and drop reads share the scan. Either can park on it before the
@@ -2014,7 +2133,9 @@ impl Misses {
 	/// again unless a budget wider than it, or terms that no longer settle it, take it back.
 	fn hold_verdict(&mut self, groups: ops::Range<u64>, stale: Option<Stale>) {
 		self.given_up.insert(groups.clone());
-		self.skipped.remove(groups.clone());
+		if !self.skipped.is_empty() {
+			self.skipped.remove(groups.clone());
+		}
 		match stale {
 			Some(stale) => {
 				self.narrowest = Some(
@@ -2023,7 +2144,11 @@ impl Misses {
 				);
 				self.stale.insert(groups, stale);
 			}
-			None => self.stale.remove(groups),
+			None => {
+				if !self.stale.is_empty() {
+					self.stale.remove(groups);
+				}
+			}
 		}
 	}
 

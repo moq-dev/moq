@@ -375,6 +375,7 @@ pub struct Producer {
 	pub(super) broadcast: Arc<broadcast::Info>,
 	pub(super) state: kio::Producer<TrackState>,
 	pub(super) prev_subscription: Option<Subscription>,
+	pub(super) seen_demand: Option<(u64, Option<Duration>)>,
 	// Shared with every clone and every `Requests`: its `Drop` is the teardown.
 	pub(super) alive: Arc<Alive>,
 }
@@ -419,6 +420,7 @@ impl Producer {
 			state,
 			broadcast,
 			prev_subscription: None,
+			seen_demand: None,
 			alive,
 		}
 	}
@@ -1455,6 +1457,13 @@ impl Producer {
 		snapshot_subscription(&subs, bound)
 	}
 
+	/// The aggregate delivery policy across live subscribers without materializing their ranges.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn policy(&self) -> Option<crate::model::subscription::Policy> {
+		let subs = self.state.read().subscriptions.clone();
+		subs.lock().policy()
+	}
+
 	/// Arm `waiter` for the next change to the subscribers' demand, without reading it: a
 	/// caller that follows each subscriber's own edits needs the wake, not the aggregate,
 	/// whose ranges cost every subscriber's to build.
@@ -1481,7 +1490,7 @@ impl Producer {
 		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
 		drop(state);
 
-		poll_combined_changed(&subs, bound, &mut self.prev_subscription, waiter).map(Ok)
+		poll_combined_changed(&subs, bound, &mut self.prev_subscription, &mut self.seen_demand, waiter).map(Ok)
 	}
 
 	/// Count `seen` as the aggregate already acted on, so
@@ -1491,6 +1500,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn seen_subscription(&mut self, seen: Option<Subscription>) {
 		self.prev_subscription = seen;
+		self.seen_demand = None;
 	}
 
 	/// How long a subscriber session's tail waits for a late group: `budget`, bounded by how
@@ -2067,9 +2077,10 @@ pub(super) fn poll_combined_changed(
 	subs: &SubscriptionsLock,
 	bound: Option<Duration>,
 	prev: &mut Option<Subscription>,
+	seen: &mut Option<(u64, Option<Duration>)>,
 	waiter: &kio::Waiter,
 ) -> Poll<Option<Subscription>> {
-	subs.lock().poll_changed(bound, prev, waiter)
+	subs.lock().poll_changed(bound, prev, seen, waiter)
 }
 
 /// Arm `waiter` for the next change to the counted aggregate, reading none of it.

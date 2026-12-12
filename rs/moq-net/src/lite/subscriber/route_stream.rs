@@ -127,6 +127,14 @@ pub(super) struct RouteStream {
 	state: State,
 }
 
+impl kio::Task for RouteStream {
+	type Output = Error;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		RouteStream::poll(self, waiter)
+	}
+}
+
 impl RouteStream {
 	pub(super) fn new(subscriber: Subscriber, publish: Publish) -> Self {
 		Self {

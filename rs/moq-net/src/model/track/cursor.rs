@@ -2,16 +2,23 @@ use super::*;
 
 /// The group a poll's drift is measured against, identified well enough to tell it apart
 /// from whatever may occupy its key by the time a candidate is judged.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct Edge {
-	/// This track's own edge, revalidated before it convicts anything.
-	pub(super) presentation: Option<PresentationEdge>,
+	/// This track's own edge, resolved lazily on first use and revalidated before it convicts anything.
+	pub(super) presentation: WholeEdge,
 	/// The whole track's edge, which the track's max age judges against where `servable`
 	/// stops short; see [`TrackState::aged_past`].
 	pub(super) whole: WholeEdge,
 	/// What the edge was resolved within, so per-candidate reach lookups measure
 	/// against the same servable window.
 	pub(super) servable: Servable,
+}
+
+impl Edge {
+	/// Resolve this edge's presentation group on `state`, caching the result for the rest of the poll.
+	pub(super) fn presentation(&self, state: &TrackState) -> Option<PresentationEdge> {
+		*self.presentation.0.get_or_init(|| state.live_edge(&self.servable))
+	}
 }
 
 /// The whole track's edge, resolved on the first candidate that needs it, so one scan answers a
@@ -41,6 +48,16 @@ impl Admitted {
 	pub(super) fn new(window: &Window, floor: u64, cap: Option<u64>) -> Self {
 		Self {
 			groups: window.groups().cloned(),
+			floor,
+			cap,
+		}
+	}
+
+	/// Like [`Self::new`], also counting live joins still waiting on an upstream answer so
+	/// pacing holds an arriving group even if it lands ahead of `SUBSCRIBE_START`.
+	pub(super) fn pacing(window: &Window, floor: u64, cap: Option<u64>) -> Self {
+		Self {
+			groups: window.pacing_groups(),
 			floor,
 			cap,
 		}
@@ -689,9 +706,9 @@ impl PresentationEdge {
 /// What a fold of a reader's handed-out record judges by: the reader's budget, and the groups
 /// its ranges hold, `None` while a range is still being placed. A gap no range holds was never
 /// judged, so a range added later owes it again (see [`Delivered::fold_below`]).
-pub(in super::super) struct FoldTerms {
+pub(in super::super) struct FoldTerms<'a> {
 	pub budget: Budget,
-	pub ranges: Option<Cover>,
+	pub ranges: Option<&'a Cover>,
 }
 
 /// The read cursor behind a [`Subscriber`].
@@ -1162,61 +1179,38 @@ impl DropCursor {
 		}
 		let rescan = std::mem::take(&mut record.rescan);
 		let revision = state.drops.changes.revision();
-		if !rescan
-			&& self.seen == revision
-			&& record.pending.is_empty()
+		let same_scan = !rescan
 			&& self
 				.scanned
 				.as_ref()
 				.is_some_and(|(old_span, old_revision, old_drift)| {
 					old_span == span && *old_revision == within.revision && old_drift == &self.drift
-				}) {
+				});
+		if same_scan && self.seen == revision && record.pending.is_empty() {
 			return None;
 		}
-		let scan = (span.clone(), within.revision, self.drift.clone());
-		let grown = match &self.scanned {
-			_ if rescan => None,
-			Some(scanned) if *scanned == scan => Some(Vec::new()),
-			Some((old_span, _, old_drift)) if old_span == span => self.grown(state, window, old_drift.as_ref(), span),
-			_ => None,
-		};
-		self.scanned = Some(scan);
-		self.missable = window.missable_groups().cloned();
-		self.groups = window.groups().cloned();
-		let changed: Vec<ops::Range<u64>> = match grown {
-			Some(grown) => state.drops.changes.since(self.seen).chain(grown).collect(),
-			None => {
+		let prev_seen = self.seen;
+		self.seen = revision;
+		let fold_changed = |record: &mut Record, drift: &Option<(Budget, Coverage)>, changed: ops::Range<u64>| {
+			let changed = changed.start.max(span.start)..changed.end.min(span.end);
+			if changed.is_empty() {
+				return;
+			}
+			if !record.pending.is_empty() {
 				let received: Vec<_> = record
 					.pending
-					.iter()
+					.overlapping(&changed)
 					.filter(|(_, pending)| pending.received)
-					.map(|(run, _)| run.clone())
+					.map(|(run, _)| run.start.max(changed.start)..run.end.min(changed.end))
 					.collect();
 				for run in received {
 					record.pending.remove(run);
 				}
-				vec![span.clone()]
-			}
-		};
-		self.seen = revision;
-		for changed in changed {
-			let changed = changed.start.max(span.start)..changed.end.min(span.end);
-			if changed.is_empty() {
-				continue;
-			}
-			let received: Vec<_> = record
-				.pending
-				.overlapping(&changed)
-				.filter(|(_, pending)| pending.received)
-				.map(|(run, _)| run.start.max(changed.start)..run.end.min(changed.end))
-				.collect();
-			for run in received {
-				record.pending.remove(run);
 			}
 			for (dropped, hole) in state.drops.map.overlapping(&changed) {
 				let run = dropped.start.max(changed.start)..dropped.end.min(changed.end);
 				// A received stale run that does not settle this reader is unknown to it.
-				let settled = match &self.drift {
+				let settled = match drift {
 					Some((budget, coverage)) => settles(budget, coverage, run.start, hole),
 					None => hole.stale_budget().is_none(),
 				};
@@ -1228,6 +1222,44 @@ impl DropCursor {
 							received: true,
 						},
 					);
+				}
+			}
+		};
+		if same_scan {
+			for changed in state.drops.changes.since(prev_seen) {
+				fold_changed(record, &self.drift, changed);
+			}
+		} else {
+			let scan = (span.clone(), within.revision, self.drift.clone());
+			let grown = match &self.scanned {
+				_ if rescan => None,
+				Some((old_span, _, old_drift)) if old_span == span => {
+					self.grown(state, window, old_drift.as_ref(), span)
+				}
+				_ => None,
+			};
+			self.scanned = Some(scan);
+			self.missable = window.missable_groups().cloned();
+			self.groups = window.groups().cloned();
+			match grown {
+				Some(grown) => {
+					for changed in state.drops.changes.since(prev_seen).chain(grown) {
+						fold_changed(record, &self.drift, changed);
+					}
+				}
+				None => {
+					if !record.pending.is_empty() {
+						let received: Vec<_> = record
+							.pending
+							.iter()
+							.filter(|(_, pending)| pending.received)
+							.map(|(run, _)| run.clone())
+							.collect();
+						for run in received {
+							record.pending.remove(run);
+						}
+					}
+					fold_changed(record, &self.drift, span.clone());
 				}
 			}
 		}
@@ -1376,7 +1408,7 @@ impl Cursor {
 		);
 		let counted = admits::Counted::new(
 			cache.clone(),
-			Admitted::new(&filter.window, filter.window.floor().unwrap_or(0), None),
+			Admitted::pacing(&filter.window, filter.window.floor().unwrap_or(0), None),
 			front,
 		);
 		let mut cursor = Self {
@@ -1504,7 +1536,7 @@ impl Cursor {
 			false => self.floor(),
 		};
 		self.counted
-			.set(Admitted::new(&self.filter.window, floor, self.end_key));
+			.set(Admitted::pacing(&self.filter.window, floor, self.end_key));
 	}
 
 	/// Resolve [`Self::servable`] again once the window, floor, or cap moved, and publish it
@@ -2574,6 +2606,21 @@ impl Cursor {
 	/// Record `key` as handed out. An ordered read never goes back, and any reader
 	/// stops expecting what is past its budget, so only the gaps within it cost memory.
 	pub(super) fn hand_out(&mut self, key: u64, ordered: bool) {
+		self.hand_out_with(key, ordered, None);
+	}
+
+	/// [`Self::hand_out`] for a single-copy resume reader, folding both this cursor's and the
+	/// logical reader's `Delivered` under one track lock.
+	pub(super) fn hand_out_with_logical(
+		&mut self,
+		key: u64,
+		logical_delivered: &mut Delivered,
+		logical_terms: FoldTerms<'_>,
+	) {
+		self.hand_out_with(key, false, Some((logical_delivered, logical_terms)));
+	}
+
+	fn hand_out_with(&mut self, key: u64, ordered: bool, logical: Option<(&mut Delivered, FoldTerms<'_>)>) {
 		if ordered {
 			self.record.delivered.forget_below(key);
 		}
@@ -2582,9 +2629,15 @@ impl Cursor {
 		let mut delivered = std::mem::take(&mut self.record.delivered);
 		let terms = FoldTerms {
 			budget: self.filter.window.budget(),
-			ranges: self.filter.window.groups().cloned(),
+			ranges: self.filter.window.groups(),
 		};
-		self.forget_past_budget(&mut delivered, terms, None);
+		match logical {
+			Some((logical_delivered, logical_terms)) => {
+				logical_delivered.insert(key);
+				self.forget_past_budget_pair(&mut delivered, terms, logical_delivered, logical_terms);
+			}
+			None => self.forget_past_budget(&mut delivered, terms, None),
+		}
 		self.record.delivered = delivered;
 		self.retire_written_off();
 		// Only prune `misses.given_up` once drops are being polled (so any give-up was already
@@ -2657,7 +2710,7 @@ impl Cursor {
 	/// [`Delivered::fold_below`]).
 	///
 	/// One edge for every group judged, so forgetting N gaps never resolves it N times.
-	pub(super) fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms, keep: Option<u64>) {
+	pub(super) fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms<'_>, keep: Option<u64>) {
 		if delivered.above_gap().is_none() {
 			return;
 		}
@@ -2665,32 +2718,114 @@ impl Cursor {
 		let state = self.state.read();
 		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).chain(keep).min();
 		let budgets = terms.budget.clamped(state.max_age_bound());
+		if matches!(budgets, Budget::Uniform(Duration::MAX)) {
+			return;
+		}
 		let edge = state.drift_edge(&self.servable);
 		let now = state.cache.pool().now_wall();
-		let judged = terms.ranges.as_ref();
+		Self::forget_past_budget_locked(&state, &edge, now, &budgets, kept, delivered, terms.ranges, None);
+	}
+
+	fn forget_past_budget_pair(
+		&self,
+		copy_delivered: &mut Delivered,
+		copy_terms: FoldTerms<'_>,
+		logical_delivered: &mut Delivered,
+		logical_terms: FoldTerms<'_>,
+	) {
+		if copy_delivered.above_gap().is_none() && logical_delivered.above_gap().is_none() {
+			return;
+		}
+		let owed = self.filter.owed.first().map(|run| *run.start());
+		let state = self.state.read();
+		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).min();
+		let copy_budgets = copy_terms.budget.clamped(state.max_age_bound());
+		let logical_budgets = logical_terms.budget.clamped(state.max_age_bound());
+		if matches!(copy_budgets, Budget::Uniform(Duration::MAX))
+			&& matches!(logical_budgets, Budget::Uniform(Duration::MAX))
+		{
+			return;
+		}
+		let edge = state.drift_edge(&self.servable);
+		let now = state.cache.pool().now_wall();
+		if copy_budgets == logical_budgets && copy_delivered.runs_eq(logical_delivered) {
+			Self::forget_past_budget_locked(
+				&state,
+				&edge,
+				now,
+				&copy_budgets,
+				kept,
+				copy_delivered,
+				copy_terms.ranges,
+				Some((logical_delivered, logical_terms.ranges)),
+			);
+		} else {
+			if copy_delivered.above_gap().is_some() && !matches!(copy_budgets, Budget::Uniform(Duration::MAX)) {
+				Self::forget_past_budget_locked(
+					&state,
+					&edge,
+					now,
+					&copy_budgets,
+					kept,
+					copy_delivered,
+					copy_terms.ranges,
+					None,
+				);
+			}
+			if logical_delivered.above_gap().is_some() && !matches!(logical_budgets, Budget::Uniform(Duration::MAX)) {
+				Self::forget_past_budget_locked(
+					&state,
+					&edge,
+					now,
+					&logical_budgets,
+					kept,
+					logical_delivered,
+					logical_terms.ranges,
+					None,
+				);
+			}
+		}
+	}
+
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "carries the locked state, pre-resolved edge, and optional mirrored logical delivered set"
+	)]
+	fn forget_past_budget_locked(
+		state: &TrackState,
+		edge: &Edge,
+		now: crate::clock::Instant,
+		budgets: &Budget,
+		kept: Option<u64>,
+		delivered: &mut Delivered,
+		judged: Option<&Cover>,
+		mut mirror: Option<(&mut Delivered, Option<&Cover>)>,
+	) {
 		while let Some(oldest) = delivered.above_gap() {
 			// The gap below takes this verdict only judged under a budget at least as wide as its own.
-			let budget = (budgets.runs(delivered.floor()..oldest + 1).into_iter())
-				.map(|(_, budget)| budget)
-				.fold(Duration::ZERO, Duration::max);
+			let budget = budgets.max_in(delivered.floor()..oldest + 1);
+			if budget == Duration::MAX {
+				break;
+			}
 			// Either clock, as `drifted` judges a group: without a successor, neither.
 			let Some(arrival) = state.arrival(oldest, &edge.servable) else {
 				break;
 			};
 			let shared = if now.saturating_duration_since(arrival.arrived) >= budget {
 				arrival.group.start
-			} else if let Some(successor) = state.successor(oldest, &edge.servable)
-				&& let Some(live) = state.live_above(oldest, &edge)
-				&& live.behind(successor.group.timestamp(), budget)
+			} else if let Some(successor) = match arrival.group.is_started() {
+				true => Some(arrival),
+				false => state.successor(oldest, &edge.servable),
+			} && let Some(timestamp) = successor.group.timestamp()
+				&& let Some(live) = state.live_above(oldest, edge)
+				&& live.behind(Some(timestamp), budget)
 			{
 				successor.group.start.min(live.key)
 			} else {
 				break;
 			};
 			// Nor does a group above it under a wider budget, nor any after.
-			let shared = (budgets.runs(oldest..shared).into_iter())
-				.find(|(_, wider)| *wider > budget)
-				.map_or(shared, |(run, _)| run.start);
+			let shared = budgets.first_wider(oldest..shared, budget).unwrap_or(shared);
 			// Every delivered run below this successor shares its verdict. Retire
 			// them in one split, including the highest run, rather than once per gap.
 			let last = delivered
@@ -2702,10 +2837,13 @@ impl Cursor {
 			}
 			// Unless a key below a group landing in between is fresh by that group: then every
 			// key sharing its successor stays owed, whichever runs lie between, so the batch waits.
-			if !state.drifted_through(delivered.floor()..until, delivered, &edge, budget) {
+			if !state.drifted_through(delivered.floor()..until, delivered, edge, budget) {
 				break;
 			}
 			delivered.fold_below(until, judged);
+			if let Some((other, other_judged)) = &mut mirror {
+				other.fold_below(until, *other_judged);
+			}
 			if until < last {
 				break;
 			}

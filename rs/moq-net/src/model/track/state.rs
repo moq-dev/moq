@@ -875,18 +875,22 @@ impl TrackState {
 		if from >= end {
 			return;
 		}
-		let mut left = RangeSet::new();
-		left.insert(from..end);
-		for run in self.production.produced.iter() {
-			left.remove(run.clone());
+		if self.production.produced.is_empty() && self.drops.map.overlapping(&(from..end)).next().is_none() {
+			self.settle_run(from..end);
+		} else {
+			let mut left = RangeSet::new();
+			left.insert(from..end);
+			for run in self.production.produced.iter() {
+				left.remove(run.clone());
+			}
+			for (run, _) in self.drops.map.overlapping(&(from..end)) {
+				left.remove(run.clone());
+			}
+			for run in left.iter() {
+				self.settle_run(run.clone());
+			}
+			self.production.produced.remove(0..end);
 		}
-		for (run, _) in self.drops.map.overlapping(&(from..end)) {
-			left.remove(run.clone());
-		}
-		for run in left.iter() {
-			self.settle_run(run.clone());
-		}
-		self.production.produced.remove(0..end);
 		self.production.appended = Some(end);
 		if let Some(span) = &mut self.production.dropped_span {
 			span.start = span.start.max(end);
@@ -1508,7 +1512,7 @@ impl TrackState {
 	/// none: its bare starts are no time, so it ages by arrival alone.
 	pub(super) fn drift_edge(&self, servable: &Servable) -> Edge {
 		Edge {
-			presentation: self.live_edge(servable),
+			presentation: WholeEdge::default(),
 			whole: WholeEdge::default(),
 			servable: servable.clone(),
 		}
@@ -1848,7 +1852,9 @@ impl TrackState {
 			return false;
 		};
 		let whole = Edge {
-			presentation: *edge.whole.0.get_or_init(|| self.live_edge(&Servable::ALL)),
+			presentation: WholeEdge(std::sync::OnceLock::from(
+				*edge.whole.0.get_or_init(|| self.live_edge(&Servable::ALL)),
+			)),
 			whole: WholeEdge::default(),
 			servable: Servable::ALL,
 		};
@@ -2007,6 +2013,30 @@ impl TrackState {
 		edge: &Edge,
 		budget: Duration,
 	) -> bool {
+		// Common case: at most one gap in `keys` with no cached or departed groups inside that gap.
+		let mut gaps = delivered.gaps(keys.clone());
+		let Some(first) = gaps.next() else {
+			return true;
+		};
+		if gaps.next().is_none()
+			&& self.lookup.range(first.start..first.end).next().is_none()
+			&& self
+				.eviction
+				.departed
+				.range(first.start + 1..first.end)
+				.next()
+				.is_none()
+		{
+			let mut above = Walk {
+				state: self,
+				servable: &edge.servable,
+				key: first.end - 1,
+				arrival: None,
+				successor: None,
+				departed: None,
+			};
+			return self.drifted_by(first.end - 1, edge, budget, false, &mut above);
+		}
 		// Each key, and whether its own end counts.
 		let mut judged: Vec<(u64, bool)> = delivered.gaps(keys.clone()).map(|gap| (gap.end - 1, false)).collect();
 		for (&key, slot) in self.lookup.range(keys.start..=keys.end) {
@@ -2039,7 +2069,7 @@ impl TrackState {
 	/// servable incarnation it was resolved from. It was resolved under an earlier lock,
 	/// and failing safe (delivering) is right, since the next poll resolves a fresh edge.
 	pub(super) fn live_above(&self, key: u64, edge: &Edge) -> Option<PresentationEdge> {
-		edge.presentation
+		edge.presentation(self)
 			.filter(|live| live.key > key && self.holds(live.key, live.stamp))
 	}
 
@@ -2151,7 +2181,7 @@ impl TrackState {
 			// edge to a lower group that may already sit past the deadline. Watch it, and
 			// re-resolve if it already landed. Terminates: an aborted group is never the
 			// edge again, so each pass resolves a lower one.
-			if let Some(live) = edge.presentation
+			if let Some(live) = edge.presentation(self)
 				&& let Some(slot) = self.lookup.get(&live.key)
 				&& slot.group.poll_aborted(waiter).is_ready()
 			{

@@ -712,6 +712,8 @@ impl Session {
 			unconfirmed: None,
 			auth: auth.clone(),
 			liveness: liveness.clone(),
+			idle: None,
+			estimate_wanted: false,
 		};
 
 		let session = Self {
@@ -792,6 +794,9 @@ pub(crate) struct Supervisor {
 	/// Where the transport's report of the peer's liveness is published, on a transport that probes it.
 	/// Dropped with the supervisor, which ends every wait on it.
 	liveness: Option<kio::Producer<Liveness>>,
+	idle: Option<Box<crate::util::Idle>>,
+	/// Whether an estimate consumer is active and expects opportunistic sampling on driver polls.
+	estimate_wanted: bool,
 }
 
 /// A transport's sender and the two targets it probes up to, whichever is larger.
@@ -879,17 +884,49 @@ impl Supervisor {
 	const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		if let Poll::Ready(err) = self.poll_ended(waiter) {
-			self.end(err);
-			return Poll::Ready(());
+		// Deadlines fire during `Deadlines::advance` inside the driver's `waiter.batch`.
+		// Routing them through `Idle`'s `Woken` wrapper bypasses that batch and schedules
+		// a redundant driver poll per tick, so only park behind `Idle` while no timer is armed.
+		let has_timer = matches!(self.mode, SamplerMode::Polling { .. })
+			|| matches!(self.drain, Drain::Waiting(_))
+			|| self.goaway.is_some()
+			|| self.unconfirmed.is_some();
+		let use_idle = !waiter.is_noop() && !self.estimate_wanted && !has_timer && !self.session.closing().is_sent();
+		if use_idle && crate::util::Idle::parked(&self.idle, (), waiter) {
+			return Poll::Pending;
 		}
-		self.poll_running(waiter);
-		// A close executed this turn starts its grace, which has to register its wakeup.
-		if let Poll::Ready(err) = self.poll_ended(waiter) {
-			self.end(err);
-			return Poll::Ready(());
+		if !use_idle {
+			crate::util::Idle::disarm(&mut self.idle);
 		}
-		Poll::Pending
+		let mut idle = use_idle.then(|| crate::util::Idle::start(&mut self.idle, waiter));
+		let polled = {
+			let parked = idle.as_mut().map_or(waiter, |idle| idle.waiter());
+			if let Poll::Ready(err) = self.poll_ended(parked) {
+				self.end(err);
+				Poll::Ready(())
+			} else {
+				self.poll_running(parked);
+				// A close executed this turn starts its grace, which has to register its wakeup.
+				if let Poll::Ready(err) = self.poll_ended(parked) {
+					self.end(err);
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			}
+		};
+		if let Some(idle) = idle {
+			let armed_timer = matches!(self.mode, SamplerMode::Polling { .. })
+				|| matches!(self.drain, Drain::Waiting(_))
+				|| self.goaway.is_some()
+				|| self.unconfirmed.is_some();
+			idle.finish(
+				&mut self.idle,
+				(),
+				polled.is_pending() && !self.estimate_wanted && !armed_timer,
+			);
+		}
+		polled
 	}
 
 	/// Resolve with why the session ended: the transport's terminal error, or this side's
@@ -1078,6 +1115,7 @@ impl Supervisor {
 			.store(true, std::sync::atomic::Ordering::Relaxed);
 		self.close(Error::Stream(crate::StreamError::Cancel), "");
 		self.drain = Drain::Done(res);
+		crate::util::Idle::disarm(&mut self.idle);
 		// The transport is closed, so no later request can change anything.
 		self.close = None;
 		true
@@ -1139,10 +1177,15 @@ impl Supervisor {
 		// nothing, so its estimate has nothing new to say. The driver polls this
 		// before the protocol, so the estimate a consumer reads is at most one
 		// interval old.
-		let Some(estimate) = &self.estimate else { return };
+		let Some(estimate) = &self.estimate else {
+			self.estimate_wanted = false;
+			return;
+		};
 		if estimate.poll_wanted_changed(waiter, false).is_pending() {
+			self.estimate_wanted = false;
 			return;
 		}
+		self.estimate_wanted = true;
 		let now = self.runtime.now();
 		if self
 			.sampled
