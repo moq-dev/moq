@@ -6,7 +6,6 @@ import { Timestamp } from "../time.ts";
 import { Producer as Track } from "../track.ts";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
-import { encodable } from "./group.ts";
 
 const payload = new TextEncoder().encode("one shared compression window ".repeat(100));
 
@@ -70,32 +69,34 @@ test("a slice that fails to decode fails its open group, which takes no more fra
 	await expect(raw.readFrame()).rejects.toThrow(/declared size/);
 });
 
-for (const readPlain of [false, true]) {
-	test(`compressed tails shed dictionary prefixes without retaining inflated history (plain=${readPlain})`, async () => {
+test("compressed tails shed dictionary prefixes with both raw and plain readers", async () => {
+	const bytes = new Uint8Array(1024 * 1024).fill(42);
+	const budget = 32 * 1024 * 1024;
+	const encoder = new Encoder();
+	// Reuse the same dictionary-dependent stream for both reader modes.
+	const slices = Array.from({ length: budget / bytes.length + 4 }, () => encoder.frame(bytes));
+	const last = encoder.frame(bytes);
+	for (const readPlain of [false, true]) {
 		const group = new Group(0n);
 		hooks.bindGroupCompression(group, true);
 		const raw = group.consume();
 		const plain = readPlain ? group.consume() : undefined;
 		const slow = group.consume();
-		const encoder = new Encoder();
-		const decoder = new Decoder();
-		const bytes = new Uint8Array(1024 * 1024).fill(42);
-		// The group's tail budget, charged each frame's plain size. Codec work dominates the run, so
-		// write just enough frames to shed a few past it.
-		const budget = 32 * 1024 * 1024;
-		for (let index = 0; index < budget / bytes.length + 4; index++) {
-			const slice = encoder.frame(bytes);
+		const decoder = readPlain ? undefined : new Decoder();
+		for (const slice of slices) {
 			hooks.writeGroupFrame(group, { payload: slice, timestamp: Timestamp.unscaled(0n) }, bytes.length);
 			const frame = await hooks.readGroupFrame(raw, true);
 			expect(frame?.frame.payload).toBe(slice);
-			expect(decoder.frame(slice, bytes.length)).toEqual(bytes);
-			if (plain) expect((await plain.readFrame())?.payload).toEqual(bytes);
+			expect(plain ? (await plain.readFrame())?.payload : decoder?.frame(slice, bytes.length)).toEqual(bytes);
 			expect(hooks.groupCacheBytes(group)).toBeLessThanOrEqual(budget);
 		}
 		await expect(slow.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
+		hooks.writeGroupFrame(group, { payload: last, timestamp: Timestamp.unscaled(0n) }, bytes.length);
+		// A reader switching to plain still needs the dictionary of the shed slices.
+		expect((await (plain ?? raw).readFrame())?.payload).toEqual(bytes);
 		group.finish();
-	});
-}
+	}
+});
 
 test("empty frames preserve the window", async () => {
 	const track = new Track("compressed", { compression: "deflate" });
@@ -128,9 +129,7 @@ test("a shared plain read cannot change a later synchronous write's admission", 
 	const track = new Track("compressed", { compression: "deflate" });
 	const group = hooks.appendNext(track);
 	const reader = group.mirror();
-	// The largest local frame whose worst-case slice fits the frame cap.
-	let size = 32 * 1024 * 1024;
-	while (!encodable(size)) size--;
+	const size = 32 * 1024 * 1024;
 	group.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) });
 	expect((await reader.readFrame())?.payload.length).toBe(size);
 	// The plain-byte budget is full, but another empty frame still fits, regardless of readers.

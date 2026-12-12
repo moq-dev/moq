@@ -18,6 +18,10 @@ Steps:
 
 Public API: none. Wire: none.
 
+## Required
+
+- [A capture listing a picker can draw](/quest/0.23/capture-list.md) - introduces `Camera::kind`
+
 ## Related
 
 - [Move PipeWire onto kodecs-pipewire](/quest/m3/video-pipewire-kodecs.md) - touches PipeWire capture

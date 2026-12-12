@@ -68,9 +68,15 @@ Recommended, open to review:
 - `Path` in moq-net is a broadcast's name. Inside kuic, `path` keeps
   QUIC's meaning; moq-tokio's public API namespaces the network path so the
   two cannot be confused.
-- With liveness from the idle timeout and PING interval ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), liveness is per path: a path
-  unheard past the `Stale` threshold stops carrying traffic, and the session turns
-  Stale only when every path has.
+- With liveness from the idle timeout and PING interval ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), ✅ a path
+  that stops answering (no acknowledgement since its last probe timeout)
+  stops carrying data, so data fails over after one probe timeout; a path
+  unheard for its own idle timeout is abandoned; and the session turns
+  Stale only when every path is unheard, through `main`'s one
+  connection-wide stale timer, which is what moq-net's `Liveness::Stale`
+  should mean (decided 2026-12-09, maintainer, on
+  [moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497); rejected: a
+  per-path stale threshold at twice the ping interval).
 - Every path must reach the relay, and the worker, that holds the
   connection. Asked 2026-11-26, since few providers' balancers route by
   QUIC-LB:
@@ -124,22 +130,35 @@ and an outside review of both):
   for its own quest (rejected: a chain adding a route per landed
   extension; one route per combination).
 - **Negotiated, one path open.** ✅ the many-path route, with its own
-  measured budget, and three fixes to PR 9897: one connection ID per
-  unopened path, topped up when the path opens; no heap allocation per
-  reset token; and the route taken at authenticated handshake completion
+  measured budget: 8% per packet and 8% per handshake over the paired
+  one-path row at a limit of one path (decided 2026-12-09 on
+  [the many-path route](https://github.com/moq-dev/moq/pull/11208);
+  rejected: 6% per packet and per handshake), and three fixes to PR 9897: one connection ID per
+  unopened path, topped up when the path opens; no heap allocation per reset
+  token; and the route taken at authenticated handshake completion
   on both sides, never on the server's first packet (rejected: holding
   that case to the 1% bound; a third route).
 - **Cargo feature.** ✅ none (rejected: a feature on by default; off by
   default).
 - **Landing.** ✅ [the route seam](https://github.com/moq-dev/moq/pull/10049) first,
   as its own PR, then PR 9897 merges `main` and adds the many-path route
-  (rejected: everything in PR 9897; a new PR replacing it). With one route
+  (rejected: everything in PR 9897; a new PR replacing it; superseded by
+  the 2026-12-09 decision below, which rebuilds the rest in three new
+  PRs). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
   inlining and instruction cache, so
-  [the protocol quest](/quest/m3/quic-multipath/core.md) carries that gate.
+  [the many-path route](https://github.com/moq-dev/moq/pull/11208) verifies the
+  instruction cost against its merge-base (hardware counters and relay timing
+  run before release and in the planned nightly series, per the 2026-12-08
+  decision below).
 - **Measurement.** ✅ for now, the baseline below (rejected: the frozen
-  `e88299b48` baseline; instruction counts alone). That baseline is now
+  `e88299b48` baseline; instruction counts alone). That baseline became
   [the kuic performance rule](/rs/kuic/AGENTS.md); see [Measuring a kuic change](#measuring-a-kuic-change).
+  Superseded 2026-12-08 (maintainer, triggered by
+  [moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)): PRs run exact
+  instruction counts (`just bench-kuic count`), while hardware benchmarks
+  (`just bench-kuic compare --hardware`) are planned nightly and run before
+  releases rather than per PR.
 
 Decided 2026-11-30 (maintainer, at
 [that PR's pick round](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247)):
@@ -184,7 +203,7 @@ outside review proposed the split): the protocol lands as a stack of smaller
 PRs, so multipath arrives stable and secure even if it takes longer.
 
 - ✅ Seven prerequisite quests ahead of
-  [the protocol](/quest/m3/quic-multipath/core.md), each rebuilt fresh from
+  [the protocol](https://github.com/moq-dev/moq/pull/11208), each rebuilt fresh from
   `main` with PR 9897's head `540565525` as the reference, not cherry-picked
   (rejected: splitting out only the crypto, frame, and endpoint pieces;
   keeping one PR). PR 9897 stays the final PR and keeps only the many-path
@@ -201,7 +220,8 @@ PRs, so multipath arrives stable and secure even if it takes longer.
   security-sensitive pieces; the counted review alone).
 
 Every piece meets the measurement above with multipath off, adds no public
-API that PR 9897 does not already settle, and sends the same bytes as
+API that PR 9897 does not already settle (as the 2026-12-09 decisions below
+reshape it), and sends the same bytes as
 `main` unless its quest says otherwise. Code a piece adds ahead of its
 caller is either used by that piece's own tests or deferred to the PR that
 calls it.
@@ -233,16 +253,50 @@ only because that quest rewrote `process_payload`; it shares about five
 lines with the refactor (rejected: one XL piece; the receive fix plus one
 XL piece).
 
+Decided 2026-12-09 (maintainer, through the coordinator session, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7544188757), from an
+outside analysis of the XL protocol quest against `main` at `d713dad54`):
+
+- ✅ The protocol splits into three pieces that land one after another,
+  each [L]: [the many-path route](https://github.com/moq-dev/moq/pull/11208),
+  then [the path lifecycle](https://github.com/moq-dev/moq/pull/11240),
+  then [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md)
+  (rejected: two pieces, the second about 4.1k lines; one XL piece of about
+  5.9k lines; four or five pieces, since opening and abandoning a path
+  share every invariant and splitting them forces throwaway stubs).
+- ✅ PR 9897 closes once this plan lands, and each piece is rebuilt fresh
+  from `main` on its own quest branch with its head `540565525` as the
+  reference (rejected: reusing PR 9897 for the last piece, which inherits
+  its XL review floor and a large merge). This supersedes the 2026-12-01
+  decision that PR 9897 stays the final PR and the 2026-11-30 Landing
+  decision that PR 9897 adds the many-path route.
+- ✅ The many-path route adds a path limit setter that the benches use,
+  under `fuzz` and the private `_multipath` feature, so
+  `just bench-kuic count` measures `Conn<Many>`'s real cost to `Conn<One>`
+  from the first piece, since fat LTO would otherwise delete the
+  unreachable `Conn<Many>`; the last piece deletes it when `max_paths`
+  turns public (rejected: first measuring the real cost in the last piece).
+
+Decided 2026-12-09 (maintainer, through the coordinator session after
+outside advice from gemini-4-neon, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)), each
+recorded with its rejected alternatives in the piece that builds it: the
+many-path route decodes PATH_ACK_RECEIVE_TIMESTAMPS and proposes the
+negotiated budget from its own counts (measure first); failover and the
+public API publishes PR 9897's path API with one `path::Error`,
+`Open::new`, and the other changes listed there, and adds `Transmit::local`
+with `#[non_exhaustive]` as one breaking change, so it and paths on Linux
+(whose kuic-sock `Transmit` needs the same) land in the cycle's breaking
+phase; and the stale rule above.
+
 The remaining children, in merge order (their `Required` links say what
-waits for what):
-[the receive path inlines `Frame`'s drop again](/quest/m3/quic-multipath/frame-drop-glue.md),
-[the path route](/quest/m3/quic-multipath/path-route.md),
-[number spaces](/quest/m3/quic-multipath/number-spaces.md) and
-[connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)
-(in parallel),
-[the protocol](/quest/m3/quic-multipath/core.md),
+waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208)
+and [the path lifecycle](https://github.com/moq-dev/moq/pull/11240):
+[failover and the public API](/quest/m3/quic-multipath/failover-and-api.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
-[striping](/quest/m3/quic-multipath/stripe.md).
+[striping](/quest/m3/quic-multipath/stripe.md). The path lifecycle lands in
+either phase; failover and paths on Linux land in the cycle's breaking
+phase.
 
 The epic's own work, once they land: a `doc/` guide to bonded contribution
 that says what it needs on both ends, when a backup path carries traffic,

@@ -19,7 +19,7 @@ the broadcast under a new identity, which viewers see as a new stream.
 
 MoQ Source plays the best enabled audio and video rendition it can decode and place. It follows catalog changes while keeping the current audio and video playing until a replacement produces decoded output. A decoder setup refusal tries the next ranked rendition, including when a supported codec name carries a description the decoder cannot use. A later peer or decode failure leaves the current rendition playing. Disabling or removing every rendition of a media kind clears it. It also follows a restarted or replaced publisher, including a sibling broadcast the catalog points at, playing the new one from its first keyframe.
 
-The source plays Opus, AAC-LC (mono or stereo), and PCM audio. A channel count names its speakers by the WAVE convention: 1, 2, 3 (2.1), 6 (5.1), and 8 (7.1) play on the matching OBS layout, while quad and 5.0 are upmixed to 5.1 and 6.1 to 7.1, which OBS lacks. Other counts are refused.
+The source plays Opus, AAC-LC (mono or stereo), and PCM audio. On macOS it also plays HE-AAC (v1 and v2), multichannel AAC, AC-3, E-AC-3, MP3, and FLAC, and on Windows HE-AAC signaled in the AudioSpecificConfig and multichannel AAC-LC. A channel count names its speakers by the WAVE convention: 1, 2, 3 (2.1), 6 (5.1), and 8 (7.1) play on the matching OBS layout, while quad and 5.0 are upmixed to 5.1 and 6.1 to 7.1, which OBS lacks. Other counts are refused.
 
 Enter a relay URL explicitly. On the shared anonymous relay, use a unique path
 such as `https://cdn.moq.dev/anon/your-stream`. A URL with `?jwt=` fills the
@@ -128,7 +128,7 @@ bandwidth, which takes kuic with BBR3.
 
 ## Set up from a web page
 
-[`@moq/obs`](/lib/js/api/obs) runs the steps above from a page through OBS's
+[`@moq/obs`](https://github.com/moq-dev/obs/tree/main/js) runs the steps above from a page through OBS's
 built-in WebSocket server (Tools > WebSocket Server Settings), with the
 password the user set there. It puts a MoQ relay, or an RTMP(S) server for a
 stock OBS, in a dedicated **MoQ** profile so the user's other profiles keep
@@ -165,19 +165,12 @@ moq --connect http://localhost:4443/anon --broadcast my-obs.hang transcode
 ## Install
 
 Prebuilt archives for macOS (Apple Silicon) and Windows (x64) are attached to
-each [`obs-moq` release](https://github.com/moq-dev/moq/releases?q=obs-moq).
+the [`obs-moq-v0.6.28` release](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28).
 Extract into your OBS plugins directory. The archives are unsigned, so
-Gatekeeper and SmartScreen warn on first load. Linux builds from source:
-
-```bash
-nix develop .#obs
-just obs build
-```
-
-macOS and Windows source builds use `just obs setup && just obs build` with
-Xcode or Visual Studio 2022, plus Rust and
-[`uniffi-bindgen-cpp`](/lib/cpp/) to build the C++ package in-tree; see
-[`cpp/obs/`](https://github.com/moq-dev/moq/tree/main/cpp/obs).
+Gatekeeper and SmartScreen warn on first load. The plugin is developed in
+[`moq-dev/obs`](https://github.com/moq-dev/obs), alongside `@moq/obs` and the
+self-hosted `moq-ingest` RTMP(S) router; see its
+[plugin README](https://github.com/moq-dev/obs/tree/main/plugin) to build from source.
 
 ## Advanced settings
 
@@ -193,8 +186,8 @@ To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's
 properties and start OBS with `SSLKEYLOGFILE` naming the file; the variable
 alone writes nothing, and the toggle without it fails the connection. Existing Unix log files must be private (mode 0600); files accessible to group or others are refused.
 
-The plugin is C++ over the [generated C++ bindings](/lib/cpp/) and ships with
-every moq-cpp release. Stopping finishes the tracks and drains for up to one
+The plugin is C++ over the [generated C++ bindings](/lib/cpp/) and is developed in
+[`moq-dev/obs`](https://github.com/moq-dev/obs). Stopping finishes the tracks and drains for up to one
 second. Lite-05 and newer, including the default lite-07, wait for the peer to receive the tails.
 
 If the relay closes the session for too many requests, reduce the broadcasts

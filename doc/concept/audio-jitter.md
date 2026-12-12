@@ -80,14 +80,7 @@ observed at once. A buffered browser player keeps its subscription at least the
 delay plus its lookahead.
 Browser video keeps the shared budget, because a longer one fetches whole stale
 groups, so a broadcast with no audio measures only the lateness that budget
-lets through. Alone, that budget is the max delay. In step with a
-`<moq-sync>` group, it is a coarse bound over the max delay instead (never
-under 100 ms, then in steps of half again, so above that floor at most 2.25
-times the max delay), so that every move of
-the group's playhead doesn't update every member's subscriptions: a muted tile
-then measures lateness up to that bound, and waits for a group still in flight
-up to it before reporting a gap. A group the publisher drops is a gap at once
-either way, since moq-lite signals each one.
+lets through.
 A frame the container will later discard *is* observed, which is also correct:
 it arrived, and when it arrived is the measurement.
 
@@ -502,6 +495,10 @@ constant offset between tracks cancels out of `measured`: a video encoder that
 flushes 200 ms behind the audio encoder produces the same video target as one
 that does not, and its frames would all arrive 200 ms late for the shared clock.
 
+Natively, only audio estimates its target yet: `moq play`'s video holds no
+estimator of its own, so under `--delay auto` the shared clock follows audio's
+target alone, or a constant 100 ms with no audio.
+
 The catalog `delay` field carries that offset. It is an addend, not a floor,
 because nothing on this page contains it, and it is never lowered.
 
@@ -556,9 +553,7 @@ So each track's anchor follows its arrivals later on sustained evidence. A
 track's arrivals fall into back-to-back windows of `WINDOW` of arrival time, the
 arrival that closes one counting in it and opening the next. When a window
 closes and every arrival in it trailed the track's anchor by more than **half
-the delay** it would hold alone (a player grouped with others measures against
-that, not the gap to the group's slowest member it also holds), the anchor moves
-later to the window's earliest arrival. The
+the delay**, the anchor moves later to the window's earliest arrival. The
 reference is still the earliest anchor, so it moves fully once every arriving
 track has followed; a track that stops arriving keeps its anchor and holds the
 reference where it was.

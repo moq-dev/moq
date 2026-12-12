@@ -50,6 +50,8 @@ export interface Session {
 	consumes: BroadcastCache;
 	/** The session's announce cap: one slot per live claim. */
 	slots: Slots;
+	/** The session's budget for the bytes of its claims' paths. */
+	bytes: Slots;
 	/** Rank a route last once the peer sent GOAWAY. */
 	drained(route: WireRoute): WireRoute;
 	/** What crossing this link adds to a claim's cost, once known. */
@@ -95,6 +97,8 @@ interface Live {
 	owner: object;
 	/** What the claim is ranked as, renewed whenever the consume cache takes it as new. */
 	ref: object;
+	/** The bytes of its path, charged to the session's budget while it lives. */
+	bytes: number;
 }
 
 // The most a claim at `path` can be above it: a claim above the session's root covers the whole
@@ -316,6 +320,7 @@ export class Routed {
 		for (const live of this.#claims.values()) {
 			if (live.path !== undefined && live.taken) this.#session.consumes.withdraw(live.path, live.owner);
 		}
+		for (const live of this.#claims.values()) this.#session.bytes.release(live.bytes);
 		this.#claims.clear();
 		this.#byPath.clear();
 		const readers = [...this.#readers];
@@ -389,6 +394,7 @@ export class Routed {
 		const live = this.#claim(id);
 		this.#history.end(id);
 		this.#claims.delete(id);
+		this.#session.bytes.release(live.bytes);
 		const was = this.#shown(live);
 		live.taken = false;
 		this.#serve(id, live, false, lost, was);
@@ -571,8 +577,17 @@ export class Routed {
 					taken: false,
 					owner: {},
 					ref: {},
+					bytes: path === undefined ? 0 : Path.byteLength(path),
 				};
 				this.#claims.set(id, live);
+				// A few bytes naming a base can resolve to a long path, so what it holds is
+				// charged by the path, not by the message.
+				try {
+					this.#session.bytes.acquire(live.bytes);
+				} catch (err) {
+					this.#claims.delete(id);
+					throw err;
+				}
 				live.taken = !msg.claim.unavailable;
 				this.#serve(id, live, false, false, false);
 				break;

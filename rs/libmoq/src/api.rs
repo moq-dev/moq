@@ -1517,7 +1517,9 @@ pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32
 /// for the error it delivers.
 /// A session close answers `MOQ_RETRY_SAME` whatever its code, so check
 /// [moq_error_protocol] for an unauthorized close before reconnecting. A dial refused as
-/// `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `MOQ_RETRY_NEVER`.
+/// `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `MOQ_RETRY_NEVER`, as does one that
+/// can never work: a URL none of the client's transports dials, a refused GOAWAY redirect, or an
+/// HTTP status the server settled on (such as `404`).
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_error_retry() -> i32 {
 	// Do not go through `enter`: a miss must not overwrite the last error we are inspecting.
@@ -1717,7 +1719,7 @@ pub struct moq_client_config {
 	/// Whether `quic_mtu_discovery` is present.
 	pub has_quic_mtu_discovery: bool,
 
-	/// Congestion control algorithm name (`bbr`, `cubic`, or `unlimited`), or NULL for the default, BBR v3.
+	/// Congestion control algorithm name (`kbr`, `bbr`, `cubic`, or `unlimited`), or NULL for the default, KBR.
 	pub quic_congestion_control: *const c_char,
 	/// The length in bytes of `quic_congestion_control`.
 	pub quic_congestion_control_len: usize,
@@ -5311,9 +5313,10 @@ pub extern "C" fn moq_consume_track_cancel(track: u32) -> i32 {
 /// subscription and drops the payload. To read the payload after all, subscribe to the track
 /// from the group reached.
 ///
-/// `on_read` is called with a [moq_meta_read] for each frame's header, group by group in arrival
-/// order, and for each group that failed after it was received, a gap after which the track
-/// reads on. Each read is borrowed only for the call: copy what you keep. It is then
+/// `on_read` is called with a [moq_meta_read] for each frame's header, group by group in start
+/// order as [moq_consume_track] delivers frames, and with a `MOQ_RAW_READ_GAP` for groups the read
+/// gave up on: a group that failed partway, one stalled past `delay.max` behind newer groups, or
+/// ones the publisher dropped. The track reads on after a gap. Each read is borrowed only for the call: copy what you keep. It is then
 /// called exactly once more with a NULL read and a terminal code: `0` (closed cleanly) or a
 /// negative error, which means only that the track itself ended. After the terminal callback,
 /// `on_read` is never called again and `user_data` is never touched again, so release

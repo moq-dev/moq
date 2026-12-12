@@ -12,9 +12,8 @@ use super::op::{Header, Op};
 use crate::{Error, Result};
 
 /// Frames (header included) in one group before a new group is forced, matching
-/// [`snapshot`](crate::snapshot)'s cap. Kept well below moq-net's per-group frame cap so a late
-/// joiner can always read the header at frame 0, and so a roll always precedes
-/// [`moq_net::StreamError::GroupTooLarge`].
+/// [`snapshot`](crate::snapshot)'s cap. Kept small so a late joiner can always read the header
+/// at frame 0 before the group's live tail sheds it.
 pub(super) const MAX_GROUP_FRAMES: usize = 1024;
 
 /// Largest index represented exactly by both Rust and JavaScript implementations.

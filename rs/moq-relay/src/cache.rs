@@ -2,7 +2,9 @@
 //!
 //! The pool itself lives in [`moq_net::cache`]; this module resolves the relay's
 //! size knobs (absolute bytes, a percentage of memory, or a dynamic headroom
-//! governor, each a [`Size`]) into a [`cache::Pool`] shared by every session.
+//! governor, each a [`Size`]) into a [`cache::Pool`] shared by every session, plus
+//! what pressure never evicts beside each live edge: the budget in-process consumers
+//! pin within and the floor kept for every track this relay originates.
 
 use std::time::Duration;
 
@@ -12,13 +14,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::Size;
 
+#[cfg(target_os = "linux")]
+mod psi;
+
 /// The headroom a relay targets when `headroom` is unset, so an authenticated
 /// publisher opening tracks is held toward a memory target instead of growing the
 /// cache freely. Only a target: see [`governor`].
 const DEFAULT_HEADROOM: &str = "10%";
 
-/// How often the headroom governor re-samples system memory.
-const GOVERNOR_INTERVAL: Duration = Duration::from_secs(5);
+/// What in-process consumers may pin past pressure when `pins` is unset: a bounded
+/// overshoot past the target, which a shrink cannot reclaim until their pins drop.
+const DEFAULT_PINS: &str = "1%";
+
+/// The recent history kept past pressure behind the live edge of every track a client or
+/// in-process publisher sends this relay: a couple of typical groups, enough for a segment
+/// or a short rewind to survive pressure. A peer's copy keeps none, since it can be fetched
+/// again.
+const FLOOR: Duration = Duration::from_secs(5);
+
+/// How often the headroom governor re-samples system memory where no memory pressure
+/// trigger watches this process's own cgroup (any host but Linux with PSI, or a cgroup
+/// it may not arm one on).
+const FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Bounds on the bytes charged into the pool between two governor samples, a quarter
+/// of the headroom between them: small enough that a burst of writes cannot overshoot
+/// a small headroom by much before the governor looks again, large enough that
+/// sampling memory stays a rounding error beside the writes that trigger it.
+const STEP_MIN: u64 = 1 << 20;
+const STEP_MAX: u64 = 64 << 20;
 
 /// Configuration for the relay's group cache.
 ///
@@ -48,11 +72,16 @@ pub struct Config {
 	/// Defaults to "10%" (respecting the cgroup limit when set); "none" disables it,
 	/// and a zero is refused.
 	///
-	/// Runs a background governor that re-sizes the cache every few seconds
-	/// so the cache soaks up idle memory but is the first thing reclaimed when
-	/// the rest of the system needs it. It is a target, not a guarantee: writes
-	/// between checks can overshoot it, and the newest group of every live track
-	/// is kept past it, bounded per session by `limits.*.live_edges` instead.
+	/// Runs a background governor that re-sizes the cache as it grows (every
+	/// quarter of the headroom charged, between 1 MiB and 64 MiB) and, on Linux
+	/// with PSI, when memory pressure stalls this cgroup or the host; where it can't
+	/// arm a trigger on its own cgroup, it also re-samples every five seconds. The cache soaks up idle memory but is the
+	/// first thing reclaimed when the rest of the system needs it: a shrink evicts
+	/// idle groups at once. It is a target, not a guarantee: memory taken outside
+	/// the cache between samples can overshoot it, and the newest group of every
+	/// live track is kept past it, bounded per session by `limits.*.live_edges` instead,
+	/// as are the 5 s floors behind the tracks this relay originates and consumer pins
+	/// (bounded by `pins`).
 	/// `capacity` caps that target.
 	/// "none" removes the governor, leaving the cache unbounded unless `capacity`
 	/// is set: an authenticated publisher can then grow the relay without limit.
@@ -75,6 +104,18 @@ pub struct Config {
 	#[usage(long = "cache-duration", env = "MOQ_CACHE_DURATION", setting = "cache.duration")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub duration: Option<moq_tokio::cli::Duration>,
+
+	/// Bytes in-process consumers (a segmenter, a recorder) may pin past cache pressure in
+	/// all, e.g. "1GiB" or "5%". Defaults to "1%"; "0" refuses every pin over cached groups,
+	/// and "none" is refused: the budget must be finite.
+	///
+	/// A pin holds groups a consumer still needs until the consumer drops it, and a pin past
+	/// this budget is refused. Pins never stop idle expiry (`duration`), so a stalled consumer
+	/// keeps only what idle expiry spares anyway, such as a live track's latest group. Pinned bytes are a bounded overshoot past the target:
+	/// a shrink evicts everything else and waits for pins to drop.
+	#[usage(long = "cache-pins", env = "MOQ_CACHE_PINS", setting = "cache.pins")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pins: Option<Size>,
 }
 
 /// The relay's resolved cache settings: the shared byte-budget pool plus the
@@ -83,8 +124,8 @@ pub struct Config {
 /// The headroom governor, when configured, moves into the
 /// [`Driver`](crate::cluster::Driver) that [`Cluster::new`](crate::cluster::Cluster::new)
 /// returns once this is handed to it, and starts sampling only while that driver is
-/// polled ([`Relay::run`](crate::Relay::run) does). It is then owned by [`Self::pool`]: it holds only a [`cache::PoolWeak`] and stops on
-/// its next tick once every [`cache::Pool`] clone has dropped. Holding a clone of
+/// polled ([`Relay::run`](crate::Relay::run) does). It is then owned by [`Self::pool`]: it holds only a [`cache::PoolWeak`] and stops
+/// once every [`cache::Pool`] clone has dropped, which wakes it. Holding a clone of
 /// [`Self::pool`] past the relay keeps the governor running, deliberately: as long as
 /// anything can still cache into the budget, resizing it is still the right thing to do.
 #[non_exhaustive]
@@ -121,15 +162,27 @@ impl Config {
 		let headroom = headroom.resolve_nonzero("cache.headroom")?;
 		let capacity = self.capacity.map(|capacity| capacity.resolve()).transpose()?.flatten();
 		let duration = self.duration.map(Into::into);
+		let pins = match self.pins {
+			Some(pins) => pins,
+			None => DEFAULT_PINS.parse().expect("the default pin budget parses"),
+		};
+		let pins = pins
+			.resolve()?
+			.ok_or_else(|| anyhow::anyhow!("cache.pins = none is refused: the pin budget must be finite"))?;
 		let config = cache::Config::default()
 			.with_capacity(capacity)
-			.with_expiry(duration.unwrap_or(cache::DEFAULT_EXPIRY));
+			.with_expiry(duration.unwrap_or(cache::DEFAULT_EXPIRY))
+			.with_pins(pins)
+			.with_floor(FLOOR);
 		let pool = cache::Pool::new(config);
 
 		let mut governed = None;
 		if let Some(headroom) = headroom {
-			tracing::info!(?capacity, headroom, "cache governor enabled");
-			governed = Some(governor(system()?, pool.downgrade(), capacity, headroom).boxed());
+			let pressure = Pressure::arm()?;
+			tracing::info!(?capacity, headroom, ?pressure, "cache governor enabled");
+			let mut sys = system()?;
+			let memory = move || available(&mut sys);
+			governed = Some(governor(memory, pool.downgrade(), capacity, headroom, pressure).boxed());
 		} else if let Some(capacity) = capacity {
 			tracing::info!(capacity, "cache capacity set");
 		} else {
@@ -174,50 +227,148 @@ fn cgroup_limits(sys: &mut sysinfo::System) -> Option<sysinfo::CGroupLimits> {
 	sys.process(pid)?.cgroup_limits()
 }
 
+/// Memory this process could still take: its cgroup's room, unless the host as a
+/// whole has less.
+fn available(sys: &mut sysinfo::System) -> u64 {
+	sys.refresh_memory();
+	match cgroup_limits(sys) {
+		Some(limits) => limits.free_memory.min(sys.available_memory()),
+		None => sys.available_memory(),
+	}
+}
+
 fn system() -> anyhow::Result<sysinfo::System> {
 	sysinfo::System::new().map_err(|err| anyhow::anyhow!("failed to read system memory: {err}"))
 }
 
-/// Re-size the pool periodically, aiming to leave at least `headroom` bytes of
-/// system memory available. A target sampled every [`GOVERNOR_INTERVAL`], not a
-/// guarantee: a burst between ticks can overshoot it, and the live edge of every
-/// track is kept past it. The cache grows into idle memory and shrinks (tracks
-/// evict their stalest groups as they write) when the rest of the system needs it.
+/// What wakes the headroom governor besides the pool's own growth, chosen once at
+/// startup.
+enum Pressure {
+	/// PSI triggers on this process's cgroup and the host, which fire when memory
+	/// pressure stalls tasks there. When only the host's armed (a cgroup it may not
+	/// write, such as systemd's `ProtectControlGroups=yes`), the governor also re-samples
+	/// every [`FALLBACK_INTERVAL`]: the host weights stalls by its own busy CPUs, so it can
+	/// miss a stall in the relay's cgroup.
+	#[cfg(target_os = "linux")]
+	Psi(psi::Watch),
+	/// No trigger could be armed (not Linux, no PSI, or not permitted to arm one):
+	/// re-sample every [`FALLBACK_INTERVAL`] instead.
+	Interval,
+}
+
+impl Pressure {
+	/// Watch PSI triggers where the host offers them, or fall back to the interval.
+	fn arm() -> anyhow::Result<Self> {
+		#[cfg(target_os = "linux")]
+		if let Some(watch) =
+			psi::Watch::start().map_err(|err| anyhow::anyhow!("failed to watch memory pressure: {err}"))?
+		{
+			return Ok(Self::Psi(watch));
+		}
+		Ok(Self::Interval)
+	}
+
+	/// Resolve once memory may have tightened outside the pool.
+	async fn fired(&mut self) {
+		match self {
+			#[cfg(target_os = "linux")]
+			Self::Psi(watch) => {
+				let interval = !watch.covers_cgroup();
+				let fired = async {
+					if let Err(err) = watch.fired().await {
+						// A trigger is lost only with its cgroup, which cannot go while this
+						// process is in it; a process moved out watches the wrong cgroup anyway.
+						// Fail the driver, so a restart re-arms, rather than leave the target fixed.
+						panic!("memory pressure trigger failed: {err}");
+					}
+				};
+				if interval {
+					tokio::select! {
+						() = fired => {}
+						() = kio::clock::sleep(FALLBACK_INTERVAL) => {}
+					}
+				} else {
+					fired.await;
+				}
+			}
+			Self::Interval => kio::clock::sleep(FALLBACK_INTERVAL).await,
+		}
+	}
+}
+
+impl std::fmt::Debug for Pressure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			#[cfg(target_os = "linux")]
+			Self::Psi(watch) if watch.covers_cgroup() => watch.fmt(f),
+			#[cfg(target_os = "linux")]
+			Self::Psi(watch) => write!(f, "{watch:?} and every {FALLBACK_INTERVAL:?}"),
+			Self::Interval => write!(f, "every {FALLBACK_INTERVAL:?}"),
+		}
+	}
+}
+
+/// The bytes charged into the pool between two samples, for a given `headroom`.
+fn step(headroom: u64) -> u64 {
+	(headroom / 4).clamp(STEP_MIN, STEP_MAX)
+}
+
+/// Re-size the pool to leave at least `headroom` bytes of system memory available,
+/// re-sampling memory whenever the pool has charged another [`step`] of bytes and
+/// whenever `pressure` fires. A target, not a guarantee: memory taken outside the
+/// pool between samples can overshoot it, and the live edge of every track is kept
+/// past it. The cache grows into idle memory and, when the rest of the system needs
+/// it, [`cache::Pool::resize`] evicts its stalest groups at once.
 ///
 /// Weak on purpose. The pool is the one handle that reaches everything charging
 /// into the budget, so tying the task to it means the task ends when the last
 /// thing that could use the budget does, with no guard to route through the
-/// relay's construction shapes. Returns on the first tick after that.
-async fn governor(mut sys: sysinfo::System, pool: cache::PoolWeak, capacity: Option<u64>, headroom: u64) {
-	let mut interval = kio::clock::interval(GOVERNOR_INTERVAL);
-	interval.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
+/// relay's construction shapes. The pool's drop wakes it to return.
+///
+/// `memory` samples the memory available to this process (see [`available`]).
+async fn governor(
+	mut memory: impl FnMut() -> u64 + Send,
+	pool: cache::PoolWeak,
+	capacity: Option<u64>,
+	headroom: u64,
+	mut pressure: Pressure,
+) {
+	let step = step(headroom);
 
 	loop {
-		interval.tick().await;
-
-		let Some(pool) = pool.upgrade() else {
+		let Some(strong) = pool.upgrade() else {
 			tracing::debug!("cache pool dropped; stopping governor");
 			return;
 		};
 
-		sys.refresh_memory();
-
-		let available = match cgroup_limits(&mut sys) {
-			// The cgroup's room, unless the host as a whole has less.
-			Some(limits) => limits.free_memory.min(sys.available_memory()),
-			None => sys.available_memory(),
-		};
+		// Marked before sampling, so what writes charge during the sample and the resize's
+		// eviction counts toward the next wake rather than vanishing into this one.
+		let next = strong.charged().saturating_add(step);
+		let available = memory();
 
 		// Whatever is free beyond the headroom is the cache's to grow into; a
 		// deficit shrinks the target below the current usage, evicting until the
 		// headroom is restored.
-		let mut target = pool.used().saturating_add(available).saturating_sub(headroom);
+		let used = strong.used();
+		let mut target = used.saturating_add(available).saturating_sub(headroom);
 		if let Some(capacity) = capacity {
 			target = target.min(capacity);
 		}
 
-		tracing::trace!(used = pool.used(), available, target, "cache governor tick");
-		pool.resize(target);
+		tracing::trace!(used, available, target, "cache governor sample");
+		strong.resize(target);
+
+		drop(strong);
+
+		tokio::select! {
+			charged = kio::wait(|waiter| pool.poll_charged(waiter, next)) => {
+				if charged.is_none() {
+					tracing::debug!("cache pool dropped; stopping governor");
+					return;
+				}
+			}
+			() = pressure.fired() => {}
+		}
 	}
 }
 
@@ -225,7 +376,7 @@ async fn governor(mut sys: sysinfo::System, pool: cache::PoolWeak, capacity: Opt
 mod tests {
 	use std::sync::{
 		Arc,
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicU64, AtomicUsize, Ordering},
 	};
 
 	use super::*;
@@ -280,6 +431,33 @@ mod tests {
 		assert_eq!(cache.duration, Some(duration));
 	}
 
+	/// In-process consumers pin within a finite budget, and a zero budget refuses every pin
+	/// over cached groups.
+	#[test]
+	fn pins_need_a_finite_budget() {
+		let none = Config {
+			pins: Some(Size::NONE),
+			..Default::default()
+		};
+		let err = none
+			.init()
+			.err()
+			.expect("an unbounded pin budget is refused")
+			.to_string();
+		assert!(err.contains("cache.pins"), "{err}");
+
+		let off = Config {
+			pins: Some(Size::from(0)),
+			capacity: Some(Size::from(1 << 30)),
+			headroom: Some(Size::NONE),
+			..Default::default()
+		};
+		let cache = off.init().unwrap();
+		let (_broadcast, track) = track(&cache.pool);
+		append(&track, 0, 1_000);
+		assert!(track.consume().pin(..).is_none(), "a zero budget refuses every pin");
+	}
+
 	/// A zero capacity is zero bytes, and `none` is no capacity.
 	#[test]
 	fn capacity_zero_is_zero_and_none_is_unbounded() {
@@ -311,10 +489,11 @@ mod tests {
 		tokio::runtime::Handle::current().metrics().num_alive_tasks()
 	}
 
-	/// Let every parked governor reach its next tick and finish stopping.
+	/// Let every parked governor wake, from its fallback interval if nothing else, and
+	/// finish stopping.
 	async fn settle() {
 		for _ in 0..3 {
-			tokio::time::advance(GOVERNOR_INTERVAL).await;
+			tokio::time::advance(FALLBACK_INTERVAL).await;
 			tokio::task::yield_now().await;
 		}
 	}
@@ -333,11 +512,11 @@ mod tests {
 	fn drive(mut driver: crate::cluster::Driver) -> Arc<AtomicUsize> {
 		let running = Arc::new(AtomicUsize::new(driver.len()));
 		let report = running.clone();
-		tokio::spawn(kio::wait(move |waiter| {
+		tokio::spawn(crate::task::boxed(kio::wait(move |waiter| {
 			let poll = driver.poll(waiter);
 			report.store(driver.len(), Ordering::SeqCst);
 			poll
-		}));
+		})));
 		running
 	}
 
@@ -354,10 +533,175 @@ mod tests {
 		assert_eq!(err.to_string(), "cache governor panicked: injected");
 	}
 
+	/// A memory sampler the test controls, counting its samples.
+	#[derive(Clone, Default)]
+	struct Memory {
+		available: Arc<AtomicU64>,
+		samples: Arc<AtomicUsize>,
+	}
+
+	impl Memory {
+		fn new(available: u64) -> Self {
+			let memory = Self::default();
+			memory.available.store(available, Ordering::SeqCst);
+			memory
+		}
+
+		fn sampler(&self) -> impl FnMut() -> u64 + Send + 'static {
+			let memory = self.clone();
+			move || {
+				memory.samples.fetch_add(1, Ordering::SeqCst);
+				memory.available.load(Ordering::SeqCst)
+			}
+		}
+
+		fn samples(&self) -> usize {
+			self.samples.load(Ordering::SeqCst)
+		}
+	}
+
+	/// A track caching into `pool`, kept with its broadcast.
+	fn track(pool: &cache::Pool) -> (moq_net::broadcast::Producer, moq_net::track::Producer) {
+		let mut info = moq_net::broadcast::Info::default();
+		info.pool = pool.clone();
+		let broadcast = moq_net::broadcast::Producer::new(info);
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let track = broadcast.create_track("t", info).expect("a new track");
+		(broadcast, track)
+	}
+
+	/// Append one finished group of `size` payload bytes at `key` ms.
+	fn append(track: &moq_net::track::Producer, key: u64, size: usize) {
+		let at = moq_net::Timestamp::from_millis(key).unwrap();
+		let frame = moq_net::frame::Frame::new(at, vec![0u8; size]);
+		track.append_group(frame).unwrap().finish().unwrap();
+	}
+
+	/// Let the governor run what it is woken for, without moving the clock.
+	async fn run() {
+		for _ in 0..3 {
+			tokio::task::yield_now().await;
+		}
+	}
+
+	/// The governor re-samples memory once the pool has charged another step, with no
+	/// timer: writes short of the step leave it asleep.
+	#[tokio::test(start_paused = true)]
+	async fn governor_samples_on_each_step_of_growth() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+		let memory = Memory::new(1 << 40);
+		let headroom = 4 * STEP_MIN;
+		let governor = tokio::spawn(crate::task::boxed(governor(
+			memory.sampler(),
+			pool.downgrade(),
+			None,
+			headroom,
+			Pressure::Interval,
+		)));
+		run().await;
+		assert_eq!(memory.samples(), 1, "the governor samples once at start");
+
+		let (_broadcast, track) = track(&pool);
+		append(&track, 0, (STEP_MIN / 2) as usize);
+		run().await;
+		assert_eq!(memory.samples(), 1, "half a step wakes nothing");
+
+		append(&track, 1, (STEP_MIN / 2) as usize);
+		run().await;
+		assert_eq!(memory.samples(), 2, "a whole step re-samples");
+
+		drop((_broadcast, track));
+		drop(pool);
+		governor.await.expect("governor should stop, not panic");
+	}
+
+	/// A sample finding memory short shrinks the pool, which evicts idle groups at once:
+	/// the track never writes again.
+	#[tokio::test(start_paused = true)]
+	async fn governor_shrink_evicts_idle_groups() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+		let memory = Memory::new(1 << 40);
+		let governor = tokio::spawn(crate::task::boxed(governor(
+			memory.sampler(),
+			pool.downgrade(),
+			None,
+			1 << 20,
+			Pressure::Interval,
+		)));
+		run().await;
+
+		let (_broadcast, track) = track(&pool);
+		for key in 0..8 {
+			append(&track, key, 64 * 1024);
+		}
+		let cached = pool.used();
+		assert!(cached >= 8 * 64 * 1024, "everything cached: {cached}");
+
+		// Memory a quarter MiB short of the headroom: the next sample wants that back.
+		memory.available.store((1 << 20) - (256 << 10), Ordering::SeqCst);
+		tokio::time::advance(FALLBACK_INTERVAL).await;
+		run().await;
+		let target = cached - (256 << 10);
+		assert_eq!(pool.capacity(), Some(target), "the governor shrank the target");
+		assert!(pool.used() <= target, "used {} past the target {target}", pool.used());
+
+		memory.available.store(0, Ordering::SeqCst);
+		tokio::time::advance(FALLBACK_INTERVAL).await;
+		run().await;
+		let used = pool.used();
+		assert!(
+			(64 * 1024..2 * 64 * 1024).contains(&used),
+			"only the live edge stays: {used}"
+		);
+
+		drop((_broadcast, track));
+		drop(pool);
+		governor.await.expect("governor should stop, not panic");
+	}
+
+	/// With only the host's PSI trigger armed, the governor still re-samples on the
+	/// interval, since the host trigger can miss a stall in the relay's own cgroup. With
+	/// the cgroup's trigger armed, PSI alone wakes it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(start_paused = true)]
+	async fn governor_keeps_the_interval_without_a_cgroup_trigger() {
+		for (covers_cgroup, resampled) in [(false, true), (true, false)] {
+			let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+			let memory = Memory::new(1 << 40);
+			let pressure = Pressure::Psi(psi::Watch::idle(covers_cgroup));
+			let governor = tokio::spawn(crate::task::boxed(governor(
+				memory.sampler(),
+				pool.downgrade(),
+				None,
+				1 << 20,
+				pressure,
+			)));
+			run().await;
+			assert_eq!(memory.samples(), 1, "the governor samples once at start");
+
+			tokio::time::advance(FALLBACK_INTERVAL).await;
+			run().await;
+			assert_eq!(
+				memory.samples(),
+				if resampled { 2 } else { 1 },
+				"covers_cgroup {covers_cgroup}"
+			);
+
+			drop(pool);
+			governor.await.expect("governor should stop, not panic");
+		}
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn governor_stops_when_pool_drops() {
 		let pool = cache::Pool::unbounded();
-		let governor = tokio::spawn(governor(system().unwrap(), pool.downgrade(), None, 1024));
+		let governor = tokio::spawn(crate::task::boxed(governor(
+			|| 1 << 30,
+			pool.downgrade(),
+			None,
+			1024,
+			Pressure::Interval,
+		)));
 
 		settle().await;
 		assert!(!governor.is_finished(), "governor should run while the pool lives");
@@ -370,7 +714,13 @@ mod tests {
 	async fn governor_runs_while_any_pool_clone_lives() {
 		let pool = cache::Pool::unbounded();
 		let clone = pool.clone();
-		let governor = tokio::spawn(governor(system().unwrap(), pool.downgrade(), None, 1024));
+		let governor = tokio::spawn(crate::task::boxed(governor(
+			|| 1 << 30,
+			pool.downgrade(),
+			None,
+			1024,
+			Pressure::Interval,
+		)));
 
 		drop(pool);
 		settle().await;

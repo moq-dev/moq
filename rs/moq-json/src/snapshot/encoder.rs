@@ -145,8 +145,9 @@ pub struct Pending<'a, T> {
 enum Edit {
 	/// A snapshot replaces the baseline.
 	Snapshot(Baseline),
-	/// A delta folds this merge patch into the baseline.
-	Delta(Bytes),
+	/// This merge patch folds into the baseline, whether it rode as a delta or was diffed before
+	/// the group's caps rolled the value into a snapshot instead.
+	Patch(Bytes),
 	/// A snapshot restating the baseline as it is, which changes nothing.
 	Restate,
 }
@@ -307,11 +308,10 @@ impl<T> Encoder<T> {
 				// Seeded from the snapshot rather than a diff, so no root entry is memoized against it yet.
 				self.scratch.get_mut().clear_memo();
 			}
-			Edit::Delta(patch) => {
-				// Reaching a delta means `delta_allowed`, which means deltas are on, which is what keeps
-				// the baseline parsed.
+			Edit::Patch(patch) => {
+				// Only a diff stages a patch, and only a parsed baseline is diffed.
 				let Some(Baseline::Parsed(last)) = self.last.as_mut() else {
-					unreachable!("a parsed snapshot precedes any delta")
+					unreachable!("a parsed snapshot precedes any patch")
 				};
 				crate::merge::apply_generated_bytes(last, &patch)
 					.expect("the diff serializer emits a valid merge patch");
@@ -321,8 +321,14 @@ impl<T> Encoder<T> {
 		}
 	}
 
-	/// Encode an already-serialized value as a full snapshot, staging it as the new baseline.
-	fn snapshot_staged(&mut self, snapshot: Bytes) -> Result<(Encoded, Edit)> {
+	/// Encode the value last written to the scratch buffer as a full snapshot, staging it as the new
+	/// baseline: as `patch` folded into the current baseline when the diff already produced one, or
+	/// read back from the snapshot otherwise.
+	fn snapshot_staged(&mut self, patch: Option<Bytes>) -> Result<(Encoded, Edit)> {
+		// Copied out at its exact size: the scratch buffer keeps its capacity across updates, so a
+		// multi-megabyte value costs one allocation rather than a series of doubling reallocations.
+		let snapshot = Bytes::copy_from_slice(self.scratch.get_mut().written());
+
 		// With deltas possible, read the baseline back out of those same bytes rather than
 		// serializing `value` a second time, so the baseline IS the emitted snapshot by
 		// construction. A `Serialize` impl reading a clock or interior mutable state would otherwise
@@ -337,20 +343,25 @@ impl<T> Encoder<T> {
 		// Every fallible step runs before any state changes, so a failure leaves the encoder exactly
 		// as it was rather than half-advanced with no frame to show for it. The size check runs
 		// first, so a value no reader could hold costs no parse.
+		//
+		// A patch the diff already produced reaches an equal value without the parse: a group cap
+		// rolling a change into a snapshot folds it in place, as a delta would, rather than
+		// rebuilding the whole document from bytes. Like a delta's, that baseline is equal to the
+		// emitted snapshot as JSON, not byte for byte: its key order follows the patches applied.
 		self.check_snapshot(&snapshot)?;
-		let last = if self.config.deltas {
-			Baseline::Parsed(serde_json::from_slice(&snapshot)?)
-		} else {
+		let edit = match patch {
+			Some(patch) => Edit::Patch(patch),
+			None if self.config.deltas => Edit::Snapshot(Baseline::Parsed(serde_json::from_slice(&snapshot)?)),
 			// No delta will ever diff against this, so hold the bytes instead. They are the same
 			// allocation the payload carries, so the baseline costs a refcount.
-			Baseline::Encoded {
+			None => Edit::Snapshot(Baseline::Encoded {
 				bytes: snapshot.clone(),
 				parsed: OnceLock::new(),
-			}
+			}),
 		};
 
 		let encoded = self.snapshot_encoded(snapshot);
-		Ok((encoded, Edit::Snapshot(last)))
+		Ok((encoded, edit))
 	}
 
 	/// Refuse a snapshot past the group budget before anything is published, so the previous value
@@ -394,36 +405,33 @@ impl<T: Serialize> Encoder<T> {
 	/// The state change is what [`Pending`] guards, so this stays private: every caller goes through
 	/// [`update`](Self::update) and has to say whether the frame reached the wire.
 	fn encode(&mut self, value: &T) -> Result<Option<(Encoded, Edit)>> {
-		// A lost frame, or a group the caller cut, leaves the consumer's state unknown. Re-seed with a
-		// full snapshot even when the value is unchanged, since the frame that carried it may never
-		// have landed.
-		if self.resync {
-			return self.encode_snapshot(value).map(Some);
-		}
-
-		// With deltas disabled there is nothing to diff, so the only question is whether the value
-		// changed: compare the encodings rather than parsing a baseline to diff against. The bytes
-		// are handed straight to the snapshot when it did change, so an update still serializes
-		// `T` exactly once.
-		if let Some(Baseline::Encoded { bytes, .. }) = self.last.as_ref() {
-			let bytes = bytes.clone();
-			let next = crate::strict::to_vec(value, 0)?;
-			if next.as_slice() == bytes.as_ref() {
-				return Ok(None);
-			}
-			return self.snapshot_staged(Bytes::from(next)).map(Some);
-		}
-
-		// The first update has no baseline to diff against, so it seeds the stream with a snapshot.
-		let Some(Baseline::Parsed(last)) = self.last.as_ref() else {
-			return self.encode_snapshot(value).map(Some);
-		};
-
-		// Diff without building a full `Value` for the new value first. `T` is written with the same
-		// `serde_json` writer a snapshot uses, and the diff reads those bytes entry by entry, so
-		// nothing past this line is compiled per `T`.
+		// `T` is visited exactly once, into the reused scratch buffer, whichever frame it becomes: a
+		// caller with an expensive or effectful `Serialize` pays for one walk, and the snapshot
+		// payload is copied from these same bytes. `T` is written with the same `serde_json` writer
+		// on every path, so nothing past this line is compiled per `T`.
 		// A delta nests no deeper than the value it patches, so checking the value covers the delta.
 		crate::strict::to_writer(self.scratch.get_mut().next_buffer(), value, 0)?;
+
+		let last = match self.last.as_ref() {
+			// A lost frame, or a group the caller cut, leaves the consumer's state unknown. Re-seed with
+			// a full snapshot even when the value is unchanged, since the frame that carried it may
+			// never have landed.
+			_ if self.resync => return self.snapshot_staged(None).map(Some),
+			// The first update has no baseline to diff against, so it seeds the stream with a snapshot.
+			None => return self.snapshot_staged(None).map(Some),
+			// With deltas disabled there is nothing to diff, so the only question is whether the value
+			// changed: compare the encodings rather than parsing a baseline to diff against.
+			Some(Baseline::Encoded { bytes, .. }) => {
+				if self.scratch.get_mut().written() == bytes.as_ref() {
+					return Ok(None);
+				}
+				return self.snapshot_staged(None).map(Some);
+			}
+			Some(Baseline::Parsed(last)) => last,
+		};
+
+		// Diff without building a full `Value` for the new value first: the diff reads the bytes just
+		// written entry by entry.
 		let crate::diff::PatchBytes { patch, forced_snapshot } =
 			crate::diff::serialized(last, &self.scratch).map_err(crate::Error::Json)?;
 
@@ -433,21 +441,20 @@ impl<T: Serialize> Encoder<T> {
 			return Ok(None);
 		}
 
-		// A forced snapshot (a genuine null, or a non-object root) or a full group starts a
-		// new group; otherwise the change rides as a delta in the open one.
-		if forced_snapshot || !self.delta_allowed() {
-			return self.encode_snapshot(value).map(Some);
+		// A genuine null, or a non-object root, cannot ride as a merge patch at all, so the baseline
+		// is read back from the snapshot.
+		if forced_snapshot {
+			return self.snapshot_staged(None).map(Some);
 		}
 
-		// A delta is only readable while the group still holds the snapshot it applies to.
-		// Admitting a patch that pushes the group past that budget would abort it
-		// (`GroupTooLarge`), leaving a late subscriber with no value. Roll a fresh snapshot
-		// instead, which is cheap next to losing the value.
+		// A full group starts a new one. A delta is also only readable while the group still holds
+		// the snapshot it applies to: admitting a patch that pushes the group past that budget would
+		// shed the snapshot from its live tail, leaving a late subscriber with no value. Either way the
+		// value rolls into a fresh snapshot, and the patch still brings the baseline up to it.
 		let payload = Bytes::from(patch);
 		let charge = payload.len() as u64;
-		if self.group_bytes + charge > self.max_group_bytes {
-			self.reset();
-			return self.encode_snapshot(value).map(Some);
+		if !self.delta_allowed() || self.group_bytes + charge > self.max_group_bytes {
+			return self.snapshot_staged(Some(payload)).map(Some);
 		}
 
 		self.group_bytes += charge;
@@ -459,21 +466,13 @@ impl<T: Serialize> Encoder<T> {
 			payload: payload.clone(),
 			keyframe: false,
 		};
-		Ok(Some((encoded, Edit::Delta(payload))))
+		Ok(Some((encoded, Edit::Patch(payload))))
 	}
 
 	/// Whether the current change may ride as a delta in the open group: deltas are on and the group
 	/// is under its frame cap. The byte cap is checked once the delta is encoded.
 	fn delta_allowed(&self) -> bool {
 		self.config.deltas && self.group_frames > 0 && self.group_frames < MAX_DELTA_FRAMES
-	}
-
-	/// Encode a full snapshot of `value`, opening a new group and staging it as the baseline.
-	fn encode_snapshot(&mut self, value: &T) -> Result<(Encoded, Edit)> {
-		// Serialize directly from `value` so the snapshot frame preserves the type's own field order,
-		// keeping the wire bytes identical to serializing `T` straight to a frame.
-		let snapshot = crate::strict::to_vec(value, 0)?;
-		self.snapshot_staged(Bytes::from(snapshot))
 	}
 }
 
@@ -981,6 +980,102 @@ mod test {
 		let emitted: Value = serde_json::from_slice(&payload).unwrap();
 		assert_eq!(emitted, json!({ "n": 0 }));
 		assert_eq!(encoder.value(), Some(&emitted), "the baseline must be what was emitted");
+	}
+
+	/// A value built afresh by each serialization, counting them.
+	struct Counted {
+		calls: std::cell::Cell<u32>,
+		value: fn(u32) -> Value,
+	}
+
+	impl serde::Serialize for Counted {
+		fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+			let n = self.calls.get();
+			self.calls.set(n + 1);
+			(self.value)(n).serialize(serializer)
+		}
+	}
+
+	/// Every transition into a snapshot reuses the one serialization the update already made, and
+	/// leaves the baseline at exactly the emitted value, so the deltas after it still apply.
+	#[test]
+	fn a_rolled_snapshot_serializes_its_value_once() {
+		struct Case {
+			name: &'static str,
+			config: Config,
+			value: fn(u32) -> Value,
+			/// Updates until the snapshot under test, the seeding snapshot included.
+			updates: u32,
+		}
+		let cases = [
+			Case {
+				name: "frame cap",
+				config: Config::default(),
+				value: |n| json!({ "n": n }),
+				updates: MAX_DELTA_FRAMES as u32 + 1,
+			},
+			Case {
+				name: "byte cap",
+				// Fits a snapshot but not a delta on top of it.
+				config: Config::default().with_max_group_bytes(12),
+				value: |n| json!({ "n": n }),
+				updates: 2,
+			},
+			Case {
+				name: "null",
+				config: Config::default(),
+				value: |n| json!({ "n": n, "gone": if n % 2 == 1 { Value::Null } else { json!(n) } }),
+				updates: 2,
+			},
+			Case {
+				name: "deltas off",
+				config: Config::default().with_deltas(false),
+				value: |n| json!({ "n": n }),
+				updates: 2,
+			},
+		];
+
+		for case in cases {
+			let name = case.name;
+			let value = Counted {
+				calls: std::cell::Cell::new(0),
+				value: case.value,
+			};
+			let mut encoder = Encoder::<Counted>::new(case.config);
+			for update in 1..=case.updates {
+				let frame = encoder.update(&value).unwrap().expect("a changed value");
+				assert_eq!(
+					frame.keyframe,
+					update == 1 || update == case.updates,
+					"{name}: update {update}"
+				);
+				let payload = frame.payload.clone();
+				frame.commit();
+				assert_eq!(value.calls.get(), update, "{name}: serialized once per update");
+				if update == case.updates {
+					let emitted: Value = serde_json::from_slice(&payload).unwrap();
+					assert_eq!(
+						emitted,
+						(case.value)(update - 1),
+						"{name}: the snapshot carries the whole value"
+					);
+				}
+				assert_eq!(
+					encoder.value(),
+					Some(&(case.value)(update - 1)),
+					"{name}: baseline after update {update}"
+				);
+			}
+
+			// The memo and baseline the rollover left behind diff the next value correctly.
+			let frame = encoder.update(&value).unwrap().expect("a changed value");
+			frame.commit();
+			assert_eq!(
+				encoder.value(),
+				Some(&(case.value)(case.updates)),
+				"{name}: baseline after the rollover"
+			);
+		}
 	}
 
 	/// A root entry the memo has not seen yet is diffed from the bytes the memo recorded, not

@@ -28,13 +28,26 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # explicitly. Workspace consumers opt out at the root manifest
 # (`default-features = false`) and pick per crate, so the relay and the language
 # bindings never build device or rendering stacks.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
+default = ["mediacodec", "nvidia", "v4l2", "vaapi", "vulkan-video"]
 # Native camera and screen capture. Costs the build nothing on any platform:
-# Linux goes through kodecs-v4l (bindings checked in), macOS and Windows use OS
-# frameworks (Windows display/window capture requires Windows 10 2004+ WGC).
-# Still off by default until every distribution ships it, which is
+# Linux goes through kodecs-v4l (bindings checked in), macOS, iOS, and Windows
+# use OS frameworks (Windows display/window capture requires Windows 10 2004+
+# WGC). Still off by default until every distribution ships it, which is
 # a packaging decision rather than a build cost. moq-cli's `capture` turns it on.
-capture = ["dep:kodecs-v4l", "dep:x11rb", "dep:zune-jpeg"]
+# macOS captures with or without it; on iOS it is what brings in AVFoundation
+# and ReplayKit, so an app that only plays carries no camera or screen code.
+capture = [
+    "dep:kodecs-v4l",
+    "dep:x11rb",
+    "dep:zune-jpeg",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-av-foundation",
+    "dep:objc2-foundation",
+    "dep:objc2-replay-kit",
+    "dep:objc2-ui-kit",
+]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
 # behind a feature because these NDK entry points require API 26, so a consumer
 # building for an older floor can leave it out.
@@ -47,6 +60,9 @@ mediacodec = ["dep:ndk"]
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
 nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
+# Vulkan Video encoding of external images on Linux. The driver is loaded at
+# runtime and the compute shader compiles with pure Rust.
+vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
 # release builds and CI's test jobs enable it; hardware-only builds leave it off.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
@@ -108,7 +124,7 @@ pipewire = ["capture", "dep:pipewire", "dep:ashpd"]
 anyhow = { workspace = true }
 # Casting the color-conversion uniform to the bytes wgpu wants, without an
 # unsafe reinterpret of our own. Already in the graph via wgpu.
-bytemuck = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
 bytes = { workspace = true }
 # CPU I420 resize (SIMD per-plane convolution), the software fallback for
 # Frame::resize; CUDA and macOS pixel-buffer frames resize on the GPU instead.
@@ -169,6 +185,27 @@ objc2-video-toolbox = "0.3.2"
 # hardware buffer behind a decoded frame.
 ndk = { version = "0.9", optional = true, default-features = false, features = ["media", "api-level-26"] }
 
+# AVFoundation camera and ReplayKit screen capture on iOS, behind `capture`.
+[target.'cfg(target_os="ios")'.dependencies]
+block2 = { workspace = true, optional = true }
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-av-foundation = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+# RPScreenRecorder, capturing this app's own screen in process. Its capture
+# call and sample types sit in the `RPBroadcastExtension` feature.
+objc2-replay-kit = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "RPBroadcastExtension",
+    "RPError",
+    "RPScreenRecorder",
+] }
+# The app's background notification, where ReplayKit's in-app capture pauses.
+objc2-ui-kit = { version = "0.3.2", optional = true, default-features = false, features = ["std", "UIApplication", "UIResponder"] }
+
 [target.'cfg(target_os="linux")'.dependencies]
 ash = { workspace = true, optional = true }
 # xdg-desktop-portal ScreenCast and Camera negotiation for the `pipewire` feature
@@ -226,6 +263,7 @@ libc = { workspace = true }
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
+naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # PipeWire video stream for a portal's node or a camera node, behind the
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.
@@ -240,23 +278,9 @@ zune-jpeg = { version = "0.5", optional = true }
 [target.'cfg(target_os="macos")'.dependencies]
 block2 = { workspace = true }
 dispatch2 = { workspace = true }
-# `proc_pidpath`, naming an app without a bundle identifier by its executable.
-libc = { workspace = true }
 objc2 = { workspace = true }
-# App icons (NSWorkspace) and app launch and quit notifications.
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "NSGraphicsContext",
-    "NSImage",
-    "NSImageRep",
-    "NSRunningApplication",
-    "NSWorkspace",
-    "objc2-core-graphics",
-] }
-# AXObserver, for following windows with the Accessibility permission.
-objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "HIServices", "libc"] }
 objc2-av-foundation = { workspace = true }
-objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay", "CGWindow"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay"] }
 objc2-foundation = { workspace = true }
 objc2-screen-capture-kit = { workspace = true }
 
@@ -267,22 +291,17 @@ objc2-screen-capture-kit = { workspace = true }
 # NV12 deinterleaved to I420 for openh264. Links only system import libs, no
 # vendor SDK. The Direct3D11 / Dxgi features cover the shared D3D11 device and
 # the `IMFDXGIBuffer` surfaces wrapping each captured texture; Direct3D12 and
-# Security cover the `render` export's textures shared from wgpu's device. The
-# Devices, Storage, Shell, and Accessibility features list displays, windows,
-# apps, and icons, and follow them and cameras as they change.
+# Security cover the `render` export's textures shared from wgpu's device, so this
+# stays on the `windows` version wgpu-hal uses: the export passes its COM types
+# across that boundary.
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Metadata",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
     "Security_Authorization_AppCapabilityAccess",
-    "Win32_Devices_DeviceAndDriverInstallation",
-    "Win32_Devices_Display",
-    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Graphics_Direct3D",
@@ -293,20 +312,13 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
-    "Win32_Storage_EnhancedStorage",
-    "Win32_Storage_FileSystem",
-    "Win32_Storage_Packaging_Appx",
-    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
-    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -316,7 +328,6 @@ cfg_aliases = "0.2.2"
 [dev-dependencies]
 # Native Vulkan producer for the opt-in Vulkan/CUDA interop hardware exercise.
 ash = { workspace = true }
-criterion = { package = "bench-harness", path = "../bench-harness" }
 # `poll!`, to cancel an `encode::Sink` request exactly where a `select!` would.
 futures = { workspace = true }
 # `Manual::install`, a clock the capture-loop tests move while the encoder thread works.
@@ -326,6 +337,7 @@ kio = { path = "../kio", features = ["manual"] }
 libc = { workspace = true }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { workspace = true }
+swole = { workspace = true }
 # Runs the portal handshake test in a child with the Flatpak's environment.
 test-env = { path = "../test-env" }
 # `start_paused`, so the capture driver tests run on mocked time.
@@ -333,8 +345,12 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
+# A static library the SwiftUI shell beside it calls, since iOS capture needs
+# an app; empty off iOS. `examples/ios-capture/run.sh` builds and launches it.
 [[example]]
-name = "capture-watch"
+name = "ios-capture"
+path = "examples/ios-capture/main.rs"
+crate-type = ["staticlib"]
 required-features = ["capture"]
 
 [[bench]]

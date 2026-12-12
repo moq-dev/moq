@@ -1,13 +1,16 @@
-# Proves the Verus proofs in moq-net's sources (see `src/model/time.rs`). It builds moq-net's
-# sources with the `vstd` dependency and the `cargo verus` opt-in that moq-net's own manifest
-# leaves out, so plain and downstream builds of moq-net never resolve `vstd`. Its own
-# workspace, so cargo runs over moq-net's never build `vstd` either. Mirrors `rs/kio/verify/`.
-[workspace]
 
 [package]
 name = "moq-net-verify"
 edition = "2024"
 publish = false
+
+[package.metadata.verus]
+verify = true
+# Proves the Verus proofs in moq-net's sources (see `src/model/time.rs`). It builds moq-net's
+# sources with the `vstd` dependency and the `cargo verus` opt-in that moq-net's own manifest
+# leaves out, so plain and downstream builds of moq-net never resolve `vstd`. Its own
+# workspace, so cargo runs over moq-net's never build `vstd` either. Mirrors `rs/kio/verify/`.
+[workspace]
 
 [lib]
 name = "moq_net"
@@ -20,6 +23,7 @@ bytes = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
 kio = { path = "../../kio", features = ["macros"] }
+kixel-net = { path = "../../kixel-net", default-features = false }
 num_enum = "0.7"
 rand = "0.10.1"
 rangemap = "1.8"
@@ -31,14 +35,13 @@ url = "2"
 # Verus's specs and ghost types. Pinned to the release in nix/verus.nix.
 vstd = "=0.0.0-2026-11-22-0344"
 
-# moq-net's features, which this package leaves off, and the cfgs `cargo verus` sets.
+# moq-net's features, which this package leaves off, the cfgs `cargo verus` sets, and
+# `kani`, which only `cargo kani` sets but moq-net's sources name.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(feature, values("_relay", "async", "fuzz", "test-support"))',
+    "cfg(kani)",
     "cfg(verus_only)",
     "cfg(verus_keep_ghost)",
     "cfg(verus_keep_ghost_body)",
 ] }
-
-[package.metadata.verus]
-verify = true

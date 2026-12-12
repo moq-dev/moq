@@ -1020,7 +1020,7 @@ async fn a_name_announced_back_over_moq_transport_waits_without_retrying() {
 	let transport: moq_net::Version = "moq-transport-18".parse().unwrap();
 	let [p, r, m, n, o] = [1, 2, 3, 4, 5].map(produce_origin);
 	let live = p.route("live", origin::RouteOptions::hidden()).unwrap();
-	live.broadcast().create_track("video", timed()).unwrap();
+	let _ = live.broadcast().create_track("video", timed()).unwrap();
 	live.announce().unwrap();
 	let mut options = links.options("p-r", &p, &r);
 	options.client_subscribe = Some(r.clone().with_priority(origin::Priority::new(-1)));
@@ -1110,4 +1110,123 @@ async fn a_track_released_while_announced_ends_every_reader() {
 	assert!(ended(&mut at_p).is_some(), "the publisher's own reader ends");
 	assert!(ended(&mut at_r).is_some(), "the next relay's reader ends too");
 	drop(broadcast);
+}
+
+/// `C` reads `live` through the relay `R`, which reaches the publisher `P` over one link. The
+/// link closes and a new one opens after `gap`, for each gap up to past the claim's debounce
+/// and each latency on the link. While `R` shows the claim unavailable, the new link's route
+/// can land just after its debounce ran out: `R`'s front ends, resetting `C`'s subscription
+/// `Unroutable`, and `R` serves the claim again at once. `C` sees the two as one update,
+/// which can arrive on its announce stream before the reset on the subscription's.
+///
+/// Proves the reset after the table moved is the news `C`'s front waits for: no reader on a
+/// relay that never showed the path gone stalls, so each gets every frame once, in order.
+#[kio::test]
+async fn a_route_back_within_its_debounce_strands_no_reader() {
+	let mut online = 0;
+	for latency in [5, 20, 40, 80] {
+		for gap in (300..1000).step_by(50) {
+			online += usize::from(restored_case(Duration::from_millis(latency), Duration::from_millis(gap)).await);
+		}
+	}
+	// Most cases keep `C` online: those are the ones that check anything.
+	assert!(online >= 28, "only {online} cases stayed online");
+}
+
+/// Whether `C` never showed the path gone, in which case its reader read every frame.
+async fn restored_case(latency: Duration, gap: Duration) -> bool {
+	let [p, r, c] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
+	let p_r = peer_with_latency(lite07(), &p, &r, latency).await;
+	let mut options = MockConnectOptions::new(lite07());
+	options.server_publish = Some(r.consume());
+	options.client_subscribe = Some(c.clone());
+	options.latency = Duration::from_millis(20);
+	let _r_c = connect_mock(options).await;
+	let start = kio::clock::now();
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	let mut feed = Feed::new(track, start, MESH_STEP);
+	broadcast.announce().unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let mut at_c = Watch::new(&c, "live", start);
+	let mut rx = reader(&c, "live", start).await;
+	feed.run(5).await;
+	cut(&p_r);
+	kio::clock::sleep(gap).await;
+	let _p_r = peer_with_latency(lite07(), &p, &r, latency).await;
+	feed.run(30).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let gone = (at_c.seen().iter()).any(|seen| matches!(seen.kind, Kind::End | Kind::Offline));
+	let live = Liveness::of(&mut rx, &feed);
+	if !gone {
+		assert!(live.seamless(), "latency {latency:?}, gap {gap:?}: {live:?}");
+	}
+	drop(broadcast);
+	!gone
+}
+
+/// Same as [`a_route_back_within_its_debounce_strands_no_reader`], but the publisher sits
+/// behind a lite-06 hop so the lite-07 bridge `B` mints the identity (`Identity::is_minted()`).
+/// Cutting and reopening `B <-> R` around the debounce must still keep `C` reading whenever
+/// `R` never shows the path gone: a minted lite-07 claim strands and asks again like a carried
+/// one, rather than aborting permanently and stranding `Following`.
+#[kio::test]
+async fn a_bridged_minted_route_back_within_its_debounce_strands_no_reader() {
+	let mut online = 0;
+	for latency in [5, 20, 40, 80] {
+		for gap in (300..1000).step_by(50) {
+			online +=
+				usize::from(restored_bridged_case(Duration::from_millis(latency), Duration::from_millis(gap)).await);
+		}
+	}
+	assert!(online >= 28, "only {online} cases stayed online");
+}
+
+/// Whether `C` stayed online on the minted identity bridged from lite-06 `L` through `B -> R`,
+/// in which case its reader received frames after the flap without ending.
+async fn restored_bridged_case(latency: Duration, gap: Duration) -> bool {
+	let lite06: moq_net::Version = "moq-lite-06".parse().unwrap();
+	let [l, b, r, c] = [1, 2, 3, 4].map(crate::mesh_withdraw::produce_origin);
+	let _l_b = peer_with_latency(lite06, &l, &b, Duration::from_millis(5)).await;
+	let b_r = peer_with_latency(lite07(), &b, &r, latency).await;
+	let mut options = MockConnectOptions::new(lite07());
+	options.server_publish = Some(r.consume());
+	options.client_subscribe = Some(c.clone());
+	options.latency = Duration::from_millis(20);
+	let _r_c = connect_mock(options).await;
+	let start = kio::clock::now();
+	let broadcast = l.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	let mut feed = Feed::new(track, start, MESH_STEP);
+	broadcast.announce().unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let resolved = c.consume().request("live", None).await.unwrap();
+	assert!(
+		resolved
+			.info()
+			.identity
+			.as_ref()
+			.is_some_and(moq_net::Identity::is_minted),
+		"bridged lite-06 broadcast must reach C as a minted identity"
+	);
+	drop(resolved);
+
+	let mut at_c = Watch::new(&c, "live", start);
+	let mut rx = reader(&c, "live", start).await;
+	feed.run(5).await;
+	cut(&b_r);
+	kio::clock::sleep(gap).await;
+	let _b_r = peer_with_latency(lite07(), &b, &r, latency).await;
+	feed.run(30).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let gone = (at_c.seen().iter()).any(|seen| matches!(seen.kind, Kind::End | Kind::Offline));
+	let live = Liveness::of(&mut rx, &feed);
+	if !gone {
+		assert!(live.seamless(), "latency {latency:?}, gap {gap:?}: {live:?}");
+	}
+	drop(broadcast);
+	!gone
 }

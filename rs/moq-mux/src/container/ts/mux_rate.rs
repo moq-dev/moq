@@ -6,7 +6,9 @@
 //! the input's packet count at it, and decides when that rate is worth recording: a full window
 //! whose samples agree on one value publishes it, and a window that no longer
 //! agrees clears it, so a VBR source (whose samples never agree) records nothing
-//! and a rate change lands once rather than as churn.
+//! and a rate change lands once rather than as churn. A clock break restarts the window but
+//! keeps the rate: a constant-rate multiplex keeps its rate across one, and the next window
+//! confirms, replaces, or clears it.
 
 /// The PCR clock, in Hz.
 const PCR_HZ: u64 = 27_000_000;
@@ -95,6 +97,7 @@ impl Meter {
 	}
 
 	/// Whether a PCR has started measurement on this import's clock.
+	#[cfg(test)]
 	pub fn started(&self) -> bool {
 		self.last.is_some()
 	}
@@ -112,7 +115,9 @@ impl Meter {
 		let ticks = (pcr + PCR_WRAP - last) % PCR_WRAP;
 		if ticks == 0 || ticks > MAX_INTERVAL {
 			// A stalled or backwards clock with no discontinuity flag is a break all the same.
-			return self.discontinuity();
+			self.discontinuity();
+			self.last = Some(pcr);
+			return false;
 		}
 		self.sample.add(Interval { packets, ticks });
 		if self.sample.ticks < SAMPLE && self.sample.ticks + self.window.iter().map(|s| s.ticks).sum::<u64>() < WINDOW {
@@ -126,13 +131,13 @@ impl Meter {
 	}
 
 	/// The clock PID declared a system time-base discontinuity, or the clock PID
-	/// itself changed. The window is worthless and so is a rate measured before it.
-	/// Returns whether [`published`](Self::published) changed.
-	pub fn discontinuity(&mut self) -> bool {
+	/// itself changed. No interval spans it, so the window starts over, but the published rate
+	/// stands until a window after it judges it: the multiplex's packets keep their pace across a
+	/// break of the clock stamping them.
+	pub fn discontinuity(&mut self) {
 		self.last = None;
 		self.sample = Interval::default();
 		self.window.clear();
-		self.published.take().is_some()
 	}
 
 	/// Judge the full window and discard it.
@@ -307,23 +312,27 @@ mod test {
 	}
 
 	#[test]
-	fn discontinuity_clears_immediately() {
+	fn a_clock_break_keeps_the_rate_until_a_window_judges_it() {
 		let mut meter = Meter::default();
 		assert_eq!(
 			feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW)),
 			vec![Some(2_499_999)]
 		);
-		assert!(meter.discontinuity(), "a published rate is cleared");
-		assert_eq!(meter.published(), None);
-		assert!(!meter.discontinuity(), "nothing left to clear");
+		meter.discontinuity();
+		assert_eq!(meter.published(), Some(2_499_999), "a declared break keeps the rate");
+		// The same multiplex after the break confirms it without republishing.
+		assert!(feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW * 2)).is_empty());
 
-		// A backwards clock without the flag is a discontinuity too.
-		assert_eq!(
-			feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW)),
-			vec![Some(2_499_999)]
-		);
-		assert!(meter.pcr(1, meter.mark + 1), "the clock jumped backwards");
-		assert_eq!(meter.published(), None);
+		// A backwards clock without the flag is a break too, and keeps the rate the same way.
+		assert!(!meter.pcr(1, meter.mark + 1), "the clock jumped backwards");
+		assert_eq!(meter.published(), Some(2_499_999));
+		// Its interval to the next PCR is measured: the window restarts from the break.
+		assert!(feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW)).is_empty());
+
+		// A window after the break that no longer agrees clears it, as any window would.
+		meter.discontinuity();
+		let vbr = (0..PER_WINDOW as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 30 }, 714_701));
+		assert_eq!(feed(&mut meter, vbr), vec![None]);
 	}
 
 	#[test]

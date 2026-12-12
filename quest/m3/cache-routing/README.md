@@ -42,8 +42,9 @@ a node that says it carries a broadcast). What stands and what goes:
   to `kixel-00-wip` (opt-in multicast-demand adverts ordered on Kixel's Route
   Stream + rank/offer on the MoQ service's `SUBSCRIBE`/answer) since
   `moq-lite-08-wip` strips relay routing. The port is
-  measured and not yet built, pending the maintainer (the coordinating
-  session, under the maintainer's delegation, 2026-11-19).
+  measured and not yet built; the maintainer approved building it for its
+  cost saving on 2026-12-08 (`/quest-run`), once the deployment prices
+  links by latency ([select](/quest/m3/cache-routing/select.md)).
 - The non-goal of "one copy across a multi-hop sparse overlay rather than
   among direct neighbors" is dropped: a mesh is the product this serves.
 
@@ -83,4 +84,4 @@ This README's own work, once its child lands:
 
 ## Related
 
-- [Cluster routing](/quest/m3/cluster-routing/README.md) - the node routes this ranks on
+- [Routing guide](/quest/m3/routing-guide.md) - standing route-layer decisions, including the node routes this ranks on

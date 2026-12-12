@@ -4,7 +4,7 @@
 
 Every language uses its formatter's default style instead of repository-specific
 formatting overrides, and editors, `just check`, and `just fix` agree. YAML and
-Markdown are formatted too, and remark is retired. Evaluate whether `bun fmt`
+Markdown are formatted too. Evaluate whether `bun fmt`
 and `bun lint` replace Biome before the coordinated reformat; adopt defaults
 even if the evaluation keeps Biome.
 
@@ -32,11 +32,10 @@ improves; formatting speed alone does not justify splitting the tools. If
 Biome wins, use its defaults and the existing native formatters' defaults.
 
 This absorbs the former YAML and Markdown formatting quests. The formatter
-chosen by the evaluation formats both in `just check` and `just fix`. Retire
-remark entirely, including its config, script, and packages, carrying its
-exclusions into the chosen formatter. Preserve frontmatter support. Enable
-applicable Markdown lint rules and list the remark checks that are dropped;
-the 2026-10-29 decision accepted retiring remark without full lint parity.
+chosen by the evaluation formats both in `just check` and `just fix`. rumdl
+(`.rumdl.toml`) already replaced remark as the Markdown linter; keep its lint
+rules beside the chosen formatter, align its style rules with that formatter's
+output, and carry its exclusions over. Preserve frontmatter support.
 If Biome remains, use 2.6.4 or later for its Markdown list and table fixes.
 
 Land the configuration, tool integration, and mechanical reformat together in

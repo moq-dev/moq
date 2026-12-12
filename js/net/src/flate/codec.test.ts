@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { constants, createDeflateRaw, inflateRawSync } from "node:zlib";
-import { deflateRaw, Inflate } from "pako";
+import { Deflate, type DeflateOptions, deflateRaw, Inflate, Z_SYNC_FLUSH } from "pako";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
 
@@ -125,5 +125,36 @@ test("the decoder inflates zlib's slices, sharing one window", async () => {
 		const decoder = new Decoder();
 		const slices = await zlibSlices(frames);
 		for (const [i, frame] of frames.entries()) expect(decoder.frame(slices[i], frame.length)).toEqual(frame);
+	}
+});
+
+test("any zlib setting stays within the bound, and its slices decode", () => {
+	// memLevel 1 falls back to 127-byte stored blocks, past the default-settings deflateBound.
+	const settings: DeflateOptions[] = [
+		{ level: 1, memLevel: 1, windowBits: 9 },
+		{ level: 9, memLevel: 1, windowBits: 15 },
+		{ level: 1, memLevel: 2, windowBits: 9 },
+		{ level: 0, memLevel: 1, windowBits: 9 },
+	];
+	for (const options of settings) {
+		const deflate = new Deflate({ ...options, raw: true });
+		let chunks: Uint8Array[] = [];
+		deflate.onData = (chunk) => chunks.push(chunk as Uint8Array);
+		const decoder = new Decoder();
+		for (const size of [1, 127, 128, 4096, 16385, 100_003]) {
+			for (const payload of [crypto.getRandomValues(new Uint8Array(size)), new Uint8Array(size).fill(7)]) {
+				chunks = [];
+				deflate.push(payload, Z_SYNC_FLUSH);
+				const flushed = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+				let offset = 0;
+				for (const chunk of chunks) {
+					flushed.set(chunk, offset);
+					offset += chunk.length;
+				}
+				const slice = flushed.subarray(0, flushed.length - 4);
+				expect(slice.length).toBeLessThanOrEqual(Encoder.bound(size));
+				expect(decoder.frame(slice, size)).toEqual(payload);
+			}
+		}
 	}
 });

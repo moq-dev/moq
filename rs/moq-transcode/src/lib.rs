@@ -90,11 +90,16 @@ impl Transcoder {
 	///
 	/// Synchronous, and everything a consumer can race is in place by the time
 	/// it returns, so announce `output` after this rather than before.
+	///
+	/// Fails on quantizer bounds no encoder opens with (see [`Encoder::qp`]), before
+	/// registering anything on `output`.
 	pub fn new(
 		source: moq_net::broadcast::Consumer,
 		mut output: moq_net::broadcast::Producer,
 		config: Config,
 	) -> Result<Self, Error> {
+		config.encoder.qp.validate()?;
+
 		// The catalog starts empty and fills in during `run`, exactly like a
 		// media importer that hasn't seen parameter sets yet.
 		let derived = catalog::Derived::new(&mut output, config.source.clone())?;
@@ -321,6 +326,23 @@ mod tests {
 		);
 		drop(output);
 		assert!(consumer.is_closed());
+	}
+
+	/// Quantizer bounds no encoder opens with fail the constructor, rather than every
+	/// rung's encoder once a source arrives.
+	#[test]
+	fn a_qp_floor_above_its_ceiling_is_refused() {
+		let source = moq_net::broadcast::Info::new().produce();
+		let output = moq_net::broadcast::Info::new().produce();
+		let mut config = Config::default();
+		config.encoder.qp = moq_video::encode::Qp::default().with_min(30).with_max(20);
+		let err = Transcoder::new(source.consume(), output, config)
+			.err()
+			.expect("refused");
+		assert!(
+			matches!(err, Error::Video(moq_video::Error::UnsupportedConfig(_))),
+			"{err:?}"
+		);
 	}
 
 	/// A live source broadcast, whose producers keep its tracks open.

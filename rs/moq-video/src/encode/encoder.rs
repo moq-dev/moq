@@ -50,6 +50,25 @@ impl Codec {
 	}
 }
 
+impl std::fmt::Display for Codec {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.as_str())
+	}
+}
+
+/// Parses the lowercase name [`Codec::as_str`] writes.
+impl std::str::FromStr for Codec {
+	type Err = Error;
+
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		match s {
+			"h264" => Ok(Self::H264),
+			"h265" => Ok(Self::H265),
+			other => Err(Error::UnsupportedConfig(format!("unknown video codec: {other}"))),
+		}
+	}
+}
+
 /// Which encoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -64,7 +83,7 @@ pub enum Backend {
 	/// Software only (OpenH264 for H.264 when its feature is enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvenc"`, `"vaapi"`, `"v4l2"`, or `"openh264"`.
+	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, or `"openh264"`.
 	Named(String),
 }
 
@@ -156,7 +175,7 @@ pub struct Applied {
 
 impl Applied {
 	// A confirmed preset disables frame reordering even when the bitstream omits its bound.
-	fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
+	pub(crate) fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
 		self.preset.map(|_| 0).or(parsed)
 	}
 
@@ -301,8 +320,10 @@ impl Qp {
 		self
 	}
 
-	/// Refuses a bound past [`Self::LIMIT`] or a floor above the ceiling.
-	fn validate(&self) -> Result<(), Error> {
+	/// Refuses a bound past 51, the coarsest quantizer H.264 and H.265 define, or a
+	/// floor above the ceiling: bounds no backend opens with. [`Encoder::new`] checks
+	/// them itself, so call this only to refuse them before an encoder opens.
+	pub fn validate(&self) -> Result<(), Error> {
 		if let Some(bound) = [self.min, self.max]
 			.into_iter()
 			.flatten()
@@ -404,9 +425,7 @@ pub struct Config {
 	/// [`Sink`](super::Sink) is its own thread: a caller fanning one decoded
 	/// picture out to several encoders (a transcode ladder) hands each the
 	/// native frame and keeps the per-encoder pixel work off its own threads.
-	/// On Apple platforms a `Sink` encodes inline, so the scale runs on the
-	/// caller there. External Vulkan inputs the backend scales on the GPU are
-	/// left to it.
+	/// External Vulkan inputs the backend scales on the GPU are left to it.
 	///
 	/// A scaled frame keeps its source's space, and an unlabelled one is labelled
 	/// with what [`Color::infer`] guesses for its original size. Set
@@ -489,28 +508,40 @@ impl Config {
 	/// arrives. Publishing the probed rendition breaks that cycle without publishing a claim that
 	/// has to be corrected later, since it already says what the first keyframe will say.
 	///
-	/// Costs an encoder open and a single frame, so call it once per track. Call it *before*
-	/// opening the encoder you will actually use, so the two never hold a codec session at once.
+	/// Opens an encoder and reads its parameter sets, encoding a test frame when
+	/// necessary. Call it before opening the encoder you will actually use, so
+	/// the two never hold a codec session at once.
 	///
 	/// # Errors
 	///
 	/// Fails when this machine cannot encode the config at all, which makes it a fail-fast check:
 	/// better here than on the first frame of a track that is already advertised.
 	pub async fn probe(&self) -> Result<hang::catalog::VideoConfig, Error> {
+		let mut sink = super::Sink::open(self).await?;
+		#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+		if let Some(headers) = sink.parameter_sets() {
+			return self.probed_rendition(&sink, headers);
+		}
 		// Mid-gray, since the picture only has to make the encoder emit its parameter sets.
 		let size = self.size();
 		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?;
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0)?, crate::Surface::I420(i420));
-		Ok(self.probe_frame(frame).await?.0)
+		self.probe_sink(&mut sink, frame).await
 	}
 
 	/// [`probe`](Self::probe), encoding `frame` rather than a CPU picture and handing back the
 	/// throwaway encoder, so the probe also proves the encoder reads that kind of surface.
+	#[cfg(feature = "render")]
 	pub(crate) async fn probe_frame(&self, frame: Frame) -> Result<(hang::catalog::VideoConfig, super::Sink), Error> {
 		// A `Sink` rather than an `Encoder`: this runs on whatever executor thread the caller is on,
 		// and the Windows backend's COM apartment has to be opened and closed on one thread.
 		let mut sink = super::Sink::open(self).await?;
 
+		let rendition = self.probe_sink(&mut sink, frame).await?;
+		Ok((rendition, sink))
+	}
+
+	async fn probe_sink(&self, sink: &mut super::Sink, frame: Frame) -> Result<hang::catalog::VideoConfig, Error> {
 		// No cut: the first picture out of a fresh encoder is a keyframe on every backend, which
 		// is what carries the parameter sets, and a backend that cannot cut still probes.
 		sink.encode(frame).await?;
@@ -526,9 +557,13 @@ impl Config {
 			}
 		}
 
+		self.probed_rendition(sink, &annexb)
+	}
+
+	fn probed_rendition(&self, sink: &super::Sink, annexb: &[u8]) -> Result<hang::catalog::VideoConfig, Error> {
 		let parsed = match self.codec {
-			Codec::H264 => moq_mux::codec::h264::config(&annexb),
-			Codec::H265 => moq_mux::codec::h265::config(&annexb),
+			Codec::H264 => moq_mux::codec::h264::config(annexb),
+			Codec::H265 => moq_mux::codec::h265::config(annexb),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::codec(anyhow::anyhow!(
@@ -543,7 +578,7 @@ impl Config {
 		rendition.framerate.get_or_insert(self.framerate.as_f64());
 		rendition.reorder = sink.applied().reorder(rendition.reorder);
 		rendition.delay = sink.applied().delay();
-		Ok((rendition, sink))
+		Ok(rendition)
 	}
 
 	/// Resolved input color space: explicit override, or the size-based guess
@@ -665,6 +700,11 @@ impl Encoder {
 			cut: self.backend.can_cut(),
 			..self.backend.applied()
 		}
+	}
+
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	pub(crate) fn parameter_sets(&self) -> Option<bytes::Bytes> {
+		self.backend.parameter_sets()
 	}
 
 	/// The resolution this encoder emits; external Vulkan inputs may be larger.
@@ -953,6 +993,14 @@ mod tests {
 	use super::*;
 
 	use crate::{I420, Surface};
+
+	#[test]
+	fn codec_names_round_trip() {
+		for codec in [Codec::H264, Codec::H265] {
+			assert_eq!(codec.to_string().parse::<Codec>().unwrap(), codec);
+		}
+		assert!(matches!("vp9".parse::<Codec>(), Err(Error::UnsupportedConfig(_))));
+	}
 
 	#[test]
 	fn reorder_is_declared_only_for_confirmed_controls() {
@@ -2517,7 +2565,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod external_tests {
 	use super::*;
-	use crate::frame::vulkan::{Device, Format, Handles, Image, Memory, Slot, Timeline};
+	use crate::frame::vulkan::{Device, Format, Handles, Image, Memory};
 	use std::os::unix::net::UnixStream;
 
 	fn device() -> Device {
@@ -2552,7 +2600,8 @@ mod external_tests {
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
 		let (memory, timeline) = UnixStream::pair().unwrap();
-		let slot = Slot::new(
+		// No Vulkan import is attempted: the encoder rejects the device first.
+		let (image, _) = crate::frame::vulkan::mock_frame(
 			Handles {
 				memory: memory.into(),
 				timeline: timeline.into(),
@@ -2564,10 +2613,7 @@ mod external_tests {
 				allocation_size: 4096,
 				format: Format::Rgba8,
 			},
-			(),
-		)
-		.unwrap();
-		let (image, _) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
+		);
 		let frame = Frame::new(
 			moq_net::Timestamp::from_micros(0).unwrap(),
 			crate::Surface::Vulkan(image),

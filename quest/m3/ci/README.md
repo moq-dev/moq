@@ -28,8 +28,8 @@ sample of job timings:
 Public repositories are not billed, but the org is capped at 60 concurrent
 hosted jobs and 5 macOS jobs (Team plan), and that macOS cap is the queue.
 In the sample, macOS spend came from Platform on PRs (about a third),
-OBS (a quarter), Nightly's release tarballs, Swift, and the Release Dart FFI
-dry run on PRs (five macOS builds per run). On Linux the PR Check and Test
+OBS (a quarter), Nightly's release tarballs, and Swift (a since-deleted Release
+Dart FFI dry run also took five macOS builds per run). On Linux the PR Check and Test
 jobs and the `cache.yml` warm dominate. A branch's PR Check runs a median 2
 and a p90 5 times before it merges.
 
@@ -58,7 +58,7 @@ Decisions (maintainer, 2026-10-13):
   [#6040](https://github.com/moq-dev/moq/pull/6040) the queue runs on a
   self-hosted runner with mbx's local store, so the cache writers are
   the hosted scheduled jobs on `main`: Nightly and the workflows it calls,
-  CodSpeed, Interop and TS.
+  Instructions, Interop and TS.
 - Self-hosted CI is dropped: hosted runners plus the R2 caches replace the
   spare-desktop runner, its cache server, and the cache release it waited on.
   Reopened 2026-10-19, conditionally, to compare runners once the pipeline
@@ -183,7 +183,7 @@ crane's 3,681) and costs 11-27% more on the rest.
 
 Decided 2026-11-13 (maintainer), from the spike in
 [moq-dev/moq#8662](https://github.com/moq-dev/moq/pull/8662): ✅ Nix builds
-moq's Rust packages per crate, with crate2nix's generated `nix/Cargo.nix` on
+moq's Rust packages per crate, with crate2nix's generated `nix/Cargo.nix` (since moved to `rs/Cargo.nix`) on
 nixpkgs' `buildRustCrate`, replacing crane. A change rebuilds only the crates
 whose source, features, or dependencies moved, where crane rebuilt every
 workspace crate on any edit and every dependency on any lock change. Crates
@@ -197,7 +197,7 @@ that caching. Measured 2026-11-14 by the
 [feature review](https://github.com/moq-dev/moq/pull/8764): the Cache job's Runtime
 step took a median 13.1 min over 32 crane builds and 11.9 min over 21 crate2nix
 builds, a 9% hosted wall-time saving that carries the item; per-PR cost is small (`just rs cargo-nix --check`
-takes about 3 s, and `nix/Cargo.nix` changed in 2 of the next 57 commits).
+takes about 3 s, and the plan, then `nix/Cargo.nix`, changed in 2 of the next 57 commits).
 
 Decided 2026-10-25 (maintainer), from a profile of moq-net: monomorphized
 generics dominate its build (53% of the library's CPU), and its test target
