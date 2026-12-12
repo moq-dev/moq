@@ -35,5 +35,5 @@ on every CPU the target does:
 `tls::Connect` builds a rustls `ClientConfig` (custom or platform roots, fingerprint pinning, and an
 mTLS identity that reloads when its files change), so an HTTPS-only client such as `reqwest` can
 present the same identity as a MoQ dial without compiling QUIC. `tls::Listen` and `tls::Serve`
-build the matching server side. `moq_tokio::tls` re-exports this module, and
+build the matching server side. `moq_tokio::tls` re-exports its config types (not `Watcher` or `FingerprintVerifier`), and
 `moq_tokio::cli::Deprecated` re-exports `cli::Deprecated`.

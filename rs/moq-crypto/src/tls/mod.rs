@@ -576,8 +576,6 @@ pub struct Connect {
 	///
 	/// When unset, the connect URL's host is used (default behavior). Useful when dialing a
 	/// raw IP address but needing to present/verify a DNS name the server certificate covers.
-	/// Building the config only validates it: a standalone caller must pass it to its own
-	/// connector as the server name, as MoQ's transports do.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "connect-tls-host-name",
@@ -1021,6 +1019,9 @@ impl Connect {
 	/// for mTLS, and installs the matching verifier. Refuses a section parsed from
 	/// released `--tls-*` / `--client-tls-*` spellings rather than building one that
 	/// silently ignored them.
+	///
+	/// [`host_name`](Self::host_name) is only validated here: a standalone caller must pass
+	/// it to its own connector as the server name, as MoQ's transports do.
 	pub fn build(&self) -> Result<rustls::ClientConfig> {
 		let provider = crypto::provider();
 		let verification = self.verification()?;
