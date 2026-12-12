@@ -1741,9 +1741,9 @@ impl StreamsState {
 	/// Drop a send stream's state, keeping how it ended until the application releases its ID
 	fn send_freed(&mut self, id: StreamId, mut stream: Box<Send>) {
 		self.pending.leave(&mut stream.slot);
-		if self.admission.remove(id, &mut stream.blocked) {
-			self.pass_credit();
-		}
+		// Its grant, and room its group's level kept as headroom, pass on
+		self.admission.remove(id, &mut stream.blocked);
+		self.pass_credit();
 		if !stream.released
 			&& let Some(end) = stream.end()
 		{
