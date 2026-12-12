@@ -153,6 +153,9 @@ impl<S: ObjectStore> Track<S> {
 	fn new(shared: Arc<Shared<S>>, name: &str, stored: Option<Resumed>) -> Result<Self> {
 		let dir = layout::track_dir(shared.store.prefix(), name)?;
 		let skips_dir = layout::track_skips_dir(shared.store.prefix(), name)?;
+		// Groups before a configured start are another archive's, so the subscription begins
+		// there until this prefix stores a position of its own.
+		let start = shared.config.starts.get(name).copied().map(Position::group);
 		let mut track = Self {
 			shared,
 			name: name.to_string(),
@@ -160,7 +163,7 @@ impl<S: ObjectStore> Track<S> {
 			skips_dir,
 			info: None,
 			timescale: None,
-			next: None,
+			next: start,
 			reached: None,
 			object: None,
 			newest: Vec::new(),
@@ -179,12 +182,7 @@ impl<S: ObjectStore> Track<S> {
 			stored_end: false,
 		};
 		let stored = match stored {
-			// Groups before a configured start are another archive's, so the subscription begins
-			// there.
-			None => {
-				track.next = track.shared.config.starts.get(name).copied().map(Position::group);
-				return Ok(track);
-			}
+			None => return Ok(track),
 			Some(Resumed::Held(stored)) => stored,
 			// Only an `end` or surviving `.skips/<track>/` records may remain, and any `end` is
 			// never this track's: a refused run returns none.
@@ -205,7 +203,7 @@ impl<S: ObjectStore> Track<S> {
 		});
 		track.stored_end = stored.end.is_some();
 		track.end = stored.end;
-		track.next = stored.next;
+		track.next = stored.next.or(track.next);
 		track.reached = stored.next;
 		track.newest = stored
 			.newest

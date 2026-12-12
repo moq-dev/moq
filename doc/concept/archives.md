@@ -101,10 +101,6 @@ the track's newest object, and a rule deletes in batches with no promised
 order. A server skips a track whose `.info`
 is gone and serves the rest. A restarted recorder skips one too, but fails if
 the broadcast still lists that track while its objects remain.
-A Rust host continuing a stream another archive already holds names, per track,
-the group to start at with `producer::Config::starts`: a fresh prefix then
-records that track from the group on, while a track the prefix already holds
-resumes where it stored.
 
 Version 2 recordings preserve a group's declared end, including when it arrives
 during a pause after the last frame has been stored. Readers also decode version
