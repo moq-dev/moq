@@ -354,7 +354,7 @@ def set_rust(root, names, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", help="0.MINOR.0 for a cut; omit to check")
-    parser.add_argument("--group", help="advance this Rust version group's members behind target's minor to target, keeping patches already on it")
+    parser.add_argument("--group", help="advance this Rust version group's lagging members to target's minor")
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
