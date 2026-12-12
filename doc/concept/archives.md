@@ -127,8 +127,10 @@ wait for more frames or a boundary. Empty or unrecognized prefixes are refused.
 
 A group the recording holds nothing for reads the same live and later. Where
 version 3 objects bound it, a group the source declared skipped reads as
-skipped, and any other as not found. Where a version 2 object bounds it, a live
-read passes over it as skipped and a later read reports it not found.
+skipped, and any other as not found. A skip recorded after a server already
+reported the group not found turns it skipped for every read from then on.
+Where a version 2 object bounds it, a live read passes over it as skipped and a
+later read reports it not found.
 
 A time range the served track's cache can't resolve is looked up from the stored
 keys: its start reaches the stored group containing that time, however old, or

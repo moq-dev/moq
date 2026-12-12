@@ -130,11 +130,11 @@ impl Live {
 	}
 
 	/// Feed `objects`' entries from sequence `from` on, in order, answering the holes between
-	/// them by the skips the objects and the track's skip-only records, `skips`, hold.
-	pub fn push(&mut self, objects: &[Arc<Object>], from: u64, skips: &SkipSet) -> Result<()> {
+	/// them by the skips the objects and the track's skip-only records, which `index` holds.
+	pub fn push(&mut self, objects: &[Arc<Object>], from: u64, index: &mut Index) -> Result<()> {
 		let mut next = self.reach.read().next();
 		for object in objects {
-			for (index, entry) in object.entries.iter().enumerate() {
+			for (position, entry) in object.entries.iter().enumerate() {
 				if entry.sequence < from {
 					continue;
 				}
@@ -143,10 +143,10 @@ impl Live {
 					&& next < entry.sequence
 				{
 					let lower = self.newest.as_deref();
-					self.hole(Hole::new(next..entry.sequence, lower, Some(object.as_ref()), skips))?;
+					self.hole(Hole::new(next..entry.sequence, lower, Some(object.as_ref()), index))?;
 				}
 				self.newest = Some(object.clone());
-				let first = match index {
+				let first = match position {
 					0 => object.frame_start,
 					_ => 0,
 				};
@@ -279,7 +279,7 @@ impl Live {
 	/// End the feed as the archive recorded: at its clean end, or for a track that stopped without
 	/// finishing, `None`, just past its newest stored group. The keys between are answered as a
 	/// hole the newest object bounds.
-	pub fn end(&mut self, end: Option<End>, skips: &SkipSet) -> Result<()> {
+	pub fn end(&mut self, end: Option<End>, index: &mut Index) -> Result<()> {
 		self.close(None)?;
 		let next = self.reach.read().next().unwrap_or(0);
 		let at = match end {
@@ -293,7 +293,7 @@ impl Live {
 		let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
 		if next < fin {
 			let newest = self.newest.as_deref();
-			self.hole(Hole::new(next..fin, newest, None, skips))?;
+			self.hole(Hole::new(next..fin, newest, None, index))?;
 		}
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Ended;
@@ -318,9 +318,10 @@ enum Hole {
 
 impl Hole {
 	/// The hole `range` between the objects holding the groups just below and just above it,
-	/// with the track's recorded skip-only runs, `records`. A hole below the oldest stored object
-	/// has no `lower`, and one past the newest, up to the end, has no `upper`.
-	fn new(range: ops::Range<u64>, lower: Option<&Object>, upper: Option<&Object>, records: &SkipSet) -> Self {
+	/// with the track's skip-only runs `index` holds, which also keeps the keys read as not found
+	/// for a record listed later to turn skipped. A hole below the oldest stored object has no
+	/// `lower`, and one past the newest, up to the end, has no `upper`.
+	fn new(range: ops::Range<u64>, lower: Option<&Object>, upper: Option<&Object>, index: &mut Index) -> Self {
 		let bounds = [lower, upper];
 		let recorded =
 			bounds.iter().any(Option::is_some) && bounds.iter().flatten().all(|object| object.skips.is_some());
@@ -328,7 +329,7 @@ impl Hole {
 			return Self::Unrecorded(range);
 		}
 		let mut skipped = SkipSet::default();
-		for run in records.within(range.clone()) {
+		for run in index.skips.within(range.clone()) {
 			skipped.insert(run);
 		}
 		for run in bounds
@@ -345,10 +346,11 @@ impl Hole {
 		for run in &skipped {
 			lost.remove(run.clone());
 		}
-		Self::Recorded {
-			skipped,
-			lost: lost.into_vec(),
+		let lost = lost.into_vec();
+		for run in &lost {
+			index.lost.insert(run.clone());
 		}
+		Self::Recorded { skipped, lost }
 	}
 }
 
@@ -401,7 +403,7 @@ pub(super) async fn serve<S: ObjectStore>(
 	let mut fill = Fill { groups, requests };
 	while let Some(sequence) = fill.groups.wanted_changed().await {
 		let fill = &fill;
-		if sequence == fill.start().group && fill.floor() < sequence {
+		if sequence == fill.start().group && fill.is_time_start() {
 			look_up(&shared, &index, &reach, fill, sequence).await;
 			continue;
 		}
@@ -532,14 +534,19 @@ async fn serve_group<S: ObjectStore>(
 	loop {
 		// A refresh indexes objects before the live feed sees them. Let the live feed start
 		// the group before accepting an open copy, and take a fresh index after it settles.
-		let (settled, progress) = {
+		let (settled, ended, progress) = {
 			let state = reach.read();
-			(state.settled(sequence), state.supplying(sequence, frame).cloned())
+			let ended = matches!(*state, Reach::Ended);
+			(
+				state.settled(sequence),
+				ended,
+				state.supplying(sequence, frame).cloned(),
+			)
 		};
 		if let Some(progress) = progress {
 			return serve_open(shared, index, &progress, fill, key, sequence, frame).await;
 		}
-		if serve_stored(shared, index, fill, key, sequence, settled).await {
+		if serve_stored(shared, index, fill, key, sequence, settled, ended).await {
 			return true;
 		}
 		if settled {
@@ -693,7 +700,8 @@ fn media(producer: &group::Producer, frame: Frame) -> Result<moq_net::frame::Fra
 	Ok(moq_net::frame::Frame::new(timestamp, frame.payload))
 }
 
-/// Returns false when no complete stored run can be served from this snapshot.
+/// Returns false when no complete stored run can be served from this snapshot. Past the newest
+/// stored group of a track that `ended`, the keys read as the hole up to its end.
 async fn serve_stored<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
@@ -701,6 +709,7 @@ async fn serve_stored<S: ObjectStore>(
 	key: u64,
 	sequence: u64,
 	settled: bool,
+	ended: bool,
 ) -> bool {
 	let frame = fill.frame_start(sequence);
 	let (holding, after, timed, timescale) = {
@@ -751,12 +760,17 @@ async fn serve_stored<S: ObjectStore>(
 		return true;
 	};
 	let Some(position) = first.entries.iter().position(|entry| entry.sequence >= sequence) else {
-		let Some(after) = after else {
-			return false;
-		};
 		// A gap after the object's last entry.
 		let last = first.entries.last().map_or(0, |entry| entry.sequence + 1);
-		hole_below(shared, index, fill, key, last, Some(first), after).await;
+		match after {
+			Some(after) => hole_below(shared, index, fill, key, last, Some(first), after).await,
+			// The tail, which the newest object alone bounds, as the live feed's end answers it.
+			None if ended => {
+				let hole = Hole::new(last..sequence + 1, Some(first), None, &mut index.lock().unwrap());
+				fill.hole(hole);
+			}
+			None => return false,
+		}
 		return true;
 	};
 	let found = &first.entries[position];
@@ -770,7 +784,7 @@ async fn serve_stored<S: ObjectStore>(
 			gap..found.sequence,
 			Some(first),
 			Some(first),
-			&index.lock().unwrap().skips,
+			&mut index.lock().unwrap(),
 		);
 		fill.hole(hole);
 		return true;
@@ -885,6 +899,10 @@ async fn hole_below<S: ObjectStore>(
 	lower: Option<&Object>,
 	after: Start,
 ) {
+	// A version 2 object below reads the hole as not found, whatever bounds it above.
+	if lower.is_some_and(|lower| lower.skips.is_none()) {
+		return fill.drop_groups(from..after.0);
+	}
 	let (path, timed) = {
 		let index = index.lock().unwrap();
 		let listing = index.at(after).filter(|(start, _)| *start == after);
@@ -910,7 +928,7 @@ async fn hole_below<S: ObjectStore>(
 	let Some(upper) = upper else {
 		return fill.drop_groups(from..after.0);
 	};
-	let hole = Hole::new(from..after.0, lower, Some(&upper), &index.lock().unwrap().skips);
+	let hole = Hole::new(from..after.0, lower, Some(&upper), &mut index.lock().unwrap());
 	fill.hole(hole);
 }
 
@@ -952,6 +970,16 @@ mod tests {
 	use super::*;
 	use crate::mock::Mock;
 
+	fn index() -> Index {
+		let info = Info::new(0, None).unwrap();
+		Index::new(
+			object_store::path::Path::from("rec/live"),
+			object_store::path::Path::from("rec/.skips/live"),
+			&info,
+		)
+		.unwrap()
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn a_caught_up_recovery_finishes_after_its_object_is_pruned() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -972,7 +1000,7 @@ mod tests {
 				skips: None,
 			})],
 			0,
-			&SkipSet::default(),
+			&mut index(),
 		)
 		.unwrap();
 		let progress = live.reach.read().supplying(0, 0).unwrap().clone();
@@ -986,15 +1014,7 @@ mod tests {
 			store: crate::Store::new(Mock::memory(), "rec"),
 			cache: quick_cache::sync::Cache::with_weighter(1, 0, super::super::Weight),
 		};
-		let info = Info::new(0, None).unwrap();
-		let index = Mutex::new(
-			Index::new(
-				object_store::path::Path::from("rec/live"),
-				object_store::path::Path::from("rec/.skips/live"),
-				&info,
-			)
-			.unwrap(),
-		);
+		let index = Mutex::new(index());
 		let end = replay_open(&shared, &index, &progress, &mut group, Vec::new().into_iter())
 			.await
 			.unwrap();

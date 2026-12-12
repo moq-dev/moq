@@ -16,9 +16,10 @@
 //! the ones that listing found, and a read that finds an object gone lists the whole track at
 //! once, so a reader attached to a pruned archive indexes about what the store retains. When the
 //! prefix holds `.skips/`, each refresh also lists each track's skip-only records after the newest
-//! one read, so replay answers the keys they cover as skipped. A fetch of
-//! a group past the newest one stored waits for the recording to reach it. Once the prefix holds
-//! `.end`, each track ends as recorded and refreshing stops. Without it the archive stays live,
+//! one read, so replay answers the keys they cover as skipped, including keys already answered as
+//! not found before the record was listed. A fetch of a group past the newest one stored waits
+//! for the recording to reach it. Once the prefix holds `.end`, each track ends as recorded and
+//! refreshing stops, and such a fetch reads as the hole up to the track's end. Without it the archive stays live,
 //! which is also how one whose producer stopped early reads.
 //!
 //! A track directory whose `.info` is gone expired, as under a store lifecycle rule that expires
@@ -123,6 +124,8 @@ struct Refreshed {
 	added: Vec<(String, moq_net::track::Info, Arc<Mutex<Index>>)>,
 	/// Each track's new objects, fed live from the sequence given.
 	pushes: Vec<(String, Vec<Arc<Object>>, u64)>,
+	/// Each track's keys answered as not found that skip-only records listed since cover.
+	late: Vec<(String, Vec<std::ops::Range<u64>>)>,
 	/// Each track's clean end, if it has one, once the prefix holds `.end`.
 	ends: Option<Vec<(String, Option<End>)>>,
 	/// Every listed track still skipped for its missing `.info`.
@@ -277,15 +280,24 @@ impl<S: ObjectStore> Consumer<S> {
 		}
 		for (name, objects, from) in refreshed.pushes {
 			if let Some(track) = self.tracks.get_mut(&name) {
-				let index = track.index.lock().unwrap();
-				track.live.push(&objects, from, &index.skips)?;
+				let mut index = track.index.lock().unwrap();
+				track.live.push(&objects, from, &mut index)?;
+			}
+		}
+		// A skip supersedes the drop that answered the key before its record was listed, so every
+		// later read agrees with a consumer opened after.
+		for (name, late) in refreshed.late {
+			if let Some(track) = self.tracks.get(&name) {
+				for run in late {
+					track.dynamic.skip_groups(run);
+				}
 			}
 		}
 		if let Some(ends) = refreshed.ends {
 			for (name, end) in ends {
 				if let Some(track) = self.tracks.get_mut(&name) {
-					let index = track.index.lock().unwrap();
-					track.live.end(end, &index.skips)?;
+					let mut index = track.index.lock().unwrap();
+					track.live.end(end, &mut index)?;
 				}
 			}
 			self.ended = true;
@@ -349,7 +361,10 @@ async fn refresh<S: ObjectStore>(
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
 		// Listed after the objects, so a skip recorded before them is known when they are fed.
 		if skips {
-			index::refresh_skips(store.inner(), &track.index).await?;
+			let late = index::refresh_skips(store.inner(), &track.index).await?;
+			if !late.is_empty() {
+				refreshed.late.push((track.name.clone(), late));
+			}
 		}
 		if ended {
 			ends.push((track.name.clone(), listed.end));
