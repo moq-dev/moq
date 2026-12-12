@@ -320,8 +320,10 @@ impl Qp {
 		self
 	}
 
-	/// Refuses a bound past [`Self::LIMIT`] or a floor above the ceiling.
-	fn validate(&self) -> Result<(), Error> {
+	/// Refuses a bound past 51, the coarsest quantizer H.264 and H.265 define, or a
+	/// floor above the ceiling: bounds no backend opens with. [`Encoder::new`] checks
+	/// them itself, so call this only to refuse them before an encoder opens.
+	pub fn validate(&self) -> Result<(), Error> {
 		if let Some(bound) = [self.min, self.max]
 			.into_iter()
 			.flatten()

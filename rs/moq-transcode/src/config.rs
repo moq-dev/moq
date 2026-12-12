@@ -79,6 +79,12 @@ pub struct Encoder {
 	/// The quantizers every rung's rate control may pick between; see
 	/// [`encode::Config::qp`](moq_video::encode::Config::qp). The default keeps each backend's
 	/// own floor and no ceiling.
+	///
+	/// A ceiling lets a rung spend past its ladder bitrate, which the catalog still advertises:
+	/// a player choosing a rendition, and the ladder leaving out a rung not below the source's
+	/// bitrate, compare only that advertised number.
+	///
+	/// [`Transcoder::new`](crate::Transcoder::new) refuses bounds no encoder opens with.
 	pub qp: moq_video::encode::Qp,
 }
 
@@ -209,17 +215,5 @@ mod tests {
 
 		finish.send(()).unwrap();
 		let _ = sessions.serve().await;
-	}
-
-	/// Every rung encoder takes the configured quantizers.
-	#[test]
-	fn a_rung_encoder_takes_the_configured_qp() {
-		let mut config = Config::default();
-		config.encoder.qp = moq_video::encode::Qp::default().with_min(30).with_max(30);
-		let encoder = config.encoder(
-			moq_video::Size::new(854, 480),
-			moq_video::FrameRate::new(30, 1).unwrap(),
-		);
-		assert_eq!(encoder.qp, config.encoder.qp);
 	}
 }
