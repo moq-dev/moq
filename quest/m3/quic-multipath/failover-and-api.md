@@ -238,6 +238,12 @@ failover handle:
   path is live is lost, and the peer waits out its own idle timeout (the
   counted review, claude-fable-5-2). Failover sends the close on a path
   that answers.
+- With two paths open and none abandoned, every 1-RTT packet still calls
+  the `#[cold]` `populate_abandoned_acks` twice and every transmit goes
+  through the `#[cold]` `transmit_paths`, which the `*_negotiated4` rows,
+  holding one path open, cannot show (the counted review). Before the path
+  API publishes, gate both calls on an abandoned path existing and count a
+  row with two paths open.
 
 The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the

@@ -462,6 +462,7 @@ fn drained_handle_fails_before_any_change() {
 			EndpointEventInner::NeedIdentifiers(path, Instant::ZERO, 0),
 			EndpointEventInner::NeedIdentifiers(path, Instant::ZERO, 1),
 			EndpointEventInner::ResetToken(path, server(), token(9)),
+			EndpointEventInner::ForgetResetToken(path),
 			EndpointEventInner::RetireConnectionId(path, Instant::ZERO, 0, true),
 			EndpointEventInner::RetirePath(path),
 		] {
@@ -850,6 +851,11 @@ enum Op {
 		remote: bool,
 		token: u8,
 	},
+	/// The path lets go of its reset token, as abandoning it does, keeping its connection IDs
+	ForgetToken {
+		conn: usize,
+		path: u32,
+	},
 	RetirePath {
 		conn: usize,
 		path: u32,
@@ -870,6 +876,7 @@ fn op() -> impl Strategy<Value = Op> {
 			.prop_map(|(conn, path, sequence, more)| Op::RetireCid { conn, path, sequence, more }),
 		3 => (conn.clone(), path.clone(), any::<bool>(), 0u8..3)
 			.prop_map(|(conn, path, remote, token)| Op::Token { conn, path, remote, token }),
+		1 => (conn.clone(), path.clone()).prop_map(|(conn, path)| Op::ForgetToken { conn, path }),
 		1 => (conn.clone(), path).prop_map(|(conn, path)| Op::RetirePath { conn, path }),
 		1 => conn.prop_map(|conn| Op::Drain { conn }),
 	]
@@ -926,6 +933,7 @@ impl Model {
 			Op::Issue { conn, .. }
 			| Op::RetireCid { conn, .. }
 			| Op::Token { conn, .. }
+			| Op::ForgetToken { conn, .. }
 			| Op::RetirePath { conn, .. }
 			| Op::Drain { conn } => conn,
 		};
@@ -991,6 +999,14 @@ impl Model {
 				model.token = Some((remote, token(n)));
 				model.recorded = true;
 				self.last.insert((remote, token(n)), (ch, PathId(path)));
+			}
+			Op::ForgetToken { path, .. } => {
+				let model = paths.entry(path).or_default();
+				if model.retired {
+					return;
+				}
+				event(endpoint, ch, EndpointEventInner::ForgetResetToken(PathId(path)));
+				model.token = None;
 			}
 			Op::RetirePath { path, .. } => {
 				let model = paths.entry(path).or_default();

@@ -604,12 +604,15 @@ fn forge(
 	true
 }
 
-/// `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick the schedules, as in `tests::sim`
+/// `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick the schedules, as in `tests::sim`, which
+/// `just rs quic-sim` sweeps; the default ones reach every kind of op
 #[test]
 fn random_schedules() {
+	const SEED: u64 = 0x6d70;
+	const CASES: u64 = 32;
 	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
-	let seed = setting("MOQ_QUIC_SEED", 0x6d70);
-	let count = setting("MOQ_QUIC_CASES", 32) as u32;
+	let seed = setting("MOQ_QUIC_SEED", SEED);
+	let count = setting("MOQ_QUIC_CASES", CASES) as u32;
 	eprintln!("MOQ_QUIC_SEED={seed} MOQ_QUIC_CASES={count}");
 	let mut runner = TestRunner::new(Config {
 		cases: count,
@@ -620,6 +623,10 @@ fn random_schedules() {
 		..Default::default()
 	});
 	runner.run(&schedule(), |schedule| run(&schedule)).unwrap();
+	// A single schedule, or another seed's few, need not reach every kind of op
+	if (seed, u64::from(count)) != (SEED, CASES) {
+		return;
+	}
 	for (count, what) in [
 		(&OPENED, "validated a second path"),
 		(&ABANDONED, "abandoned a path"),
