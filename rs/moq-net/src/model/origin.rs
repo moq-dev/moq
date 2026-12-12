@@ -2255,22 +2255,6 @@ impl TableCursor {
 		}
 	}
 
-	/// The visible entry among `candidates` that presents at the absolute `at`: the most
-	/// specific claim, then the first eligible one in [`route_order`] resolving `at`, wherever
-	/// each claim of that tier is filed, so the stream advertises what a request for `at`
-	/// resolves to. One whose producer may not serve `at` is no candidate, as in
-	/// [`RouteTable::best_route`]; one that cannot serve `at`, such as a broadcast published
-	/// above it, still shadows broader claims but ranks behind every tier-mate that can.
-	fn best<'a>(&self, at: &Path, candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Option<&'a RouteEntry> {
-		let visible = candidates.filter(|entry| self.visible(entry) && entry.authorizes(at));
-		let epochs = Epochs::of(visible.clone());
-		let eligible = visible.filter(|entry| !epochs.superseded(entry));
-		let closest = Closest::of(eligible.clone());
-		eligible
-			.filter(|entry| !closest.standby(entry))
-			.min_by_key(|entry| (Reverse(entry.specificity()), !entry.serves(at), route_order(at, entry)))
-	}
-
 	/// Whether the hidden rule lets this cursor discover a route at `prefix`.
 	fn discovers(&self, prefix: &Path) -> bool {
 		self.hidden.reaches(&self.heads, prefix)
@@ -6986,19 +6970,14 @@ impl Entries {
 	/// The best route `visible` admits, as a cursor presenting this prefix ranks them: the
 	/// first in [`Self::ranking`] order that no route of its identity supersedes and that is
 	/// no standby to its showing's closest way (see [`Epochs`] and [`Closest`]), among the
-	/// routes `visible` admits. Walks only the routes ranked above it, and scans each one's
-	/// identity once however many of its routes rank.
-	fn best(&self, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
-		self.best_in(&self.ranked, visible)
-	}
-
-	/// [`Self::best`] restricted to `node.is_none()` routes (`NodeFilter::Own`), avoiding
-	/// any walk over stacked lite-07 claims at the same prefix.
-	fn best_own(&self, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
-		self.best_in(&self.own_ranked, visible)
-	}
-
-	fn best_in(&self, ranked: &BTreeSet<Ranking>, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
+	/// routes `visible` admits. Only `node.is_none()` routes when `own` (`NodeFilter::Own`), so such a cursor
+	/// never walks stacked lite-07 claims. Walks only the routes ranked above it, and scans each
+	/// one's identity once however many of its routes rank.
+	fn best(&self, own: bool, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
+		let ranked = match own {
+			true => &self.own_ranked,
+			false => &self.ranked,
+		};
 		let mut ranked = (ranked.iter())
 			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id))
 			.filter(|entry| visible(entry));
@@ -7640,6 +7619,66 @@ impl RouteTable {
 		.flat_map(|node| node.entries.iter())
 	}
 
+	/// The route a cursor presents at its own `root`, among the routes covering it that
+	/// `visible` admits (given each route's own node), which must admit only live ones: the
+	/// most specific claim, then the first eligible one in [`route_order`] resolving `root`,
+	/// wherever each claim of that tier is filed, so the stream advertises what a request for
+	/// `root` resolves to. One that cannot serve `root`, such as a broadcast published above it,
+	/// still shadows broader claims but ranks behind every tier-mate that can. Only
+	/// `node.is_none()` routes are walked at `root` when `own`.
+	///
+	/// The routes filed at `root` are walked in its node's ranking, which orders them as a
+	/// request for `root` does, so a peer stacking claims there costs work only in those ranked
+	/// above the winner. The routes filed above `root` are scanned whole: their order depends on
+	/// the path resolved, as [`Self::best_route`]'s does. Epochs and closest ways are judged
+	/// across both, since a claim filed at `root` but shown above it is in the same tier, and
+	/// the same claim, as one filed where it is shown. Allocates nothing unless an epoch above 0
+	/// or a standby way is in play, as [`Epochs`] and [`Closest`] do.
+	fn best_at_root<'a>(
+		&'a self,
+		root: &Path,
+		own: bool,
+		visible: impl Fn(&Entries, &RouteEntry) -> bool,
+	) -> Option<&'a RouteEntry> {
+		let visible = &visible;
+		let at = self.node(root);
+		// Walked lazily rather than through [`Self::split`], which allocates: the announce sync
+		// asks this per cursor presenting a prefix as its root.
+		let ancestors = {
+			let mut parts = root.parts();
+			let mut next = Some(&self.root);
+			std::iter::from_fn(move || {
+				let node = next?;
+				next = node.children.get(parts.next()?);
+				Some(&node.entries)
+			})
+		};
+		let above =
+			(ancestors.clone()).flat_map(move |entries| (entries.iter()).filter(move |entry| visible(entries, entry)));
+		// The routes at the root of an identity also filed above it, which its epochs and
+		// closest ways are judged across. The rest at the root are judged there alone.
+		let shared = (ancestors.flat_map(|entries| entries.identities.keys()))
+			.flat_map(move |identity| at.into_iter().flat_map(move |entries| entries.of(identity)))
+			.filter(move |entry| at.is_some_and(|entries| visible(entries, entry)));
+		let candidates = above.clone().chain(shared);
+		let epochs = Epochs::of(candidates.clone());
+		let closest = Closest::of(candidates.filter(|entry| !epochs.superseded(entry)));
+		let wins = |entry: &RouteEntry| !epochs.superseded(entry) && !closest.standby(entry);
+
+		let key = |entry: &RouteEntry| {
+			(
+				Reverse(entry.specificity()),
+				!entry.serves(root),
+				route_order(root, entry),
+			)
+		};
+		let best_above = above.filter(|entry| wins(entry)).min_by_key(|entry| key(entry));
+		// A route at the root that loses to one above, superseded or standing by, supersedes
+		// and stands for nothing the routes judged with it do not, so it ranks as if hidden.
+		let best_at = at.and_then(|entries| entries.best(own, |entry| visible(entries, entry) && wins(entry)));
+		best_above.into_iter().chain(best_at).min_by_key(|entry| key(entry))
+	}
+
 	/// Whether the live route `id` still covers `path`.
 	fn covers(&self, path: &Path, id: u64) -> bool {
 		self.covering(path).any(|entry| entry.id == id && entry.live())
@@ -8108,36 +8147,18 @@ impl OriginState {
 			true => cursor.root.clone(),
 			false => cursor.root.rejoin(presented),
 		};
+		let visible = |entries: &Entries, entry: &RouteEntry| {
+			cursor.visible(entry)
+				&& entry.authorizes(&absolute)
+				&& !(own && entries.has_legacy_transit() && entries.dominated(entry))
+		};
 		let best = match presented.is_empty() {
 			true if cursor.lookup => {
 				let visible = |entry: &RouteEntry| cursor.visible(entry);
 				routes.best_route(&cursor.root, cursor.horizon, &HashSet::new(), visible)
 			}
-			true if own && cursor.root.is_empty() => (routes.node(&absolute)).and_then(|entries| {
-				entries.best_own(|entry| {
-					cursor.visible(entry)
-						&& entry.authorizes(&absolute)
-						&& !(entries.has_legacy_transit() && entries.dominated(entry))
-				})
-			}),
-			true if own => cursor.best(
-				&cursor.root,
-				routes.covering(&cursor.root).filter(|entry| {
-					!routes
-						.node(&entry.prefix)
-						.is_some_and(|entries| entries.dominated(entry))
-				}),
-			),
-			true => cursor.best(&cursor.root, routes.covering(&cursor.root)),
-			false if own => (routes.node(&absolute)).and_then(|entries| {
-				entries.best_own(|entry| {
-					cursor.visible(entry)
-						&& entry.authorizes(&absolute)
-						&& !(entries.has_legacy_transit() && entries.dominated(entry))
-				})
-			}),
-			false => (routes.node(&absolute))
-				.and_then(|entries| entries.best(|entry| cursor.visible(entry) && entry.authorizes(&absolute))),
+			true => routes.best_at_root(&absolute, own, visible),
+			false => (routes.node(&absolute)).and_then(|entries| entries.best(own, |entry| visible(entries, entry))),
 		};
 
 		// When a previously advertised pre-lite-07 transit claim is retracted solely because

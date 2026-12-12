@@ -465,7 +465,8 @@ impl Connection {
 	///
 	/// A probe goes out once the peer has been unheard for the probe interval, the configured
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
-	/// derived from that timeout ([`transport::ping_interval`]). The peer turns stale once unheard
+	/// derived from that timeout ([`transport::ping_interval`]); QUIC probes up to an eighth of
+	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
 	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
 	/// closes it.
 	pub fn probes(&self) -> bool {

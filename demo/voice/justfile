@@ -1,0 +1,57 @@
+#!/usr/bin/env just --justfile
+#
+# Self-hosted Voice AI demo: a Pipecat agent talking over MoQ. See README.md.
+
+set fallback
+
+# Run a local relay and the voice worker in offline fake mode.
+default:
+    uv run --no-project python ../../sh/js/install.py update
+    bun run concurrently --kill-others --names relay,voice --prefix-colors auto \
+    	"just relay" \
+    	"just wait && just worker --fake"
+
+# Run the Python worker. Reads MOQ_URL and provider keys from the environment
+# so secrets never appear on the command line.
+worker *ARGS:
+    @./python.sh -m moq_voice_demo.main {{ ARGS }}
+
+# Run the opt-in billed prompt regression eval (needs OPENAI_API_KEY).
+eval *ARGS:
+    @./python.sh -m moq_voice_demo.eval {{ ARGS }}
+
+# Build the worker's virtualenv, with moq's Python bindings from this checkout.
+venv:
+    ./venv.sh
+
+# Install the worker as a rootless systemd user unit.
+service-install:
+    systemd/install-user-service.sh
+
+# Start the unit now and at login (at boot with `loginctl enable-linger`).
+service-enable:
+    systemctl --user enable --now voice-demo.service
+
+# Stop the unit and remove it from startup.
+service-disable:
+    systemctl --user disable --now voice-demo.service
+
+# Show the unit's status.
+service-status:
+    systemctl --user status voice-demo.service
+
+# Follow the unit's logs.
+service-logs:
+    journalctl --user -u voice-demo.service -f
+
+# The root workspace's dev tools, in an environment of their own: syncing the
+# shared venv would uninstall `just py`'s editable build while its checks run.
+dev := "uv run --project ../.. --isolated --only-group dev"
+
+# Type-check and test the worker and its launchers; the root `python` module in
+# `just check` lints and formats it.
+check:
+    {{ dev }} --locked pyright
+    {{ dev }} --locked pytest -q
+    ./python.test.sh
+    systemd/install-user-service.test.sh

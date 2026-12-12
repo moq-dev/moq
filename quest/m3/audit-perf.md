@@ -65,8 +65,7 @@ such as `relay_auth_refresh`, is not attributable this way.
 - At least five nights of history by commit, read through the paired
   comparison rather than raw `gh-pages` series. Nightly pairs only the Rust
   bench targets: pick JS and Rust benchmark-test candidates from their history
-  and compare each against the release separately. Dart still needs a recheck
-  against the bindings history.
+  and compare each against the release separately.
 - `track_stamp_groups/append`'s per-group cost (a start-index insert and a
   second track lock per group), then the resume reader, which dominates a
   short Annex B export.

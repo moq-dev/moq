@@ -674,7 +674,7 @@ metrics retain absolute deltas when their percentage ratio is undefined.
 
 Each wrapper carries a runner of the binding benchmark, which measures what the
 binding adds over Rust: `just go bench`, `just py bench`, `just kt bench`,
-`just cpp bench`, `just dart bench`, and `just swift bench` (macOS), beside the
+`just cpp bench`, and `just swift bench` (macOS), beside the
 Rust baselines in `rs/moq-ffi/src/bench.rs`. Every runner runs the same
 in-process rounds with no network: each publisher writes one group from the
 driving thread while every subscriber reads it on its own task, and a round
@@ -1153,6 +1153,13 @@ comparison's base as a second observation of that commit (`just gh
 benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of
 its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full Nightly
 writes about 0.87 MiB, so the step fails rather than upload more.
+
+## JS edit loop
+
+`quest gate python3 bench/js-loop.py` times `sh/js/workspace.py check` and `test`
+(wall and child CPU) after a one-line `@moq/net` edit that keeps its declarations,
+one that changes them, and one from a clean build, restoring the file after each
+sample. `--actions`, `--scenarios` and `--samples` narrow a run.
 
 ## Local check capacity
 

@@ -38,7 +38,7 @@ Test cost belongs to [audit-cost](/quest/m3/audit-cost.md).
 - Sample `fix` commits since `890ea4e531` for missing regression tests (counting `#[kio::test]`; `d28ba17ddc` BBR3 pacing was the lone non-bench fix without a unit test in the prior 80).
 - Check wall-clock sleeps in binding tests (`go/wrapper/moq_test.go:1800` polls goroutine cleanup; `py/moq-ffi/tests/exit_inside_callback.py:49` intentionally releases the GIL).
 - Re-check every `.agents/skills/verify-*/SKILL.md` TLA+ model and `js/*/verify/` model against its covered files since its sync commit (decided 2026-11-10).
-- Check whether [interop bindings](/quest/m3/interop-bindings.md) and [GPU CI](/quest/m3/gpu-ci.md) landed before re-auditing the tests they own.
+- Check whether [interop bindings](/quest/0.22.0/interop-bindings.md) and [GPU CI](/quest/m3/gpu-ci.md) landed before re-auditing the tests they own.
 
 ## Audit
 

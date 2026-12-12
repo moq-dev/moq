@@ -322,7 +322,8 @@ pub enum LimitsError {
 /// Whether a session heard from its peer lately, on a transport that probes a quiet peer.
 ///
 /// The transport probes once the peer has been unheard for its PING interval, the configured
-/// one if it is shorter than the idle timeout, else 3/10 of that timeout, and reports the peer
+/// one if it is shorter than the idle timeout, else 3/10 of that timeout (QUIC up to an eighth
+/// early, so idle sessions don't probe in lockstep), and reports the peer
 /// [`Stale`](Self::Stale) once unheard for twice the interval. Any packet the peer sends counts as
 /// hearing it, so a busy session pays nothing. Only the idle timeout closes a quiet peer.
 ///

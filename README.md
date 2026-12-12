@@ -16,7 +16,7 @@
 - **Pull, not push**: nothing leaves a publisher until someone subscribes. Have 1,000 cameras? Only upload the ones anyone is actually watching, and with `moq import capture --video demand`, only encode them too.
 - **Per-viewer latency budgets**: 100 ms for a live call or remote operator, 10 s for bad Wi-Fi, or a pristine archive recording, all from the same broadcast and relay.
 - **Media plus any live data**: video, audio, chat, AI transcripts, game inputs, and telemetry share one connection with explicit priorities.
-- **Every platform, migrate one piece at a time**: Rust core, from-scratch TypeScript for browsers (WebTransport + WebCodecs with automatic WebSocket fallback), 7 native language bindings, and drop-in gateways for WebRTC, HLS/DASH, RTMP, SRT, and RTSP.
+- **Every platform, migrate one piece at a time**: Rust core, from-scratch TypeScript for browsers (WebTransport + WebCodecs with automatic WebSocket fallback), 6 native language bindings, and drop-in gateways for WebRTC, HLS/DASH, RTMP, SRT, and RTSP.
 
 > **Standards & CDNs:** This repo implements [moq-lite](https://doc.moq.dev/concept/moq-lite) and [hang](https://doc.moq.dev/concept/hang) with compatibility for the IETF [moq-transport](https://doc.moq.dev/concept/standard) drafts. Self-host [`moq-relay`](rs/moq-relay) anywhere, use a managed CDN like [moq.pro](https://moq.pro) or [Cloudflare](https://moq.dev/blog/first-cdn), or mix both on the same broadcast.
 
@@ -24,7 +24,6 @@
 
 All of the hosted demos at **[moq.dev/demo](https://moq.dev/demo)** run on the open-source code in this repository:
 
-- **[Voice AI](https://moq.dev/voice)**: talk to a Pipecat voice agent over MoQ with faster-than-real-time TTS bursts, instant barge-in, and live transcripts (no WebRTC).
 - **[CARLA Teleoperation](https://moq.dev/carla)**: steer simulated trucks in real time with on-demand cameras, vehicle controls, and telemetry on one connection.
 - **[MoQ Boy](https://moq.dev/boy)**: crowd-controlled Game Boy (video down, button inputs up, sleeps when nobody is watching).
 - **[hang.live](https://hang.live)**: multi-party video conferencing with spatial audio and chat, built without WebRTC.
@@ -78,7 +77,7 @@ Ready-to-run binaries and plugins ([docs](https://doc.moq.dev/bin/)):
 
 ### Libraries & Bindings
 
-Two primary implementations (Rust and TypeScript) plus 7 native bindings, all speaking the same wire protocol ([library guide](https://doc.moq.dev/lib/)):
+Two primary implementations (Rust and TypeScript) plus 6 native bindings, all speaking the same wire protocol ([library guide](https://doc.moq.dev/lib/)):
 
 | Layer | Rust ([`rs/`](rs), [docs](https://doc.moq.dev/lib/rs/)) | TypeScript ([`js/`](js), [docs](https://doc.moq.dev/lib/js/)) |
 | --- | --- | --- |
@@ -93,7 +92,6 @@ Two primary implementations (Rust and TypeScript) plus 7 native bindings, all sp
 [Kotlin](kt) ([docs](https://doc.moq.dev/lib/kt/)) ·
 [Python](py/moq-rs) ([docs](https://doc.moq.dev/lib/py/)) ·
 [Go](go) ([docs](https://doc.moq.dev/lib/go/)) ·
-[Dart](dart) ([docs](https://doc.moq.dev/lib/dart/)) ·
 [C++](cpp/moq) ([docs](https://doc.moq.dev/lib/cpp/)) ·
 [C (`libmoq`)](rs/libmoq) ([docs](https://doc.moq.dev/lib/c/))
 

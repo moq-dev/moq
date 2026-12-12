@@ -3260,7 +3260,7 @@ export class Producer {
 			// feed owes it, else judged by budget or filled again.
 			else if (fetched) this.#withhold(entry);
 		});
-		group.closed.then((closed) => {
+		void group.closed.then((closed) => {
 			// An aborted live edge is no longer protected, so it may expire like any other.
 			if (closed instanceof Error) this.#account.demote(entry);
 			if (closed === null) {

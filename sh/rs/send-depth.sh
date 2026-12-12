@@ -41,3 +41,5 @@ target_dir="${CARGO_TARGET_DIR:-$PWD/target}/send-depth"
 cargo check --locked --target-dir "$target_dir" -p moq-net --features async --lib --test send
 # moq-tokio spawns the session future, which must prove Send at the same limit.
 cargo check --locked --target-dir "$target_dir" -p moq-tokio --lib
+# The relay spawns cluster dials and accepted sessions, which nest the deepest futures.
+cargo check --locked --target-dir "$target_dir" -p moq-relay --lib
