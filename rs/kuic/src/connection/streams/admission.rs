@@ -105,18 +105,12 @@ struct Grant {
 ///
 /// Allocated the first time a writer waits, so a connection that never runs out of credit
 /// carries one pointer for it.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Admission {
 	line: Option<Box<Line>>,
-	/// No writer is blocked and none holds a grant, so every write may take what it likes
-	/// short of its headroom: kept beside the line so the write path reads one flag.
-	idle: bool,
-}
-
-impl Default for Admission {
-	fn default() -> Self {
-		Self { line: None, idle: true }
-	}
+	/// Writers blocked plus grants held. While none are, every write may take what it likes
+	/// short of its headroom: counted beside the line so the write path reads one word.
+	busy: usize,
 }
 
 #[derive(Debug, Default)]
@@ -149,8 +143,6 @@ impl Admission {
 	/// needs checking: credit is granted down the line whenever it frees up, so what is left
 	/// over is what the first waiter's headroom keeps, which a lower writer's headroom covers
 	/// too.
-	// Out of line, so the write path's usual case, which skips it, keeps its shape
-	#[inline(never)]
 	pub(super) fn admit(
 		&mut self,
 		id: StreamId,
@@ -163,12 +155,10 @@ impl Admission {
 		let (own, shared) = match &mut self.line {
 			None => (0, room),
 			Some(line) => {
-				let changed = line.unblock(id, blocked);
+				let unblocked = line.unblock(id, blocked);
 				let own = line.take_grant(id);
+				self.busy -= usize::from(unblocked) + usize::from(own.is_some());
 				let free = room.saturating_sub(line.granted);
-				if changed || own.is_some() {
-					self.settle();
-				}
 				let own = own.unwrap_or(0);
 				let own = own.min(free);
 				(own, free - own)
@@ -188,11 +178,11 @@ impl Admission {
 
 	/// Wait for credit to write `demand` bytes, in line behind every writer of a higher rank
 	/// when something can wake it (`wakeable`).
-	#[inline(never)]
 	pub(super) fn wait(&mut self, id: StreamId, blocked: &mut Blocked, rank: Rank, demand: u64, wakeable: bool) {
-		self.idle = false;
 		let line = self.line.get_or_insert_default();
-		line.unblock(id, blocked);
+		if !line.unblock(id, blocked) {
+			self.busy += 1;
+		}
 		if !wakeable {
 			line.polled += 1;
 			*blocked = Blocked::Polled;
@@ -213,9 +203,7 @@ impl Admission {
 		};
 		let unblocked = line.unblock(id, blocked);
 		let granted = line.take_grant(id).is_some();
-		if unblocked || granted {
-			self.settle();
-		}
+		self.busy -= usize::from(unblocked) + usize::from(granted);
 		granted
 	}
 
@@ -231,16 +219,25 @@ impl Admission {
 		let line = self.line.as_mut()?;
 		let (_, waiting) = line.queue.pop_last()?;
 		line.places.remove(&waiting.id);
-		self.settle();
+		self.busy -= 1;
 		Some((waiting.id, waiting.demand))
 	}
 
 	/// Hold `bytes` of credit for the woken writer of `id`.
 	pub(super) fn grant(&mut self, id: StreamId, bytes: u64) {
-		self.idle = false;
 		let line = self.line.get_or_insert_default();
 		line.granted += bytes;
-		line.grants.push(Grant { id, bytes, aged: false });
+		// A writer granted credit can wait again before it polls, when its stream credit rises.
+		match line.grants.iter_mut().find(|grant| grant.id == id) {
+			Some(grant) => {
+				grant.bytes += bytes;
+				grant.aged = false;
+			}
+			None => {
+				line.grants.push(Grant { id, bytes, aged: false });
+				self.busy += 1;
+			}
+		}
 	}
 
 	/// Mark a credit event: grants from before the last one are revoked.
@@ -248,6 +245,7 @@ impl Admission {
 		let Some(line) = &mut self.line else {
 			return;
 		};
+		let before = line.grants.len();
 		let granted = &mut line.granted;
 		line.grants.retain_mut(|grant| {
 			if grant.aged {
@@ -255,20 +253,13 @@ impl Admission {
 			}
 			!std::mem::replace(&mut grant.aged, true)
 		});
-		self.settle();
+		self.busy -= before - line.grants.len();
 	}
 
 	/// Whether no writer is blocked and none holds a grant.
 	#[inline]
 	pub(super) fn is_idle(&self) -> bool {
-		self.idle
-	}
-
-	fn settle(&mut self) {
-		self.idle = self
-			.line
-			.as_ref()
-			.is_none_or(|line| line.queue.is_empty() && line.polled == 0 && line.grants.is_empty());
+		self.busy == 0
 	}
 
 	/// Credit held for woken writers.
