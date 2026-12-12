@@ -4,7 +4,7 @@
 
 C programs use moq through a C API generated from moq-ffi, shipped as the
 `moq-c` package with CMake target `moq::c`, so C replaces the hand-written ABI
-and tracks every moq-ffi change the way Go, Swift, Kotlin, Python, Dart, and
+and tracks every moq-ffi change the way Go, Swift, Kotlin, Python, and
 C++ already do. The C++ package (`cpp/moq`) is out of scope; it already sits
 on moq-ffi through the generated C++.
 

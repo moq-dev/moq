@@ -13,7 +13,6 @@ mod py
 mod kt
 mod swift
 mod go
-mod dart
 # The C and C++ packages over moq-ffi.
 mod c
 mod cpp

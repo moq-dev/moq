@@ -49,7 +49,6 @@ WRAPPERS = {
     "python": ("moq-rs", "py/moq-rs/pyproject.toml", r'(?s:\[project\]\n(?:(?!\n\[).)*?\nversion = ")([^"\n]+)'),
     "swift": ("moq", "swift/VERSION", r"^([^\n]+)$"),
     "kotlin": ("moq", "kt/gradle.properties", r"^moq\.version=([^\n]+)$"),
-    "dart": ("moq", "dart/moq/pubspec.yaml", r"^version: ([^\n]+)$"),
     "go": ("moq", "go/wrapper/VERSION", r"^([^\n]+)$"),
     "c": ("moq", "c/moq/VERSION", r"^([^\n]+)$"),
     "cpp": ("moq", "cpp/moq/VERSION", r"^([^\n]+)$"),
@@ -60,7 +59,6 @@ WRAPPERS = {
 # workspace/path substitutions would otherwise hide a stale registry constraint.
 FFI_REQUIREMENTS = (
     ("py/moq-rs/pyproject.toml", r'"moq-ffi ([^"\n]+)"', "~= {version}"),
-    ("dart/moq/pubspec.yaml", r"^  moq_ffi: ([^\n]+)$", "^{version}"),
     ("kt/moq/build.gradle.kts", r'^val MOQ_FFI_RANGE = "([^"\n]+)"$', "[{version},0.{next_minor})"),
 )
 

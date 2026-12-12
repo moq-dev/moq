@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every binary artifact we publish (moq-ffi's Go, Swift, Python, Kotlin, Dart, C, and C++
+Every binary artifact we publish (moq-ffi's Go, Swift, Python, Kotlin, C, and C++
 packages and native archives, libmoq, the moq-gst tarballs, Nix outputs, and deb/rpm packages,
 and the `moq`/`moq-relay` CLI archives and images) carries one
 generated notices file with the license text of every crate and vendored source it links, so

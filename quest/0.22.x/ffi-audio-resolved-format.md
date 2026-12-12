@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-ffi`, `libmoq`, and all retained language wrappers (Python, Kotlin, Swift, Go, C/C++, OBS) expose the audio decoder's resolved native output sample rate and channel layout additively, so callers leaving output format unset play at the right speed and channels even when decoded output differs from the catalog. Non-goals: breaking existing binding APIs or C structs during `phase = "additive"`.
+`moq-ffi`, `libmoq`, and all retained language wrappers (Python, Kotlin, Swift, Go, and C/C++) expose the audio decoder's resolved native output sample rate and channel layout additively, so callers leaving output format unset play at the right speed and channels even when decoded output differs from the catalog. Non-goals: breaking existing binding APIs or C structs during `phase = "additive"`.
 
 ## Plan
 

@@ -289,7 +289,6 @@ class QueryTests(unittest.TestCase):
             "cc",
             "clang-format",
             "cmake",
-            "dart",
             "dash",
             "go",
             "gradle",
@@ -304,7 +303,6 @@ class QueryTests(unittest.TestCase):
             "rpm",
             "ruff",
             "uniffi-bindgen-go",
-            "uniffi_bindgen_dart",
             "uv",
             "xml2rfc",
             "zig",
@@ -467,7 +465,7 @@ class QueryTests(unittest.TestCase):
         self.assertIn("go check", calls)
         # Queued behind the parked rs test in the rust lane.
         self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
-        self.assertIn("dart check", calls)
+        self.assertIn("kt check", calls)
 
     def test_fail_fast_cancels_running_lanes_and_starts_no_more(self):
         # The land gate opts in: the parked lanes never finish on their own, so
@@ -528,7 +526,7 @@ class QueryTests(unittest.TestCase):
     def test_fail_fast_stops_a_serial_run_at_the_first_failure(self):
         self.stub_ci('case "$*" in "gh check") exit 4 ;; esac\n')
         self.change("js/net/src/index.ts")
-        self.change("dart/example.dart")
+        self.change("kt/Example.kt")
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
@@ -545,7 +543,7 @@ class QueryTests(unittest.TestCase):
             with self.subTest(jobs=jobs):
                 self.stub_ci('case "$*" in "js dead-code") exit 4 ;; esac\n')
                 self.change("js/net/src/index.ts")
-                self.change("dart/example.dart")
+                self.change("kt/Example.kt")
                 result = subprocess.run(
                     ["bash", "sh/dispatch.sh", "ci", "origin/main"],
                     cwd=self.repo,
@@ -558,7 +556,7 @@ class QueryTests(unittest.TestCase):
                 self.assertIn("ci: check dead_code failed", result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
                 self.assertIn("js dead-code", calls)
-                self.assertIn("dart check", calls)
+                self.assertIn("kt check", calls)
                 self.assertFalse(any(call.startswith("pinned quest test --only js-test ") for call in calls))
 
     def test_check_skips_a_memo_phase_that_passed_on_the_same_inputs(self):
