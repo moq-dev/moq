@@ -752,6 +752,11 @@ impl Rendition {
 		self.interval
 	}
 
+	/// The catalog's `sync.clock` this rendition maps its segment times through.
+	pub(super) fn clock(&self) -> Option<Clock> {
+		self.clock
+	}
+
 	/// How long a segment is: the smallest whole multiple of the interval that is at least a
 	/// second, the grid every rendition numbers its segments on.
 	#[cfg(test)]

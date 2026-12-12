@@ -2375,7 +2375,8 @@ mod tests {
 	}
 
 	// A hang catalog refused for a moment, while MSF answers, is asked again: once it is there,
-	// its renditions replace the MSF ones, so the exporter is not stuck on what MSF carries.
+	// it replaces the MSF one, so the exporter is not stuck on what MSF carries. A rendition both
+	// name takes hang's clock, so its playlist gets EXT-X-PROGRAM-DATE-TIME.
 	#[tokio::test(start_paused = true)]
 	async fn a_hang_catalog_refused_once_replaces_the_msf_catalog_once_it_answers() {
 		let origin = produce_origin();
@@ -2403,29 +2404,44 @@ mod tests {
 			.await
 			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		let msf = next("catalog").await.accept(hang::Catalog::default_track_info());
-		let json = r#"{"version":"draft-01","tracks":[{"name":"msf0","packaging":"loc","isLive":true,
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"legacy","isLive":true,
 			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
 		let _group = msf
 			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
 			.unwrap();
-		let _msf0 = next("msf0").await;
-		assert!(broadcaster.rendition(Kind::Video, "msf0").is_some());
+		let _video0 = next("video0").await;
+		let from_msf = broadcaster.rendition(Kind::Video, "video0").expect("read from MSF");
+		assert_eq!(
+			from_msf.wall_clock(moq_net::Timestamp::ZERO),
+			None,
+			"MSF carries no clock"
+		);
 
-		// The retry finds the hang catalog this time.
+		// The retry finds the hang catalog this time, with the same rendition and a clock.
 		let retried = next(hang::Catalog::DEFAULT_NAME).await;
 		let mut snapshot = joined();
+		let wall = moq_net::Timestamp::from_millis(175_184_640_000).unwrap();
+		snapshot.sync.clock = Some(hang::catalog::Clock::new(wall).unwrap());
 		snapshot.video.renditions.insert("video0".to_string(), video_config());
 		let mut json = moq_json::snapshot::Config::default();
 		json.deltas = false;
 		let mut catalog = moq_json::snapshot::Producer::new(retried.accept(hang::Catalog::default_track_info()), json);
 		catalog.update(&snapshot, moq_net::Timestamp::ZERO).unwrap();
 
-		let _video0 = next("video0").await;
-		assert!(broadcaster.rendition(Kind::Video, "video0").is_some());
-		assert!(
-			broadcaster.rendition(Kind::Video, "msf0").is_none(),
-			"hang's catalog replaces MSF's"
-		);
+		let switched = kio::clock::timeout(Duration::from_secs(5), async {
+			loop {
+				if let Some(rendition) = broadcaster.rendition(Kind::Video, "video0")
+					&& rendition.wall_clock(moq_net::Timestamp::ZERO).is_some()
+				{
+					break rendition;
+				}
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("video0 takes hang's clock");
+		assert!(!Arc::ptr_eq(&switched, &from_msf));
+		assert!(msf.subscription().is_none(), "the MSF catalog is let go");
 	}
 
 	// With neither catalog the subscription fails with hang's refusal, as it did before MSF was asked.

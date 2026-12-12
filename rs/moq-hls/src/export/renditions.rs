@@ -758,14 +758,16 @@ impl Producer {
 		};
 		current.sync = Some(catalog.sync);
 
-		// Renditions the catalog dropped or reconfigured. Retire each as it goes so any cursor
+		// Renditions the catalog dropped or reconfigured, or whose interval or clock changed. Retire each as it goes so any cursor
 		// over it drains and ends, instead of parking on a window that never finishes -- the
 		// cursor's own `Arc<Rendition>` would otherwise keep it alive.
 		let stale: Vec<Key> = current
 			.renditions
 			.iter()
 			.filter(|((kind, name), rendition)| match kind {
-				_ if interval != Some(rendition.interval()) => true,
+				// The clock is fixed when a rendition is made, so one that changes, such as when a
+				// broadcast read from MSF switches to its hang catalog, makes a new rendition.
+				_ if interval != Some(rendition.interval()) || clock != rendition.clock() => true,
 				Kind::Video => !catalog
 					.video
 					.renditions

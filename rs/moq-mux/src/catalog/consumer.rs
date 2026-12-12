@@ -37,7 +37,8 @@ enum State<E: CatalogExt> {
 	Hang(super::hang::Consumer<E>),
 	Msf(super::msf::Consumer<E>),
 	/// Reading MSF because hang was refused, while hang is asked again: see
-	/// [`Subscribing::hang_or_msf`].
+	/// [`Subscribing::hang_or_msf`]. Holds both subscriptions only while a retried hang
+	/// subscription is pending.
 	Fallback {
 		msf: super::msf::Consumer<E>,
 		hang: Retry<E>,
@@ -70,8 +71,10 @@ impl<E: CatalogExt> Consumer<E> {
 }
 
 /// How soon a broadcast read from MSF is asked for its hang catalog again, at first and at most.
+/// A hang catalog that shows up late does so within seconds of the publisher starting, which
+/// the doubling covers; past that, a broadcast that only has MSF is asked every five minutes.
 const HANG_RETRY_MIN: Duration = Duration::from_secs(1);
-const HANG_RETRY_MAX: Duration = Duration::from_secs(30);
+const HANG_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// A catalog subscription awaiting its track: [`Consumer::new`] for a caller that polls.
 pub struct Subscribing<E: CatalogExt> {
@@ -94,9 +97,14 @@ enum Pending<E: CatalogExt> {
 /// Both catalogs asked at once.
 struct Either<E: CatalogExt> {
 	broadcast: moq_net::broadcast::Consumer,
-	/// `Err` once hang was refused.
-	hang: Result<super::hang::Consumer<E>, crate::Error>,
+	hang: Hang<E>,
 	msf: Answer,
+}
+
+/// The hang subscription of [`Either`].
+enum Hang<E: CatalogExt> {
+	Asking(Box<super::hang::Consumer<E>>),
+	Refused(crate::Error),
 }
 
 /// The MSF subscription of [`Either`].
@@ -125,10 +133,10 @@ impl<E: CatalogExt> Subscribing<E> {
 	/// it answers: a refusal may only mean the hang catalog did not exist yet. Its next catalog
 	/// is then hang's, with the sections MSF does not carry, such as `sync` and `include`.
 	pub fn hang_or_msf(broadcast: &moq_net::broadcast::Consumer) -> Self {
-		let hang = broadcast
-			.track(CatalogFormat::Hang.track())
-			.map(super::hang::Consumer::new)
-			.map_err(crate::Error::from);
+		let hang = match broadcast.track(CatalogFormat::Hang.track()) {
+			Ok(track) => Hang::Asking(Box::new(super::hang::Consumer::new(track))),
+			Err(err) => Hang::Refused(err.into()),
+		};
 		let msf = match broadcast.track(CatalogFormat::Msf.track()) {
 			Ok(track) => Answer::Asking(track.subscribe(None).into_inner()),
 			Err(_) => Answer::Refused,
@@ -151,8 +159,8 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 
 	/// Whether to leave out a text track of an MSF catalog whose packaging cannot be carried,
-	/// with a warning, where the default fails the catalog; as
-	/// `msf::Consumer::skip_unsupported_text`.
+	/// with a warning, where the default fails the catalog. For a reader that does nothing with
+	/// text: one that passes text on must not lose it silently.
 	pub fn skip_unsupported_text(mut self, skip: bool) -> Self {
 		self.skip_unsupported_text = skip;
 		self
@@ -207,13 +215,12 @@ impl<E: CatalogExt> Subscribing<E> {
 		{
 			either.msf = answer.map_or(Answer::Refused, |track| Answer::Ready(Box::new(track)));
 		}
-		if let Ok(consumer) = &mut either.hang {
-			match ready!(consumer.poll_info(waiter)) {
-				Ok(_) => {}
-				Err(refused) => either.hang = Err(refused),
-			}
+		if let Hang::Asking(consumer) = &mut either.hang
+			&& let Err(refused) = ready!(consumer.poll_info(waiter))
+		{
+			either.hang = Hang::Refused(refused);
 		}
-		if matches!(either.msf, Answer::Asking(_)) && either.hang.is_err() {
+		if let (Hang::Refused(_), Answer::Asking(_)) = (&either.hang, &either.msf) {
 			return Poll::Pending;
 		}
 		let Pending::Either(either) = std::mem::replace(&mut self.pending, Pending::Done) else {
@@ -221,13 +228,13 @@ impl<E: CatalogExt> Subscribing<E> {
 		};
 		let Either { broadcast, hang, msf } = *either;
 		let inner = match (hang, msf) {
-			(Ok(consumer), _) => State::Hang(consumer),
-			(Err(refused), Answer::Refused) => return Poll::Ready(Err(refused)),
-			(Err(_), Answer::Ready(track)) => State::Fallback {
+			(Hang::Asking(consumer), _) => State::Hang(*consumer),
+			(Hang::Refused(refused), Answer::Refused) => return Poll::Ready(Err(refused)),
+			(Hang::Refused(_), Answer::Ready(track)) => State::Fallback {
 				msf: self.msf(*track),
 				hang: Retry::new(broadcast),
 			},
-			(Err(_), Answer::Asking(_)) => unreachable!("waits for MSF above"),
+			(Hang::Refused(_), Answer::Asking(_)) => unreachable!("waits for MSF above"),
 		};
 		Poll::Ready(Ok(Consumer { inner }))
 	}
@@ -243,6 +250,8 @@ struct Retry<E: CatalogExt> {
 
 enum Retrying<E: CatalogExt> {
 	Waiting(Box<kio::clock::Sleep>),
+	/// Asked, until its first catalog: a hang track that is accepted but then fails or ends
+	/// without one leaves MSF in charge.
 	Asking(Box<super::hang::Consumer<E>>),
 }
 
@@ -256,8 +265,8 @@ impl<E: CatalogExt> Retry<E> {
 		}
 	}
 
-	/// The hang consumer, once hang answers.
-	fn poll_ready(&mut self, waiter: &kio::Waiter) -> Poll<super::hang::Consumer<E>> {
+	/// The hang catalog's first snapshot, once a retry yields one. The retry is spent then.
+	fn poll_first(&mut self, waiter: &kio::Waiter) -> Poll<moq_json::Timed<Catalog<E>>> {
 		loop {
 			match &mut self.state {
 				Retrying::Waiting(sleep) => {
@@ -267,17 +276,19 @@ impl<E: CatalogExt> Retry<E> {
 						Err(_) => self.wait(),
 					};
 				}
-				Retrying::Asking(consumer) => match ready!(consumer.poll_info(waiter)) {
-					Ok(_) => {
-						let next = self.wait();
-						let Retrying::Asking(consumer) = std::mem::replace(&mut self.state, next) else {
-							unreachable!("asking above");
-						};
-						return Poll::Ready(*consumer);
-					}
-					Err(_) => self.state = self.wait(),
+				Retrying::Asking(consumer) => match ready!(consumer.poll_next(waiter)) {
+					Ok(Some(first)) => return Poll::Ready(first),
+					Ok(None) | Err(_) => self.state = self.wait(),
 				},
 			}
+		}
+	}
+
+	/// The hang consumer whose first snapshot [`Self::poll_first`] returned.
+	fn into_consumer(self) -> super::hang::Consumer<E> {
+		match self.state {
+			Retrying::Asking(consumer) => *consumer,
+			Retrying::Waiting(_) => unreachable!("taken only after a first snapshot"),
 		}
 	}
 
@@ -311,10 +322,16 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		if let State::Fallback { hang, .. } = &mut self.inner
-			&& let Poll::Ready(consumer) = hang.poll_ready(waiter)
+			&& let Poll::Ready(first) = hang.poll_first(waiter)
 		{
-			tracing::info!("hang catalog answered; reading it instead of MSF");
-			self.inner = State::Hang(consumer);
+			let State::Fallback { hang, .. } = std::mem::replace(&mut self.inner, State::Closed(CatalogFormat::Hang))
+			else {
+				unreachable!("falling back above");
+			};
+			tracing::info!(broadcast = %hang.broadcast.info().path, "hang catalog answered; reading it instead of MSF");
+			// The MSF subscription is released here, with its consumer.
+			self.inner = State::Hang(hang.into_consumer());
+			return Poll::Ready(Ok(Some(first)));
 		}
 		let next = match &mut self.inner {
 			State::Hang(consumer) => consumer.poll_next(waiter),
@@ -356,28 +373,34 @@ mod tests {
 			assert!(consumer.next().await.unwrap().is_none());
 		}
 	}
-	/// A broadcast with only MSF is read from MSF for as long as hang stays refused, however
-	/// often hang is asked again.
+
+	/// An MSF catalog in a frame of its own group, at `at` milliseconds, naming one audio track.
+	fn msf_catalog(name: &str, at: u64) -> moq_net::frame::Frame {
+		let json = format!(
+			r#"{{"version":"draft-01","tracks":[{{"name":"{name}","packaging":"loc","role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2"}}]}}"#
+		);
+		moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(at).unwrap(), bytes::Bytes::from(json))
+	}
+
+	/// A broadcast with only MSF is read from MSF for as long as hang is refused. Hang is asked
+	/// again one request at a time, 1 s after the first refusal and then twice as long after each
+	/// one, up to five minutes apart.
 	#[tokio::test(start_paused = true)]
 	async fn hang_or_msf_keeps_reading_msf_while_hang_is_refused() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
-		let track = broadcast
-			.create_track(moq_msf::DEFAULT_NAME, hang::Catalog::default_track_info())
-			.unwrap();
-		let catalog = |name: &str, at: u64| {
-			let json = format!(
-				r#"{{"version":"draft-01","tracks":[{{"name":"{name}","packaging":"loc","role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2"}}]}}"#
-			);
-			moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(at).unwrap(), bytes::Bytes::from(json))
-		};
-		let _first = track.append_group(catalog("a", 0)).unwrap();
-		let subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
-		let mut consumer = kio::wait({
-			let mut subscribing = subscribing;
-			move |waiter| subscribing.poll_ok(waiter)
-		})
-		.await
-		.unwrap();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		let hang = requests.requested_track().await.unwrap();
+		let msf = requests.requested_track().await.unwrap();
+		assert_eq!(
+			(hang.name(), msf.name()),
+			(hang::Catalog::DEFAULT_NAME, moq_msf::DEFAULT_NAME)
+		);
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let track = msf.accept(hang::Catalog::default_track_info());
+		let _first = track.append_group(msf_catalog("a", 0)).unwrap();
+		let mut consumer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await.unwrap();
 		assert_eq!(consumer.format(), CatalogFormat::Msf);
 		assert!(
 			consumer
@@ -391,12 +414,87 @@ mod tests {
 				.contains_key("a")
 		);
 
-		// Several refused retries later, MSF is still what is read.
-		kio::clock::sleep(std::time::Duration::from_secs(120)).await;
-		let _second = track.append_group(catalog("b", 120_000)).unwrap();
-		let next = consumer.next().await.unwrap().unwrap();
-		assert!(next.value.audio.renditions.contains_key("b"));
+		let started = kio::clock::now();
+		let reader = tokio::spawn(async move {
+			let mut names = Vec::new();
+			while let Ok(Some(next)) = consumer.next().await {
+				names.extend(next.value.audio.renditions.into_keys());
+			}
+			(consumer, names)
+		});
+		let mut asked = Vec::new();
+		for _ in 0..9 {
+			let retry = requests.requested_track().await.unwrap();
+			assert_eq!(retry.name(), hang::Catalog::DEFAULT_NAME);
+			asked.push(kio::clock::now().saturating_duration_since(started).as_secs());
+			retry.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		}
+		assert_eq!(asked, [1, 3, 7, 15, 31, 63, 127, 255, 511]);
+
+		// MSF is still what is read after all those refusals.
+		let _second = track.append_group(msf_catalog("b", 600_000)).unwrap();
+		drop(track.clone().finish().unwrap());
+		let (consumer, names) = reader.await.unwrap();
+		assert_eq!(names, ["b"]);
 		assert_eq!(consumer.format(), CatalogFormat::Msf);
+	}
+
+	/// Hang answering a retry replaces MSF from its first snapshot on, and lets the MSF track go.
+	/// A retried hang track that is accepted but ends without a catalog leaves MSF in charge.
+	#[tokio::test(start_paused = true)]
+	async fn hang_or_msf_switches_to_hang_at_its_first_snapshot() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		requests
+			.requested_track()
+			.await
+			.unwrap()
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let msf = requests
+			.requested_track()
+			.await
+			.unwrap()
+			.accept(hang::Catalog::default_track_info());
+		let _first = msf.append_group(msf_catalog("a", 0)).unwrap();
+		let mut consumer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await.unwrap();
+		// Read on its own task, since a retry is only asked while the consumer is polled.
+		let (seen, mut read) = tokio::sync::mpsc::unbounded_channel();
+		let reader = tokio::spawn(async move {
+			while let Ok(Some(next)) = consumer.next().await {
+				let names: Vec<String> = next.value.audio.renditions.into_keys().collect();
+				seen.send((names, consumer.format())).unwrap();
+			}
+		});
+		assert_eq!(read.recv().await.unwrap(), (vec!["a".to_string()], CatalogFormat::Msf));
+
+		// The first retry is accepted but ends with no catalog: MSF stays.
+		let empty = requests
+			.requested_track()
+			.await
+			.unwrap()
+			.accept(hang::Catalog::default_track_info());
+		drop(empty.clone().finish().unwrap());
+		drop(empty);
+		let _second = msf.append_group(msf_catalog("b", 2_000)).unwrap();
+		assert_eq!(read.recv().await.unwrap(), (vec!["b".to_string()], CatalogFormat::Msf));
+		assert!(msf.subscription().is_some());
+
+		// The next retry has a catalog: it is read from then on, and MSF is let go.
+		let retried = requests.requested_track().await.unwrap();
+		assert_eq!(retried.name(), hang::Catalog::DEFAULT_NAME);
+		let mut json = moq_json::snapshot::Config::default();
+		json.deltas = false;
+		let mut hang = moq_json::snapshot::Producer::new(retried.accept(hang::Catalog::default_track_info()), json);
+		let mut catalog = Catalog::<()>::default();
+		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+		catalog.audio.renditions.insert("h".to_string(), config);
+		hang.update(&catalog, moq_net::Timestamp::from_millis(4_000).unwrap())
+			.unwrap();
+		assert_eq!(read.recv().await.unwrap(), (vec!["h".to_string()], CatalogFormat::Hang));
+		assert!(msf.subscription().is_none(), "the MSF track is let go");
+		reader.abort();
 	}
 
 	/// Either encoding yields a snapshot at the timestamp the producer stamped it with.
