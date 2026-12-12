@@ -4605,8 +4605,6 @@ impl Consumer {
 		self.cursor.state.read().relay.as_ref()?.end_object.clone()
 	}
 
-	/// Fill a private batch without losing metadata through the public frame view.
-	#[cfg(feature = "async")]
 	/// Whether the last parked [`Self::poll_read_objects`] observed an in-flight chunked frame
 	/// that [`Self::poll_next_frame`] may stream before it commits.
 	#[cfg(feature = "async")]
@@ -4614,6 +4612,8 @@ impl Consumer {
 		self.cursor.saw_partial
 	}
 
+	/// Fill a private batch without losing metadata through the public frame view.
+	#[cfg(feature = "async")]
 	pub(crate) fn poll_read_objects<const N: usize>(
 		&mut self,
 		waiter: &kio::Waiter,
