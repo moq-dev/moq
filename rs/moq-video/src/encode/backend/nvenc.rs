@@ -280,6 +280,9 @@ impl Nvenc {
 					vui.colourPrimaries = primaries;
 					vui.transferCharacteristics = transfer;
 					vui.colourMatrix = matrix;
+					// State that pictures leave in decode order. Without it a decoder sizes its
+					// reorder buffer from the level, and Chrome's holds pictures for most of a GOP.
+					vui.bitstreamRestrictionFlag = 1;
 				}
 				Codec::H265 => {
 					cfg.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
