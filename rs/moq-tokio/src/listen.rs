@@ -934,9 +934,17 @@ peers = "peers.toml"
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
 			("tls.resolver", |c| {
-				let identity = crate::tls::Identity::generate(["localhost"]).unwrap();
-				let certified = identity.certified().rustls.clone();
-				c.tls.resolver = Some(std::sync::Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
+				#[derive(Debug)]
+				struct NoCert;
+				impl rustls::server::ResolvesServerCert for NoCert {
+					fn resolve(
+						&self,
+						_: rustls::server::ClientHello<'_>,
+					) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+						None
+					}
+				}
+				c.tls.resolver = Some(std::sync::Arc::new(NoCert));
 			}),
 			("--listen-preferred-v4", |c| {
 				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())

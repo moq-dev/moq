@@ -18992,10 +18992,42 @@ rec {
         ];
         dependencies = [
           {
+            name = "hex";
+            packageId = "hex";
+            optional = true;
+          }
+          {
+            name = "jni";
+            packageId = "jni";
+            optional = true;
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            optional = true;
+          }
+          {
+            name = "notify";
+            packageId = "notify";
+            optional = true;
+          }
+          {
+            name = "rcgen";
+            packageId = "rcgen";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "rind";
             packageId = "rind";
             optional = true;
             usesDefaultFeatures = false;
+          }
+          {
+            name = "rind-rcgen";
+            packageId = "rind-rcgen";
+            optional = true;
           }
           {
             name = "rind-rustls";
@@ -19009,8 +19041,101 @@ rec {
             usesDefaultFeatures = false;
             features = [ "std" ];
           }
+          {
+            name = "rustls-platform-verifier";
+            packageId = "rustls-platform-verifier";
+            optional = true;
+          }
+          {
+            name = "rustls-webpki";
+            packageId = "rustls-webpki";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            optional = true;
+            features = [ "derive" ];
+          }
+          {
+            name = "serde_with";
+            packageId = "serde_with";
+            optional = true;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+            optional = true;
+          }
+          {
+            name = "time";
+            packageId = "time";
+            optional = true;
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
+            optional = true;
+          }
+          {
+            name = "usage-rs";
+            packageId = "usage-rs";
+            optional = true;
+            features = [ "config" ];
+          }
+          {
+            name = "webpki-roots";
+            packageId = "webpki-roots";
+            optional = true;
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "x509-parser";
+            packageId = "x509-parser";
+            optional = true;
+          }
         ];
         devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [
+              "async"
+              "runtime"
+            ];
+          }
+          {
+            name = "pem";
+            packageId = "pem";
+          }
+          {
+            name = "rcgen";
+            packageId = "rcgen";
+            usesDefaultFeatures = false;
+            features = [ "pem" ];
+          }
+          {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
+            name = "test-env";
+            packageId = "test-env";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "macros"
+              "rt"
+            ];
+          }
+          {
+            name = "toml";
+            packageId = "toml 1.2.3+spec-1.1.0";
+          }
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
@@ -19023,10 +19148,35 @@ rec {
             "dep:rind-rustls"
             "dep:rustls"
           ];
+          "tls" = [
+            "provider"
+            "rustls/tls12"
+            "dep:hex"
+            "dep:jni"
+            "dep:kio"
+            "dep:rcgen"
+            "dep:rind-rcgen"
+            "dep:rustls-platform-verifier"
+            "dep:rustls-webpki"
+            "dep:serde"
+            "dep:serde_with"
+            "dep:thiserror"
+            "dep:time"
+            "dep:tracing"
+            "dep:usage-rs"
+            "dep:webpki-roots"
+            "dep:x509-parser"
+          ];
+          "watch" = [
+            "tls"
+            "dep:notify"
+          ];
         };
         resolvedDefaultFeatures = [
           "cpu"
           "provider"
+          "tls"
+          "watch"
         ];
       };
       "moq-e2ee" = rec {
@@ -21225,11 +21375,6 @@ rec {
             packageId = "humantime-serde";
           }
           {
-            name = "jni";
-            packageId = "jni";
-            target = { target, features }: ("android" == target."os" or null);
-          }
-          {
             name = "kio";
             packageId = "kio";
             features = [
@@ -21265,17 +21410,15 @@ rec {
             name = "moq-crypto";
             packageId = "moq-crypto";
             usesDefaultFeatures = false;
-            features = [ "provider" ];
+            features = [
+              "provider"
+              "tls"
+            ];
           }
           {
             name = "moq-net";
             packageId = "moq-net";
             features = [ "async" ];
-          }
-          {
-            name = "notify";
-            packageId = "notify";
-            optional = true;
           }
           {
             name = "qmux";
@@ -21287,11 +21430,6 @@ rec {
             packageId = "rand 0.10.4";
           }
           {
-            name = "rcgen";
-            packageId = "rcgen";
-            usesDefaultFeatures = false;
-          }
-          {
             name = "reqwest";
             packageId = "reqwest";
             usesDefaultFeatures = false;
@@ -21300,10 +21438,6 @@ rec {
             name = "rind";
             packageId = "rind";
             usesDefaultFeatures = false;
-          }
-          {
-            name = "rind-rcgen";
-            packageId = "rind-rcgen";
           }
           {
             name = "rustc-hash";
@@ -21317,16 +21451,6 @@ rec {
               "std"
               "tls12"
             ];
-          }
-          {
-            name = "rustls-platform-verifier";
-            packageId = "rustls-platform-verifier";
-          }
-          {
-            name = "rustls-webpki";
-            packageId = "rustls-webpki";
-            usesDefaultFeatures = false;
-            features = [ "std" ];
           }
           {
             name = "serde";
@@ -21356,10 +21480,6 @@ rec {
               "profiling"
               "unprefixed_malloc_on_supported_platforms"
             ];
-          }
-          {
-            name = "time";
-            packageId = "time";
           }
           {
             name = "tokio";
@@ -21408,15 +21528,6 @@ rec {
           {
             name = "web-transport-proto";
             packageId = "web-transport-proto 0.7.0";
-          }
-          {
-            name = "webpki-roots";
-            packageId = "webpki-roots";
-            target = { target, features }: ("android" == target."os" or null);
-          }
-          {
-            name = "x509-parser";
-            packageId = "x509-parser";
           }
         ];
         devDependencies = [
@@ -21496,10 +21607,6 @@ rec {
             packageId = "tempfile";
           }
           {
-            name = "test-env";
-            packageId = "test-env";
-          }
-          {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
@@ -21540,7 +21647,7 @@ rec {
             "moq-net/test-support"
           ];
           "toml" = [ "dep:toml" ];
-          "watch" = [ "dep:notify" ];
+          "watch" = [ "moq-crypto/watch" ];
         };
         resolvedDefaultFeatures = [
           "_relay"
@@ -62051,6 +62158,37 @@ rec {
             name = "getrandom";
             packageId = "getrandom 0.4.3";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "std"
               "sys_rng"
@@ -62578,6 +62716,11 @@ rec {
               "std"
               "tls12"
             ];
+          }
+          {
+            name = "rustls-pki-types";
+            packageId = "rustls-pki-types";
+            features = [ "std" ];
           }
           {
             name = "semver";
@@ -63526,6 +63669,37 @@ rec {
             name = "getrandom";
             packageId = "getrandom 0.4.3";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "std"
               "sys_rng"
@@ -63913,11 +64087,6 @@ rec {
           {
             name = "proc-macro2";
             packageId = "proc-macro2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
           }
           {
@@ -64058,6 +64227,11 @@ rec {
               "std"
               "tls12"
             ];
+          }
+          {
+            name = "rustls-pki-types";
+            packageId = "rustls-pki-types";
+            features = [ "std" ];
           }
           {
             name = "semver";
