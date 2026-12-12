@@ -28,8 +28,8 @@ use super::channel::FrameChannel;
 use super::pump::{self, Geometry};
 use super::settle::{Settle, Settled};
 use super::{Config, Display, Stream, Window};
-use crate::Error;
 use crate::frame::{I420, Surface};
+use crate::{Color, Error, Size};
 
 const DEFAULT_FRAMERATE: u32 = 30;
 
@@ -368,9 +368,13 @@ impl Capture {
 			let (x, y) = self.origin()?;
 			blend_cursor(&mut self.rgb, self.width, self.height, x, y, &cursor);
 		}
+		// X11 dimensions are 16-bit, so the row pitch cannot overflow.
+		let size = Size::new(self.width, self.height);
 		Ok(pump::Read::Frame(Surface::I420(I420::from_rgb(
 			&self.rgb,
-			crate::Size::new(self.width, self.height),
+			size.width * 3,
+			size,
+			Color::infer(size),
 		)?)))
 	}
 
@@ -1249,7 +1253,8 @@ mod tests {
 					let rgb: Vec<_> = (0..height)
 						.flat_map(|_| (0..width).flat_map(|x| [if (x < width / 2) ^ inverted { 0 } else { 255 }; 3]))
 						.collect();
-					let frame = I420::from_rgb(&rgb, crate::Size::new(width.into(), height.into())).unwrap();
+					let size = crate::Size::new(width.into(), height.into());
+					let frame = I420::from_rgb(&rgb, size.width * 3, size, crate::Color::infer(size)).unwrap();
 					(rgb, frame)
 				})
 				.collect();

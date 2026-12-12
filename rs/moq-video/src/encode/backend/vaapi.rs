@@ -382,11 +382,11 @@ mod tests {
 	fn the_nv12_staging_buffer_is_rewritten_per_frame() {
 		let mut nv12 = Vec::new();
 		let large = Size::new(64, 64);
-		let large = I420::from_rgba(&gradient_rgba(large), large.width * 4, large).unwrap();
+		let large = I420::from_rgba_inferred(&gradient_rgba(large), large).unwrap();
 		i420_to_nv12(&large, &mut nv12);
 
 		let small = Size::new(32, 16);
-		let small = I420::from_rgba(&gradient_rgba(small), small.width * 4, small).unwrap();
+		let small = I420::from_rgba_inferred(&gradient_rgba(small), small).unwrap();
 		i420_to_nv12(&small, &mut nv12);
 
 		let luma = small.y().len();
@@ -404,7 +404,7 @@ mod tests {
 		let Some(mut backend) = backend() else { return };
 		let size = Size::new(WIDTH, HEIGHT);
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 		let frames: Vec<Frame> = (0..5)
 			.map(|i| Frame::new(at(i), Surface::rgba(&rgba, size).unwrap()))
 			.collect();
@@ -421,7 +421,7 @@ mod tests {
 		let Some(mut backend) = backend() else { return };
 		let size = Size::new(WIDTH, HEIGHT);
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 
 		// A software-encoded source stream, decoded by VA-API into DMA-BUFs.
 		let mut source = CrateEncoder::new(&Config {
@@ -479,7 +479,7 @@ mod tests {
 		assert_eq!(buffer.format(), crate::DrmFormat::NV12);
 		assert_eq!((buffer.width(), buffer.height()), (WIDTH, HEIGHT));
 
-		let expected = I420::from_rgba(&rgba, source_size.width * 4, source_size)
+		let expected = I420::from_rgba_inferred(&rgba, source_size)
 			.unwrap()
 			.resize(Size::new(WIDTH, HEIGHT))
 			.unwrap();
@@ -505,7 +505,7 @@ mod tests {
 			eprintln!("skipping: no VA-API device to allocate a BGRX surface on");
 			return;
 		};
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 
 		let decoded = round_trip(&mut backend, &[Frame::new(at(0), Surface::DmaBuf(buffer))]);
 		assert!(
@@ -531,7 +531,7 @@ mod tests {
 			return;
 		};
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, size.width * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 		let mut frames = Vec::new();
 		for i in 0..3 {
 			let Some(buffer) = vaapi::testing::bgrx_dmabuf(&rgba, size) else {
@@ -754,7 +754,7 @@ mod tests {
 		let Some(mut backend) = backend() else { return };
 		let size = Size::new(WIDTH, HEIGHT);
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 		let frames: Vec<Frame> = (0..3)
 			.map(|i| {
 				let buffer = vaapi::testing::unimportable_dmabuf(expected.clone());
@@ -775,7 +775,7 @@ mod tests {
 	#[test]
 	fn a_refused_dmabuf_is_resized_on_the_cpu() {
 		let size = Size::new(WIDTH, HEIGHT);
-		let expected = I420::from_rgba(&gradient_rgba(size), WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&gradient_rgba(size), size).unwrap();
 		let buffer = vaapi::testing::unimportable_dmabuf(expected.clone());
 		let half = Size::new(WIDTH / 2, HEIGHT / 2);
 		let scaled = Frame::new(at(0), Surface::DmaBuf(buffer))

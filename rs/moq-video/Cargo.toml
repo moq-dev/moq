@@ -354,6 +354,10 @@ crate-type = ["staticlib"]
 required-features = ["capture"]
 
 [[bench]]
+name = "convert"
+harness = false
+
+[[bench]]
 name = "openh264"
 harness = false
 required-features = ["openh264"]

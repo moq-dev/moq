@@ -440,7 +440,7 @@ mod tests {
 		}
 		let (w, h) = (320u32, 240u32);
 		let rgba = gradient_rgba(w, h);
-		let expected = I420::from_rgba(&rgba, w * 4, crate::Size::new(w, h)).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, crate::Size::new(w, h)).unwrap();
 
 		let mut encoder = Encoder::new(&EncodeConfig {
 			backend: EncodeBackend::Software,

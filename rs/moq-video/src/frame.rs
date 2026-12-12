@@ -38,7 +38,10 @@ use std::sync::Arc;
 
 use moq_net::Timestamp;
 
-use yuv::{YuvChromaSubsampling, YuvConversionMode, YuvPlanarImageMut, rgba_to_yuv420};
+use yuv::{
+	BufferStoreMut, YuvConversionMode, YuvError, YuvPlanarImageMut, YuvRange, YuvStandardMatrix, bgra_to_yuv420,
+	rgb_to_yuv420, rgba_to_yuv420,
+};
 
 use crate::{Color, Error, Size};
 
@@ -551,7 +554,9 @@ impl Surface {
 	///
 	/// The bring-your-own-pixels entry point: wrap the result in a [`Frame`] to
 	/// encode it. A capture source or decoder hands you a surface directly, often a
-	/// GPU one, so don't route those through here.
+	/// GPU one, so don't route those through here. For RGB or BGRA pixels, a padded
+	/// row pitch, or a color space of your choosing, use [`I420::from_rgb`],
+	/// [`I420::from_rgba`], or [`I420::from_bgra`].
 	pub fn rgba(rgba: &[u8], size: Size) -> Result<Self, Error> {
 		size.validate("RGBA frame")?;
 		let expected = size.byte_len(4, "RGBA frame")?;
@@ -561,15 +566,12 @@ impl Surface {
 				rgba.len()
 			)));
 		}
-		Ok(Surface::I420(I420::from_rgba(
-			rgba,
-			size.width.checked_mul(4).ok_or_else(|| {
-				Error::codec(anyhow::anyhow!(
-					"RGBA frame {size}: row stride is too large to represent"
-				))
-			})?,
-			size,
-		)?))
+		let stride = size.width.checked_mul(4).ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"RGBA frame {size}: row stride is too large to represent"
+			))
+		})?;
+		Ok(Surface::I420(I420::from_rgba(rgba, stride, size, Color::infer(size))?))
 	}
 
 	/// A copy scaled to `size`. GPU-backed surfaces stay on the GPU, except as
@@ -899,37 +901,104 @@ impl I420 {
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: byte length is too large to represent")))
 	}
 
-	/// Convert RGBA (`stride` bytes per row, >= `width * 4`) to I420 in
-	/// [`Color::infer`]'s color space for this size, limited range. Used by
-	/// [`Surface::rgba`] (tightly packed) and the screen-capture paths, whose
-	/// surfaces carry a driver-chosen row pitch.
-	pub(crate) fn from_rgba(rgba: &[u8], stride: u32, size: Size) -> Result<Self, Error> {
-		size.validate("RGBA frame")?;
-		let Size { width, height } = size;
-		let color = Color::infer(size);
-		let (range, matrix) = color.yuv();
-		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
-		rgba_to_yuv420(&mut planar, rgba, stride, range, matrix, YuvConversionMode::Balanced)
-			.map_err(|e| Error::codec(anyhow::anyhow!("rgba_to_yuv420 failed for {width}x{height}: {e}")))?;
-		Self::pack(&planar, size, Some(color))
+	/// Convert packed 8-bit RGB (3 bytes per pixel, R first) to I420 in `color`.
+	///
+	/// The bring-your-own-pixels entry point for an image you rendered or decoded
+	/// yourself: wrap the result in [`Surface::I420`] and a [`Frame`] to encode it.
+	/// `stride` is the source row pitch in bytes, at least `width * 3`, so a
+	/// buffer with padded rows (a GPU readback) converts in place. `rgb` must
+	/// hold `stride * height` bytes, padding of the last row included. Both
+	/// dimensions must be even and non-zero, so a caller rendering at an odd
+	/// size (a resizable window) crops or pads to an even one first.
+	///
+	/// `color`'s matrix and range pick the conversion and the whole value labels
+	/// the result, which an encoder writes into the bitstream, so the samples and
+	/// their label cannot disagree. [`Color::infer`] picks the matrix by
+	/// resolution, as [`Surface::rgba`] does, but labels standard-definition
+	/// frames with BT.601 primaries. sRGB content has BT.709 primaries at any
+	/// size, so pass [`Color::BT709`] for it, or
+	/// `Color { primaries: Primaries::Bt709, ..Color::infer(size) }` to keep the
+	/// matrix the size suggests. The RGB values are taken as already gamma-encoded,
+	/// what an 8-bit image holds, so no transfer function is applied. Each chroma
+	/// sample is the average of its 2x2 block. The conversion is SIMD where the
+	/// CPU supports it.
+	pub fn from_rgb(rgb: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
+		Self::convert(rgb, stride, size, color, "RGB", |planar, range, matrix| {
+			rgb_to_yuv420(planar, rgb, stride, range, matrix, YuvConversionMode::Balanced)
+		})
 	}
 
-	/// Convert BGRA to I420 in [`Color::infer`]'s color space for this size.
-	/// `stride` is the source row pitch in bytes (>= `width * 4`), so a padded
-	/// surface maps directly. Used by PipeWire capture's BGRx/BGRA shared-memory
-	/// buffers.
-	#[cfg(all(target_os = "linux", feature = "pipewire"))]
-	pub(crate) fn from_bgra(bgra: &[u8], stride: u32, size: Size) -> Result<Self, Error> {
-		use yuv::bgra_to_yuv420;
+	/// Convert packed 8-bit RGBA (4 bytes per pixel, R first, alpha ignored) to
+	/// I420 in `color`. `stride` is at least `width * 4`; otherwise the same as
+	/// [`from_rgb`](Self::from_rgb).
+	pub fn from_rgba(rgba: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
+		Self::convert(rgba, stride, size, color, "RGBA", |planar, range, matrix| {
+			rgba_to_yuv420(planar, rgba, stride, range, matrix, YuvConversionMode::Balanced)
+		})
+	}
 
-		size.validate("BGRA frame")?;
-		let Size { width, height } = size;
-		let color = Color::infer(size);
+	/// Convert packed 8-bit BGRA (4 bytes per pixel, B first, alpha ignored; also
+	/// BGRX) to I420 in `color`. `stride` is at least `width * 4`; otherwise the
+	/// same as [`from_rgb`](Self::from_rgb).
+	pub fn from_bgra(bgra: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
+		Self::convert(bgra, stride, size, color, "BGRA", |planar, range, matrix| {
+			bgra_to_yuv420(planar, bgra, stride, range, matrix, YuvConversionMode::Balanced)
+		})
+	}
+
+	/// Tightly packed RGBA in [`Color::infer`]'s space, the reference picture
+	/// the backend tests compare against.
+	#[cfg(test)]
+	pub(crate) fn from_rgba_inferred(rgba: &[u8], size: Size) -> Result<Self, Error> {
+		Self::from_rgba(rgba, size.width * 4, size, Color::infer(size))
+	}
+
+	/// Run one of the `yuv` crate's RGB to 4:2:0 conversions straight into a
+	/// tightly packed buffer, labelled with the `color` it converted to.
+	fn convert(
+		pixels: &[u8],
+		stride: u32,
+		size: Size,
+		color: Color,
+		what: &str,
+		convert: impl FnOnce(&mut YuvPlanarImageMut<'_, u8>, YuvRange, YuvStandardMatrix) -> Result<(), YuvError>,
+	) -> Result<Self, Error> {
+		size.validate(what)?;
+		// `yuv` accepts a last row without its padding but then skips the
+		// final row pair, leaving it black, so insist on whole rows.
+		let needed = stride as usize * size.height as usize;
+		if pixels.len() < needed {
+			return Err(Error::codec(anyhow::anyhow!(
+				"{what} {size} to I420: {} bytes, need {needed} for stride {stride}",
+				pixels.len()
+			)));
+		}
 		let (range, matrix) = color.yuv();
-		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
-		bgra_to_yuv420(&mut planar, bgra, stride, range, matrix, YuvConversionMode::Balanced)
-			.map_err(|e| Error::codec(anyhow::anyhow!("bgra_to_yuv420 failed for {width}x{height}: {e}")))?;
-		Self::pack(&planar, size, Some(color))
+		let mut data = vec![0u8; Self::len(size)?];
+		convert(&mut Self::planes(&mut data, size), range, matrix)
+			.map_err(|e| Error::codec(anyhow::anyhow!("{what} {size} to I420: {e}")))?;
+		let mut i420 = Self::new(size, data)?;
+		i420.color = Some(color);
+		Ok(i420)
+	}
+
+	/// Borrow a tightly packed I420 buffer as the `yuv` crate's three planes.
+	/// `data` is [`I420::len`] bytes for an even `size`.
+	fn planes(data: &mut [u8], size: Size) -> YuvPlanarImageMut<'_, u8> {
+		let Size { width, height } = size;
+		let luma = width as usize * height as usize;
+		let (y, chroma) = data.split_at_mut(luma);
+		let (u, v) = chroma.split_at_mut(luma / 4);
+		YuvPlanarImageMut {
+			y_plane: BufferStoreMut::Borrowed(y),
+			y_stride: width,
+			u_plane: BufferStoreMut::Borrowed(u),
+			u_stride: width / 2,
+			v_plane: BufferStoreMut::Borrowed(v),
+			v_stride: width / 2,
+			width,
+			height,
+		}
 	}
 
 	/// Pack strided Y/U/V planes (4:2:0, full-size luma, half-size chroma) into a
@@ -990,27 +1059,6 @@ impl I420 {
 		})
 	}
 
-	/// Convert tightly-packed RGB (`width * height * 3` bytes) to I420 in
-	/// [`Color::infer`]'s color space for this size. Used by [`Self::from_mjpeg`].
-	#[cfg(all(target_os = "linux", feature = "capture"))]
-	pub(crate) fn from_rgb(rgb: &[u8], size: Size) -> Result<Self, Error> {
-		use yuv::rgb_to_yuv420;
-
-		size.validate("RGB frame")?;
-		let Size { width, height } = size;
-		let stride = width.checked_mul(3).ok_or_else(|| {
-			Error::codec(anyhow::anyhow!(
-				"RGB frame {size}: row stride is too large to represent"
-			))
-		})?;
-		let color = Color::infer(size);
-		let (range, matrix) = color.yuv();
-		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
-		rgb_to_yuv420(&mut planar, rgb, stride, range, matrix, YuvConversionMode::Balanced)
-			.map_err(|e| Error::codec(anyhow::anyhow!("rgb_to_yuv420 failed for {width}x{height}: {e}")))?;
-		Self::pack(&planar, size, Some(color))
-	}
-
 	/// Decode one Motion-JPEG frame to I420 in [`Color::infer`]'s color space.
 	/// Used by the Linux V4L2 and PipeWire camera paths.
 	///
@@ -1034,7 +1082,12 @@ impl I420 {
 				"MJPEG frame is {w}x{h}, not the negotiated {size}"
 			)));
 		}
-		Self::from_rgb(&rgb, size)
+		let stride = size.width.checked_mul(3).ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"MJPEG frame {size}: row stride is too large to represent"
+			))
+		})?;
+		Self::from_rgb(&rgb, stride, size, Color::infer(size))
 	}
 
 	/// Convert packed YUYV (YUV 4:2:2, `stride` bytes per row) to I420. A chroma
@@ -1046,18 +1099,18 @@ impl I420 {
 
 		size.validate("YUYV frame")?;
 		let Size { width, height } = size;
-		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
+		let mut data = vec![0u8; Self::len(size)?];
 		let packed = YuvPackedImage {
 			yuy: yuyv,
 			yuy_stride: stride,
 			width,
 			height,
 		};
-		yuyv422_to_yuv420(&mut planar, &packed)
+		yuyv422_to_yuv420(&mut Self::planes(&mut data, size), &packed)
 			.map_err(|e| Error::codec(anyhow::anyhow!("yuyv422_to_yuv420 failed for {width}x{height}: {e}")))?;
 		// A chroma resample, not a color conversion: these samples are in
 		// whatever space the camera produced, which the caller names if it can.
-		Self::pack(&planar, size, None)
+		Self::new(size, data)
 	}
 
 	/// Split tightly-packed NV12 (Y plane `width * height`, then interleaved UV
@@ -1151,21 +1204,6 @@ impl I420 {
 			data,
 			color: self.color,
 		})
-	}
-
-	/// Flatten the three planes of a freshly-converted image into one tightly
-	/// packed I420 buffer (Y, then U, then V).
-	/// `color` is what the caller's conversion produced: the RGB conversions pick
-	/// a matrix, so they know it outright, while a caller that only resamples
-	/// chroma passes `None` and leaves the samples' space open.
-	fn pack(planar: &YuvPlanarImageMut<u8>, size: Size, color: Option<Color>) -> Result<Self, Error> {
-		let mut data = Vec::with_capacity(Self::len(size)?);
-		data.extend_from_slice(planar.y_plane.borrow());
-		data.extend_from_slice(planar.u_plane.borrow());
-		data.extend_from_slice(planar.v_plane.borrow());
-		let mut packed = Self::new(size, data)?;
-		packed.color = color;
-		Ok(packed)
 	}
 
 	fn luma_len(&self) -> usize {
@@ -3118,7 +3156,7 @@ mod tests {
 
 		let size = Size::new(64, 64);
 		let rgba = vec![0u8; size.pixels() as usize * 4];
-		let converted = I420::from_rgba(&rgba, size.width * 4, size).expect("rgba to i420");
+		let converted = I420::from_rgba(&rgba, size.width * 4, size, crate::Color::infer(size)).expect("rgba to i420");
 		assert_eq!(
 			converted.color(),
 			Some(Color::BT601),
@@ -3302,6 +3340,187 @@ mod tests {
 		assert!(Surface::rgba(&ok, Size::new(0, 32)).is_err());
 	}
 
+	/// One picture in every packed layout the public conversions take, built
+	/// from the same RGB pixels so the three must agree.
+	fn packed_layouts(rgb: &[u8]) -> [(&'static str, Vec<u8>); 3] {
+		let rgba = rgb
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.flat_map(|&[r, g, b]| [r, g, b, 255])
+			.collect();
+		let bgra = rgb
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.flat_map(|&[r, g, b]| [b, g, r, 255])
+			.collect();
+		[("rgb", rgb.to_vec()), ("rgba", rgba), ("bgra", bgra)]
+	}
+
+	fn from_packed(
+		layout: &str,
+		pixels: &[u8],
+		stride: u32,
+		size: Size,
+		color: crate::Color,
+	) -> Result<I420, crate::Error> {
+		match layout {
+			"rgb" => I420::from_rgb(pixels, stride, size, color),
+			"rgba" => I420::from_rgba(pixels, stride, size, color),
+			"bgra" => I420::from_bgra(pixels, stride, size, color),
+			other => unreachable!("{other}"),
+		}
+	}
+
+	fn bytes_per_pixel(layout: &str) -> u32 {
+		match layout {
+			"rgb" => 3,
+			_ => 4,
+		}
+	}
+
+	/// Solid colors land on the textbook 8-bit Y'CbCr values of the requested
+	/// space, whatever the layout, and the result is labelled with that space.
+	#[test]
+	fn packed_rgb_converts_to_the_textbook_values() {
+		use crate::Color;
+		use crate::color::Range;
+
+		let full = |color: Color| color.with_range(Range::Full);
+		let cases: [(Color, [u8; 3], [u8; 3]); 9] = [
+			(Color::BT601, [255, 0, 0], [81, 90, 240]),
+			(Color::BT601, [0, 255, 0], [145, 54, 34]),
+			(Color::BT601, [0, 0, 255], [41, 240, 110]),
+			(Color::BT601, [255, 255, 255], [235, 128, 128]),
+			(Color::BT601, [0, 0, 0], [16, 128, 128]),
+			(Color::BT709, [255, 0, 0], [63, 102, 240]),
+			(Color::BT709, [0, 255, 0], [173, 42, 26]),
+			(full(Color::BT709), [255, 0, 0], [54, 99, 255]),
+			(full(Color::BT601), [255, 255, 255], [255, 128, 128]),
+		];
+		// Small enough to infer BT.601, so a BT.709 result shows the requested
+		// space was used rather than the guess.
+		let size = Size::new(8, 4);
+		for (color, rgb, expected) in cases {
+			let pixels = rgb.repeat(size.pixels() as usize);
+			for (layout, packed) in packed_layouts(&pixels) {
+				let stride = size.width * bytes_per_pixel(layout);
+				let i420 = from_packed(layout, &packed, stride, size, color).unwrap();
+				assert_eq!(i420.color(), Some(color), "{layout} label");
+				for (plane, (name, want)) in [i420.y(), i420.u(), i420.v()].into_iter().zip([
+					("Y", expected[0]),
+					("U", expected[1]),
+					("V", expected[2]),
+				]) {
+					for &got in plane {
+						assert!(
+							got.abs_diff(want) <= 1,
+							"{layout} {color:?} {rgb:?}: {name} is {got}, expected {want}"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	/// Each chroma sample covers its whole 2x2 block, not just the top-left
+	/// pixel: a block of two red and two blue pixels gets the chroma of their
+	/// average, not of red.
+	#[test]
+	fn packed_rgb_chroma_averages_each_block() {
+		use crate::Color;
+
+		let size = Size::new(2, 2);
+		let rgb = [255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0];
+		let average = Color::BT601.coefficients().apply([128, 0, 128]);
+		for (layout, packed) in packed_layouts(&rgb) {
+			let stride = size.width * bytes_per_pixel(layout);
+			let i420 = from_packed(layout, &packed, stride, size, Color::BT601).unwrap();
+			let got = [i420.u()[0], i420.v()[0]];
+			assert!(
+				got[0].abs_diff(average[1]) <= 1 && got[1].abs_diff(average[2]) <= 1,
+				"{layout}: chroma {got:?}, expected the block average {:?}",
+				&average[1..]
+			);
+		}
+	}
+
+	/// A padded row pitch converts the same pixels as a tight one; anything that
+	/// is not a whole even-sized picture is refused rather than read short.
+	#[test]
+	fn packed_rgb_checks_its_geometry() {
+		use crate::Color;
+
+		let size = Size::new(6, 4);
+		let rgb: Vec<u8> = (0..size.pixels() as usize * 3).map(|i| (i * 7) as u8).collect();
+		for (layout, packed) in packed_layouts(&rgb) {
+			let bpp = bytes_per_pixel(layout);
+			let row = (size.width * bpp) as usize;
+			let tight = from_packed(layout, &packed, row as u32, size, Color::BT601).unwrap();
+
+			let pad = 10;
+			let padded: Vec<u8> = packed
+				.chunks_exact(row)
+				.flat_map(|line| line.iter().copied().chain(std::iter::repeat_n(0xee, pad)))
+				.collect();
+			let strided = from_packed(layout, &padded, (row + pad) as u32, size, Color::BT601).unwrap();
+			assert_eq!(strided.data(), tight.data(), "{layout}: padding changed the picture");
+			assert!(
+				from_packed(
+					layout,
+					&padded[..padded.len() - pad],
+					(row + pad) as u32,
+					size,
+					Color::BT601
+				)
+				.is_err(),
+				"{layout}: last row without its padding"
+			);
+
+			let convert = |pixels: &[u8], stride: usize, size: Size| {
+				from_packed(layout, pixels, stride as u32, size, Color::BT601)
+			};
+			assert!(convert(&packed, row, Size::new(5, 4)).is_err(), "{layout}: odd width");
+			assert!(convert(&packed, row, Size::new(6, 3)).is_err(), "{layout}: odd height");
+			assert!(convert(&packed, row, Size::new(0, 4)).is_err(), "{layout}: zero width");
+			assert!(
+				convert(&packed[..packed.len() - 1], row, size).is_err(),
+				"{layout}: short buffer"
+			);
+			assert!(convert(&packed, row - 1, size).is_err(), "{layout}: stride below a row");
+		}
+	}
+
+	/// Converting to I420 and back through [`Surface::to_rgba`] returns a smooth
+	/// picture close to what went in, in a space the size would not have
+	/// guessed: the label the conversion writes is the one the way back reads.
+	#[test]
+	fn packed_rgb_round_trips_through_to_rgba() {
+		use crate::Color;
+		use crate::color::Range;
+
+		let size = Size::new(64, 48);
+		let rgb: Vec<u8> = (0..size.height)
+			.flat_map(|y| (0..size.width).flat_map(move |x| [(x * 4) as u8, (y * 5) as u8, (255 - x * 2 - y) as u8]))
+			.collect();
+		let full709 = Color::BT709.with_range(Range::Full);
+		for color in [Color::BT601, Color::BT709, full709] {
+			for (layout, packed) in packed_layouts(&rgb) {
+				let stride = size.width * bytes_per_pixel(layout);
+				let i420 = from_packed(layout, &packed, stride, size, color).unwrap();
+				let back = Surface::I420(i420).to_rgba(&crate::convert::Config::default()).unwrap();
+				let mut worst = 0;
+				for (src, out) in rgb.as_chunks::<3>().0.iter().zip(back.data().as_chunks::<4>().0) {
+					for c in 0..3 {
+						worst = worst.max(src[c].abs_diff(out[c]));
+					}
+				}
+				assert!(worst <= 6, "{layout} {color:?}: round trip is off by up to {worst}");
+			}
+		}
+	}
+
 	/// Consuming a CPU surface moves its allocation without dropping the size or
 	/// color. A transposed image has the same byte count, so bytes alone could not
 	/// preserve which geometry the caller declared.
@@ -3405,7 +3624,7 @@ mod tests {
 
 		let red = |size: Size| {
 			let rgba = [255u8, 0, 0, 255].repeat(size.pixels() as usize);
-			I420::from_rgba(&rgba, size.width * 4, size).unwrap()
+			I420::from_rgba(&rgba, size.width * 4, size, crate::Color::infer(size)).unwrap()
 		};
 
 		// Decode with the matrix a player picks for an untagged stream of this

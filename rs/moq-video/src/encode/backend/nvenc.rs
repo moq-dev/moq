@@ -1073,7 +1073,7 @@ mod tests {
 		};
 
 		let rgba = gradient_rgba(w, h);
-		let expected = crate::frame::I420::from_rgba(&rgba, w * 4, crate::Size::new(w, h)).unwrap();
+		let expected = crate::frame::I420::from_rgba_inferred(&rgba, crate::Size::new(w, h)).unwrap();
 
 		let decode_config = crate::decode::Config {
 			backend: crate::decode::Backend::Software,
