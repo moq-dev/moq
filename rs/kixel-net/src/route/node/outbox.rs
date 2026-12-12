@@ -13,6 +13,9 @@
 //! what was queued before one goes before it. Within that, a closed session (`Dead`) goes
 //! first, while the routes it names stand at the peer, then what starts, then what
 //! changes, then what goes, so a claim moving between claimants arrives before it leaves.
+//! Arrivals go ahead of a claimant's departures only under a floor the router queued them
+//! at. Announcements to an endpoint or scoped neighbour go the other way: what goes makes
+//! room first, unless what arrives at its path stands in for it.
 //!
 //! A peer that keeps up never meets any of that: what the router queues waits as queued
 //! while the outbox holds nothing coalesced, until a later flush brings it past [`RAW`]
@@ -81,6 +84,9 @@ struct Epoch {
 	arrive: BTreeMap<Broadcast, Arrive>,
 	/// Claims the peer holds that go, and why.
 	depart: BTreeMap<Broadcast, Change>,
+	/// Those of `depart` another claim arriving at the same path stands in for, which go
+	/// once it arrived.
+	replaced: BTreeMap<Broadcast, Change>,
 	/// The markers after it: nothing queued later joins it.
 	markers: VecDeque<Marker>,
 }
@@ -112,7 +118,7 @@ struct Origin {
 	route: Route,
 	/// The peer's copy of the claims starts empty before these: the route starts here.
 	fresh: bool,
-	claims: Claims,
+	claims: BTreeMap<Broadcast, Pending>,
 	/// How many of `claims` are live.
 	lives: usize,
 	/// The newest floor queued, and the one queued before it, which the arrivals may go
@@ -121,45 +127,6 @@ struct Origin {
 	mid: Option<Rev>,
 	/// When its newest claims message was queued.
 	seq: u64,
-}
-
-/// The claim changes to send one forwarding node's peer.
-enum Claims {
-	/// One message's, as the router queued it, each claim once: what a peer that keeps up
-	/// is sent, unchanged.
-	One(Vec<(Broadcast, Change)>, Vec<bool>),
-	/// Several messages', coalesced per claim.
-	Many(BTreeMap<Broadcast, Pending>),
-}
-
-impl Default for Claims {
-	fn default() -> Self {
-		Self::Many(BTreeMap::new())
-	}
-}
-
-impl Claims {
-	fn len(&self) -> usize {
-		match self {
-			Self::One(changes, _) => changes.len(),
-			Self::Many(claims) => claims.len(),
-		}
-	}
-
-	/// The changes coalesced per claim.
-	fn many(&mut self) -> &mut BTreeMap<Broadcast, Pending> {
-		if let Self::One(changes, held) = self {
-			let changes = std::mem::take(changes).into_iter().zip(std::mem::take(held));
-			let claims = changes
-				.map(|((broadcast, change), held)| (broadcast, Pending { change, held }))
-				.collect();
-			*self = Self::Many(claims);
-		}
-		match self {
-			Self::Many(claims) => claims,
-			Self::One(..) => unreachable!("coalesced above"),
-		}
-	}
 }
 
 struct Pending {
@@ -183,7 +150,7 @@ impl Origin {
 		Self {
 			route,
 			fresh,
-			claims: Claims::default(),
+			claims: BTreeMap::new(),
 			lives: 0,
 			floor: None,
 			mid: None,
@@ -193,7 +160,7 @@ impl Origin {
 
 	/// The peer drops its copy of the claims.
 	fn clear(&mut self) {
-		self.claims = Claims::default();
+		self.claims.clear();
 		self.lives = 0;
 		self.floor = None;
 		self.mid = None;
@@ -204,19 +171,6 @@ impl Origin {
 	/// it as the router sees it.
 	fn queue(&mut self, changes: Vec<(Broadcast, Change)>, mut existed: Vec<bool>) {
 		existed.resize(changes.len(), true);
-		// The first since the last sent goes as it came, unless a claim in it never reached
-		// the peer and goes.
-		if self.claims.len() == 0 {
-			let held: Vec<bool> = existed.iter().map(|existed| *existed && !self.fresh).collect();
-			let gone = |((_, change), held): (&(Broadcast, Change), &bool)| !held && !matches!(change, Change::Live(_));
-			if !changes.iter().zip(&held).any(gone) {
-				self.lives = (changes.iter())
-					.filter(|(_, change)| matches!(change, Change::Live(_)))
-					.count();
-				self.claims = Claims::One(changes, held);
-				return;
-			}
-		}
 		for ((broadcast, change), existed) in changes.into_iter().zip(existed) {
 			self.change(broadcast, change, existed);
 		}
@@ -225,7 +179,7 @@ impl Origin {
 	fn change(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
 		let live = matches!(change, Change::Live(_));
 		let fresh = self.fresh;
-		match self.claims.many().entry(broadcast) {
+		match self.claims.entry(broadcast) {
 			Entry::Vacant(entry) => {
 				let held = existed && !fresh;
 				if live || held {
@@ -248,22 +202,13 @@ impl Origin {
 	/// Take every claim, or only the live ones, as changes to send.
 	fn take(&mut self, lives: bool) -> Vec<(Broadcast, Change)> {
 		self.lives = 0;
-		let claims = match (std::mem::take(&mut self.claims), lives) {
-			(Claims::One(changes, _), false) => return changes,
-			(claims, false) => claims,
-			(mut claims, true) => {
-				let (live, gone) = std::mem::take(claims.many())
-					.into_iter()
-					.partition(|(_, pending)| matches!(pending.change, Change::Live(_)));
-				self.claims = Claims::Many(gone);
-				Claims::Many(live)
-			}
-		};
-		let Claims::Many(claims) = claims else {
-			unreachable!("returned above")
-		};
-		claims
-			.into_iter()
+		let mut claims = std::mem::take(&mut self.claims);
+		if lives {
+			let gone;
+			(claims, gone) = (claims.into_iter()).partition(|(_, pending)| matches!(pending.change, Change::Live(_)));
+			self.claims = gone;
+		}
+		(claims.into_iter())
 			.map(|(broadcast, pending)| (broadcast, pending.change))
 			.collect()
 	}
@@ -281,6 +226,7 @@ impl Epoch {
 			&& self.drain.is_empty()
 			&& self.arrive.is_empty()
 			&& self.depart.is_empty()
+			&& self.replaced.is_empty()
 	}
 
 	/// The next message of what was queued before the markers, or `None` once all of it
@@ -335,7 +281,7 @@ impl Epoch {
 		// Claims of a route the peer does not hold say nothing to it.
 		self.origins.retain(|id, origin| {
 			if !wire.contains_key(id) && !matches!(origin.route, Route::End) {
-				origin.claims = Claims::default();
+				origin.claims.clear();
 				origin.lives = 0;
 				origin.floor = None;
 			}
@@ -359,6 +305,23 @@ impl Epoch {
 				return Some(Msg::Drain { node });
 			}
 		}
+		// What goes first, making room for what arrives, unless something arrives at its
+		// path to stand in for it.
+		while let Some(entry) = self.depart.first_entry() {
+			let (broadcast, change) = entry.remove_entry();
+			let below = self.arrive.range(..&broadcast).next_back();
+			let above = self.arrive.range(&broadcast..).next();
+			if below
+				.into_iter()
+				.chain(above)
+				.any(|(arriving, _)| arriving.0 == broadcast.0)
+			{
+				self.replaced.insert(broadcast, change);
+				continue;
+			}
+			let changes = vec![(broadcast, change)];
+			return Some(Msg::Announce { changes });
+		}
 		if let Some(mut entry) = self.arrive.first_entry() {
 			let broadcast = entry.key().clone();
 			let claim = match entry.get_mut().taken.take() {
@@ -371,7 +334,7 @@ impl Epoch {
 			let changes = vec![(broadcast, Change::Live(claim))];
 			return Some(Msg::Announce { changes });
 		}
-		if let Some((broadcast, change)) = self.depart.pop_first() {
+		if let Some((broadcast, change)) = self.replaced.pop_first() {
 			let changes = vec![(broadcast, change)];
 			return Some(Msg::Announce { changes });
 		}
@@ -507,7 +470,12 @@ impl Outbox {
 				if matches!(pending.route, Route::End) {
 					return;
 				}
-				pending.mid = pending.floor.replace(floor);
+				// The arrivals may go ahead under the floor before only where that floor is
+				// theirs: all queued before it arrives, and this message only takes away. A
+				// peer that heard that floor another way ignores what it says again.
+				let lives = pending.lives == pending.claims.len() && pending.lives > 0;
+				let takes = (changes.iter()).all(|(_, change)| !matches!(change, Change::Live(_)));
+				pending.mid = pending.floor.replace(floor).filter(|_| lives && takes);
 				pending.seq = seq;
 				pending.queue(changes, existed);
 			}
@@ -560,6 +528,7 @@ impl Outbox {
 	/// The router offered `origin`'s route, or ended it with `None`. With `held`, the peer
 	/// held a route to it before, as the router sees it.
 	fn route(&mut self, id: NodeName, offer: Option<Offer>, held: bool) {
+		let wired = self.wire.contains_key(&id);
 		let epoch = self.open();
 		match (epoch.origins.entry(id), offer) {
 			(Entry::Vacant(entry), Some(offer)) => {
@@ -579,8 +548,8 @@ impl Outbox {
 			}
 			(Entry::Occupied(mut entry), None) => {
 				let origin = entry.get_mut();
-				// A route that started in this epoch never reached the peer.
-				let started = matches!(origin.route, Route::Offer(_)) && origin.fresh;
+				// A route that started in this epoch and never reached the peer.
+				let started = matches!(origin.route, Route::Offer(_)) && origin.fresh && !wired;
 				match started {
 					true => _ = entry.remove(),
 					false => {
@@ -672,6 +641,7 @@ impl Outbox {
 				+ epoch.drain.len()
 				+ epoch.arrive.len()
 				+ epoch.depart.len()
+				+ epoch.replaced.len()
 				+ epoch.markers.len()
 		};
 		self.asks.len() + self.weight + self.epochs.iter().map(epoch).sum::<usize>()
@@ -691,7 +661,11 @@ impl Epoch {
 		match change {
 			Change::Live(claim) => {
 				let was = self.arrive.remove(&broadcast);
-				let held = match self.depart.remove(&broadcast) {
+				let departed = self
+					.depart
+					.remove(&broadcast)
+					.or_else(|| self.replaced.remove(&broadcast));
+				let held = match departed {
 					Some(_) => true,
 					None => was.as_ref().map_or(existed, |was| was.held),
 				};
@@ -706,6 +680,10 @@ impl Epoch {
 				self.arrive.insert(broadcast, Arrive { claim, held, taken });
 			}
 			gone => {
+				if let Some(was) = self.replaced.get_mut(&broadcast) {
+					*was = gone;
+					return;
+				}
 				let held = match self.arrive.remove(&broadcast) {
 					Some(was) => was.held,
 					None => existed || self.depart.contains_key(&broadcast),

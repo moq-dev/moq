@@ -97,9 +97,14 @@ async fn a_backpressured_routing_link_stays_open_and_converges() {
 		}
 	}
 	assert_eq!(started.len(), STABLE);
-	// What `A` sent once `B` read again was a delta of its table, not every churned change.
-	let churned = updates.keys().filter(|prefix| prefix.starts_with("churn/")).count();
-	assert!(churned <= CHURN, "{churned} churned broadcasts reached `B`");
+	// What `A` sent once `B` read again was a delta of its table, not every churned change:
+	// at most the round it was writing when `B` stopped reading, where a log would replay
+	// every round's start and end of each churned broadcast.
+	let churned: usize = (updates.iter())
+		.filter(|(prefix, _)| prefix.starts_with("churn/"))
+		.map(|(_, kinds)| kinds.len())
+		.sum();
+	assert!(churned <= 2 * CHURN, "{churned} churned updates reached `B`");
 }
 
 #[kio::test]

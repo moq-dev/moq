@@ -325,3 +325,83 @@ fn a_large_flush_to_a_peer_that_kept_up_is_sent_as_queued() {
 	assert!(outbox.epochs.is_empty(), "coalesced");
 	assert_eq!(sent(&mut outbox), [ask, snapshot, Msg::Synced(Path::empty())]);
 }
+
+/// A route the peer was sent, then changed and withdrawn before the rest of it was sent,
+/// still ends at the peer.
+#[test]
+fn a_route_sent_then_withdrawn_ends_at_the_peer() {
+	let mut outbox = eager();
+	let path = [hop(9, 0), hop(1, 1)];
+	route(&mut outbox, Some(offer(&path)), false);
+	claims(&mut outbox, vec![(cast("a"), live(1, false))], &[false], 1);
+	let start = Msg::Route {
+		origin: ORIGIN,
+		offer: Some(offer(&path)),
+	};
+	assert_eq!(outbox.pop(), Some(start));
+	route(&mut outbox, Some(offer(&[hop(9, 0), hop(2, 2)])), true);
+	route(&mut outbox, None, true);
+	let end = Msg::Route {
+		origin: ORIGIN,
+		offer: None,
+	};
+	assert_eq!(sent(&mut outbox), [end]);
+}
+
+/// Arrivals go ahead of what goes under the floor before only when that floor is theirs;
+/// otherwise the whole delta goes under the newest floor.
+#[test]
+fn arrivals_go_ahead_only_under_their_own_floor() {
+	let claim = |changes, floor| Msg::Claims {
+		origin: ORIGIN,
+		changes,
+		floor,
+	};
+	// Arrived at 2, then went at 3: each under its own floor.
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	claims(&mut outbox, vec![(cast("b"), live(1, false))], &[false], 2);
+	claims(&mut outbox, vec![(cast("a"), Change::Lost)], &[true], 3);
+	assert_eq!(
+		sent(&mut outbox),
+		[
+			claim(vec![(cast("b"), live(1, false))], 2),
+			claim(vec![(cast("a"), Change::Lost)], 3),
+		]
+	);
+	// Went at 2, then arrived at 3: the arrival never goes under 2.
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	claims(&mut outbox, vec![(cast("a"), Change::Lost)], &[true], 2);
+	claims(&mut outbox, vec![(cast("b"), live(1, false))], &[false], 3);
+	assert_eq!(
+		sent(&mut outbox),
+		[claim(vec![(cast("a"), Change::Lost), (cast("b"), live(1, false))], 3)]
+	);
+}
+
+/// What goes makes room before what arrives, so a peer near its cap stays under it, unless
+/// what arrives stands in for it at the same path.
+#[test]
+fn announcements_make_room_before_they_arrive() {
+	let mut outbox = eager();
+	let at = |path: &str, identity: &str| (Path::new(path).unwrap(), identity.parse().unwrap());
+	let announce = |outbox: &mut Outbox, broadcast: Broadcast, change, existed| {
+		let changes = vec![(broadcast, change)];
+		outbox.flushed([queued(Msg::Announce { changes }, &[existed])]);
+	};
+	announce(&mut outbox, at("a", "i"), Change::Ended, true);
+	announce(&mut outbox, at("b", "i"), live(1, false), false);
+	announce(&mut outbox, at("c", "j"), live(1, false), false);
+	announce(&mut outbox, at("c", "i"), Change::Ended, true);
+	let told = |broadcast, change| Msg::Announce {
+		changes: vec![(broadcast, change)],
+	};
+	assert_eq!(
+		sent(&mut outbox),
+		[
+			told(at("a", "i"), Change::Ended),
+			told(at("b", "i"), live(1, false)),
+			told(at("c", "j"), live(1, false)),
+			told(at("c", "i"), Change::Ended),
+		]
+	);
+}
