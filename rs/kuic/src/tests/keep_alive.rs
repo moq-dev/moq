@@ -65,13 +65,23 @@ fn stale_within_two_intervals_and_live_once_healed() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, _) = connect();
 
-	let before = pings(&mut pair, client_ch);
+	// The peer answers immediately on this zero-latency path. Each probe follows
+	// the last answer by the configured interval minus up to an eighth of jitter.
+	let mut last = pair.time;
+	let mut count = pings(&mut pair, client_ch);
 	let end = pair.time.saturating_add(Duration::from_secs(20));
-	run(&mut pair, end, |pair, _| {
-		assert!(!pair.client_conn_mut(client_ch).is_stale())
+	run(&mut pair, end, |pair, at| {
+		assert!(!pair.client_conn_mut(client_ch).is_stale());
+		let sent = pings(pair, client_ch);
+		if sent != count {
+			assert_eq!(sent, count + 1);
+			let gap = at - last;
+			assert!((PROBE * 7 / 8..=PROBE).contains(&gap), "probe gap {gap:?}");
+			last = at;
+			count = sent;
+		}
 	});
-	let idle = pings(&mut pair, client_ch) - before;
-	assert!((15..=21).contains(&idle), "{idle} pings in 20 s");
+	assert!(end - last <= PROBE);
 
 	pair.to_server = collapsed();
 	pair.to_client = collapsed();
@@ -404,25 +414,23 @@ fn unacknowledged_excess(probe: bool, secs: u64) -> u64 {
 }
 
 /// A peer that keeps talking but never acknowledges draws a probe per interval for as long as
-/// it goes on, yet only the latest 32 stay tracked, so they hold at most that many PING-only
+/// it goes on, yet only the latest 32 stay tracked, so they hold at most that many probe
 /// packets past the congestion window and the sent history cannot grow without bound
 #[test]
 fn unacknowledging_peer_keeps_probes_within_the_window() {
 	let _guard = subscribe();
 	// Over 28 s probing draws about 18 probes from a peer pinging every 1.5 s.
-	let bound = unacknowledged_excess(false, 28) + 32 * PING_ONLY;
+	let bound = unacknowledged_excess(false, 28) + 32 * PROBE_SIZE;
 	let excess = unacknowledged_excess(true, 28);
 	assert!(excess <= bound, "{excess} bytes past the window, past {bound}");
 }
 
-/// The most a PING-only probe takes on the wire: a short header, a PING, padding for header
-/// protection, and the AEAD tag
-const PING_ONLY: u64 = 64;
+/// A short header, PING, IMMEDIATE_ACK, padding for header protection and the AEAD tag
+const PROBE_SIZE: u64 = 64;
 
-/// A probe past a full window carries a PING alone, never the stream data waiting behind the
-/// window, so a dead path costs a few dozen bytes per probe interval rather than a datagram each
+/// A probe past a full window requests an immediate ACK without carrying queued stream data
 #[test]
-fn full_window_probe_carries_only_a_ping() {
+fn full_window_probe_requests_feedback_without_stream_data() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
@@ -466,8 +474,9 @@ fn full_window_probe_carries_only_a_ping() {
 	}
 	let after = conn.stats().frame_tx;
 	assert!(after.ping > before.ping, "sent {sizes:?}");
+	assert_eq!(after.immediate_ack - before.immediate_ack, after.ping - before.ping);
 	assert_eq!(after.stream, before.stream, "sent {sizes:?}");
-	assert!(sizes.iter().all(|&size| size as u64 <= PING_ONLY), "sent {sizes:?}");
+	assert!(sizes.iter().all(|&size| size as u64 <= PROBE_SIZE), "sent {sizes:?}");
 }
 
 /// A send rate cap holds the probes too: a peer that answers every probe draws one per interval,
@@ -496,7 +505,7 @@ fn probes_keep_to_the_send_rate_cap() {
 	let sent = conn.stats().udp_tx.bytes - before;
 	// A full burst, the rate after it, and the ACKs of the server's own PINGs, which the cap
 	// never holds back.
-	let allowed = RATE + RATE * SECS + 2 * PING_ONLY;
+	let allowed = RATE + RATE * SECS + 2 * PROBE_SIZE;
 	assert!(sent <= allowed, "{sent} bytes in {SECS} s, past {allowed}");
 }
 

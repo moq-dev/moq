@@ -142,7 +142,7 @@ impl Config {
 		let failover_delay = resolved.race;
 		let resolution_delay = resolved.resolution_delay;
 		let tls_host_name = config.tls.host_name.clone();
-		let client_cert = config.tls.has_client_cert();
+		let client_cert = crate::tls::has_client_cert(&config.tls);
 		let mut policy = moq_net::reconnect::Config::default();
 		policy.backoff = config.backoff.resolve();
 		policy.goaway = config.goaway.resolve();

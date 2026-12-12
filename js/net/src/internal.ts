@@ -1919,6 +1919,11 @@ interface Hooks {
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */
 	unlisted: (target: BroadcastConsumer) => boolean;
+	/**
+	 * End a broadcast consumed from a session for good, whichever handles still hold it: the
+	 * session's end, where {@link BroadcastConsumer.close} only releases one handle.
+	 */
+	endBroadcast: (target: BroadcastConsumer) => void;
 }
 
 /** Filled in by each owning module as it loads. */

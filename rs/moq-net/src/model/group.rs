@@ -2115,30 +2115,49 @@ impl Producer {
 	}
 
 	fn create(info: Info, track: track::Info, cache: Arc<cache::Track>, meta: bool) -> Self {
-		let state = kio::Producer::<GroupState>::default();
 		let charge = cache.charge();
 		let access = charge.access();
-		let (log, pace) = {
-			let mut state = state.write().ok().expect("a new group is open");
-			state.meta = meta;
-			if track.compressed() && !meta {
-				state.flate = Some(Box::new(Flate::new(
-					Arc::new(Plain::new(charge.extra())),
-					charge.extra(),
-				)));
-			}
-			if let Some(report) = cache.report(&charge) {
-				state.pace.report(report);
-			}
-			state.charge = charge;
-			(state.log.reader(), state.pace.clone())
+		let flate = (track.compressed() && !meta)
+			.then(|| Box::new(Flate::new(Arc::new(Plain::new(charge.extra())), charge.extra())));
+		let log = kio::log::Writer::default();
+		let log_reader = log.reader();
+		let pace = Arc::new(Pace::default());
+		if let Some(report) = cache.report(&charge) {
+			pace.report(report);
+		}
+		let group_state = GroupState {
+			content: None,
+			log,
+			front: VecDeque::new(),
+			relay: None,
+			flate,
+			meta,
+			partial: None,
+			offset: 0,
+			next_index: 0,
+			limit: None,
+			range_end: None,
+			cache: 0,
+			charge,
+			timeline: Timeline::Empty,
+			origin: Origin::Unchecked,
+			keyed: false,
+			outcome: Outcome::Open,
+			handoff: Mutex::new(Weak::new()),
+			wrote: false,
+			adopted: None,
+			pace: pace.clone(),
+			held: AtomicBool::new(false),
+			#[cfg(feature = "async")]
+			timed_last: Mutex::new(None),
 		};
+		let state = kio::Producer::new(group_state);
 		let alive = Arc::new(Alive {
 			fall: AtomicU8::new(Fall::Live as u8),
 			checked: AtomicBool::new(false),
 			started: AtomicBool::new(false),
 			access,
-			log,
+			log: log_reader,
 			pace,
 			created: super::clock::now(),
 			meta,
@@ -3959,6 +3978,7 @@ impl Handle {
 				prefetch: Prefetch::default(),
 				raw: false,
 				partial: false,
+				saw_partial: false,
 				compressed: self.track.compressed() && !self.alive.meta,
 				cache: self.cache.clone(),
 				alive: self.alive.clone(),
@@ -4380,6 +4400,10 @@ struct Cursor {
 	// after it follows its commit, so it can leave this set.
 	partial: bool,
 
+	// Whether the last whole-frame read observed an uncommitted in-flight frame when it parked,
+	// so callers that only fall back to streaming for chunked frames can skip `poll_next_frame`.
+	saw_partial: bool,
+
 	// Whether the group is compressed, so a plain read inflates under the state's lock.
 	compressed: bool,
 
@@ -4402,6 +4426,7 @@ impl Clone for Cursor {
 			prefetch: Prefetch::default(),
 			raw: self.raw,
 			partial: self.partial,
+			saw_partial: false,
 			compressed: self.compressed,
 			cache: self.cache.clone(),
 			alive: self.alive.clone(),
@@ -4580,6 +4605,13 @@ impl Consumer {
 		self.cursor.state.read().relay.as_ref()?.end_object.clone()
 	}
 
+	/// Whether the last parked [`Self::poll_read_objects`] observed an in-flight chunked frame
+	/// that [`Self::poll_next_frame`] may stream before it commits.
+	#[cfg(feature = "async")]
+	pub(crate) fn saw_partial(&self) -> bool {
+		self.cursor.saw_partial
+	}
+
 	/// Fill a private batch without losing metadata through the public frame view.
 	#[cfg(feature = "async")]
 	pub(crate) fn poll_read_objects<const N: usize>(
@@ -4588,9 +4620,22 @@ impl Consumer {
 		out: &mut arrayvec::ArrayVec<frame::Object, N>,
 	) -> Poll<Result<usize>> {
 		out.clear();
+		let mut short_refill = false;
+		let unbounded_refill = !self.cursor.compressed || self.cursor.raw;
 		while !out.is_full() {
+			// A short refill pulled fewer than `Prefetch::CAP` frames, so draining it
+			// leaves no further committed frame ready yet.
+			if !out.is_empty() && self.cursor.prefetch.is_drained() && short_refill {
+				break;
+			}
+			let was_drained = self.cursor.prefetch.is_drained();
 			match self.poll_read_object(waiter) {
-				Poll::Ready(Ok(Some(frame))) => out.push(frame),
+				Poll::Ready(Ok(Some(frame))) => {
+					out.push(frame);
+					if was_drained {
+						short_refill = unbounded_refill && self.cursor.prefetch.len() < Prefetch::CAP;
+					}
+				}
 				Poll::Ready(Ok(None)) => break,
 				Poll::Ready(Err(err)) if out.is_empty() => return Poll::Ready(Err(err)),
 				Poll::Ready(Err(_)) => break,
@@ -5987,6 +6032,8 @@ impl Cursor {
 		// can fill.
 		let prefetch = &mut self.prefetch;
 		let raw = self.raw;
+		let saw_partial = &mut self.saw_partial;
+		*saw_partial = false;
 		let res = self.state.poll(waiter, |state| {
 			state.check_read(index, raw)?;
 			// Frames committed since the log was read, or adopted below it. `fill` always
@@ -6001,6 +6048,7 @@ impl Cursor {
 			}
 			// Nothing completed at `index`: an in-flight tail waits, otherwise resolve
 			// the terminal state (whole-frame reads never stream the partial).
+			*saw_partial = state.partial.is_some();
 			state.poll_terminal(index).map_ok(|()| None)
 		});
 

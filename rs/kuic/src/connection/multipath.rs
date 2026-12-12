@@ -627,6 +627,7 @@ impl Conn<Many> {
 	pub(super) fn switch_data_path(&mut self, to: PathId) {
 		debug!(from = %self.route.data_path, to = %to, "moving data to another path");
 		self.route.data_path = to;
+		self.check_ack_frequency(to);
 		// The path data left sends only its own frames now, which it may owe
 		self.route.others_owe = true;
 		// The new path may carry smaller datagrams than were queued for the old one, and
@@ -803,6 +804,7 @@ impl Conn<Many> {
 		// The peer's ACK_FREQUENCY governs every path, which all follow it alike
 		let acks = &self.paths[self.paths.lowest()].spaces[SpaceId::Data].pending_acks;
 		path.spaces[SpaceId::Data].pending_acks.follow(acks);
+		self.ack_frequency.sync_controller(&mut path.data);
 		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
 		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);

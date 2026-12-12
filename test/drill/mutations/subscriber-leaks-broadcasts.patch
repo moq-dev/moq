@@ -35,7 +35,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 +	// MUTATION: never dropped, so a session that ends keeps every source it minted alive.
 +	source: std::mem::ManuallyDrop<crate::model::broadcast::SourceGuard>,
  	dynamic: crate::broadcast::Requests,
- 	route: kio::Consumer<()>,
+ 	route: Option<kio::Consumer<()>>,
  	// A dedicated close-watch handle, since each pending operation needs its own.
 @@ -3009,7 +3008,7 @@ impl SourceServe {
  			path: minted.path,
@@ -49,7 +49,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 @@ -3117,7 +3116,7 @@ impl kio::Task for SourceServe {
  					let serve = TrackServe {
  						validity: self.dynamic.validity().clone(),
- 						route: Some(self.route.clone()),
+ 						route: self.route.clone(),
 -						source: Some((*self.source).clone()),
 +						source: Some((**self.source).clone()),
  						subscriber: self.subscriber.clone(),

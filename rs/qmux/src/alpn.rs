@@ -48,17 +48,17 @@ pub(crate) fn build<'a>(
 /// Parse a negotiated wire-format ALPN into `(version, app_protocol)`.
 ///
 /// Recognises `{qmux-VV.}{alpn}` as `(QMuxVV, Some(alpn))` and the bare version ALPN
-/// `qmux-VV` as `(QMuxVV, None)`. Anything else, an absent ALPN included, names no wire
-/// format we speak.
+/// `qmux-VV` as `(QMuxVV, None)`. Anything else, an absent ALPN or a dangling `qmux-VV.` included,
+/// names no wire format we speak.
 pub(crate) fn parse(alpn: Option<&str>) -> Result<(Version, Option<String>), Error> {
 	let alpn = alpn.unwrap_or_default();
 	for &v in Version::ALL {
 		if alpn == v.alpn() {
 			return Ok((v, None));
 		}
-		if let Some(rest) = alpn.strip_prefix(v.prefix()) {
-			let app = (!rest.is_empty()).then(|| rest.to_string());
-			return Ok((v, app));
+		// `Subprotocol = Version [ "." ALPN ]`: a dot must be followed by an ALPN.
+		if let Some(rest) = alpn.strip_prefix(v.prefix()).filter(|rest| !rest.is_empty()) {
+			return Ok((v, Some(rest.to_string())));
 		}
 	}
 	Err(Error::InvalidProtocol(alpn.to_string()))
@@ -146,6 +146,9 @@ mod tests {
 			Some("h2"),
 			Some("webtransport"),
 			Some("webtransport.moq-lite-04"),
+			Some("qmux-02."),
+			Some("qmux-01."),
+			Some("qmux-00."),
 		] {
 			assert!(
 				matches!(parse(alpn), Err(Error::InvalidProtocol(_))),

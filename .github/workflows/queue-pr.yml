@@ -1,7 +1,7 @@
 name: Queue (pull request)
 
 # Reports the context the `main` and `release` rulesets require, `Merge queue /
-# CI`, on each pull request to either as skipped: GitHub admits a PR to the merge queue only once its
+# CI`, and main's `NVIDIA gate / Tests`, as skipped: GitHub admits a PR to the merge queue only once its
 # required checks pass on the PR itself, a skipped job satisfies them, and
 # queue.yml builds the merge group. Its own file, apart from queue.yml, keeps a
 # skipped job out of the merge group, where it would pass the group before its
@@ -46,6 +46,7 @@ jobs:
       - name: Report the skipped context
         env:
           CONTEXT: Merge queue / CI
+          NVIDIA_CONTEXT: NVIDIA gate / Tests
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ inputs.sha }}
@@ -57,5 +58,15 @@ jobs:
             gh api --paginate "repos/$REPO/pulls?state=open&base=$base&per_page=100" --jq '.[] | select(.head.sha == env.SHA) | .number'
           done)
           [[ -n "$prs" ]] || { echo "::error::$SHA is not the head of an open pull request into main or release" >&2; exit 1; }
-          gh api "repos/$REPO/check-runs" -f name="$CONTEXT" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
-            -f "output[title]=$CONTEXT" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
+          for context in "$CONTEXT" "$NVIDIA_CONTEXT"; do
+            gh api "repos/$REPO/check-runs" -f name="$context" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
+              -f "output[title]=$context" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
+          done
+
+  nvidia:
+    name: NVIDIA gate / Tests
+    # Only queue.yml receives merge_group. This placeholder always skips here.
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"

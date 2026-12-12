@@ -33,8 +33,7 @@ done
 for vendor in "${!vendors[@]}"; do
     case "$vendor" in
         0x10de)
-            MOQ_GPU_VENDOR="$vendor" just rs test -p moq-video --run-ignored only -E 'test(vulkan_gpu_device)'
-            sh/rs/vulkan-cuda.sh
+            just rs nvidia
             ;;
         0x1002 | 0x8086)
             # The Nix shell has no Vulkan loader, and the host's Mesa links the host's

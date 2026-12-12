@@ -444,10 +444,7 @@ A 404 is final: nothing falls back past this proxy.
 
 `release-go-ffi.yml` publishes each `moq-ffi-v*` tag with `just go publish-ffi`
 from the `publish` Environment, reusing its `R2_ACCESS_KEY_ID` and
-`R2_SECRET_ACCESS_KEY`. Until the cutover below, it reads moq.dev's go-import
-tag (`just go ffi-origin`) and keeps publishing to the moq-dev/moq-go-ffi git
-mirror. Tags are cut from `release`, so the cutover waits until `release`
-carries the go.moq.dev publisher (`just go ffi-origin`). sum.golang.org pins
+`R2_SECRET_ACCESS_KEY`. The current `mod` tag selects the proxy. sum.golang.org pins
 the first hash it sees for each version, so the upload never replaces an
 object: a rerun skips identical files and fails on different ones.
 
@@ -507,14 +504,9 @@ release in flight between steps 3 and 5.
    answer a cached 404 for such a tag for a while after an earlier lookup;
    rerun `verify` later if it does.
 
-6. **Archive the mirror** once a `moq-ffi` release has published through
-   go.moq.dev (its `Publish to Go module mirror` job runs `Publish to
-   go.moq.dev`). Archiving keeps every tag readable for anyone who imported
-   the old `github.com/moq-dev/moq-go-ffi` path:
-
-   ```bash
-   gh repo archive moq-dev/moq-go-ffi --yes
-   ```
+6. **Mirror archived.** After [v0.22.3 published through go.moq.dev](https://github.com/moq-dev/moq/actions/runs/48706713441/job/149760862970),
+   the maintainer approved archiving [the mirror](https://github.com/moq-dev/moq-go-ffi).
+   Existing tags remain readable for users of `github.com/moq-dev/moq-go-ffi`.
 
 ## Bootstrapping the video corpus
 

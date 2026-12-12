@@ -12225,3 +12225,36 @@ async fn closed_follows_a_routed_broadcast_onto_its_replacement() {
 		.unwrap();
 	drop(reader);
 }
+
+/// `MoqSession::consume_broadcast` subscribes directly over one session without waiting for announcements.
+#[tokio::test(start_paused = true)]
+async fn session_consume_broadcast_subscribes_directly() {
+	for version in ["moq-lite-07", "moq-transport-22"] {
+		let (publisher, viewer) = memory_pair(version).await;
+		let origin = publisher.publish();
+		let route = origin.route("direct/live".into(), MoqRouteOptions::default()).unwrap();
+		let track = route
+			.broadcast()
+			.publish_track("data".into(), Some(timed_info()))
+			.unwrap();
+		let group = track.append_group(frame(us(0), b"ffi-direct")).unwrap();
+		group.finish().unwrap();
+
+		let broadcast = viewer.consume_broadcast("direct/live".into()).unwrap();
+		let consumer = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+			.await
+			.expect("subscribe timed out")
+			.expect("subscribe succeeded");
+		let received = kio::clock::timeout(TIMEOUT, consumer.read_frame())
+			.await
+			.expect("read_frame timed out")
+			.expect("read_frame succeeded")
+			.expect("frame present");
+		assert_eq!(received.payload, b"ffi-direct", "{version}");
+
+		consumer.cancel();
+		track.finish().unwrap();
+		route.broadcast().close().unwrap();
+		route.cancel();
+	}
+}

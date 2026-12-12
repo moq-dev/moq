@@ -360,9 +360,6 @@ impl Server {
 				(None, false) => None,
 			}
 		};
-		if parts.quic() && !build_quic && !tcp_tls && tls.as_ref().is_some_and(crate::tls::Serve::client_auth) {
-			return Err(Error::MtlsUnsupported);
-		}
 
 		// The member is a serving handle released by a complete reuseport group,
 		// so the backend may take it only once.
@@ -475,7 +472,7 @@ impl Server {
 			return quic.certificates();
 		}
 		// No QUIC backend (e.g. a stream-only `--listen-tcp-bind`): no certificates.
-		crate::tls::Certificates::empty()
+		crate::tls::Certificates::default()
 	}
 
 	/// The accept-loop health of every listener this server owns that performs a real
@@ -1697,12 +1694,7 @@ mod tests {
 	/// A shared identity on a plaintext-only server would be dropped silently.
 	#[tokio::test]
 	async fn a_shared_identity_needs_a_tls_listener() {
-		let tls = crate::tls::Listen {
-			generate: vec!["localhost".into()],
-			..Default::default()
-		}
-		.load()
-		.unwrap();
+		let tls = crate::tls::generated().load().unwrap();
 		let mut config = Config::default();
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.tls = Some(tls);
@@ -2090,7 +2082,8 @@ mod tests {
 			server_name: Some("example.com".into()),
 			alpn: Some("qmux-01.moq-lite-06".into()),
 		};
-		options.identity = Some(crate::tls::PeerIdentity::from_chain(Vec::new()));
+		let serve = crate::tls::generated().load().unwrap();
+		options.identity = Some(serve.peer(Vec::new()));
 		let accept = tokio::spawn(crate::runtime::boxed(crate::websocket::accept_request(server, options)));
 		let client = crate::spawn_qmux(
 			qmux::ws::Upgraded::new(client, "qmux-01.moq-lite-06")
@@ -2759,10 +2752,7 @@ mod tests {
 	async fn close_releases_quic_socket() {
 		let config = crate::listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let server = config.init(Default::default()).expect("server");
@@ -2792,10 +2782,7 @@ mod tests {
 		for named in [None, Some(wider)] {
 			let config = crate::listen::Config {
 				bind: Some("[::]:0".parse().unwrap()),
-				tls: crate::tls::Listen {
-					generate: vec!["localhost".into()],
-					..Default::default()
-				},
+				tls: crate::tls::generated(),
 				..Default::default()
 			};
 			let mut listener = config
@@ -2838,10 +2825,7 @@ mod tests {
 	async fn a_stopped_quic_endpoint_fails_accept() {
 		let config = crate::listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let mut listener = config

@@ -573,7 +573,7 @@ fn a_tiny_cap_sends_no_empty_grants() {
 #[test]
 fn acks_go_alone_past_the_send_cap() {
 	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config());
 	// A burst of a few datagrams, far short of the congestion window
 	pair.server_conn_mut(server_ch)
 		.set_limits(Limits {

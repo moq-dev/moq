@@ -562,12 +562,8 @@ mod tests {
 			.unwrap();
 		client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
 		let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
-		let fingerprint = crate::tls::PeerIdentity::from_chain(vec![client_cert.der().clone()])
-			.fingerprint()
-			.unwrap();
-		let ca_fingerprint = crate::tls::PeerIdentity::from_chain(vec![ca_cert.der().clone()])
-			.fingerprint()
-			.unwrap();
+		let fingerprint = hex::encode(crate::crypto::sha256(client_cert.der()));
+		let ca_fingerprint = hex::encode(crate::crypto::sha256(ca_cert.der()));
 		let ca = write("ca.pem", ca_cert.pem());
 		let cert = (
 			write("client.pem", client_cert.pem()),

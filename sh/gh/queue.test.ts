@@ -27,7 +27,7 @@ assert.deepEqual(Object.keys(queue.on), ["merge_group"], "a skipped job here wou
 assert.deepEqual(queue.on.merge_group, { types: ["checks_requested"] });
 assert.equal(queue.concurrency, undefined, "a cancelled group would report Merge queue / CI cancelled");
 assert.deepEqual(queue.permissions, { contents: "read" });
-assert.deepEqual(Object.keys(queue.jobs), ["build"]);
+assert.deepEqual(Object.keys(queue.jobs), ["build", "nvidia"]);
 assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
@@ -37,6 +37,31 @@ assert.equal(
 assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
 assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
+
+const nvidia = await workflow("queue-nvidia");
+assert.equal(queue.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
+assert.equal(queue.jobs.nvidia.needs, "build");
+assert.equal(queue.jobs.nvidia.if, "github.event.merge_group.base_ref == 'refs/heads/main'");
+assert.equal(
+	queue.jobs.nvidia.with.affected,
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	"${{ needs.build.outputs.nvidia != 'false' }}",
+);
+assert.deepEqual(Object.keys(nvidia.on), ["workflow_call"]);
+assert.deepEqual(nvidia.on.workflow_call.inputs.affected, {
+	description: "The group's diff can affect the NVIDIA tests.",
+	type: "boolean",
+	required: true,
+});
+assert.deepEqual(nvidia.permissions, { contents: "read" });
+assert.equal(
+	nvidia.jobs.nvidia.if,
+	"inputs.affected && github.repository == 'moq-dev/moq' && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')",
+);
+assert.deepEqual(nvidia.jobs.nvidia["runs-on"], ["self-hosted", "public-nvidia", "nixos"]);
+assert.equal(nvidia.jobs.nvidia.steps[0].with["persist-credentials"], false);
+assert.equal(nvidia.jobs.nvidia.steps.at(-1).run, "exec nix develop --command just rs nvidia");
+assert.ok(!JSON.stringify(nvidia).includes("secrets."));
 
 // queue-pr.yml reports `Merge queue / CI` skipped on main PRs, and on a dispatched
 // open main PR head, with nothing but `checks: write` and `pull-requests: read`.
@@ -51,13 +76,18 @@ assert.deepEqual(queuePr.permissions, { contents: "read" });
 // A job's context is its name; queue.yml's call reports the build as `<caller> / <job>`.
 const build = await workflow("queue-build");
 const context = `${queue.jobs.build.name} / ${build.jobs.build.name}`;
-assert.deepEqual(Object.keys(queuePr.jobs), ["merge-queue"]);
+const nvidiaContext = `${queue.jobs.nvidia.name} / ${nvidia.jobs.nvidia.name}`;
+assert.deepEqual(Object.keys(queuePr.jobs), ["merge-queue", "nvidia"]);
 const reportJob = queuePr.jobs["merge-queue"];
 assert.equal(reportJob.name, context);
 assert.equal(reportJob.if, "github.event_name == 'workflow_dispatch'", "it must skip on a pull request");
 assert.deepEqual(reportJob.permissions, { checks: "write", "pull-requests": "read" });
 assert.equal(reportJob.steps.length, 1, "the report checks nothing out and runs no code from a PR");
 assert.equal(reportJob.steps[0].env.CONTEXT, context);
+assert.equal(reportJob.steps[0].env.NVIDIA_CONTEXT, nvidiaContext);
+assert.equal(queuePr.jobs.nvidia.name, nvidiaContext);
+assert.equal(queuePr.jobs.nvidia.if, "github.event_name == 'merge_group'");
+assert.equal(queuePr.jobs.nvidia.permissions, undefined);
 // A dispatch posts its context only on an open main or release PR's head, never on a merge group's commit.
 const dispatchStub = mkdtempSync(join(tmpdir(), "moq-queue-dispatch-"));
 try {
@@ -88,13 +118,14 @@ try {
 				REPO: "o/r",
 				SHA: sha,
 				CONTEXT: context,
+				NVIDIA_CONTEXT: nvidiaContext,
 			},
 		});
 		assert.equal(run.exitCode === 0, posts, `at ${sha} exit`);
 		const posted = readFileSync(args, "utf8").split("\n");
-		assert.equal(posted.includes("repos/o/r/check-runs"), posts, `at ${sha} posts`);
+		assert.equal(posted.filter((arg) => arg === "repos/o/r/check-runs").length, posts ? 2 : 0, `at ${sha} posts`);
 		if (posts) {
-			for (const arg of [`name=${context}`, `head_sha=${sha}`, "conclusion=skipped"])
+			for (const arg of [`name=${context}`, `name=${nvidiaContext}`, `head_sha=${sha}`, "conclusion=skipped"])
 				assert.ok(posted.includes(arg), `posts ${arg}`);
 		}
 	}
@@ -143,6 +174,11 @@ const release = "github.event.merge_group.base_ref == 'refs/heads/release'";
 const step = (name: string) => build.jobs.build.steps.find((s: { name?: string }) => s.name === name);
 assert.equal(step("Check").if, release.replace("==", "!="));
 assert.match(step("Check").run, /just ci "\$BASE"$/m);
+assert.match(step("NVIDIA test scope").run, /just rs nvidia-affected "\$BASE"/);
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(build.jobs.build.outputs.nvidia, "${{ steps.nvidia.outputs.affected }}");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(build.on.workflow_call.outputs.nvidia.value, "${{ jobs.build.outputs.nvidia }}");
 assert.equal(step("Gate").if, release);
 assert.match(step("Gate").run, /just gate$/m);
 assert.equal(step("API diff").if, release);

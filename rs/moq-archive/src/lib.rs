@@ -101,10 +101,14 @@
 //! Track `.info` version 2 is independent of the binary object version. JSON readers ignore
 //! unknown members, so writers can add members that readers can safely skip.
 //! Additions to the binary layout take a new per-object version. Readers decode versions `2..=3`
-//! and reject versions outside that range with [`Error::Version`], while ignoring sibling `.skips/`
-//! directories until replay surfaces persisted skip verdicts (`SkipRecord` decoding is used on DVR
-//! producer resume). Producers default to [`VERSION`] (`2`) until readers supporting version 3 have
-//! deployed.
+//! and reject versions outside that range with [`Error::Version`]. Producers default to
+//! [`VERSION`] (`2`) until readers supporting version 3 have deployed.
+//!
+//! Replay answers a key the archive holds no group for the same live and later when version 3
+//! objects bound it: skipped when an inline run or a `.skips/` record covers it, and not found
+//! otherwise. A version 2 object records no skips, so a hole it bounds, including one between the
+//! last version 2 and first version 3 object of a track recorded across the switch, reads as
+//! skipped live and not found from history, as it did before version 3.
 //!
 //! An archive records stream tracks only. A datagram track is live-only, so a broadcast's
 //! archive holds none of its datagram tracks.

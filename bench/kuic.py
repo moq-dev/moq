@@ -365,25 +365,30 @@ def callgrind(binaries, bench, scratch):
             stdout=subprocess.DEVNULL,
             cwd=ROOT,
         )
-        text = subprocess.run(
-            [
-                "nix",
-                "shell",
-                "--inputs-from",
-                ROOT,
-                "swole#valgrind",
-                "--command",
-                "callgrind_annotate",
-                "--inclusive=no",
-                "--threshold=100",
-                str(out),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=ROOT,
-        ).stdout
-        profile[side] = functions(text)
+        profile[side] = {}
+        # swole's harness dumps a part per row (`out.1`, `out.2`, ...), leaving `out` the empty
+        # remainder, and callgrind_annotate reads only its first file, so each part is summed.
+        for part in [out, *scratch.glob(f"{out.name}.*")]:
+            text = subprocess.run(
+                [
+                    "nix",
+                    "shell",
+                    "--inputs-from",
+                    ROOT,
+                    "swole#valgrind",
+                    "--command",
+                    "callgrind_annotate",
+                    "--inclusive=no",
+                    "--threshold=100",
+                    str(part),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            ).stdout
+            for name, ir in functions(text).items():
+                profile[side][name] = profile[side].get(name, 0) + ir
     names = set(profile["base"]) | set(profile["head"])
     deltas = [(profile["head"].get(n, 0) - profile["base"].get(n, 0), n) for n in names]
     return sorted((d for d in deltas if d[0]), key=lambda d: -abs(d[0]))[:15]
