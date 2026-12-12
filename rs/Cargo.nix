@@ -19695,7 +19695,10 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "fuzz" ];
+            features = [
+              "fuzz"
+              "test-support"
+            ];
           }
           {
             name = "moq-tokio";
@@ -20145,7 +20148,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "fuzz" ];
+            features = [ "test-support" ];
           }
           {
             name = "objc2-av-foundation";
