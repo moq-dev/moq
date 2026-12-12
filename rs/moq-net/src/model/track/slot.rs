@@ -241,17 +241,17 @@ pub(in super::super) const BORN_OVERHEAD: u64 = 2 * size_of::<(ops::Range<u64>, 
 impl Holdings for TrackState {
 	fn looks_up(&self) -> bool {
 		// A received copy's handler is its session, which fetches by group alone.
-		!self.upstream.anchors.received() && self.fills.read().has_handlers()
+		!self.cache_state().upstream.anchors.received() && self.cache_state().fills.read().has_handlers()
 	}
 
 	fn containing(&self, time: u64, budget: Duration) -> Containing {
-		if self.upstream.starts_at_keys {
+		if self.cache_state().upstream.starts_at_keys {
 			return Containing::At(time);
 		}
-		if self.upstream.anchors == Anchors::Wire {
+		if self.cache_state().upstream.anchors == Anchors::Wire {
 			return self.containing_received(time, budget);
 		}
-		match self.lookup.range(..=time).next_back() {
+		match self.cache_state().lookup.range(..=time).next_back() {
 			// A live group the cache let go of between them starts after it, so this one does
 			// not contain the time: a range from it starts there, though nothing is held. A
 			// handler that looks it up finds it from the group held instead, as for any group
@@ -266,7 +266,7 @@ impl Holdings for TrackState {
 			Some((&key, slot)) => Containing::At(slot.reached(key, time)),
 			// Every key at or before it is gone, so whichever group held it will never arrive.
 			None if self.dropped_cover(0..time.saturating_add(1)) => Containing::Before,
-			None if self.lookup.is_empty() => Containing::Unknown,
+			None if self.cache_state().lookup.is_empty() => Containing::Unknown,
 			None => Containing::Before,
 		}
 	}
@@ -277,19 +277,22 @@ impl Holdings for TrackState {
 		// The times at or after `from` whose keys from `from` through them drops do not all
 		// cover. As in `dropped_cover`, the last time checks the keys below it only, so a run
 		// from the last key covers nothing and leaves nothing unplaced.
-		let uncovered = |from: u64| match self.drops.keys.get(&from) {
+		let uncovered = |from: u64| match self.cache_state().drops.keys.get(&from) {
 			_ if from == u64::MAX => none.clone(),
 			Some(run) if run.end == u64::MAX => none.clone(),
 			Some(run) => run.end..=u64::MAX,
 			None => from..=u64::MAX,
 		};
-		let [below, above] = if self.upstream.starts_at_keys {
+		let [below, above] = if self.cache_state().upstream.starts_at_keys {
 			[none.clone(), none]
 		} else {
-			match (self.lookup.first_key_value(), self.lookup.last_key_value()) {
+			match (
+				self.cache_state().lookup.first_key_value(),
+				self.cache_state().lookup.last_key_value(),
+			) {
 				// Before any group, only a time whose keys down to 0 were all dropped is placed.
 				(None, _) | (_, None) => [uncovered(0), none],
-				(Some(_), Some(_)) if self.upstream.anchors != Anchors::Wire => [none.clone(), none],
+				(Some(_), Some(_)) if self.cache_state().upstream.anchors != Anchors::Wire => [none.clone(), none],
 				// A copy places a time below its groups only once the keys down to 0 were
 				// dropped, and one above them only once the keys down to the newest were.
 				(Some((&first, _)), Some((&last, slot))) => {
@@ -318,18 +321,19 @@ impl Holdings for TrackState {
 		};
 		Some(Unplaced {
 			runs: [below, above, Unplaced::NONE, Unplaced::NONE],
-			mark: self.upstream.placing,
+			mark: self.cache_state().upstream.placing,
 		})
 	}
 
 	fn next_start(&self, from: u64) -> Option<u64> {
-		self.lookup.range(from..).next().map(|(&key, _)| key)
+		self.cache_state().lookup.range(from..).next().map(|(&key, _)| key)
 	}
 
 	fn complete(&self) -> bool {
 		// A finished lite-07 copy still served takes what it can't place from its upstream,
 		// which its session asks (see [`Subscriber::asks`]).
-		self.outcome.is_final() && !(self.upstream.anchors == Anchors::Wire && self.fills.read().has_handlers())
+		self.outcome.is_final()
+			&& !(self.cache_state().upstream.anchors == Anchors::Wire && self.cache_state().fills.read().has_handlers())
 	}
 
 	/// In media time, from the newest frame held, or the newest group still served when it
@@ -363,7 +367,7 @@ impl Holdings for TrackState {
 		let Some(info) = self.info.as_ref() else {
 			return Join::Unknown;
 		};
-		let wire = self.upstream.anchors == Anchors::Wire;
+		let wire = self.cache_state().upstream.anchors == Anchors::Wire;
 		// Nothing more arrives, so the read ends as the groups held stand, as the arrival walk
 		// ends it: every group below the end arrived, even one still filling.
 		let ended = self.outcome.is_final() || self.is_complete();
@@ -374,7 +378,9 @@ impl Holdings for TrackState {
 				// This copy's arrivals don't reach back that far yet, but its upstream's may. One with
 				// no lag limit, which no arrival ever reaches, waits only on an upstream that answers
 				// joins, whose answer may still land until the read ends.
-				None if wire && (min.is_some() || (self.upstream.answers_joins && !ended)) => Join::Unknown,
+				None if wire && (min.is_some() || (self.cache_state().upstream.answers_joins && !ended)) => {
+					Join::Unknown
+				}
 				// It reaches back past every arrival, so it starts where a time start from 0
 				// does, taking a lower group that arrives late as the oldest group would. On a copy
 				// that asks upstream for any lower group the copy lacks, as on a timed track.
@@ -387,6 +393,7 @@ impl Holdings for TrackState {
 		// Held or released alike, down to the first that presents a frame: a group with none,
 		// still cached or not, measures nothing, as `live_edge` skips it.
 		let expired = self
+			.cache_state()
 			.lookup
 			.iter()
 			.rev()
@@ -397,7 +404,7 @@ impl Holdings for TrackState {
 			.map(|edge| (edge.key, edge.timestamp))
 			.into_iter()
 			.chain(expired)
-			.chain(self.eviction.departed_edge)
+			.chain(self.cache_state().eviction.departed_edge)
 			.reduce(|held, gone| if gone > held { gone } else { held })
 			.and_then(|(_, edge)| edge.convert(scale).ok())
 			.map(Timestamp::value);
@@ -411,7 +418,7 @@ impl Holdings for TrackState {
 			)
 			.unwrap_or(u64::MAX)
 		});
-		if self.upstream.anchors == Anchors::Refused || self.upstream.starts_at_keys {
+		if self.cache_state().upstream.anchors == Anchors::Refused || self.cache_state().upstream.starts_at_keys {
 			// Keys that aren't times: by when each group's first frame presented. No group
 			// presents before time 0, so a join reaching back that far starts as the oldest group
 			// does, taking a lower group that arrives late rather than starting at the oldest group
@@ -443,7 +450,7 @@ impl Holdings for TrackState {
 		// on a copy so does the newest group its upstream answered with: one still filling in
 		// older groups measures from where its upstream's feed is, not from them.
 		let held = self.walked(..).next_back().map(|(&key, _)| key);
-		let answered = match self.upstream.feed {
+		let answered = match self.cache_state().upstream.feed {
 			Feed::Live { edge, .. } if wire => edge,
 			_ => None,
 		};
@@ -488,6 +495,7 @@ impl Holdings for TrackState {
 		// evicted a group inside it.
 		keys.is_empty()
 			|| self
+				.cache_state()
 				.drops
 				.map
 				.get_key_value(&keys.start)

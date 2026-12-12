@@ -8459,6 +8459,11 @@ fn a_reader_folds_from_the_oldest_group_it_read() {
 	for i in 1000..1064 {
 		read(i, 16 * 1024);
 	}
+	assert!(
+		sub.as_ref().unwrap().record().runs() < 500,
+		"pool pressure on a routed logical track must reach owe_readers and fold the record (left {} runs)",
+		sub.as_ref().unwrap().record().runs(),
+	);
 }
 
 /// A group a front's reader handed out and then gave back unread, as a publisher's group
