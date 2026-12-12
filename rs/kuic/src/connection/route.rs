@@ -53,8 +53,9 @@ pub(crate) trait Route: Sized + 'static {
 	/// The path carrying data
 	fn data_path(conn: &Conn<Self>) -> Self::Path;
 
-	/// Choose the path to carry data now, moving it there if that changed
-	fn choose_data_path(conn: &mut Conn<Self>) -> Self::Path;
+	/// Whether a path besides the data path may owe frames of its own (`ManyState::others_owe`):
+	/// never on the one-path route
+	fn others_may_owe(conn: &Conn<Self>) -> bool;
 
 	/// [`Self::State`] for a new connection
 	fn state() -> Self::State;
@@ -97,6 +98,8 @@ pub(crate) trait Paths<P, T>: Index<P, Output = T> + IndexMut<P> {
 	/// The lowest path held above `path`, which need not be held itself, so a caller can visit
 	/// each path while what it does to one opens or closes another
 	fn after(&self, path: P) -> Option<P>;
+	/// The lowest path above `above`, or of all without it, whose value `f` picks
+	fn find(&self, above: Option<P>, f: impl FnMut(P, &T) -> bool) -> Option<P>;
 	/// Fold every value, without building an iterator where one path is all there is
 	fn fold<B>(&self, init: B, f: impl FnMut(B, &T) -> B) -> B;
 	/// [`Self::fold`]'s counterpart that changes each value
@@ -145,8 +148,8 @@ impl Route for One {
 	}
 
 	#[inline(always)]
-	fn choose_data_path(_: &mut Conn<Self>) -> OnlyPath {
-		OnlyPath
+	fn others_may_owe(_: &Conn<Self>) -> bool {
+		false
 	}
 
 	#[inline(always)]
@@ -226,16 +229,15 @@ impl Route for Many {
 		Some(conn)
 	}
 
+	/// The best ranked, which [`Conn::rank_paths`] keeps as what it reads changes
 	#[inline(always)]
 	fn data_path(conn: &Conn<Self>) -> PathId {
 		conn.route.data_path
 	}
 
-	/// The current one, which moves only when it closes ([`Conn::move_data_path`]) until failover
-	/// ranks the paths (`quest/m3/quic-multipath/failover-and-api.md`)
 	#[inline(always)]
-	fn choose_data_path(conn: &mut Conn<Self>) -> PathId {
-		conn.route.data_path
+	fn others_may_owe(conn: &Conn<Self>) -> bool {
+		conn.route.others_owe
 	}
 
 	fn state() -> ManyState {
@@ -339,6 +341,11 @@ impl<T> Paths<OnlyPath, T> for OnePath<T> {
 	}
 
 	#[inline(always)]
+	fn find(&self, above: Option<OnlyPath>, mut f: impl FnMut(OnlyPath, &T) -> bool) -> Option<OnlyPath> {
+		(above.is_none() && f(OnlyPath, &self.0)).then_some(OnlyPath)
+	}
+
+	#[inline(always)]
 	fn fold<B>(&self, init: B, mut f: impl FnMut(B, &T) -> B) -> B {
 		f(init, &self.0)
 	}
@@ -386,6 +393,11 @@ impl<T> Paths<PathId, T> for PathMap<T> {
 	#[inline]
 	fn after(&self, path: PathId) -> Option<PathId> {
 		PathMap::after(self, path)
+	}
+
+	#[inline]
+	fn find(&self, above: Option<PathId>, f: impl FnMut(PathId, &T) -> bool) -> Option<PathId> {
+		PathMap::find(self, above, f)
 	}
 
 	#[inline]

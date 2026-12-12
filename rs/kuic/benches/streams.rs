@@ -548,9 +548,20 @@ fn write_warmed_negotiated4(case: WriteSize) -> (WriteSize, Pair) {
 	write_warmed_paths(case, 4)
 }
 
+/// [`write_warmed`] on a connection that negotiated multipath at a limit of four paths, holding a
+/// second path open as an idle backup.
+fn write_warmed_negotiated4_backup(case: WriteSize) -> (WriteSize, Pair) {
+	write_warmed_setup(case, Setup::negotiated_backup())
+}
+
 /// [`write_warmed`] on a connection that negotiated multipath at a limit of `paths` paths.
 fn write_warmed_paths(case: WriteSize, paths: u8) -> (WriteSize, Pair) {
-	let mut pair = Pair::new(Setup::negotiated(paths));
+	write_warmed_setup(case, Setup::negotiated(paths))
+}
+
+/// [`write_warmed`] on a pair built from `setup`.
+fn write_warmed_setup(case: WriteSize, setup: Setup) -> (WriteSize, Pair) {
+	let mut pair = Pair::new(setup);
 	for _ in 0..WRITE_WARM {
 		send(&mut pair, 1, 1, WRITE_BYTES / case.size, case.size);
 	}
@@ -578,6 +589,19 @@ fn send_write_counted_negotiated((case, pair): &mut (WriteSize, Pair)) {
 	bytes = |case: WriteSize| WRITE_COUNTED * case.bytes()
 )]
 fn send_write_counted_negotiated4((case, pair): &mut (WriteSize, Pair)) {
+	for _ in 0..WRITE_COUNTED {
+		send(pair, 1, 1, WRITE_BYTES / case.size, case.size);
+	}
+}
+
+/// `send_write_counted` on a connection that negotiated multipath at a limit of four paths, on
+/// path 0, with a second path open as an idle backup, which sends only its keep-alive probes.
+#[bench(
+	args = write_counted_cases(),
+	setup = write_warmed_negotiated4_backup,
+	bytes = |case: WriteSize| WRITE_COUNTED * case.bytes()
+)]
+fn send_write_counted_negotiated4_backup((case, pair): &mut (WriteSize, Pair)) {
 	for _ in 0..WRITE_COUNTED {
 		send(pair, 1, 1, WRITE_BYTES / case.size, case.size);
 	}

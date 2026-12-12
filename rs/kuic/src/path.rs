@@ -3,7 +3,7 @@
 //!
 //! A path here keeps QUIC's meaning: one route between the two endpoints, with its own packet
 //! numbers, loss recovery, congestion controller, and connection IDs. Crate-private until the
-//! public path API lands (`quest/m3/quic-multipath/failover-and-api.md`), in the shapes it
+//! public path API lands (`quest/m3/quic-multipath/path-api.md`), in the shapes it
 //! publishes.
 //!
 //! [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
@@ -73,16 +73,22 @@ pub(crate) struct Open {
 	pub(crate) local: Local,
 	/// Where it goes: the address the handshake reached, unless the server named another
 	pub(crate) remote: SocketAddr,
+	/// How this end wants it used from the start, which the peer hears once the path may send
+	pub(crate) status: Status,
 }
 
 impl Open {
-	/// A path from `local` to `remote`
+	/// An available path from `local` to `remote`
 	#[cfg_attr(
 		not(any(test, feature = "fuzz")),
 		allow(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	pub(crate) fn new(local: Local, remote: SocketAddr) -> Self {
-		Self { local, remote }
+		Self {
+			local,
+			remote,
+			status: Status::Available,
+		}
 	}
 }
 
@@ -120,7 +126,7 @@ pub(crate) struct Event {
 	pub(crate) state: State,
 }
 
-/// Why opening or abandoning a path did nothing
+/// Why opening, abandoning, or setting the status of a path did nothing
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
 	/// One end did not set a path limit, or the handshake has not completed

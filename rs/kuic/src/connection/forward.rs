@@ -153,12 +153,26 @@ impl Connection {
 		}
 	}
 
-	/// Carry data on path `id`, which failover will choose by ranking the paths
-	#[cfg(test)]
-	pub(crate) fn set_data_path(&mut self, id: crate::path::Id) {
+	/// Tell the peer how this end wants path `id` used; see [`Conn::set_path_status`]
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn set_path_status(
+		&mut self,
+		id: crate::path::Id,
+		status: crate::path::Status,
+	) -> Result<(), crate::path::Error> {
 		match &mut self.inner {
-			Inner::One(_) => assert_eq!(id, crate::path::Id::ZERO, "a one-path connection has path 0 alone"),
-			Inner::Many(c) => c.set_data_path(id),
+			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
+			Inner::One(_) => Err(crate::path::Error::NotNegotiated),
+			Inner::Many(c) => c.set_path_status(id, status),
+		}
+	}
+
+	/// The RFC 10069 frames without an RFC 9000 form sent and received, or `None` on one path
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn path_frame_stats(&self) -> Option<(super::PathFrameStats, super::PathFrameStats)> {
+		match &self.inner {
+			Inner::One(_) => None,
+			Inner::Many(c) => Some((c.route.frame_tx, c.route.frame_rx)),
 		}
 	}
 
@@ -916,6 +930,19 @@ impl Connection {
 	/// The path carrying data
 	pub(crate) fn data_path_id(&self) -> crate::path::Id {
 		route!(&self.inner, c => c.data_path_id())
+	}
+
+	/// How the peer last said it wants path `id` used, which it may say before the path opens, and
+	/// how many path IDs this end keeps that for
+	pub(crate) fn remote_status(&self, id: crate::path::Id) -> (Option<crate::path::Status>, usize) {
+		match &self.inner {
+			Inner::One(_) => (None, 0),
+			Inner::Many(c) => {
+				let statuses = &c.route.remote_status;
+				let status = statuses.iter().find(|(at, ..)| *at == id).map(|&(.., status)| status);
+				(status, statuses.len())
+			}
+		}
 	}
 
 	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does

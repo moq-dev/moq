@@ -1460,10 +1460,6 @@ impl PathStatus {
 		}
 	}
 
-	#[allow(
-		dead_code,
-		reason = "only tests and the fuzz target send PATH_STATUS frames until /quest/m3/quic-multipath/failover-and-api.md lands"
-	)]
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(self.ty());
 		out.write(self.path);
