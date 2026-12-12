@@ -2774,9 +2774,9 @@ impl<R: Route> Conn<R> {
 	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
 	/// can fall past the idle timeout, so the probe skips both, as a PTO's probe skips the window;
 	/// the send rate cap, a local policy rather than the path's, still holds it. It carries
-	/// a PING and, when negotiated, IMMEDIATE_ACK, never stream data, so what it adds is a few dozen bytes per probe interval
-	/// until the idle timeout closes the connection. They stay tracked, so an outage's probes are declared lost
-	/// with the rest and count toward persistent congestion, but only the latest
+	/// a PING and, when negotiated, IMMEDIATE_ACK. Without stream data it adds only a few dozen
+	/// bytes per probe interval until the idle timeout closes the connection. Probes stay tracked
+	/// so an outage's losses count toward persistent congestion, but only the latest
 	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
 	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
 	fn send_keep_alive_probe(&mut self, now: Instant, path: R::Path, buf: &mut Vec<u8>) -> Option<Transmit> {
@@ -4350,9 +4350,13 @@ impl<R: Route> Conn<R> {
 	) -> SentFrames {
 		let (max_size, pn, path) = (builder.max_size, builder.exact_number, builder.path);
 		let mut sent = SentFrames::default();
-		// A sparse probe can fill its inflight allowance before it reaches the peer's
-		// threshold. Waiting for the ACK timer then measures the timer instead of the link.
-		let probe_feedback = bandwidth_probe && self.peer_supports_ack_frequency();
+		// A probe can fill its inflight allowance before reaching the peer's ACK threshold.
+		// Waiting for the ACK timer would then measure the timer instead of the link.
+		let probe_feedback = space_id == SpaceId::Data
+			&& self
+				.bandwidth_probe
+				.sampling(self.paths[path].spaces[space_id].largest_acked_packet)
+			&& self.peer_supports_ack_frequency();
 		let space = &mut self.spaces[space_id];
 		let p = &mut self.paths[path];
 		let numbers = &mut p.spaces[space_id];

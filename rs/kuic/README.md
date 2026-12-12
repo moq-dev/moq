@@ -175,7 +175,7 @@ kuic honors incoming requests. As a sender it adapts from the first ACK with 1-R
 - **Reordering Threshold** follows the path's loss detection packet threshold. It starts at 3 and grows when a late ACK reveals deeper reordering. A path change can lower it again.
 - **Updates** go out when the target packet threshold moves by at least two packets, the delay changes by more than 25%, or the reordering threshold changes at all. BBR3 uses each request to update its offload budget.
 
-Loss, MTU, keep-alive and bandwidth probes can request an immediate ACK on supporting paths. Waiting for a delayed ACK can make a live peer appear stale at short probe intervals, or leave a sparse bandwidth probe waiting on the ACK timer with its window full.
+Loss, MTU, keep-alive and bandwidth probes can request an immediate ACK on supporting paths. A delayed ACK can make a live peer appear stale at short keep-alive intervals. A bandwidth probe can fill its inflight allowance before reaching the peer's threshold, so it requests prompt feedback on both duplicates and media until the first packet of the probe round is acknowledged.
 
 Internal tests can pin a fixed request instead (`transport::Config::ack_frequency`); its Requested Max Ack Delay is capped at the greater of the RTT and 25 ms, then raised to the peer's `min_ack_delay`, and a nonzero Reordering Threshold rises with the path's packet threshold.
 
