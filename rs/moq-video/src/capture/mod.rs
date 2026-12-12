@@ -11,6 +11,9 @@
 //!   feature).
 //! - Windows camera -> native Media Foundation (`IMFSourceReader`), display and
 //!   window -> Windows.Graphics.Capture (GPU NV12, Windows 10 2004 or newer).
+//! - Android camera -> the NDK's Camera2 (`ACameraManager`), yielding
+//!   `AHardwareBuffer` surfaces the MediaCodec encoder draws on the GPU. Needs
+//!   the `mediacodec` feature, and an app holding `android.permission.CAMERA`.
 //!
 //! [`encode::publish_capture`](crate::encode::publish_capture) consumes [`Config`].
 
@@ -18,6 +21,10 @@ use std::sync::Arc;
 
 use crate::{Error, Frame, FrameRate, Output};
 
+#[cfg_attr(
+	all(target_os = "android", not(feature = "mediacodec"), not(test)),
+	expect(dead_code, reason = "Android has no capture backend without `mediacodec`")
+)]
 mod channel;
 use channel::FrameChannel;
 
@@ -47,9 +54,14 @@ mod replaykit;
 // Native V4L2 camera capture on Linux.
 #[cfg(target_os = "linux")]
 mod v4l2;
-// The mode choice V4L2 and PipeWire cameras share.
-#[cfg(target_os = "linux")]
+// The mode choice V4L2, PipeWire, and Android cameras share.
+#[cfg(any(target_os = "linux", all(target_os = "android", feature = "mediacodec"), test))]
 mod mode;
+
+// Android camera capture through the NDK's Camera2, and the stream reports it
+// parses, which are tested on every host.
+#[cfg(any(all(target_os = "android", feature = "mediacodec"), test))]
+mod camera2;
 // Native X11 display and window capture, including the portal fallback.
 #[cfg(target_os = "linux")]
 mod x11;
@@ -91,9 +103,12 @@ pub enum Source {
 	/// an iPhone.
 	///
 	/// The identifiers from [`cameras`] are an AVFoundation `uniqueID` on macOS
-	/// and iOS, a Media Foundation symbolic link on Windows, and on Linux a `/dev/videoN`
-	/// path or, with the `pipewire` feature, a `pipewire:<node name>` id. Bare
-	/// numeric indices remain accepted on Linux and Windows.
+	/// and iOS, a Media Foundation symbolic link on Windows, a Camera2 camera id
+	/// on Android, and on Linux a `/dev/videoN` path or, with the `pipewire`
+	/// feature, a `pipewire:<node name>` id. Bare numeric indices remain
+	/// accepted on Linux and Windows.
+	///
+	/// On Android, `None` opens the first camera facing back.
 	///
 	/// With the `pipewire` feature, Linux lists a webcam that a PipeWire node
 	/// fronts by the node's id, since PipeWire shares the camera with other
@@ -411,6 +426,10 @@ impl Rotation {
 
 impl Stream {
 	/// Build a stream from a backend's channel, geometry, and keep-alive guard.
+	#[cfg_attr(
+		all(target_os = "android", not(feature = "mediacodec")),
+		expect(dead_code, reason = "Android has no capture backend without `mediacodec`")
+	)]
 	fn new(
 		chan: Arc<FrameChannel>,
 		width: u32,
@@ -610,7 +629,16 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 			{
 				mediafoundation::open(config, device.as_deref()).await
 			}
-			#[cfg(not(any(apple_capture, target_os = "linux", target_os = "windows")))]
+			#[cfg(all(target_os = "android", feature = "mediacodec"))]
+			{
+				camera2::open(config, device.as_deref()).await
+			}
+			#[cfg(not(any(
+				apple_capture,
+				target_os = "linux",
+				target_os = "windows",
+				all(target_os = "android", feature = "mediacodec")
+			)))]
 			{
 				Err(Error::Unsupported("camera capture".to_string()))
 			}
@@ -698,7 +726,16 @@ pub async fn cameras() -> Result<Vec<Camera>, Error> {
 	{
 		blocking(mediafoundation::cameras).await
 	}
-	#[cfg(not(any(apple_capture, target_os = "linux", target_os = "windows")))]
+	#[cfg(all(target_os = "android", feature = "mediacodec"))]
+	{
+		camera2::cameras().await
+	}
+	#[cfg(not(any(
+		apple_capture,
+		target_os = "linux",
+		target_os = "windows",
+		all(target_os = "android", feature = "mediacodec")
+	)))]
 	{
 		Err(Error::Unsupported("listing cameras".to_string()))
 	}
@@ -711,11 +748,13 @@ pub async fn cameras() -> Result<Vec<Camera>, Error> {
 /// are ones [`open`] could negotiate rather than everything the driver
 /// advertises.
 ///
-/// Linux only (V4L2, and PipeWire cameras with the `pipewire` feature); other
-/// platforms return [`Error::Unsupported`].
+/// Linux (V4L2, and PipeWire cameras with the `pipewire` feature) and Android
+/// only; other platforms return [`Error::Unsupported`].
 /// Rates are exact device reports and [`Config::framerate`] accepts the same type.
-/// Both Linux backends prefer the closest geometry, then the accepted rate
-/// nearest that request, then the cheaper conversion format.
+/// Every backend prefers the closest geometry, then the accepted rate nearest
+/// that request; the Linux ones then prefer the cheaper conversion format. An
+/// Android camera's rates are the ceilings of its auto-exposure ranges that the
+/// size can sustain, and without a requested rate it runs at 30 fps.
 ///
 /// An empty list is not a failure: it means the driver enumerated nothing this
 /// crate can convert.
@@ -743,7 +782,11 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 			)),
 		}
 	}
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(all(target_os = "android", feature = "mediacodec"))]
+	{
+		camera2::modes(camera).await
+	}
+	#[cfg(not(any(target_os = "linux", all(target_os = "android", feature = "mediacodec"))))]
 	{
 		Err(Error::Unsupported("listing camera modes".to_string()))
 	}
@@ -870,13 +913,17 @@ fn sandboxed() -> bool {
 }
 
 /// Run synchronous platform enumeration off the async runtime's worker threads.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(
+	target_os = "linux",
+	target_os = "windows",
+	all(target_os = "android", feature = "mediacodec")
+))]
 async fn blocking<T, F>(f: F) -> Result<T, Error>
 where
 	F: FnOnce() -> Result<T, Error> + Send + 'static,
 	T: Send + 'static,
 {
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
 		tokio::task::spawn_blocking(f)
 			.await

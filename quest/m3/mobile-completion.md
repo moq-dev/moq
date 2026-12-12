@@ -31,4 +31,4 @@ it; that quest moved to m4.
 
 ## Required
 
-- [Android capture](/quest/m3/mobile-capture-android.md) - deliver the selected Android capture and codec path
+- [Android capture from the Kotlin SDK](/quest/m3/mobile-capture-android.md) - deliver the selected Android capture and codec path

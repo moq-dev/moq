@@ -22249,6 +22249,12 @@ rec {
             ];
           }
           {
+            name = "ndk-sys";
+            packageId = "ndk-sys";
+            optional = true;
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
             name = "objc2";
             packageId = "objc2 0.6.5";
             optional = true;
@@ -22514,7 +22520,10 @@ rec {
             "vaapi"
             "vulkan-video"
           ];
-          "mediacodec" = [ "dep:ndk" ];
+          "mediacodec" = [
+            "dep:ndk"
+            "dep:ndk-sys"
+          ];
           "nvidia" = [
             "dep:ash"
             "dep:cudarc"

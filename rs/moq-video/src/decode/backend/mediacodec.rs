@@ -21,7 +21,9 @@
 //!
 //! Frames hold slots in the reader's queue, so a consumer that hoards them
 //! stalls decoding. That is the same trade the VideoToolbox and NVDEC backends
-//! make: draw and drop.
+//! make: draw and drop. A hardware decoder may count every image a consumer
+//! holds against an output budget smaller than the queue, so a flush hands its
+//! tail out one picture per `receive` rather than collecting it all first.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -30,7 +32,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use moq_net::Timestamp;
 use ndk::hardware_buffer::HardwareBufferUsage;
-use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
+use ndk::media::image_reader::{AcquireResult, ImageFormat, ImageReader};
 use ndk::media::media_codec::{self, DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
@@ -96,7 +98,8 @@ const OUTPUT_TIMEOUT: Duration = Duration::ZERO;
 /// rendered image.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// How many rounds a tail drain runs before giving up on a wedged codec.
+/// How many rounds in a row a tail drain waits without the codec handing over
+/// anything before giving up on a wedged codec.
 const DRAIN_ROUNDS: u32 = 20;
 
 /// How many rounds a submission spends freeing an input buffer before giving up.
@@ -136,10 +139,17 @@ enum Input {
 	/// Nothing has gone in since the codec started or was last flushed, so
 	/// there is no tail to drain.
 	Idle,
-	/// Access units have gone in, so a flush signals end of stream and drains.
+	/// Access units have gone in, so a flush signals end of stream.
 	Fed,
-	/// A flush could not take the codec back out of end of stream, so it
-	/// refuses input for good.
+	/// A flush signalled end of stream, and `receive` hands the tail out until
+	/// the codec has returned all of it and is flushed for new input.
+	Draining {
+		/// The codec has handed back its end-of-stream buffer, so only images
+		/// already released for rendering are still to come.
+		ended: bool,
+	},
+	/// A drain failed, which may leave a render queued on the reader that the
+	/// next stream would take for its own, so it refuses input for good.
 	Failed,
 }
 
@@ -150,9 +160,28 @@ impl Input {
 			Input::Failed => Err(Error::CodecGone(
 				"the MediaCodec decoder failed a drain and takes no more input".into(),
 			)),
-			Input::Idle | Input::Fed => Ok(()),
+			Input::Idle | Input::Fed | Input::Draining { .. } => Ok(()),
 		}
 	}
+}
+
+/// What one look at the codec's output found.
+enum Dequeued {
+	/// An output buffer or a format change, so there may be more.
+	More,
+	/// The end-of-stream buffer, released like any other.
+	Ended,
+	/// Nothing within the timeout.
+	Empty,
+}
+
+/// How far [`MediaCodec::drain_tail`] goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Until {
+	/// Until a picture is ready for `receive`, or the tail is done.
+	Picture,
+	/// Until the tail is done, every picture left queued for `receive`.
+	Done,
 }
 
 #[derive(Default)]
@@ -240,7 +269,7 @@ impl MediaCodec {
 		tracing::info!(decoder = NAME, codec = codec.label(), "opened video decoder");
 		Ok(Box::new(Self {
 			codec: decoder,
-			reader: Arc::new(Reader::new(reader)),
+			reader: Reader::shared(reader),
 			images,
 			image_generation: 0,
 			pending_images: 0,
@@ -318,44 +347,50 @@ impl MediaCodec {
 	/// they turn into.
 	fn drain(&mut self, timeout: Duration) -> Result<bool, Error> {
 		loop {
-			let ended = match self
-				.codec
-				.dequeue_output_buffer(timeout)
-				.map_err(|e| codec_err("dequeue an output buffer", e))?
-			{
-				DequeuedOutputBufferInfoResult::Buffer(buffer) => {
-					let info = *buffer.info();
-					// Never `OutputBuffer::buffer`: a codec configured with a surface has
-					// no CPU-visible output buffer, and asking for one panics. An empty
-					// buffer is the codec's own marker rather than a picture, and a
-					// codec-config one is the parameter sets echoed back.
-					let render = info.flags() & FLAG_CODEC_CONFIG == 0 && info.size() > 0;
-					self.codec
-						.release_output_buffer(buffer, render)
-						.map_err(|e| codec_err("release an output buffer", e))?;
-					if render {
-						self.pending_images += 1;
-					}
-					info.flags() & FLAG_END_OF_STREAM != 0
-				}
-				DequeuedOutputBufferInfoResult::TryAgainLater => {
-					self.collect()?;
-					return Ok(false);
-				}
-				// The stream's geometry is read off each image rather than off the
-				// format, and the parameter sets are inline, so neither of these
-				// changes anything here.
-				DequeuedOutputBufferInfoResult::OutputFormatChanged
-				| DequeuedOutputBufferInfoResult::OutputBuffersChanged => false,
-			};
-
+			let dequeued = self.dequeue(timeout)?;
 			// Eagerly, because releasing for rendering queues the picture into the
 			// reader before it returns, so the image is normally there already and
 			// waiting for the next access unit would add a frame of latency.
 			self.collect()?;
-			if ended {
-				return Ok(true);
+			match dequeued {
+				Dequeued::More => {}
+				Dequeued::Ended => return Ok(true),
+				Dequeued::Empty => return Ok(false),
 			}
+		}
+	}
+
+	/// Take one output buffer from the codec, releasing a picture to render.
+	fn dequeue(&mut self, timeout: Duration) -> Result<Dequeued, Error> {
+		match self
+			.codec
+			.dequeue_output_buffer(timeout)
+			.map_err(|e| codec_err("dequeue an output buffer", e))?
+		{
+			DequeuedOutputBufferInfoResult::Buffer(buffer) => {
+				let info = *buffer.info();
+				// Never `OutputBuffer::buffer`: a codec configured with a surface has
+				// no CPU-visible output buffer, and asking for one panics. An empty
+				// buffer is the codec's own marker rather than a picture, and a
+				// codec-config one is the parameter sets echoed back.
+				let render = info.flags() & FLAG_CODEC_CONFIG == 0 && info.size() > 0;
+				self.codec
+					.release_output_buffer(buffer, render)
+					.map_err(|e| codec_err("release an output buffer", e))?;
+				if render {
+					self.pending_images += 1;
+				}
+				Ok(match info.flags() & FLAG_END_OF_STREAM {
+					0 => Dequeued::More,
+					_ => Dequeued::Ended,
+				})
+			}
+			DequeuedOutputBufferInfoResult::TryAgainLater => Ok(Dequeued::Empty),
+			// The stream's geometry is read off each image rather than off the
+			// format, and the parameter sets are inline, so neither of these
+			// changes anything here.
+			DequeuedOutputBufferInfoResult::OutputFormatChanged
+			| DequeuedOutputBufferInfoResult::OutputBuffersChanged => Ok(Dequeued::More),
 		}
 	}
 
@@ -378,8 +413,7 @@ impl MediaCodec {
 					// The codec's microseconds, scaled to nanoseconds, name the access
 					// unit whose exact timestamp the picture gets back.
 					let timestamp = self.submitted.restore(nanos.max(0) as u64 / 1_000)?;
-					let (left, top, width, height) = image_size(&image)?;
-					let buffer = HardwareBuffer::new(self.reader.clone(), image, left, top, width, height)?;
+					let buffer = HardwareBuffer::new(self.reader.clone(), image)?;
 					self.ready
 						.push_back(Frame::new(timestamp, Surface::HardwareBuffer(buffer)));
 				}
@@ -412,43 +446,94 @@ impl MediaCodec {
 		Ok(())
 	}
 
-	/// Signal end of input and wait until every delayed output buffer is released.
-	fn drain_tail(&mut self) -> Result<(), Error> {
-		self.signal_end_of_input()?;
-		let mut ended = false;
-		for _ in 0..DRAIN_ROUNDS {
-			if self.drain(DRAIN_TIMEOUT)? {
-				ended = true;
-				break;
-			}
-		}
-		if !ended {
-			return Err(Error::codec(anyhow::anyhow!(
-				"MediaCodec did not reach end of stream within {:?}",
-				DRAIN_TIMEOUT * DRAIN_ROUNDS
-			)));
-		}
-
-		// Releasing an output buffer only schedules the surface render. Wait for the
-		// ImageReader callback so the final pictures are part of this stream rather
-		// than appearing after the next keyframe.
-		for _ in 0..DRAIN_ROUNDS {
+	/// Advance a flush: wait for the codec's next tail picture, or, once it has
+	/// returned its end of stream and every picture rendered before it, flush it
+	/// for new input.
+	///
+	/// Stops at the first picture for `Until::Picture`, so a caller that drops
+	/// each one frees the slot the codec renders the next into. A no-op unless a
+	/// flush is draining.
+	fn drain_tail(&mut self, until: Until) -> Result<(), Error> {
+		let mut idle = 0;
+		while let Input::Draining { ended } = self.input {
 			self.collect()?;
-			if self.pending_images == 0 {
-				break;
+			if until == Until::Picture && !self.ready.is_empty() {
+				return Ok(());
 			}
-			self.image_generation = self.images.wait(self.image_generation, DRAIN_TIMEOUT);
-		}
-		if self.pending_images > 0 {
-			tracing::warn!(
-				decoder = NAME,
-				dropped = self.pending_images,
-				"rendered decoder outputs never arrived at the ImageReader"
-			);
-			self.pending_images = 0;
-		}
+			if ended && self.pending_images == 0 {
+				return self.restart();
+			}
+			if idle == DRAIN_ROUNDS {
+				if !ended {
+					return Err(Error::codec(anyhow::anyhow!(
+						"MediaCodec did not reach end of stream within {:?} of its last output",
+						DRAIN_TIMEOUT * DRAIN_ROUNDS
+					)));
+				}
+				// Android before Q may drop a surface frame despite
+				// `allow-frame-drop`, and its image never comes.
+				tracing::warn!(
+					decoder = NAME,
+					dropped = self.pending_images,
+					"rendered decoder outputs never arrived at the ImageReader"
+				);
+				self.pending_images = 0;
+				continue;
+			}
 
+			// A picture already released to render is the quicker wait, so the codec
+			// is only waited on when nothing is on its way to the reader.
+			let mut progressed = false;
+			if !ended {
+				let timeout = match self.pending_images {
+					0 => DRAIN_TIMEOUT,
+					_ => Duration::ZERO,
+				};
+				progressed = match self.dequeue(timeout)? {
+					Dequeued::Ended => {
+						self.input = Input::Draining { ended: true };
+						true
+					}
+					Dequeued::More => true,
+					Dequeued::Empty => false,
+				};
+			}
+			if !progressed && self.pending_images > 0 {
+				// Releasing an output buffer only schedules the render, so wait for the
+				// reader's callback rather than polling it.
+				let generation = self.images.wait(self.image_generation, DRAIN_TIMEOUT);
+				progressed = generation != self.image_generation;
+				self.image_generation = generation;
+			}
+			idle = if progressed { 0 } else { idle + 1 };
+		}
 		Ok(())
+	}
+
+	/// The tail is out: flush the codec out of end of stream for the next input.
+	/// Synchronous MediaCodec resumes after it without another start call, and
+	/// the front end requires the next access unit to be a keyframe.
+	fn restart(&mut self) -> Result<(), Error> {
+		self.submitted.clear();
+		self.codec.flush().map_err(|e| codec_err("flush", e))?;
+		self.input = Input::Idle;
+		Ok(())
+	}
+
+	/// Run `drain_tail`, giving the decoder up if it fails.
+	fn advance(&mut self, until: Until) -> Result<(), Error> {
+		let advanced = self.drain_tail(until);
+		if advanced.is_err() {
+			self.fail();
+		}
+		advanced
+	}
+
+	/// Refuse input for good. The pictures already acquired still go out.
+	fn fail(&mut self) {
+		self.pending_images = 0;
+		self.submitted.clear();
+		self.input = Input::Failed;
 	}
 
 	/// Queue the empty input buffer that marks the end of a ByteBuffer stream.
@@ -482,6 +567,9 @@ impl MediaCodec {
 impl Backend for MediaCodec {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
 		self.input.check()?;
+		// New input after a flush whose tail was not all received: the rest of it
+		// queues ahead of this stream's pictures.
+		self.advance(Until::Done)?;
 		// Collect what the codec finished while the caller was elsewhere, which is
 		// also what frees the input buffer the submission below needs.
 		self.drain(OUTPUT_TIMEOUT)?;
@@ -491,33 +579,24 @@ impl Backend for MediaCodec {
 	}
 
 	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+		if self.ready.is_empty() {
+			self.advance(Until::Picture)?;
+		}
 		Ok(self.ready.pop_front())
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
 		self.input.check()?;
-		if self.input == Input::Idle {
+		if self.input != Input::Fed {
 			return Ok(());
 		}
-
-		// Flushed whatever the drain did: one that never saw end of stream still
-		// left EOS signalled, or the codec somewhere short of it, and only a flush
-		// takes either back. Synchronous MediaCodec resumes after it without
-		// another start call, and the front end requires the next access unit to
-		// be a keyframe after this method returns.
-		let tail = self.drain_tail();
-		// Whatever the codec still held is dropped by the flush, so no image is
-		// owed any more.
-		self.pending_images = 0;
-		self.submitted.clear();
-		if let Err(err) = self.codec.flush() {
-			self.input = Input::Failed;
-			return Err(codec_err("flush", err));
+		// Only signalled here: `receive` hands the tail out as the codec renders it.
+		if let Err(err) = self.signal_end_of_input() {
+			self.fail();
+			return Err(err);
 		}
-		// A failed drain may leave a render queued on the reader, which the next
-		// stream would take for its own, so the decoder is not reused.
-		self.input = if tail.is_ok() { Input::Idle } else { Input::Failed };
-		tail
+		self.input = Input::Draining { ended: false };
+		Ok(())
 	}
 
 	fn name(&self) -> &str {
@@ -547,37 +626,6 @@ fn decoder_format(mime: &str, width: i32, height: i32) -> MediaFormat {
 	format
 }
 
-/// The picture's visible size, both dimensions rounded down to even.
-///
-/// The crop rectangle rather than the buffer dimensions: a coded picture is
-/// padded up to a macroblock multiple, so 1080 lines arrive as a 1088-line
-/// buffer, and the crop is what says how much of it is the picture. Taken only
-/// when the crop is anchored at the origin, since the read-back walks each plane
-/// from there; a decoder that offsets its crop gets the whole buffer rather than
-/// a picture shifted by the offset.
-fn image_size(image: &Image) -> Result<(u32, u32, u32, u32), Error> {
-	let width = image.width().map_err(|e| reader_err("read an image's width", e))?;
-	let height = image.height().map_err(|e| reader_err("read an image's height", e))?;
-	let crop = image.crop_rect().map_err(|e| reader_err("read an image's crop", e))?;
-
-	let (mut left, mut top, mut w, mut h) = (0, 0, width, height);
-	let (cropped_w, cropped_h) = (crop.right - crop.left, crop.bottom - crop.top);
-	if crop.left >= 0 && crop.top >= 0 && crop.right <= width && crop.bottom <= height && cropped_w > 0 && cropped_h > 0
-	{
-		(left, top, w, h) = (crop.left, crop.top, cropped_w, cropped_h);
-	}
-
-	// 4:2:0 chroma is 2x2, so an odd dimension has no whole chroma sample to go
-	// with its last row or column.
-	let (w, h) = (w.max(0) as u32 & !1, h.max(0) as u32 & !1);
-	if w == 0 || h == 0 {
-		return Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec produced a {width}x{height} image, which is not a picture"
-		)));
-	}
-	Ok((left as u32, top as u32, w, h))
-}
-
 /// Wrap an NDK media error from the codec, naming the call that produced it.
 fn codec_err(what: &str, error: MediaError) -> Error {
 	Error::codec(anyhow::anyhow!("failed to {what} on the MediaCodec decoder: {error}"))
@@ -593,6 +641,35 @@ fn reader_err(what: &str, error: MediaError) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoded, Encoder};
+
+	/// A MediaCodec encoder at `size`, 30 fps.
+	fn encoder(size: crate::Size) -> Encoder {
+		let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = EncodeBackend::Named(NAME.to_owned());
+		Encoder::new(&config).expect("a MediaCodec encoder")
+	}
+
+	fn decoder() -> Box<dyn Backend> {
+		MediaCodec::open(&Codec::H264.into(), &Config::new()).expect("a MediaCodec decoder")
+	}
+
+	/// Decode `unit`, handing each picture it readies to `each` as it comes. A
+	/// `Vec` of them would hold every one's slot in the decoder's queue at once.
+	fn decode_each(decoder: &mut dyn Backend, unit: Encoded, mut each: impl FnMut(Frame)) {
+		decoder.decode(unit.payload, unit.timestamp, unit.keyframe).unwrap();
+		while let Some(frame) = decoder.receive().unwrap() {
+			each(frame);
+		}
+	}
+
+	/// Flush, handing each tail picture to `each` before receiving the next.
+	fn flush_each(decoder: &mut dyn Backend, mut each: impl FnMut(Frame)) {
+		decoder.flush().unwrap();
+		while let Some(frame) = decoder.receive().unwrap() {
+			each(frame);
+		}
+	}
 
 	/// The round trip: encode a picture with the MediaCodec encoder and
 	/// decode it back, which is the only way to see that the surface output path
@@ -600,43 +677,48 @@ mod tests {
 	#[test]
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn decodes_what_the_encoder_produced() {
-		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
+		crate::frame::android::binder_thread_pool();
 
 		let size = crate::Size::new(320, 240);
-		let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
-		config.backend = EncodeBackend::Named(NAME.to_owned());
-		let mut encoder = crate::encode::Encoder::new(&config).expect("a MediaCodec encoder");
-
+		let mut encoder = encoder(size);
 		let i420 = crate::I420::new(size, vec![0x80; crate::I420::len(size).unwrap()]).unwrap();
+		let mut decoder = decoder();
 
-		let mut decoder = MediaCodec::open(&Codec::H264.into(), &Config::new()).expect("a MediaCodec decoder");
-		let mut frames = Vec::new();
+		// Only the first picture is kept: each one holds a slot in the decoder's
+		// queue, which stalls once a consumer holds them all.
+		let mut first = None;
+		let mut keep = |frame: Frame| {
+			first.get_or_insert(frame);
+		};
 		for index in 0..30u64 {
 			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
 			let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 			encoder.cut().unwrap();
 			for encoded in encoder.encode_all(&frame).unwrap() {
-				frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+				decode_each(decoder.as_mut(), encoded, &mut keep);
 			}
 		}
 		for encoded in encoder.flush_all().unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+			decode_each(decoder.as_mut(), encoded, &mut keep);
 		}
-		frames.extend(decoder.flush_all().unwrap());
+		flush_each(decoder.as_mut(), &mut keep);
 
 		// A flush drains the previous stream and leaves the same decoder reusable.
 		let timestamp = Timestamp::from_micros(1_000_000).unwrap();
 		let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 		encoder.cut().unwrap();
+		let mut after = 0;
+		let mut count = |_: Frame| after += 1;
 		for encoded in encoder.encode_all(&frame).unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+			decode_each(decoder.as_mut(), encoded, &mut count);
 		}
 		for encoded in encoder.flush_all().unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+			decode_each(decoder.as_mut(), encoded, &mut count);
 		}
-		frames.extend(decoder.flush_all().unwrap());
+		flush_each(decoder.as_mut(), &mut count);
+		assert_eq!(after, 1, "the stream after a flush decodes its one picture");
 
-		let frame = frames.first().expect("at least one decoded frame");
+		let frame = first.expect("at least one decoded frame");
 		assert_eq!(frame.size(), size);
 		assert!(
 			matches!(frame.surface, Surface::HardwareBuffer(_)),
@@ -646,13 +728,163 @@ mod tests {
 		// And it has to survive the read-back, which is the arm every CPU
 		// consumer takes and the only exercise `download_i420`'s stride walking
 		// gets. Mid-gray in, mid-gray out.
-		let frames = frames.into_iter().next().expect("checked above");
-		let i420 = frames.surface.into_i420().expect("read back to I420");
+		let i420 = frame.surface.into_i420().expect("read back to I420");
 		assert_eq!(i420.data().len(), crate::I420::len(size).unwrap());
 		let luma = i420.y();
 		assert!(
 			luma.iter().all(|byte| byte.abs_diff(0x80) <= 8),
 			"the read-back luma plane should still be mid-gray",
+		);
+	}
+
+	/// A flush tail longer than a hardware decoder's output budget (4 images on
+	/// a Pixel 10 Pro's `c2.google.avc.decoder`) comes out whole when each
+	/// picture is dropped as it is received, and the decoder takes the next
+	/// stream after it.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn flushes_a_backlog_one_picture_at_a_time() {
+		crate::frame::android::binder_thread_pool();
+
+		// Twice the budget that device was seen to hold.
+		const BACKLOG: u64 = 8;
+		let size = crate::Size::new(320, 240);
+		let mut encoder = encoder(size);
+		let i420 = crate::I420::new(size, vec![0x80; crate::I420::len(size).unwrap()]).unwrap();
+		let mut units = Vec::new();
+		encoder.cut().unwrap();
+		for index in 0..BACKLOG {
+			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
+			units.extend(
+				encoder
+					.encode_all(&Frame::new(timestamp, Surface::I420(i420.clone())))
+					.unwrap(),
+			);
+		}
+		units.extend(encoder.flush_all().unwrap());
+		let sent: Vec<Timestamp> = units.iter().map(|unit| unit.timestamp).collect();
+		assert!(sent.len() > 4, "too short a backlog: {} pictures", sent.len());
+
+		// Nothing is received until the flush, so the whole stream is the tail.
+		let mut decoder = decoder();
+		for unit in units {
+			decoder.decode(unit.payload, unit.timestamp, unit.keyframe).unwrap();
+		}
+		let mut got = Vec::new();
+		flush_each(decoder.as_mut(), |frame| {
+			assert!(matches!(frame.surface, Surface::HardwareBuffer(_)));
+			got.push(frame.timestamp);
+		});
+		assert_eq!(got, sent, "the tail should come out whole and in order");
+
+		let timestamp = Timestamp::from_micros(1_000_000).unwrap();
+		encoder.cut().unwrap();
+		let mut after = Vec::new();
+		let mut stamp = |frame: Frame| after.push(frame.timestamp);
+		for encoded in encoder.encode_all(&Frame::new(timestamp, Surface::I420(i420))).unwrap() {
+			decode_each(decoder.as_mut(), encoded, &mut stamp);
+		}
+		for encoded in encoder.flush_all().unwrap() {
+			decode_each(decoder.as_mut(), encoded, &mut stamp);
+		}
+		flush_each(decoder.as_mut(), &mut stamp);
+		assert_eq!(after, [timestamp], "the stream after the backlog decodes");
+	}
+
+	/// The path the encoder's surface input exists for: a picture this decoder
+	/// left in a hardware buffer is drawn into a second encoder without a CPU
+	/// read-back, and decodes back upright, the dark half still on top.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn reencodes_a_hardware_buffer_without_reading_it_back() {
+		crate::frame::android::binder_thread_pool();
+
+		let size = crate::Size::new(320, 240);
+
+		// Dark on top, bright below, in studio range so neither end clips.
+		let mut data = vec![0x80; crate::I420::len(size).unwrap()];
+		let luma = (size.width * size.height) as usize;
+		data[..luma / 2].fill(0x30);
+		data[luma / 2..luma].fill(0xd0);
+		let picture = crate::I420::new(size, data).unwrap();
+
+		let mut first = encoder(size);
+		let mut units = Vec::new();
+		first.cut().unwrap();
+		for index in 0..10u64 {
+			let frame = Frame::new(
+				Timestamp::from_micros(index * 33_333).unwrap(),
+				Surface::I420(picture.clone()),
+			);
+			units.extend(first.encode_all(&frame).unwrap());
+		}
+		units.extend(first.flush_all().unwrap());
+
+		// Each decoded picture goes straight into the second encoder, so the
+		// decoder's few images are back in its queue before it needs them.
+		let mut decoder_a = decoder();
+		let mut second = encoder(size);
+		second.cut().unwrap();
+		let before = crate::frame::android::DOWNLOADS.get();
+		let mut drawn = 0;
+		let mut reencoded = Vec::new();
+		let mut reencode = |frame: Frame| {
+			assert!(
+				matches!(frame.surface, Surface::HardwareBuffer(_)),
+				"the decoder should hand over a hardware buffer",
+			);
+			drawn += 1;
+			reencoded.extend(second.encode_all(&frame).unwrap());
+			// A publisher flushes at each group's end, which retires the codec, and
+			// the next picture attaches a fresh one to the same input surface.
+			if drawn == 5 {
+				reencoded.extend(second.flush_all().unwrap());
+				second.cut().unwrap();
+			}
+		};
+		for unit in units {
+			decode_each(decoder_a.as_mut(), unit, &mut reencode);
+		}
+		flush_each(decoder_a.as_mut(), &mut reencode);
+		reencoded.extend(second.flush_all().unwrap());
+		assert!(drawn > 5, "too little decoded from the first encode: {drawn}");
+		assert_eq!(
+			crate::frame::android::DOWNLOADS.get(),
+			before,
+			"a hardware buffer was read back to the CPU on its way into the encoder",
+		);
+
+		// One group before the flush and one after, each opening with a keyframe
+		// that carries its parameter sets.
+		let keyframes: Vec<_> = reencoded.iter().filter(|unit| unit.keyframe).collect();
+		assert!(keyframes.len() >= 2, "a keyframe opens each group");
+		assert!(reencoded[0].keyframe);
+		for keyframe in keyframes {
+			moq_mux::codec::h264::config(&keyframe.payload).expect("a keyframe carrying its own parameter sets");
+		}
+
+		// Only the latest picture is kept, so the decoder's queue never fills.
+		let mut decoder_b = decoder();
+		let mut last = None;
+		let mut keep = |frame: Frame| last = Some(frame);
+		for unit in reencoded {
+			decode_each(decoder_b.as_mut(), unit, &mut keep);
+		}
+		flush_each(decoder_b.as_mut(), &mut keep);
+		let last = last.expect("the second encode decodes");
+		assert_eq!(last.size(), size);
+		let i420 = last.surface.into_i420().expect("read back to I420");
+		let mean = |rows: &[u8]| rows.iter().map(|&byte| u64::from(byte)).sum::<u64>() / rows.len() as u64;
+		// A margin of rows either side of the edge, where the codec may blur it.
+		let width = size.width as usize;
+		let half = luma / 2;
+		let top = mean(&i420.y()[..half - 16 * width]);
+		let bottom = mean(&i420.y()[half + 16 * width..luma]);
+		eprintln!("re-encoded luma: top {top}, bottom {bottom} (0x30 = 48 and 0xd0 = 208 in)");
+		assert!(top.abs_diff(0x30) <= 24, "the top should still be dark, read {top}");
+		assert!(
+			bottom.abs_diff(0xd0) <= 24,
+			"the bottom should still be bright, read {bottom}"
 		);
 	}
 }
