@@ -543,8 +543,10 @@ pub struct Rendition {
 	/// Segments listed past the target duration, counted to rate-limit their warning.
 	overruns: AtomicU64,
 	/// The catalog's `sync.clock`: the wall anchor segment times map through. Absent when the
-	/// publisher exposes none.
-	clock: Option<Clock>,
+	/// publisher exposes none. The latest catalog's, like the bitrate, so a broadcast that gains
+	/// a clock, as one read from MSF does when it switches to its hang catalog, keeps its
+	/// renditions.
+	clock: RwLock<Option<Clock>>,
 	/// This rendition's window over its segments.
 	live: Arc<segments::Producer>,
 	/// What every rendition of the broadcast shares: discontinuity counts and the run.
@@ -752,11 +754,6 @@ impl Rendition {
 		self.interval
 	}
 
-	/// The catalog's `sync.clock` this rendition maps its segment times through.
-	pub(super) fn clock(&self) -> Option<Clock> {
-		self.clock
-	}
-
 	/// How long a segment is: the smallest whole multiple of the interval that is at least a
 	/// second, the grid every rendition numbers its segments on.
 	#[cfg(test)]
@@ -786,7 +783,8 @@ impl Rendition {
 	/// this is the common update by far: rebuilding the rendition for it would reset the playlist
 	/// window, the cached init segment, and `EXT-X-MEDIA-SEQUENCE` several times a minute. A
 	/// disable keeps all three too, so a rendition that re-enables resumes where it was.
-	pub(crate) fn refresh(&self, bitrate: Option<u64>, framerate: Option<f64>, enabled: bool) {
+	pub(crate) fn refresh(&self, bitrate: Option<u64>, framerate: Option<f64>, enabled: bool, clock: Option<Clock>) {
+		*self.clock.write().expect("clock lock poisoned") = clock;
 		*self.bitrate.write().expect("bitrate lock poisoned") = bitrate;
 		*self.framerate.write().expect("framerate lock poisoned") = framerate;
 		self.enabled.store(enabled, Ordering::Relaxed);
@@ -843,7 +841,7 @@ impl Rendition {
 			overruns: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
-			clock,
+			clock: RwLock::new(clock),
 			live: Arc::new(segments::Producer::new(0)),
 			fanout,
 			watcher: Mutex::default(),
@@ -888,7 +886,7 @@ impl Rendition {
 			overruns: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
-			clock,
+			clock: RwLock::new(clock),
 			live: Arc::new(segments::Producer::new(0)),
 			fanout,
 			watcher: Mutex::default(),
@@ -1559,7 +1557,7 @@ impl Rendition {
 	/// The wall-clock time of a media timestamp, when the catalog advertises its broadcast
 	/// clock; an unrepresentable result maps to no time rather than a truncated one.
 	pub(crate) fn wall_clock(&self, pts: moq_net::Timestamp) -> Option<Wall> {
-		let clock = self.clock.as_ref()?;
+		let clock = (*self.clock.read().expect("clock lock poisoned"))?;
 		clock.wall_clock(pts).ok()
 	}
 

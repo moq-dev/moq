@@ -758,16 +758,14 @@ impl Producer {
 		};
 		current.sync = Some(catalog.sync);
 
-		// Renditions the catalog dropped or reconfigured, or whose interval or clock changed. Retire each as it goes so any cursor
+		// Renditions the catalog dropped or reconfigured. Retire each as it goes so any cursor
 		// over it drains and ends, instead of parking on a window that never finishes -- the
 		// cursor's own `Arc<Rendition>` would otherwise keep it alive.
 		let stale: Vec<Key> = current
 			.renditions
 			.iter()
 			.filter(|((kind, name), rendition)| match kind {
-				// The clock is fixed when a rendition is made, so one that changes, such as when a
-				// broadcast read from MSF switches to its hang catalog, makes a new rendition.
-				_ if interval != Some(rendition.interval()) || clock != rendition.clock() => true,
+				_ if interval != Some(rendition.interval()) => true,
 				Kind::Video => !catalog
 					.video
 					.renditions
@@ -819,8 +817,8 @@ impl Producer {
 			if let Some(rendition) = current.renditions.get(&key) {
 				// Survived the stale pass, so it decodes the same: keep its window, its cached
 				// init segment and its media sequence, and just take the new bitrate, framerate,
-				// and `enabled` flag.
-				rendition.refresh(video.bitrate, video.framerate, video.enabled);
+				// `enabled` flag and clock.
+				rendition.refresh(video.bitrate, video.framerate, video.enabled, clock);
 				continue;
 			}
 			let interval = interval.expect("filtered above");
@@ -839,7 +837,7 @@ impl Producer {
 			}
 			let key = (Kind::Audio, name.clone());
 			if let Some(rendition) = current.renditions.get(&key) {
-				rendition.refresh(audio.bitrate, None, audio.enabled);
+				rendition.refresh(audio.bitrate, None, audio.enabled, clock);
 				continue;
 			}
 			let interval = interval.expect("filtered above");

@@ -2376,7 +2376,8 @@ mod tests {
 
 	// A hang catalog refused for a moment, while MSF answers, is asked again: once it is there,
 	// it replaces the MSF one, so the exporter is not stuck on what MSF carries. A rendition both
-	// name takes hang's clock, so its playlist gets EXT-X-PROGRAM-DATE-TIME.
+	// name keeps its window and takes hang's clock, so its playlist gets EXT-X-PROGRAM-DATE-TIME
+	// without a discontinuity.
 	#[tokio::test(start_paused = true)]
 	async fn a_hang_catalog_refused_once_replaces_the_msf_catalog_once_it_answers() {
 		let origin = produce_origin();
@@ -2440,7 +2441,7 @@ mod tests {
 		})
 		.await
 		.expect("video0 takes hang's clock");
-		assert!(!Arc::ptr_eq(&switched, &from_msf));
+		assert!(Arc::ptr_eq(&switched, &from_msf), "the same media keeps its rendition");
 		assert!(msf.subscription().is_none(), "the MSF catalog is let go");
 	}
 
