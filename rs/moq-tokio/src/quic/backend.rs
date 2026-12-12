@@ -556,6 +556,15 @@ impl Client {
 }
 
 impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::InvalidDnsName | Self::InvalidScheme | Self::UnsupportedScheme(_) => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+
 	pub(crate) fn connect_error(&self) -> Option<crate::ConnectError> {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
