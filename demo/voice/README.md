@@ -91,7 +91,7 @@ just voice venv
 just voice service-install
 
 cat >~/.config/moq/voice.env <<'EOF'
-MOQ_URL=https://cdn.moq.pro/demo?jwt=<token>
+MOQ_URL=https://cdn.moq.pro/<project>?jwt=<worker token>
 DEEPGRAM_API_KEY=<key>
 OPENAI_API_KEY=<key>
 CARTESIA_API_KEY=<key>
@@ -104,6 +104,21 @@ just voice service-logs
 ```
 
 Run `sudo loginctl enable-linger "$USER"` once so the service starts at boot.
+
+## Relay access
+
+On a hosted relay, give the demo a project of its own with no public publish rule, so only callers holding a token can reach a call. moq.dev's `/voice` page mints each caller a short-lived token behind a bot check, rooted at the project, that publishes only `viewer/voice/{id}.hang/**` and subscribes only to `voice/{id}.hang/**` and `voice/status/**`. Nobody else can listen to a call or speak into it.
+
+The worker connects with a long-lived token for the whole demo, signed with a key on that project:
+
+```bash
+moq auth sign --key voice.jwk --root <project> --subscribe 'viewer/voice/**' --publish 'voice/**' > worker.jwt
+```
+
+Two project settings go with it:
+
+- A public subscribe rule for `voice/status`, so the page shows capacity before a call.
+- Any per-token session limit at `VOICE_MAX_SESSIONS + 1` or more: the worker opens one relay session per call beside its own.
 
 ## Checks
 
