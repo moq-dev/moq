@@ -647,7 +647,7 @@ pub struct Consumer {
 	cursor: u64,
 	stats: stats::Scope,
 	// Counts this consumer among its track's subscriptions while it adds demand.
-	reading: Option<stats::Subscription>,
+	reading: Option<stats::Reading>,
 	// A wire publisher counts each datagram once the transport takes it, see [`Self::delegate`].
 	delegated: bool,
 }

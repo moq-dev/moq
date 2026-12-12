@@ -1349,7 +1349,7 @@ fn the_default_keeps_no_per_track_state() {
 	let scope = ctx.egress(crate::Path::from_static("demo/bbb")).track("data");
 	assert!(scope.carried().is_none());
 	assert!(scope.meter().track().is_none());
-	assert!(scope.read_datagrams().track.is_none());
+	assert!(scope.read_datagrams().0.is_none());
 }
 
 #[test]

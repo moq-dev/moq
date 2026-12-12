@@ -2830,6 +2830,7 @@ impl Scope {
 	}
 
 	/// The scope's [`Resolved`], re-resolved first if the session changed tier since.
+	#[inline]
 	fn resolved(&self) -> Option<MutexGuard<'_, Resolved>> {
 		let inner = self.session.inner.as_ref()?;
 		let generation = inner.generation.load(Ordering::Acquire);
@@ -2879,16 +2880,8 @@ impl Scope {
 	/// A guard counting one datagram reader that adds demand among the open subscriptions of
 	/// the track this scope was narrowed to. Datagram readers count toward no [`Traffic`]
 	/// subscription or viewer, so nothing else changes.
-	pub(crate) fn read_datagrams(&self) -> Subscription {
-		if let Some(track) = self.carried().and_then(|account| account.track.as_ref()) {
-			track.subscriptions.fetch_add(1, Ordering::Relaxed);
-		}
-		Subscription {
-			counters: None,
-			side: self.side,
-			viewer: None,
-			track: self.carried().cloned(),
-		}
+	pub(crate) fn read_datagrams(&self) -> Reading {
+		Reading::open(self.carried())
 	}
 
 	/// A payload [`Meter`] for a group/frame derived from this scope.
@@ -2939,14 +2932,10 @@ impl Scope {
 				viewer = Some((self.session.clone(), self.path.clone()));
 			}
 		}
-		if let Some(track) = self.carried().and_then(|account| account.track.as_ref()) {
-			track.subscriptions.fetch_add(1, Ordering::Relaxed);
-		}
 		Subscription {
 			counters,
-			side: self.side,
 			viewer,
-			track: self.carried().cloned(),
+			_track: Reading::open(self.carried()),
 		}
 	}
 
@@ -2990,27 +2979,53 @@ impl Scope {
 #[must_use = "drop the guard to record the subscription as closed"]
 pub(crate) struct Subscription {
 	counters: Option<Arc<TierCounters>>,
-	side: Side,
-	/// `Some((session, path))` on the egress side, to release the viewer refcount.
+	/// `Some((session, path))` on the egress side, to release the viewer refcount. With
+	/// `counters`, it also tells the side: only an egress subscription opens a viewer.
 	viewer: Option<(Session, Path)>,
-	/// The egress track whose open subscriptions this guard counts.
-	track: Option<Arc<Account>>,
+	/// Counts this among its egress track's open subscriptions.
+	_track: Reading,
 }
 
 impl Drop for Subscription {
 	fn drop(&mut self) {
-		if let Some((session, path)) = &self.viewer {
-			session.viewer_close(path);
-		}
-		if let Some(track) = self.track.as_ref().and_then(|account| account.track.as_ref()) {
-			track.subscriptions.fetch_sub(1, Ordering::Relaxed);
-		}
+		let side = match &self.viewer {
+			Some((session, path)) => {
+				session.viewer_close(path);
+				Side::Publisher
+			}
+			None => Side::Subscriber,
+		};
 		if let Some(counters) = &self.counters {
 			// Release pairs with the readout's Acquire load of `subscriptions_ended`.
-			self.side
+			side
 				.counters(counters)
 				.subscriptions_ended
 				.fetch_add(1, Ordering::Release);
+		}
+	}
+}
+
+/// A guard counting one open subscription of an egress track, from [`Scope::subscribe`] or
+/// [`Scope::read_datagrams`].
+#[derive(Default)]
+#[must_use = "drop the guard to record the subscription as closed"]
+pub(crate) struct Reading(Option<Arc<Account>>);
+
+impl Reading {
+	/// Count one more open subscription of the track `account` carries, if it carries one.
+	fn open(account: Option<&Arc<Account>>) -> Self {
+		let account = account.filter(|account| account.track.is_some()).cloned();
+		if let Some(track) = account.as_ref().and_then(|account| account.track.as_ref()) {
+			track.subscriptions.fetch_add(1, Ordering::Relaxed);
+		}
+		Self(account)
+	}
+}
+
+impl Drop for Reading {
+	fn drop(&mut self) {
+		if let Some(track) = self.0.as_ref().and_then(|account| account.track.as_ref()) {
+			track.subscriptions.fetch_sub(1, Ordering::Relaxed);
 		}
 	}
 }
