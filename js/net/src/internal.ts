@@ -208,7 +208,7 @@ export function arrival(ref: object): number {
  * against each other wherever each is filed. Only an identity's highest epoch among them (and
  * `others`, of the same claim when `exact`) is eligible; one that `serves` `path` ranks ahead, then
  * {@link compareTier}, then {@link compareTie}. Mirrors `RouteTable::best_route` in rs/moq-net,
- * and with `serves`, `TableCursor::best`.
+ * and with `serves`, `RouteTable::best_at_root`.
  */
 export function bestOfTier<T>(
 	path: Path.Valid,
@@ -637,6 +637,22 @@ export interface Within {
 	changed: readonly Getter<unknown>[];
 }
 
+/** Revision cursor for incremental skip reading across plain and nested front copies. */
+export interface SkipsSeenState {
+	revision: number;
+	copies?: WeakMap<Subscriber, SkipsSeenState>;
+}
+
+/** Shared opt-in skip-run cursor passed from `Subscriber` into `ResumeSource.trySkipRun`. */
+export interface SkipRunCursor {
+	routeSeen: number;
+	frontView?: string;
+	copies: WeakMap<Subscriber, SkipsSeenState>;
+	queued: Run[];
+	queue(start: bigint, end: bigint, spanStart: bigint, spanEnd: bigint, placed: Run[]): void;
+	pop(): Run | undefined;
+}
+
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
@@ -793,6 +809,15 @@ export interface ResumeSource {
 	trySkip(
 		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
 	): (Recv & { kind: "drop" }) | undefined;
+	/**
+	 * Read newly declared skip runs from the logical track and its active copies for
+	 * `Ordered.nextSkip`, returning `"done"` once no more skips can arrive.
+	 */
+	trySkipRun(
+		cursor: SkipRunCursor,
+	): { kind: "skip"; start: bigint; end: bigint } | { kind: "idle" } | { kind: "done" };
+	/** The skips added since `seen` below `below`, updating `seen`. */
+	skipsSince(seen: SkipsSeenState, below: bigint): Run[];
 	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
@@ -1515,6 +1540,11 @@ interface Hooks {
 	 * `track::Consumer::skipped_in`.
 	 */
 	skippedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/**
+	 * The declared skip runs below `below` that changed since `seen`, advancing `seen`.
+	 * Mirrors the Rust `track::Consumer::skips_since`.
+	 */
+	skipsSince: (subscriber: Subscriber, seen: SkipsSeenState, below: bigint) => Run[];
 	/** How many runs of handed-out groups a subscriber remembers: one per gap, plus the floor. Tests only. */
 	deliveredRuns: (subscriber: Subscriber) => number;
 	/** How many runs a subscriber's record of what it reported holds. Tests only. */

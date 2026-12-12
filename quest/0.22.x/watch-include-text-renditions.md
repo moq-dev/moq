@@ -2,7 +2,7 @@
 
 ## Goal
 
-Merge included catalogs' `text` renditions alongside `video` and `audio` in `@moq/watch`'s `withIncludes` (`js/watch/src/broadcast.ts`), namespaced as `<include>/<id>` with `broadcast` references, root-ID precedence, and deduplication of already-listed renditions, so captions and `moq-transcribe` transcripts from included broadcasts appear in the player's text rendition menu and `captions` selection.
+Merge included catalogs' `text` renditions alongside `video` and `audio` in `@moq/watch`'s `withIncludes` (`js/watch/src/broadcast.ts`), namespaced as `<include>/<id>` with `broadcast` references, root-ID precedence, and deduplication of already-listed renditions, so captions and `transcript` renditions from included broadcasts appear in the player's text rendition menu and `captions` selection.
 
 ## Plan
 

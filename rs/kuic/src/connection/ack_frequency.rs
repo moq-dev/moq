@@ -166,6 +166,14 @@ impl AckFrequencyState {
 		}));
 	}
 
+	/// Forget the frames in flight on `path`, which is gone, as if they were lost: the peer may
+	/// have received them
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		while let Some(&(_, pn, ..)) = self.in_flight.iter().find(|&&(p, ..)| p == path) {
+			self.on_lost(path, pn);
+		}
+	}
+
 	/// Notifies the [`AckFrequencyState`] that an ACK_FREQUENCY frame was received
 	///
 	/// Updates the endpoint's params according to the payload of the ACK_FREQUENCY frame, or

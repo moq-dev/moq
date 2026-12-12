@@ -27,14 +27,13 @@ def pascal(field: str) -> str:
 
 
 # Page -> how a Rust field is spelled there. C and Python keep the snake_case
-# of the generated record; Swift, Kotlin, and Dart lowerCamelCase it; Go
+# of the generated record; Swift and Kotlin lowerCamelCase it; Go
 # PascalCases it.
 PAGES = {
     "doc/lib/c/index.md": lambda field: field,
     "doc/lib/py/index.md": lambda field: field,
     "doc/lib/swift/index.md": camel,
     "doc/lib/kt/index.md": camel,
-    "doc/lib/dart/index.md": camel,
     "doc/lib/go/index.md": pascal,
 }
 

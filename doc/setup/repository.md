@@ -29,7 +29,7 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | Browser reactive state and cleanup | [`js/signals`](https://github.com/moq-dev/moq/tree/main/js/signals) | [Signals](/lib/js/signals) |
 | Native capture, codecs, and rendering | [`rs/moq-audio`](https://github.com/moq-dev/moq/tree/main/rs/moq-audio), [`rs/moq-video`](https://github.com/moq-dev/moq/tree/main/rs/moq-video), [`rs/moq-transcode`](https://github.com/moq-dev/moq/tree/main/rs/moq-transcode) | [Audio](/lib/rs/moq-audio), [video](/lib/rs/moq-video) |
 | CLI commands and protocol gateways | [`rs/moq-cli`](https://github.com/moq-dev/moq/tree/main/rs/moq-cli), then the corresponding `rs/moq-{rtmp,srt,webrtc,rtsp,hls}` crate | [Applications](/bin/) |
-| Language bindings | [`rs/moq-ffi`](https://github.com/moq-dev/moq/tree/main/rs/moq-ffi), [`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq), then `py/`, `swift/`, `kt/`, `go/`, `dart/`, or `cpp/moq/` | [Binding layers](/lib/layers) |
+| Language bindings | [`rs/moq-ffi`](https://github.com/moq-dev/moq/tree/main/rs/moq-ffi), [`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq), then `py/`, `swift/`, `kt/`, `go/`, or `cpp/moq/` | [Binding layers](/lib/layers) |
 | Rooms, chat, and application data | [`js/room`](https://github.com/moq-dev/moq/tree/main/js/room), `rs/moq-json`, `js/json` | [Rooms](/lib/js/room), [JSON tracks](/lib/js/json) |
 | End-to-end encryption (experimental) | [`rs/moq-e2ee`](https://github.com/moq-dev/moq/tree/main/rs/moq-e2ee), [`js/e2ee`](https://github.com/moq-dev/moq/tree/main/js/e2ee) | [Media encryption](/concept/hang#encryption), [E2EE draft](/draft/moq-e2ee) |
 | Async primitives and deterministic time | [`rs/kio`](https://github.com/moq-dev/moq/tree/main/rs/kio), [`js/clock`](https://github.com/moq-dev/moq/tree/main/js/clock) | [Rust conventions](/lib/rs/#conventions), [clock](/lib/js/clock) |
@@ -42,7 +42,7 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | Protocol and format definitions | [`drafts/`](https://github.com/moq-dev/moq/tree/main/drafts), rendered as [Internet-Drafts](/draft/) |
 | Cross-language and browser tests | [`test/README.md`](https://github.com/moq-dev/moq/blob/main/test/README.md) and [`test/justfile`](https://github.com/moq-dev/moq/blob/main/test/justfile) |
 | Performance measurements | [`bench/README.md`](https://github.com/moq-dev/moq/blob/main/bench/README.md), `rs/*/benches/`, `js/*/bench/` |
-| Build and check selection | [`justfile`](https://github.com/moq-dev/moq/blob/main/justfile), language justfiles, [`sh/dispatch.sh`](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh) |
+| Build and check selection | [`justfile`](https://github.com/moq-dev/moq/blob/main/justfile), language justfiles, [`sh/dispatch.sh`](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh), [`quest.toml`](https://github.com/moq-dev/moq/blob/main/quest.toml) |
 | CI and packaging | [`.github/workflows/`](https://github.com/moq-dev/moq/tree/main/.github/workflows), [`infra/`](https://github.com/moq-dev/moq/tree/main/infra), [`sh/`](https://github.com/moq-dev/moq/tree/main/sh) |
 | Generated binding ownership | [`rs/moq-ffi/AGENTS.md`](https://github.com/moq-dev/moq/blob/main/rs/moq-ffi/AGENTS.md), [FFI release layout](https://github.com/moq-dev/moq/blob/main/.github/ffi.md) |
 | Contribution and release workflow | [`CONTRIBUTING.md`](https://github.com/moq-dev/moq/blob/main/CONTRIBUTING.md), [`RELEASE.md`](https://github.com/moq-dev/moq/blob/main/RELEASE.md) |

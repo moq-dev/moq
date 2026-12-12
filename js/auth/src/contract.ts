@@ -52,7 +52,13 @@ const RefusalRootSchema = z.pipe(
 // A relay renders the tier as a metrics label; empty is the default tier.
 const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
 
-/** How a session reached the relay; `http` is a one-shot request on the relay's web listener. */
+/**
+ * How a session reached the relay; `http` is a one-shot request on the relay's web listener.
+ *
+ * Rust's `moq_auth::Transport` also has `embedded`, a transport the application embedding the
+ * relay accepts sessions on itself. This union lacks it until the next API-breaking release, so
+ * such a session parses as `unknown` here; its `identity`, when set, still tells it apart.
+ */
 export const TransportSchema = z.pipe(
 	z.string(),
 	z.catch(
@@ -184,6 +190,13 @@ const BaseRequestSchema = z.object({
 	implementation: z.optional(z.string()),
 	/** The verified client certificate, when one was presented. */
 	tls: z.optional(PeerSchema),
+	/**
+	 * The peer's identity as a transport outside X.509 verified it, such as a public key its
+	 * handshake proved. Verified by the transport, never client-chosen: an embedder accepting
+	 * sessions on a transport of its own sets it, and none of the relay's own listeners do. Like
+	 * `tls`, it admits nothing by itself. Absent from a relay that predates it.
+	 */
+	identity: z.optional(z.string()),
 });
 
 /**

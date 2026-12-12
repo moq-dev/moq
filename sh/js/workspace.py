@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run checks, builds and tests for changed Bun workspaces and their dependents."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -81,8 +82,12 @@ def reads(path, target):
     return path == target or path.startswith(target + "/") or os.path.splitext(path)[0] == target
 
 
-def selection(root, paths):
-    """Read ownership and dependency edges from the current workspace manifests."""
+def selection(root, paths, units=None):
+    """Read ownership and dependency edges from the current workspace manifests.
+
+    UNITS names the packages to run outright, as `quest test` passes the ones its
+    cache missed after selecting dependents itself (quest.toml).
+    """
     manifest = json.loads((root / "package.json").read_text())
     packages = {}
     for directory in manifest["workspaces"]:
@@ -114,7 +119,12 @@ def selection(root, paths):
         # Manifests miss a package reading another tree's files, so add those readers too.
         selected |= {name for name, package in packages.items() if any(reads(path, i) for i in package["inputs"])}
 
-    if fallback:
+    if units is not None:
+        if unknown := sorted(set(units) - set(packages)):
+            raise ValueError(f"unknown workspace packages: {' '.join(unknown)}")
+        selected = set(units)
+        fallback = selected == set(packages)
+    elif fallback:
         selected = set(packages)
     else:
         while True:
@@ -217,6 +227,28 @@ def site_key(root, plan, built):
     return digest.hexdigest()
 
 
+@contextlib.contextmanager
+def dist_lock():
+    """Serialize this script's builds, and the checks reading their dist/, across concurrent runs.
+
+    `quest test` runs each package as its own concurrent workspace.py, and each one rebuilds
+    dist/ for itself and the dependencies its checks load, so one run's build must not delete
+    a dist/ another run is building or reading.
+    """
+    (ROOT / ".tmp").mkdir(exist_ok=True)
+    with (ROOT / ".tmp/js-dist.lock").open("ab") as lock:
+        # Native Windows supports sequential recipes; Unix coordinates parallel runs.
+        if os.name != "nt":
+            import fcntl
+
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("js: waiting for another run's dist/ builds", flush=True)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def run(action, plan):
     packages = plan["packages"]
     if not packages:
@@ -229,8 +261,9 @@ def run(action, plan):
         subprocess.run(args, cwd=cwd, check=True)
 
     # Package scripts run side by side, at most one per CPU across every phase: a workspace
-    # dependency resolves to its sources, so no build reads a dist/ another one writes, and more
-    # at once would only queue on the CPUs and stretch the tests' wall-clock deadlines.
+    # dependency resolves to its sources, so no build in this run reads a dist/ another one writes
+    # (dist_lock covers concurrent runs), and more at once would only queue on the CPUs and
+    # stretch the tests' wall-clock deadlines.
     slots = threading.BoundedSemaphore(os.cpu_count() or 1)
     printing = threading.Lock()
 
@@ -285,15 +318,12 @@ def run(action, plan):
 
     command("uv", "run", "--no-project", "python", str(ROOT / "sh/js/install.py"), "frozen")
     if action == "test":
-        # The selector's own tooling is unowned, so a change to it selects every package.
-        parallel(
-            *([lambda: command("python3", "sh/js/playwright.test.py")] if plan["all"] else []),
-            lambda: scripts("test"),
-        )
+        scripts("test")
         return
     if action == "build":
-        scripts("build")
-        reports()
+        with dist_lock():
+            scripts("build")
+            reports()
         return
 
     missing = unmapped(ROOT, plan["inputs"])
@@ -378,8 +408,9 @@ def run(action, plan):
                 command("bun", "-e", f"await import({json.dumps(path)})")
 
     def build():
-        scripts("build", built)
-        parallel(reports, check_dist, site)
+        with dist_lock():
+            scripts("build", built)
+            parallel(reports, check_dist, site)
 
     # Static checks and package typechecks read no dist/, so they overlap the builds and the checks
     # of their output.
@@ -395,11 +426,16 @@ def run(action, plan):
 
 
 def main():
-    action, source = sys.argv[1:]
+    """usage: workspace.py check|test|build|plan CHANGED|--all|--units NAME..."""
+    action, source, *names = sys.argv[1:]
     if action not in ("check", "test", "build", "plan"):
         raise ValueError(f"unsupported action: {action}")
-    paths = None if source == "--all" else Path(source).read_text().splitlines()
-    plan = selection(ROOT, paths)
+    if names and source != "--units":
+        raise ValueError(main.__doc__)
+    if source == "--units":
+        plan = selection(ROOT, None, units=names)
+    else:
+        plan = selection(ROOT, None if source == "--all" else Path(source).read_text().splitlines())
     if action == "plan":
         print(json.dumps(plan, default=sorted))
     else:

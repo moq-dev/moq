@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
-use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, PeerType};
 use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
@@ -384,11 +384,11 @@ impl<S: Stream> Client<S> {
 					}
 					// The broadcast finished: unpublish, so the remote's ingest ends cleanly too.
 					None => {
-						let results = self
+						let packet = self
 							.session
 							.stop_publishing()
 							.map_err(|e| crate::Error::Session(format!("rtmp stop publish: {e:?}")))?;
-						self.drain(results).await?;
+						self.stream.write_all(&packet.bytes).await?;
 						break;
 					}
 				},
@@ -809,15 +809,11 @@ impl<S: Stream> Forward<S> {
 	/// Unpublish at the remote (`deleteStream`) and shut down the transport cleanly.
 	pub async fn finish(mut self) -> Result<()> {
 		self.check()?;
-		let results = self
+		let packet = self
 			.session
 			.stop_publishing()
 			.map_err(|e| crate::Error::Session(format!("rtmp forward stop publish: {e:?}")))?;
-		for result in results {
-			if let ClientSessionResult::OutboundResponse(packet) = result {
-				self.stream.write_all(&packet.bytes).await?;
-			}
-		}
+		self.stream.write_all(&packet.bytes).await?;
 		self.stream.shutdown().await?;
 		Ok(())
 	}
@@ -854,36 +850,14 @@ fn is_status_failure(code: &str) -> bool {
 /// Run the client handshake and return any bytes read past its end. The final
 /// handshake read can also carry the first RTMP chunks, so those `remaining_bytes`
 /// must be fed to the session or chunk parsing desyncs.
-async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
-	let mut handshake = Handshake::new(PeerType::Client);
-	let p0_p1 = handshake.generate_outbound_p0_and_p1();
+pub(crate) async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
+	let (handshake, p0_p1) = Handshake::new(PeerType::Client).generate_outbound_p0_and_p1();
 	stream.write_all(&p0_p1).await?;
-
-	let mut buffer = [0u8; 4096];
-	loop {
-		stream.flush().await?;
-		let n = stream.read(&mut buffer).await?;
-		anyhow::ensure!(n != 0, "rtmp server closed during handshake");
-		match handshake
-			.process_bytes(&buffer[..n])
-			.map_err(|e| anyhow::anyhow!("rtmp handshake: {e:?}"))?
-		{
-			HandshakeProcessResult::InProgress { response_bytes } => {
-				if !response_bytes.is_empty() {
-					stream.write_all(&response_bytes).await?;
-				}
-			}
-			HandshakeProcessResult::Completed {
-				response_bytes,
-				remaining_bytes,
-			} => {
-				if !response_bytes.is_empty() {
-					stream.write_all(&response_bytes).await?;
-				}
-				return Ok(remaining_bytes);
-			}
-		}
-	}
+	stream.flush().await?;
+	crate::server::drive_handshake(stream, |bytes| {
+		HandshakeInProgress::WaitingForP0(handshake).process_bytes(bytes)
+	})
+	.await
 }
 
 /// An active pull: the moq-mux FLV importer publishing into the origin. Mirrors the

@@ -46,7 +46,7 @@ runner-userns:
 
 # Build and test the persistent NixOS runner VM on x86_64 Linux.
 runner-vm:
-    bash sh/local.sh nix build --no-link .#checks.x86_64-linux.github-runner-vm .#checks.x86_64-linux.github-runner-vm-image .#checks.x86_64-linux.github-runner-vm-config --print-build-logs
+    bash sh/local.sh nix build --no-link .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-image .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-config --print-build-logs
 
 # Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, that every benchmark test Nightly filters on still exists in the Rust sources, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
 check:
@@ -105,12 +105,14 @@ test changed="--all":
     job python3 sh/tlc.test.py
     job python3 sh/tla.test.py
     job python3 sh/dispatch-query.test.py
+    job python3 sh/quest-tasks.test.py
     job python3 sh/gh/test-inventory.test.py
     job python3 sh/gh/tooling-tests.test.py
     job bun test ./sh/gh/remeasure.test.ts
     job bun test ./sh/gh/setup.test.ts
     job bun test ./sh/gh/cache.test.ts
     job bun sh/gh/queue.test.ts
+    job python3 sh/gh/dependabot.test.py
     job python3 sh/gh/install-formula.test.py
     job sh/gh/release.test.sh
     job sh/api-diff/breaks.test.sh
@@ -118,7 +120,6 @@ test changed="--all":
     job python3 sh/gh/ffi.test.py
     job bun test ./sh/gh/ffi.test.ts ./sh/gh/cpp.test.ts ./sh/gh/publish.test.ts
     job python3 sh/rs/package-rename.test.py
-    job python3 sh/dart/build.test.py
     job python3 sh/kt/gradle.test.py
     job python3 infra/maven/upload.test.py
     job python3 sh/rs/select.test.py
@@ -127,8 +128,10 @@ test changed="--all":
     job python3 sh/rs/config.test.py
     job python3 sh/rs/hakari.test.py
     job python3 sh/rs/arch.test.py
+    job python3 sh/rs/spawn.test.py
     job python3 sh/rs/test-lints.test.py
     job python3 sh/js/install.test.py
+    job python3 sh/js/playwright.test.py
     job python3 sh/js/workspace.test.py
     job python3 sh/js/audit.test.py
     job python3 sh/gh/nightly.test.py
@@ -247,3 +250,8 @@ pages-deploy artifact:
 # Re-measure stale planned-break pins and prepare their release update PR.
 remeasure:
     bun sh/gh/remeasure.ts
+
+# Classify a Dependabot PR for auto-landing or writer handoff.
+[positional-arguments]
+dependabot *args:
+    python3 sh/gh/dependabot.py "$@"

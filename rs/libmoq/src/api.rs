@@ -1517,7 +1517,9 @@ pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32
 /// for the error it delivers.
 /// A session close answers `MOQ_RETRY_SAME` whatever its code, so check
 /// [moq_error_protocol] for an unauthorized close before reconnecting. A dial refused as
-/// `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `MOQ_RETRY_NEVER`.
+/// `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `MOQ_RETRY_NEVER`, as does one that
+/// can never work: a URL none of the client's transports dials, a refused GOAWAY redirect, or an
+/// HTTP status the server settled on (such as `404`).
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_error_retry() -> i32 {
 	// Do not go through `enter`: a miss must not overwrite the last error we are inspecting.

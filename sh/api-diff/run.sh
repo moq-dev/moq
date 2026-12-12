@@ -16,6 +16,12 @@
 # lands, so a break there is expected. Feature PRs record migration in their
 # Impact section; the breaking cut writes the MIGRATE.md version sections.
 # For JS and FFI, sh/api-diff/breaks.awk tells a break from additions.
+# JS reports sort each union's members, since TypeScript orders them by program
+# and the committed reports and the baseline come from different programs. Object
+# variants sort by their shared literal tag, so adding a field to one with a unique
+# tag leaves it in place. Object variants with no shared tag or a shared tag value,
+# and references (sorted by export location), can still move on a compatible change, which then reads as a break and fails --deny
+# until rendered; that fails closed. See sortUnion in js/common/api.ts.
 set -euo pipefail
 
 usage="usage: sh/api-diff/run.sh [--deny] [--changed=BASE] [rust|js|ffi]..."
@@ -306,13 +312,21 @@ js() {
         js_dirs[$name]=${manifest%/package.json}
         js_versions[$name]=-
     done
+    # Packages moved to another repository, which owns their API from then on.
+    # Temporary: delete each entry once the baseline no longer has the package.
+    local -A moved=(["@moq/obs"]=moq-dev/obs)
     # Captured first, since a process substitution's failure would not stop the run.
     manifests=$(git ls-tree -r --name-only "$base" -- js | grep -E '^js/[^/]+/package\.json$' || true)
     while read -r manifest; do
         [[ -n "$manifest" ]] || continue
         entry=$(git show "$base:$manifest")
         jq -e "$published" <<<"$entry" >/dev/null || continue
-        js_versions[$(jq -r .name <<<"$entry")]=$(jq -r .version <<<"$entry")
+        name=$(jq -r .name <<<"$entry")
+        if [[ -n "${moved[$name]:-}" ]]; then
+            echo "api-diff: $name moved to ${moved[$name]}; skipped" >&2
+            continue
+        fi
+        js_versions[$name]=$(jq -r .version <<<"$entry")
     done <<<"$manifests"
     # Sorted, since an associative array iterates in hash order and the report's rows should not shuffle.
     while read -r name; do

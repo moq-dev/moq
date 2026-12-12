@@ -2115,7 +2115,7 @@ test("a claim filed deeper ranks against the claim of its prefix", () => {
 
 // An announce stream rooted beneath claims of one prefix filed at several depths walks the whole
 // tier, as a request does: an identity's older epoch filed deeper never wins back the root once
-// its newer epoch is superseded by rank, as `TableCursor::best` in Rust.
+// its newer epoch is superseded by rank, as `RouteTable::best_at_root` in Rust.
 test("a rooted announce stream ranks the whole tier of claims covering its root", async () => {
 	const origin = new Producer();
 	const a = Identity.parse("a");

@@ -1,6 +1,6 @@
 //! Test support, enabled by the `fuzz` feature: the `qmux` fuzz target body and its seeds.
 //!
-//! The body lives here rather than in `fuzz/fuzz_targets/` because it drives the crate's
+//! The body lives here rather than in the root `fuzz/` package's shims because it drives the crate's
 //! private transports and session constructor, and so the tests below replay it on stable.
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for
 //! the workflow.
@@ -18,7 +18,7 @@ use crate::Version;
 /// One fuzz target body: it returns whether the input got past the handshake.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/qmux/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[("qmux", qmux)];
 
 /// One input to start a target from.

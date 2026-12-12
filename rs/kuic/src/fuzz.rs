@@ -3,7 +3,7 @@
 //!
 //! Each `pub fn` here is one target: it takes raw fuzzer bytes and drives a parser or
 //! a state machine with them. The bodies live in the crate rather than in
-//! `fuzz/fuzz_targets/` because the frame decoder and the stream state are private,
+//! the root `fuzz/` package's shims because the frame decoder and the stream state are private,
 //! and because the tests below replay them on stable, which is what turns a crash the
 //! fuzzer found into a regression `just check` runs.
 //!
@@ -90,7 +90,7 @@ pub fn pin_mtu(transport: &mut crate::transport::Config, mtu: u16) {
 /// is what [`seeds`] is checked against.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, by the name its `fuzz/fuzz_targets/` shim and corpus directory use.
+/// Every target, by the name its `fuzz/fuzz_targets/kuic/` shim and corpus directory use.
 pub const TARGETS: &[(&str, Target)] = &[
 	("packet", packet),
 	("params", params),
@@ -447,6 +447,19 @@ pub fn seeds() -> Vec<Seed> {
 					target,
 					data: multipath,
 				});
+				// The run that opens and abandons extra paths
+				seeds.push(Seed {
+					target,
+					data: [connection::PATHS, &data].concat(),
+				});
+				// The hostile run at whatever its noise drew for the mode, and honest
+				seeds.push(Seed {
+					target,
+					data: [connection::HOSTILE, &data].concat(),
+				});
+				let mut honest = [connection::HOSTILE, &data].concat();
+				honest[connection::HOSTILE.len()] |= connection::HONEST;
+				seeds.push(Seed { target, data: honest });
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -594,7 +607,11 @@ mod tests {
 				target(&data);
 				// The plain run negotiates multipath since the many-path route landed, and the
 				// inputs found before then crashed the one-path route, so each replays on both
-				if *name == "connection" && !data.starts_with(connection::EXTENSIONS) {
+				if *name == "connection"
+					&& !data.starts_with(connection::EXTENSIONS)
+					&& !data.starts_with(connection::PATHS)
+					&& !data.starts_with(connection::HOSTILE)
+				{
 					connection::connection_on_one_path(&data);
 				}
 			}

@@ -459,7 +459,7 @@ fn full_window_probe_carries_only_a_ping() {
 	let mut sizes = Vec::new();
 	while let Some(at) = conn.poll_timeout().filter(|&at| at <= until) {
 		conn.handle_timeout(at);
-		while let Some(transmit) = conn.transmit(at, 1, &mut buf) {
+		while let Some((transmit, _)) = conn.transmit(at, 1, &mut buf) {
 			sizes.push(transmit.size);
 			buf.clear();
 		}
@@ -676,5 +676,88 @@ fn idle_peers_probing_each_other_stay_live() {
 				"server stale at {at:?}, {latency:?}"
 			);
 		});
+	}
+}
+
+/// Idle connections a shared stall leaves hearing their peers at one instant probe on spread-out
+/// schedules afterwards, rather than in lockstep, each probing a little early, never late
+#[test]
+fn probes_spread_after_a_shared_stall() {
+	let _guard = subscribe();
+	entropy::reseed(11);
+	const CONNS: usize = 16;
+	let mut pair = Pair::default();
+	let clients: Vec<_> = (0..CONNS).map(|_| pair.connect().0).collect();
+	for &ch in &clients {
+		probe_every(&mut pair, ch, PROBE);
+	}
+	pair.drive();
+
+	// Nothing runs while the process stalls, so every probe timer comes due at once.
+	pair.time = pair.time.saturating_add(5 * PROBE);
+	let mut sent: Vec<Vec<Instant>> = vec![Vec::new(); CONNS];
+	let mut counts: Vec<u64> = clients.iter().map(|&ch| pings(&mut pair, ch)).collect();
+	let end = pair.time.saturating_add(10 * PROBE);
+	run(&mut pair, end, |pair, at| {
+		for (i, &ch) in clients.iter().enumerate() {
+			let now = pings(pair, ch);
+			if now != counts[i] {
+				sent[i].push(at);
+				counts[i] = now;
+			}
+		}
+	});
+
+	// A probe goes out an interval after its predecessor's answer, which may wait out the peer's
+	// max_ack_delay and a round trip.
+	let rtt = pair.client_conn_mut(clients[0]).stats().path.rtt;
+	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+	for times in &sent {
+		assert!(times.len() >= 9, "{times:?}");
+		for gap in times.windows(2).map(|w| w[1] - w[0]) {
+			assert!(
+				gap <= PROBE + max_ack_delay + rtt && gap >= PROBE * 7 / 8,
+				"{gap:?}: {times:?}"
+			);
+		}
+	}
+	// The first probe after the stall is the shared burst no schedule can avoid; the rest spread.
+	for k in 1..9 {
+		let at = sent.iter().map(|times| times[k]);
+		let spread = at.clone().max().unwrap() - at.min().unwrap();
+		assert!(spread >= PROBE / 16, "probe {k} bunched: {sent:?}");
+	}
+}
+
+/// Peers probing on different intervals, each jittered, keep both sides hearing each other within
+/// the shorter interval, so the idle timeout's margin holds whichever side ends up probing
+#[test]
+fn asymmetric_jittered_intervals_keep_the_idle_bound() {
+	let _guard = subscribe();
+	const IDLE: Duration = Duration::from_secs(3);
+	for (client, server) in [(500, 520), (500, 900), (900, 500)] {
+		let (client, server) = (Duration::from_millis(client), Duration::from_millis(server));
+		for seed in 0..8 {
+			entropy::reseed(seed);
+			let mut server_config = server_config();
+			server_config.transport.idle_timeout = Some(IDLE);
+			server_config.transport.limits.ping_interval = Some(server);
+			let mut client_config = client_config();
+			client_config.transport.idle_timeout = Some(IDLE);
+			client_config.transport.limits.ping_interval = Some(client);
+			let mut pair = Pair::new(Default::default(), server_config);
+			let (client_ch, server_ch) = pair.connect_with(client_config);
+			let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
+			assert!(gaps.len() >= 20, "{gaps:?}");
+			// The answer to a probe may wait out the answering side's max_ack_delay, and the next
+			// probe follows the answer, so that delay and a round trip ride on the shorter interval.
+			let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
+			let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+			let longest = gaps.iter().copied().max().unwrap();
+			assert!(
+				longest <= client.min(server) + max_ack_delay + rtt,
+				"{client:?}/{server:?} seed {seed}: {gaps:?}"
+			);
+		}
 	}
 }
