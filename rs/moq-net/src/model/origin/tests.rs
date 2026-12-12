@@ -10047,6 +10047,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		below: 0,
 		excluded: Arc::from([]),
 		hidden: Arc::from([]),
+		exact: Exact::default(),
 		hops: Hops::new(),
 		cost: Cost::new(u64::from(seed[2] % 3)),
 		auth: None,
@@ -10214,6 +10215,10 @@ proptest::proptest! {
 					0 => Arc::from([Path::from_static("a/b")]),
 					1 => Arc::from([Path::from_static("other")]),
 					_ => Arc::from([]),
+				},
+				exact: match seed[4] / 48 % 3 {
+					0 => Exact(Some(Arc::from([Path::from_static("a/b")]))),
+					_ => Exact::default(),
 				},
 				hops,
 				cost: Cost::new(u64::from(seed[5] % 4)),
@@ -10936,6 +10941,525 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 	own.assert_next_wait();
 	drop(guards);
 	own.assert_next_wait();
+}
+
+/// Each of `paths` as a [`Path`].
+fn exact_paths(paths: &[&'static str]) -> Vec<Path> {
+	paths.iter().map(|path| Path::from_static(path)).collect()
+}
+
+/// Whether `consumer` may request the path it names `path`.
+fn permits(consumer: &Consumer, path: &'static str) -> bool {
+	consumer
+		.scope
+		.permits(&consumer.root.join(&Path::from_static(path)).unwrap())
+}
+
+/// An exact scope lists and resolves its paths, but nothing beneath them, while its grant and
+/// what it asks peers about stay prefixes.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_reaches_its_paths_but_nothing_beneath() {
+	let producer = origin(1).produce();
+	let _room = producer.route("t/room", RouteOptions::default()).unwrap();
+	let _private = producer.route("t/room/private", RouteOptions::default()).unwrap();
+	let _lobby = producer.route("t/lobby", RouteOptions::default()).unwrap();
+	let _neighbour = producer.route("t/room2", RouteOptions::default()).unwrap();
+	let exact = producer.consume().scope_exact("t", &exact_paths(&["room"])).unwrap();
+	assert_eq!(exact.allowed(), scopes(&["room"]));
+
+	let mut announced = exact.routes();
+	announced.expect_next_active("room").await;
+	announced.assert_next_wait();
+	let mut covering = exact.clone().covering().routes();
+	covering.expect_next_active("room").await;
+	covering.assert_next_wait();
+
+	exact.request("room", None).await.expect("resolves");
+	for path in ["room/private", "room/private/x", "lobby", "room2"] {
+		let refused = exact.request(path, None).now_or_never().expect("refused at once");
+		assert!(
+			matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))),
+			"{path}"
+		);
+		assert!(
+			matches!(
+				exact.follow(path, None),
+				Err(Error::Stream(crate::StreamError::Unauthorized))
+			),
+			"{path}"
+		);
+	}
+
+	// A broadcast published beneath later is never listed either.
+	let _later = producer.route("t/room/later", RouteOptions::default()).unwrap();
+	announced.assert_next_wait();
+	covering.assert_next_wait();
+}
+
+/// A route covering an exact path still serves it, and is listed by a covering reader; a
+/// claim beneath it is not.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_is_served_by_a_covering_claim() {
+	let producer = origin(1).produce();
+	let server = producer.forward("", RouteInfo::new()).unwrap();
+	let _beneath = producer.forward("room/private", RouteInfo::new()).unwrap();
+	let exact = producer.consume().scope_exact("", &exact_paths(&["room"])).unwrap();
+
+	let mut covering = exact.clone().covering().routes();
+	covering.expect_next_active("").await;
+	covering.assert_next_wait();
+	exact.routes().assert_next_wait();
+
+	let through = exact.request("room", None);
+	let request = queued(&server).await;
+	assert_eq!(request.path().as_str(), "room");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+}
+
+/// A producer limited to exact paths publishes only at them, and a claim it makes serves only
+/// them, wherever it is filed.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_publishes_and_serves_only_its_paths() {
+	let producer = origin(1).produce();
+	let exact = producer.scope_exact("t", &exact_paths(&["room"])).unwrap();
+	assert!(matches!(
+		exact.route("room/private", RouteOptions::hidden()),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		exact.claim("room/private", RouteOptions::default()),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+
+	// A claim of everything is filed at the exact path and serves only it.
+	let claim = exact.claim("", RouteOptions::default()).unwrap();
+	let consumer = producer.consume();
+	let through = consumer.request("t/room", None);
+	let request = queued(&claim).await;
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+	let err = consumer.request("t/room/private", None).await.err().unwrap();
+	assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)), "{err:?}");
+	assert!(claim.poll_requested(&kio::Waiter::noop()).is_pending());
+
+	let _room = exact.route("room", RouteOptions::hidden()).unwrap();
+}
+
+/// Composing an exact scope with any other narrowing never widens it.
+#[test]
+fn scope_exact_only_narrows() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	let exact = (producer.consume())
+		.scope_exact("", &exact_paths(&["room", "room/a/b"]))
+		.unwrap();
+	assert!(permits(&exact, "room"));
+	assert!(permits(&exact, "room/a/b"));
+	for path in ["room/a", "room/a/b/c", "room/x", "lobby"] {
+		assert!(!permits(&exact, path), "{path}");
+	}
+
+	// A prefix scope keeps the exact paths within it.
+	let inner = exact.scope("room/a", &Prefixes::all()).unwrap();
+	assert!(permits(&inner, "b"));
+	assert!(!permits(&inner, ""));
+	assert!(!permits(&inner, "c"));
+	let widened = exact.scope("", &Prefixes::all()).unwrap();
+	assert!(!permits(&widened, "room/a"));
+	assert!(matches!(
+		exact.scope("room/x", &Prefixes::all()),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+
+	// Another exact scope keeps the paths in both.
+	let narrower = exact.scope_exact("", &exact_paths(&["room", "lobby"])).unwrap();
+	assert!(permits(&narrower, "room"));
+	assert!(!permits(&narrower, "room/a/b"));
+	assert!(!permits(&narrower, "lobby"));
+	assert!(matches!(
+		exact.scope_exact("", &exact_paths(&["room/a"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		producer.consume().scope_exact("", &[]),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	// A prefix scope first limits which paths an exact one may name.
+	let prefixed = producer.consume().scope("", &scopes(&["room"])).unwrap();
+	assert!(matches!(
+		prefixed.scope_exact("", &exact_paths(&["lobby"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	let rooted = prefixed.scope_exact("room", &exact_paths(&["", "a"])).unwrap();
+	assert!(permits(&rooted, ""));
+	assert!(permits(&rooted, "a"));
+	assert!(!permits(&rooted, "b"));
+
+	let excluded = exact.exclude("room/a/b").unwrap();
+	assert!(!permits(&excluded, "room/a/b"));
+	assert!(permits(&excluded, "room"));
+
+	// Past the depth limit, or holding a `*`, is refused.
+	let deep = Path::new(vec!["d"; Path::MAX_PARTS].join("/").as_str()).unwrap();
+	assert!(matches!(
+		producer.consume().scope_exact("x", &[deep]),
+		Err(Error::BoundsExceeded(_))
+	));
+	assert!(matches!(
+		producer.consume().scope_exact("", &exact_paths(&["a*"])),
+		Err(Error::Path(path::Error::Wildcard))
+	));
+	assert!(matches!(
+		producer.consume().scope_exact("r*", &exact_paths(&["a"])),
+		Err(Error::Path(path::Error::Wildcard))
+	));
+
+	// A mount reads a whole subtree, which an exact scope never reaches; an exact mount reads
+	// only its target, which the scope must reach itself.
+	let publisher = producer.scope_exact("", &exact_paths(&["room"])).unwrap();
+	assert!(matches!(
+		publisher.mount("view", "room"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		publisher.mount_exact("view", "room/a"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	let mounted = publisher.mount_exact("view", "room").unwrap();
+	assert!(!permits(&mounted.consume(), "view"));
+	assert!(permits(&mounted.consume(), "room"));
+}
+
+/// An exact mount presents and resolves its target at its point, never what lies beneath
+/// either, and is read-only like any mount.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn mount_exact_reads_only_the_target_itself() {
+	let producer = origin(1).produce();
+	let _target = producer.route("src/room", RouteOptions::default()).unwrap();
+	let _beneath = producer.route("src/room/x", RouteOptions::default()).unwrap();
+	let mounted = producer.mount_exact("view", "src/room").unwrap();
+	let view = mounted.scope("", &scopes(&["view"])).unwrap().consume();
+
+	let mut announced = view.routes();
+	announced.expect_next_active("view").await;
+	announced.assert_next_wait();
+	let mut covering = view.clone().covering().routes();
+	covering.expect_next_active("view").await;
+	covering.assert_next_wait();
+	let mut inside = view.scope("view", &Prefixes::all()).unwrap().routes();
+	inside.expect_next_active("").await;
+	inside.assert_next_wait();
+
+	let resolved = view.request("view", None).await.expect("resolves");
+	assert_eq!(resolved.info().path.as_str(), "view");
+	for path in ["view/x", "view/x/y"] {
+		let refused = view.request(path, None).now_or_never().expect("refused at once");
+		assert!(
+			matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))),
+			"{path}"
+		);
+		assert!(matches!(
+			view.follow(path, None),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
+	}
+	view.scope("view/x", &Prefixes::all())
+		.unwrap()
+		.routes()
+		.assert_next_wait();
+
+	// Read-only at and beneath the point, as any mount.
+	for path in ["view", "view/x"] {
+		assert!(
+			matches!(
+				mounted.route(path, RouteOptions::hidden()),
+				Err(Error::Stream(crate::StreamError::Unauthorized))
+			),
+			"{path}"
+		);
+		assert!(
+			matches!(
+				mounted.forward(path, RouteInfo::new()),
+				Err(Error::Stream(crate::StreamError::Unauthorized))
+			),
+			"{path}"
+		);
+	}
+
+	// A broadcast published beneath the target later is never presented under the point.
+	let _later = producer.route("src/room/later", RouteOptions::default()).unwrap();
+	announced.assert_next_wait();
+	covering.assert_next_wait();
+}
+
+/// A claim covering an exact mount's target serves a request for its point.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn mount_exact_is_served_by_a_covering_claim() {
+	let producer = origin(1).produce();
+	let server = producer.forward("src", RouteInfo::new()).unwrap();
+	let view = producer.mount_exact("view", "src/room").unwrap().consume();
+
+	let through = view.request("view", None);
+	let request = queued(&server).await;
+	assert_eq!(request.path().as_str(), "src/room");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	assert_eq!(through.await.expect("resolves").info().path.as_str(), "view");
+	assert!(server.poll_requested(&kio::Waiter::noop()).is_pending());
+}
+
+/// An exact mount takes the same validation and overlap rules as a mount, except that only its
+/// target itself must be reachable.
+#[test]
+fn mount_exact_validates_as_a_mount() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	for (at, target) in [("a", "a/b"), ("a/b", "a"), ("a", "a")] {
+		assert!(
+			matches!(producer.mount_exact(at, target), Err(Error::Duplicate)),
+			"{at} -> {target}"
+		);
+	}
+	let mounted = producer.mount_exact("p1/.svc", ".svc/p1").unwrap();
+	assert!(matches!(mounted.mount("p1/.svc/x", ".other"), Err(Error::Duplicate)));
+	assert!(matches!(mounted.mount_exact("p2", "p1/.svc"), Err(Error::Duplicate)));
+	assert!(matches!(
+		mounted.mount_exact(".svc/p1/x", ".other"),
+		Err(Error::Duplicate)
+	));
+	mounted.mount_exact("p2/.svc", ".svc/p1").unwrap();
+
+	let project = producer.scope("", &scopes(&["p1"])).unwrap();
+	assert!(matches!(
+		project.mount_exact("p1/.svc", ".svc/p1"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	// An excluded subtree at or above the target is refused; beneath it, nothing is read.
+	assert!(matches!(
+		producer.exclude("src").unwrap().mount_exact("view", "src/room"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	producer
+		.exclude("src/room/x")
+		.unwrap()
+		.mount_exact("view", "src/room")
+		.unwrap();
+	let over = vec!["d"; Path::MAX_PARTS + 1].join("/");
+	assert!(matches!(
+		producer.mount_exact(over.as_str(), "t"),
+		Err(Error::BoundsExceeded(_))
+	));
+}
+
+/// A lite-07 session decides what it shows its peer through `reaches`, `covers`, and
+/// `mounted`: a handle limited to exact `room` reaches the claims serving `room`, never
+/// `room/private`, and covers no subtree, so it never answers as the whole tree.
+#[test]
+fn scope_exact_limits_what_a_session_reaches() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	let exact = producer.consume().scope_exact("", &exact_paths(&["room"])).unwrap();
+	assert!(exact.reaches(&Path::from_static("room")));
+	assert!(exact.reaches(&Path::empty()));
+	assert!(!exact.reaches(&Path::from_static("room/private")));
+	assert!(!exact.reaches(&Path::from_static("lobby")));
+	assert!(!exact.covers(&Path::from_static("room")));
+	assert!(!exact.covers(&Path::empty()));
+	assert!(
+		producer
+			.consume()
+			.scope("", &scopes(&["room"]))
+			.unwrap()
+			.covers(&Path::from_static("room"))
+	);
+
+	// Through a mount, the exact path is named as the handle sees it.
+	let through = (producer.mount("view", "src").unwrap().consume())
+		.scope_exact("", &exact_paths(&["view"]))
+		.unwrap();
+	assert!(through.reaches(&Path::from_static("view")));
+	assert!(!through.reaches(&Path::from_static("view/x")));
+	let interests: Vec<_> = (through.mounted(&Path::empty()).into_iter())
+		.map(|mounted| mounted.interest)
+		.collect();
+	assert_eq!(interests, [Path::from_static("src")]);
+	// One above the mount point leaves the mount out.
+	let above = (producer.mount("view/m", "src").unwrap().consume())
+		.scope_exact("", &exact_paths(&["view"]))
+		.unwrap();
+	assert!(above.mounted(&Path::empty()).is_empty());
+
+	let mount = producer.mount_exact("view", "src").unwrap().consume();
+	assert!(mount.reaches(&Path::from_static("view")));
+	assert!(!mount.reaches(&Path::from_static("view/x")));
+	assert!(!mount.covers(&Path::from_static("view")));
+	assert!(mount.mounted(&Path::from_static("view/x")).is_empty());
+	let interests: Vec<_> = (mount.mounted(&Path::empty()).into_iter())
+		.map(|mounted| mounted.interest)
+		.collect();
+	assert_eq!(interests, [Path::from_static("src")]);
+}
+
+/// The prefix of the next route `routes` starts.
+async fn next_start(routes: &mut Routes) -> String {
+	let event = routes.expect_next().await;
+	assert_eq!(event.kind, RouteKind::Start, "{event:?}");
+	event.announce.prefix.to_string()
+}
+
+/// A narrowing that drops an exact path also drops the prefix that held it, so the handle never
+/// keeps a prefix its exact paths left nothing in: no mount reads beneath it, no grant or wire
+/// interest names it, and it covers nothing there. The order of the narrowings does not matter.
+#[kio::test]
+async fn scope_exact_never_keeps_a_prefix_it_dropped() {
+	let producer = origin(1).produce();
+	let _beneath = producer.route("room/a/x", RouteOptions::default()).unwrap();
+	let stale = (producer.scope_exact("", &exact_paths(&["room", "lobby"])).unwrap())
+		.scope("", &scopes(&["room/a", "lobby"]))
+		.unwrap();
+	let variant = (producer.scope("", &scopes(&["room/a", "lobby"])).unwrap())
+		.scope_exact("", &exact_paths(&["room", "lobby"]))
+		.unwrap();
+	for handle in [&stale, &variant] {
+		assert_eq!(handle.allowed(), scopes(&["lobby"]));
+		assert!(matches!(
+			handle.mount("lobby", "room/a/x"),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
+		assert!(!handle.consume().covers(&Path::from_static("room/a")));
+		assert!(!handle.consume().reaches(&Path::from_static("room/a/x")));
+		handle.consume().covering().routes().assert_next_wait();
+	}
+}
+
+/// Exact paths above a mount point leave the mount to those inside it: through the mount, the
+/// handle lists and reaches only the exact paths inside it.
+#[kio::test]
+async fn scope_exact_above_and_inside_a_mount() {
+	let producer = origin(1).produce();
+	let _above = producer.route("a", RouteOptions::default()).unwrap();
+	let _inside = producer.route("t/c", RouteOptions::default()).unwrap();
+	let _beside = producer.route("t/d", RouteOptions::default()).unwrap();
+	let exact = (producer.mount("a/b", "t").unwrap().consume())
+		.scope_exact("", &exact_paths(&["a", "a/b/c"]))
+		.unwrap();
+	assert!(permits(&exact, "a/b/c"));
+	assert!(!permits(&exact, "a/b/d"));
+	assert!(exact.reaches(&Path::from_static("a/b/c")));
+	let interests: Vec<_> = (exact.mounted(&Path::empty()).into_iter())
+		.map(|mounted| mounted.interest)
+		.collect();
+	assert_eq!(interests, [Path::from_static("t")]);
+
+	let mut announced = exact.routes();
+	let mut listed = vec![next_start(&mut announced).await, next_start(&mut announced).await];
+	listed.sort();
+	assert_eq!(listed, ["a", "a/b/c"]);
+	announced.assert_next_wait();
+}
+
+/// A listing that is not covering shows a route only at an exact path, not at a path between
+/// two nested ones; a covering listing shows that route too, since it serves the deeper one.
+#[kio::test]
+async fn scope_exact_lists_only_its_paths_between_nested_ones() {
+	let producer = origin(1).produce();
+	let _routes: Vec<_> = ["room", "room/a", "room/a/b", "room/a/c"]
+		.into_iter()
+		.map(|path| producer.route(path, RouteOptions::default()).unwrap())
+		.collect();
+	let exact = (producer.consume())
+		.scope_exact("", &exact_paths(&["room", "room/a/b"]))
+		.unwrap();
+
+	let mut announced = exact.routes();
+	let mut listed = vec![next_start(&mut announced).await, next_start(&mut announced).await];
+	listed.sort();
+	assert_eq!(listed, ["room", "room/a/b"]);
+	announced.assert_next_wait();
+
+	let mut covering = exact.clone().covering().routes();
+	let mut listed = vec![
+		next_start(&mut covering).await,
+		next_start(&mut covering).await,
+		next_start(&mut covering).await,
+	];
+	listed.sort();
+	assert_eq!(listed, ["room", "room/a", "room/a/b"]);
+	covering.assert_next_wait();
+}
+
+/// A handle limited to exact paths never routes for the whole tree, even when its exact path is
+/// the root.
+#[test]
+fn scope_exact_never_routes_the_whole_tree() {
+	let config = Config {
+		proxy: true,
+		..Config::from(origin(1))
+	};
+	let (producer, _driver) = Producer::new(config);
+	let subscribe = producer.clone().with_link(Link::Peer);
+	assert!(producer.consume().node_id(&subscribe).is_some());
+	let exact = producer.consume().scope_exact("", &[Path::empty()]).unwrap();
+	assert_eq!(exact.node_id(&subscribe), None);
+}
+
+/// A route entry from a producer limited to exact paths authorizes only those, never its whole
+/// subtree.
+#[test]
+fn an_exact_entry_never_authorizes_its_subtree() {
+	let room = Path::from_static("room");
+	let mut entry = ranked_entry(&room, 1, [0; 8]);
+	assert!(entry.authorizes_subtree());
+	entry.exact = Exact::of(vec![room.clone()]).unwrap();
+	assert!(!entry.authorizes_subtree());
+	assert!(entry.authorizes(&room));
+	assert!(!entry.authorizes(&Path::from_static("room/x")));
+}
+
+/// The exact paths a route covers are found by name, not by text: a neighbour that sorts between
+/// a path and those beneath it does not hide them.
+#[test]
+fn exact_paths_are_found_among_their_neighbours() {
+	let exact = Exact::of(exact_paths(&["room-x/a", "room/a/b", "room2", "room"])).unwrap();
+	for (path, reaches) in [
+		("", true),
+		("room", true),
+		("room/a", true),
+		("room/a/b", true),
+		("room/a/b/c", false),
+		("room/b", false),
+		("room-x", true),
+		("room2", true),
+		("room2/x", false),
+		("roo", false),
+	] {
+		assert_eq!(exact.reaches(&Path::from_static(path)), reaches, "{path}");
+	}
+	assert!(exact.admits(&Path::from_static("room")));
+	assert!(exact.admits(&Path::from_static("room/a/b")));
+	assert!(!exact.admits(&Path::from_static("room/a")));
+}
+
+/// A large exact set narrows and answers by lookup.
+#[test]
+fn scope_exact_takes_a_large_set() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	let paths: Vec<Path> = (0..20_000)
+		.map(|i| Path::new(format!("room/{i}").as_str()).unwrap())
+		.collect();
+	let exact = producer.consume().scope_exact("", &paths).unwrap();
+	assert!(permits(&exact, "room/19999"));
+	assert!(!permits(&exact, "room/20000"));
+	assert!(!permits(&exact, "room"));
+	assert!(exact.reaches(&Path::from_static("room")));
+	let narrower = exact.scope_exact("", &paths[..10_000]).unwrap();
+	assert!(permits(&narrower, "room/9999"));
+	assert!(!permits(&narrower, "room/10000"));
 }
 
 /// The route a cursor rooted at `root` presents there, scanned the way the table ranked it

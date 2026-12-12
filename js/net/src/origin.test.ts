@@ -3894,3 +3894,118 @@ test("a minted lite-07 claim uses a logical front and recovers after unroutable 
 	upstream.close();
 	origin.close();
 });
+
+// Mirrors the Rust `scope_exact_reaches_its_paths_but_nothing_beneath` and
+// `scope_exact_publishes_and_serves_only_its_paths`.
+test("an exact scope reaches its paths but nothing beneath them", async () => {
+	const origin = new Producer();
+	const room = publish(origin, Path.from("tenant/room"));
+	const hidden = publish(origin, Path.from("tenant/room/private"));
+	const lobby = publish(origin, Path.from("tenant/lobby"));
+	const exact = origin.scopeExact(Path.from("tenant"), [Path.from("room")]);
+	await settle();
+
+	expect([...(await announcedView(exact)).peek().keys()]).toEqual([Path.from("room")]);
+	expect([...(await announcedView(exact, Path.empty(), { covering: true })).peek().keys()]).toEqual([
+		Path.from("room"),
+	]);
+	expect([...(await announcedView(exact, Path.from("room/private"), { covering: true })).peek().keys()]).toEqual([]);
+	const wire = wireOf(exact.consume());
+	expect([...(wire.advertised.peek()?.keys() ?? [])]).toEqual([Path.from("room")]);
+	expect(wire.allowed?.toArray().map((prefix) => prefix.text)).toEqual(["room"]);
+	expect(wire.covers(Path.from("room"))).toBe(false);
+
+	const request = exact.consume().request(Path.from("room"));
+	await settle();
+	expect(request.active.peek()).toBeDefined();
+	for (const path of ["room/private", "room/private/x", "lobby"]) {
+		expect(() => exact.consume().request(Path.from(path))).toThrow("outside the origin scope");
+	}
+
+	// Published beneath an exact path, or claimed there, is refused.
+	expect(() => exact.route(Path.from("room/other"), { hidden: true }).broadcast).toThrow("outside the origin scope");
+	expect(() => exact.claim(Path.from("room/other"))).toThrow("outside the origin scope");
+	// A claim of everything is filed at the exact path and serves only it.
+	const claim = exact.claim(Path.empty());
+	await settle();
+	const advertised = wireOf(origin.consume()).advertised.peek() ?? new Map();
+	expect(advertised.get(Path.from("tenant/room"))?.length).toBe(2);
+	const denied = origin.request(Path.from("tenant/room/other"));
+	await settle();
+	expect(denied.active.peek()).toBeUndefined();
+
+	denied.close();
+	claim.close();
+	request.close();
+	room.close();
+	hidden.close();
+	lobby.close();
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_only_narrows`.
+test("an exact scope only narrows", () => {
+	const origin = new Producer();
+	const reaches = (producer: Producer, path: string) => {
+		try {
+			producer.consume().request(Path.from(path)).close();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	expect(reaches(exact, "room")).toBe(true);
+	expect(reaches(exact, "room/a/b")).toBe(true);
+	for (const path of ["room/a", "room/a/b/c", "room/x", "lobby"]) expect(reaches(exact, path)).toBe(false);
+
+	// A prefix scope keeps the exact paths within it.
+	const inner = exact.scope(Path.from("room/a"), Path.Prefixes.all());
+	expect(reaches(inner, "b")).toBe(true);
+	expect(reaches(inner, "")).toBe(false);
+	expect(reaches(inner, "c")).toBe(false);
+	expect(reaches(exact.scope(Path.empty(), Path.Prefixes.all()), "room/a")).toBe(false);
+	expect(() => exact.scope(Path.from("room/x"), Path.Prefixes.all())).toThrow("do not overlap");
+
+	// Another exact scope keeps the paths in both.
+	const narrower = exact.scopeExact(Path.empty(), [Path.from("room"), Path.from("lobby")]);
+	expect(reaches(narrower, "room")).toBe(true);
+	expect(reaches(narrower, "room/a/b")).toBe(false);
+	expect(reaches(narrower, "lobby")).toBe(false);
+	expect(() => exact.scopeExact(Path.empty(), [Path.from("room/a")])).toThrow("do not overlap");
+	expect(() => origin.scopeExact(Path.empty(), [])).toThrow("do not overlap");
+	const prefixed = origin.scope(Path.empty(), Path.Prefixes.parse(["room"]));
+	expect(() => prefixed.scopeExact(Path.empty(), [Path.from("lobby")])).toThrow("do not overlap");
+	const rooted = prefixed.scopeExact(Path.from("room"), [Path.empty(), Path.from("a")]);
+	expect(reaches(rooted, "")).toBe(true);
+	expect(reaches(rooted, "a")).toBe(true);
+	expect(reaches(rooted, "b")).toBe(false);
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_never_keeps_a_prefix_it_dropped`: in either order, the handle keeps
+// no prefix its exact paths left nothing in, so it neither asks about one nor files a claim there.
+test("an exact scope never keeps a prefix it dropped", async () => {
+	const origin = new Producer();
+	const room = Path.from("room");
+	const lobby = Path.from("lobby");
+	const stale = origin
+		.scopeExact(Path.empty(), [room, lobby])
+		.scope(Path.empty(), Path.Prefixes.parse(["room/a", "lobby"]));
+	const variant = origin
+		.scope(Path.empty(), Path.Prefixes.parse(["room/a", "lobby"]))
+		.scopeExact(Path.empty(), [room, lobby]);
+	for (const handle of [stale, variant]) {
+		expect(
+			wireOf(handle.consume())
+				.allowed?.toArray()
+				.map((prefix) => prefix.text),
+		).toEqual(["lobby"]);
+		expect(() => handle.consume().request(Path.from("room/a/x"))).toThrow("outside the origin scope");
+	}
+	const claim = stale.claim(Path.empty());
+	await settle();
+	expect([...(wireOf(origin.consume()).advertised.peek()?.keys() ?? [])]).toEqual([lobby]);
+	claim.close();
+	origin.close();
+});

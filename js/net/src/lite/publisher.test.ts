@@ -5434,6 +5434,30 @@ test("a lite-07 claim filed above the handle's root is no more above than the pa
 	}
 });
 
+// A handle limited to exact `room` shows a lite-07 peer the claim at `room`, never the one beneath it.
+test("a lite-07 answer through an exact scope shows no claim beneath its paths", async () => {
+	const origin = new OriginProducer();
+	const room = origin.claim(Path.from("room"));
+	const beneath = origin.claim(Path.from("room/private"));
+	const { next, ok, close } = routedAnswer(origin.scopeExact(Path.empty(), [Path.from("room")]));
+	try {
+		await ok();
+		const msgs: AnnounceBroadcast[] = [];
+		for (;;) {
+			const msg = await next();
+			msgs.push(msg);
+			if (msg.status === "synced") break;
+		}
+		const told = msgs.flatMap((msg) => (msg.status === "start" ? [`${msg.suffix} above ${msg.claim.above}`] : []));
+		expect(told).toEqual(["room above 0"]);
+	} finally {
+		room.close();
+		beneath.close();
+		close();
+		origin.close();
+	}
+});
+
 // Of claims filed at one grant, the most specific one is shown wherever they meet, however cheap
 // or deep the broader one is filed, as a request there resolves.
 test("a lite-07 answer shows the most specific of the claims filed at a grant", async () => {

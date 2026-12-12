@@ -1691,6 +1691,8 @@ struct RouteEntry {
 	excluded: Arc<[Path]>,
 	/// The absolute prefixes beneath which the announcing producer serves no hidden path.
 	hidden: Arc<[Path]>,
+	/// The exact paths the announcing producer is limited to; see [`Producer::scope_exact`].
+	exact: Exact,
 	hops: Hops,
 	cost: Cost,
 	/// The auth the request advertising the route carries; see [`RouteInfo::auth`].
@@ -1771,18 +1773,22 @@ impl RouteEntry {
 	}
 
 	/// Whether the announcing producer may serve the absolute `path` beneath the entry: its
-	/// grant covers the entry's whole subtree, less what it excludes.
+	/// grant covers the entry's whole subtree, less what it excludes and what lies beneath its
+	/// exact paths.
 	fn authorizes(&self, path: &Path) -> bool {
-		!self.excluded.iter().any(|excluded| path.has_prefix(excluded)) && !hides(&self.hidden, path)
+		!self.excluded.iter().any(|excluded| path.has_prefix(excluded))
+			&& !hides(&self.hidden, path)
+			&& self.exact.admits(path)
 	}
 
 	/// Whether this entry authorizes both its own prefix and every descendant beneath it:
-	/// neither `excluded` nor `hidden` overlaps `self.prefix`.
+	/// neither `excluded` nor `hidden` overlaps `self.prefix`, and no exact path limits it.
 	fn authorizes_subtree(&self) -> bool {
-		!self
-			.excluded
-			.iter()
-			.any(|excluded| self.prefix.has_prefix(excluded) || excluded.has_prefix(&self.prefix))
+		self.exact.is_whole()
+			&& !self
+				.excluded
+				.iter()
+				.any(|excluded| self.prefix.has_prefix(excluded) || excluded.has_prefix(&self.prefix))
 			&& !self
 				.hidden
 				.iter()
@@ -2160,6 +2166,9 @@ struct TableCursor {
 	/// The absolute prefixes a mount shadows: routes at or beneath them are not
 	/// this cursor's to present.
 	holes: Vec<Path>,
+	/// The exact paths the cursor is limited to, in the space it reads: a route beneath them
+	/// is not this cursor's to present unless it is one of them.
+	exact: Exact,
 	/// For a cursor reading through a mount: the mount, which must be able to name what
 	/// it presents.
 	mount: Option<Mount>,
@@ -2180,11 +2189,12 @@ struct TableCursor {
 
 impl TableCursor {
 	/// Whether a route at the absolute `prefix` could serve something this cursor lists: its
-	/// subtree overlaps the scope, or for a lookup, covers the root.
+	/// subtree overlaps the scope and holds one of its exact paths, or for a lookup, covers the
+	/// root.
 	fn reaches(&self, prefix: &Path) -> bool {
 		match self.lookup {
 			true => self.root.has_prefix(prefix),
-			false => self.allowed.overlaps(prefix.as_str()),
+			false => self.allowed.overlaps(prefix.as_str()) && self.exact.reaches(prefix),
 		}
 	}
 
@@ -2219,7 +2229,7 @@ impl TableCursor {
 		entry.live()
 			&& self.horizon.admits(entry)
 			&& self.reaches(&entry.prefix)
-			&& (self.covering || self.allowed.matches(entry.prefix.as_str()))
+			&& (self.covering || (self.allowed.matches(entry.prefix.as_str()) && self.exact.admits(&entry.prefix)))
 			&& self.discovers(&entry.prefix)
 			&& !self.holes.iter().any(|hole| entry.prefix.has_prefix(hole))
 			&& self.mount.as_ref().is_none_or(|mount| mount.names(&entry.prefix))
@@ -2306,14 +2316,100 @@ struct OriginScope {
 	// The prefixes beneath which this handle publishes and serves no hidden path, absolute;
 	// see [`Producer::exclude_hidden`]. Reads are unaffected.
 	hidden: Arc<[Path]>,
+	// The exact paths this handle is limited to within `allowed`, absolute and named as the
+	// handle sees them; see [`Producer::scope_exact`].
+	exact: Exact,
+}
+
+/// The exact paths a handle is limited to, absolute: each reaches itself but nothing beneath
+/// it, unless that is one of them too. `None` for no limit.
+///
+/// Only local filtering: what a handle asks its peer about and its grants stay prefixes, which
+/// cover every exact path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Exact(Option<Arc<[Path]>>);
+
+impl Exact {
+	/// The limit to exactly `paths`, sorted for lookup. `None` when there are none.
+	fn of(mut paths: Vec<Path>) -> Option<Self> {
+		paths.sort_unstable();
+		paths.dedup();
+		(!paths.is_empty()).then(|| Self(Some(paths.into())))
+	}
+
+	/// Whether no exact path limits anything.
+	fn is_whole(&self) -> bool {
+		self.0.is_none()
+	}
+
+	/// Whether `text` is one of the exact paths.
+	fn holds(exact: &[Path], text: &str) -> bool {
+		exact.binary_search_by(|path| path.as_str().cmp(text)).is_ok()
+	}
+
+	/// Whether the absolute `path` itself is reachable: one of the exact paths.
+	fn admits(&self, path: &Path) -> bool {
+		self.0.as_deref().is_none_or(|exact| Self::holds(exact, path.as_str()))
+	}
+
+	/// Whether a route at the absolute `prefix` covers an exact path: one at or beneath it.
+	fn reaches(&self, prefix: &Path) -> bool {
+		let Some(exact) = self.0.as_deref() else {
+			return true;
+		};
+		let prefix = prefix.as_str();
+		if prefix.is_empty() || Self::holds(exact, prefix) {
+			return true;
+		}
+		// Sorted, the paths beneath `prefix` are a run starting with `prefix/`.
+		let below = format!("{prefix}/");
+		let first = exact.partition_point(|path| path.as_str() < below.as_str());
+		exact.get(first).is_some_and(|path| path.as_str().starts_with(&below))
+	}
+
+	/// These limits within `allowed`, further limited to `paths` when given. `None` when no
+	/// exact path is left.
+	fn narrow(&self, allowed: &Prefixes, paths: Option<&[Path]>) -> Option<Self> {
+		let Some(kept) = paths.or(self.0.as_deref()) else {
+			return Some(Self(None));
+		};
+		Self::of(
+			(kept.iter())
+				.filter(|path| allowed.matches(path.as_str()) && self.admits(path))
+				.cloned()
+				.collect(),
+		)
+	}
+
+	/// The exact paths as prefixes: what `allowed` narrows to, so it names no prefix the
+	/// limit left nothing in.
+	fn prefixes(&self) -> Option<Prefixes> {
+		let exact = self.0.as_deref()?;
+		Some(
+			(exact.iter())
+				.filter_map(|path| crate::Prefix::all().rooted(path.as_str()).ok())
+				.collect(),
+		)
+	}
+
+	/// These limits for a cursor reading through `mount`, in the space of its target. `None`
+	/// when no exact path lies at or beneath the mount point.
+	fn through(&self, mount: &Mount) -> Option<Self> {
+		let Some(exact) = self.0.as_deref() else {
+			return Some(Self(None));
+		};
+		// A path above the mount point is not the mount's; one at or beneath it resolves there.
+		Self::of(exact.iter().filter_map(|path| mount.resolve(path)).collect())
+	}
 }
 
 /// A subtree a handle reads from elsewhere on the origin: `at/rest` resolves at
-/// `target/rest`. Both absolute.
+/// `target/rest`. Both absolute. An exact mount reads only `target` itself, at `at`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Mount {
 	at: Path,
 	target: Path,
+	exact: bool,
 }
 
 /// A mount as a reader of a prefix sees it through a handle: where the origin holds
@@ -2347,20 +2443,31 @@ impl Mount {
 	/// Where the handle-side absolute `path` resolves, when it is under this mount
 	/// and the result fits the wire limits.
 	fn resolve(&self, path: &Path) -> Option<Path> {
-		let resolved = self.target.join(&path.strip_prefix(&self.at)?).ok()?;
+		let rest = path.strip_prefix(&self.at)?;
+		if self.exact && !rest.is_empty() {
+			return None;
+		}
+		let resolved = self.target.join(&rest).ok()?;
 		(crate::path::wire_depth(&resolved) <= Path::MAX_PARTS).then_some(resolved)
 	}
 
 	/// Where the origin-side absolute `path` shows on the handle, when it is at or
 	/// beneath the target. A route covering the target has no handle-side name.
 	fn name(&self, path: &Path) -> Option<Path> {
-		self.at.join(&path.strip_prefix(&self.target)?).ok()
+		let rest = path.strip_prefix(&self.target)?;
+		if self.exact && !rest.is_empty() {
+			return None;
+		}
+		self.at.join(&rest).ok()
 	}
 
 	/// Whether the origin-side absolute `path` has a handle-side name within the
 	/// wire limits, so a reader could ask for it. A route covering the target always does.
 	fn names(&self, path: &Path) -> bool {
 		path.strip_prefix(&self.target).is_none_or(|rest| {
+			if self.exact {
+				return rest.is_empty();
+			}
 			crate::path::wire_depth(&self.at) + crate::path::wire_depth(&rest) <= Path::MAX_PARTS
 				&& self.at.len() + usize::from(!self.at.is_empty() && !rest.is_empty()) + rest.len() <= Path::MAX_BYTES
 		})
@@ -2370,6 +2477,14 @@ impl Mount {
 	/// beneath its target. A member too deep to root covers no valid path and drops.
 	fn translate(&self, prefixes: &Prefixes) -> Prefixes {
 		let target = self.target.as_str();
+		if self.exact {
+			// The target as a prefix: what lies beneath it is filtered locally.
+			return (prefixes.matches(self.at.as_str()))
+				.then(|| crate::Prefix::all().rooted(target).ok())
+				.flatten()
+				.into_iter()
+				.collect();
+		}
 		(prefixes.rebase(self.at.as_str()).iter())
 			.filter_map(|member| member.rooted(target).ok())
 			.collect()
@@ -2379,6 +2494,7 @@ impl Mount {
 	/// moves under the target, and one above it hangs at the target itself.
 	fn translate_head(&self, head: &Path) -> Option<Path> {
 		match head.strip_prefix(&self.at) {
+			Some(rest) if self.exact && !rest.is_empty() => None,
 			Some(rest) => self.target.join(&rest).ok(),
 			None => self.at.has_prefix(head).then(|| self.target.clone()),
 		}
@@ -2394,20 +2510,39 @@ impl OriginScope {
 			mounts: Arc::from([]),
 			excluded: Arc::from([]),
 			hidden: Arc::from([]),
+			exact: Exact::default(),
 		}
 	}
 
 	/// This view narrowed to the absolute `prefixes`: the paths in both.
 	fn narrow(&self, prefixes: &Prefixes) -> Option<Self> {
-		let allowed = self.allowed.intersect(prefixes);
-		if allowed.is_empty() {
-			None
-		} else {
-			Some(Self {
-				allowed,
-				..self.clone()
-			})
+		self.limit(prefixes, None)
+	}
+
+	/// This view narrowed to exactly the absolute `paths`: those it reaches, and nothing
+	/// beneath them unless named too. `None` when it reaches none of them.
+	fn narrow_exact(&self, paths: &[Path]) -> Result<Option<Self>, Error> {
+		let prefixes = (paths.iter())
+			.map(|path| crate::Prefix::all().rooted(path.as_str()))
+			.collect::<Result<Prefixes, _>>()
+			.map_err(|_| BoundsExceeded)?;
+		Ok(self.limit(&prefixes, Some(paths)))
+	}
+
+	/// This view narrowed to the absolute `prefixes`, and to exactly `paths` when given. With
+	/// exact paths, `allowed` keeps only the prefixes naming them, so it never holds one a
+	/// dropped exact path left behind.
+	fn limit(&self, prefixes: &Prefixes, paths: Option<&[Path]>) -> Option<Self> {
+		let mut allowed = self.allowed.intersect(prefixes);
+		let exact = self.exact.narrow(&allowed, paths)?;
+		if let Some(named) = exact.prefixes() {
+			allowed = allowed.intersect(&named);
 		}
+		(!allowed.is_empty()).then(|| Self {
+			allowed,
+			exact,
+			..self.clone()
+		})
 	}
 
 	/// The mount the absolute `path` is under, if any.
@@ -2426,16 +2561,22 @@ impl OriginScope {
 
 	/// Whether this view may publish at the absolute `prefix`: a mount is read-only,
 	/// so nothing is published at or beneath one, nor in an excluded subtree, nor at a
-	/// hidden path beneath an [`exclude_hidden`](Producer::exclude_hidden) prefix.
+	/// hidden path beneath an [`exclude_hidden`](Producer::exclude_hidden) prefix, nor where
+	/// it covers none of the exact paths.
 	fn publishes(&self, prefix: &Path) -> bool {
 		self.mount(prefix).is_none()
 			&& !self.excluded.iter().any(|excluded| prefix.has_prefix(excluded))
 			&& !hides(&self.hidden, prefix)
+			&& self.exact.reaches(prefix)
 	}
 
-	/// Whether this view reaches the absolute `path`.
+	/// Whether this view reaches the absolute `path`: an exact path itself, never what lies
+	/// beneath it or beneath an exact mount's point.
 	fn permits(&self, path: &Path) -> bool {
-		self.allowed.matches(path.as_str()) && !self.excluded.iter().any(|excluded| path.has_prefix(excluded))
+		self.allowed.matches(path.as_str())
+			&& !self.excluded.iter().any(|excluded| path.has_prefix(excluded))
+			&& self.exact.admits(path)
+			&& self.mount(path).is_none_or(|mount| !mount.exact || *path == mount.at)
 	}
 
 	/// The excluded subtrees a cursor must not present, in the space it reads: the
@@ -2470,8 +2611,32 @@ impl Default for OriginScope {
 			mounts: Arc::from([]),
 			excluded: Arc::from([]),
 			hidden: Arc::from([]),
+			exact: Exact::default(),
 		}
 	}
+}
+
+/// The root and view a handle rooted at `base` with `scope` narrows to, as
+/// [`Producer::scope_exact`] and [`Consumer::scope_exact`] describe.
+fn scope_exact(
+	base: &Path,
+	scope: &OriginScope,
+	root: impl TryInto<Path, Error: Into<Error>>,
+	paths: &[Path],
+) -> Result<(Path, OriginScope), Error> {
+	let root = base.join(&path::convert(root)?)?;
+	nameable(&root)?;
+	let mut absolute = Vec::with_capacity(paths.len());
+	for path in paths {
+		nameable(path)?;
+		let path = root.join(path).map_err(|_| BoundsExceeded)?;
+		if crate::path::wire_depth(&path) > Path::MAX_PARTS {
+			return Err(BoundsExceeded.into());
+		}
+		absolute.push(path);
+	}
+	let scope = (scope.narrow_exact(&absolute)?).ok_or(Error::Stream(crate::StreamError::Unauthorized))?;
+	Ok((root, scope))
 }
 
 /// Where a cursor listing `allowed` hangs: each member as a path. A member too long for a
@@ -2905,6 +3070,7 @@ impl Producer {
 			prefixes: vec![(full.clone(), 0)],
 			excluded: self.scope.excluded.clone(),
 			hidden: self.scope.hidden.clone(),
+			exact: self.scope.exact.clone(),
 			local: true,
 			link: self.link,
 			priority: Priority::default(),
@@ -3205,6 +3371,24 @@ impl Producer {
 		})
 	}
 
+	/// Returns a producer rooted at `root` and restricted to exactly `paths`: each one
+	/// itself, but nothing beneath it unless that is in `paths` too.
+	///
+	/// As [`scope`](Self::scope), but a broadcast at `paths[i]/rest` is neither published,
+	/// served, nor discovered through the result. Only local filtering:
+	/// [`allowed`](Self::allowed) reports each path as a prefix, and so does what a session
+	/// asks its peer about. Returns `Error::Stream(StreamError::Unauthorized)` when this producer
+	/// reaches none of `paths`, [`Error::BoundsExceeded`] when a rooted path exceeds the path
+	/// limit, and [`path::Error::Wildcard`] when `root` or a path holds a `*`.
+	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
+		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
+		Ok(Producer {
+			scope,
+			root,
+			..self.clone()
+		})
+	}
+
 	/// A clone that never reaches the subtree at `prefix`, relative to this root:
 	/// nothing is published or announced at or beneath it, and a consumer derived
 	/// from the result does not see it. [`allowed`](Self::allowed) is unchanged.
@@ -3238,7 +3422,8 @@ impl Producer {
 	/// hidden from the mounted handle.
 	///
 	/// Returns `Error::Stream(StreamError::Unauthorized)` unless this producer reaches all of
-	/// `target`, none of it [excluded](Self::exclude), so a mount never widens a scope, and [`Error::Duplicate`] when
+	/// `target`, none of it [excluded](Self::exclude) nor limited to
+	/// [exact paths](Self::scope_exact), so a mount never widens a scope, and [`Error::Duplicate`] when
 	/// `at` or `target` overlaps a mount point this producer already has, or `at`
 	/// overlaps an existing target or its own: mounts never chain, in whatever order they are added,
 	/// so a target is always read as the origin holds it. Mounts may share a target.
@@ -3249,6 +3434,33 @@ impl Producer {
 		at: impl TryInto<Path, Error: Into<Error>>,
 		target: impl TryInto<Path, Error: Into<Error>>,
 	) -> Result<Producer, Error> {
+		self.mounted(at, target, false)
+	}
+
+	/// Returns a producer that reads the path `at` from `target` instead, and nothing beneath
+	/// either.
+	///
+	/// As [`mount`](Self::mount), with the same validation and overlap rules, but only `at`
+	/// itself resolves at `target` itself: a broadcast at `target/rest` is neither presented
+	/// nor requestable as `at/rest`, and a request for `at/rest` fails with
+	/// `Error::Stream(StreamError::Unauthorized)`. A claim covering `target` still serves `at`.
+	/// Nothing is published at or beneath `at`. Returns `Error::Stream(StreamError::Unauthorized)`
+	/// unless this producer reaches `target` itself.
+	pub fn mount_exact(
+		&self,
+		at: impl TryInto<Path, Error: Into<Error>>,
+		target: impl TryInto<Path, Error: Into<Error>>,
+	) -> Result<Producer, Error> {
+		self.mounted(at, target, true)
+	}
+
+	/// [`Self::mount`], or [`Self::mount_exact`] when `exact`.
+	fn mounted(
+		&self,
+		at: impl TryInto<Path, Error: Into<Error>>,
+		target: impl TryInto<Path, Error: Into<Error>>,
+		exact: bool,
+	) -> Result<Producer, Error> {
 		let at = self.root.join(&path::convert(at)?)?;
 		let target = self.root.join(&path::convert(target)?)?;
 		if crate::path::wire_depth(&at) > Path::MAX_PARTS || crate::path::wire_depth(&target) > Path::MAX_PARTS {
@@ -3256,10 +3468,18 @@ impl Producer {
 		}
 		nameable(&at)?;
 		let overlaps = |a: &Path, b: &Path| a.has_prefix(b) || b.has_prefix(a);
-		// An excluded subtree at, above, or beneath the target would be read under `at`.
-		if !self.scope.allowed.matches(target.as_str())
-			|| self.scope.excluded.iter().any(|excluded| overlaps(&target, excluded))
-		{
+		// What the mount reads must all be reachable: the target itself for an exact mount, and
+		// otherwise its whole subtree, so no excluded subtree at, above, or beneath it, and no
+		// exact paths, which never reach a whole subtree.
+		let reached = match exact {
+			true => self.scope.permits(&target),
+			false => {
+				self.scope.allowed.matches(target.as_str())
+					&& !self.scope.excluded.iter().any(|excluded| overlaps(&target, excluded))
+					&& self.scope.exact.is_whole()
+			}
+		};
+		if !reached {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 		// Symmetric, so the order mounts are added never changes which sets are accepted:
@@ -3279,7 +3499,7 @@ impl Producer {
 			.mounts
 			.iter()
 			.cloned()
-			.chain([Mount { at, target }])
+			.chain([Mount { at, target, exact }])
 			.collect();
 		Ok(Producer {
 			scope: OriginScope {
@@ -3331,6 +3551,8 @@ struct Announcing {
 	excluded: Arc<[Path]>,
 	/// The absolute prefixes beneath which the producer serves no hidden path.
 	hidden: Arc<[Path]>,
+	/// The exact paths the producer is limited to.
+	exact: Exact,
 	local: bool,
 	/// The link the producer's routes arrive on.
 	link: Link,
@@ -3363,6 +3585,7 @@ impl Announcing {
 			prefixes,
 			excluded: producer.scope.excluded.clone(),
 			hidden: producer.scope.hidden.clone(),
+			exact: producer.scope.exact.clone(),
 			local: false,
 			link: producer.link,
 			priority: producer.priority,
@@ -3401,6 +3624,7 @@ impl Announcing {
 				below: *below,
 				excluded: self.excluded.clone(),
 				hidden: self.hidden.clone(),
+				exact: self.exact.clone(),
 				hops: route.hops.clone(),
 				cost: route.cost,
 				auth: route.auth.clone(),
@@ -8908,6 +9132,7 @@ impl Consumer {
 				&& scope.excluded.is_empty()
 				&& scope.hidden.is_empty()
 				&& scope.mounts.is_empty()
+				&& scope.exact.is_whole()
 		};
 		let routing = self.proxy
 			&& !self.horizon.local
@@ -9035,13 +9260,15 @@ impl Consumer {
 	}
 
 	/// Whether this handle reaches a claim at the absolute `path` as it names it: a
-	/// path at or beneath it may be in its scope, as a covering reader sees, and it is
-	/// not in an excluded subtree. Beneath a mount, `path` names the target's claim
-	/// there, never one the origin holds at `path` itself (see [`Self::mounted`]).
+	/// path at or beneath it may be in its scope, as a covering reader sees, it is
+	/// not in an excluded subtree, and it covers an exact path the handle is limited to.
+	/// Beneath a mount, `path` names the target's claim there, never one the origin holds
+	/// at `path` itself (see [`Self::mounted`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reaches(&self, path: &Path) -> bool {
 		self.scope.allowed.overlaps(path.as_str())
 			&& !self.scope.excluded.iter().any(|excluded| path.has_prefix(excluded))
+			&& self.scope.exact.reaches(path)
 			&& self.scope.mount(path).is_none_or(|mount| mount.resolve(path).is_some())
 	}
 
@@ -9057,7 +9284,7 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn mounted(&self, prefix: &Path) -> Vec<Mounted> {
 		(self.scope.mounts.iter())
-			.filter(|mount| self.scope.holes(Some(mount)).is_some())
+			.filter(|mount| self.scope.holes(Some(mount)).is_some() && self.scope.exact.through(mount).is_some())
 			.filter_map(|mount| {
 				Some(Mounted {
 					interest: mount.translate_head(prefix)?,
@@ -9073,6 +9300,7 @@ impl Consumer {
 		let overlaps = |other: &Path| other.has_prefix(prefix) || prefix.has_prefix(other);
 		self.scope.allowed.matches(prefix.as_str())
 			&& !self.scope.excluded.iter().any(overlaps)
+			&& self.scope.exact.is_whole()
 			&& !self.scope.mounts.iter().any(|mount| overlaps(&mount.at))
 	}
 
@@ -9240,35 +9468,45 @@ impl Consumer {
 	/// [`Self::routes`], for a path lookup when `lookup`; see [`TableCursor::lookup`].
 	fn listing(&self, lookup: bool) -> Routes {
 		let state = kio::Producer::<OriginConsumerState>::default();
-		let cursor =
-			|root: Path, allowed: Prefixes, hidden: Hidden, mount: Option<&Mount>, under: Path, holes: Vec<Path>| {
-				TableCursor {
-					heads: match lookup {
-						true => vec![root.clone()],
-						false => heads(&allowed),
-					},
-					root,
-					allowed,
-					horizon: self.horizon,
-					hidden,
-					covering: self.covering,
-					state: state.clone(),
-					under,
-					holes,
-					mount: mount.cloned(),
-					interested: self.interested,
-					current: HashMap::new(),
-					ranked: self.horizon.node == NodeFilter::Own,
-					lookup,
-				}
-			};
+		let cursor = |root: Path,
+		              allowed: Prefixes,
+		              hidden: Hidden,
+		              mount: Option<&Mount>,
+		              under: Path,
+		              holes: Vec<Path>,
+		              exact: Exact| {
+			TableCursor {
+				heads: match lookup {
+					true => vec![root.clone()],
+					false => heads(&allowed),
+				},
+				root,
+				allowed,
+				horizon: self.horizon,
+				hidden,
+				covering: self.covering,
+				state: state.clone(),
+				under,
+				holes,
+				exact,
+				mount: mount.cloned(),
+				interested: self.interested,
+				current: HashMap::new(),
+				ranked: self.horizon.node == NodeFilter::Own,
+				lookup,
+			}
+		};
 
 		// A root at or beneath a mount reads only the mount: one cursor, re-rooted
 		// onto the target.
 		if let Some(mount) = self.scope.mount(&self.root) {
 			// A root the mount resolves past the depth limit, or an excluded one, has
 			// nothing to announce.
-			let (Some(root), Some(holes)) = (mount.resolve(&self.root), self.scope.holes(Some(mount))) else {
+			let (Some(root), Some(holes), Some(exact)) = (
+				mount.resolve(&self.root),
+				self.scope.holes(Some(mount)),
+				self.scope.exact.through(mount),
+			) else {
 				return Routes::new(
 					self.root.clone(),
 					Vec::new(),
@@ -9285,6 +9523,7 @@ impl Consumer {
 				Some(mount),
 				Path::default(),
 				holes,
+				exact,
 			)];
 			return Routes::new(
 				self.root.clone(),
@@ -9307,7 +9546,8 @@ impl Consumer {
 				continue;
 			};
 			holes.push(mount.at.clone());
-			let Some(mount_holes) = self.scope.holes(Some(mount)) else {
+			let (Some(mount_holes), Some(exact)) = (self.scope.holes(Some(mount)), self.scope.exact.through(mount))
+			else {
 				continue;
 			};
 			let allowed = mount.translate(&self.scope.allowed);
@@ -9328,6 +9568,7 @@ impl Consumer {
 				Some(mount),
 				under.clone(),
 				mount_holes,
+				exact,
 			));
 		}
 		cursors.insert(
@@ -9339,6 +9580,7 @@ impl Consumer {
 				None,
 				Path::default(),
 				holes,
+				self.scope.exact.clone(),
 			),
 		);
 		Routes::new(
@@ -9484,6 +9726,26 @@ impl Consumer {
 			.scope
 			.narrow(&rooted)
 			.ok_or(Error::Stream(crate::StreamError::Unauthorized))?;
+		Ok(Consumer {
+			scope,
+			root,
+			..self.clone()
+		})
+	}
+
+	/// Returns a consumer rooted at `root` and restricted to exactly `paths`: each one
+	/// itself, but nothing beneath it unless that is in `paths` too.
+	///
+	/// As [`scope`](Self::scope), but a broadcast at `paths[i]/rest` is neither listed by
+	/// [`announced`](Self::announced) nor resolved by [`request`](Self::request) or
+	/// [`follow`](Self::follow), which fail with `Error::Stream(StreamError::Unauthorized)`.
+	/// A route covering a path, such as a claim above it, still serves it. Only local
+	/// filtering: [`allowed`](Self::allowed) reports each path as a prefix, and so does what a
+	/// session asks its peer about. Returns `Error::Stream(StreamError::Unauthorized)` when this
+	/// consumer reaches none of `paths`, [`Error::BoundsExceeded`] when a rooted path exceeds the
+	/// path limit, and [`path::Error::Wildcard`] when `root` or a path holds a `*`.
+	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Consumer, Error> {
+		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Consumer {
 			scope,
 			root,
