@@ -4730,6 +4730,21 @@ impl TrackState {
 		}
 	}
 
+	/// Evict group `key` as the pool's debt does if the track still caches `copy` there,
+	/// returning whether it did; see [`group::Finished::evict`].
+	#[cfg(any(test, feature = "test-support"))]
+	pub(in super::super) fn evict_copy(producer: &kio::Producer<Self>, key: u64, copy: &group::Handle) -> bool {
+		let Ok(mut state) = Self::modify(producer) else {
+			return false;
+		};
+		let cached =
+			(state.cache_state().lookup.get(&key)).is_some_and(|slot| slot.copies().any(|held| held.is_copy(copy)));
+		if cached {
+			state.evict_for_debt(key);
+		}
+		cached
+	}
+
 	/// Record the group at `key` skipped for good, superseding any copy of it that did not
 	/// finish whole; see [`group::Producer::skip`].
 	pub(in super::super) fn skip_group(producer: &kio::Producer<Self>, key: u64) {

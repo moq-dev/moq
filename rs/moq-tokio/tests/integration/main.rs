@@ -13,6 +13,7 @@ mod fresh_port;
 mod keylog;
 mod max_age;
 mod migrate;
+mod peer_identity;
 mod provider;
 mod receive_credit;
 mod reconnect;

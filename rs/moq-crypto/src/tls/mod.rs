@@ -591,6 +591,11 @@ pub struct Connect {
 	#[usage(flatten)]
 	#[serde(skip)]
 	deprecated: ConnectDeprecated,
+
+	/// The custom roots every [`build`](Self::build) of this config (or a clone) trusted, for [`peer`](Self::peer).
+	#[usage(skip)]
+	#[serde(skip)]
+	trusted: TrustedRoots,
 }
 
 /// Holds the released spellings this section replaced: the bare `--tls-*` flags and
@@ -1045,7 +1050,9 @@ impl Connect {
 				Arc::new(NoCertificateVerification(provider))
 			}
 			Verification::Fingerprints(fingerprints) => Arc::new(FingerprintVerifier::new(provider, fingerprints)?),
-			Verification::Roots { custom, system } => Self::root_server_verifier(custom, system, provider)?,
+			Verification::Roots { custom, system } => {
+				Self::root_server_verifier(custom, system, provider, self.trusted.clone())?
+			}
 		};
 
 		let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
@@ -1073,8 +1080,10 @@ impl Connect {
 		custom: CustomRoots,
 		system: bool,
 		provider: crypto::Provider,
+		trusted: TrustedRoots,
 	) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
 		let initial = Self::build_root_server_verifier(&custom.current(), system, &provider)?;
+		trusted.extend(custom.current());
 
 		if !custom.paths.is_empty() {
 			let paths = custom.paths.clone();
@@ -1083,6 +1092,7 @@ impl Connect {
 			let verifier = ReloadingServerVerifier::new(&paths, initial, move || {
 				let roots = reload.load()?;
 				let verifier = Self::build_root_server_verifier(&roots, system, &reload_provider)?;
+				trusted.extend(roots.clone());
 				reload.replace(roots);
 				Ok(verifier)
 			})?;
@@ -1138,6 +1148,25 @@ impl Connect {
 			};
 			Ok(Arc::new(verifier))
 		}
+	}
+
+	/// The identity of a server whose certificate chain, leaf first, a handshake with a
+	/// verifier this config [`build`](Self::build)s accepted, or `None` when that verifier
+	/// is [`insecure`](Self::insecure) and so authenticated nothing.
+	///
+	/// It carries every custom [`root`](Self::root) a build of this config has trusted, so
+	/// [`PeerIdentity::lineage`] ends at the one the chain verified against even when the
+	/// server did not send it. A chain the system store verified reaches only the roots
+	/// the server sent. Only pass a chain such a handshake accepted: nothing here
+	/// re-verifies it.
+	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> Option<PeerIdentity> {
+		if self.insecure.unwrap_or_default() {
+			return None;
+		}
+		Some(PeerIdentity {
+			chain,
+			roots: self.trusted.current(),
+		})
 	}
 
 	/// Attach the optional mTLS client identity, finishing the rustls builder.
@@ -1486,7 +1515,7 @@ impl Listen {
 	/// Build the client-auth verifier, reloading configured roots in place.
 	fn client_verifier(&self, provider: crypto::Provider) -> Result<ClientAuth> {
 		self.refuse_deprecated()?;
-		let roots = ClientRoots::default();
+		let roots = TrustedRoots::default();
 		let require = self.require;
 		let initial = Self::build_client_verifier(&self.root, require, &provider, &roots)?;
 
@@ -1513,7 +1542,7 @@ impl Listen {
 		paths: &[PathBuf],
 		require: bool,
 		provider: &crypto::Provider,
-		roots: &ClientRoots,
+		roots: &TrustedRoots,
 	) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
 		let certs = read_roots(paths)?;
 		let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -1560,7 +1589,7 @@ struct Serving {
 	certs: Arc<ServeCerts>,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
-	roots: ClientRoots,
+	roots: TrustedRoots,
 	_reload: Reload,
 }
 
@@ -1568,10 +1597,11 @@ struct Serving {
 #[derive(Default)]
 pub(crate) struct ClientAuth {
 	pub(crate) verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
-	roots: ClientRoots,
+	roots: TrustedRoots,
 }
 
-/// Every CA root a listener's client verifier has loaded, shared with its reloads.
+/// Every custom CA root a verifier has loaded, shared with its reloads: a listener's
+/// client verifier, or the server verifiers a [`Connect`] built.
 ///
 /// A rotation adds roots but never drops one. An identity is built after its
 /// handshake, sometimes a peer-paced round trip later, so a root rotated out in
@@ -1579,10 +1609,18 @@ pub(crate) struct ClientAuth {
 /// verified against. Listing an old root is never wrong: lineage names a root only
 /// when the leaf provably descends from it. The set grows only with the
 /// operator's own root files.
-#[derive(Clone, Debug, Default)]
-struct ClientRoots(Arc<RwLock<Arc<[CertificateDer<'static>]>>>);
+#[derive(Clone, Default)]
+struct TrustedRoots(Arc<RwLock<Arc<[CertificateDer<'static>]>>>);
 
-impl ClientRoots {
+impl fmt::Debug for TrustedRoots {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("TrustedRoots")
+			.field("len", &self.current().len())
+			.finish()
+	}
+}
+
+impl TrustedRoots {
 	fn current(&self) -> Arc<[CertificateDer<'static>]> {
 		self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 	}
@@ -1673,16 +1711,17 @@ impl Serve {
 	}
 }
 
-/// A peer's validated client-certificate chain from the mTLS handshake.
+/// A peer's validated certificate chain from a TLS handshake.
 ///
-/// Returned by MoQ's `server::Request::peer_identity` when the peer presented a
-/// certificate that chained to a configured [`Listen::root`], and built for a
-/// listener outside this crate by [`Serve::peer`]. Owns the chain (leaf first) so
+/// Returned by MoQ's `server::Request::peer_identity` when a client presented a
+/// certificate that chained to a configured [`Listen::root`], and by MoQ's
+/// `Connection::peer_identity` for the server a dial verified. Built for a
+/// listener outside this crate by [`Serve::peer`], and for a dialer by [`Connect::peer`]. Owns the chain (leaf first) so
 /// callers can inspect it, e.g. [`expiry`](Self::expiry).
 #[derive(Debug, Clone)]
 pub struct PeerIdentity {
 	chain: Vec<CertificateDer<'static>>,
-	/// Every root the accepting listener had trusted when it built this.
+	/// Every custom root the verifying side had trusted when it built this.
 	roots: Arc<[CertificateDer<'static>]>,
 }
 
@@ -1737,12 +1776,12 @@ impl PeerIdentity {
 
 	/// The leaf's SHA-256 fingerprint, then each certificate the leaf provably descends
 	/// from, nearest first, all hex encoded: presented intermediates and roots, and the
-	/// listener root the chain verified against, whether or not the client sent it.
+	/// configured custom root the chain verified against, whether or not the peer sent it.
 	///
-	/// A client sends whatever certificates it likes after its leaf, including public
+	/// A peer sends whatever certificates it likes after its leaf, including public
 	/// intermediates it was never issued under, so only one whose key signed a link of
-	/// a path up from the leaf is listed. Each presented certificate and listener root
-	/// stands in as a trust anchor and every path to one is followed, so a client
+	/// a path up from the leaf is listed. Each presented certificate and configured root
+	/// stands in as a trust anchor and every path to one is followed, so a peer
 	/// cannot hide an ancestor by ordering or padding its chain.
 	///
 	/// Fails when the chain is empty or exhausts path building's fixed budget of

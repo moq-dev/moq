@@ -16592,6 +16592,64 @@ async fn refetched_latest_stays_protected() {
 	drop(straggler);
 }
 
+/// `group::Finished::evict` evicts as the pool does: the track misses the key, and a reader
+/// yet to take its frames reads `Evicted`, or rides a flight when the track has requests.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_finished_group_evicts_as_the_pool_does() {
+	for handler in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = handler.then(|| producer.requests());
+		let mut subscriber = producer.subscribe(None);
+
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		for payload in [&b"a"[..], b"b"] {
+			group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+		}
+		let group = group.finish().unwrap();
+		let mut reader = subscriber.assert_group();
+
+		group.evict();
+		assert!(
+			producer.consume().peek_group(0).is_none(),
+			"handler={handler}: still cached"
+		);
+
+		let Some(dynamic) = dynamic else {
+			let read = reader.read_frame().now_or_never().unwrap();
+			assert!(matches!(read, Err(Error::Stream(StreamError::Evicted))), "{read:?}");
+			continue;
+		};
+		let mut read = Box::pin(reader.read_frame());
+		assert!((&mut read).now_or_never().is_none(), "the read rides a flight");
+		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+		assert_eq!(request.key(), 0);
+		let mut refill = request.accept(Info::timed()).unwrap().expect("a fresh group");
+		for payload in [&b"a"[..], b"b"] {
+			refill.write_frame(Frame::new(refill.key_time(), payload)).unwrap();
+		}
+		refill.finish().unwrap();
+		assert_eq!(&read.await.unwrap().unwrap().payload[..], b"a");
+	}
+}
+
+/// A group no track caches still ends its untaken frames as evicted.
+#[test]
+#[cfg(feature = "async")]
+fn a_detached_group_evicts() {
+	let mut group = group::Info { start: 0 }.produce();
+	for payload in [&b"a"[..], b"b"] {
+		group.write_frame(Frame::new(Timestamp::ZERO, payload)).unwrap();
+	}
+	let group = group.finish().unwrap();
+	let mut reader = group.consume();
+
+	group.evict();
+
+	let read = reader.read_frame().now_or_never().unwrap();
+	assert!(matches!(read, Err(Error::Stream(StreamError::Evicted))), "{read:?}");
+}
+
 /// An evicted group is a cache miss, so a fetch re-fetches it and the accepted
 /// replacement serves the key again (not `Error::Duplicate`).
 #[kio::test]

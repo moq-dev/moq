@@ -2436,6 +2436,7 @@ impl<R: Route> Conn<R> {
 				acked.extend(self.on_packet_acked(path, info, received));
 			}
 		}
+		self.streams.end_ack_batch();
 
 		if largest_tracked && ack_eliciting_acked {
 			let ack_delay = if space != SpaceId::Data {
