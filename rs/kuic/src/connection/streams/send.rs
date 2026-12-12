@@ -8,7 +8,7 @@ use tracing::trace;
 
 use super::{
 	Schedule, StreamsState,
-	admission::{Admitted, Place, Rank},
+	admission::{Admitted, Blocked, Rank},
 	schedule::Slot,
 };
 use crate::connection::{ConnectionTag, send_buffer::SendBuffer, spaces::Retransmits, waits::Wait};
@@ -31,8 +31,8 @@ pub(super) struct Send {
 	pub(super) notify: Option<u64>,
 	/// The application gave up the stream's ID with [`Stream::release`], so its end is not kept
 	pub(super) released: bool,
-	/// Its place in line for connection credit, while it waits
-	pub(super) place: Option<Place>,
+	/// Whether its writer waits for connection credit
+	pub(super) blocked: Blocked,
 	/// The acknowledged prefix past what `pending` still tracks: what was acknowledged before a
 	/// reset truncated it, extended by data sent before the reset and acknowledged after
 	pub(super) truncated_acked: u64,
@@ -55,7 +55,7 @@ impl Send {
 			released: false,
 			truncated_acked: 0,
 			truncated_sent: 0,
-			place: None,
+			blocked: Blocked::No,
 		})
 	}
 
@@ -469,7 +469,7 @@ impl<'a> Stream<'a> {
 	/// Use `&kio::Waiter::noop()` to poll without waiting. A blocked poll can still queue
 	/// DATA_BLOCKED or STREAM_DATA_BLOCKED for the peer.
 	pub fn poll_write(&mut self, waiter: &kio::Waiter, data: &mut impl Buf) -> Poll<Result<usize, Error>> {
-		if let Some(written) = self.write_now(data)? {
+		if let Some(written) = self.write_now(data, !waiter.is_noop())? {
 			return Poll::Ready(Ok(written));
 		}
 		if self.state.waits.lost().is_some() {
@@ -497,8 +497,9 @@ impl<'a> Stream<'a> {
 		}
 	}
 
-	/// The bytes of `data` queued, or `None` when nothing fits.
-	fn write_now(&mut self, data: &mut impl Buf) -> Result<Option<usize>, Error> {
+	/// The bytes of `data` queued, or `None` when nothing fits, waiting in line for credit when
+	/// the poll registers a waiter (`wakeable`).
+	fn write_now(&mut self, data: &mut impl Buf, wakeable: bool) -> Result<Option<usize>, Error> {
 		if self.closed {
 			// A stop still wins over the connection's end, as it does for `finish`
 			if let Ok(Some(code)) = self.stopped() {
@@ -524,7 +525,7 @@ impl<'a> Stream<'a> {
 				let pending = &mut self.state.pending;
 				self.state
 					.admission
-					.admit(self.id, &mut stream.place, room, demand, max_headroom, || {
+					.admit(self.id, &mut stream.blocked, room, demand, max_headroom, || {
 						rank.headroom(base, |priority, cap| pending.levels_above(priority, cap))
 					})
 			}
@@ -547,7 +548,11 @@ impl<'a> Stream<'a> {
 					"write blocked by connection-level flow control or send window"
 				);
 				let rank = stream.rank(&self.state.pending);
-				self.state.admission.wait(self.id, &mut stream.place, rank, demand);
+				// An earlier poll's waiter still waits for this one's answer.
+				let wakeable = wakeable || self.state.waits.is_waiting(self.id, Wait::Write);
+				self.state
+					.admission
+					.wait(self.id, &mut stream.blocked, rank, demand, wakeable);
 				// Only report the peer's limit, not our own send window.
 				if self.state.data_sent == self.state.max_data {
 					// A new episode wakes a transmit to date it, even with no new DATA_BLOCKED.
@@ -689,7 +694,7 @@ impl<'a> Stream<'a> {
 		if !was_pending {
 			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
 		}
-		if self.state.admission.remove(self.id, &mut stream.place) {
+		if self.state.admission.remove(self.id, &mut stream.blocked) {
 			self.state.pass_credit();
 		}
 		// A writer waiting on it learns it is closed.
@@ -847,7 +852,7 @@ impl<'a> Stream<'a> {
 		// credit based on the final offset communicated in the RESET_STREAM frame we send.
 		let buffered = stream.pending.buffered();
 		let send = stream.reset(error_code, reliable_size, ahead);
-		self.state.admission.remove(self.id, &mut stream.place);
+		self.state.admission.remove(self.id, &mut stream.blocked);
 		self.state.buffered_data -= buffered - stream.pending.buffered();
 		// The reset may drop the last of what the peer had yet to acknowledge, which a quiesce
 		// waits for, as a peer's earlier STOP_SENDING has it.

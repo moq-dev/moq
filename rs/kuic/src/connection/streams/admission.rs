@@ -15,6 +15,8 @@
 
 use std::{cmp::Reverse, collections::BTreeMap};
 
+use rustc_hash::FxHashMap;
+
 use crate::StreamId;
 
 /// Divides the smaller of the send window and the peer's initial connection window into the
@@ -68,10 +70,21 @@ pub(super) fn headroom_base(send_window: u64, peer_window: u64) -> u64 {
 	send_window.min(peer_window) / HEADROOM_SHARE
 }
 
-/// A waiting writer's place in line: its rank, then oldest first among equals. Kept on its
-/// stream, so a poll of a stream that is not waiting costs no lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Place(Rank, Reverse<u64>);
+/// Waiting writers' places in line: rank, then oldest first among equals.
+type Place = (Rank, Reverse<u64>);
+
+/// Whether a stream's writer waits for connection credit, kept on the stream so a poll of one
+/// that does not costs no lookup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Blocked {
+	#[default]
+	No,
+	/// Its last poll found no credit but registered no waiter, so nothing could wake it: it is
+	/// counted as waiting but keeps no place in line.
+	Polled,
+	/// In line.
+	Waiting,
+}
 
 #[derive(Debug)]
 struct Waiting {
@@ -99,6 +112,9 @@ pub(super) struct Admission(Option<Box<Line>>);
 struct Line {
 	/// Highest rank last.
 	queue: BTreeMap<Place, Waiting>,
+	places: FxHashMap<StreamId, Place>,
+	/// Writers [`Blocked::Polled`].
+	polled: usize,
 	/// Only the writers woken and yet to poll, so a handful.
 	grants: Vec<Grant>,
 	/// The sum of `grants`.
@@ -124,18 +140,17 @@ impl Admission {
 			.is_none_or(|line| line.queue.is_empty() && line.grants.is_empty())
 	}
 
-	/// What of `room` the writer of `id`, at `place` in line if waiting, may take now for
-	/// `demand` bytes.
+	/// What of `room` the writer of `id` may take now for `demand` bytes.
 	///
-	/// The poll ends the writer's grant and its place in line. It takes credit from its grant
-	/// first, then from what nobody else holds, short of the headroom above it. No waiter that
-	/// outranks it needs checking: credit is granted down the line whenever it frees up, so
-	/// what is left over is what the first waiter's headroom keeps, which a lower writer's
-	/// headroom covers too.
+	/// The poll ends the writer's grant and its wait. It takes credit from its grant first, then
+	/// from what nobody else holds, short of the headroom above it. No waiter that outranks it
+	/// needs checking: credit is granted down the line whenever it frees up, so what is left
+	/// over is what the first waiter's headroom keeps, which a lower writer's headroom covers
+	/// too.
 	pub(super) fn admit(
 		&mut self,
 		id: StreamId,
-		place: &mut Option<Place>,
+		blocked: &mut Blocked,
 		room: u64,
 		demand: u64,
 		max_headroom: u64,
@@ -144,7 +159,7 @@ impl Admission {
 		let (own, shared) = match &mut self.0 {
 			None => (0, room),
 			Some(line) => {
-				line.unqueue(place);
+				line.unblock(id, blocked);
 				let own = line.take_grant(id).unwrap_or(0);
 				let free = room.saturating_sub(line.granted);
 				let own = own.min(free);
@@ -163,35 +178,45 @@ impl Admission {
 		}
 	}
 
-	/// Wait in line for credit to write `demand` bytes, behind every writer of a higher rank.
-	pub(super) fn wait(&mut self, id: StreamId, place: &mut Option<Place>, rank: Rank, demand: u64) {
+	/// Wait for credit to write `demand` bytes, in line behind every writer of a higher rank
+	/// when something can wake it (`wakeable`).
+	pub(super) fn wait(&mut self, id: StreamId, blocked: &mut Blocked, rank: Rank, demand: u64, wakeable: bool) {
 		let line = self.0.get_or_insert_default();
-		line.unqueue(place);
+		line.unblock(id, blocked);
+		if !wakeable {
+			line.polled += 1;
+			*blocked = Blocked::Polled;
+			return;
+		}
 		line.seq += 1;
-		let key = Place(rank, Reverse(line.seq));
-		line.queue.insert(key, Waiting { id, demand });
-		*place = Some(key);
+		let place = (rank, Reverse(line.seq));
+		line.queue.insert(place, Waiting { id, demand });
+		line.places.insert(id, place);
+		*blocked = Blocked::Waiting;
 	}
 
 	/// Forget a writer whose stream can no longer write, returning whether it held a grant,
 	/// whose credit now passes on.
-	pub(super) fn remove(&mut self, id: StreamId, place: &mut Option<Place>) -> bool {
+	pub(super) fn remove(&mut self, id: StreamId, blocked: &mut Blocked) -> bool {
 		let Some(line) = &mut self.0 else {
 			return false;
 		};
-		line.unqueue(place);
+		line.unblock(id, blocked);
 		line.take_grant(id).is_some()
 	}
 
 	/// The rank of the first writer in line.
 	pub(super) fn top(&self) -> Option<Rank> {
 		let line = self.0.as_ref()?;
-		line.queue.last_key_value().map(|(place, _)| place.0)
+		line.queue.last_key_value().map(|(&(rank, _), _)| rank)
 	}
 
-	/// Take the first writer in line and the bytes it asked for. The caller clears its place.
+	/// Take the first writer in line and the bytes it asked for. The caller marks it no longer
+	/// [`Blocked`].
 	pub(super) fn pop(&mut self) -> Option<(StreamId, u64)> {
-		let (_, waiting) = self.0.as_mut()?.queue.pop_last()?;
+		let line = self.0.as_mut()?;
+		let (_, waiting) = line.queue.pop_last()?;
+		line.places.remove(&waiting.id);
 		Some((waiting.id, waiting.demand))
 	}
 
@@ -227,9 +252,25 @@ impl Admission {
 		self.0.as_ref().is_none_or(|line| line.queue.is_empty())
 	}
 
+	/// Whether some writer waits, in line or not.
+	pub(super) fn any_blocked(&self) -> bool {
+		self.0
+			.as_ref()
+			.is_some_and(|line| !line.queue.is_empty() || line.polled > 0)
+	}
+
+	/// Contract the place table after a burst of writers came and went.
+	pub(super) fn shrink(&mut self) {
+		if let Some(line) = &mut self.0
+			&& line.places.capacity() > line.places.len().saturating_mul(4)
+		{
+			line.places.shrink_to_fit();
+		}
+	}
+
 	#[cfg(test)]
 	pub(super) fn len(&self) -> usize {
-		self.0.as_ref().map_or(0, |line| line.queue.len())
+		self.0.as_ref().map_or(0, |line| line.queue.len() + line.polled)
 	}
 
 	#[cfg(test)]
@@ -248,9 +289,14 @@ impl Line {
 		Some(grant.bytes)
 	}
 
-	fn unqueue(&mut self, place: &mut Option<Place>) {
-		if let Some(key) = place.take() {
-			self.queue.remove(&key);
+	fn unblock(&mut self, id: StreamId, blocked: &mut Blocked) {
+		match std::mem::take(blocked) {
+			Blocked::No => {}
+			Blocked::Polled => self.polled -= 1,
+			Blocked::Waiting => {
+				let place = self.places.remove(&id).expect("a waiting writer has a place");
+				self.queue.remove(&place);
+			}
 		}
 	}
 }

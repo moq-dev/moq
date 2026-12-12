@@ -369,3 +369,20 @@ proptest::proptest! {
 		}
 	}
 }
+
+/// A poll without a waiter keeps the place in line of a writer whose earlier poll's waiter
+/// still waits, and a writer that only ever polled without one is counted but never woken.
+#[test]
+fn polls_without_a_waiter_keep_a_live_waiters_place() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let (a, b) = (conn.open(None, 0), conn.open(None, 0));
+		let waiter = Counter::new();
+		conn.fill(a, &waiter);
+		assert_eq!(conn.poll(b, &kio::Waiter::noop(), 1), 0);
+		assert_eq!(conn.poll(a, &kio::Waiter::noop(), 1), 0);
+		assert_eq!(conn.state.admission.len(), 2, "{limit:?}: both count as blocked");
+		conn.free(1);
+		assert_eq!(waiter.wakes(), 1, "{limit:?}: a keeps its place");
+	}
+}

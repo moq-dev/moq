@@ -291,7 +291,7 @@ impl<K: Copy, D> Schedule<K, D> {
 			return;
 		}
 
-		self.levels_stale |= self.groups[group].members > 0;
+		self.levels_stale = true;
 		self.unindex(Some(group));
 		let ringed = self.groups[group].ring.is_some();
 		if ringed {

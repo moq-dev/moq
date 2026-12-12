@@ -602,7 +602,7 @@ impl StreamsState {
 		};
 		let stream = stream_opt.get_or_insert_with(|| Send::new(max_send_data));
 
-		self.admission.remove(id, &mut stream.place);
+		self.admission.remove(id, &mut stream.blocked);
 		// A stream a quiesce stopped is reset by the quiesce, which the peer's stop replaces: it
 		// reads nothing more, so it is reset now, keeping nothing.
 		let quiesced = match stream.stopped {
@@ -730,7 +730,7 @@ impl StreamsState {
 	// function, `receive_lease_counted::read/streams_1[packets_2]` runs 0.12% more instructions;
 	// `#[inline(never)]` here saved under 0.1%, so the compiler keeps the choice)
 	fn accrue_credit(&mut self, now: Instant, closed: bool) {
-		let waiting = !closed && self.data_sent == self.max_data && !self.admission.is_empty();
+		let waiting = !closed && self.data_sent == self.max_data && self.admission.any_blocked();
 		let stalls = &mut self.send_stalls;
 		if let Episode::Since(since) = stalls.episode {
 			stalls.total += now.saturating_duration_since(since);
@@ -1257,7 +1257,8 @@ impl StreamsState {
 		let rank = stream.rank(&self.pending);
 		// What it tried to write is unknown, but the new stream credit bounds it.
 		let demand = stream.max_data - stream.offset();
-		self.admission.wait(id, &mut stream.place, rank, demand);
+		let wakeable = self.waits.is_waiting(id, Wait::Write);
+		self.admission.wait(id, &mut stream.blocked, rank, demand, wakeable);
 		self.pass_credit();
 	}
 
@@ -1310,7 +1311,7 @@ impl StreamsState {
 			let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
 				continue;
 			};
-			stream.place = None;
+			stream.blocked = admission::Blocked::No;
 			// If it's no longer sensible to write to a stream (even to detect an error) then don't
 			// report it. A writer nobody polls for any more waits again on its next poll.
 			if stream.is_writable()
@@ -1648,7 +1649,7 @@ impl StreamsState {
 	/// Drop a send stream's state, keeping how it ended until the application releases its ID
 	fn send_freed(&mut self, id: StreamId, mut stream: Box<Send>) {
 		self.pending.leave(&mut stream.slot);
-		if self.admission.remove(id, &mut stream.place) {
+		if self.admission.remove(id, &mut stream.blocked) {
 			self.pass_credit();
 		}
 		if !stream.released
@@ -1695,6 +1696,7 @@ impl StreamsState {
 			if self.send.capacity() > self.send.len().saturating_mul(4) {
 				self.send.shrink_to_fit();
 			}
+			self.admission.shrink();
 		} else {
 			// Contract geometrically, so a surviving stream cannot pin a burst's empty slots and
 			// removing a burst costs linear work overall. Empty tables release every slot.
