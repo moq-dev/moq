@@ -78,7 +78,7 @@ pub(crate) struct StreamsState {
 	pub(super) max_data: u64,
 	/// The peer's initial connection window, which sizes the headroom kept for higher-priority
 	/// writers
-	peer_window: u64,
+	pub(super) peer_window: u64,
 	/// The initial receive window
 	pub(super) receive_window: u64,
 	/// Limit on incoming data, which is transmitted through `MAX_DATA` frames

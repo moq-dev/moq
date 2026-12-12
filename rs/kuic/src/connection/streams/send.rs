@@ -8,7 +8,7 @@ use tracing::trace;
 
 use super::{
 	Schedule, StreamsState,
-	admission::{Admitted, Blocked, Rank},
+	admission::{self, Admitted, Blocked, Rank},
 	schedule::Slot,
 };
 use crate::connection::{ConnectionTag, send_buffer::SendBuffer, spaces::Retransmits, waits::Wait};
@@ -510,24 +510,26 @@ impl<'a> Stream<'a> {
 		}
 
 		let room = self.state.write_limit();
-		let base = self.state.headroom_base();
 		let max_data = self.state.max_send_data(self.id);
 		let Ok(stream) = StreamsState::send_mut(&mut self.state.send, self.id, max_data) else {
 			return Err(self.gone());
 		};
-		let demand = data.remaining() as u64;
-		let max_headroom = Rank::max_headroom(base);
-		let Admitted { own, limit } = match self.state.admission.is_idle() {
-			// Nobody waits and no headroom could reach the bytes asked for: the usual case
-			true if room >= demand.saturating_add(max_headroom) => Admitted { own: 0, limit: room },
-			_ => {
+		let Admitted { own, limit } = match self.state.admission.is_idle() && !stream.slot.is_grouped() {
+			// Nobody waits, and an ungrouped stream keeps no headroom: the usual case
+			true => Admitted { own: 0, limit: room },
+			false => {
+				let base = admission::headroom_base(self.state.send_window, self.state.peer_window);
 				let rank = stream.rank(&self.state.pending);
 				let pending = &mut self.state.pending;
-				self.state
-					.admission
-					.admit(self.id, &mut stream.blocked, room, demand, max_headroom, || {
-						rank.headroom(base, |priority, cap| pending.levels_above(priority, cap))
-					})
+				let demand = data.remaining() as u64;
+				self.state.admission.admit(
+					self.id,
+					&mut stream.blocked,
+					room,
+					demand,
+					Rank::max_headroom(base),
+					|| rank.headroom(base, |priority, cap| pending.levels_above(priority, cap)),
+				)
 			}
 		};
 		let was_pending = stream.is_pending();
@@ -548,6 +550,7 @@ impl<'a> Stream<'a> {
 					"write blocked by connection-level flow control or send window"
 				);
 				let rank = stream.rank(&self.state.pending);
+				let demand = data.remaining() as u64;
 				// An earlier poll's waiter still waits for this one's answer.
 				let wakeable = wakeable || self.state.waits.is_waiting(self.id, Wait::Write);
 				self.state

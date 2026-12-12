@@ -40,6 +40,14 @@ pub(super) struct Slot {
 	queued: Option<Queued>,
 }
 
+impl Slot {
+	/// Whether the stream belongs to a send group.
+	#[inline]
+	pub(super) fn is_grouped(&self) -> bool {
+		self.group.is_some()
+	}
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Queued {
 	/// The stream a group resumes first, when fairness between its streams is off.
