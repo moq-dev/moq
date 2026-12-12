@@ -3213,7 +3213,10 @@ export class Consumer implements Reader {
 			if (reach !== "beneath" && beneath(path)) return true;
 			if (reach === "above") return false;
 			const head = covering(path);
-			return head !== undefined && scope.admits(path) && (hidden || !hiddenBelow(head, path));
+			// A route between two nested exact paths serves the deeper one, so a covering reader
+			// sees it, as Rust's covering cursor does; a plain listing shows only an exact path.
+			const admitted = scope.admits(path) || reach === "both";
+			return head !== undefined && admitted && (hidden || !hiddenBelow(head, path));
 		};
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,

@@ -4001,6 +4001,23 @@ test("an exact scope files a claim between nested paths at the deeper one", asyn
 	origin.close();
 });
 
+// Mirrors the Rust `scope_exact_lists_only_its_paths_between_nested_ones`: a covering listing also
+// shows the route between two nested exact paths, since it serves the deeper one.
+test("an exact scope lists only its paths between nested ones", async () => {
+	const origin = new Producer();
+	const routes = ["room", "room/a", "room/a/b", "room/a/c"].map((path) => publish(origin, Path.from(path)));
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	await settle();
+	expect([...(await announcedView(exact)).peek().keys()].sort()).toEqual([Path.from("room"), Path.from("room/a/b")]);
+	expect([...(await announcedView(exact, Path.empty(), { covering: true })).peek().keys()].sort()).toEqual([
+		Path.from("room"),
+		Path.from("room/a"),
+		Path.from("room/a/b"),
+	]);
+	for (const route of routes) route.close();
+	origin.close();
+});
+
 // Mirrors the Rust `scope_exact_never_keeps_a_prefix_it_dropped`: in either order, the handle keeps
 // no prefix its exact paths left nothing in, so it neither asks about one nor files a claim there.
 test("an exact scope never keeps a prefix it dropped", async () => {
