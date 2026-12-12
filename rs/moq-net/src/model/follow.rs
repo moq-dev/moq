@@ -333,7 +333,10 @@ impl Following {
 		let mut changed = false;
 		while let Poll::Ready(update) = routed.watch.poll_route(waiter) {
 			let selected = match update {
-				Ok(Some(route)) if self.identity.as_ref().is_none_or(|pin| *pin == route.identity) => {
+				Ok(Some(route))
+					if (route.local || !self.consumer.local_view())
+						&& self.identity.as_ref().is_none_or(|pin| *pin == route.identity) =>
+				{
 					Selected::Route(route.identity)
 				}
 				Ok(_) => Selected::Nothing,

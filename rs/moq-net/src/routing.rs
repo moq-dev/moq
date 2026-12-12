@@ -176,22 +176,34 @@ pub trait Router: Send + Sync + 'static {
 /// Built-in [`Router`] that forwards every request directly over a single
 /// [`Session`](crate::Session) without waiting for announcements or discovery.
 ///
-/// The direct wire names no identity, so a request pinned to a carried (non-minted)
-/// [`Identity`] is unroutable here. The session's own peer, by the node this end assigned
+/// The direct wire names no identity or claimant, so a request pinned to a carried
+/// (non-minted) [`Identity`] or to a node is unroutable here. The session's own peer, by the node this end assigned
 /// it or the one its SETUP declared, is excluded so a request never loops back to it.
 #[cfg(feature = "async")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SingleSessionRouter {
-	session: crate::Session,
+	/// Non-owning, so an origin the session serves can hold this router without keeping the
+	/// session open.
+	session: crate::session::DirectView,
 	root: Path,
 }
 
 #[cfg(feature = "async")]
+impl fmt::Debug for SingleSessionRouter {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SingleSessionRouter")
+			.field("root", &self.root)
+			.finish_non_exhaustive()
+	}
+}
+
+#[cfg(feature = "async")]
 impl SingleSessionRouter {
-	/// Route requests directly over `session`.
+	/// Route requests directly over `session`, without keeping it open: it still closes once
+	/// the caller's own handles drop.
 	pub fn new(session: crate::Session) -> Self {
 		Self {
-			session,
+			session: session.direct_view(),
 			root: Path::default(),
 		}
 	}
@@ -213,9 +225,10 @@ impl Router for SingleSessionRouter {
 		if request.exclude_peer.is_some_and(|peer| self.session.is_peer(peer)) {
 			return Box::new(ImmediateWatch::new(Ok(None)));
 		}
-		// The direct wire carries no identity, so only a minted pin, which names the path
-		// rather than a stream, can be answered here: nothing proves a carried one.
-		if request.identity.as_ref().is_some_and(|identity| !identity.is_minted()) {
+		// The direct wire carries no identity or claimant, so only a minted pin, which names
+		// the path rather than a stream, can be answered here: nothing proves a carried one or
+		// which node serves it.
+		if request.pinned_node.is_some() || request.identity.as_ref().is_some_and(|identity| !identity.is_minted()) {
 			return Box::new(ImmediateWatch::new(Ok(None)));
 		}
 		let path = match self.root.join(&request.path) {
@@ -241,7 +254,7 @@ impl Router for SingleSessionRouter {
 
 #[cfg(feature = "async")]
 struct SingleSessionWatch {
-	session: crate::Session,
+	session: crate::session::DirectView,
 	state: SingleSessionState,
 }
 
@@ -333,7 +346,7 @@ impl Router for KixelRouter {
 				following,
 				identity: request.identity,
 				next_id: 1,
-				answered: false,
+				progress: KixelProgress::Unanswered,
 			}),
 			Err(err) => Box::new(ImmediateWatch::new(Err(err))),
 		}
@@ -346,23 +359,36 @@ struct KixelWatch {
 	following: origin::Following,
 	identity: Option<Identity>,
 	next_id: u64,
-	/// Whether anything was reported yet, so a path nothing announces answers once synced.
-	answered: bool,
+	progress: KixelProgress,
+}
+
+enum KixelProgress {
+	/// Nothing reported yet, so a path nothing announces answers once synced.
+	Unanswered,
+	Answered,
+	/// The backing origin failed; that was reported once and nothing changes after it.
+	Ended,
 }
 
 impl RouteWatch for KixelWatch {
 	fn poll_route(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<ResolvedRoute>, Error>> {
+		if matches!(self.progress, KixelProgress::Ended) {
+			return Poll::Pending;
+		}
 		let next = match self.following.poll_available(waiter) {
 			Poll::Ready(next) => next,
 			// Once the backing origin has heard everything, a path it does not serve is
 			// unroutable now rather than a wait.
-			Poll::Pending if !self.answered => {
+			Poll::Pending if matches!(self.progress, KixelProgress::Unanswered) => {
 				ready!(self.following.poll_absent(waiter));
 				Ok(None)
 			}
 			Poll::Pending => return Poll::Pending,
 		};
-		self.answered = true;
+		self.progress = match next {
+			Ok(_) => KixelProgress::Answered,
+			Err(_) => KixelProgress::Ended,
+		};
 		Poll::Ready(next.map(|source| {
 			source.map(|source| {
 				let id = self.next_id;

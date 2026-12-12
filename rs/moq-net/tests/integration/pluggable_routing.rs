@@ -1023,3 +1023,71 @@ async fn kixel_router_follows_identity_takeover() {
 
 	drop((group, next, resolved, consumer, fronted, first, second, backing));
 }
+
+/// A watch over a backing origin that closes reports the failure once, then stays pending
+/// so the front draining it is not spun forever.
+#[kio::test]
+async fn kixel_watch_reports_backing_close_once() {
+	let backing = spawn_origin(origin::Config::default());
+	let route = backing.route("kixel/demo", origin::RouteOptions::default()).unwrap();
+	let mut watch = KixelRouter::new(backing.consume()).resolve(RouteRequest::new(Path::from_static("kixel/demo")));
+	let first = kio::clock::timeout(TIMEOUT, kio::wait(|w| watch.poll_route(w)))
+		.await
+		.expect("route timeout");
+	assert!(matches!(first, Ok(Some(_))), "{first:?}");
+
+	drop((route, backing));
+	// The retraction may come first; the close follows it.
+	kio::clock::timeout(TIMEOUT, async {
+		while kio::wait(|w| watch.poll_route(w)).await.is_ok() {}
+	})
+	.await
+	.expect("close timeout");
+	assert!(watch.poll_route(&kio::Waiter::noop()).is_pending());
+}
+
+/// A local view never serves a route the router marks remote, while the full view does.
+#[kio::test]
+async fn local_view_skips_remote_router_routes() {
+	struct RemoteRouter(broadcast::Consumer);
+	impl Router for RemoteRouter {
+		fn resolve(&self, _request: RouteRequest) -> Box<dyn RouteWatch> {
+			let route = ResolvedRoute::new(1, self.0.clone(), Identity::random());
+			Box::new(OnceWatch {
+				result: Some(Ok(Some(route))),
+			})
+		}
+	}
+
+	let remote = broadcast::Info::new().produce();
+	let origin = spawn_origin(origin::Config::default().with_router(Arc::new(RemoteRouter(remote.consume()))));
+	let local = kio::clock::timeout(TIMEOUT, origin.consume().local().request("remote/cam", None))
+		.await
+		.expect("local timeout");
+	assert!(local.is_err(), "a local view resolved a remote route");
+	kio::clock::timeout(TIMEOUT, origin.consume().request("remote/cam", None))
+		.await
+		.expect("full timeout")
+		.expect("the full view resolves it");
+}
+
+/// A `SingleSessionRouter` on an origin its own session publishes does not keep that
+/// session open once the caller's handles drop.
+#[kio::test]
+async fn single_session_router_lets_its_session_close() {
+	let router = Arc::new(LateRouter(Default::default()));
+	let relay = spawn_origin(origin::Config::default().with_router(router.clone()));
+	let mut opts = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+	opts.client_publish = Some(relay.consume());
+	opts.client_subscribe = None;
+	opts.client_discovers_all = false;
+	let pair = connect_mock(opts).await;
+	assert!(router.0.set(SingleSessionRouter::new(pair.client.clone())).is_ok());
+
+	let support::harness::MockPair { client, server, .. } = pair;
+	drop(client);
+	kio::clock::timeout(TIMEOUT, server.closed())
+		.await
+		.expect("dropping the caller's handles closes the session");
+	drop((server, relay));
+}

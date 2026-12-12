@@ -5529,6 +5529,8 @@ impl FrontServe {
 		let superseded = expected.is_some_and(|id| current.as_ref().is_some_and(|(_, cur)| cur.identity != *id));
 		let selected = current
 			.as_ref()
+			// A local view serves only what was published here.
+			.filter(|(_, cur)| cur.local || !self.horizon.local)
 			.filter(|(_, cur)| expected.is_none_or(|id| cur.identity == *id))
 			.filter(|(key, _)| !self.front.excluded_routes().contains(key));
 		if self.resolved.is_none()
@@ -6506,12 +6508,19 @@ impl kio::Task for FrontServe {
 					match self.held {
 						true => Event::Held,
 						// Nothing but the watch's first answer was awaited, which nobody waits for
-						// any more: the front ends as one asking a route would.
+						// any more: the front retires as `Action::Retire` does, closing atomically
+						// against a requester joining meanwhile.
 						false
 							if self.tracks.is_empty()
 								&& matches!(&self.backend, FrontBackend::Custom(custom) if !custom.ready) =>
 						{
-							Event::Retired
+							match self.broadcast.close_unheld() {
+								true => Event::Retired,
+								false => {
+									self.held = true;
+									Event::Held
+								}
+							}
 						}
 						false => Event::Unheld,
 					}
