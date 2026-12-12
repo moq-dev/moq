@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `invariants` audit: `quest audit invariants` prints what it checks, what each finding becomes, and how to plan its next run.
+The invariants that matter most, ranked by violation cost (incorrect charges, unauthorized access, data loss), are stated (what must hold, where code relies on it, what breaks if false) and verified. Look for assumptions in comments and names, check-then-write races, retried or replayed writes, concurrent writers, cross-component value agreement, persisted state transitions, and arithmetic on peer input. Verify each by noting what prevents violations, property-testing pure functions, running and updating existing model checkers (recording the checked commit), or exercising controlled event sequences; show each new model or property fails on a scratch broken variant before trusting it, and replay every counterexample against real code. Query deployed data only via an authorized read-only method in this Plan, reporting sanitized queries and counts. Preserve minimal failing inputs as regression tests or fix quests, and record coverage, gaps, and tooling follow-ups with their cost. Run per [Recurring audits](/quest/README.md).
 
 ## Plan
 
@@ -25,9 +25,9 @@ ran and what they cover.
   `ReceiveCredit.cfg`. Check the code-level replacements in the
   [formal invariants epic](/quest/m3/formal-invariants/README.md) first.
 
-## Audit
+## Role
 
-- invariants
+- advice
 
 ## Scheduled
 
