@@ -6,7 +6,7 @@
 //! startup, and optionally the roots that authenticate mTLS clients.
 //!
 //! With the `watch` feature, certificates, keys, and custom root CAs loaded from disk are
-//! hot reloaded for new handshakes, and [`Watcher`] watches other files the same way;
+//! hot reloaded for new handshakes, and `Watcher` watches other files the same way;
 //! without it they are read once. [`Certificates`] reads the current served set back out.
 //!
 //! Needs no QUIC stack or async runtime, so an HTTPS-only client can build the same
@@ -576,6 +576,8 @@ pub struct Connect {
 	///
 	/// When unset, the connect URL's host is used (default behavior). Useful when dialing a
 	/// raw IP address but needing to present/verify a DNS name the server certificate covers.
+	/// [`build`](Self::build) only validates it: a standalone caller must pass it to its own
+	/// connector as the server name, as MoQ's transports do.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "connect-tls-host-name",
@@ -2312,13 +2314,14 @@ impl Reload {
 
 /// An explicit TLS session secret log shared by an endpoint's handshakes.
 ///
-/// New files are private on Unix. Existing files accessible to group or other users
-/// are refused; their permissions are never changed. Open failures stop initialization.
+/// On Unix, new files are private and existing files accessible to group or other users
+/// are refused; their permissions are never changed. Elsewhere, ACLs are not checked, so
+/// callers must secure the file themselves. Open failures stop initialization.
 #[derive(Debug)]
 pub struct KeyLog(std::sync::Mutex<std::fs::File>);
 
 impl KeyLog {
-	/// Open a private regular file for appending NSS-format session secrets.
+	/// Open a regular file (private on Unix) for appending NSS-format session secrets.
 	pub fn open(path: &std::path::Path) -> Result<Self> {
 		// Refuse an existing FIFO or device before an append open could block.
 		if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
