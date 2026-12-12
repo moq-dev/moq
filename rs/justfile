@@ -518,7 +518,9 @@ quic-sim:
     echo "MOQ_QUIC_SEED=$MOQ_QUIC_SEED MOQ_QUIC_CASES=$MOQ_QUIC_CASES"
     # Release keeps the sweep inside nextest's hang budget; the checks stay on so it still catches what a debug run would.
     export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::(sim|path_schedules)::/)'
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::sim::/)'
+    # The multipath schedules, a quarter as many, as each is a whole connection over several paths: 4,096 take one test about 27 s, near nextest's slow mark.
+    MOQ_QUIC_CASES=$((MOQ_QUIC_CASES / 4)) bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::path_schedules::/)'
     # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
     # SCReAMv2's queue, throughput and reaction on sim replicas of the cellular presets, beside BBR3.
