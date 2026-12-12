@@ -23,14 +23,8 @@ Apply it to what remains, largest first:
 - `model/origin/tests.rs` (294 tests) and `model/group/test.rs`.
 - The `lite/` and `ietf/` publisher and subscriber tests against the lite accounting models and the session, ingest, and codec fuzz targets.
 
-For the integration sweeps, use the same matrix with the seeds as candidates, over mutants of the `kixel-net` route code and of the `moq-net` code each sweep drives above the router (fetch, late join, `lite/subscriber` routing), since two seeds can kill the same route mutants while exercising different behavior above it: `route_audit::failures::failures_at_one_instant` (8 seeds), `route_failover::live_mesh_link_failure_keeps_presence_p*` (5 publishers), and `catalog_churn` (32 seeds per version). Keep the seeds and publishers that kill distinct mutants, and move the rest to Nightly's `test route-sweep`, following `mesh_withdraw::random_meshes_retract_once`.
+Decided 2026-12-11 (maintainer, /quest-run): Give each seeded integration sweep (`route_audit::failures::failures_at_one_instant`, `route_failover::live_mesh_link_failure_keeps_presence_p*`, and `catalog_churn`) the `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` settings used by `mesh_withdraw::random_meshes_retract_once`. Lower the default case count on PRs and add the sweeps to `test/route-sweep.sh` so Nightly runs fresh seeds. Preserve any bug found by a seed as a named regression test using the minimized operations. Rejected ranking seeds by mutation because mutant kills miss ordering and interleaving bugs.
 
 Report before/after test compile time, test CPU, test count, test lines, and production line coverage in `## Validation`, as the [epic](/quest/0.22.0/prune-tests/README.md) requires, using `cargo llvm-cov nextest` with the timed runs' features (`fuzz` enables `async` in `moq-net`). If route unit tests change, report these measurements for `kixel-net` too. A campaign over a 1,000-mutant module took about four hours on a shared 20-core host: run campaigns in parallel and resumably.
 
 Public API: none. Wire: none.
-
-## Waiting
-
-- Maintainer: how should the seeded integration sweeps (`catalog_churn`'s 32 seeds per version, `failures_at_one_instant`'s 8, the five `live_mesh_link_failure_keeps_presence_p*` publishers) shrink? A seed of a random op stream has no identity worth selecting, and mutant kills cannot express ordering or interleaving, so ranking seeds by a kill matrix is a weak proxy that costs hours of campaign per module. [moq-dev/moq#11319](https://github.com/moq-dev/moq/pull/11319)'s review tiebreaker recommended the first option, done before the remaining unit-test modules because the integration suite holds most of the crate's test CPU.
-  - Seed knob and Nightly (Recommended) - give each sweep `mesh_withdraw`'s `MOQ_ROUTE_SEED`/`MOQ_ROUTE_CASES` settings, lower the gate default to a CPU budget, add the tests to `test/route-sweep.sh` so Nightly runs fresh seeds, and pin any seed that ever found a bug as a named test from its shrunk ops
-  - Kill matrix over the seeds - keep the seeds that kill distinct `kixel-net` and `moq-net` mutants and move the rest to Nightly, as the Plan says now
