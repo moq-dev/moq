@@ -64,7 +64,7 @@ pub(crate) fn encodable(wall: Wall) -> bool {
 /// Enter a frozen clock with a wall time of its own as this thread's ambient clock until the guard
 /// drops, for a synchronous test or fuzz target. A [`Clock`] made under it keeps reading it
 /// afterward, so nothing it stamps depends on the host's clock.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) fn mock() -> kio::clock::Entered {
 	kio::clock::Deadlines::with_wall(Instant::ZERO, kio::clock::Manual::WALL_START).enter()
 }
