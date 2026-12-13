@@ -20,4 +20,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [kuic opens, validates, and abandons extra paths](https://github.com/moq-dev/moq/pull/11240) - where it was found
-- [Failover and path API](/quest/m3/quic-multipath/failover-and-api.md) - a data path can sit in this state
+- [kuic moves traffic off a silent path](https://github.com/moq-dev/moq/pull/11395) - data rides another live path while a rebinding validates, which the stall can still hold on one path

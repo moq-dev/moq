@@ -25,4 +25,4 @@ Public API: additive (lifts the client `max_paths` + `receive_timestamps` config
 
 ## Related
 
-- [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - the multipath protocol's last piece, after the `Conn<Many>` route and initial guard (linked under `Related` only because `0.24` sorts ahead of legacy `m3` in `comparePaths`; `0.24` requires `0.23` -> `0.22.0` -> `resplit-milestones`, which promotes this to `Required` when it moves `failover-and-api.md`, a breaking piece, into `0.23`)
+- [kuic opens multipath to its users](/quest/m3/quic-multipath/path-api.md) - the multipath protocol's public API, after the `Conn<Many>` route, the path lifecycle, and [failover](https://github.com/moq-dev/moq/pull/11395) (linked under `Related` only because `0.24` sorts ahead of legacy `m3` in `comparePaths`; `0.24` requires `0.23` -> `0.22.0` -> `resplit-milestones`, which promotes this to `Required` when it moves `path-api.md`, a breaking piece, into `0.23`)

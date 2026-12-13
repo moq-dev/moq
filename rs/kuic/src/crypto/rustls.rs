@@ -1,6 +1,6 @@
 use std::{
 	io, str,
-	sync::{Arc, OnceLock},
+	sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use bytes::BytesMut;
@@ -289,8 +289,8 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 pub(crate) struct QuicClientConfig {
 	pub(crate) inner: Arc<rustls::ClientConfig>,
 	initial: Option<Suite>,
-	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
-	/// so building a config derives no keys
+	/// The provider's answer to `multipath`, the first time it is asked, so building a config
+	/// derives no keys; each suite is probed once for every config ([`probed_suite`])
 	multipath: OnceLock<bool>,
 }
 
@@ -352,8 +352,8 @@ impl crypto::ClientConfig for QuicClientConfig {
 pub(crate) struct QuicServerConfig {
 	pub(crate) inner: Arc<rustls::ServerConfig>,
 	initial: Option<Suite>,
-	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
-	/// so building a config derives no keys
+	/// The provider's answer to `multipath`, the first time it is asked, so building a config
+	/// derives no keys; each suite is probed once for every config ([`probed_suite`])
 	multipath: OnceLock<bool>,
 }
 
@@ -477,7 +477,31 @@ fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
 		.iter()
 		.filter_map(|suite| suite.tls13()?.quic_suite())
 		.peekable();
-	suites.peek().is_some() && suites.all(|suite| seals_per_path(&suite))
+	suites.peek().is_some() && suites.all(|suite| probed_suite(&suite))
+}
+
+/// Each TLS 1.3 suite's answer to [`seals_per_path`], by the suite's address
+///
+/// A suite is a `'static` value, never freed, so its address names it alone for the life of the
+/// process, and every config of every provider offering it shares the one probe. Each entry is a
+/// suite some provider offers, so the list grows only as suites are built.
+static SUITES: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+
+/// [`seals_per_path`] for `suite`, probed the first time any config asks
+fn probed_suite(suite: &Suite) -> bool {
+	let address = std::ptr::from_ref(suite.suite).addr();
+	let held = |suites: &[(usize, bool)]| suites.iter().find(|(at, _)| *at == address).map(|(_, answer)| *answer);
+	if let Some(answer) = held(&SUITES.lock().unwrap_or_else(PoisonError::into_inner)) {
+		return answer;
+	}
+	// Probed with the lock released, as it runs the provider's code: two configs probing one suite
+	// at once each derive the same answer, and the first one kept stands
+	let answer = seals_per_path(suite);
+	let mut suites = SUITES.lock().unwrap_or_else(PoisonError::into_inner);
+	held(&suites).unwrap_or_else(|| {
+		suites.push((address, answer));
+		answer
+	})
 }
 
 /// Whether a key of `suite` seals on path 1, opens that on path 1, and refuses path 0's seal there:
@@ -1127,8 +1151,9 @@ mod tests {
 		))));
 	}
 
-	/// The configs ask the provider once, when first asked: building them and starting sessions
-	/// on them derive no keys, so a handshake never pays for the probe.
+	/// The configs ask the provider once between them, when first asked: building them and
+	/// starting sessions on them derive no keys, so a handshake never pays for the probe, and a
+	/// server config on the client's provider reuses the client's.
 	#[test]
 	fn configs_probe_once_off_the_handshake() {
 		let identity = identity();
@@ -1163,12 +1188,36 @@ mod tests {
 			assert_eq!(crypto::ClientConfig::multipath(&*client), expected);
 			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
 			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
-			assert_eq!(built.load(Ordering::Relaxed), 2 * once, "{paths:?}");
+			assert_eq!(built.load(Ordering::Relaxed), once, "{paths:?}");
 			probed.push(once);
 		}
 		// Passing probes every suite; the first refusal ends it after one.
 		let (provider, _) = provider(|_| Paths::All);
 		assert_eq!(probed[0], suites(&provider).len() * probed[1]);
+	}
+
+	/// A provider cloned from another offers the same suites, which its configs answer from the
+	/// first's probe, while a provider with suites of its own probes them
+	#[test]
+	fn providers_sharing_suites_probe_once() {
+		let config = |provider: Arc<CryptoProvider>| {
+			let client = rustls::ClientConfig::builder_with_provider(provider)
+				.with_protocol_versions(&[&rustls::version::TLS13])
+				.unwrap()
+				.with_root_certificates(rustls::RootCertStore::empty())
+				.with_no_client_auth();
+			QuicClientConfig::new(Arc::new(client))
+		};
+		let (first, built) = provider(|_| Paths::All);
+		assert!(crypto::ClientConfig::multipath(&config(first.clone())));
+		let once = built.load(Ordering::Relaxed);
+		assert!(once > 0);
+		let cloned = Arc::new(CryptoProvider::clone(&first));
+		assert!(crypto::ClientConfig::multipath(&config(cloned)));
+		assert_eq!(built.load(Ordering::Relaxed), once, "the clone probed its suites again");
+		let (other, other_built) = provider(|_| Paths::All);
+		assert!(crypto::ClientConfig::multipath(&config(other)));
+		assert_eq!(other_built.load(Ordering::Relaxed), once, "new suites went unprobed");
 	}
 
 	/// Path 0 seals the bytes kuic sealed before paths on every suite of rind-rustls's provider,

@@ -32,4 +32,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [kuic opens, validates, and abandons extra paths](https://github.com/moq-dev/moq/pull/11240) - introduces `open_path`, `insert_path`, and `sends_on`
-- [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - later multipath failover and public API work
+- [kuic opens multipath to its users](/quest/m3/quic-multipath/path-api.md) - the public path API that publishes `open_path`

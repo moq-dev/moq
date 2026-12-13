@@ -17,7 +17,7 @@ Recommended: `kuic_sock::udp`'s Windows send path already writes an
 `IN_PKTINFO` with a zero interface index. Check whether Windows routes a
 send by that index; if it does not, bind a socket per path with
 `IP_UNICAST_IF`, which the
-[protocol quest](/quest/m3/quic-multipath/failover-and-api.md)'s opaque local handle
+[path API quest](/quest/m3/quic-multipath/path-api.md)'s opaque local handle
 allows.
 
 Test on a Windows host with two interfaces: the second path validates, and
