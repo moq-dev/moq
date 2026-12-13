@@ -734,7 +734,7 @@ pub struct Resolved {
 ///
 /// Derives [`usage_rs::Args`] for `--connect` and `--connect-token`; the dial
 /// template those flags combine with is [`Config`], and [`Peer`] holds both.
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -771,6 +771,19 @@ pub struct Target {
 	#[serde(default, skip_serializing)]
 	#[usage(skip)]
 	pub(crate) connect: Option<Url>,
+}
+
+/// Prints each URL as its [`Endpoint`]: binaries trace their whole parsed config, and
+/// a dial URL carries credentials in its userinfo, path, and query.
+impl std::fmt::Debug for Target {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let endpoint = |url: &Option<Url>| url.as_ref().map(|url| format!("{}", Endpoint(url)));
+		f.debug_struct("Target")
+			.field("url", &endpoint(&self.url))
+			.field("tokens", &self.tokens)
+			.field("connect", &endpoint(&self.connect))
+			.finish()
+	}
 }
 
 impl Target {

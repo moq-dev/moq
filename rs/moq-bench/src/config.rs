@@ -157,7 +157,21 @@ pub struct Config {
 	/// Provenance from the last [`Self::parse_and_merge`].
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Option<usage_rs::config::Resolved>,
+	origins: Option<Origins>,
+}
+
+/// The merge's resolved values and provenance.
+///
+/// `Resolved` holds every setting's value verbatim, `?jwt=` URLs and connection tokens
+/// included, and its derived `Debug` prints them all, which would put them in
+/// `Config::load`'s trace. Only provenance is read.
+#[derive(Clone)]
+struct Origins(usage_rs::config::Resolved);
+
+impl std::fmt::Debug for Origins {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Origins(..)")
+	}
 }
 
 /// A tool that runs instead of the load generator.
@@ -331,7 +345,7 @@ impl Config {
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
 		deprecated.extend(config.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		config.origins = Some(resolved);
+		config.origins = Some(Origins(resolved));
 		// `Stats::report` feeds this into `kio::clock::interval`, which panics on a
 		// zero period. Reject it up front with a clear message.
 		anyhow::ensure!(!config.report().is_zero(), "--report must be greater than 0s");
@@ -399,7 +413,7 @@ impl Config {
 	pub fn source(&self, key: &str) -> Option<&str> {
 		self.origins
 			.as_ref()
-			.and_then(|resolved| resolved.origin_key(key))
+			.and_then(|origins| origins.0.origin_key(key))
 			.map(usage_rs::config::Origin::describe)
 	}
 
@@ -462,6 +476,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// `Config::load` traces the merged config: neither the dial URL's credentials nor a
+	/// connection token may print, while provenance still answers.
+	#[test]
+	fn debug_redacts_credentials() {
+		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_CONNECT_TOKEN"]).isolate() {
+			return;
+		}
+		let config = Config::parse_and_merge([
+			"moq-bench",
+			"--connect=https://user:SECRET1@relay.example/SECRET2?jwt=SECRET3",
+			"--connect-token=SECRET4",
+		])
+		.unwrap();
+		assert_eq!(config.client.target.tokens.len(), 1);
+		let debug = format!("{config:?}");
+		assert!(!debug.contains("SECRET"), "Debug must not leak a credential: {debug}");
+		assert!(debug.contains("relay.example"), "Debug keeps the address: {debug}");
+		assert_eq!(config.source("connect.url"), Some("--connect"));
+		assert_eq!(config.source("connect.tokens"), Some("--connect-token"));
+	}
 
 	#[test]
 	fn readiness_refuses_unreachable_or_idle_generated_media() {
