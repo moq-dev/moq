@@ -363,12 +363,19 @@ impl<A: Item> Claim<A> {
 	/// it does not `forward`. `None` where it is told to no one: one that crossed a marked
 	/// link goes over no other, and one that would reach the longest path goes nowhere.
 	pub fn exported(&self, me: Id, forwards: bool, upstream: bool) -> Option<Self> {
-		if upstream && self.marked {
+		if (upstream && self.marked) || !self.fits(me, forwards) {
 			return None;
 		}
 		let mut claim = self.clone();
 		stamp(&mut claim.chain, me, forwards);
-		(claim.chain.len() < MAX_HOPS).then_some(claim)
+		Some(claim)
+	}
+
+	/// Whether this claim's chain, stamped as it leaves relay `me`, stays short of the
+	/// longest path.
+	fn fits(&self, me: Id, forwards: bool) -> bool {
+		let stamped = forwards && self.chain.last() != Some(&me);
+		self.chain.len() + usize::from(stamped) < MAX_HOPS
 	}
 
 	/// This claim, given by a neighbour on `port`, as relay `me` takes it: priced over the
@@ -2940,6 +2947,27 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.resolve(identity, &tier, |_, _| true).map(|(origin, ..)| origin)
 	}
 
+	/// As [`Self::pick`], for a request `asker` sent: the closest claim of the tier among
+	/// those `asker` may be told (`Self::tellable`), so a request follows the claim its
+	/// sender was shown rather than a closer one it may never follow.
+	pub(crate) fn pick_for(&self, (path, identity): &Broadcast<I>, asker: Option<N>) -> Option<NodeName> {
+		let tier = self.tier(path, identity, ancestors(path).rev());
+		let admit = |origin: NodeName, from: &Path| {
+			asker.is_none_or(|asker| self.tellable(asker, origin, &(from.clone(), identity.clone())))
+		};
+		self.resolve(identity, &tier, admit).map(|(origin, ..)| origin)
+	}
+
+	/// Whether `peer` may be told `origin`'s claim of `broadcast`: one it admits a request
+	/// for (`Self::admits`), whose chain, stamped as it leaves this node, stays short of the
+	/// longest path, as [`Claim::exported`] requires.
+	fn tellable(&self, peer: N, origin: NodeName, broadcast: &Broadcast<I>) -> bool {
+		let fits = (self.known.get(&origin))
+			.and_then(|known| known.items.get(broadcast))
+			.is_none_or(|claim| claim.fits(self.me.relay, self.forwards));
+		fits && self.admits(peer, origin, broadcast)
+	}
+
 	/// The filings a request for `identity` at `path` resolves against, among `filings`,
 	/// which cover it, kept in their order: of the claims the reader shows there, each
 	/// lowered to `path`, those of the best [`precedence`]. Lowered, a claim's Above counts
@@ -3467,7 +3495,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// What `peer`, told at `path`, is shown of the claims of `identity` in `tier`, if this
 	/// node's reader shows one and it did not come from `peer`. It is the closest claim
-	/// while one is reachable; else the claim of the tier's precedence, unavailable; else,
+	/// `peer` may be told (`Self::tellable`) while one is reachable; else the claim of the tier's precedence, unavailable; else,
 	/// while the reader waits to show it offline, the claim it showed, unavailable. Never a
 	/// withdrawal while the reader still shows the claim. A claim that reached this node
 	/// over a marked link is never told over another, as a route is never sent, and a
@@ -3482,12 +3510,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let same = |source: Source<N>| source.peer == peer || (tag.is_some() && source.tag == tag);
 		let source = |origin: NodeName, from: &Path| given(origin, from).is_some_and(same);
 		let port = &self.peers[&peer].port;
-		// What a local view is not shown: a claim that entered the origin elsewhere. It
-		// resolves among the rest, so a better-ranked copy from elsewhere hides nothing.
+		// What a local view is not shown: a claim that entered the origin elsewhere.
 		let hidden = |source: Option<Source<N>>| port.view_local && !source.is_some_and(|source| source.local);
-		let shown = |origin: NodeName, from: &Path| !hidden(given(origin, from));
+		// It resolves among the claims `peer` may be told, so a better-ranked copy from
+		// elsewhere, or one that crossed a marked link toward an upstream, hides nothing.
+		let shown = |origin: NodeName, from: &Path| self.tellable(peer, origin, &(from.clone(), identity.clone()));
 		// Each claim carries whether it crossed a marked link on its way here, which
-		// `exported` reads.
+		// `exported` still reads for the debounced claim below.
 		let (from, claim) = match self.resolve(identity, tier, shown) {
 			Some((origin, from, _)) if source(origin, from) => return None,
 			Some((origin, from, claim)) if self.is_self(origin) => (from, claim.clone()),
