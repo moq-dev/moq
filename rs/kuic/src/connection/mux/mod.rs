@@ -482,6 +482,7 @@ impl Connection {
 		Streams {
 			closed: self.is_closed(),
 			state: &mut self.streams,
+			pending: &mut self.pending,
 		}
 	}
 
