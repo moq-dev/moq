@@ -90,13 +90,21 @@ fn a_transport_eviction_is_asked_again_not_passed() {
 		for key in 1..victim {
 			assert_eq!(next(&mut ordered), format!("group {key}"), "victim {victim}");
 		}
-		assert_eq!(next(&mut ordered), "pending", "victim {victim}: waits on the evicted group");
+		assert_eq!(
+			next(&mut ordered),
+			"pending",
+			"victim {victim}: waits on the evicted group"
+		);
 		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("victim {victim}: the evicted group is asked again");
 		};
 		assert_eq!(fill.start().group, victim);
 		fill.drop_groups(victim..victim + 1);
-		assert_eq!(next(&mut ordered), format!("gap {:?}", victim..victim + 1), "victim {victim}");
+		assert_eq!(
+			next(&mut ordered),
+			format!("gap {:?}", victim..victim + 1),
+			"victim {victim}"
+		);
 		for key in victim + 1..4 {
 			assert_eq!(next(&mut ordered), format!("group {key}"), "victim {victim}");
 		}

@@ -4754,7 +4754,8 @@ impl TrackState {
 		let Ok(mut state) = Self::modify(producer) else {
 			return false;
 		};
-		let Some(slot) = (state.cache_state().lookup.get(&key)).filter(|slot| slot.copies().any(|held| held.is_copy(copy)))
+		let Some(slot) =
+			(state.cache_state().lookup.get(&key)).filter(|slot| slot.copies().any(|held| held.is_copy(copy)))
 		else {
 			return false;
 		};
