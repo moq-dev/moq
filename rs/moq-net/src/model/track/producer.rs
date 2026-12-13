@@ -2330,6 +2330,48 @@ impl EdgesBench {
 	}
 }
 
+/// A track holding `empty` empty groups between a stamped group and a stamped edge whose own
+/// span outruns [`Self::BUDGET`], for benches: every group below the edge is stale by its first
+/// frame, so a live join placed at the oldest judges each in turn.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct JoinBench {
+	producer: Producer,
+	_edge: group::Producer,
+	edge: u64,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl JoinBench {
+	/// The join's budget, which the edge's span outruns.
+	const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+	pub(crate) fn new(empty: u64) -> Self {
+		let producer = Producer::new(Arc::new(broadcast::Info::default()), "join", Info::timed());
+		let frame = |millis| frame::Frame::new(Timestamp::from_millis(millis).expect("fits"), bytes::Bytes::new());
+		let mut first = producer.append_next().expect("open");
+		first.write_frame(frame(0)).expect("open");
+		first.finish().expect("open");
+		for _ in 0..empty {
+			producer.append_next().expect("open").finish().expect("open");
+		}
+		let mut edge = producer.append_next().expect("open");
+		edge.write_frame(frame(1000)).expect("open");
+		edge.write_frame(frame(3000)).expect("open");
+		Self {
+			producer,
+			edge: edge.start,
+			_edge: edge,
+		}
+	}
+
+	/// Where a live join placed at the oldest group starts: the edge, past every group stale.
+	pub(crate) fn join(&self) -> u64 {
+		let start = self.producer.state.read().join_start(0, Self::BUDGET);
+		assert_eq!(start, self.edge, "every group below the edge is stale");
+		start
+	}
+}
+
 /// A weak reference to a track that doesn't prevent auto-close.
 #[derive(Clone)]
 pub(in super::super) struct TrackWeak {
