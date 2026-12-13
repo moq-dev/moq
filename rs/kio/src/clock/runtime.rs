@@ -114,7 +114,7 @@ mod platform {
 #[cfg(feature = "runtime")]
 pub(crate) fn runtime_wall() -> Wall {
 	// Before the anchor: a resumed runtime counting from its own origin follows the host's too.
-	guard::wall_read();
+	guard::wall_read(WALL_READ);
 	// A paused runtime counting from its own origin shares no scale with the host's instants.
 	if let Some((instant, wall)) = paused::anchor() {
 		return wall.saturating_add(now().saturating_duration_since(instant));
@@ -136,12 +136,22 @@ pub(crate) fn runtime_wall() -> Wall {
 ///
 /// Denied even on a paused runtime: a host capture reads the host's wall wherever it is read.
 pub(crate) fn host_wall() -> Wall {
-	guard::host_wall_read();
+	guard::host_wall_read(WALL_READ);
 	wall()
 }
 
+const WALL_READ: &str = "the wall time was read from the host clock";
+/// An origin pins the host's wall time to an instant, so reading it maps instants onto the
+/// host's wall time as a wall read does.
+const ORIGIN_READ: &str = "the clock's origin was read from the host clock";
+
+/// The ambient clock's origin: the paused runtime's own, or the one every unpaused clock shares.
+///
+/// Guarded as a wall read: a paused runtime's origin starts from the host's wall time but its
+/// instants move only when told.
 #[cfg(feature = "runtime")]
 pub(crate) fn anchor() -> (Instant, Wall) {
+	guard::wall_read(ORIGIN_READ);
 	if let Some(anchor) = paused::anchor() {
 		return anchor;
 	}
@@ -244,8 +254,8 @@ impl Timer {
 /// does: real sockets, devices, or processes.
 ///
 /// With `KIO_DENY_HOST_TIMERS=1` in the environment, a timer that waits on the host clock, and
-/// with `KIO_DENY_HOST_WALL=1`, a read of the ambient wall time that resolves to the host's,
-/// exits the process with a failure unless it called this. It lasts for the process, which is one test under nextest.
+/// with `KIO_DENY_HOST_WALL=1`, a read of the ambient wall time or origin that resolves to the
+/// host's, exits the process with a failure unless it called this. It lasts for the process, which is one test under nextest.
 pub fn host_time() {
 	guard::ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -330,23 +340,23 @@ mod guard {
 
 	/// The ambient wall time was read, which is the host's unless the runtime is paused.
 	#[cfg(feature = "runtime")]
-	pub(super) fn wall_read() {
+	pub(super) fn wall_read(what: &str) {
 		if wall_denied() && running() {
-			wall_exit();
+			wall_exit(what);
 		}
 	}
 
 	/// The host's wall time was read.
-	pub(super) fn host_wall_read() {
+	pub(super) fn host_wall_read(what: &str) {
 		if wall_denied() {
-			wall_exit();
+			wall_exit(what);
 		}
 	}
 
-	fn wall_exit() -> ! {
+	fn wall_exit(what: &str) -> ! {
 		exit(
 			WALL,
-			"the wall time was read from the host clock",
+			what,
 			"(a `Deadlines` queue needs one installed, and a `Clock` captured outside it reads the \
 			 host's, so capture it inside), or take the wall time from the caller",
 		)
@@ -386,6 +396,7 @@ pub(crate) fn now() -> Instant {
 
 #[cfg(not(feature = "runtime"))]
 pub(crate) fn anchor() -> (Instant, Wall) {
+	guard::host_wall_read(ORIGIN_READ);
 	(Instant::from_origin(LEAD), std_origin().1)
 }
 
@@ -573,6 +584,8 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "reads the wall clock, which Miri's isolation refuses")]
 	fn a_later_paused_runtime_does_not_skew_the_anchor() {
+		// The unpaused callers' anchor is the host's.
+		crate::clock::host_time();
 		let _ = crate::clock::now();
 		// Built after the origin, so it counts from the shared origin.
 		let runtime = tokio::runtime::Builder::new_current_thread()
@@ -861,6 +874,33 @@ mod tests {
 		});
 	}
 
+	/// An origin maps instants onto the host's wall time, as a wall read does.
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_host_origin_read_exits() {
+		guard(WALL, || {
+			let _ = crate::clock::origin();
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn an_origin_read_on_a_running_runtime_exits() {
+		guard(WALL, || {
+			let _ = real().block_on(async { crate::clock::origin() });
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn an_origin_read_in_a_bare_queue_exits() {
+		guard(WALL, || {
+			let deadlines = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
+			let _entered = deadlines.enter();
+			let _ = crate::clock::origin();
+		});
+	}
+
 	/// A queue with no installed clock reads the host's wall time.
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
@@ -884,6 +924,7 @@ mod tests {
 				.block_on(async {
 					let _ = crate::clock::wall();
 					let _ = crate::clock::Clock::current().wall();
+					let _ = crate::clock::origin();
 				});
 		});
 	}
@@ -902,6 +943,7 @@ mod tests {
 			let _entered = deadlines.enter();
 			let _ = crate::clock::wall();
 			let _ = crate::clock::Clock::current().wall();
+			let _ = crate::clock::origin();
 		});
 	}
 
@@ -912,6 +954,7 @@ mod tests {
 			crate::clock::sim::run(async {
 				let _ = crate::clock::wall();
 				let _ = crate::clock::Clock::current().wall();
+				let _ = crate::clock::origin();
 			});
 		});
 	}
@@ -922,6 +965,7 @@ mod tests {
 		guard(None, || {
 			crate::clock::host_time();
 			let _ = crate::clock::wall();
+			let _ = crate::clock::origin();
 			let deadlines = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
 			let _entered = deadlines.enter();
 			let _ = crate::clock::wall();
