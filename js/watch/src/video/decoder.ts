@@ -1086,7 +1086,8 @@ class Rendition {
 	// Feed `frame` to the codec, noting the newest timestamp it holds.
 	#submit(decoder: VideoDecoder, frame: Container.ReceivedFrame): void {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
-		const timestamp = frame.timestamp.asMicros();
+		// Key timing entries by the integer timestamp WebCodecs returns.
+		const timestamp = Math.trunc(frame.timestamp.asMicros());
 		const pending = this.#decodeTiming;
 		if (pending) {
 			pending.set(timestamp, { arrived: frame.arrival, submitted: now() });

@@ -250,12 +250,14 @@ async function guardedPlayback(
 		fields = {},
 		initial,
 		feeds,
+		measureTiming,
 		priority,
 		prefill,
 	}: {
 		fields?: Partial<Catalog.VideoConfig>;
 		initial?: Delay;
 		feeds?: Feeds;
+		measureTiming?: boolean;
 		priority?: Signal<number>;
 		prefill?: (track: Moq.Track.Producer) => void;
 	} = {},
@@ -353,7 +355,8 @@ async function guardedPlayback(
 			type: EncodedVideoChunkType;
 			data: Uint8Array;
 			constructor(init: EncodedVideoChunkInit) {
-				this.timestamp = init.timestamp;
+				// WebCodecs stores timestamps as integer microseconds.
+				this.timestamp = Math.trunc(init.timestamp);
 				this.type = init.type;
 				this.data = new Uint8Array(init.data as Uint8Array);
 			}
@@ -402,7 +405,7 @@ async function guardedPlayback(
 		: undefined;
 	if (track) prefill?.(track);
 	const lastFrame = reads.findLast((read) => read.kind === "frame");
-	const decoder = new Decoder({ source, sync, enabled, priority });
+	const decoder = new Decoder({ source, sync, enabled, measureTiming, priority });
 	// Another track on the same clock, whose arrivals the tests drive by hand.
 	const audio = sync.track({ target: new Signal<Duration | undefined>(undefined) });
 	if (track) await waitFor(track.demand().wanted, Boolean);
@@ -506,6 +509,23 @@ async function guardedPlayback(
 		},
 	};
 }
+
+it("keeps frame timing when WebCodecs truncates fractional microseconds", async () => {
+	const feeds = new Feeds();
+	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, measureTiming: true });
+	try {
+		for (const [input, output] of [
+			[1_000_000 / 90_000, 11],
+			[1_000, 1_000],
+		] as const) {
+			feeds.push(0, sample(0n, input));
+			await waitFor(playback.decoder.out.frame, (frame) => frame?.timestamp === output);
+			expect(playback.decoder.out.frameTiming.peek()?.timestamp).toBe(output);
+		}
+	} finally {
+		playback.close();
+	}
+});
 
 for (const kind of ["legacy", "cmaf"] as const) {
 	for (const teardown of ["replacement", "disable", "failure", "close"] as const) {
