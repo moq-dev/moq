@@ -86,7 +86,12 @@ impl Slot {
 	/// Send `transmit`, or register to be woken once the socket may have room
 	///
 	/// A released socket loses the datagram, which UDP always allows.
-	pub(crate) fn poll_send(&self, transmit: &Transmit<'_>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+	pub(crate) fn poll_send(
+		&self,
+		transmit: &Transmit<'_>,
+		payload: Payload,
+		cx: &mut Context<'_>,
+	) -> Poll<io::Result<()>> {
 		let socket = self.socket.read().unwrap();
 		let Some(socket) = socket.as_deref() else {
 			return Poll::Ready(Ok(()));
@@ -97,7 +102,7 @@ impl Slot {
 				Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
 				Err(err) => {
 					let mut last = self.last_send_error.lock().unwrap();
-					return Poll::Ready(send_failed(&mut last, err, transmit));
+					return Poll::Ready(send_failed(&mut last, err, transmit, payload));
 				}
 			}
 			// Every connection sends from its own task, but a socket keeps one waker per
@@ -188,21 +193,47 @@ impl std::task::Wake for Blocked {
 	}
 }
 
+/// What a send carries, which decides whether the route refusing it as too large is expected
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Payload {
+	/// Packets no larger than the path's confirmed MTU
+	Data,
+	/// A PLPMTUD probe above the confirmed MTU, which a route that cannot carry it refuses
+	MtuProbe,
+}
+
+impl Payload {
+	/// Classify a transmit kuic built for a path whose confirmed MTU is `mtu`
+	///
+	/// kuic packs every datagram of a train at or under the confirmed MTU and sends a probe
+	/// alone, padded past it.
+	pub(crate) fn of(transmit: &kuic::Transmit, mtu: u16) -> Self {
+		match transmit.segment_size.unwrap_or(transmit.size) > usize::from(mtu) {
+			true => Self::MtuProbe,
+			false => Self::Data,
+		}
+	}
+}
+
 /// Limits I/O error logging to one message per minute.
 const IO_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What a failed send, other than `WouldBlock`, means for [`Slot::poll_send`]
 ///
 /// No route to the destination comes back, since retransmitting cannot help and the connection
-/// decides whether to give up on the peer. Anything else is logged at most once per
-/// [`IO_ERROR_LOG_INTERVAL`] and treated as loss, which UDP always allows.
-fn send_failed(last_send_error: &mut Option<Instant>, error: io::Error, transmit: &Transmit<'_>) -> io::Result<()> {
+/// decides whether to give up on the peer. An MTU probe too large for the route is the loss
+/// PLPMTUD expects. Anything else, a data packet too large for the route included, is logged at
+/// most once per [`IO_ERROR_LOG_INTERVAL`] and treated as loss, which UDP always allows.
+fn send_failed(
+	last_send_error: &mut Option<Instant>,
+	error: io::Error,
+	transmit: &Transmit<'_>,
+	payload: Payload,
+) -> io::Result<()> {
 	if kuic_sock::udp::is_unreachable_err(&error) {
 		return Err(error);
 	}
-	#[cfg(unix)]
-	// Unix `EMSGSIZE` is expected for MTU probes.
-	if kuic_sock::udp::is_msg_size_err(&error) {
+	if payload == Payload::MtuProbe && kuic_sock::udp::is_msg_size_err(&error) {
 		return Ok(());
 	}
 
@@ -228,77 +259,4 @@ mod tokio;
 pub(crate) use tokio::wrap_udp_socket;
 
 #[cfg(test)]
-mod tests {
-	use std::task::Waker;
-
-	use super::*;
-
-	#[test]
-	fn non_would_block_send_errors_are_logged_and_ignored() {
-		let slot = Slot::new(Box::new(TestSocket(io::ErrorKind::PermissionDenied)));
-		let mut cx = Context::from_waker(Waker::noop());
-
-		let result = slot.poll_send(&transmit(), &mut cx);
-
-		assert!(matches!(result, Poll::Ready(Ok(()))));
-		assert!(slot.last_send_error.lock().unwrap().is_some());
-	}
-
-	#[test]
-	fn unreachable_send_errors_are_returned() {
-		let slot = Slot::new(Box::new(TestSocket(io::ErrorKind::NetworkUnreachable)));
-		let mut cx = Context::from_waker(Waker::noop());
-
-		let result = slot.poll_send(&transmit(), &mut cx);
-
-		assert!(
-			matches!(result, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::NetworkUnreachable),
-			"{result:?}"
-		);
-	}
-
-	#[test]
-	fn a_released_slot_loses_sends() {
-		let slot = Slot::new(Box::new(TestSocket(io::ErrorKind::NetworkUnreachable)));
-		slot.release();
-		let mut cx = Context::from_waker(Waker::noop());
-
-		assert!(matches!(slot.poll_send(&transmit(), &mut cx), Poll::Ready(Ok(()))));
-	}
-
-	fn transmit() -> Transmit<'static> {
-		Transmit {
-			destination: SocketAddr::from(([127, 0, 0, 1], 4433)),
-			ecn: None,
-			contents: &[],
-			segment_size: None,
-			src_ip: None,
-		}
-	}
-
-	#[derive(Debug)]
-	struct TestSocket(io::ErrorKind);
-
-	impl AsyncUdpSocket for TestSocket {
-		fn poll_recv(
-			&self,
-			_cx: &mut Context<'_>,
-			_bufs: &mut [IoSliceMut<'_>],
-			_meta: &mut [RecvMeta],
-		) -> Poll<io::Result<usize>> {
-			Poll::Pending
-		}
-
-		fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
-			Err(self.0.into())
-		}
-
-		fn poll_writable(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-			Poll::Ready(Ok(()))
-		}
-
-		fn local_addr(&self) -> io::Result<SocketAddr> {
-			Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
-		}
-	}
-}
+mod test;

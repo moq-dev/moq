@@ -585,7 +585,9 @@ fn refuse(request: auth::Request, err: super::Error) {
 			tracing::debug!(%reason, "in-band token not verified; auth server unavailable");
 			request.reject(SessionError::Internal, "auth server unavailable");
 		}
-		super::Error::Forbidden(reason) => request.reject(SessionError::Unauthorized, reason),
+		super::Error::Forbidden(reason) | super::Error::Unenforced { reason, .. } => {
+			request.reject(SessionError::Unauthorized, reason)
+		}
 		err => request.reject(SessionError::from(&err), "token refused"),
 	}
 }

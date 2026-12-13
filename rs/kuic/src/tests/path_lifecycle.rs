@@ -1499,7 +1499,7 @@ fn lost_cids_and_tokens_of_a_gone_path_send_nothing() {
 	let now = pair.time;
 	let mut buf = Vec::new();
 	let client = pair.client_conn_mut(client_ch);
-	client.requeue_lost_new_cid(id);
+	client.requeue_lost_new_cid(id, 1);
 	assert!(
 		client.transmit(now, 1, &mut buf).is_none(),
 		"a packet with nothing to send"
@@ -1606,9 +1606,18 @@ fn lost_cid_resent_after_its_ids_expired() {
 				open_second(&mut pair, client_ch, server_ch)
 			}
 		};
-		// Sequence 1 expires, and Retire Prior To moves past it
-		keep_busy(&mut pair, client_ch, 3 * LIFETIME);
-		pair.client_conn_mut(client_ch).requeue_lost_new_cid(id);
+		// Until a connection ID expires, Retire Prior To moving past it, before the server retires it
+		let deadline = pair.time.saturating_add(3 * LIFETIME);
+		let expired = loop {
+			if let Some(sequence) = pair.client_conn_mut(client_ch).expired_unretired_cid(id) {
+				break sequence;
+			}
+			assert!(pair.time < deadline, "no connection ID expired on {paths} paths");
+			if !pair.step() {
+				pair.time = pair.time.saturating_add(Duration::from_millis(1));
+			}
+		};
+		pair.client_conn_mut(client_ch).requeue_lost_new_cid(id, expired);
 		keep_busy(&mut pair, client_ch, Duration::from_millis(200));
 		let server = pair.server_conn_mut(server_ch);
 		assert_eq!(transport_error(server), None, "on {paths} paths");
@@ -2666,7 +2675,9 @@ fn probe_sends_no_frames_of_an_abandoned_path() {
 	// What the client sends on path 0 from now on is lost, a PATH_NEW_CONNECTION_ID for path 1
 	// first
 	pair.to_server.loss = 1.0;
-	pair.client_conn_mut(client_ch).requeue_lost_new_cid(id);
+	let client = pair.client_conn_mut(client_ch);
+	let newest = client.newest_local_cid(id);
+	client.requeue_lost_new_cid(id, newest);
 	pair.drive_client();
 	let now = pair.time;
 	pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
@@ -2907,7 +2918,9 @@ fn last_path_probe(freed: bool, quiet: usize) {
 	// What the client sends from now on is lost, a PATH_NEW_CONNECTION_ID for path 1 first
 	pair.to_server.loss = 1.0;
 	pair.extra[0].to_server.loss = 1.0;
-	pair.client_conn_mut(client_ch).requeue_lost_new_cid(id);
+	let client = pair.client_conn_mut(client_ch);
+	let newest = client.newest_local_cid(id);
+	client.requeue_lost_new_cid(id, newest);
 	pair.drive_client();
 	if freed {
 		let now = pair.time;

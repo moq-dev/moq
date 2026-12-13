@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Runs the local relay workloads: video over QUIC, and chat and fanout over each of
 # BENCH_TRANSPORTS. With a base commit, the relay summary prints the base/current delta.
+# BENCH_WORKLOAD=churn selects the publisher/viewer matrix on each requested transport.
 # The Cargo bench targets are swole's to time (see bench/README.md).
 # `--runtime` instead compares one multi-threaded Tokio
 # runtime with the same number of independent Tokio/epoll and io_uring workers
@@ -178,13 +179,28 @@ case $MODE in
         fi
         BASE=$MODE
         # Video stays on QUIC; chat (per-message cost) and fanout (per-byte cost) sweep the transports.
-        RELAY_CASES=(quic/video)
+        case ${BENCH_WORKLOAD:-default} in
+            default) RELAY_CASES=(quic/video) ;;
+            churn) RELAY_CASES=() ;;
+            *)
+                printf 'expected default or churn\n' >&2
+                exit 1
+                ;;
+        esac
         for value in ${BENCH_TRANSPORTS:-quic ws wss tcp tls}; do
             if [[ ! $value =~ ^(quic|ws|wss|tcp|tls)$ ]]; then
                 printf 'unknown transport %q; expected quic, ws, wss, tcp, or tls\n' "$value" >&2
                 exit 1
             fi
-            RELAY_CASES+=("$value/chat" "$value/fanout")
+            if [[ ${BENCH_WORKLOAD:-default} == churn ]]; then
+                for publishers in 8 32; do
+                    for subscribers in 32 128; do
+                        RELAY_CASES+=("$value/churn-$publishers-$subscribers")
+                    done
+                done
+            else
+                RELAY_CASES+=("$value/chat" "$value/fanout")
+            fi
         done
         ;;
 esac
@@ -290,7 +306,7 @@ checkout_base() {
 source "$ROOT/bench/relay.sh"
 
 print_current_relay() {
-    printf '\n%-12s %11s %11s %10s %10s %9s %9s %10s %11s %11s %10s\n' \
+    printf '\n%-18s %11s %11s %10s %10s %9s %9s %10s %11s %11s %10s\n' \
         case send-Mbps recv-Mbps send-fps recv-fps loss-% p99-ms CPU-cores CPU-us/frame cores/Gbps RSS-MiB
     for case in "${RELAY_CASES[@]}"; do
         # Host CPU and RSS exist only where the sampler ran (Linux).
@@ -308,7 +324,7 @@ print_current_relay() {
 			(.rss_bytes | if . then . / 1048576 else null end | fixed)
 		] | @tsv' "$RUN/relay/current/$case/summary.json" |
             while IFS=$'\t' read -r name send recv send_fps recv_fps loss p99 cpu per_frame per_gbps rss; do
-                printf '%-12s %11.3f %11.3f %10.1f %10.1f %9.3f %9s %10s %11s %11s %10s\n' \
+                printf '%-18s %11.3f %11.3f %10.1f %10.1f %9.3f %9s %10s %11s %11s %10s\n' \
                     "$name" "$send" "$recv" "$send_fps" "$recv_fps" "$loss" "$p99" "$cpu" "$per_frame" "$per_gbps" "$rss"
             done
     done

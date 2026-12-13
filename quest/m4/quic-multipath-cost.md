@@ -11,6 +11,13 @@ path, 5.91% at four, and 7.95% with an idle backup open, about 1,600
 instructions under the budget, leaving the next feature on the many-path
 route almost no room.
 
+The merge-base of [moq-dev/moq#11516](https://github.com/moq-dev/moq/pull/11516)
+already exceeds the budget on
+`receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]`
+(3,273,428 instructions against 3,030,709, +8.01%). Use the Callgrind
+per-function comparison against the one-path row to bring
+`just bench-kuic count` back under budget.
+
 ## Plan
 
 The overhead is a near-constant 180K to 240K instructions on the two-packet

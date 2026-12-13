@@ -2613,3 +2613,28 @@ async fn a_refused_fetch_does_not_reset_the_stream() {
 		}
 	}
 }
+
+#[test]
+fn fetch_payload_coalesces_its_length_and_flushes_empty_objects() {
+	use crate::lite::test_transport::{Log, SinkSend};
+	for data in [&b""[..], &b"abc"[..]] {
+		let log = Log::default();
+		let send = crate::transport::boxed::SendStream::new(SinkSend::new(log.clone()));
+		let mut writer = Writer::new(Ranked::new(send, None), Version::Draft22);
+		writer.buffer_raw(&[42]);
+		let mut object = FetchPayloadWrite::new(bytes::Bytes::from_static(data).into());
+		assert!(matches!(
+			object.poll(&kio::Waiter::noop(), &mut writer),
+			Poll::Ready(Ok(()))
+		));
+		assert!(writer.is_flushed());
+		assert_eq!(writer.written(), 2 + data.len() as u64);
+		assert_eq!(
+			*log.writes.lock().unwrap(),
+			[&[42, data.len() as u8][..], data].concat()
+		);
+		if !data.is_empty() {
+			assert_eq!(log.offers.lock().unwrap()[0], (5, false));
+		}
+	}
+}

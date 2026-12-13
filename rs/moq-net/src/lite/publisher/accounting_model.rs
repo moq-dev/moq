@@ -256,12 +256,8 @@ async fn replay_in(ops: &[Op], peer: Peer) -> Option<Replayed> {
 	// As the Subscribe Stream starts a lite-07 subscription: each range steers by its own
 	// policy, and the subscription as a whole by the top one.
 	let whole = lite::Policy::top(asked.iter().map(lite::Range::policy));
-	let steer = Steer {
-		priority: whole.priority,
-		order: whole.order,
-		ranges: Arc::new((0..).zip(asked.iter().map(Steering::of)).collect()),
-		inflight: Default::default(),
-	};
+	let steerings = Steerings::new(version, &asked);
+	let steer = steerings.steer(whole.priority, whole.order);
 	let steer_tx = kio::Producer::new(steer.clone());
 	let ctx = Subscription {
 		session: crate::driver::Transport::new(session),
@@ -278,7 +274,7 @@ async fn replay_in(ops: &[Op], peer: Peer) -> Option<Replayed> {
 		object_records: false,
 		meta: false,
 	};
-	let mut run = TrackRun::new(ctx, track.subscribe(bounds.groups()), bounds, 0, steer_tx);
+	let mut run = TrackRun::new(ctx, track.subscribe(bounds.groups()), bounds, 0, (steer_tx, steerings));
 
 	let mut out = Wire::default();
 	let mut latest: Option<u64> = None;

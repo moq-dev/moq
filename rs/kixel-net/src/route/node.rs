@@ -1134,7 +1134,7 @@ impl State {
 		// no named routes and must never forward back over any sibling.
 		let keys = self.tags.get(&tag);
 		let from = keys.and_then(BTreeSet::first).copied();
-		let Some(origin) = named.or_else(|| self.router.pick(broadcast)) else {
+		let Some(origin) = named.or_else(|| self.router.pick_for(broadcast, from)) else {
 			return Some(None);
 		};
 		let Some(next) = self.router.step(origin, broadcast, from) else {

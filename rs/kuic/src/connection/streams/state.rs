@@ -228,6 +228,12 @@ pub(crate) struct StreamsState {
 	pub(super) streams_blocked: [bool; 2],
 	/// Whether an open was refused since the stream limit last rose, per direction
 	pub(super) open_refused: [bool; 2],
+	/// The code of the quiesce that began, which ends every stream opened since
+	///
+	/// Boxed so every connection, few of which ever quiesce, holds only a pointer. Deleted with
+	/// the rest of the quiesce once Chrome no longer needs it
+	/// (`quest/parked/chromium-close-quiesce.md`).
+	pub(super) quiesce: Option<Box<VarInt>>,
 	/// Value of `max_data` for which a `DATA_BLOCKED` frame was most recently queued
 	///
 	/// A new frame is only queued once the peer has raised the limit.
@@ -347,6 +353,7 @@ impl StreamsState {
 			receive_window_shrink_debt: 0,
 			streams_blocked: [false, false],
 			open_refused: [false, false],
+			quiesce: None,
 			data_blocked_limit: None,
 			send_stalls: SendStalls::default(),
 			holds: Holds::default(),
@@ -605,6 +612,34 @@ impl StreamsState {
 			self.waits.wake(id, Wait::End);
 		}
 		!send.pending.is_fully_acked()
+	}
+
+	/// Have a quiesce that began with `code` end every stream opened from now on, as
+	/// [`Self::open_quiesced`] does
+	pub(crate) fn begin_quiesce(&mut self, code: VarInt) {
+		self.quiesce.get_or_insert_with(|| Box::new(code));
+	}
+
+	/// End `id`, opened after a quiesce began with `code`: its writer sees it stopped, and only
+	/// its reset goes out, so the peer never reads a byte of it, a header included.
+	// Off the open path every connection runs: only a closing WebTransport session reaches it.
+	#[cold]
+	#[inline(never)]
+	pub(super) fn open_quiesced(&mut self, id: StreamId, code: VarInt, pending: &mut Retransmits) {
+		let max_data = self.max_send_data(id);
+		let send = self
+			.send
+			.get_mut(&id)
+			.expect("an opened stream")
+			.get_or_insert_with(|| Send::new(max_data));
+		// Nothing was written, so the reset goes out at once.
+		let reset = send.reset(code, 0, true);
+		send.stopped = Some(Stop::Quiesce(code));
+		self.pending.remove(&mut send.slot);
+		pending
+			.reset_stream
+			.extend(reset.map(|reliable_size| (id, reliable_size)));
+		self.waits.wake_transmit();
 	}
 
 	/// Send every reset held since its stream was quiesced
@@ -1963,12 +1998,18 @@ mod tests {
 			for index in 0..127 {
 				let id = StreamId::new(Side::Client, dir, index);
 				data(&mut server, id, 0, 1, false);
-				assert_eq!(Streams::new(&mut server, false).accept(dir), Some(id));
+				assert_eq!(
+					Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+					Some(id)
+				);
 			}
 			for index in 127..131 {
 				let id = StreamId::new(Side::Client, dir, index);
 				data(&mut server, id, 0, 1, true);
-				assert_eq!(Streams::new(&mut server, false).accept(dir), Some(id));
+				assert_eq!(
+					Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+					Some(id)
+				);
 				let mut stream = recv(&mut server, &mut pending, id);
 				let mut chunks = stream.test_reader();
 				assert_eq!(chunks.next(1).unwrap().unwrap().len(), 1);
@@ -2023,7 +2064,10 @@ mod tests {
 						for (&id, reader) in ids.iter().zip(&readers) {
 							data(&mut server, id, 0, 0, false);
 							server.waits.register(id, Wait::Read, reader);
-							assert_eq!(Streams::new(&mut server, false).accept(dir), Some(id));
+							assert_eq!(
+								Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+								Some(id)
+							);
 						}
 						for packet in 0..packets {
 							for &id in &ids {
@@ -2098,7 +2142,7 @@ mod tests {
 			let mut pending = Retransmits::default();
 			let mut sent = Vec::new();
 			for index in 0..streams {
-				let id = Streams::new(&mut server, false)
+				let id = Streams::new(&mut server, &mut Retransmits::default(), false)
 					.open(Dir::Uni, Default::default())
 					.unwrap();
 				let mut stream = send::Stream {
@@ -2174,6 +2218,7 @@ mod tests {
 		for _ in 0..512 {
 			let id = Streams {
 				state: &mut server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			}
 			.open(Dir::Uni, Default::default())
@@ -2212,6 +2257,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -2249,6 +2295,7 @@ mod tests {
 			let mut pending = Retransmits::default();
 			let holder = Streams {
 				state: &mut server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			}
 			.open(Dir::Uni, Default::default())
@@ -2265,6 +2312,7 @@ mod tests {
 			);
 			let id = Streams {
 				state: &mut server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			}
 			.open(Dir::Uni, Default::default())
@@ -2312,6 +2360,7 @@ mod tests {
 			.map(|writer| {
 				let id = Streams {
 					state: &mut server,
+					pending: &mut Retransmits::default(),
 					closed: false,
 				}
 				.open(Dir::Uni, Default::default())
@@ -2374,6 +2423,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -2435,6 +2485,7 @@ mod tests {
 		let open = |server: &mut StreamsState| {
 			Streams {
 				state: server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			}
 			.open(Dir::Uni, Default::default())
@@ -2487,6 +2538,7 @@ mod tests {
 		let open = |server: &mut StreamsState| {
 			Streams {
 				state: server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			}
 			.open(Dir::Uni, Default::default())
@@ -2530,6 +2582,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -2597,6 +2650,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -2634,6 +2688,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -3015,6 +3070,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -3078,6 +3134,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let mut streams = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		};
 
@@ -3135,6 +3192,7 @@ mod tests {
 			let mut pending = Retransmits::default();
 			let mut streams = Streams {
 				state: &mut server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			};
 			let id_low = streams.open(Dir::Bi, Default::default()).unwrap();
@@ -3196,6 +3254,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let mut streams = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		};
 
@@ -3256,6 +3315,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let mut streams = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		};
 		let ids: Vec<_> = (0..3)
@@ -3308,6 +3368,7 @@ mod tests {
 			let mut pending = Retransmits::default();
 			let mut streams = Streams {
 				state: &mut server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			};
 
@@ -3382,6 +3443,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let mut streams = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		};
 
@@ -3486,6 +3548,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let mut streams = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		};
 
@@ -3786,7 +3849,10 @@ mod tests {
 			// The application meets the skipped streams in order, each getting its slot as it does.
 			for index in 0..3 {
 				let id = StreamId::new(Side::Client, dir, index);
-				assert_eq!(Streams::new(&mut server, false).accept(dir), Some(id));
+				assert_eq!(
+					Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+					Some(id)
+				);
 				assert!(server.recv.contains_key(&id));
 				assert_eq!(server.send.contains_key(&id), dir == Dir::Bi);
 			}
@@ -3997,6 +4063,7 @@ mod tests {
 
 		let stream_id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -4069,6 +4136,7 @@ mod tests {
 
 		let stream_id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -4362,6 +4430,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -4406,6 +4475,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -4439,6 +4509,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -4480,6 +4551,7 @@ mod tests {
 			let mut pending = Retransmits::default();
 			let id = Streams {
 				state: &mut server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			}
 			.open(Dir::Uni, Default::default())
@@ -4513,6 +4585,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -4558,6 +4631,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -4594,6 +4668,7 @@ mod tests {
 		let mut open = || {
 			Streams {
 				state: &mut server,
+				pending: &mut Retransmits::default(),
 				closed: false,
 			}
 			.open(Dir::Uni, Default::default())
@@ -4622,6 +4697,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		let id = Streams {
 			state: &mut server,
+			pending: &mut Retransmits::default(),
 			closed: false,
 		}
 		.open(Dir::Uni, Default::default())
@@ -6192,7 +6268,10 @@ mod tests {
 		);
 		let id = StreamId::new(Side::Client, Dir::Uni, 0);
 		data(&mut server, id, 0, 1, false);
-		assert_eq!(Streams::new(&mut server, false).accept(Dir::Uni), Some(id));
+		assert_eq!(
+			Streams::new(&mut server, &mut Retransmits::default(), false).accept(Dir::Uni),
+			Some(id)
+		);
 		let mut pending = Retransmits::default();
 		let mut stream = recv(&mut server, &mut pending, id);
 		let mut chunks = stream.test_reader();
@@ -6222,7 +6301,10 @@ mod tests {
 		for index in 0..2 {
 			let id = StreamId::new(Side::Client, Dir::Uni, index);
 			data(&mut server, id, 0, 1, true);
-			assert_eq!(Streams::new(&mut server, false).accept(Dir::Uni), Some(id));
+			assert_eq!(
+				Streams::new(&mut server, &mut Retransmits::default(), false).accept(Dir::Uni),
+				Some(id)
+			);
 			let mut stream = recv(&mut server, &mut pending, id);
 			let mut chunks = stream.test_reader();
 			assert_eq!(chunks.next(1).unwrap().unwrap().len(), 1);

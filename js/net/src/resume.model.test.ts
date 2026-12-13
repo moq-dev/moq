@@ -18,7 +18,7 @@ import fc from "fast-check";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, StreamCode, StreamError, TooFarBehind } from "./error.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { toHop, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
@@ -1032,7 +1032,9 @@ class Model {
 				if (reading.end === null || !carried(key) || identity.givenUp.has(key)) continue;
 				// Like a group under the floor, one older than an expiry may be gone from its own copy
 				// or from the route it would continue from.
-				const gone = reading.end instanceof TooFarBehind || reading.end instanceof NotFound;
+				const gone =
+					reading.end instanceof NotFound ||
+					(reading.end instanceof StreamError && reading.end.code === StreamCode.Evicted);
 				if (gone && identity.expired !== undefined && key <= identity.expired) continue;
 				problems += `group ${key} stopped at frame ${reading.frames} (${reading.end}); `;
 			}
