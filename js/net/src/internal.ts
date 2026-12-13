@@ -2119,7 +2119,7 @@ export function routeHops(route: WireRoute): number {
 /** The hash a route ranks by beneath its prefix, each route keyed on its own: a lite-07 claim by
  * the rendezvous hash of its identity, a named identity by its spread hash, and one a session
  * minted by none, since no other node shares it. As `route_order` in rs/moq-net. */
-function routeKey(path: Path.Valid, route: WireRoute): bigint {
+export function routeKey(path: Path.Valid, route: WireRoute): bigint {
 	const identity = route.identity;
 	if (route.claimed) return rendezvousHash(path, identity ? Identity.text(identity) : "");
 	if (identity !== undefined && Identity.isMinted(identity)) return 0n;

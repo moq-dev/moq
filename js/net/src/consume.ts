@@ -3,7 +3,8 @@ import { StreamCode, StreamError } from "./error.ts";
 import type { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { arrival, coveringPrefixes, mostSpecific } from "./internal.ts";
-import type * as Path from "./path.ts";
+import * as Path from "./path.ts";
+import { Ranking } from "./ranking.ts";
 import { type Served, sameIdentity } from "./wire.ts";
 
 // Unroutable, as in Rust: the identity going away is an end, not a failure.
@@ -60,6 +61,9 @@ export class BroadcastCache {
 	#blind = new Map<Path.Valid, Blind>();
 	#blindPrefixes = new Map<Path.Valid, Set<Path.Valid>>();
 	#paths = new Map<Path.Valid, Set<Path.Valid>>();
+	// Each cached path's advertisements, by ref, ranked as identity() picks among them, so an
+	// announce or withdraw costs each cached path beneath it a log factor in what it holds.
+	#ranked = new Map<Path.Valid, Ranking<object>>();
 	// The prefixes a batch changed, rechecked once it ends.
 	#batched?: Set<Path.Valid>;
 
@@ -95,28 +99,32 @@ export class BroadcastCache {
 		}
 		const previous = entries.get(owner);
 		const ref = (!restart && previous?.ref) || {};
-		arrival(ref);
 		// A new or restarted stream ranks as the newest, which wins a full tie at its own path; see mostSpecific.
+		const filing = { prefix: path, depth: Path.parts(path).length, arrival: arrival(ref), route };
 		if (!previous || restart) entries.delete(owner);
 		entries.set(owner, { ref, route });
+		for (const cached of this.#paths.get(path) ?? []) {
+			const ranking = this.#ranked.get(cached);
+			if (previous) ranking?.delete(previous.ref);
+			ranking?.set(ref, filing);
+		}
 		this.#update(path);
 	}
 
 	/** Withdraw this interest's advertisement without disturbing another interest's routes. */
 	withdraw(path: Path.Valid, owner: object): void {
 		const entries = this.#announced.get(path);
+		const previous = entries?.get(owner);
 		entries?.delete(owner);
 		if (entries?.size === 0) this.#announced.delete(path);
+		if (previous) for (const cached of this.#paths.get(path) ?? []) this.#ranked.get(cached)?.delete(previous.ref);
 		this.#update(path);
 	}
 
 	/** Resolve the same most-specific-prefix and route preference as the origin. */
 	identity(path: Path.Valid): Selection {
-		const best = mostSpecific(
-			path,
-			(prefix) => this.#eligible(prefix).reverse(),
-			(entry) => entry,
-		);
+		const ranked = (this.#ranked.get(path) ?? this.#rank(path)).best();
+		const best = ranked && { ref: ranked.key, route: ranked.route };
 		if (best) {
 			const cached = this.#live(path, best);
 			// A minted identity names the announcement, not the publisher's stream, so a
@@ -169,6 +177,7 @@ export class BroadcastCache {
 		}
 		const key = identity.route.identity ?? identity.ref;
 		const entry = { consumer, selection: identity };
+		if (!this.#ranked.has(path)) this.#ranked.set(path, this.#rank(path));
 		entries.set(key, entry);
 		for (const prefix of coveringPrefixes(path)) {
 			let paths = this.#paths.get(prefix);
@@ -216,11 +225,24 @@ export class BroadcastCache {
 
 	#forgetPath(path: Path.Valid): void {
 		this.#cache.delete(path);
+		this.#ranked.delete(path);
 		for (const prefix of coveringPrefixes(path)) {
 			const paths = this.#paths.get(prefix);
 			paths?.delete(path);
 			if (paths?.size === 0) this.#paths.delete(prefix);
 		}
+	}
+
+	// The advertisements covering `path`, ranked.
+	#rank(path: Path.Valid): Ranking<object> {
+		const ranking = new Ranking<object>(path);
+		for (const prefix of coveringPrefixes(path)) {
+			const depth = Path.parts(prefix).length;
+			for (const { ref, route } of this.#announced.get(prefix)?.values() ?? []) {
+				ranking.set(ref, { prefix, depth, arrival: arrival(ref), route });
+			}
+		}
+		return ranking;
 	}
 
 	// The advertisements at `prefix`, oldest first.

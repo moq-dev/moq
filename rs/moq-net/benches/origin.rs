@@ -92,7 +92,17 @@ const SHAPES: [(usize, usize); 3] = [(100, 10), (1_000, 100), (1_000, 1_000)];
 /// `(duplicates, subscribers)` shapes for one *contended* prefix: how many
 /// routes cover the same path, against how many cursors watch it. Includes
 /// sparse fanout, a live fleet's mesh width, and larger contended tables.
-const CONTENDED: [(usize, usize); 6] = [(1, 1), (30, 1), (30, 30), (60, 60), (240, 60), (240, 240)];
+const CONTENDED: [(usize, usize); 9] = [
+	(1, 1),
+	(30, 1),
+	(1_024, 1),
+	(30, 30),
+	(60, 60),
+	(240, 60),
+	(1_024, 60),
+	(240, 240),
+	(1_024, 240),
+];
 
 /// [`SHAPES`], named `<publishers>p_<subscribers>s`.
 fn shapes() -> Vec<Case<(usize, usize)>> {
@@ -665,6 +675,16 @@ struct Duplicate {
 }
 
 fn duplicated(case: Case<(usize, usize)>) -> Duplicate {
+	duplicate(case, "")
+}
+
+/// [`duplicated`], with each cursor rooted beneath [`PATH`], which shows the routes there at
+/// its root.
+fn duplicated_below(case: Case<(usize, usize)>) -> Duplicate {
+	duplicate(case, &format!("{PATH}/job"))
+}
+
+fn duplicate(case: Case<(usize, usize)>, root: &str) -> Duplicate {
 	let (duplicates, subscribers) = case.of;
 	// No hold, so a call times the ranking rather than the origin batching it.
 	let config = origin::Config::default().with_update_hold(Duration::ZERO);
@@ -682,8 +702,9 @@ fn duplicated(case: Case<(usize, usize)>) -> Duplicate {
 			.unwrap()
 		})
 		.collect();
+	let rooted = consumer.scope(root, &Prefixes::all()).unwrap();
 	let mut cursors: Vec<origin::Routes> = (0..subscribers)
-		.map(|_| consumer.clone().with_hidden(true).routes())
+		.map(|_| rooted.clone().with_hidden(true).covering().routes())
 		.collect();
 	for cursor in &mut cursors {
 		while cursor.next().now_or_never().flatten().is_some() {}
@@ -726,6 +747,13 @@ fn announce_duplicate(duplicate: &mut Duplicate) {
 	for cursor in &mut duplicate.cursors {
 		cursor.next().now_or_never().flatten().expect("incumbent restored");
 	}
+}
+
+/// [`announce_duplicate`] for cursors rooted beneath the contended path, as a request for one
+/// path of a pool that claims its prefix: each cursor ranks the routes there at its root.
+#[bench(args = contended(), setup = duplicated_below)]
+fn announce_duplicate_below(duplicate: &mut Duplicate) {
+	announce_duplicate(duplicate);
 }
 
 /// Incumbents split across two grants, a challenger filed through both, and cursors
