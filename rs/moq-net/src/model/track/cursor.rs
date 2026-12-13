@@ -1271,6 +1271,15 @@ impl DropCursor {
 			.map(|(range, pending)| (range.clone(), pending.clone()))
 		{
 			record.pending.remove(range.clone());
+			// A cut-off copy can no longer fill its holes. Let the group read report
+			// the abort instead of telling downstream those groups were missing.
+			if !pending.received
+				&& pending.hole == Hole::Drop
+				&& state.outcome.cut_off().is_some()
+				&& state.cache_state().upstream.anchors.received()
+			{
+				continue;
+			}
 			// A received run the track has since forgotten, shed or superseded, is unknown
 			// again: only the part the track still holds as it was folded in is owed.
 			let range = match pending.received {
