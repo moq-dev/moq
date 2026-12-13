@@ -11456,6 +11456,50 @@ async fn scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one() {
 	assert_eq!(next_start(&mut announced).await, "room");
 }
 
+/// A claim at an exact path is filed there alone, not also at the exact paths beneath it, which
+/// it serves from there.
+#[test]
+fn a_claim_at_an_exact_path_is_filed_there_alone() {
+	let exact = exact_paths(&["room", "room/a", "room/a/b"]);
+	let filed = |requested: &'static str| {
+		filed(&Prefixes::all(), Some(&exact), &Path::from_static(requested), |_| true)
+			.into_iter()
+			.map(|(path, below)| (path.to_string(), below))
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(filed("room"), [("room".to_string(), 0)]);
+	assert_eq!(filed("room/a"), [("room/a".to_string(), 0)]);
+	assert_eq!(
+		filed(""),
+		[
+			("room".to_string(), 1),
+			("room/a".to_string(), 2),
+			("room/a/b".to_string(), 3)
+		]
+	);
+}
+
+/// Several exact paths read through a mount stay sorted under its target, so each is found
+/// there; a neighbour of the mount point is not the mount's.
+#[test]
+fn exact_paths_stay_sorted_through_a_mount() {
+	let mount = Mount {
+		at: Path::from_static("m"),
+		target: Path::from_static("a/t"),
+		exact: false,
+	};
+	let exact = Exact::of(exact_paths(&["m/b", "m-x", "m/a/c", "m", "m/a", "z"])).unwrap();
+	let through = exact.through(&mount).unwrap();
+	assert_eq!(
+		through.0.as_deref().unwrap(),
+		exact_paths(&["a/t", "a/t/a", "a/t/a/c", "a/t/b"])
+	);
+	for path in ["a/t", "a/t/a", "a/t/a/c", "a/t/b"] {
+		assert!(through.admits(&Path::from_static(path)), "{path}");
+	}
+	assert!(!through.admits(&Path::from_static("a/t/c")));
+}
+
 /// An exact path the handle cannot reach, excluded or beneath an exact mount's point, counts as
 /// none: a call naming only such paths is refused, and one naming another keeps only that one.
 #[test]

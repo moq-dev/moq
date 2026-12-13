@@ -167,6 +167,25 @@ async fn nested(version: &str) {
 	drop(claim);
 }
 
+/// A relay takes a peer's claim between two nested exact paths of its handle, and the next hop
+/// learns it at the deeper exact path, not where the peer made it.
+async fn nested_relayed(first: &str, second: &str) {
+	let (first, second): (Version, Version) = (first.parse().unwrap(), second.parse().unwrap());
+	let source = produce_origin(1);
+	let relay = produce_origin(2);
+	let viewer = produce_origin(3);
+	let claim = source.claim("room/a", origin::RouteOptions::default()).unwrap();
+	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
+	let exact = relay.scope_exact("", &nested).unwrap();
+	let _inbound = link(first, source.consume(), &exact).await;
+	let _outbound = link(second, relay.consume(), &viewer).await;
+	kio::clock::sleep(Duration::from_millis(500)).await;
+
+	let mut routes = viewer.consume().routes();
+	assert_eq!(listed(&mut routes).await, ["room/a/b"], "{first} then {second}");
+	drop(claim);
+}
+
 /// The viewer reads through a relay that takes the source through a handle limited to exact
 /// `room`, each hop on its own version.
 async fn relayed(first: &str, second: &str) {
@@ -245,6 +264,7 @@ exact_tests! {
 	relayed_lite07_ietf22: relayed("moq-lite-07", "moq-transport-22"),
 	relayed_ietf18_lite06: relayed("moq-transport-18", "moq-lite-06"),
 	relayed_ietf23_ietf18: relayed("moq-transport-23", "moq-transport-18"),
+	nested_relayed_lite07_lite07: nested_relayed("moq-lite-07", "moq-lite-07"),
 	mounted_lite06: mounted("moq-lite-06"),
 	mounted_lite07: mounted("moq-lite-07"),
 	mounted_ietf18: mounted("moq-transport-18"),

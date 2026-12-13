@@ -1101,7 +1101,8 @@ fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
 /// Where the node files the peer's claim at the absolute `path`, as the origin files a
 /// producer's claim: there when the permit's limit and the origin's scope cover it, and
 /// otherwise at each of their prefixes beneath it, so a route through the session serves
-/// the whole subtree it is filed at. None when the origin would refuse it (an excluded
+/// the whole subtree it is filed at. An origin limited to exact paths files it there only when
+/// `path` is one of them, and otherwise at each exact path beneath it. None when the origin would refuse it (an excluded
 /// subtree or a mount) or the session may carry nothing beneath it.
 fn filing(origin: &crate::origin::Producer, root: &Path, permit: &crate::auth::Permit, path: &Path) -> Vec<Path> {
 	let Some(relative) = path.strip_prefix(root) else {
