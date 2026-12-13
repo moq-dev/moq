@@ -9,7 +9,11 @@ use tokio::sync::mpsc;
 use crate::fresh_port::{DIAL, connect, drop_flow, fail, peer, proxy, socket_step};
 
 /// A listening server, the dialer on its socket, and the sessions it accepts.
-async fn listening() -> (SocketAddr, moq_tokio::quic::Dialer, mpsc::UnboundedReceiver<moq_net::Session>) {
+async fn listening() -> (
+	SocketAddr,
+	moq_tokio::quic::Dialer,
+	mpsc::UnboundedReceiver<moq_net::Session>,
+) {
 	let mut config = moq_tokio::listen::Config::default();
 	config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.tls.generate = vec!["localhost".into()];

@@ -317,7 +317,9 @@ impl Dialer {
 
 impl std::fmt::Debug for Dialer {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Dialer").field("local_addr", &self.local_addr()).finish()
+		f.debug_struct("Dialer")
+			.field("local_addr", &self.local_addr())
+			.finish()
 	}
 }
 
@@ -885,7 +887,10 @@ impl Server {
 					None => crate::bind::udp(crate::bind::Udp::new(listen)).map_err(Error::BindSocket)?,
 				};
 				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-				(driver::wrap_udp_socket(socket).map_err(Error::CreateEndpoint)?, dual_stack)
+				(
+					driver::wrap_udp_socket(socket).map_err(Error::CreateEndpoint)?,
+					dual_stack,
+				)
 			}
 		};
 		let socket = demux.wrap(socket);
