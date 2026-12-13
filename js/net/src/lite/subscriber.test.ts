@@ -543,6 +543,68 @@ test("lite-07 sends a burst of sibling watches in one request", async () => {
 	subscriber.close();
 });
 
+test("lite-07 releases an empty snapshot during a disjoint edit", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	const c = subscriber.routes(Path.from("c"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	const child = subscriber.routes(Path.from("a/child"));
+	await settle();
+	expect(child.synced.peek()).toBe(true);
+	for (const reader of [b, c]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(b.synced.peek()).toBe(true);
+	expect(c.synced.peek()).toBe(false);
+	for (const reader of [a, b, c, child]) reader.close();
+	subscriber.close();
+});
+
+test("lite-07 reconsiders deferred sync when a hidden watch leaves mid-edit", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	const hidden = subscriber.routes(Path.from("a/.private"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(hidden.synced.peek()).toBe(false);
+	expect(a.synced.peek()).toBe(false);
+	hidden.close();
+	await settle();
+	expect(a.synced.peek()).toBe(true);
+	expect(b.synced.peek()).toBe(false);
+	a.close();
+	b.close();
+	subscriber.close();
+});
+
+test("lite-07 a retiring parent cannot sync a replacement child", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const parent = subscriber.routes(Path.from("a"));
+	const child = subscriber.routes(Path.from("a/x"));
+	await ok();
+	parent.close();
+	await settle();
+	const again = subscriber.routes(Path.from("a"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	for (const reader of [child, again]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(child.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 2n });
+	for (const reader of [child, again]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
 test("lite-07 waits for the replacement prefix and releases siblings independently", async () => {
 	const v = Version.DRAFT_07;
 	const { subscriber, ok, settle } = announceHarness(v);
@@ -564,6 +626,29 @@ test("lite-07 waits for the replacement prefix and releases siblings independent
 	await synced(1n);
 	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(true);
 	for (const reader of [parent, child, duplicate, sibling]) reader.close();
+	subscriber.close();
+});
+
+test("a grant widened during an edit waits for a subsequent acknowledgement", async () => {
+	const grant = new Signal<Grant | undefined>({
+		publish: new Path.Prefixes(),
+		subscribe: Path.Prefixes.parse(["a"]),
+	});
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.routes();
+	await settle();
+	grant.set({ publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a", "b"]) });
+	const b = subscriber.routes(Path.from("b"));
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	for (const reader of [all, a, b]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
 	subscriber.close();
 });
 

@@ -74,10 +74,6 @@ benchmarks before relying on those figures.
 
 Public API stays unchanged. Only the unpublished lite-08 wire changes.
 
-## Required
-
-- [Scoped lite-07 readiness](/quest/0.22.0/announce-readiness.md) - fixes the session-wide wait and supplies the comparison
-
 ## Related
 
 - [MoQ over Kixel](/quest/m3/kixel-net/moq-service.md) - owns routing removal and the mixed-cluster bridge
