@@ -47,7 +47,7 @@ fn script(retained: u64) -> Vec<u8> {
 }
 
 #[bench(args = RETAINED, setup = script, items = |retained: u64| retained)]
-fn fill_stalled_history(script: &mut Vec<u8>) {
+fn fill_stalled_history(script: &mut [u8]) {
 	// A cap no cell's script reaches: each passes only what it asks.
 	let advance = Duration::from_secs(STREAMS + RETAINED[RETAINED.len() - 1]);
 	moq_net::fuzz::session_lite_advancing(script, advance);
