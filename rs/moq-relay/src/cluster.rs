@@ -1628,14 +1628,6 @@ impl Leg {
 		Ok(())
 	}
 
-	/// The connection to drain, or `None` while the first dial runs, which carries nothing.
-	fn established(self) -> Option<moq_tokio::Connection> {
-		match self.connecting.poll_established(&kio::Waiter::noop()) {
-			std::task::Poll::Ready(Ok(connection)) => Some(connection),
-			_ => None,
-		}
-	}
-
 	/// Whether a session serves now, as opposed to having connected once.
 	fn serving(&self) -> bool {
 		use moq_tokio::connection::Phase;
@@ -1648,9 +1640,7 @@ impl Leg {
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
 	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration) {
 		let (id, monitor) = (self.id, self.monitor.clone());
-		if let Some(connection) = self.established()
-			&& let Err(err) = connection.drain(timeout).await
-		{
+		if let Err(err) = self.connecting.drain(timeout).await {
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
 		dial.observe(id, &monitor.state());
@@ -3206,13 +3196,9 @@ impl Cluster {
 		// Drained like an accepted session, so the peer hears GOAWAY and moves its
 		// routes before this relay goes, rather than seeing the link drop as a crash.
 		let ((), ()) = tokio::join!(
-			async {
-				match live.established() {
-					Some(connection) => serving.drain_link(connection).await,
-					// A first dial still running has nothing to drain.
-					None => drop(serving),
-				}
-			},
+			// A first dial still running just stops, and a session published before the
+			// drain's stop decision gets the GOAWAY too.
+			serving.drain_link(live.connecting),
 			async { while retiring.next().await.is_some() {} }
 		);
 		Ok(())
