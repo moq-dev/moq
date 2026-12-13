@@ -713,7 +713,7 @@ New children:
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
 - `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): moq-auth's key lookup, +14.5% (fixed by [moq-dev/moq#11054](https://github.com/moq-dev/moq/pull/11054)).
-- `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/0.22.0/ci/nightly/uring-worker-turns.md), +17.7%, and
+- `Nightly (Rust shared bench targets)`: moq-uring's `worker_turns/sockets-1/8`, +17.7% (accepted as noise by [moq-dev/moq#11497](https://github.com/moq-dev/moq/pull/11497): no hot-path change in the window, +4.9% median inside a −7% to +11% paired spread locally, unchanged in the 12-08 nightly), and
   `mux-cmaf-import` (accepted and quest deleted 2026-12-07 by maintainer as unconfirmed noise), +13.6% with one flat round.
 Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
 `stream_limits::javascript_over_websocket`, failing `unroutable` since
