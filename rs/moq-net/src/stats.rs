@@ -1973,8 +1973,10 @@ struct Account {
 
 /// One egress track of a [`Session`], shared by every handle the session holds on it.
 struct Carried {
-	/// The map listing this track, which it leaves on drop.
-	tracks: Weak<Tracks>,
+	/// The map listing this track, which it leaves on drop. The map holds this track's
+	/// [`Account`] again; [`SendCell`] proves that cycle once rather than in every future
+	/// holding a meter.
+	tracks: SendCell<Weak<Tracks>>,
 	key: TrackKey,
 	subscriptions: AtomicU64,
 	bytes: AtomicU64,
@@ -2317,7 +2319,7 @@ impl SessionInner {
 		let account = Arc::new(Account {
 			traffic: self.traffic.clone(),
 			track: Some(Carried {
-				tracks: Arc::downgrade(tracks),
+				tracks: SendCell::new(Arc::downgrade(tracks)),
 				key: key.clone(),
 				subscriptions: AtomicU64::new(0),
 				bytes: AtomicU64::new(0),
