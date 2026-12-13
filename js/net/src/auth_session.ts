@@ -742,6 +742,11 @@ export class AuthSession {
 		this.#carried.set(token?.length ? token : undefined);
 	}
 
+	/** Whether the session closed, which ended its tokens without any verdict. */
+	get isClosed(): boolean {
+		return this.#closed;
+	}
+
 	/** Whether the session still takes new work: open, neither closing nor past a GOAWAY. */
 	get active(): boolean {
 		return !this.#closed && !this.#draining();
@@ -1264,6 +1269,11 @@ export async function enforceGrant({
 						dispose();
 						if (ended.signal.aborted) return;
 						throw err;
+					}
+					// The session's close ends the wait without a verdict: nothing left to judge.
+					if (auth?.isClosed) {
+						dispose();
+						return;
 					}
 					// A broadcast withdrawn during the wait is no longer ours to judge.
 					if (!advertised.peek()?.has(path)) continue;

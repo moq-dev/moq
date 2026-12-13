@@ -1794,7 +1794,6 @@ impl Link {
 					slot.phase = Phase::Ended(err.clone());
 				}
 			}
-			link.recompute();
 			Some(match state.bound {
 				true => state.abort(err.clone()),
 				false => None,
@@ -3250,6 +3249,11 @@ impl Enforce {
 		announced: &mut crate::origin::Routes,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<crate::Path>> {
+		// A closed session judges nothing: its close ended every token, a wait included,
+		// without a verdict, and the driver ends with the close's own reason.
+		if handle.closed().is_some() {
+			return Poll::Pending;
+		}
 		if !self.setup {
 			ready_or!(handle.poll_setup_answered(waiter));
 			self.setup = true;

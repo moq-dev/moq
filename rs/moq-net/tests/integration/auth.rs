@@ -2874,3 +2874,42 @@ async fn lite_07_a_peer_close_is_not_unauthorized() {
 	.await
 	.expect("timed out");
 }
+
+/// A publication waiting on an unanswered token is released by the session's close, which
+/// is no verdict: the session still ends with the peer's close, never `Unauthorized`.
+#[kio::test]
+async fn lite_07_a_peer_close_releases_a_waiting_publication_unjudged() {
+	within(async {
+		let publisher = produce_origin(2);
+		let mut pair = connect(Options {
+			version: Some(LITE_07),
+			client_publish: Some(publisher.clone()),
+			server_subscribe: Some(produce_origin(1)),
+			server_requests: true,
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let _setup = requests.next().await.unwrap().accept(grant(&["baz"], &[]));
+		assert_eq!(granted(&pair.client).await, grant(&["baz"], &[]));
+		let auth = pair.client.auth();
+		let _pending = kio::clock::sim::spawn(async move { added(&auth, "new").await });
+		let _unanswered = requests.next().await.unwrap();
+		let broadcast = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		broadcast.announce().unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		let code = SessionError::Timeout.to_code();
+		moq_net::transport::poll::Session::close(&pair.server_transport, code, "timeout");
+
+		let err = pair.client_driver.await.expect("client driver");
+		assert!(
+			matches!(err, Error::Session(SessionError::Timeout)),
+			"client driver ended with {err:?}"
+		);
+	})
+	.await
+	.expect("timed out");
+}
