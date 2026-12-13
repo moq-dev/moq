@@ -430,6 +430,9 @@ struct Track {
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
 	/// it may share.
 	released: Option<(Timestamp, Timestamp, Option<PesStart>)>,
+	/// The restart count and signed DTS of the last video frame queued, which a declared group's
+	/// leading frames decode after on the same timeline, whichever clock or source it came from.
+	last_dts: Option<(u64, i128)>,
 }
 
 /// Whether a track still reads its source.
@@ -488,6 +491,7 @@ impl Track {
 			padded: false,
 			pack: None,
 			released: None,
+			last_dts: None,
 		}
 	}
 
@@ -861,6 +865,10 @@ impl Track {
 	/// track ends, so they keep their own arrival and go out late if they must.
 	fn release(&mut self, name: &str, jitter: &mut jitter::Buffer<TrackKey, Queued>, flush: bool) -> Result<()> {
 		if let Some(mut clock) = self.declared.take() {
+			// Leading frames fit at or past zero, which the schedule starts from, and after the
+			// last DTS on this timeline.
+			let last = (self.last_dts).and_then(|(restart, dts)| (restart == self.restart).then_some(dts + 1));
+			clock.floor(last.unwrap_or(0).max(0));
 			let released = (|| {
 				while let Some((item, dts, pts)) = clock.pop(flush)? {
 					let Some((mut pending, description)) = item else {
@@ -906,8 +914,8 @@ impl Track {
 	/// Queue a frame decoding at `dts` (signed 90 kHz ticks), else at its PTS.
 	///
 	/// A DTS before the timeline's zero, a declared group's leading frames at its start, wraps
-	/// into the 33-bit wire field like any other, and is scheduled from zero: the few ticks it
-	/// precedes zero by are below anything the T-STD resolves.
+	/// into the 33-bit wire field like any other, and is scheduled from zero: the clock's floor
+	/// keeps them to a tick apart there, below anything the T-STD resolves.
 	fn push(
 		&mut self,
 		name: &str,
@@ -923,6 +931,10 @@ impl Track {
 			read,
 			..
 		} = pending;
+		if matches!(self.kind, Kind::Video(_)) {
+			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
+			self.last_dts = Some((restart, ticks));
+		}
 		let dts = dts.filter(|&dts| dts != i128::from(to_ticks(frame.timestamp)));
 		let decode = dts
 			.and_then(|ticks| Timestamp::from_scale(u64::try_from(ticks.max(0)).ok()?, 90_000).ok())

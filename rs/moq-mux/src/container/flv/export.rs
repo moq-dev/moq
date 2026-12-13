@@ -963,8 +963,9 @@ impl<S: Stream> Export<S> {
 				false => track.read = Read::Omitted,
 			}
 		}
-		// A group decodes its first `reorder` frames a millisecond apart before its earliest
-		// presentation, so the deepest declaration bounds how far before zero a DTS can fall.
+		// A group decodes its first `reorder` frames before its earliest presentation, at least a
+		// millisecond apart, and the clock's floor keeps them at or past the shifted zero where
+		// they fit: the deepest declaration bounds how far before zero a DTS can fall.
 		self.shift = self
 			.video
 			.iter()

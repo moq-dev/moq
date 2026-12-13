@@ -1346,8 +1346,8 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 
 /// A rendition that declares its reorder depth decodes each group from that group's frames: its
 /// first frames a frame period apart below its earliest presentation, wrapping the 33-bit DTS
-/// below the timeline's zero, and the rest at its presentation slots. The first group, with no
-/// cadence before it, steps by the least spacing of its frames held, two frames in a B-pyramid.
+/// below the timeline's zero, and the rest at its presentation slots. The first group, presenting
+/// from zero, steps a tick apart, so the schedule, which starts at zero, keeps its spacing.
 #[tokio::test(start_paused = true)]
 async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let (mut export, _keep) = export_declared(2, &[&[0, 160, 80, 40, 120], &[400, 560, 480, 440, 520]]).await;
@@ -1361,8 +1361,8 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	assert_eq!(
 		video_pes_timing(&bytes),
 		[
-			(ms(0), wrap - ms(160)),
-			(ms(160), wrap - ms(80)),
+			(ms(0), wrap - 2),
+			(ms(160), wrap - 1),
 			(ms(80), 0),
 			(ms(40), ms(40)),
 			(ms(120), ms(80)),
