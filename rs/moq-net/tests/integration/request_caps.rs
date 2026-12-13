@@ -103,7 +103,8 @@ async fn closed_requests_are_granted_back() {
 }
 
 /// With no subscription cap, a client asking for more subscriptions than the server admits
-/// still holds no more than the stream credit at once. Excess demand leaves the session open.
+/// still holds no more than the stream credit at once. The rest wait rather than close the
+/// session.
 #[kio::test]
 async fn flow_control_bounds_the_subscriptions_a_peer_holds() {
 	// 8 bidi streams toward the server.
