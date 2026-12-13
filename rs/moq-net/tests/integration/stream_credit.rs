@@ -710,3 +710,62 @@ async fn direct_consume_closing_before_credit() {
 		);
 	}
 }
+
+/// AUTH occupies one bidi stream. Keep every successful subscription alive, reading
+/// the first group before the next request so its temporary TRACK can retire.
+#[kio::test]
+async fn lite07_subscription_grant_boundary() {
+	let grant = if cfg!(miri) { 4 } else { 10_000 };
+	let publisher = origin(1);
+	let viewer = origin(2);
+	let broadcast = publisher
+		.route("live", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let info = track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(None);
+	let tracks: Vec<_> = (0..grant)
+		.map(|i| {
+			broadcast
+				.broadcast()
+				.create_track(format!("t{i}"), info.clone())
+				.unwrap()
+		})
+		.collect();
+	broadcast.announce().unwrap();
+
+	let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+	options.transport.max_concurrent_bi_streams = Some(grant);
+	options.transport.max_concurrent_uni_streams = Some(grant);
+	options.server_publish = Some(publisher.consume());
+	options.client_subscribe = Some(viewer.clone());
+	let _pair = connect_mock(options).await;
+	let remote = viewer
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let mut held = Vec::new();
+	for (i, track) in tracks.iter().enumerate() {
+		track.append_next(b"x".as_slice()).unwrap().finish().unwrap();
+		let pending = remote.track(&format!("t{i}")).unwrap().subscribe(None);
+		let result = kio::clock::timeout(Duration::from_secs(5), pending)
+			.await
+			.unwrap_or_else(|_| panic!("subscription {} stalled with {grant} bidi streams", i + 1));
+		if i + 1 == grant {
+			let err = result.err().expect("subscription exceeded the grant");
+			assert!(err.to_string().contains("stream credit"), "{err}");
+			return;
+		}
+		let mut subscriber = result.unwrap();
+		kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
+			.await
+			.unwrap_or_else(|_| panic!("no group for subscription {}", i + 1))
+			.unwrap()
+			.unwrap();
+		held.push(subscriber);
+	}
+}

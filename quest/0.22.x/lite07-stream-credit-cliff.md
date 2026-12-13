@@ -31,3 +31,9 @@ Decided 2026-12-11 (maintainer, /quest-run): a subscribe past the peer's
 concurrent bidi stream limit fails with an error that names stream credit,
 and the default limit stays as it is (rejected: raise the default stream
 limit; keep the subscribe waiting and report it in stats).
+
+## Waiting
+
+- Maintainer: Which boundary should a fresh lite-07 subscription use? AUTH and each established SUBSCRIBE take one bidi stream each. A new track also needs TRACK until SUBSCRIBE answers (draft sections Transport and Track). At the default grant, the first 9,998 delivered groups but subscriber 9,999 got metadata and no group. Four streams reproduce this on subscriber three.
+  - Count setup credit and test 9,998 delivering, then 9,999 and 10,000 refused for stream credit (Recommended) - preserves continuous demand for on-demand tracks and the existing wire
+  - Keep 9,999 delivering and design a metadata handoff first - needs a way to learn immutable metadata without a concurrent TRACK for arbitrary on-demand tracks
