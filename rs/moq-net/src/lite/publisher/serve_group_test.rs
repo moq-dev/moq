@@ -3314,7 +3314,7 @@ fn lite07_policy_run(
 	let subscriber = track.subscribe(bounds.groups());
 	let whole = lite::Policy::top(ranges.iter().map(lite::Range::policy));
 	let steerings = Steerings::new(Version::Lite07, ranges);
-	let steer = steerings.steer(whole.priority, whole.order, Default::default());
+	let steer = steerings.steer(whole.priority, whole.order);
 	let steer_tx = kio::Producer::new(steer.clone());
 	let transport = crate::driver::Transport::new(session);
 	let group = transport.send_group(crate::priority::group(whole.priority, 0));
@@ -3385,11 +3385,19 @@ fn lite07_a_group_goes_out_at_the_top_range_still_wanting_it() {
 	ranges.insert(1, steering(5, Order::Descending, short));
 	ranges.insert(2, steering(1, Order::Ascending, Duration::MAX));
 	ranges.insert(3, steering(1, Order::Ascending, short));
-	let steer = ranges.steer(9, Order::Ascending, Default::default());
+	let steer = ranges.steer(9, Order::Ascending);
 	assert!(steer.mixed, "the ranges rank at more than one policy");
 	assert_eq!(steer.narrowest, Some(short));
 
-	let covers = ranges.covers([2, 0, 1]);
+	let frontier = |ranges: &Steerings, ids: &[u64]| {
+		let mut members = Membership::default();
+		for &id in ids {
+			members.set(id, ranges.ranges.get(&id).copied());
+		}
+		members.publish();
+		members.frontier
+	};
+	let covers = frontier(&ranges, &[2, 0, 1]);
 	assert_eq!(
 		steer.serving(&covers, None),
 		(policy(5, Order::Descending), Some(short)),
@@ -3406,25 +3414,25 @@ fn lite07_a_group_goes_out_at_the_top_range_still_wanting_it() {
 		"history keeps the group at its own priority"
 	);
 	assert_eq!(
-		steer.serving(&ranges.covers([0, 3]), None),
+		steer.serving(&frontier(&ranges, &[0, 3]), None),
 		(policy(5, Order::Ascending), None),
 		"a range ranked below that ages first lowers nothing"
 	);
 	assert_eq!(
-		steer.serving(&ranges.covers([7]), None),
+		steer.serving(&frontier(&ranges, &[7]), None),
 		(policy(9, Order::Ascending), None),
 		"a retired range leaves the subscription's"
 	);
 	ranges.insert(0, steering(5, Order::Ascending, short));
 	assert_eq!(
-		steer.serving(&ranges.covers([0, 2]), Some(short)),
+		steer.serving(&frontier(&ranges, &[0, 2]), Some(short)),
 		(policy(1, Order::Ascending), None),
 		"a retuned max age moves a group already aged past it"
 	);
 	ranges.remove(1);
 	ranges.remove(2);
 	ranges.remove(3);
-	let steer = ranges.steer(9, Order::Ascending, Default::default());
+	let steer = ranges.steer(9, Order::Ascending);
 	assert!(!steer.mixed, "what is left ranks at one policy");
 	assert_eq!(steer.narrowest, Some(short));
 	assert_eq!(steer.serving(&[], None), (policy(9, Order::Ascending), None));
@@ -7410,4 +7418,127 @@ async fn lite07_end_precedes_blocked_streams_and_reports_expiry() {
 		*log.writes.lock().unwrap(),
 		[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 1, 2]
 	);
+}
+
+#[kio::test]
+async fn lite07_overlap_publishes_only_policies_that_can_win() {
+	let mut track = track_producer("test");
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let ranges = vec![history_at(2, Order::Descending); 1024];
+	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
+	write_group(&mut track, 0, 0);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	run.update(lite::SubscribeUpdate {
+		wanted_group: None,
+		priority: 7,
+		max_delay: None,
+		order: Order::Descending,
+		ranges: lite::Applied::Edit {
+			retired: vec![],
+			added: vec![],
+			retuned: vec![(0, history_at(7, Order::Descending))],
+		},
+	});
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	let group = run.children.iter().next().unwrap();
+	assert_eq!(group.policy.priority, 7);
+	assert_eq!(group.covers.len(), 1);
+}
+
+#[kio::test]
+async fn lite07_placed_join_leaves_older_history() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	track.answers_joins();
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let ranges = [
+		history_at(2, Order::Descending),
+		live_at(Duration::from_secs(10), 7, Order::Descending),
+	];
+	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
+	write_group(&mut track, 0, 0);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
+	track.answer_join(None, None, Some(5), Duration::from_secs(10));
+	run.update(lite07_add(
+		&run,
+		&[(0, ranges[0]), (1, ranges[1])],
+		2,
+		&[history_at(1, Order::Descending)],
+	));
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.children.iter().next().unwrap().policy.priority, 2);
+}
+
+#[kio::test]
+async fn lite07_relay_batches_coverage() {
+	let mut routed = track::Routed::new("test", track::Info::timed());
+	routed.copy.starts_at_keys();
+	let ranges = [history_at(2, Order::Descending)];
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let (mut run, mut writer, _) = lite07_policy_run(session, &routed.copy, &ranges);
+	run.track = routed
+		.logical
+		.consume()
+		.subscribe(Bounds::new(&ranges, None).groups())
+		.await
+		.unwrap();
+	for key in 0..3 {
+		write_group(&mut routed.copy, key, key);
+	}
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.children.len(), 3);
+	track::Subscriber::take_coverage_syncs();
+	run.update(lite07_add(
+		&run,
+		&[(0, ranges[0])],
+		1,
+		&[history_at(7, Order::Descending)],
+	));
+	assert_eq!(track::Subscriber::take_coverage_syncs(), 1);
+}
+
+/// Sweep subsets in sequence so the same counts see both insertions and withdrawals.
+#[test]
+fn lite07_frontier_matches_a_full_scan() {
+	let mut members = Membership::default();
+	let steer = Steer::default();
+	let choices: Vec<_> = (0..8)
+		.map(|id| Steering {
+			policy: lite::Policy {
+				priority: if id < 4 { -1 } else { 1 },
+				order: if id & 2 == 0 {
+					Order::Descending
+				} else {
+					Order::Ascending
+				},
+			},
+			budget: if id % 2 == 0 {
+				Duration::ZERO
+			} else {
+				Duration::from_secs(1)
+			},
+		})
+		.collect();
+	for mask in 0..256 {
+		let mut active = Vec::new();
+		for (id, &choice) in choices.iter().enumerate() {
+			let next = (mask & (1 << id) != 0).then_some(choice);
+			members.set(id as u64, next);
+			active.extend(next);
+		}
+		members.publish();
+		for age in [None, Some(Duration::ZERO), Some(Duration::from_secs(1))] {
+			let wanting = active.iter().filter(|entry| age.is_none_or(|age| entry.budget > age));
+			let top = lite::Policy::top(wanting.clone().map(|entry| entry.policy));
+			let lasts = wanting
+				.clone()
+				.filter(|entry| entry.policy == top)
+				.map(|entry| entry.budget)
+				.max();
+			let change = lasts.filter(|last| wanting.clone().any(|entry| entry.budget > *last));
+			assert_eq!(steer.serving(&members.frontier, age), (top, change));
+		}
+	}
 }

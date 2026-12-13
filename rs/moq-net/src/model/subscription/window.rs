@@ -740,7 +740,7 @@ impl Window {
 		self.ranges.get(&key)
 	}
 
-	/// Each range with the groups it reads, as [`Self::covering`] counts them: a placed span's
+	/// Each range with the groups it reads, as [`Self::coverage`] counts them: a placed span's
 	/// run, or every group up to its end for a range not placed yet.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn reads(&self) -> impl Iterator<Item = (&Range, ops::RangeInclusive<u64>)> + '_ {
@@ -772,39 +772,26 @@ impl Window {
 		covered
 	}
 
-	/// The ranges covering group `key`, by key, each with the budget `range` of its key gives: a
-	/// range not yet placed may cover any group up to its end, as in [`Self::budget`].
+	/// Look up each requested range once for all streaming groups. A pending join
+	/// provisionally covers everything through its end until its placement arrives.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn covering<'a>(&self, key: u64, range: impl Fn(u64) -> Option<&'a Range>) -> Vec<(u64, Duration)> {
-		let placed = (self.spans.iter())
-			.filter(|(_, span)| span.groups.as_ref().is_some_and(|run| run.contains(&key)))
-			.map(|(id, _)| *id);
-		let unplaced = (self.pending.iter().chain(&self.reaching))
-			.copied()
-			.filter(|id| range(*id).is_some_and(|range| !range.is_empty() && range.end.is_none_or(|last| last >= key)));
-		placed
-			.chain(unplaced)
-			.filter_map(|id| range(id).map(|range| (id, range.budget())))
-			.collect()
-	}
-
-	/// Those of `ids` covering group `key`, as [`Self::covering`] counts them, at a lookup each
-	/// rather than a walk over every range.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn covering_among<'a>(&self, key: u64, ids: &[u64], range: impl Fn(u64) -> Option<&'a Range>) -> Vec<u64> {
-		(ids.iter().copied())
-			.filter(|id| {
-				let Some(range) = range(*id) else {
-					return false;
-				};
-				let placed =
-					(self.spans.get(id)).is_some_and(|span| span.groups.as_ref().is_some_and(|run| run.contains(&key)));
-				let unplaced = (self.pending.contains(id) || self.reaching.contains(id))
-					&& !range.is_empty()
-					&& range.end.is_none_or(|last| last >= key);
-				placed || unplaced
-			})
-			.collect()
+	pub fn coverage<'a>(
+		&self,
+		ids: impl Iterator<Item = u64>,
+		range: impl Fn(u64) -> Option<&'a Range>,
+		mut visit: impl FnMut(u64, Option<ops::RangeInclusive<u64>>, bool),
+	) {
+		for id in ids {
+			let pending = self.pending.contains(&id) || self.reaching.contains(&id);
+			let groups = if pending {
+				range(id)
+					.filter(|range| !range.is_empty())
+					.map(|range| 0..=range.end.unwrap_or(u64::MAX))
+			} else {
+				self.spans.get(&id).and_then(|span| span.groups.clone())
+			};
+			visit(id, groups, pending);
+		}
 	}
 
 	/// [`Self::budget`] with each range's staleness taken from `ranges`, by key, rather than

@@ -7,7 +7,7 @@ use crate::{SessionError, datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
-	collections::{HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
 	ops::{Bound, ControlFlow, Range},
 	sync::{
 		Arc, Mutex,
@@ -2565,7 +2565,7 @@ impl Request for SubscribeServe {
 					// them) and the in-flight group machines (so they update via
 					// PriorityHandle::steer). Lite-07 ranges carry their own, by Range ID.
 					let steerings = Steerings::new(shared.version, &msg.ranges);
-					let steer = steerings.steer(msg.priority, msg.order, Default::default());
+					let steer = steerings.steer(msg.priority, msg.order);
 					let steer_tx = kio::Producer::new(steer.clone());
 
 					let session = shared.session.clone();
@@ -3796,7 +3796,7 @@ impl Requested {
 }
 
 /// The part of each group's rank a SUBSCRIBE_UPDATE can move.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Steer {
 	/// The subscription's as a whole: what a group no live range wants goes out at, and the
 	/// order the cursor hands groups out in.
@@ -3807,13 +3807,55 @@ struct Steer {
 	mixed: bool,
 	/// Lite-07: the narrowest budget among the live ranges.
 	narrowest: Option<Duration>,
-	/// Lite-07: the ranges covering each group in flight when an update last edited the
-	/// ranges, by group key, so a group already streaming goes out at the ranges wanting it now.
-	inflight: Arc<std::collections::BTreeMap<u64, Covers>>,
 }
 
-/// The live ranges covering a group, by Range ID, each with how it ranks the group.
-type Covers = Arc<[(u64, Steering)]>;
+/// A stream owns its membership, so reopening a group always starts from the current window.
+/// Only the widest budget at each policy can win, and only if it outlasts all better ones.
+#[derive(Default)]
+struct Membership {
+	ranges: BTreeMap<u64, Steering>,
+	policies: BTreeMap<lite::Policy, BTreeMap<Duration, usize>>,
+	frontier: Arc<[Steering]>,
+}
+
+impl Membership {
+	fn set(&mut self, id: u64, next: Option<Steering>) {
+		if let Some(old) = self.ranges.remove(&id) {
+			let budgets = self.policies.get_mut(&old.policy).expect("counted policy");
+			let count = budgets.get_mut(&old.budget).expect("counted budget");
+			*count -= 1;
+			if *count == 0 {
+				budgets.remove(&old.budget);
+			}
+			if budgets.is_empty() {
+				self.policies.remove(&old.policy);
+			}
+		}
+		if let Some(steering) = next {
+			self.ranges.insert(id, steering);
+			*self
+				.policies
+				.entry(steering.policy)
+				.or_default()
+				.entry(steering.budget)
+				.or_default() += 1;
+		}
+	}
+
+	fn publish(&mut self) {
+		let mut best = Vec::<Steering>::new();
+		for (&policy, budgets) in self.policies.iter().rev() {
+			let (&budget, _) = budgets.last_key_value().expect("counted policy");
+			if best.last().is_none_or(|top| top.budget < budget) {
+				best.push(Steering { policy, budget });
+				if budget == Duration::MAX {
+					break;
+				}
+			}
+		}
+		self.frontier = best.into();
+	}
+}
 
 /// Lite-07: each live range's [`Steering`] by Range ID, with their policies and budgets
 /// counted, so an update costs the ranges it names rather than every live one.
@@ -3864,24 +3906,13 @@ impl Steerings {
 		uncount(&mut self.budgets, steering.budget);
 	}
 
-	/// `ids` that are live, each with its steering, by Range ID.
-	fn covers(&self, ids: impl IntoIterator<Item = u64>) -> Vec<(u64, Steering)> {
-		let mut covers: Vec<_> = (ids.into_iter())
-			.filter_map(|id| Some((id, *self.ranges.get(&id)?)))
-			.collect();
-		covers.sort_unstable_by_key(|(id, _)| *id);
-		covers.dedup_by_key(|(id, _)| *id);
-		covers
-	}
-
 	/// The steer of a subscription at `priority` and `order` as a whole, over these ranges.
-	fn steer(&self, priority: i8, order: Order, inflight: Arc<std::collections::BTreeMap<u64, Covers>>) -> Steer {
+	fn steer(&self, priority: i8, order: Order) -> Steer {
 		Steer {
 			priority,
 			order,
 			mixed: self.policies.len() > 1,
 			narrowest: self.budgets.first_key_value().map(|(budget, _)| *budget),
-			inflight,
 		}
 	}
 }
@@ -3923,19 +3954,6 @@ impl Steering {
 	}
 }
 
-// Compared on every pass of every group stream, so an unchanged map is told by its pointer.
-impl PartialEq for Steer {
-	fn eq(&self, other: &Self) -> bool {
-		self.priority == other.priority
-			&& self.order == other.order
-			&& self.mixed == other.mixed
-			&& self.narrowest == other.narrowest
-			&& (Arc::ptr_eq(&self.inflight, &other.inflight) || self.inflight == other.inflight)
-	}
-}
-
-impl Eq for Steer {}
-
 impl Steer {
 	/// The subscription's priority and order as a whole.
 	fn whole(&self) -> lite::Policy {
@@ -3952,23 +3970,12 @@ impl Steer {
 	///
 	/// Also returns the budget whose aging may lower that policy, `None` once none can: a
 	/// range ranked below it wanting the group for longer.
-	fn serving(&self, covers: &[(u64, Steering)], aged: Option<Duration>) -> (lite::Policy, Option<Duration>) {
-		let wanting = || {
-			(covers.iter())
-				.map(|(_, steering)| *steering)
-				.filter(move |steering| aged.is_none_or(|aged| steering.budget > aged))
-				.map(|steering| (steering.policy, steering.budget))
-		};
-		let rank = |policy: &lite::Policy| (policy.priority, policy.order == Order::Descending);
-		let Some(top) = wanting().map(|(policy, _)| policy).max_by_key(rank) else {
-			return (self.whole(), None);
-		};
-		let lasts = (wanting().filter(|(policy, _)| *policy == top))
-			.map(|(_, budget)| budget)
-			.max()
-			.expect("the top policy wants it");
-		let outlasted = wanting().any(|(policy, budget)| policy != top && budget > lasts);
-		(top, outlasted.then_some(lasts))
+	fn serving(&self, covers: &[Steering], aged: Option<Duration>) -> (lite::Policy, Option<Duration>) {
+		let first = covers.partition_point(|entry| aged.is_some_and(|age| entry.budget <= age));
+		match covers.get(first) {
+			Some(top) => (top.policy, (first + 1 < covers.len()).then_some(top.budget)),
+			None => (self.whole(), None),
+		}
 	}
 }
 
@@ -3976,7 +3983,7 @@ impl Steer {
 /// budgets of `covers` set it, registering `waiter` for the aging that would lower it.
 fn poll_policy(
 	steer: &Steer,
-	covers: &[(u64, Steering)],
+	covers: &[Steering],
 	aged: &mut Option<Duration>,
 	group: &group::Consumer,
 	waiter: &kio::Waiter,
@@ -4428,6 +4435,8 @@ struct TrackRun {
 	steer_tx: kio::Producer<Steer>,
 	/// Lite-07: the live ranges' policies and budgets, which `steer_tx` sums up.
 	steerings: Steerings,
+	/// Provisional membership to revisit once a join resolves, even on an unrelated edit.
+	unplaced: BTreeSet<u64>,
 	/// Lite-07 over a transport with send groups: the subscription's, by priority.
 	groups: Option<Arc<SendGroups>>,
 	// The frame bounds of the requested ranges, which the model leaves to `position_group`.
@@ -4627,6 +4636,7 @@ impl TrackRun {
 			cap,
 			steer_tx,
 			steerings,
+			unplaced: Default::default(),
 			groups,
 			answer,
 			history: VecDeque::new(),
@@ -4712,12 +4722,12 @@ impl TrackRun {
 		let edited = moved.is_some();
 		// A group already in flight goes out at the ranges wanting it now, which an edit may
 		// retire, re-add under a new Range ID, retune, or join.
-		let inflight = self.steer_tx.read().inflight.clone();
-		let inflight = match moved {
-			Some(named) if !self.steerings.ranges.is_empty() => Arc::new(self.recover(&inflight, &named)),
-			_ => inflight,
-		};
-		let steer = self.steerings.steer(upd.priority, upd.order, inflight);
+		if let Some(named) = moved
+			&& self.ctx.version.has_ranges()
+		{
+			self.recover(named);
+		}
+		let steer = self.steerings.steer(upd.priority, upd.order);
 		if *self.steer_tx.read() != steer {
 			let priority = steer.priority;
 			if let Ok(mut value) = self.steer_tx.write() {
@@ -5081,34 +5091,42 @@ impl TrackRun {
 		moved.then_some(named)
 	}
 
-	/// The ranges covering each group in flight once an edit moved the ranges `named` (sorted),
-	/// `inflight` holding them as the last edit left them. A group keeps its entry unless
-	/// `named` takes a range from it or adds one to it, so this costs the groups in flight
-	/// times the ranges named, plus the entries it rebuilds, never a walk over every range.
-	///
-	/// A range the edit leaves alone keeps the groups it covered: the model keeps each by its
-	/// Range ID where it resolved.
-	fn recover(
-		&mut self,
-		inflight: &std::collections::BTreeMap<u64, Covers>,
-		named: &[u64],
-	) -> std::collections::BTreeMap<u64, Covers> {
-		let serves: Vec<(u64, Covers)> = (self.children.iter().chain(&self.opening))
-			.map(|serve| (serve.key, inflight.get(&serve.key).unwrap_or(&serve.covers).clone()))
-			.collect();
-		(serves.into_iter())
-			.map(|(key, covers)| {
-				let joined = self.track.covering_among(key, named);
-				let left = (named.iter()).any(|id| covers.binary_search_by_key(id, |(id, _)| *id).is_ok());
-				if !left && joined.is_empty() {
-					return (key, covers);
+	/// Recheck unresolved joins once per edit. Only changed placements and named
+	/// ranges reach the streams, even when many joins still await an answer.
+	fn recover(&mut self, named: Vec<u64>) {
+		if self.children.is_empty() && self.opening.is_none() {
+			self.unplaced.clear();
+			return;
+		}
+		let mut changes = Vec::new();
+		let pending = std::mem::take(&mut self.unplaced);
+		let ids = named
+			.iter()
+			.copied()
+			.chain(pending.into_iter().filter(|id| named.binary_search(id).is_err()));
+		self.track.coverage(ids, |id, groups, unplaced| {
+			if unplaced {
+				self.unplaced.insert(id);
+				if named.binary_search(&id).is_err() {
+					return;
 				}
-				let kept = (covers.iter())
-					.map(|(id, _)| *id)
-					.filter(|id| named.binary_search(id).is_err());
-				(key, self.steerings.covers(kept.chain(joined)).into())
-			})
-			.collect()
+			}
+			changes.push((id, groups, self.steerings.ranges.get(&id).copied()));
+		});
+		for serve in self.children.iter().chain(&self.opening) {
+			let mut members = serve.members.lock();
+			let mut changed = false;
+			for (id, groups, steering) in &changes {
+				let next = steering.filter(|_| groups.as_ref().is_some_and(|groups| groups.contains(&serve.key)));
+				if members.ranges.get(id).copied() != next {
+					members.set(*id, next);
+					changed = true;
+				}
+			}
+			if changed {
+				members.publish();
+			}
+		}
 	}
 
 	/// Each live range whose start or end resolved since the last update, with them replaced
@@ -6465,12 +6483,21 @@ impl TrackRun {
 
 	/// The live ranges covering the group at `key`, for the policy it goes out at; none when
 	/// no range carries a policy of its own, so the subscription's applies.
-	fn covering(&mut self, key: u64) -> Covers {
-		if self.steerings.ranges.is_empty() {
-			return Covers::default();
+	fn covering(&mut self, key: u64) -> Membership {
+		let mut members = Membership::default();
+		if !self.steerings.ranges.is_empty() {
+			self.track
+				.coverage(self.steerings.ranges.keys().copied(), |id, groups, unplaced| {
+					if unplaced {
+						self.unplaced.insert(id);
+					}
+					if groups.is_some_and(|groups| groups.contains(&key)) {
+						members.set(id, self.steerings.ranges.get(&id).copied());
+					}
+				});
+			members.publish();
 		}
-		let ids = self.track.covering(key).into_iter().map(|(id, _)| id);
-		self.steerings.covers(ids).into()
+		members
 	}
 
 	/// Take the group waiting for stream credit out of line, for one that outranks it, and give
@@ -6502,7 +6529,7 @@ impl TrackRun {
 		// Use the latest steer for new groups so SUBSCRIBE_UPDATE applies to them too.
 		self.ctx.steer_current();
 		let covers = self.covering(key);
-		let (policy, _) = self.ctx.steer_seen.serving(&covers, None);
+		let (policy, _) = self.ctx.steer_seen.serving(&covers.frontier, None);
 		let rank = match &self.ctx.group {
 			Some(_) => Rank::Group,
 			// The subscribe id scopes the group tie-break: one queue serves every
@@ -6772,7 +6799,7 @@ impl UpdateBench {
 		};
 		// Each range ranks its groups by its own policy, as a lite-07 SUBSCRIBE sets it.
 		let steerings = Steerings::new(version, &wire);
-		let steer = steerings.steer(0, Order::default(), Default::default());
+		let steer = steerings.steer(0, Order::default());
 		let steer_tx = kio::Producer::new(steer.clone());
 		let ctx = Subscription {
 			session,
@@ -6987,7 +7014,8 @@ struct GroupServe {
 	/// The times the stream carried, which each FRAME's delta and GROUP_END count from.
 	clock: lite::Clock,
 	/// Lite-07: the live ranges covering the group, as it opened or an update last moved them.
-	covers: Covers,
+	members: kio::Shared<Membership>,
+	covers: Arc<[Steering]>,
 	/// The widest budget among `covers` the group is known to have aged past.
 	aged: Option<Duration>,
 	/// The priority and order the stream is ranked at; see [`Steer::serving`].
@@ -7078,7 +7106,8 @@ impl GroupServe {
 			open: Default::default(),
 			group,
 			clock,
-			covers: Covers::default(),
+			members: Default::default(),
+			covers: Default::default(),
 			aged: None,
 			policy,
 			key,
@@ -7091,9 +7120,22 @@ impl GroupServe {
 		}
 	}
 
-	/// Take a new steer into `ctx`, and with it the ranges `covers` the group at `key` if an
-	/// update edited them. Polled until pending, so the next update wakes the group too.
-	fn poll_steer(ctx: &mut GroupContext, covers: &mut Covers, key: u64, waiter: &kio::Waiter) {
+	/// Follow both the subscription and this stream's own policy frontier.
+	fn poll_steer(
+		ctx: &mut GroupContext,
+		members: &kio::Shared<Membership>,
+		covers: &mut Arc<[Steering]>,
+		waiter: &kio::Waiter,
+	) {
+		while let Poll::Ready(current) = members.poll(waiter, |value| {
+			if Arc::ptr_eq(&value.frontier, covers) {
+				Poll::Pending
+			} else {
+				Poll::Ready(())
+			}
+		}) {
+			*covers = current.frontier.clone();
+		}
 		loop {
 			let seen = &ctx.steer_seen;
 			let Poll::Ready(Ok(value)) = ctx.steer.poll(waiter, |value| match **value != *seen {
@@ -7102,17 +7144,15 @@ impl GroupServe {
 			}) else {
 				return;
 			};
-			if let Some(now) = value.inflight.get(&key) {
-				*covers = now.clone();
-			}
 			ctx.steer_seen = value;
 		}
 	}
 
 	/// This, ranked by the policies of `covers`, the live ranges covering its group.
-	fn covered_by(mut self, covers: Covers) -> Self {
-		self.policy = self.ctx.steer_seen.serving(&covers, None).0;
-		self.covers = covers;
+	fn covered_by(mut self, members: Membership) -> Self {
+		self.policy = self.ctx.steer_seen.serving(&members.frontier, None).0;
+		self.covers = members.frontier.clone();
+		*self.members.lock() = members;
 		self
 	}
 
@@ -7146,7 +7186,7 @@ impl GroupServe {
 	/// returning whether that moved where it ranks.
 	fn poll_rank(&mut self, waiter: &kio::Waiter) -> bool {
 		let ranked = self.rank();
-		Self::poll_steer(&mut self.ctx, &mut self.covers, self.key, waiter);
+		Self::poll_steer(&mut self.ctx, &self.members, &mut self.covers, waiter);
 		let policy = poll_policy(&self.ctx.steer_seen, &self.covers, &mut self.aged, &self.group, waiter);
 		if let Rank::Queue(handle) = &mut self.rank
 			&& policy != self.policy
@@ -7267,7 +7307,7 @@ impl GroupServe {
 					}
 				}
 				// A dropped producer just disables this arm, like the queue arm above.
-				Self::poll_steer(&mut self.ctx, &mut self.covers, self.key, waiter);
+				Self::poll_steer(&mut self.ctx, &self.members, &mut self.covers, waiter);
 				// Before lite-07 the run loop moves the send group itself, and a stream only
 				// follows the order. A lite-07 group's policy also falls as it ages past the
 				// ranges ranked above, moving it to the send group of its new priority.

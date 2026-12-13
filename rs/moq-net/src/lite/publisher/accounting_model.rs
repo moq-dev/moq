@@ -257,7 +257,7 @@ async fn replay_in(ops: &[Op], peer: Peer) -> Option<Replayed> {
 	// policy, and the subscription as a whole by the top one.
 	let whole = lite::Policy::top(asked.iter().map(lite::Range::policy));
 	let steerings = Steerings::new(version, &asked);
-	let steer = steerings.steer(whole.priority, whole.order, Default::default());
+	let steer = steerings.steer(whole.priority, whole.order);
 	let steer_tx = kio::Producer::new(steer.clone());
 	let ctx = Subscription {
 		session: crate::driver::Transport::new(session),
