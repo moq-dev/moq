@@ -869,6 +869,7 @@ fn a_short_group_waits_for_a_staged_replacement() {
 /// upstream may still hold the group.
 #[test]
 #[cfg(feature = "async")]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_cut_group_goes_stale_while_its_track_restages() {
 	for (ceiling, named) in [(None, 1000), (Some(500), 500)] {
 		let routes = Producer::new();
@@ -3561,6 +3562,7 @@ fn a_front_withdraws_a_buffered_old_gap_on_widening() {
 /// max age bound, below a reader's wider budget: the copy asks upstream no wider, so the
 /// verdict answers that reader too.
 #[test]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_front_reports_an_old_verdict_its_copys_bound_decided() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -8890,4 +8892,130 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 		most_inner <= 4,
 		"inner nested front record grew to {most_inner} runs under short skip retention"
 	);
+}
+
+/// A key-order reader over two nested fronts keeps both fronts' records bounded on a sparse
+/// live track whose upstream gives up the keys between groups as superseded (as a
+/// lite-05/06 upstream names them, with no SUBSCRIBE_SKIP), before or after the group above
+/// them lands, or only once the inner front's budget passed them. The inner front reads in
+/// arrival order, so it must report even a run it passed for the outer front's `reported`
+/// record to coalesce it.
+#[test]
+#[cfg(feature = "async")]
+fn nested_fronts_coalesce_superseded_keys_between_groups() {
+	const BASE: u64 = 1_000_003;
+	const SPACING: u64 = 17;
+	#[derive(Clone, Copy, Debug)]
+	enum Drop {
+		Before,
+		After,
+		// Given up only once the group above them aged past the reader's budget.
+		Late,
+	}
+	// Groups a late drop trails the newest by: past the 200 ms budget at 17 ms apart.
+	const LAG: u64 = 20;
+	for drop in [Drop::Before, Drop::After, Drop::Late] {
+		let pool = || crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
+		let (outer_pool, inner_pool) = (pool(), pool());
+		let info = |pool: &crate::cache::Pool| {
+			Arc::new(broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			})
+		};
+		let outer_routes = Producer::new();
+		let outer = track::Request::new(info(&outer_pool), "video")
+			.routes(outer_routes.consume())
+			.accept(crate::track::Info::timed());
+		let inner_routes = Producer::new();
+		let inner = track::Request::new(info(&inner_pool), "video")
+			.routes(inner_routes.consume())
+			.accept(crate::track::Info::timed());
+		let source = track::Producer::new(info(&pool()), "video", crate::track::Info::timed());
+		source.received();
+		inner_routes.serve(source.consume());
+		outer_routes.serve(inner.consume());
+
+		let mut ordered = match outer
+			.consume()
+			.subscribe(Subscription::default().with_max(Duration::from_millis(200)))
+			.poll_ok(&kio::Waiter::noop())
+		{
+			Poll::Ready(Ok(sub)) => sub.ordered(),
+			_ => panic!("outer subscription should resolve"),
+		};
+		let (mut most_outer, mut most_inner) = (0, 0);
+		let mut read = Vec::new();
+		for n in 0..500u64 {
+			let key = BASE + n * SPACING;
+			// The keys between the previous group and this one.
+			let below = key - SPACING + 1..key;
+			if let (Drop::Before, true) = (drop, n > 0) {
+				source.give_up(below.clone(), track::Hole::superseded());
+			}
+			let mut group = source.create_empty(group::Info { start: key }).unwrap();
+			group.write_frame(Frame::new(ts(key), &b"x"[..])).unwrap();
+			group.finish().unwrap();
+			match drop {
+				Drop::After if n > 0 => {
+					source.give_up(below.clone(), track::Hole::superseded());
+				}
+				Drop::Late if n > LAG => {
+					let late = key - LAG * SPACING;
+					source.give_up(late - SPACING + 1..late, track::Hole::superseded());
+				}
+				_ => {}
+			}
+			while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+				if let track::Item::Group(group) = item {
+					read.push(group.start);
+				}
+			}
+			most_outer = most_outer.max(outer_pool.recorded() / crate::model::record::RUN_OVERHEAD);
+			most_inner = most_inner.max(inner_pool.recorded() / crate::model::record::RUN_OVERHEAD);
+		}
+		// Read in key order, each group once, up to the gaps still waiting for a late drop.
+		let lag = match drop {
+			Drop::Late => LAG as usize,
+			_ => 0,
+		};
+		assert!(read.len() + lag >= 500, "{drop:?}: read {} groups", read.len());
+		assert!(
+			read.iter()
+				.enumerate()
+				.all(|(n, key)| *key == BASE + n as u64 * SPACING),
+			"{drop:?}"
+		);
+		// Each group a late drop has yet to settle keeps its told run and the gap below it.
+		assert!(
+			most_outer <= 2 * LAG && most_inner <= 2 * LAG,
+			"{drop:?}: nested front records grew to {most_outer} outer and {most_inner} inner runs"
+		);
+	}
+}
+
+/// A capped reader reports none of the keys it already passed of an ordinary drop crossing
+/// the cap: only a superseded run an arrival-order reader passed untold goes out again.
+#[test]
+#[cfg(feature = "async")]
+fn a_capped_reader_reports_no_passed_keys_of_a_drop_crossing_the_cap() {
+	for key_order in [false, true] {
+		let routes = Producer::new();
+		let a = copy();
+		routes.serve(a.consume());
+		let preferences = track::Preferences::from(Subscription::default().with_max(HOUR));
+		let mut sub = routes.consume().subscribe(preferences, None);
+		let mut record = Record::default();
+		// Passed untold, as a budget fold passes the keys between groups.
+		record.delivered.insert_run(0..6);
+		record.delivered.insert_run(8..10);
+		a.give_up(3..20, track::Hole::Drop);
+		let noop = kio::Waiter::noop();
+		let drop = sub.poll_drop(&mut record, key_order, true, &noop);
+		assert_eq!(drop.map(|(run, _)| run), Poll::Ready(6..8), "key_order={key_order}");
+		// The rest of the run stays queued, crossing the cap.
+		sub.set_range(0, Some(10), &record.delivered);
+		let drop = sub.poll_drop(&mut record, key_order, false, &noop);
+		assert!(drop.is_pending(), "key_order={key_order}: {drop:?}");
+	}
 }

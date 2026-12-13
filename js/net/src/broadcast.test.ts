@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, StreamCode, TooFarBehind } from "./error.ts";
+import { NotFound, StreamCode } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
@@ -746,7 +746,7 @@ test("a fetch of a failed group leaves its unread frames to the pool's expiry", 
 
 		// The idle window reclaims the failed group, which the caller has not read.
 		await clock.advance(Duration.millis(1_500));
-		await expect(group.readFrame()).rejects.toBeInstanceOf(TooFarBehind);
+		await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
 		broadcast.close();
 	} finally {
 		installed.close();

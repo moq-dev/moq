@@ -753,6 +753,36 @@ impl<'a> Stream<'a> {
 		}
 	}
 
+	/// Observe delivery across a reset, independent of [`Self::poll_acked`] and [`Self::release`].
+	///
+	/// Reports how many bytes below `offset` are unsent and how many remain outside the
+	/// acknowledged prefix, initially and as ACKs cover data already sent. Runs inline,
+	/// so the observer must not block or reenter the connection. Observation ends when
+	/// those bytes arrive, the stream settles or the connection closes. Only the initial
+	/// report is guaranteed if already observing or the connection's send window is
+	/// already committed to other observations.
+	///
+	/// # Panics
+	/// If `offset` came from another stream.
+	pub fn observe_acks(&mut self, offset: Offset, mut report: Box<dyn FnMut(u64, u64) + std::marker::Send + Sync>) {
+		let offset = self.own(offset);
+		let sent = self.sent_len().min(offset);
+		let acked = self.acked_len().min(offset);
+		report(offset - sent, offset - acked);
+		if acked < sent
+			&& !self.closed
+			&& let Some(Some(stream)) = self.state.send.get(&self.id)
+		{
+			self.state.observations.get_or_insert_default().register(
+				self.id,
+				stream,
+				offset,
+				self.state.send_window,
+				report,
+			);
+		}
+	}
+
 	/// Whether the peer acknowledged every byte before `offset`, as [`Self::poll_acked`] answers
 	/// it without waiting
 	pub(crate) fn acked(&mut self, offset: Offset) -> Result<bool, Error> {

@@ -5,9 +5,10 @@
 //! lifecycle, and the client may open its extra paths before the first.
 //!
 //! Its honest mode keeps to what correct peers and a lossy network do: no forged, corrupted, or
-//! injected packet, no reset, stop, close, key update, or rebinding, and only the client abandons
-//! a path, and only while another one is live at both ends. Neither end times out idle, so the
-//! run must end connected with every byte written read, except on a stream the reader evicted.
+//! injected packet, no reset, stop, close, or key update, only the client's own rebinding to a
+//! fresh port, and only the client abandons a path, and only while another one is live at both
+//! ends. Neither end times out idle, so the run must end connected with every byte written read,
+//! except on a stream the reader evicted.
 
 use super::*;
 use crate::{ConnectionId, RESET_TOKEN_SIZE, path, range_set::ArrayRangeSet};
@@ -18,8 +19,7 @@ pub(in crate::fuzz) const PREFIX: &[u8] = b"kuic-hostile";
 /// The mode bit that keeps a run honest
 pub(in crate::fuzz) const HONEST: u8 = 1;
 
-/// The mode bit that has both endpoints rotate their connection IDs, which an honest run leaves
-/// off: a rotation's stale NEW_CONNECTION_IDs can fill the retired-CID queue
+/// The mode bit that has both endpoints rotate their connection IDs
 const ROTATE: u8 = 2;
 
 /// The path limits two mode bits pick from
@@ -264,7 +264,7 @@ pub(super) fn run(data: &[u8]) -> bool {
 		extensions: true,
 		multipath: true,
 		max_paths,
-		cid_lifetime: (mode & ROTATE != 0 && !honest)
+		cid_lifetime: (mode & ROTATE != 0)
 			.then(|| Duration::from_millis(LIFETIMES_MS[usize::from(mode >> 4) % LIFETIMES_MS.len()])),
 		honest,
 	});
@@ -476,7 +476,7 @@ fn honest_op(pair: &Pair, op: Op) -> Option<Op> {
 	use paths::Op as Q;
 	Some(match op {
 		Op::Plain(op) => Op::Plain(honest_plain(op)?),
-		Op::Extensions(E::Quiesce { .. } | E::RebindClient)
+		Op::Extensions(E::Quiesce { .. })
 		| Op::Paths(Q::Forge { .. } | Q::Gaps { .. } | Q::NoAckFrequency { .. })
 		| Op::Forge { .. }
 		| Op::Gaps { .. }
@@ -644,14 +644,19 @@ mod tests {
 		assert!(pair.server.conn().unwrap().is_closed());
 	}
 
-	/// Random honest runs at every path limit end connected with every byte read, so the honest
-	/// mode's ops are ones correct peers survive
+	/// Random honest runs at every path limit, with and without rotating connection IDs at each
+	/// lifetime, end connected with every byte read, so the honest mode's ops are ones correct
+	/// peers survive
 	#[test]
 	fn honest_runs_deliver() {
 		let mut rng = StdRng::seed_from_u64(0);
 		for limit in 0..LIMITS.len() as u8 {
-			for _ in 0..8 {
-				let mut data = vec![HONEST | limit << 2];
+			for run_index in 0..8u8 {
+				let rotate = match run_index % 2 {
+					0 => 0,
+					_ => ROTATE | (run_index / 2 % LIFETIMES_MS.len() as u8) << 4,
+				};
+				let mut data = vec![HONEST | rotate | limit << 2];
 				data.extend((0..2048).map(|_| rng.random::<u8>()));
 				run(&data);
 			}

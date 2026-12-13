@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Size;
 
+mod cgroup;
 #[cfg(target_os = "linux")]
 mod psi;
 
@@ -57,7 +58,7 @@ const STEP_MAX: u64 = 64 << 20;
 #[non_exhaustive]
 pub struct Config {
 	/// Target bytes of cached group payload, e.g. "8GiB", "512MB", or a
-	/// percentage of memory like "75%" (respecting the cgroup limit when set).
+	/// percentage of memory like "75%" (respecting the tightest cgroup memory limit when set).
 	/// Unbounded when unset or "none", apart from what `headroom` frees; "0" targets
 	/// nothing past each track's newest group.
 	///
@@ -69,7 +70,7 @@ pub struct Config {
 	pub capacity: Option<Size>,
 
 	/// Target at least this much system memory available, e.g. "2GiB" or "10%".
-	/// Defaults to "10%" (respecting the cgroup limit when set); "none" disables it,
+	/// Defaults to "10%" (respecting the tightest cgroup memory limit when set); "none" disables it,
 	/// and a zero is refused.
 	///
 	/// Runs a background governor that re-sizes the cache as it grows (every
@@ -98,9 +99,7 @@ pub struct Config {
 	/// of a live track and groups reserved for waiting readers within the byte
 	/// budget.
 	///
-	/// When set, this value also caps every track's max age, which determines how
-	/// long a superseded group stays fresh. When unset, the cache uses a 30s idle
-	/// window and tracks keep their advertised max age.
+	/// Defaults to 30s. Tracks keep their advertised max age regardless of this window.
 	#[usage(long = "cache-duration", env = "MOQ_CACHE_DURATION", setting = "cache.duration")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub duration: Option<moq_tokio::cli::Duration>,
@@ -118,8 +117,7 @@ pub struct Config {
 	pub pins: Option<Size>,
 }
 
-/// The relay's resolved cache settings: the shared byte-budget pool plus the
-/// max age ceiling applied to every track.
+/// The relay's shared cache pool and optional headroom governor.
 ///
 /// The headroom governor, when configured, moves into the
 /// [`Driver`](crate::cluster::Driver) that [`Cluster::new`](crate::cluster::Cluster::new)
@@ -136,8 +134,10 @@ pub struct Cache {
 	/// Also what owns the headroom governor; see the type docs.
 	pub pool: cache::Pool,
 
-	/// Ceiling on each track's max age (the latest group of every track never goes
-	/// stale). `None` imposes no ceiling, leaving each track's own max age in force.
+	/// Explicitly configured idle window, before applying the default.
+	#[deprecated(
+		note = "The relay no longer caps track max_age. There is no replacement ceiling. Use pool.expiry() for idle reclamation."
+	)]
 	pub duration: Option<Duration>,
 
 	/// The headroom governor, not yet running.
@@ -145,7 +145,7 @@ pub struct Cache {
 }
 
 impl Config {
-	/// Resolve the size knobs into a shared [`cache::Pool`] and age ceiling,
+	/// Resolve the size knobs into a shared [`cache::Pool`],
 	/// plus the headroom governor when configured.
 	///
 	/// The governor starts only once the [`Cache`] is attached to a cluster and
@@ -154,6 +154,10 @@ impl Config {
 	/// sampling memory behind.
 	///
 	/// Refuses a zero `headroom`: "none" is what turns the governor off.
+	#[expect(
+		deprecated,
+		reason = "Keep the explicitly configured duration available to embedders"
+	)]
 	pub fn init(&self) -> anyhow::Result<Cache> {
 		let headroom = match self.headroom {
 			Some(headroom) => headroom,
@@ -190,7 +194,7 @@ impl Config {
 		}
 
 		if let Some(duration) = duration {
-			tracing::info!(?duration, "cache duration ceiling set");
+			tracing::info!(?duration, "cache idle window set");
 		}
 
 		Ok(Cache {
@@ -201,38 +205,48 @@ impl Config {
 	}
 }
 
-/// Total memory this process can use: the cgroup limit when confined (e.g. a
-/// container), otherwise physical memory.
+/// Total memory this process can use: the tightest cgroup limit when confined (e.g. a
+/// container or a systemd unit's `MemoryMax=` or `MemoryHigh=`), otherwise physical memory.
 pub(crate) fn total_memory() -> anyhow::Result<u64> {
 	let mut sys = system()?;
 	sys.refresh_memory();
-	Ok(match cgroup_limits(&mut sys) {
-		Some(limits) => limits.total_memory,
+	Ok(match cgroup_limit(&mut sys) {
+		Some(limit) => limit.total.min(sys.total_memory()),
 		None => sys.total_memory(),
 	})
 }
 
-/// The memory limits of this process's own cgroup, such as a systemd unit's `MemoryMax`.
+/// The tightest memory limit on this process's own cgroup or its ancestors, such as a
+/// systemd unit's `MemoryMax=` or `MemoryHigh=`.
 ///
-/// Not [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can
-/// see: that is the container's own only under a private cgroup namespace, so a service
-/// limited by its parent cgroup would be sized against the whole host.
-fn cgroup_limits(sys: &mut sysinfo::System) -> Option<sysinfo::CGroupLimits> {
+/// cgroup v2 is read directly ([`cgroup::limit`]); sysinfo answers whenever that finds no
+/// limit, which covers cgroup v1. Not
+/// [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can see:
+/// that is the container's own only under a private cgroup namespace, so a service limited
+/// by its parent cgroup would be sized against the whole host.
+fn cgroup_limit(sys: &mut sysinfo::System) -> Option<cgroup::Limit> {
+	if let Some(limit) = cgroup::limit() {
+		return Some(limit);
+	}
 	let pid = sysinfo::get_current_pid().ok()?;
 	sys.refresh_processes_specifics(
 		sysinfo::ProcessesToUpdate::Some(&[pid]),
 		false,
 		sysinfo::ProcessRefreshKind::nothing(),
 	);
-	sys.process(pid)?.cgroup_limits()
+	let limits = sys.process(pid)?.cgroup_limits()?;
+	Some(cgroup::Limit {
+		total: limits.total_memory,
+		available: limits.free_memory,
+	})
 }
 
-/// Memory this process could still take: its cgroup's room, unless the host as a
-/// whole has less.
+/// Memory this process could still take: its cgroups' room under `memory.max` and
+/// `memory.high`, unless the host as a whole has less.
 fn available(sys: &mut sysinfo::System) -> u64 {
 	sys.refresh_memory();
-	match cgroup_limits(sys) {
-		Some(limits) => limits.free_memory.min(sys.available_memory()),
+	match cgroup_limit(sys) {
+		Some(limit) => limit.available.min(sys.available_memory()),
 		None => sys.available_memory(),
 	}
 }
@@ -382,10 +396,9 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn default_config_enables_expiry_without_clamping_media_time() {
+	fn default_config_enables_expiry() {
 		let cache = Config::default().init().unwrap();
 		assert_eq!(cache.pool.expiry(), Some(cache::DEFAULT_EXPIRY));
-		assert_eq!(cache.duration, None);
 	}
 
 	/// A stock relay is governed; only `none` leaves the pool unbounded, and a zero,
@@ -420,7 +433,7 @@ mod tests {
 	}
 
 	#[test]
-	fn explicit_duration_configures_both_bounds() {
+	fn explicit_duration_sets_the_idle_window() {
 		let duration = Duration::from_secs(5);
 		let config = Config {
 			duration: Some((duration).into()),
@@ -428,7 +441,6 @@ mod tests {
 		};
 		let cache = config.init().unwrap();
 		assert_eq!(cache.pool.expiry(), Some(duration));
-		assert_eq!(cache.duration, Some(duration));
 	}
 
 	/// In-process consumers pin within a finite budget, and a zero budget refuses every pin

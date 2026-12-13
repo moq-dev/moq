@@ -15,7 +15,8 @@ pub struct Files {
 }
 
 impl Files {
-	/// Start watching the parent directories of `paths`. Errors if the OS watcher
+	/// Start watching the parent directories of `paths`, and the directories their
+	/// symlinks resolve to. Errors if the OS watcher
 	/// can't be created or a directory can't be watched (e.g. the inotify
 	/// instance/watch limit is hit). `notify` already falls back to a built-in
 	/// poll watcher on platforms without a native backend, so there's no manual

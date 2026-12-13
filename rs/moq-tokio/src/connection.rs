@@ -54,7 +54,7 @@ async fn close_by(session: moq_net::Session, deadline: kio::clock::Instant) -> R
 /// on like any other failure: settling it too would read the error's kind. Nothing else about
 /// the error's kind matters.
 fn verdict(client: &Client, url: &url::Url, err: &Error) -> Verdict {
-	if !client.reaches(url) {
+	if client.dialable(url).is_err() {
 		return Verdict::Unusable;
 	}
 	match err
@@ -1065,6 +1065,19 @@ impl Connecting {
 	/// since both are decided under one lock.
 	pub async fn close(&self) -> crate::Result<()> {
 		self.connection.clone().close().await
+	}
+
+	/// Stop the loop for every clone, draining an established session as [`Connection::drain`]
+	/// does. A dial still running just stops, decided under the same lock as
+	/// [`close`](Self::close): a session published before the drain gets its GOAWAY, and one
+	/// that establishes after it is aborted, never published.
+	pub async fn drain(&self, timeout: Duration) -> crate::Result<()> {
+		self.connection.clone().drain(timeout).await
+	}
+
+	/// See [`Connection::hold`].
+	pub fn hold(&self) -> Hold {
+		self.connection.hold()
 	}
 
 	/// Observe the first dial's progress, and the connection's after it.
@@ -2910,7 +2923,7 @@ mod tests {
 			config.websocket.enabled = Some(false);
 			let client = config.init(Default::default()).expect("build client");
 			assert!(
-				!client.reaches(&url("wss://localhost/")),
+				client.dialable(&url("wss://localhost/")).is_err(),
 				"a disabled WebSocket reaches nothing"
 			);
 		}

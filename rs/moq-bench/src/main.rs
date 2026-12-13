@@ -13,7 +13,7 @@ pub use range::Range;
 pub use stats::Stats;
 
 use connection::{Role, Rolled};
-use rand::RngExt;
+use rand::{RngExt, SeedableRng};
 
 fn main() -> anyhow::Result<()> {
 	let mut config = Config::load()?;
@@ -37,9 +37,14 @@ async fn generate(config: Config) -> anyhow::Result<()> {
 	let config = Arc::new(config);
 	let client = config.client.clone().init(config.quic.clone())?;
 	// Finish rolling before starting tasks or reporting, so every line has fixed targets.
-	let mut rng = rand::rng();
+	let run_id = rand::rng().random::<u64>();
+	let mut rng = if config.publishers.is_some() {
+		rand::rngs::StdRng::seed_from_u64(config.seed)
+	} else {
+		rand::rngs::StdRng::from_rng(&mut rand::rng())
+	};
 	let count = config.connections().sample(&mut rng).max(1);
-	let run_id = rng.random_range(0..=u64::MAX);
+
 	let connections = roll(&config, run_id, count, &mut rng);
 	let mut targets = stats::Targets {
 		connections: count,
@@ -95,7 +100,7 @@ async fn generate(config: Config) -> anyhow::Result<()> {
 		};
 		tasks.spawn(async move {
 			kio::clock::sleep(delay).await;
-			connection::run(ctx).await;
+			connection::run(ctx).await
 		});
 	}
 
@@ -107,12 +112,17 @@ async fn generate(config: Config) -> anyhow::Result<()> {
 		}
 	};
 
-	let drained = async { while tasks.join_next().await.is_some() {} };
+	let drained = async {
+		while let Some(result) = tasks.join_next().await {
+			result??;
+		}
+		anyhow::bail!("all benchmark connections ended")
+	};
 
 	tokio::select! {
 		_ = stop => tracing::info!("duration elapsed, stopping"),
 		_ = tokio::signal::ctrl_c() => tracing::info!("interrupted, stopping"),
-		_ = drained => anyhow::bail!("all benchmark connections ended"),
+		result = drained => return result,
 		// The reporter only returns on a stats-output failure; die loudly rather
 		// than exit green with a partial JSONL file.
 		res = &mut reporter => res??,
@@ -123,6 +133,12 @@ async fn generate(config: Config) -> anyhow::Result<()> {
 	tasks.shutdown().await;
 	client.close().await;
 
+	if config.publishers.is_some() {
+		anyhow::ensure!(
+			stats.messages.load(std::sync::atomic::Ordering::Relaxed) > 0,
+			"churn delivered no lossless messages"
+		);
+	}
 	stats.ensure_delivery(config.expects_delivery())
 }
 
@@ -131,16 +147,23 @@ fn roll(config: &Config, run_id: u64, count: u64, rng: &mut impl rand::RngExt) -
 	let fanout = config
 		.fanout()
 		.map(|name| format!("{}/{run_id:08x}/{name}", config.name()));
+	let mut churn = config
+		.publishers
+		.map(|publishers| connection::churn::Plan::new(publishers, kio::clock::now().saturating_add(config.startup())));
 	(0..count)
 		.map(|i| {
 			let role = match &fanout {
 				Some(path) if i == 0 => Role::FanoutPublisher { path: path.clone() },
 				Some(path) => Role::FanoutSubscriber { path: path.clone() },
-				None => Role::Mesh,
+				None => match &mut churn {
+					Some(plan) => Role::Churn(plan.assign(i, rng)),
+					None => Role::Mesh,
+				},
 			};
 			let (broadcasts, subscribe) = match &role {
 				Role::FanoutPublisher { .. } => (1, 0),
 				Role::FanoutSubscriber { .. } => (0, 1),
+				Role::Churn(slot) => slot.targets(i),
 				Role::Mesh => (config.broadcasts().sample(rng), config.subscribe().sample(rng)),
 			};
 			(

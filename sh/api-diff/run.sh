@@ -123,9 +123,9 @@ compare() {
 # crate has made private as `_X`, and no longer defines publicly, is left off the baseline
 # too, so the hooks it gated don't read as removed.
 rust() {
-    local name kinds lib id path index version features status log target private public dir result other
-    local crates=() libs=() versions=() ids=() current=() baseline=()
-    local -A released=() isolated=() isolated_released=()
+    local name kinds lib id path index version features status log target private public dir result source view
+    local crates=() libs=() versions=() ids=() current=() baseline=() relocated=() logs=()
+    local -A released=() isolated=() isolated_released=() sources=() source_ids=() source_features=() documented=()
     local manifest=$out/rust/baseline/Cargo.toml
     mkdir -p "$out/rust/baseline/src"
     : >"$out/rust/baseline/src/lib.rs"
@@ -141,6 +141,13 @@ rust() {
     while read -r name kinds lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
         [[ ",$kinds," == *,lib,* || ",$kinds," == *,rlib,* ]] || continue
+        # Any published library may be where another crate's items moved to (see reexports.py).
+        source_ids[$lib]=$id
+        if [[ $private == "[]" ]]; then
+            source_features[$lib]=--all-features
+        else
+            source_features[$lib]=--features=$(jq -r 'join(",")' <<<"$public")
+        fi
         wanted rust "$name" || continue
         # The sparse index shards names by length: 3/k/kio, ha/ng/hang.
         case ${#name} in
@@ -234,27 +241,14 @@ rust() {
             --current-rustdoc "$target/doc/${libs[$i]//-/_}.json" >"$log" 2>&1 || status=$?
         case "$status" in
             0) row "$name" "${versions[$i]}" unchanged ;;
-            # Keep each failed lint's title and the items it failed on, with
-            # paths relative to the checkout or the crates.io source.
             100)
-                result="break"
-                # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
-                # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
-                # a moq-net release with the move is published: 0.22.2 shipped from `release`
-                # without it.
-                # Only item-level lints fire on a crate move; member-level ones (methods,
-                # variants, fields) still read as a break. Test empty output, not `grep -q`,
-                # which exits early and lets SIGPIPE under pipefail fake a match.
-                other=$(grep -E '^--- failure ' "$log" |
-                    grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
-                if [[ $name == moq-net && -z $other ]] &&
-                    jq -e --arg v "${versions[$i]}" 'any(.packages[]; .name == "moq-net" and .version == $v
-                        and .source != null and all(.dependencies[]; .name != "kixel-net"))' <<<"$metadata" >/dev/null &&
-                    only_moved "$target/doc/moq_net.json" "$log"; then
-                    result=re-exported
+                # cargo-semver-checks sees one crate's rustdoc JSON, where an item moved to another
+                # crate and re-exported at its old path reads as removed: settled below.
+                if sources[$i]=$(python3 sh/api-diff/reexports.py sources "$target/doc/${libs[$i]//-/_}.json" "$log"); then
+                    relocated+=("$i")
+                else
+                    row "$name" "${versions[$i]}" break "$(semver_body "$log")" text
                 fi
-                row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
-                    sed -E "/^Description:$/,/^ +impl: /d; s|$root/||g; s|[^ ]*/registry/src/[^/]+/||g")" text
                 ;;
             *)
                 cat "$log" >&2
@@ -263,48 +257,59 @@ rust() {
                 ;;
         esac
     done
+
+    # Each moved item against its released definition, through a view of the crate it moved to
+    # that re-exports it at its old path. After every crate's own check, since documenting a
+    # source with its public features alone overwrites its JSON from the shared build.
+    for i in "${relocated[@]}"; do
+        name=${crates[$i]}
+        lib=${released["$name ${versions[$i]}"]}
+        result=re-exported
+        logs=("$out/rust/$name.log")
+        for source in ${sources[$i]}; do
+            if [[ ! -v "source_ids[$source]" ]]; then
+                echo "api-diff: $name re-exports $source, which is no published library of this workspace" >&2
+                result="break"
+                continue
+            fi
+            if [[ ! -v "documented[$source]" ]]; then
+                RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json" \
+                    cargo doc --locked --no-deps "${source_features[$source]}" -p "${source_ids[$source]}"
+                cp "$target/doc/$source.json" "$out/rust/source-$source.json"
+                documented[$source]=1
+            fi
+            view=$out/rust/$name-in-$source
+            if ! python3 sh/api-diff/reexports.py view "$target/doc/${libs[$i]//-/_}.json" \
+                "$out/rust/source-$source.json" >"$view.json"; then
+                result="break"
+                continue
+            fi
+            status=0
+            cargo semver-checks check-release --color never --release-type minor -p "$name" \
+                --baseline-rustdoc "$target/api-diff-baseline/doc/${lib//-/_}.json" \
+                --current-rustdoc "$view.json" >"$view.log" 2>&1 || status=$?
+            case "$status" in
+                0) ;;
+                100)
+                    python3 sh/api-diff/reexports.py verify "$target/doc/${libs[$i]//-/_}.json" \
+                        "$out/rust/source-$source.json" "$view.log" || { result="break" && logs+=("$view.log"); }
+                    ;;
+                *)
+                    cat "$view.log" >&2
+                    echo "cargo semver-checks failed on $name's items in $source with exit code $status" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+        row "$name" "${versions[$i]}" "$result" "$(semver_body "${logs[@]}")" text
+    done
 }
 
-# Whether every item a semver-checks `log` reports missing is one the current crate's
-# rustdoc `json` re-exports from kixel-net, by kind and name, or sits under a module it
-# re-exports, so an item removed rather than moved still breaks (see moq-net in rust()).
-# A log it finds no item in fails, so a change in its format can't pass a removal.
-only_moved() {
-    local reexported
-    reexported=$(jq -r '.paths as $paths | .index[]
-        | select(.inner.use? and (.inner.use.source | startswith("kixel_net::")))
-        | "\($paths[.inner.use.id | tostring].kind) \(.inner.use.name)"' "$1")
-    awk -v reexported="$reexported" '
-        BEGIN {
-            split("struct enum trait function module union pub_module_level_const pub_static declarative_macro", lints, " ")
-            split("struct enum trait function module union constant static macro", kinds, " ")
-            for (i in lints) kind[lints[i] "_missing"] = kinds[i]
-            n = split(reexported, lines, "\n")
-            for (i = 1; i <= n; i++) {
-                split(lines[i], f, " ")
-                moved[f[1] " " f[2]] = 1
-                if (f[1] == "module") modules[f[2]] = 1
-            }
-        }
-        /^--- failure / { lint = $3; sub(/:$/, "", lint); failed = 0; next }
-        /^Failed in:$/ { failed = 1; next }
-        failed && /^  / {
-            item = $0
-            sub(/(, previously)? in file .*/, "", item)
-            words = split(item, word, " ")
-            segments = split(word[words], segment, "::")
-            ok = (kind[lint] " " segment[segments]) in moved
-            for (i = 1; i < segments && !ok; i++) ok = segment[i] in modules
-            items++
-            if (!ok) {
-                print "api-diff: " lint " " word[words] " is not re-exported from kixel-net" > "/dev/stderr"
-                bad = 1
-            }
-            next
-        }
-        { failed = 0 }
-        END { exit bad || !items }
-    ' "$2"
+# Each failed lint's title and the items it failed on in the semver-checks logs, with
+# paths relative to the checkout or the crates.io source.
+semver_body() {
+    grep -hvE '^ *(Parsing|Parsed|Checked|Finished) ' "$@" |
+        sed -E "/^Description:$/,/^ +impl: /d; s|$root/||g; s|[^ ]*/registry/src/[^/]+/||g"
 }
 
 # Each published `@moq/*` package's committed API reports against reports this

@@ -22,7 +22,7 @@ pub(super) struct SendBuffer {
 	/// Acknowledged ranges which couldn't be discarded yet as they don't include the earliest
 	/// offset in `unacked`
 	// TODO: Recover storage from these by compacting (#700)
-	acks: RangeSet,
+	pub(super) acks: RangeSet,
 	/// Previously transmitted ranges deemed lost
 	retransmits: RangeSet,
 }

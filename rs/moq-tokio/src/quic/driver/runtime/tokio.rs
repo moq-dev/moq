@@ -105,7 +105,7 @@ mod tests {
 			segment_size: None,
 			src_ip: None,
 		};
-		let result = std::future::poll_fn(|cx| slot.poll_send(&transmit, cx)).await;
+		let result = std::future::poll_fn(|cx| slot.poll_send(&transmit, crate::quic::driver::Payload::Data, cx)).await;
 
 		let err = result.expect_err("an unroutable send must reach the connection");
 		assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);
