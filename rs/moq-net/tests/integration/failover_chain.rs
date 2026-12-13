@@ -241,3 +241,95 @@ async fn a_fetch_held_past_the_linger_moves_off_a_dying_route() {
 	let frame = kio::clock::timeout(PATIENCE, rx.next()).await.expect("group 0 hung");
 	assert_eq!(frame.unwrap().unwrap(), Some(payload(0, 1)));
 }
+
+/// The serving session dies before it can carry the end. Only the backup can
+/// supply it, and only if it can still subscribe when the failure is detected.
+async fn finish_during_outage(withdraw: bool) {
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let publisher = produce_origin(1);
+	let a = produce_origin(2);
+	let b = produce_origin(3);
+	let edge = produce_origin(4);
+	let broadcast = publisher.route("live", origin::RouteOptions::hidden()).unwrap();
+	let mut track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	broadcast.announce().unwrap();
+	let _primary_upstream = link(version, &publisher, &a).await;
+	let upstream = link(version, &publisher, &b).await;
+	let primary = link(version, &a, &edge).await;
+	let viewer = produce_origin(5);
+	let _downstream = link(version, &edge, &viewer).await;
+	let remote = viewer
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let video = remote.track("video").unwrap();
+	let mut sub = video.subscribe(track::Subscription::default()).await.unwrap();
+	let mut first = track.append_next(payload(0, 0)).unwrap();
+	let mut partial = sub.recv_group().await.unwrap().unwrap();
+	assert!(partial.read_frame().await.unwrap().is_some());
+	track.append_next(payload(1, 0)).unwrap().finish().unwrap();
+	assert_eq!(sub.recv_group().await.unwrap().unwrap().start, 1);
+	let _backup = priced_link(version, &b, &edge, Some(1000)).await;
+	settle().await;
+
+	// The primary goes silent before the last frame and the declared end.
+	primary.server_transport.hold_writes();
+	first.write_frame(Frame::new(first.at_start(), payload(0, 1))).unwrap();
+	first.finish().unwrap();
+	let end = track::Position::group(2);
+	track.finish_at(end).unwrap();
+
+	if withdraw {
+		broadcast.withdraw();
+	}
+	kio::clock::sleep(Duration::from_secs(10)).await;
+	primary.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	primary.client.abort(Error::Stream(moq_net::StreamError::Cancel));
+	drop(partial);
+	let result = kio::clock::timeout(PATIENCE, sub.finished()).await.expect("end hung");
+
+	if withdraw {
+		assert!(result.is_err(), "no route could have supplied an end: {result:?}");
+		return;
+	}
+	assert_eq!(result.unwrap(), end);
+	kio::clock::sleep(Duration::from_millis(250)).await;
+	// Lite-07 fetches use a bounded SUBSCRIBE. Count it on the publisher link
+	// to rule out a hit on either relay.
+	const SUBSCRIBE: u8 = 2;
+	let requests = || {
+		upstream
+			.client_transport
+			.bidi_types()
+			.into_iter()
+			.filter(|kind| *kind == SUBSCRIBE)
+			.count()
+	};
+	let before = requests();
+	let mut group = kio::clock::timeout(PATIENCE, video.fetch_group(0, None))
+		.await
+		.expect("fetch hung")
+		.unwrap();
+	for frame in 0..2 {
+		assert_eq!(
+			group.read_frame().await.unwrap().unwrap().payload.to_vec(),
+			payload(0, frame)
+		);
+	}
+	assert!(group.read_frame().await.unwrap().is_none());
+	assert!(requests() > before, "the backup must serve the missing group");
+}
+
+#[kio::test]
+async fn fetch_after_failover_and_finish() {
+	finish_during_outage(false).await;
+}
+
+#[kio::test]
+async fn withdrawal_before_failover_cannot_invent_an_end() {
+	finish_during_outage(true).await;
+}
