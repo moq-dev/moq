@@ -535,8 +535,11 @@ impl<K: Copy, D> Schedule<K, D> {
 	}
 
 	fn pop_next(&mut self) -> Option<Next<K>> {
+		if let Some(next) = self.ungrouped.pop(None) {
+			return Some(next);
+		}
 		let group = self.turn()?;
-		Some(self.queue(group).pop(group).expect("checked non-empty"))
+		Some(self.groups[group].queue.pop(Some(group)).expect("checked non-empty"))
 	}
 
 	/// The frame bytes of the datagram [`Self::pop`] returns next, or `None` when a stream or
@@ -544,21 +547,21 @@ impl<K: Copy, D> Schedule<K, D> {
 	///
 	/// It turns the round robin as far as that `pop` would, which takes nothing.
 	pub(super) fn next_datagram(&mut self) -> Option<usize> {
-		let group = self.turn()?;
-		let queue = self.queue(group);
+		let queue = match self.ungrouped.next.is_some() || !self.ungrouped.items.is_empty() {
+			true => &self.ungrouped,
+			false => {
+				let group = self.turn()?;
+				&self.groups[group].queue
+			}
+		};
 		match queue.items.last_key_value() {
 			Some((_, Item::Datagram(_, frame))) if queue.next.is_none() => Some(*frame),
 			_ => None,
 		}
 	}
 
-	/// The queue whose turn it is to send, the ungrouped one with `None`, turning the round robin
-	/// past groups out of credit
-	fn turn(&mut self) -> Option<Option<usize>> {
-		if self.ungrouped.next.is_some() || !self.ungrouped.items.is_empty() {
-			return Some(None);
-		}
-
+	/// The group whose turn it is to send, turning the round robin past groups out of credit
+	fn turn(&mut self) -> Option<usize> {
 		loop {
 			let mut level = self.levels.last_entry()?;
 			let group = *level.get();
@@ -572,8 +575,7 @@ impl<K: Copy, D> Schedule<K, D> {
 				*level.get_mut() = group_state.ring.expect("a level's head is ringed").next;
 				continue;
 			}
-
-			return Some(Some(group));
+			return Some(group);
 		}
 	}
 

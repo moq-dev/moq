@@ -4949,10 +4949,10 @@ impl<R: Route> Conn<R> {
 			Some(max_size)
 		} else if space_id == SpaceId::Data
 			&& ack_eliciting
-			&& numbers.pending_acks.can_send_with_other_frames()
 			&& numbers
 				.pending_acks
 				.held_since(now, self.ack_frequency.max_ack_delay / 2)
+			&& numbers.pending_acks.can_send_with_other_frames()
 		{
 			let behind = self
 				.streams
