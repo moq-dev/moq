@@ -1499,8 +1499,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// Queue what a late frame's acquisition held back on the `clock` it was opened on, dropping
 	/// what is late there. A track whose last frame held still lags the step stays suspected
 	/// from its frame before it, so its next frames are judged against that again and kept out
-	/// of the fit, rather than taken as the track's new phase, and keeps whether the hold
-	/// found its lag growing.
+	/// of the fit, rather than taken as the track's new phase, and keeps when its unbroken run
+	/// of growing holds began, or ends it when this hold did not grow.
 	fn settle(&mut self, acquire: Acquire<K, T>, clock: Clock, grew: bool) {
 		let Opened::Lag(from) = acquire.opened else {
 			unreachable!("only a late frame's acquisition settles back on its clock");
