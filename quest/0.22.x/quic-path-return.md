@@ -1,14 +1,16 @@
-# [M] A path that's back is used within an RTT
+# [M] A trunk catches up inside its delay after an outage
 
 ## Goal
 
-After a link outage in either direction, `kuic` resumes sending within
-about one RTT of the path's return, and the outage doesn't leave smoothed RTT
-inflated. Today a 5 s one-way outage leaves the relay's next send 2.4 s after
-the link returns, on its backed-off probe timer. A two-way outage raises
-smoothed RTT from 105 ms to between 0.74 and 0.99 s, and puts the next send
-0.95 to 7.76 s after the return. The consumer is MPEG-TS trunks under a fixed
-`moq export ts --delay`, which compete with SRT on outage loss.
+After a link outage in either direction, an MPEG-TS trunk catches up inside
+its `moq export ts --delay`, graded on the relay matrix of
+[moq-dev/moq#8559](https://github.com/moq-dev/moq/issues/8559) (`--delay`
+2 s, 5.75 s, and 11.71 s), and the outage doesn't leave smoothed RTT inflated.
+Today a 5 s outage leaves the relay unheard for about 2 s after the link
+returns, on its backed-off probe timer, so what it produces after the return
+misses a 2 s delay. A two-way outage raises smoothed RTT from 105 ms to between
+0.74 and 0.99 s. The consumer is MPEG-TS trunks, which compete with SRT on
+outage loss.
 
 ## Plan
 
@@ -22,35 +24,24 @@ issue reasons it but has not isolated it. (Superseded 2026-12-08, maintainer,
 `/quest-plan`: re-opened in `/quest/0.24/quic-careful-resume.md` with a
 measure-first redial-ramp precondition.)
 
-Verified in `kuic`'s connection code:
+Decided 2026-12-13 (maintainer,
+[moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562#issuecomment-7675718043)):
+✅ restate the Goal as "after an outage, a trunk catches up inside its
+`moq export ts --delay`", graded on the issue's relay matrix, and pick the
+least aggressive Data-space PTO backoff cap that meets it (likely 2^2), plus
+the RTT fix (rejected: cap at 2^1 to meet the old "within about one RTT"
+wording, which the import agent wrote rather than the maintainer; cap at 2^2
+without regrading; RTT fix only).
 
-- One-way outage. `on_loss_detection_timeout` arms `probe_when_heard` once
-  ([moq-dev/moq#6178](https://github.com/moq-dev/moq/pull/6178)), and
-  `Path::on_heard` clears it on the first packet heard. In a one-way outage,
-  the subscriber's own packets spend it while the relay's direction is still
-  dead, so nothing remains to fire when that direction returns.
-  `pto_time_and_space` then waits out `pto_base * 2^pto_count`.
-- Two-way outage. `RttEstimator::update` takes the first acknowledgment after
-  the return as an ordinary sample, which spans the outage (about 5 s), with
-  no outlier guard.
-- Additional root causes reported by `kixel-ai/kixel.ai` m1 (`quest/m1/fleet/flap-stall.md`,
-  promoted to m1 on 2026-11-26): a stretched `3 * PTO` (~29 s) idle timeout
-  after a link flap and a full congestion window holding back ACKs on path
-  return. Check both alongside the probe and RTT fixes above.
-
-Recommended fixes, to be confirmed by measurement:
-
-- Keep the heard-probe armed until new data is acknowledged, rate-limited so
-  a one-way outage doesn't send a probe per packet received (#6178's
-  concern).
-- Keep a sample out of smoothed RTT when its packet was sent before a probe
-  timeout that went unanswered. RFC 9002 leaves this to the implementation.
-
-Grade on the issue's shape (20 Mb/s `cake`, 100 ms RTT, a 9.95 Mb/s
-multiplex, 5 s outage one-way and both ways, three replicates) and on
-bufferbloat: time from the return to the first send and to the multiplex's
-rate, and video lost under `--delay` 2 s, 5.75 s, and 11.71 s. Report
-spurious probes during the outage.
+[moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562) carries the
+RTT fix, a Data-space backoff cap, and `rs/kuic/src/tests/outage.rs`, which
+grades the matrix in simulation: a trunk catches up inside a delay when
+everything produced from the return on reaches the subscriber within it. No
+cap meets every cell. Short-queued, the 2 s cell fails one-way toward the
+subscriber and both ways at every cap, because the congestion controller's
+response to the outage's losses holds the rate under the multiplex's for 1 to
+2.5 s after the path is found. The PR's `## Waiting` holds that decision and
+the cap's cost on a peer that keeps talking without acknowledging.
 
 Public API: none. Wire: none.
 

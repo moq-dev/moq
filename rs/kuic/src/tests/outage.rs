@@ -1,6 +1,10 @@
-//! A trunk through a link outage: a server streaming a constant multiplex to a client over a
-//! 20 Mb/s, 100 ms path loses one or both directions for 5 s, and the path coming back is used
-//! within about a round trip, with the outage leaving no trace in the round-trip estimate
+//! A trunk through a link outage: a server streams a constant multiplex to a client over a
+//! 20 Mb/s, 100 ms path, one stream per group with the newest first, as a relay serves a delayed
+//! export, and loses one or both directions for 5 s. It is graded on the playout delays of the
+//! relay matrix in moq-dev/moq#8559 (`moq export ts --delay`): the trunk catches up inside a
+//! delay when everything produced from the link's return on reaches the client within it.
+
+use std::collections::HashMap;
 
 use super::*;
 use crate::sim::{Bottleneck, Link};
@@ -11,7 +15,7 @@ const RTT: Duration = Duration::from_millis(100);
 const RATE: u64 = 2_500_000;
 /// The multiplex's rate, 9.95 Mb/s
 const MUX: u64 = 1_243_750;
-/// How often the server writes the multiplex
+/// How often the server produces the multiplex
 const TICK: Duration = Duration::from_millis(10);
 /// How long each stream carries the multiplex, as MoQ opens one per group
 const GROUP: Duration = Duration::from_secs(1);
@@ -19,6 +23,15 @@ const GROUP: Duration = Duration::from_secs(1);
 const OUTAGE: Duration = Duration::from_secs(5);
 /// moq-tokio's idle timeout, from which the keep-alive interval derives
 const IDLE: Duration = Duration::from_secs(10);
+/// The relay matrix's `moq export ts --delay`s
+const DELAYS: [Duration; 3] = [
+	Duration::from_millis(2_000),
+	Duration::from_millis(5_750),
+	Duration::from_millis(11_710),
+];
+/// How long the measured runs last after the return: past the longest delay, so what is produced
+/// for a few seconds after the return is judged under each
+const AFTER: Duration = Duration::from_secs(15);
 
 /// Which directions the outage takes down
 #[derive(Clone, Copy, Debug)]
@@ -53,100 +66,192 @@ impl Queue {
 
 /// What the client saw after the link came back
 #[derive(Debug)]
+#[expect(dead_code, reason = "printed by `measure`")]
 struct Recovery {
 	/// From the return until the client first heard the server
 	heard: Duration,
-	/// From the return until the client held every stream the server opened before it
+	/// From the return until the client read everything produced before it
 	caught_up: Option<Duration>,
+	/// The most a byte produced in the second after the return took to reach the client, or
+	/// has waited if it never did
+	late: Duration,
+	/// What missed each of [`DELAYS`]
+	missed: [Missed; DELAYS.len()],
 	/// The server's smoothed round trip before the outage, and the most it reached after
 	rtt: (Duration, Duration),
 	/// The datagrams the server sent during the outage
 	sent_down: u64,
 }
 
-/// The server's multiplex: one stream per [`GROUP`], written every [`TICK`]
+/// The multiplex that missed a delay, as playout time
+#[derive(Debug)]
+struct Missed {
+	/// Produced during the outage
+	before: Duration,
+	/// Produced from the return on, which a trunk that catches up inside the delay never misses
+	after: Duration,
+}
+
+/// The multiplex produced at one tick
+struct Run {
+	at: Instant,
+	/// Where the run starts in its group's stream
+	offset: u64,
+	len: u64,
+	/// The bytes of it the client read, and when
+	read: Vec<(u64, Instant)>,
+}
+
+impl Run {
+	/// When the client held all of it
+	fn whole(&self) -> Option<Instant> {
+		let read = self.read.iter().map(|&(n, _)| n).sum::<u64>();
+		(read == self.len).then(|| self.read.iter().map(|&(_, at)| at).max().unwrap_or(self.at))
+	}
+
+	/// The bytes of it that reached the client within `delay`
+	fn within(&self, delay: Duration) -> u64 {
+		self.read
+			.iter()
+			.filter(|&&(_, at)| at - self.at <= delay)
+			.map(|&(n, _)| n)
+			.sum()
+	}
+}
+
+/// A group's stream on the server
+struct Group {
+	id: StreamId,
+	opened: Instant,
+	/// The bytes produced so far
+	produced: u64,
+	/// The bytes produced that the stream has not taken yet, as a relay's cache holds them
+	pending: u64,
+	ended: bool,
+}
+
+/// The server's multiplex, one group per [`GROUP`], produced every [`TICK`]
 struct Mux {
-	stream: Option<(StreamId, Instant)>,
 	next: Instant,
-	/// The bytes the server's streams took
-	written: u64,
-	/// The client's streams still open
-	reading: Vec<StreamId>,
-	/// The last stream opened before the return, once the link is back
-	cut: Option<StreamId>,
-	/// The bytes the client read of streams up to `cut`, or of all before it is set
-	read: u64,
+	/// The groups whose streams still take bytes, oldest first
+	groups: Vec<Group>,
+	/// The groups opened so far, each a priority above the one before, so the newest goes first
+	sequence: i64,
+	runs: Vec<Run>,
+	/// Each stream's runs, as indices into `runs` in offset order
+	ledger: HashMap<StreamId, Vec<usize>>,
+	/// The client's streams still open, and how far each was read
+	reading: Vec<(StreamId, u64)>,
 }
 
 impl Mux {
 	fn new(now: Instant) -> Self {
 		Self {
-			stream: None,
 			next: now,
-			written: 0,
+			groups: Vec::new(),
+			sequence: 0,
+			runs: Vec::new(),
+			ledger: HashMap::new(),
 			reading: Vec::new(),
-			cut: None,
-			read: 0,
 		}
 	}
 
-	/// End the group the link comes back in, so the streams opened before the return hold all
-	/// and only what was written before it
-	fn cut(&mut self, pair: &mut Pair, server_ch: ConnectionHandle) {
-		if let Some((s, _)) = self.stream.take() {
-			let _ = pair.server_send(server_ch, s).finish();
-			self.cut = Some(s);
-		}
-	}
-
-	/// Write what is due by `now` and read what arrived
+	/// Produce what is due by `now`, write what the streams take, and read what arrived
 	fn pump(&mut self, pair: &mut Pair, (client_ch, server_ch): (ConnectionHandle, ConnectionHandle)) {
 		while self.next <= pair.time {
 			let at = self.next;
 			self.next = at.saturating_add(TICK);
-			if let Some((s, opened)) = self.stream
-				&& at - opened >= GROUP
+			if let Some(group) = self.groups.last_mut()
+				&& at - group.opened >= GROUP
 			{
-				let _ = pair.server_send(server_ch, s).finish();
-				self.stream = None;
+				group.ended = true;
 			}
-			let s = match self.stream {
-				Some((s, _)) => s,
-				None => {
-					let Some(s) = pair.server_streams(server_ch).open(Dir::Uni, Default::default()) else {
-						continue;
-					};
-					self.stream = Some((s, at));
-					s
+			if self.groups.last().is_none_or(|group| group.ended) {
+				let options = send::Options {
+					group: None,
+					priority: self.sequence,
+				};
+				let id = (pair.server_streams(server_ch).open(Dir::Uni, options)).expect("a group's stream");
+				self.sequence += 1;
+				self.groups.push(Group {
+					id,
+					opened: at,
+					produced: 0,
+					pending: 0,
+					ended: false,
+				});
+			}
+			let group = self.groups.last_mut().expect("a group is open");
+			let len = MUX * TICK.as_millis() as u64 / 1000;
+			self.ledger.entry(group.id).or_default().push(self.runs.len());
+			self.runs.push(Run {
+				at,
+				offset: group.produced,
+				len,
+				read: Vec::new(),
+			});
+			group.produced += len;
+			group.pending += len;
+		}
+
+		const ZEROS: [u8; 16 * 1024] = [0; 16 * 1024];
+		for group in self.groups.iter_mut().rev() {
+			let mut send = pair.server_send(server_ch, group.id);
+			while group.pending > 0 {
+				let mut chunk = &ZEROS[..group.pending.min(ZEROS.len() as u64) as usize];
+				match send.try_write(&mut chunk) {
+					Poll::Ready(Ok(n)) if n > 0 => group.pending -= n as u64,
+					_ => break,
 				}
-			};
-			let chunk = vec![0u8; (MUX * TICK.as_millis() as u64 / 1000) as usize];
-			if let Poll::Ready(Ok(n)) = pair.server_send(server_ch, s).try_write(&mut &chunk[..]) {
-				self.written += n as u64;
+			}
+			if group.ended && group.pending == 0 {
+				send.finish().unwrap();
 			}
 		}
+		self.groups.retain(|group| !group.ended || group.pending > 0);
+
 		while let Some(id) = pair.client_streams(client_ch).accept(Dir::Uni) {
-			self.reading.push(id);
+			self.reading.push((id, 0));
 		}
-		let mut read = 0;
-		let cut = self.cut;
-		self.reading.retain(|&id| {
-			let counted = cut.is_none_or(|cut| id <= cut);
-			let mut recv = pair.client_recv(client_ch, id);
+		let now = pair.time;
+		let (runs, ledger) = (&mut self.runs, &self.ledger);
+		self.reading.retain_mut(|(id, offset)| {
+			let mut recv = pair.client_recv(client_ch, *id);
 			let mut chunks = recv.test_reader();
 			loop {
 				match chunks.try_next(usize::MAX) {
-					Poll::Ready(Ok(Some(chunk))) => read += counted as u64 * chunk.len() as u64,
+					Poll::Ready(Ok(Some(chunk))) => {
+						let (start, end) = (*offset, *offset + chunk.len() as u64);
+						let ledger = &ledger[id];
+						let first = ledger.partition_point(|&i| runs[i].offset + runs[i].len <= start);
+						for &i in &ledger[first..] {
+							let run = &mut runs[i];
+							if run.offset >= end {
+								break;
+							}
+							let n = end.min(run.offset + run.len) - start.max(run.offset);
+							run.read.push((n, now));
+						}
+						*offset = end;
+					}
 					Poll::Ready(Ok(None)) => return false,
 					_ => return true,
 				}
 			}
 		});
-		self.read += read;
+	}
+
+	/// What was produced in `range`, as playout time, that missed `delay`
+	fn missed(&self, range: ops::Range<Instant>, delay: Duration) -> Duration {
+		let bytes = (self.runs.iter())
+			.filter(|run| range.contains(&run.at))
+			.map(|run| run.len - run.within(delay))
+			.sum::<u64>();
+		Duration::from_secs_f64(bytes as f64 / MUX as f64)
 	}
 }
 
-/// Step `pair` until `until`, writing and reading the multiplex at each step
+/// Step `pair` until `until`, producing, writing, and reading the multiplex at each step
 fn run(pair: &mut Pair, chs: (ConnectionHandle, ConnectionHandle), mux: &mut Mux, until: Instant) {
 	while pair.time < until {
 		mux.pump(pair, chs);
@@ -161,7 +266,8 @@ fn run(pair: &mut Pair, chs: (ConnectionHandle, ConnectionHandle), mux: &mut Mux
 	}
 }
 
-fn trunk(down: Down, queue: Queue) -> Recovery {
+/// Run the trunk through an outage of `down` behind `queue`, watching for `after` past the return
+fn trunk(down: Down, queue: Queue, after: Duration) -> Recovery {
 	let mut server = server_config();
 	server.transport.idle_timeout = Some(IDLE);
 	let mut client = client_config();
@@ -193,24 +299,17 @@ fn trunk(down: Down, queue: Queue) -> Recovery {
 	pair.to_client.loss = 0.0;
 	pair.to_server.loss = 0.0;
 	let back = pair.time;
-	mux.cut(&mut pair, server_ch);
 	let sent_down = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams - sent_before;
-	let backlog = mux.written;
 
 	let heard_before = pair.client_conn_mut(client_ch).stats().udp_rx.datagrams;
 	let mut heard = None;
-	let mut caught_up = None;
 	let mut rtt_after = Duration::ZERO;
-	let end = back.saturating_add(Duration::from_secs(10));
+	let end = back.saturating_add(after);
 	while pair.time < end {
 		let step = pair.time.saturating_add(Duration::from_millis(1));
 		run(&mut pair, chs, &mut mux, step);
-		let now = pair.time - back;
 		if heard.is_none() && pair.client_conn_mut(client_ch).stats().udp_rx.datagrams > heard_before {
-			heard = Some(now);
-		}
-		if caught_up.is_none() && mux.read >= backlog {
-			caught_up = Some(now);
+			heard = Some(pair.time - back);
 		}
 		rtt_after = rtt_after.max(pair.server_conn_mut(server_ch).rtt());
 	}
@@ -218,9 +317,25 @@ fn trunk(down: Down, queue: Queue) -> Recovery {
 		!pair.server_conn_mut(server_ch).is_closed(),
 		"the outage closed the connection"
 	);
+
+	let before = mux.runs.iter().filter(|run| run.at < back);
+	let caught_up = (before.map(Run::whole))
+		.try_fold(back, |latest, whole| Some(latest.max(whole?)))
+		.map(|at| at - back);
+	let late = (mux.runs.iter())
+		.filter(|run| (back..back.saturating_add(GROUP)).contains(&run.at))
+		.map(|run| run.whole().unwrap_or(end) - run.at)
+		.max()
+		.unwrap_or_default();
+	let missed = DELAYS.map(|delay| Missed {
+		before: mux.missed(start..back, delay),
+		after: mux.missed(back..end.checked_sub(delay).unwrap_or(back), delay),
+	});
 	Recovery {
 		heard: heard.expect("the client never heard the server again"),
 		caught_up,
+		late,
+		missed,
 		rtt: (rtt_before, rtt_after),
 		sent_down,
 	}
@@ -234,11 +349,29 @@ fn measure() {
 		for down in [Down::ToClient, Down::ToServer, Down::Both] {
 			for seed in 0..3u64 {
 				entropy::reseed(seed);
-				let recovery = trunk(down, queue);
+				let recovery = trunk(down, queue, AFTER);
 				println!("{queue:?} {down:?} seed {seed}: {recovery:?}");
 			}
 		}
 	}
+}
+
+/// Nothing arrives during an outage, so only a probe finds the path back. The backed-off probe
+/// timer finds it soon enough that what the server produces from the return on reaches the client
+/// inside the relay matrix's shortest delay, 2 s, where an unbounded backoff left the path unused
+/// for about that long. Behind a short queue, the congestion controller's response to the
+/// outage's losses can still hold the rate under the multiplex's for longer than the probe takes,
+/// so this shape isolates the probe timer.
+#[test]
+fn a_trunk_behind_bufferbloat_catches_up_inside_two_seconds() {
+	let _guard = subscribe();
+	let Recovery { missed, late, .. } = trunk(Down::ToClient, Queue::Bloated, Duration::from_secs(4));
+	assert_eq!(
+		missed[0].after,
+		Duration::ZERO,
+		"the trunk missed its {:?} delay after the return, a byte taking {late:?}",
+		DELAYS[0]
+	);
 }
 
 /// The first ACK after a two-way outage can repeat one the outage swallowed, its packet sent
@@ -248,16 +381,17 @@ fn measure() {
 #[test]
 fn a_two_way_outage_leaves_the_rtt() {
 	let _guard = subscribe();
+	let window = Duration::from_secs(3);
 	let Recovery {
 		rtt: (before, after), ..
-	} = trunk(Down::Both, Queue::Short);
+	} = trunk(Down::Both, Queue::Short, window);
 	assert!(
 		after < 2 * before,
 		"the smoothed round trip went from {before:?} to {after:?}"
 	);
 	let Recovery {
 		rtt: (before, after), ..
-	} = trunk(Down::Both, Queue::Bloated);
+	} = trunk(Down::Both, Queue::Bloated, window);
 	assert!(
 		after > before + RTT / 2 && after < 3 * before,
 		"behind a bufferbloated queue, the smoothed round trip went from {before:?} to {after:?}"

@@ -434,7 +434,9 @@ fn full_window_probe_requests_feedback_without_stream_data() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
-	pair.latency = Duration::from_millis(10);
+	// Long enough that the PTO, which backs off to four times its base, waits past the probe
+	// interval.
+	pair.latency = Duration::from_millis(100);
 	let mut throttled = Link::default();
 	throttled.bottleneck = Some(Bottleneck::timed(125_000, Duration::from_millis(50)));
 	pair.to_server = throttled.clone();

@@ -2655,6 +2655,7 @@ impl<R: Route> Conn<R> {
 			&& p.spaces[space].time_of_last_ack_eliciting_packet.is_some()
 			&& !p.heard_since_sent;
 		p.pto_count = p.pto_count.saturating_add(1);
+		p.pto_fired = Some(now);
 		// The first two of the Data space decide whether the path went silent
 		let count = match space {
 			SpaceId::Data => p.pto_count,
@@ -2795,8 +2796,8 @@ impl<R: Route> Conn<R> {
 
 	fn pto_time_and_space(&self, now: Instant, path: R::Path) -> Option<(Instant, SpaceId)> {
 		let p = &self.paths[path];
-		let backoff = 2u32.pow(p.pto_count.min(MAX_BACKOFF_EXPONENT));
-		let mut duration = p.data.rtt.pto_base() * backoff;
+		let backoff = |max| 2u32.pow(p.pto_count.min(max));
+		let duration = p.data.rtt.pto_base() * backoff(MAX_BACKOFF_EXPONENT);
 
 		let spaces = &p.spaces;
 		// A client with nothing in flight arms a PTO while the server may be held by its
@@ -2824,11 +2825,22 @@ impl<R: Route> Conn<R> {
 				if self.is_handshaking() || self.spaces[SpaceId::Handshake].crypto.is_some() {
 					return result;
 				}
-				// Include max_ack_delay and backoff for ApplicationData.
-				duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
 			}
 			let Some(mut since) = spaces[space].time_of_last_ack_eliciting_packet else {
 				continue;
+			};
+			if p.pto_count > 0
+				&& let Some(fired) = p.pto_fired
+			{
+				since = since.max(fired);
+			}
+			// ApplicationData adds max_ack_delay, and backs off no further than its own cap.
+			let duration = match space {
+				SpaceId::Data => {
+					let backoff = backoff(MAX_DATA_BACKOFF_EXPONENT);
+					(p.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto()) * backoff
+				}
+				_ => duration,
 			};
 			// While another path could take over, a probe timeout that decides whether the path went
 			// silent counts from the oldest packet the peer has not answered, which later sends would
@@ -6455,6 +6467,14 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// The most an established connection's probe timeout backs off, 2^this times its base
+///
+/// RFC 9002 §6.2.1 doubles it without bound, but nothing arrives during an outage, so only a
+/// probe finds a path that came back: unbounded, a 5 s outage leaves the path unused for about
+/// 2 s after its return, which costs a trunk under a short playout delay. Persistent congestion
+/// still collapses the window, and the idle timeout still closes a path that stays dead.
+const MAX_DATA_BACKOFF_EXPONENT: u32 = 2;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;

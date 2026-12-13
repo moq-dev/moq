@@ -435,7 +435,7 @@ mod tests {
 	/// state (1,344 B to 1,296 B).
 	#[test]
 	fn one_path_layout() {
-		assert!(size_of::<Conn<One>>() <= 7664);
+		assert!(size_of::<Conn<One>>() <= 7680, "{}", size_of::<Conn<One>>());
 		assert!(size_of::<PathData>() <= 568);
 		assert!(size_of::<SentPacket>() <= 128);
 		assert!(size_of::<ConnectionMeta>() <= 168);
