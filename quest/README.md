@@ -69,10 +69,10 @@ from the post-publication `0.22.0` cut PR
 legacy re-split). Place every new quest directly in the versioned milestones
 above. Every quest is clamped by both release compatibility (per
 [Releases](/RELEASE.md#releases)) and `Required` prerequisites (no quest may
-require a quest in a later milestone). See
-[release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)
-(and `/quest/0.24/cycle-cut.md` once created) for the canonical ending
-cycle-cut rollover rules.
+require a quest in a later milestone). The
+[cycle cut](/quest/0.24/cycle-cut.md) holds the standing breaking-cut procedure
+and the canonical versioned-milestone rollover rules, and the
+[on-demand cut](/quest/0.22.0/release/cut.md) holds the additive patch cut's.
 
 Test flakes are planned without asking (decided 2026-11-05, maintainer), and
 where one goes depends on what found it. A flake a release check or a Nightly
@@ -101,7 +101,7 @@ decision the PR's own changes need goes under PR `## Waiting` with a
 recommendation. The same PR plans the next run: it deletes the finished quest with `quest rm`
 and creates a fresh next-run quest (or epic, for `vendor-sync/`) in the
 next-cycle holding milestone (currently `0.24/`) with `## Required` on its
-`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md` once created), keeping
+`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md`), keeping
 Goal, Role, and any standing procedures or settled decisions in Plan alongside
 updated baselines, exclusions, and check-first notes (dropping only one-off run
 findings and results), and setting `## Scheduled` one week out where

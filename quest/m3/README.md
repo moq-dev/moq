@@ -77,7 +77,7 @@ proceeding.
 
 Decided 2026-11-03 (maintainer, Kixel's quest audit): byte streams
 and the mesh libraries rank first here, ahead
-of [release execution](/quest/m3/release/README.md). Kixel's daemon builds on
+of [release execution](/quest/0.22.0/release/README.md). Kixel's daemon builds on
 them from `main` through a git submodule, so it needs them merged, not
 released. They stay out of m1 and m2 so the cut does not wait on them; each
 starts as soon as its prerequisites (sockets, fastest-reader pacing, outbound
@@ -119,13 +119,13 @@ would stall behind it.
   [Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md), moved here from m5 (rejected:
   moving cli-packaging and nixpkgs-cli to m5, which waits for the cut).
 - m3 is not gated, unlike m4 and m5, because it holds the
-  [release cut](/quest/m3/release/cut.md) and its migration audit.
+  release cut and its migration audit.
 
 Updated 2026-12-08 (post-`0.22.0` migration): `m3` is now parked and blocked on
 [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md) while legacy
 quests are classified into the versioned milestones, so `quest-run` never starts
 unclassified breaking quests or the completed `0.22.0`
-[release cut](/quest/m3/release/cut.md).
+release cut.
 
 ## Waiting
 

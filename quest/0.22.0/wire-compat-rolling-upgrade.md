@@ -10,7 +10,7 @@ Non-goals: slowing `release-checks.yml` past `release-checks-fast.md`'s 20-minut
 
 Tracked in [moq-dev/moq#10247](https://github.com/moq-dev/moq/issues/10247).
 
-Today `test/interop/compat.sh` stages both `current` and `released` `moq-relay` binaries but tests only one relay at a time, leaving `quest/m3/release/cut.md` to rehearse mixed-version upgrade and rollback by hand.
+Today `test/interop/compat.sh` stages both `current` and `released` `moq-relay` binaries but tests only one relay at a time, leaving the cut quests (`quest/0.22.0/release/cut.md`, `quest/0.24/cycle-cut.md`) to rehearse mixed-version upgrade and rollback by hand.
 
 Steps:
 - Add a two-relay mixed-version test cell to `test/interop/compat.sh` exercising a live reader through graceful drain (GOAWAY) / failover across both `released` -> `current` upgrade and `current` -> `released` rollback.

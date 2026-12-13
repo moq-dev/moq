@@ -25,7 +25,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - prerequisite breaking switch (sorts into `0.23`, ahead of `0.24`; `0.24/README.md` gates behind `0.23/README.md`)
+- [Switch moq's bindings to rust2's exporter](/quest/0.23/ffi-exporter.md) - prerequisite breaking switch (sorts into `0.23`, ahead of `0.24`; `0.24/README.md` gates behind `0.23/README.md`)
 - [kixel-ai/rust2#1540](https://github.com/kixel-ai/rust2/issues/1540) - upstream `kla`/Kani proofs for `rust2-ffi`'s generated callback-once delivery and handle-table ABA safety
 - [Run ThreadSanitizer on moq-ffi, moq-audio, moq-transcode, and moq-relay](/quest/0.22.x/tsan-ffi-media-relay.md) - dynamic race coverage across the FFI boundary
 - [Run ASan, LSan, and UBSan on c/moq and cpp/moq in Nightly and release checks](/quest/0.22.0/c-cpp-asan-ubsan.md) - dynamic memory and leak checks across C and C++ callers
