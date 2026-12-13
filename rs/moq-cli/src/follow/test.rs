@@ -67,29 +67,9 @@ async fn stopping_ends_the_wait() {
 /// it refuses before the publisher starts: the source waits for the publisher taking over.
 #[tokio::test(start_paused = true)]
 async fn a_relayed_refusal_waits_for_the_publisher() {
-	let mut config = moq_net::transport::memory::Config::default();
-	config.protocol = Some("moq-lite-06".into());
-	let (client, server) = moq_net::transport::memory::pair(config);
 	let relay = moq_tokio::origin::spawn();
 	let claim = relay.claim("demo", moq_net::origin::RouteOptions::default()).unwrap();
-	let published = relay.consume();
-	let accepting = tokio::spawn(async move {
-		let (session, driver) = moq_net::Server::new()
-			.with_publisher(published)
-			.accept(moq_net::clock::Instant::now(), server)
-			.await
-			.unwrap();
-		tokio::spawn(moq_net::clock::run(driver));
-		session
-	});
-	let local = moq_tokio::origin::spawn();
-	let (_session, driver) = moq_net::Client::new()
-		.with_subscriber(local.clone())
-		.connect(moq_net::clock::Instant::now(), client)
-		.await
-		.unwrap();
-	tokio::spawn(moq_net::clock::run(driver));
-	let _relayed = accepting.await.unwrap();
+	let (local, _sessions) = relayed(&relay).await;
 
 	let consumer = local.consume();
 	let format = moq_mux::catalog::CatalogFormat::Hang;
@@ -124,4 +104,32 @@ async fn a_relayed_refusal_waits_for_the_publisher() {
 		.await
 		.expect("the catalog answers")
 		.expect("the publisher serves its catalog");
+}
+
+/// A local origin fed by a moq-lite session from `relay`, as a CLI dialing a relay sees it, and
+/// the sessions that keep it fed.
+pub(crate) async fn relayed(
+	relay: &moq_net::origin::Producer,
+) -> (moq_net::origin::Producer, (moq_net::Session, moq_net::Session)) {
+	let mut config = moq_net::transport::memory::Config::default();
+	config.protocol = Some("moq-lite-06".into());
+	let (client, server) = moq_net::transport::memory::pair(config);
+	let published = relay.consume();
+	let accepting = tokio::spawn(async move {
+		let (session, driver) = moq_net::Server::new()
+			.with_publisher(published)
+			.accept(moq_net::clock::Instant::now(), server)
+			.await
+			.unwrap();
+		tokio::spawn(moq_net::clock::run(driver));
+		session
+	});
+	let local = moq_tokio::origin::spawn();
+	let (session, driver) = moq_net::Client::new()
+		.with_subscriber(local.clone())
+		.connect(moq_net::clock::Instant::now(), client)
+		.await
+		.unwrap();
+	tokio::spawn(moq_net::clock::run(driver));
+	(local, (session, accepting.await.unwrap()))
 }

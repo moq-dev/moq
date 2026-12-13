@@ -63,6 +63,7 @@ pub(crate) async fn run(
 		None => (None, None),
 	};
 	let output = Headless { events, observe };
+	let stop = tokio_util::sync::CancellationToken::new();
 	let mut media = tokio::spawn(
 		Media {
 			echo,
@@ -76,8 +77,7 @@ pub(crate) async fn run(
 			output,
 			// No window, so the catalog's ranking decides.
 			viewport: tokio::sync::watch::channel(None).1,
-			// Aborted before the network tasks stop, so the origin outlives it.
-			stop: Default::default(),
+			stop: stop.clone(),
 		}
 		.run(),
 	);
@@ -112,6 +112,8 @@ pub(crate) async fn run(
 				// Read the queued final event before reporting successful task completion.
 			},
 			result = network.join_next(), if !network.is_empty() => {
+				// The origin may be closing with it, which would fail every wait for the broadcast.
+				stop.cancel();
 				break match result {
 					Some(Ok(result)) => result.context("MoQ transport failed"),
 					Some(Err(error)) => Err(error).context("MoQ transport task failed"),

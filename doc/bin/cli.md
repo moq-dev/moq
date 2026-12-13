@@ -372,10 +372,9 @@ one whose size changed comes back under a new name (`video/360p.2`). Requires
 the `transcode` feature, plus `openh264` on a host without a hardware encoder.
 A restarted source retires the old ladder and publishes a fresh derivative
 identity at the same output path. A clean end waits for the source to return;
-stop the command to finish following. A source request the origin refuses
-waits for the route serving the source to change. A source catalog that fails,
-as over a relay whose on-demand route refuses it, or an encoding failure ends
-the command.
+stop the command to finish following. A source catalog that fails, as a relay's
+on-demand route refuses it before the publisher starts, waits for the next
+identity serving the source. An encoding failure ends the command.
 
 Hardware encoders cap open sessions per device, and a device shared with other work
 refuses one sooner. `--encoder-sessions N` lets at most N encoders serve at once, across

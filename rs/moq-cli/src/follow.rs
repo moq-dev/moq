@@ -73,7 +73,9 @@ impl<S: Future<Output = ()>> Follower<S> {
 					self.probing = None;
 					match catalog {
 						Ok(_) => return Some(source),
-						Err(err) => tracing::info!(%err, path = %self.path, "catalog not served, waiting for the next identity"),
+						// A relay's route refusing a path without a publisher, or a catalog that is
+						// not in `format`: either way, only another identity can serve it.
+						Err(err) => tracing::warn!(%err, path = %self.path, ?format, "catalog not served, waiting for the next identity"),
 					}
 				}
 			}
@@ -93,4 +95,4 @@ pub async fn serving(
 }
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
