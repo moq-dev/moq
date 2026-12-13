@@ -166,6 +166,7 @@ mod tests {
 	/// still land.
 	#[test]
 	fn a_split_stream_publishes_its_tracks() {
+		let _clock = crate::clock::mock();
 		let data = include_bytes!("../container/fmp4/test_data/bbb.mp4");
 		let (head, tail) = data.split_at(100);
 

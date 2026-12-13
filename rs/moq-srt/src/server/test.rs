@@ -653,6 +653,7 @@ fn pat_versions(payload: &[u8]) -> Vec<u8> {
 /// SRT connection: the caller keeps receiving, now under a new PAT version.
 #[tokio::test]
 async fn a_stitched_replacement_keeps_the_srt_connection() {
+	kio::clock::host_time(); // real sockets
 	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut old = Identity::publish(&origin, "old.aac");
@@ -687,6 +688,7 @@ async fn a_stitched_replacement_keeps_the_srt_connection() {
 /// finished broadcast never leaves a caller connected indefinitely.
 #[tokio::test]
 async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
+	kio::clock::host_time(); // real sockets
 	const FOLLOW: Duration = Duration::from_secs(1);
 	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
@@ -714,6 +716,7 @@ async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
 /// task and its socket until the follow runs out.
 #[tokio::test]
 async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
+	kio::clock::host_time(); // real sockets
 	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut live = Identity::publish(&origin, "a.aac");

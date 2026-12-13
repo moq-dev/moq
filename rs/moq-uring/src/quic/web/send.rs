@@ -381,6 +381,15 @@ impl moq_net::transport::poll::SendStream for Stream {
 		}
 	}
 
+	fn observe_acks(&self, offset: &send::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		match &self.state {
+			State::Open { stream, .. } => stream.observe_acks(*offset, report),
+			State::Finished { stream, .. } => stream.observe_acks(*offset, report),
+			State::Reset { .. } | State::Unsent(_) => {}
+			State::Transitioning => unreachable!("transient state"),
+		}
+	}
+
 	/// Once reset, answers from the prefix sent by then.
 	fn unsent(&self, offset: &send::Offset) -> u64 {
 		let sent = match &self.state {

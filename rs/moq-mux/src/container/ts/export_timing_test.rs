@@ -99,7 +99,7 @@ struct Live {
 
 impl Live {
 	async fn new(scale: f64, audio_lag: i64) -> Self {
-		let clock = kio::clock::Deadlines::new(kio::clock::now());
+		let clock = kio::clock::Deadlines::with_wall(kio::clock::now(), kio::clock::Manual::WALL_START);
 		let entered = clock.enter();
 		Self::on(clock, Some(entered), scale, audio_lag).await
 	}
@@ -963,7 +963,9 @@ async fn an_unmarked_step_while_acquiring_keeps_the_export_rendering() {
 			let case = format!("declared {declared}, lag {lag}");
 			assert!(leg.units().is_empty(), "{case}: output began before the step");
 			live.offset -= 300_000;
-			live.run(live.tick + 8 * GOP, &mut [&mut leg], |_| false);
+			// A declared first group spaces its leading frames by its own, up to two frames
+			// apart in a B-pyramid, which starts the output that much later.
+			live.run(live.tick + 9 * GOP, &mut [&mut leg], |_| false);
 
 			assert_eq!(leg.export.dropped(), 0, "{case}");
 			let units = leg.units();
@@ -1693,8 +1695,9 @@ fn decode_times(leg: &Leg) -> std::collections::BTreeMap<u64, u64> {
 }
 
 /// Legs that joined at different groups, one after reading a group cut short below a frame it
-/// never received, author the same DTS for every frame both render once the rendition declares
-/// its reorder depth: each group decodes from its own frames alone.
+/// never received, author the same DTS for every frame both render from the second group the
+/// later one reads, once the rendition declares its reorder depth: each group decodes from its own
+/// frames and the cadence and last DTS of the group before, never from the catalog.
 #[tokio::test(start_paused = true)]
 async fn declared_legs_author_the_same_dts() {
 	let stall = |tick: u64| (2 * GOP + 8..3 * GOP).contains(&tick);
@@ -1707,7 +1710,12 @@ async fn declared_legs_author_the_same_dts() {
 		live.run(12 * GOP, &mut [&mut a, &mut b], stall);
 		live.finish(&mut [&mut a, &mut b]);
 		let (a, b) = (decode_times(&a), decode_times(&b));
-		let shared: Vec<_> = b.iter().filter(|(pts, _)| a.contains_key(pts)).collect();
+		// The later leg's first group has no group before it to space its leading frames by.
+		let group = |pts: u64| pts / (GOP * VIDEO_US * 9 / 100);
+		let first = group(*b.keys().min().unwrap());
+		let shared: Vec<_> = (b.iter())
+			.filter(|(pts, _)| a.contains_key(pts) && group(**pts) > first)
+			.collect();
 		assert!(
 			shared.len() > 6 * GOP as usize,
 			"join {join}: {} shared frames",

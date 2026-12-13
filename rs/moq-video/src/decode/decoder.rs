@@ -760,7 +760,7 @@ mod tests {
 	/// An Annex-B H.265 track exported to fMP4 and imported back is a CMAF hev1
 	/// track: length-prefixed samples, parameter sets in band. The decoder reads the
 	/// framing from the container and hands the backend start-coded NAL units.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
 		tokio::spawn(moq_net::clock::run(driver));
