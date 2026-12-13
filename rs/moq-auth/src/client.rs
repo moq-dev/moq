@@ -1317,13 +1317,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn http_error_redacts_url() {
-		// A freed port refuses the connection, so reqwest fails with the dialed URL attached.
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-		let address = listener.local_addr().expect("local address");
-		drop(listener);
+		// A bound, unlistening socket keeps the port reserved while refusing dials with ECONNREFUSED,
+		// so reqwest fails with the dialed URL attached without racing parallel tests.
+		let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+		socket.bind("127.0.0.1:0".parse().expect("address")).expect("bind");
+		let address = socket.local_addr().expect("local address");
 
 		let url = format!("http://user:pass@{address}/?jwt=secret").parse().unwrap();
 		let err = Client::new(url, None).unwrap().connect(request()).await.unwrap_err();
+		drop(socket);
 
 		assert!(matches!(err, Error::Unavailable(_)), "unexpected error: {err}");
 		let printed = format!("{err} {err:?}");

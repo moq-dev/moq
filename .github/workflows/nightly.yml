@@ -468,8 +468,8 @@ jobs:
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
         # `test route-sweep` checks random lite-07 meshes against the route rules, and that a withdrawal retracts once, from a fresh seed; PRs run a fixed 8 and 25.
-        # It also runs the multicast router's ignored sweeps.
-        # `test route-bench` prints the route benchmarks' tables (multicast router, warmth) in a job of its own.
+        # It also runs the anycast and multicast routers' ignored sweeps.
+        # `test route-bench` measures anycast, multicast, discovery, track sharing and warmth.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.

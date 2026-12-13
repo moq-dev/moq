@@ -460,17 +460,21 @@ impl Reader {
 
 		let (generation, serving) = {
 			let route = self.route.state.read();
-			match &route.phase {
+			let generation = match &route.phase {
 				Phase::Finished {
-					last: (generation, copy),
-					..
-				} => (*generation, copy.clone()),
-				_ => (route.generation, route.copy.clone()),
+					last: (generation, _), ..
+				} => *generation,
+				_ => route.generation,
+			};
+			if self.generation == Some(generation) {
+				return;
 			}
+			let serving = match &route.phase {
+				Phase::Finished { last: (_, copy), .. } => copy.clone(),
+				_ => route.copy.clone(),
+			};
+			(generation, serving)
 		};
-		if self.generation == Some(generation) {
-			return;
-		}
 		self.generation = Some(generation);
 		// What a former route gave up is no verdict on the one that serves now.
 		self.drops = RangeMap::new();
@@ -615,6 +619,10 @@ impl Reader {
 
 	/// One logical track has one end, whichever route first reports it.
 	pub(super) fn learn_end(&mut self, waiter: Option<&kio::Waiter>) {
+		// A mid-group end is final; a group-boundary end may still be refined to one.
+		if waiter.is_none() && self.declared.is_some_and(|declared| declared.frame != 0) {
+			return;
+		}
 		for copy in &mut self.copies {
 			let end = match waiter {
 				Some(waiter) => match copy.poll_ready(self.groups, waiter) {
@@ -652,6 +660,12 @@ impl Reader {
 	pub(super) fn let_go(&mut self, delivered: &Delivered, waiter: &kio::Waiter) -> bool {
 		self.learn_end(None);
 		self.window();
+		if !self.copies.iter().any(|copy| copy.replaced) {
+			if !self.out.is_empty() {
+				self.out.retain(|(_, out)| out.strong_count() > 0);
+			}
+			return false;
+		}
 		self.out.retain(|(_, out)| out.strong_count() > 0);
 		// Only a replaced copy is judged against the edge, which costs the serving track's
 		// lock: a reader following one route never pays it.
@@ -1230,6 +1244,44 @@ impl Reader {
 			group = group.with_end(end.frame);
 		}
 		Ok(self.hand_out(index, group))
+	}
+
+	/// [`Self::take`] for an unordered read, also inserting `group.start` into `logical_delivered`
+	/// and folding both delivered maps under one track lock when only a single copy is held.
+	pub(super) fn take_unordered(
+		&mut self,
+		candidate: Candidate,
+		logical_delivered: &mut Delivered,
+	) -> Result<(group::Consumer, bool)> {
+		let index = self
+			.copies
+			.iter()
+			.position(|copy| Arc::ptr_eq(&copy.lease, &candidate.lease))
+			.expect("the candidate's lease retains its copy");
+		if self.copies.len() == 1 && index == 0 {
+			let budget = self.budget();
+			let Reader {
+				copies,
+				window,
+				declared,
+				..
+			} = self;
+			let Sub::Ready(sub) = &mut copies[0].sub else {
+				unreachable!("a candidate comes from a copy that answered")
+			};
+			let terms = track::FoldTerms {
+				budget,
+				ranges: window.groups(),
+			};
+			let (mut group, folded) = sub.take_with_logical(candidate.reserved, logical_delivered, terms)?;
+			sub.settle_if_dropping(group.start);
+			sub.settle_record(Some(group.start));
+			if let Some(end) = declared.filter(|end| end.frame != 0 && end.group == group.start) {
+				group = group.with_end(end.frame);
+			}
+			return Ok((self.hand_out(0, group), folded));
+		}
+		self.take(candidate).map(|group| (group, false))
 	}
 
 	/// Whether [`Self::poll_first`] reads `copy` now, given the reader's [`Mirrored::widest`]

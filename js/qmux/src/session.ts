@@ -683,9 +683,10 @@ export function selectSubprotocol(
 /** Pick the QMux wire-format version from a negotiated subprotocol. */
 function detectVersion(negotiated: string): WireFormat {
 	for (const v of QMUX_VERSIONS) {
-		if (negotiated === v || negotiated.startsWith(versionPrefix(v))) {
-			return v;
-		}
+		if (negotiated === v) return v;
+		// `Version [ "." ALPN ]`: a dot must be followed by an ALPN, so a bare `qmux-VV.` is malformed.
+		const prefix = versionPrefix(v);
+		if (negotiated.startsWith(prefix) && negotiated.length > prefix.length) return v;
 	}
 	throw new Error(`Unsupported QMux subprotocol: ${JSON.stringify(negotiated)}`);
 }

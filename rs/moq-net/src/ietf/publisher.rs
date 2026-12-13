@@ -7833,14 +7833,25 @@ impl GroupServe {
 		self
 	}
 
+	/// One past the last Object ID `group` holds, once a stream wrote every frame. A stream
+	/// deriving moq-timestamp IDs passes its own `ids`, which stay exact once the copy shed the
+	/// frames it read, where the copy's own edge could only estimate them.
+	fn end_id(group: &group::Consumer, ids: Option<&TimedIds>) -> u64 {
+		match ids {
+			Some(ids) => ids.next_min(),
+			None => group_last_id(group).map_or(0, |last| last.saturating_add(1)),
+		}
+	}
+
 	/// The END_OF_GROUP status this stream ends with, once every frame is written: the one a
-	/// moq-transport publisher sent, or for our own group, one past its last frame once it
+	/// moq-transport publisher sent, or for our own group, `id` (see [`Self::end_id`]) once it
 	/// finished whole, unless the track's END_OF_TRACK marks the same place.
 	fn end_object(
 		group: &group::Consumer,
 		terminal: Option<&Terminal>,
 		key: u64,
 		relayed: bool,
+		id: u64,
 	) -> Option<Arc<crate::model::object::Fields>> {
 		if relayed && let Some(end) = group.end_object() {
 			return Some(status_fields(end));
@@ -7848,7 +7859,6 @@ impl GroupServe {
 		if relayed || (group.end().is_none() && group.end_object().is_none()) {
 			return None;
 		}
-		let id = group_last_id(group).map_or(0, |last| last.saturating_add(1));
 		let marked = terminal
 			.and_then(|terminal| terminal.end.get())
 			.is_some_and(|end| end.group == key && end.frame == id);
@@ -8184,6 +8194,10 @@ impl GroupServe {
 												self.terminal.as_deref(),
 												self.msg.group_id,
 												self.relayed,
+												Self::end_id(
+													&self.group,
+													(self.timed && !self.relayed).then_some(&self.ids),
+												),
 											) && end.id >= self.slice.skip && self
 											.slice
 											.until
@@ -8215,8 +8229,10 @@ impl GroupServe {
 										// Not after an END_OF_GROUP already took that Object ID: a
 										// track finished while it waited to flush ends on its own
 										// stream instead.
-										let end_oid =
-											group_last_id(&self.group).map_or(0, |last| last.saturating_add(1));
+										let end_oid = Self::end_id(
+											&self.group,
+											(self.timed && !self.relayed).then_some(&self.ids),
+										);
 										if !self.marked
 											&& !self.ended && let Some(end) =
 											self.terminal.as_ref().and_then(|terminal| terminal.end.get())

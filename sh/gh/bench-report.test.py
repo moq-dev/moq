@@ -289,9 +289,14 @@ class ReportTest(unittest.TestCase):
         self.assertIn("vmaf", report.BIGGER)
         self.assertIn("x", report.SMALLER)
 
-    def swole(self, label, benchmarks, base=None):
+    def swole(self, label, benchmarks, base=None, schema_version=3):
         """Write a label's swole `--report` with {name: (base_ns, head_ns, (value, lower, upper))}."""
-        report = {"schema_version": 2, "mode": "bench", "fingerprint": "x86_64-1a2b3c4d5e6f", "host": []}
+        report = {
+            "schema_version": schema_version,
+            "mode": "bench",
+            "fingerprint": "x86_64-1a2b3c4d5e6f",
+            "host": [],
+        }
         if base is not None:
             report["base"] = base
         report["benchmarks"] = {}
@@ -329,11 +334,19 @@ class ReportTest(unittest.TestCase):
             ],
         )
         self.assertIsNone(report.paired(self.root, "c2"))
+        # Schema 2 reports remain accepted alongside schema 3.
+        self.swole("kio", {"rs/kio/benches/lock.rs::lock[4]": (None, 20, None)}, schema_version=2)
+        self.assertEqual(len(report.rust(self.root)), 1)
         # A label whose every benchmark is missing at this commit fails, as do other reports.
         self.swole("uring-udp_uring", {"rs/moq-uring/benches/udp_uring.rs::send": (5, None, None)})
         with self.assertRaises(ValueError):
             report.rust(self.root)
-        for data in ({"schema_version": 1, "mode": "bench"}, {"schema_version": 2, "mode": "sim"}):
+        for data in (
+            {"schema_version": 1, "mode": "bench"},
+            {"schema_version": 4, "mode": "bench"},
+            {"schema_version": 2, "mode": "sim"},
+            {"schema_version": 3, "mode": "sim"},
+        ):
             (self.root / "swole" / "uring-udp_uring.json").write_text(json.dumps(data))
             with self.assertRaises(ValueError):
                 report.rust(self.root)

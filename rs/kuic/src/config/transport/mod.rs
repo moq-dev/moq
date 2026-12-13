@@ -129,11 +129,11 @@ pub struct Config {
 	/// Defaults to `true`. When disabled, connections start with a 1200-byte UDP payload limit.
 	pub mtu_discovery: bool,
 
-	/// The acknowledgement frequency to request of the peer, or `None` (the default) to leave the
-	/// peer's own
+	/// Test override for acknowledgement frequency, or `None` (the default) to adapt to the
+	/// data path's congestion window after initial Startup
 	///
-	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. Even when
-	/// `None`, the local side still supports the extension.
+	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. The
+	/// local side always supports the extension.
 	pub(crate) ack_frequency: Option<ack_frequency::Config>,
 
 	/// The most receive timestamps to ask the peer for in each ACK, or `None` (the default) to ask
@@ -155,7 +155,12 @@ pub struct Config {
 	/// without. It needs non-empty local connection IDs and a TLS provider that protects packets
 	/// per path, and a client cannot also ask for receive timestamps. What a peer can make a
 	/// connection hold (paths, path IDs, connection IDs, retirements, per-path recovery state)
-	/// scales with this limit, whatever the peer sends. Crate-private until the public path API
+	/// scales with this limit, whatever the peer sends.
+	///
+	/// A path holds its slot until it is freed, a few probe timeouts after it is abandoned, and no
+	/// slot is kept spare: with every slot held, opening one more fails with
+	/// [`Error::Limit`](crate::path::Error::Limit). Set 3 or more to open a replacement path while
+	/// an abandoned one drains beside the one that carries data. Crate-private until the public path API
 	/// lands: kuic's tests set it, and its benches through `fuzz::set_max_paths`, under the `fuzz`
 	/// and private `_multipath` features.
 	///

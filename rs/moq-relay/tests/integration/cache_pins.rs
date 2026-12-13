@@ -102,7 +102,13 @@ async fn pins_and_the_floor_serve_a_subscriber_after_pressure() {
 	// Pressure: a target of nothing evicts all that is evictable.
 	pool.resize(0);
 	// The pin keeps 2-4; the floor keeps the five seconds behind the live edge at 11.
-	assert!(pool.used() <= pool.pinned() + (1 << 10) * 8, "everything else went");
+	// The live edge stays too, though not counted as pinned: the relay's lite-07 copy reflies,
+	// so its content is evictable by tier, and its one frame is within the warm head Tier 3
+	// keeps. Billing it as pinned is https://github.com/moq-dev/moq/issues/11122.
+	assert!(
+		pool.used() <= pool.pinned() + 4_000 + (1 << 10) * 8,
+		"everything else went"
+	);
 
 	// A viewer asking the relay for the pinned segment and the floor receives them and the
 	// edge, each whole.

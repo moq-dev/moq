@@ -3,7 +3,7 @@
 //! A client session asks its peer to announce only the prefixes its origin's readers
 //! watch, keeps a request open while anything at or beneath it is watched, and lets
 //! it go once nothing has been for a linger. A relay's link still asks for everything.
-//! Lite-07 asks on the session's one Announce Stream, an edit for each change.
+//! Lite-07 batches ready changes in one edit on the session's Announce Stream.
 
 use std::time::Duration;
 
@@ -200,6 +200,17 @@ async fn a_new_session_asks_about_existing_watches() {
 	assert_eq!(synced(&mut watch).await, ["y"]);
 	assert_eq!(lazy.requests(), 1);
 	assert!(!lazy.routes("a/x").await);
+}
+
+/// Sibling interests in the same poll share a round trip.
+#[kio::test]
+async fn lite07_batches_ready_watches() {
+	let lazy = Lazy::new("moq-lite-07").await;
+	let mut a = lazy.watch("a");
+	let mut b = lazy.watch("b");
+	assert_eq!(synced(&mut a).await, ["x"]);
+	assert_eq!(synced(&mut b).await, ["y"]);
+	assert_eq!(lazy.requests(), 1);
 }
 
 /// The request outlives its last watcher by the linger, then closes and retracts.

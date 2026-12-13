@@ -3,7 +3,7 @@
 # media smoke exercises the Docker Hub channel alongside cargo/brew/apt/nix.
 #
 # smoke.sh points RELAY_BIN at this script and invokes it with the relay config
-# path. We bind-mount that file's directory and use host networking so the relay
+# path. We bind-mount that file (read-only) and use host networking so the relay
 # binds the ports the orchestrator (curl on 127.0.0.1) and the moq containers
 # reach -- the committed smoke.toml's 127.0.0.1 listeners work unchanged.
 #
@@ -25,12 +25,13 @@ name="${SMOKE_RELAY_CONTAINER:-moq-relay-smoke}"
 "$runtime" rm -f "$name" >/dev/null 2>&1 || true
 
 # smoke.sh passes the config path as the final argument (or just --help, to
-# probe which config layout this relay accepts).
+# probe which config layout this relay accepts). Mount the file alone: the image
+# runs as an unprivileged user that can't traverse smoke.sh's 0700 mktemp dir.
 mount=()
 cfg="${*: -1}"
 if [[ -f "$cfg" ]]; then
-    dir=$(cd "$(dirname -- "$cfg")" && pwd)
-    mount=(-v "$dir:$dir")
+    cfg=$(cd "$(dirname -- "$cfg")" && pwd)/$(basename -- "$cfg")
+    mount=(-v "$cfg:$cfg:ro")
 fi
 
 exec "$runtime" run --rm -i --name "$name" --network host "${mount[@]}" "$image" "$@"

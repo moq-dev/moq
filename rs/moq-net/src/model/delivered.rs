@@ -203,16 +203,45 @@ impl Delivered {
 	/// miss one never handed out.
 	pub fn fold_below(&mut self, floor: u64, judged: Option<&Cover>) {
 		let prev = self.floor();
-		let gaps: Vec<std::ops::Range<u64>> = self.gaps(prev..floor).collect();
-		let added = !gaps.is_empty();
-		for gap in gaps {
-			match judged {
-				Some(judged) => {
-					for run in minus(gap.start..=gap.end - 1, judged) {
-						self.unjudged.insert(*run.start()..*run.end() + 1);
+		// When `judged` already covers the whole span being folded, no gap in it is unjudged.
+		let covered = judged.is_some_and(|judged| {
+			prev < floor
+				&& judged
+					.first(prev, floor - 1)
+					.is_some_and(|run| *run.start() <= prev && *run.end() >= floor - 1)
+		});
+		let mut added = covered && !self.unjudged.is_empty() && self.gaps(prev..floor).next().is_some();
+		if !covered && prev < floor {
+			let mut next = prev;
+			let from = self.runs.range(..=prev).next_back().map_or(next, |(start, _)| *start);
+			for (&first, &last) in self.runs.range(from..) {
+				if next >= floor {
+					break;
+				}
+				let end = first.min(floor);
+				if next < end {
+					added = true;
+					match judged {
+						Some(judged) => {
+							for run in minus(next..=end - 1, judged) {
+								self.unjudged.insert(*run.start()..*run.end() + 1);
+							}
+						}
+						None => self.unjudged.insert(next..end),
 					}
 				}
-				None => self.unjudged.insert(gap),
+				next = next.max(last + 1);
+			}
+			if next < floor {
+				added = true;
+				match judged {
+					Some(judged) => {
+						for run in minus(next..=floor - 1, judged) {
+							self.unjudged.insert(*run.start()..*run.end() + 1);
+						}
+					}
+					None => self.unjudged.insert(next..floor),
+				}
 			}
 		}
 		if prev < floor {
@@ -304,11 +333,21 @@ impl Delivered {
 			return;
 		};
 		// Every run starting at or below the floor joins it, including one starting right at it.
-		// No run starts at the reserved `u64::MAX`, so a floor there splits nothing off.
-		let above = self.runs.split_off(&floor.saturating_add(1));
-		let last = self.runs.last_key_value().map_or(below, |(_, last)| below.max(*last));
-		self.runs = above;
+		// Pop in place rather than `split_off` so the common few-run map allocates nothing.
+		let mut last = below;
+		while let Some(entry) = self.runs.first_entry() {
+			if *entry.key() <= floor {
+				last = last.max(entry.remove());
+			} else {
+				break;
+			}
+		}
 		self.runs.insert(0, last);
+	}
+
+	/// Whether `self` and `other` hold the exact same handed-out runs.
+	pub fn runs_eq(&self, other: &Self) -> bool {
+		self.runs == other.runs
 	}
 
 	/// The lowest key handed out above a gap.

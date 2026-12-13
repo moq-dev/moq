@@ -87,7 +87,7 @@ impl Closing {
 	}
 
 	/// Why this side closed the transport, reading a bare code with `version`'s registry.
-	fn cause(&self, version: Version) -> Option<Error> {
+	pub(crate) fn cause(&self, version: Version) -> Option<Error> {
 		let sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		let (code, cause) = sent.as_ref()?;
 		Some(
@@ -276,6 +276,33 @@ pub struct Session {
 	datagrams_unrouted: Option<Arc<AtomicU64>>,
 	/// The peer's liveness, on a transport that probes it.
 	liveness: Option<kio::Consumer<Liveness>>,
+	/// Direct single-session broadcast consumption without discovery.
+	/// Boxed, since its cache parameters would otherwise make every handle large.
+	direct: Arc<Direct>,
+}
+
+/// A direct unannounced broadcast requested on a [`Session`] without discovery.
+pub(crate) struct DirectRequest {
+	pub path: crate::Path,
+	pub source: crate::model::broadcast::SourceGuard,
+	pub handlers: crate::model::broadcast::SourceHandlers,
+}
+
+/// Session-side handle for creating direct unannounced broadcast sources served by the
+/// protocol driver without attaching an [`origin`](crate::origin).
+#[derive(Clone)]
+pub(crate) struct Direct {
+	pub queue: kio::Queue<DirectRequest>,
+	pub params: crate::origin::DirectParams,
+	pub kinds: bool,
+	pub meta: bool,
+	/// The direct broadcasts still held, shared per path so repeat requests for one path
+	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
+	pub live: kio::Lock<crate::model::WeakCache<crate::Path, crate::model::broadcast::WeakConsumer>>,
+	/// No origin driver collects `params.pool`, since the caller attached no subscribe
+	/// origin, so the session driver does, or a read parked on a stalled group's
+	/// wall-clock deadline never wakes.
+	pub collect: bool,
 }
 
 /// Two handles are equal when they are clones of the same session.
@@ -568,6 +595,68 @@ impl Session {
 		changed.map(Result::ok)
 	}
 
+	/// Consume a named broadcast directly over this session without waiting for prior
+	/// announcements or discovery.
+	///
+	/// Track subscriptions (`SUBSCRIBE`), fetches (`FETCH`), datagrams, and track listings
+	/// (`TRACKS`) opened on the returned [`broadcast::Consumer`](crate::broadcast::Consumer)
+	/// are sent directly to the peer on this session, even when the peer sent no
+	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. This skips
+	/// discovery only: the peer still authorizes each request, and track listings fail with
+	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) on moq-lite-06 and
+	/// older. On moq-lite-07, the peer needs publish rights for the path. An attached
+	/// subscribe origin limits those rights to its scope. Attaching only a publish origin
+	/// grants none.
+	///
+	/// Use a path that stays bound to the same publisher identity for the duration of the
+	/// read. Direct requests name only the path, including when filling a gap in the cache.
+	/// Repeat calls for a path while a handle to it is still held share that broadcast, so
+	/// its tracks share one subscription each. The broadcast ends with the session.
+	///
+	/// Fails with [`path::Error::Wildcard`](crate::path::Error::Wildcard),
+	/// [`path::Error::Navigation`](crate::path::Error::Navigation), or
+	/// [`Error::BoundsExceeded`] if `path` cannot be named on the wire, or with the
+	/// session's close error if the session has already ended.
+	pub fn consume_broadcast(
+		&self,
+		path: impl TryInto<crate::Path, Error: Into<Error>>,
+	) -> Result<crate::broadcast::Consumer, Error> {
+		let path = crate::path::convert(path)?;
+		crate::origin::validate_direct_path(&path)?;
+		// An ended session hands out nothing, not even a shared broadcast still closing.
+		if let Poll::Ready(err) = self.poll_closed(&kio::Waiter::noop()) {
+			return Err(err);
+		}
+		// Wakes from the push go out once `live` is unlocked, since a woken task may run inline
+		// and consume another broadcast.
+		let _hold = kio::hold();
+		let mut live = self.direct.live.lock();
+		if let Some(weak) = live.get(&path) {
+			return Ok(weak.consume());
+		}
+		let source =
+			crate::model::broadcast::SourceGuard::new(self.direct.params.create_source(&path), self.direct.kinds);
+		if self.direct.meta {
+			source.serve_meta();
+		}
+		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
+		let consumer = source.consume();
+		let req = DirectRequest {
+			path: path.clone(),
+			source,
+			handlers,
+		};
+		if self.direct.queue.try_push(req).is_err() {
+			let ended = self.poll_closed(&kio::Waiter::noop());
+			return Err(match ended {
+				Poll::Ready(err) => err,
+				Poll::Pending => Error::Session(SessionError::Cancel),
+			});
+		}
+		live.insert(path, consumer.weak());
+		Ok(consumer)
+	}
+
 	/// The tokens this side presented and the grant they earned, plus the tokens
 	/// the peer presents. See [`auth`].
 	///
@@ -627,6 +716,8 @@ pub(super) struct Handles {
 	/// The driver's count of datagrams it routed to no datagram track, for a version that
 	/// carries datagrams.
 	pub datagrams_unrouted: Option<Arc<AtomicU64>>,
+	/// Direct unannounced broadcast handle served by the subscriber driver.
+	pub direct: Direct,
 }
 
 impl Session {
@@ -650,6 +741,7 @@ impl Session {
 			peer_target,
 			peer_implementation,
 			datagrams_unrouted,
+			direct,
 		} = handles;
 		let goaway = Arc::new(goaway);
 		auth.drain_with(goaway.clone());
@@ -732,6 +824,7 @@ impl Session {
 			work,
 			datagrams_unrouted,
 			liveness: session_liveness,
+			direct: Arc::new(direct),
 		};
 		let driver = crate::Driver::new(
 			runtime.clone(),
@@ -740,6 +833,7 @@ impl Session {
 				supervisor: Some(supervisor),
 				result: None,
 			},
+			session.direct.collect.then(|| session.direct.params.pool.clone()),
 		);
 
 		(session, driver)

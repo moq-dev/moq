@@ -585,11 +585,6 @@ impl AnnounceWriter {
 	}
 }
 
-/// Free a finished group's cached frames, as the pool's eviction does.
-pub fn evict(group: group::Finished) {
-	let _ = group.handle().abort(crate::Error::Stream(crate::StreamError::Evicted));
-}
-
 /// Mark `track` as a copy received from a remote publisher, as a subscriber session does, for
 /// the tail bench.
 pub fn received(track: &track::Producer) {

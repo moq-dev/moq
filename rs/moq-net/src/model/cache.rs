@@ -1490,6 +1490,10 @@ pub(super) struct Track {
 	// What the track's cursors admit, which a group's paced writer asks without the track
 	// lock.
 	admits: track::Admits,
+
+	// Whether a fill handler can refly part of a live group, kept by the track's fills: what
+	// the cache sheds of one is then a performance choice, which it makes more freely.
+	refly: Arc<AtomicBool>,
 }
 
 /// What a track's readers bill for their records, and the debt they owe.
@@ -1679,6 +1683,7 @@ impl Track {
 			encoder: Mutex::default(),
 			readers: Readers::default(),
 			admits: track::Admits::default(),
+			refly: Arc::default(),
 		});
 		if track.swept {
 			track.pool.register(&track);
@@ -1689,6 +1694,17 @@ impl Track {
 	/// What the track's cursors admit.
 	pub(super) fn admits(&self) -> &track::Admits {
 		&self.admits
+	}
+
+	/// The flag the track's fills keep [`Self::reflyable`] in.
+	pub(super) fn refly_flag(&self) -> Arc<AtomicBool> {
+		self.refly.clone()
+	}
+
+	/// Whether a fill handler can refly part of a live group: an origin's own, or a relay's
+	/// over a wire that asks for part of one.
+	pub(super) fn reflyable(&self) -> bool {
+		self.refly.load(Ordering::Relaxed)
 	}
 
 	/// The pool this track caches into.
@@ -2183,8 +2199,11 @@ const HELD: u64 = 1 << 61;
 const PIN: u64 = 1 << 59;
 /// The flag bit in a [`Footprint`]'s counts: set while its group is in its track's floor.
 const FLOOR: u64 = 1 << 58;
+/// The flag bit in a [`Footprint`]'s content: set for a copy whose shed frames a flight
+/// brings back, so even its finished live edge is evictable by tier rather than pinned.
+const REFLY: u64 = 1 << 57;
 /// The byte count under a [`Footprint`]'s flags.
-const BYTES: u64 = !(EDGE | FINAL | HELD | PIN | FLOOR);
+const BYTES: u64 = !(EDGE | FINAL | HELD | PIN | FLOOR | REFLY);
 
 /// Why eviction passes over a cached group beside its being the live edge, which a group's
 /// copies share through their [`Siblings`].
@@ -2246,12 +2265,12 @@ enum Part {
 impl Part {
 	/// Which counter bytes of this part counted under `flags` fall in, for a track whose session
 	/// has a budget when `bounded`: a live edge's fixed bytes and a whole one's content are
-	/// pinned, as are a consumer's pin and a budgeted floor, then an unbudgeted floor and a
-	/// fill's hold, in that order. The pin budget counts pinned bytes apart (see
+	/// pinned (unless a flight refills what it sheds), as are a consumer's pin and a budgeted
+	/// floor, then an unbudgeted floor and a fill's hold, in that order. The pin budget counts pinned bytes apart (see
 	/// [`Pool::count_pins`]).
 	fn class(self, flags: u64, bounded: bool) -> Class {
 		let edge = match self {
-			Self::Content => flags & (EDGE | FINAL) == EDGE | FINAL,
+			Self::Content => flags & (EDGE | FINAL | REFLY) == EDGE | FINAL,
 			Self::Fixed => flags & EDGE != 0,
 		};
 		let floor = flags & FLOOR != 0;
@@ -2284,7 +2303,7 @@ impl Part {
 /// from. Its fixed costs, the [`ENTRY_OVERHEAD`] and codec state, are always pinned; see
 /// [`Part`] for what else counts where.
 ///
-/// Each count is one atomic holding its flags in its top bits (no group bills 2^58 bytes),
+/// Each count is one atomic holding its flags in its top bits (no group bills 2^57 bytes),
 /// so a byte added while a flag flips is counted exactly once, by whichever came last.
 #[derive(Default)]
 pub(super) struct Footprint {
@@ -2350,6 +2369,11 @@ impl Footprint {
 	/// The group finished, so its content no longer grows.
 	fn finish(&self, track: &Track) {
 		self.flag_part(track, Part::Content, FINAL, true);
+	}
+
+	/// A flight refills what this copy sheds, so its content is never pinned.
+	fn refly(&self, track: &Track) {
+		self.flag_part(track, Part::Content, REFLY, true);
 	}
 
 	fn promote(&self, track: &Track) {
@@ -2770,6 +2794,15 @@ impl Charge {
 			self.footprint.finish(track);
 		}
 		self.whole |= whole;
+	}
+
+	/// A flight refills what this copy sheds, as its track's handlers do for a plain group: its
+	/// content is evictable by tier even once it is a whole live edge, never pinned. Set as the
+	/// copy is created; a track gaining such a handler later leaves its older copies pinned.
+	pub(super) fn refly(&self) {
+		if let Some(track) = &self.track {
+			self.footprint.refly(track);
+		}
 	}
 
 	/// Whether this copy finished the whole group.

@@ -21,7 +21,7 @@ Recommended:
 - One socket, with the egress interface chosen per packet through the
   interface index in `IP_PKTINFO` and `IPV6_PKTINFO`, which `kuic_sock::udp`
   already encodes as zero. It keeps
-  [one socket per relay](/quest/m3/relay-one-socket.md) and needs no
+  [one socket per relay](/quest/0.22.x/relay-one-socket.md) and needs no
   privilege, where `SO_BINDTODEVICE` needs one. Confirm the kernel honors
   it for the routing lookup before building on it.
 - Config nests under `[quic]` with typed fields (an interface and a role
@@ -36,7 +36,7 @@ Recommended:
   `Conn<One>` connections keep using it while `Conn<Many>` suppresses it per
   connection.
 - The session handle follows the path lifecycle enum from the
-  [protocol quest](/quest/m3/quic-multipath/failover-and-api.md), and per-path stats
+  [path API quest](/quest/m3/quic-multipath/path-api.md), and per-path stats
   join the session's stats beside the totals.
 - Every path reaches the relay that holds the connection, as the epic's
   Plan lays out. An extra path goes to the address the handshake reached,
@@ -96,4 +96,4 @@ Wire: none beyond the protocol quest's.
 
 ## Required
 
-- [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - the last piece of the protocol: roles, failover, and the path API the driver exposes
+- [kuic opens multipath to its users](/quest/m3/quic-multipath/path-api.md) - the path API the driver exposes, after [failover](https://github.com/moq-dev/moq/pull/11395) built it crate-private

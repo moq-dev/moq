@@ -320,8 +320,10 @@ impl Qp {
 		self
 	}
 
-	/// Refuses a bound past [`Self::LIMIT`] or a floor above the ceiling.
-	fn validate(&self) -> Result<(), Error> {
+	/// Refuses a bound past 51, the coarsest quantizer H.264 and H.265 define, or a
+	/// floor above the ceiling: bounds no backend opens with. [`Encoder::new`] checks
+	/// them itself, so call this only to refuse them before an encoder opens.
+	pub fn validate(&self) -> Result<(), Error> {
 		if let Some(bound) = [self.min, self.max]
 			.into_iter()
 			.flatten()
@@ -1393,7 +1395,7 @@ mod tests {
 	/// which GPU-less CI runners lack. Run with `--ignored`.
 	#[cfg(target_os = "windows")]
 	#[test]
-	#[ignore = "needs a Media Foundation hardware encoder; see quest/m5/video-hardware.md"]
+	#[ignore = "needs a Media Foundation hardware encoder; see quest/parked/video-hardware.md"]
 	fn mediafoundation_cpu_rgba() {
 		let config = Config {
 			backend: Backend::Named("mediafoundation".into()),
@@ -1436,7 +1438,7 @@ mod tests {
 	/// a GPU. Run with `--ignored`.
 	#[cfg(all(target_os = "windows", feature = "capture"))]
 	#[tokio::test]
-	#[ignore = "needs a Windows camera and GPU; see quest/m5/video-hardware.md"]
+	#[ignore = "needs a Windows camera and GPU; see quest/parked/video-hardware.md"]
 	async fn mediafoundation_camera_texture() {
 		let mut camera = crate::capture::open(&crate::capture::Config::default())
 			.await

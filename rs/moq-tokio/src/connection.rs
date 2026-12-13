@@ -459,6 +459,7 @@ struct Live {
 	/// Read by [`Monitor`] to snapshot live connection stats.
 	session: moq_net::Session,
 	transport: crate::Transport,
+	identity: Option<crate::tls::PeerIdentity>,
 	/// Set by a GOAWAY until the replacement connects: this session drains but still serves.
 	migrating: Option<Migrating>,
 	predecessor: Option<Predecessor>,
@@ -480,6 +481,7 @@ struct Draining {
 	session: moq_net::Session,
 	deadline: kio::clock::Instant,
 	transport: crate::Transport,
+	identity: Option<crate::tls::PeerIdentity>,
 	/// Its estimates when the GOAWAY arrived, restored if it serves again.
 	frozen: Estimates,
 }
@@ -551,7 +553,12 @@ impl Shared {
 	}
 
 	/// A session is live and serving.
-	fn connected(&self, session: &moq_net::Session, transport: crate::Transport) {
+	fn connected(
+		&self,
+		session: &moq_net::Session,
+		transport: crate::Transport,
+		identity: Option<crate::tls::PeerIdentity>,
+	) {
 		// Held across the publish: see [`CloseGuard`]. A close that already ran is
 		// honored here rather than leaving this session parked in the final state.
 		let closed = self.closed.lock().unwrap();
@@ -582,6 +589,7 @@ impl Shared {
 			state.lifecycle = Lifecycle::Live(Box::new(Live {
 				session: session.clone(),
 				transport,
+				identity,
 				migrating: None,
 				predecessor,
 			}));
@@ -616,6 +624,7 @@ impl Shared {
 			Some(predecessor) => {
 				live.session = predecessor.session.clone();
 				live.transport = predecessor.transport;
+				live.identity = predecessor.identity.clone();
 				// The closed replacement's estimates are gone, and the predecessor's no
 				// longer forward, so freeze on its last like any handover does.
 				let _ = self.send_bw.set(predecessor.frozen.send);
@@ -626,6 +635,7 @@ impl Shared {
 					session: session.clone(),
 					deadline,
 					transport: live.transport,
+					identity: live.identity.clone(),
 					frozen,
 				}));
 			}
@@ -1458,9 +1468,9 @@ impl Connection {
 		let (mut probe, mut fallback): (Option<Probing>, Option<url::Url>) = (None, None);
 		// Mirrors the live session's estimates while it serves.
 		let mut forward: Option<Forward> = None;
-		// The transport of the connected session the policy has yet to establish, published
-		// only once it does, so a refused session never shows as connected.
-		let mut pending: Option<crate::Transport> = None;
+		// The transport and server identity of the connected session the policy has yet to
+		// establish, published only once it does, so a refused session never shows as connected.
+		let mut pending: Option<(crate::Transport, Option<crate::tls::PeerIdentity>)> = None;
 		let mut timer: Option<kio::clock::Sleep> = None;
 		// Consecutive walks that failed since the last session, and whether a dial failed
 		// since then, which tells a failed walk from a session that ended too soon.
@@ -1474,10 +1484,14 @@ impl Connection {
 					{
 						let (url, _) = dial.take().expect("polled above");
 						match res {
-							Ok(crate::client::Dialed { session, transport }) => {
+							Ok(crate::client::Dialed {
+								session,
+								transport,
+								identity,
+							}) => {
 								tracing::info!(peer = %Endpoint(&url), %transport, "connected");
 								(failed_walks, dial_failed) = (0, false);
-								pending = Some(transport);
+								pending = Some((transport, identity));
 								policy.connected(kio::clock::now(), session);
 								if client.on_fallback(&url, transport) {
 									policy.fallback(kio::clock::now());
@@ -1549,8 +1563,8 @@ impl Connection {
 				}
 				// The policy already counted the timeout; dropping the dial cancels it.
 				Action::Established(session) => {
-					if let Some(transport) = pending.take() {
-						shared.connected(&session, transport);
+					if let Some((transport, identity)) = pending.take() {
+						shared.connected(&session, transport, identity);
 						forward = Some(Forward::default());
 					}
 				}
@@ -1654,11 +1668,43 @@ impl Connection {
 		self.state.read().lifecycle.live().map(|live| live.session.version())
 	}
 
+	/// Consume a named broadcast directly over the currently live session without waiting
+	/// for prior announcements or discovery. See [`moq_net::Session::consume_broadcast`].
+	/// The broadcast ends with that session. Call again after reconnecting.
+	///
+	/// Fails with [`moq_net::Error::Closed`] while no session is live.
+	pub fn consume_broadcast(
+		&self,
+		path: impl TryInto<moq_net::Path, Error: Into<moq_net::Error>>,
+	) -> Result<moq_net::broadcast::Consumer, moq_net::Error> {
+		let session = self
+			.state
+			.read()
+			.lifecycle
+			.live()
+			.ok_or(moq_net::Error::Closed)?
+			.session
+			.clone();
+		session.consume_broadcast(path)
+	}
+
 	/// What the live session runs on, or `None` while disconnected.
 	///
 	/// Fixed for a session's lifetime; a reconnect may land on a different one.
 	pub fn transport(&self) -> Option<crate::Transport> {
 		self.state.read().lifecycle.live().map(|live| live.transport)
+	}
+
+	/// The server certificate chain the live session's TLS handshake verified against
+	/// [`crate::tls::Connect`]'s trust, the dial-side counterpart of
+	/// [`crate::server::Request::peer_identity`].
+	///
+	/// `None` while disconnected, and when that trust authenticated nothing: a plaintext
+	/// transport (`tcp://`, `ws://`, `unix://`), [`insecure`](crate::tls::Connect::insecure)
+	/// verification, or an `http://` dial pinning a fingerprint fetched over plaintext.
+	/// Fixed for a session's lifetime; a reconnect may reach a different server.
+	pub fn peer_identity(&self) -> Option<crate::tls::PeerIdentity> {
+		self.state.read().lifecycle.live()?.identity.clone()
 	}
 
 	/// Observe a GOAWAY from the peer, or `None` while between sessions.
@@ -3614,6 +3660,7 @@ mod tests {
 					Ok(crate::client::Dialed {
 						session,
 						transport: crate::Transport::WebSocket,
+						identity: None,
 					})
 				})
 			},
@@ -3812,6 +3859,7 @@ mod tests {
 					Ok(crate::client::Dialed {
 						session,
 						transport: crate::Transport::WebSocket,
+						identity: None,
 					})
 				})
 			},
@@ -3907,6 +3955,7 @@ mod tests {
 					Ok(crate::client::Dialed {
 						session,
 						transport: crate::Transport::Tcp,
+						identity: None,
 					})
 				})
 			},
@@ -3995,6 +4044,7 @@ mod tests {
 					Ok(crate::client::Dialed {
 						session,
 						transport: crate::Transport::Tcp,
+						identity: None,
 					})
 				})
 			},

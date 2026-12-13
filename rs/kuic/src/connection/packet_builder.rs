@@ -2,7 +2,7 @@ use bytes::Bytes;
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
-use super::{Conn, Route, SentFrames, spaces::SentPacket};
+use super::{Conn, Route, SentFrames, paths::PathState, spaces::SentPacket};
 use crate::{
 	ConnectionId, Instant, TransportError, TransportErrorCode, congestion,
 	connection::ConnectionSide,
@@ -246,6 +246,7 @@ impl<P: Copy> PacketBuilder<P> {
 				p.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
 				if space_id == SpaceId::Data {
 					p.heard_since_sent = false;
+					p.route.on_sent(now);
 				}
 				if conn.permit_idle_reset {
 					conn.reset_idle_timeout(now, space_id);

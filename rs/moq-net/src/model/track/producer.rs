@@ -387,6 +387,7 @@ pub struct Producer {
 	pub(super) broadcast: Arc<broadcast::Info>,
 	pub(super) state: kio::Producer<TrackState>,
 	pub(super) prev_subscription: Option<Subscription>,
+	pub(super) seen_demand: Option<(u64, Option<Duration>)>,
 	// Shared with every clone and every `Requests`: its `Drop` is the teardown.
 	pub(super) alive: Arc<Alive>,
 }
@@ -431,6 +432,7 @@ impl Producer {
 			state,
 			broadcast,
 			prev_subscription: None,
+			seen_demand: None,
 			alive,
 		}
 	}
@@ -1492,6 +1494,13 @@ impl Producer {
 		snapshot_subscription(&subs, bound)
 	}
 
+	/// The aggregate delivery policy across live subscribers without materializing their ranges.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn policy(&self) -> Option<crate::model::subscription::Policy> {
+		let subs = self.state.read().subscriptions.clone();
+		subs.lock().policy()
+	}
+
 	/// Arm `waiter` for the next change to the subscribers' demand, without reading it: a
 	/// caller that follows each subscriber's own edits needs the wake, not the aggregate,
 	/// whose ranges cost every subscriber's to build.
@@ -1518,7 +1527,7 @@ impl Producer {
 		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
 		drop(state);
 
-		poll_combined_changed(&subs, bound, &mut self.prev_subscription, waiter).map(Ok)
+		poll_combined_changed(&subs, bound, &mut self.prev_subscription, &mut self.seen_demand, waiter).map(Ok)
 	}
 
 	/// Count `seen` as the aggregate already acted on, so
@@ -1528,6 +1537,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn seen_subscription(&mut self, seen: Option<Subscription>) {
 		self.prev_subscription = seen;
+		self.seen_demand = None;
 	}
 
 	/// How long a subscriber session's tail waits for a late group: `budget`, bounded by how
@@ -1654,9 +1664,28 @@ pub struct Requests {
 	pub(super) fills: kio::Shared<FillState>,
 	// The handler generation it serves, which a renewal retires (see `FillState::retire`).
 	pub(super) generation: u64,
+	// Whether it serves fills from a frame past a group's first; see [`Self::partial_groups`].
+	pub(super) partial: bool,
 }
 
 impl Requests {
+	/// Declare that this handle serves a fill from any frame: a [`FillGroups`] whose
+	/// [`frame_start`](FillGroups::frame_start) is past a group's first frame is answered with
+	/// that group's frames from there, as a store or a relay asking for part of a group does.
+	///
+	/// While such a handle lives, the track's cache treats the frames every reader of a live
+	/// group took as a flight away rather than gone: under pool pressure it sheds them before
+	/// colder groups, keeping a warm head from frame 0 for joiners. Without one, as for a writer
+	/// that only creates groups from their first frame, the cache keeps live groups whole while
+	/// they fit, so a late reader never waits on a flight nobody serves.
+	pub fn partial_groups(mut self) -> Self {
+		if !self.partial {
+			self.partial = true;
+			self.fills.lock().partial_handler(self.generation);
+		}
+		self
+	}
+
 	/// The writer for an accepted request: before [`Request::accept`] mints its producer, a
 	/// fill may have installed provisional info, which is no publisher's to write under.
 	pub(super) fn writer(&self) -> Result<Writer<'_>> {
@@ -1682,6 +1711,7 @@ impl Requests {
 			state,
 			fills,
 			generation,
+			partial: false,
 		}
 	}
 
@@ -1795,12 +1825,13 @@ impl Requests {
 impl Clone for Requests {
 	fn clone(&self) -> Self {
 		// Count each live handle (mirrors `broadcast::Requests`).
-		self.fills.lock().join_handler(self.generation);
+		self.fills.lock().join_handler(self.generation, self.partial);
 		Self {
 			name: self.name.clone(),
 			state: self.state.clone(),
 			fills: self.fills.clone(),
 			generation: self.generation,
+			partial: self.partial,
 		}
 	}
 }
@@ -1821,7 +1852,7 @@ impl Drop for Requests {
 		// both locks to drop.
 		let _hold = kio::hold();
 		let Ok(mut state) = TrackState::modify(&self.state) else {
-			self.fills.lock().remove_handler(self.generation);
+			self.fills.lock().remove_handler(self.generation, self.partial);
 			return;
 		};
 		let mut fills = self.fills.lock();
@@ -1830,7 +1861,7 @@ impl Drop for Requests {
 		if fills.generation() != self.generation {
 			return;
 		}
-		fills.remove_handler(self.generation);
+		fills.remove_handler(self.generation, self.partial);
 		let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
 		drop(fills);
 		if !skipped {
@@ -2104,9 +2135,10 @@ pub(super) fn poll_combined_changed(
 	subs: &SubscriptionsLock,
 	bound: Option<Duration>,
 	prev: &mut Option<Subscription>,
+	seen: &mut Option<(u64, Option<Duration>)>,
 	waiter: &kio::Waiter,
 ) -> Poll<Option<Subscription>> {
-	subs.lock().poll_changed(bound, prev, waiter)
+	subs.lock().poll_changed(bound, prev, seen, waiter)
 }
 
 /// Arm `waiter` for the next change to the counted aggregate, reading none of it.

@@ -55,7 +55,7 @@ What needs judgment, to settle by measurement rather than up front:
   answering (and PINGs on the slower path would not help if their ACKs
   also returned on the fastest path). The session's `Stale` stays
   connection-wide
-  ([failover](/quest/m3/quic-multipath/failover-and-api.md)). Count a
+  ([failover](https://github.com/moq-dev/moq/pull/11395)). Count a
   `PATH_ACK` acknowledging packets sent on path P, received on any path, as
   liveness (resetting the idle deadline) for path P; keep NAT keep-alive
   PINGs for `Backup` paths only.

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `code` audit: `quest audit code` prints what it checks, what each finding becomes, and how to plan its next run.
+All repository code (scripts, recipes, flags, config keys, and routes included; dependencies and vendored or generated code excluded) earns its complexity. Look for dead code (unused exports, flags, config keys, routes, recipes; trace reads in code with all real entry points), overbuilt code (duplicate logic by body, single-use layers, abstractions, traits, or generics, needless branching, duplicate message types, largest modules first), lint suppressions (drop each and re-lint on every target), comments that justify workarounds or confusing internals (reshape the code) or encode constraints better held in types, lints, or tests, and calls to deprecated APIs plus this repository's own deprecated public APIs due at the next semver break. Split across parallel subagents and verify findings before acting. Delete dead private code and land simplifications in this PR; remove deprecated public APIs when the release policy allows, else add follow-ups; other public API, flag, route, or feature changes are follow-ups with migration guidance. Record intentionally kept items in the next run's Plan. Run per [Recurring audits](/quest/README.md).
 
 ## Plan
 
@@ -40,9 +40,9 @@ Test cost belongs to [audit-cost](/quest/m3/audit-cost.md).
 - Re-check every `.agents/skills/verify-*/SKILL.md` TLA+ model and `js/*/verify/` model against its covered files since its sync commit (decided 2026-11-10).
 - Check whether [interop bindings](/quest/0.22.0/interop-bindings.md) and [GPU CI](/quest/m3/gpu-ci.md) landed before re-auditing the tests they own.
 
-## Audit
+## Role
 
-- code
+- advice
 
 ## Scheduled
 

@@ -50,4 +50,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Separate catch-up join age and measure delta-frame latency in moq-bench](/quest/m4/bench-latency-accounting.md) - touches `rs/moq-bench/src/connection.rs` and `stats.rs`
-- [moq-bench pins the instances it measures](/quest/m5/bench-epoch-pin.md) - avoids instance collision during churned broadcast names
+- [moq-bench pins the instances it measures](/quest/parked/bench-epoch-pin.md) - avoids instance collision during churned broadcast names

@@ -13,7 +13,10 @@
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque, btree_map},
 	ops,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 	task::Poll,
 	time::Duration,
 };
@@ -23,11 +26,21 @@ use rangemap::{RangeMap, RangeSet};
 use super::{Info, Order, Position, TrackState, demand};
 use crate::{Error, Result, StreamError, group, util::SendCell};
 
+/// How many frames past a pending flight's start a reader may still share it, skipping what
+/// it already read rather than asking upstream again: joiners a few frames apart, such as
+/// viewers arriving together mid-group, share one flight.
+pub(super) const NEAR: u64 = 32;
+
 /// The fills a track's readers asked for, queued or taken by a handler, under one lock.
 #[derive(Default)]
 pub(in crate::model) struct FillState {
 	// Live `Requests` handles of the current generation: a fill queues only while one can take it.
 	handlers: usize,
+	// How many of `handlers` serve a fill from any frame; see `Requests::partial_groups`.
+	partial: usize,
+	// Whether a handler serves part of a live group, so the cache may shed what its readers
+	// took and refly it on demand; shared with the track's cache account.
+	refly: Arc<AtomicBool>,
 	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
 	// fill meant for the replacement's.
 	generation: u64,
@@ -496,14 +509,43 @@ impl FillState {
 	/// Count a handler in, returning the generation it serves.
 	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
+		self.sync_refly();
 		self.generation
 	}
 
-	/// Count in a clone of a handler of `generation`, unless a renewal retired it.
-	pub(super) fn join_handler(&mut self, generation: u64) {
+	/// Count in a clone of a handler of `generation`, serving a fill from any frame when
+	/// `partial`, unless a renewal retired it.
+	pub(super) fn join_handler(&mut self, generation: u64, partial: bool) {
 		if generation == self.generation {
 			self.handlers += 1;
+			self.partial += usize::from(partial);
+			self.sync_refly();
 		}
+	}
+
+	/// Count a handler of `generation` as serving a fill from any frame, unless a renewal
+	/// retired it.
+	pub(super) fn partial_handler(&mut self, generation: u64) {
+		if generation == self.generation {
+			self.partial += 1;
+			self.sync_refly();
+		}
+	}
+
+	/// Whether a handler serves part of a live group (see `Requests::partial_groups`): what
+	/// the cache sheds of one is then a performance choice, never a loss.
+	pub(super) fn reflyable(&self) -> bool {
+		self.has_handlers() && self.partial > 0
+	}
+
+	/// Keep [`Self::reflyable`] in `flag`, which the track's cache account reads.
+	pub(super) fn share_refly(&mut self, flag: Arc<AtomicBool>) {
+		self.refly = flag;
+		self.sync_refly();
+	}
+
+	fn sync_refly(&self) {
+		self.refly.store(self.reflyable(), Ordering::Relaxed);
 	}
 
 	/// The generation of the handlers serving this track now.
@@ -519,17 +561,21 @@ impl FillState {
 	pub(super) fn retire(&mut self) -> u64 {
 		self.generation += 1;
 		self.handlers = 1;
+		self.partial = 0;
+		self.sync_refly();
 		self.generation
 	}
 
 	/// Count a handler of `generation` out. The last one leaving drops what it never took, so
 	/// every reader waiting on those fills finds them gone; a fill already taken stays with its
 	/// handler. One a renewal retired was already counted out.
-	pub(super) fn remove_handler(&mut self, generation: u64) {
+	pub(super) fn remove_handler(&mut self, generation: u64, partial: bool) {
 		if generation != self.generation {
 			return;
 		}
 		self.handlers -= 1;
+		self.partial -= usize::from(partial);
+		self.sync_refly();
 		if self.handlers > 0 {
 			return;
 		}
@@ -547,6 +593,7 @@ impl FillState {
 	/// gone.
 	pub(super) fn release(&mut self) {
 		self.released = true;
+		self.sync_refly();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
@@ -780,24 +827,34 @@ impl FillState {
 
 	/// Join or queue a flight of group `key` from `frame`: a fill answered with a copy
 	/// of its own, which no reader joins by key, since a copy shed past its readers
-	/// holds nothing for one asking earlier. Readers asking from the same frame before it is
-	/// answered share it. `None` while no handler can take it.
+	/// holds nothing for one asking earlier. A reader asking before it is answered shares
+	/// one starting at most `near` frames before its own (at most [`NEAR`] for a group
+	/// reader), the latest such, skipping what it has already read. Returns the join and the
+	/// frame the flight starts at, or `None` while no handler can take it.
 	pub(super) fn fly(
 		&mut self,
 		shared: &kio::Shared<FillState>,
 		key: u64,
 		frame: u64,
 		asking: Asking,
-	) -> Option<Join> {
+		near: u64,
+	) -> Option<(Join, u64)> {
 		let groups = key..key.checked_add(1)?;
 		if !self.has_handlers() {
 			return None;
 		}
-		let boarding = self.pending.iter_mut().find(|(_, pending)| {
-			pending.flight
-				&& pending.start == Position { group: key, frame }
-				&& !pending.result.read().resolved.contains(&key)
-		});
+		let boarding = self
+			.pending
+			.iter_mut()
+			.filter(|(_, pending)| {
+				pending.flight
+					&& pending.start.group == key
+					&& frame
+						.checked_sub(pending.start.frame)
+						.is_some_and(|behind| behind <= near)
+					&& !pending.result.read().resolved.contains(&key)
+			})
+			.max_by_key(|(_, pending)| pending.start.frame);
 		let id = match boarding {
 			Some((id, pending)) => {
 				pending.want(groups.clone());
@@ -832,7 +889,7 @@ impl FillState {
 			}
 		};
 		let pending = &self.pending[&id];
-		Some(Join {
+		let join = Join {
 			fills: shared.clone(),
 			id,
 			held: RangeSet::from_iter([groups.clone()]),
@@ -843,7 +900,8 @@ impl FillState {
 			asks: pending.asks.clone(),
 			front: false,
 			alone: false,
-		})
+		};
+		Some((join, pending.start.frame))
 	}
 
 	/// Queue a fill of the group containing `time`, a reader's time start no held group

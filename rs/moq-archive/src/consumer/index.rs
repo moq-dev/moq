@@ -2,6 +2,7 @@
 //! to drop what the store pruned.
 
 use std::collections::BTreeMap;
+use std::ops;
 use std::sync::Mutex;
 
 use futures::TryStreamExt;
@@ -9,7 +10,7 @@ use moq_net::Timescale;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
-use crate::layout::{self, End, Name};
+use crate::layout::{self, End, Name, SkipRecord, SkipSet};
 use crate::{Error, Info, Result};
 
 /// Where an object starts: its first sequence and that sequence's first frame index.
@@ -48,13 +49,34 @@ pub(super) struct Index {
 	/// How many objects the last whole listing left, and how many listings added since.
 	listed: usize,
 	added: usize,
+	/// The skip runs the track's skip-only records hold.
+	pub skips: SkipSet,
+	/// The runs each skip-only record read holds, by key, so a record retention pruned drops its
+	/// runs from `skips`.
+	records: BTreeMap<Path, Vec<ops::Range<u64>>>,
+	/// The track's skip-only record directory, `.skips/<track>`.
+	skips_dir: Path,
+	/// The newest skip-only record read, which the next listing of them starts after.
+	skips_cursor: Option<Path>,
+	/// Whether a whole listing of the objects dropped some since the records were last listed
+	/// whole, so the next listing of them covers the whole directory too.
+	skips_due: bool,
+	/// The keys of holes every version 3 bound answered as not found, which a skip-only record
+	/// listed later turns skipped.
+	pub lost: SkipSet,
 }
 
 impl Index {
-	pub fn new(dir: Path, info: &Info) -> Result<Self> {
+	pub fn new(dir: Path, skips_dir: Path, info: &Info) -> Result<Self> {
 		let origin = crate::path::push(&dir, layout::TRACK_INFO)?;
 		Ok(Self {
 			dir,
+			skips: SkipSet::default(),
+			records: BTreeMap::new(),
+			skips_dir,
+			skips_cursor: None,
+			skips_due: false,
+			lost: SkipSet::default(),
 			timescale: info.timescale,
 			objects: BTreeMap::new(),
 			cursor: origin.clone(),
@@ -96,12 +118,26 @@ impl Index {
 	/// indexed before it began, that it no longer holds, since the store pruned them, and add
 	/// the newer ones. The cursor stays, so the live feed still takes the new ones.
 	fn reconcile(&mut self, through: Option<Start>, found: &[Listing]) {
+		let before = self.objects.len();
 		self.objects.retain(|start, _| {
 			Some(*start) > through || found.binary_search_by_key(start, |(start, _)| *start).is_ok()
 		});
+		if self.objects.len() < before {
+			self.dropped();
+		}
 		self.add(found);
 		self.listed = self.objects.len();
 		self.added = 0;
+	}
+
+	/// Note that objects were dropped as pruned.
+	fn dropped(&mut self) {
+		// Retention prunes skip-only records along with the objects they sit among.
+		self.skips_due = true;
+		// The keys below the oldest object retained are expired history, so a record retention
+		// kept that covers them only that late is passed over, which keeps the set bounded.
+		let oldest = self.objects.first_key_value().map_or(0, |(start, _)| start.0);
+		self.lost.remove(0..oldest);
 	}
 
 	/// The newest object, which holds the newest stored sequence.
@@ -196,6 +232,83 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 	Ok(listed)
 }
 
+/// Take in the skip-only records new since `index`'s skip cursor, in write order, and return the
+/// runs they turn skipped among the keys [`Index::lost`] holds. After objects were pruned, the
+/// listing covers the whole directory, dropping the runs of each record retention deleted too.
+///
+/// A record that fails to read fails the refresh, unless a listing confirms retention deleted it
+/// since it was listed.
+pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index>) -> Result<Vec<ops::Range<u64>>> {
+	let (dir, cursor) = {
+		let mut index = index.lock().unwrap();
+		let cursor = match std::mem::take(&mut index.skips_due) {
+			true => None,
+			false => index.skips_cursor.clone(),
+		};
+		(index.skips_dir.clone(), cursor)
+	};
+	let metas: Vec<_> = match &cursor {
+		Some(cursor) => store.list_with_offset(Some(&dir), cursor).try_collect().await?,
+		None => store.list(Some(&dir)).try_collect().await?,
+	};
+	let mut records = Vec::with_capacity(metas.len());
+	for meta in metas {
+		if meta.location.prefix_match(&dir).is_none_or(|parts| parts.count() != 1) {
+			return Err(Error::Path(meta.location.to_string()));
+		}
+		let filename = meta
+			.location
+			.filename()
+			.ok_or_else(|| Error::Path(meta.location.to_string()))?;
+		records.push((layout::parse_skip(filename)?, meta.location));
+	}
+	records.sort();
+	if cursor.is_none() {
+		let mut index = index.lock().unwrap();
+		let before = index.records.len();
+		index
+			.records
+			.retain(|path, _| records.binary_search_by(|(_, listed)| listed.cmp(path)).is_ok());
+		if index.records.len() < before {
+			let mut skips = SkipSet::default();
+			for run in index.records.values().flatten() {
+				skips.insert(run.clone());
+			}
+			index.skips = skips;
+		}
+	}
+	let mut late = Vec::new();
+	for (_, path) in records {
+		if index.lock().unwrap().records.contains_key(&path) {
+			continue;
+		}
+		let record = match store.get(&path).await {
+			Ok(got) => SkipRecord::decode(got.bytes().await?)?,
+			Err(err) => {
+				let mut listing = store.list(Some(&dir));
+				while let Some(meta) = listing.try_next().await? {
+					if meta.location == path {
+						return Err(err.into());
+					}
+				}
+				// Retention deleted it since it was listed.
+				continue;
+			}
+		};
+		let mut index = index.lock().unwrap();
+		for run in &record.skips {
+			index.skips.insert(run.clone());
+			let taken = index.lost.take_range(run.clone());
+			late.extend(taken);
+		}
+		index.records.insert(path.clone(), record.skips);
+		if index.skips_cursor.as_ref().is_none_or(|cursor| path > *cursor) {
+			index.skips_cursor = Some(path);
+		}
+	}
+	Ok(late)
+}
+
 /// Confirm that the object starting at `failed`, which a read failed on, is gone, and if so drop
 /// it and every other object the store pruned, by a listing of the whole directory. Returns
 /// whether it is gone; true without listing when another read dropped it already.
@@ -256,6 +369,7 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 	};
 	let mut index = index.lock().unwrap();
 	index.objects.remove(&failed);
+	index.dropped();
 	match listed {
 		Ok(objects) => index.reconcile(through, &objects),
 		// It is gone either way; the next read that finds another gone lists again.

@@ -127,6 +127,12 @@ public final class Session: Sendable {
         OriginConsumer(ffi.consume())
     }
 
+    /// Consume a named broadcast directly over this session without waiting for
+    /// prior announcements or discovery.
+    public func consumeBroadcast(_ path: String) throws -> BroadcastConsumer {
+        BroadcastConsumer(try ffi.consumeBroadcast(path: path))
+    }
+
     /// Suspend until the session is over: an error when the connection gave up for
     /// good, a normal return after a local `cancel()`. After `shutdown()`, wait for
     /// the drain and throw on delivery failure, or throw the cancel's error if
