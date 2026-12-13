@@ -749,7 +749,7 @@ New quests:
 - `Nightly (Relay session benchmarks)`: a lite-06 viewer's join through eight relays, +13.2% on the ARM runner.
   [moq-dev/moq#11500](https://github.com/moq-dev/moq/pull/11500) traced it to the `Closest` correctness fix
   [moq-dev/moq#10735](https://github.com/moq-dev/moq/pull/10735) and deleted the quest: the cost left on `main`
-  is within noise.
+  is about 1% (swole: within noise), accepted as the price of that fix.
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls's included master playlist](/quest/0.22.0/hls-include-master.md),
   all 9 `hls/include/master` cells +68.7% to +82.4%; suspect [moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737).
   That job's `parameter_sets` comparison was unavailable because its 12-05 base still carried the PPS panic that
