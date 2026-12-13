@@ -16,6 +16,9 @@ export class Tally {
 	#subscribe = new Counts();
 	// By Unix milliseconds. Holds one entry per distinct expiry, at most one per token.
 	#expires = new Map<number, { at: Wall; count: number }>();
+	// The earliest of #expires, found again only when it is the one that goes: that moves the
+	// union, which then costs work in every grant anyway.
+	#earliest?: Wall;
 
 	/**
 	 * Count `after` in place of `before`, either absent. Returns whether the union may have
@@ -25,32 +28,39 @@ export class Tally {
 	replace(before: Grant | undefined, after: Grant | undefined): boolean {
 		const publish = this.#publish.replace(before?.publish ?? NONE, after?.publish ?? NONE);
 		const subscribe = this.#subscribe.replace(before?.subscribe ?? NONE, after?.subscribe ?? NONE);
-		const earliest = this.#earliest();
-		if (after?.expires !== undefined) {
-			const key = after.expires.asUnixMillis();
-			const held = this.#expires.get(key);
-			if (held) held.count += 1;
-			else this.#expires.set(key, { at: after.expires, count: 1 });
-		}
-		if (before?.expires !== undefined) {
-			const key = before.expires.asUnixMillis();
-			const held = this.#expires.get(key);
-			if (held && --held.count === 0) this.#expires.delete(key);
-		}
-		const next = this.#earliest();
+		const earliest = this.#earliest;
+		if (after?.expires !== undefined) this.#count(after.expires);
+		if (before?.expires !== undefined) this.#uncount(before.expires);
+		const next = this.#earliest;
 		const expires = earliest === undefined || next === undefined ? earliest !== next : !earliest.eq(next);
 		return publish || subscribe || expires;
 	}
 
 	/** The paths any counted grant allows, lapsing at the earliest expiry. */
 	union(): Grant {
-		return { publish: this.#publish.prefixes(), subscribe: this.#subscribe.prefixes(), expires: this.#earliest() };
+		return { publish: this.#publish.prefixes(), subscribe: this.#subscribe.prefixes(), expires: this.#earliest };
 	}
 
-	#earliest(): Wall | undefined {
-		let earliest: Wall | undefined;
-		for (const { at } of this.#expires.values()) if (earliest === undefined || at.lt(earliest)) earliest = at;
-		return earliest;
+	// Count one more grant expiring at `at`.
+	#count(at: Wall) {
+		const key = at.asUnixMillis();
+		const held = this.#expires.get(key);
+		if (held) held.count += 1;
+		else this.#expires.set(key, { at, count: 1 });
+		if (this.#earliest === undefined || at.lt(this.#earliest)) this.#earliest = at;
+	}
+
+	// Count one grant expiring at `at` less.
+	#uncount(at: Wall) {
+		const key = at.asUnixMillis();
+		const held = this.#expires.get(key);
+		if (!held || --held.count > 0) return;
+		this.#expires.delete(key);
+		if (this.#earliest?.asUnixMillis() !== key) return;
+		this.#earliest = undefined;
+		for (const { at: other } of this.#expires.values()) {
+			if (this.#earliest === undefined || other.lt(this.#earliest)) this.#earliest = other;
+		}
 	}
 }
 
@@ -101,7 +111,9 @@ class Counts {
 	// Count `prefix` once less. Returns whether it covers less than before.
 	#remove(prefix: Prefix): boolean {
 		const held = this.#counts.get(prefix.text);
-		if (!held) throw new Error(`${prefix.text} was never counted`);
+		// Never reached: a grant changes only through `Presented.regrant`, which counted it. As in
+		// rs/moq-net, a miscount leaves the union as it is rather than aborting a session's teardown.
+		if (!held) return false;
 		if (--held.count > 0) return false;
 		this.#counts.delete(prefix.text);
 		return !this.#above(prefix);
