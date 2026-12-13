@@ -16,4 +16,4 @@ The probe now lives upstream, and `rust-cache/action.yml` passes `MBX_HTTP_RETRI
 
 ## Related
 
-- [mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md) - counts SlowDown per Nightly
+- [mbx-b2-verify](/quest/0.22.0/ci/mbx-b2-verify.md) - counts SlowDown per Nightly

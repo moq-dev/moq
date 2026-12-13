@@ -16,7 +16,7 @@
 //! `datagram_*` sweeps send groups and queued datagrams per group against one
 //! datagram sent and one evicted, for the same reason.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench schedule`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench schedule`.
 
 use std::collections::HashMap;
 use std::fmt;

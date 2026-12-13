@@ -23,7 +23,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - runs `Release JS` dry run on every candidate
+- [Every release candidate runs moq's release checks](/quest/0.22.0/ci/release-checks.md) - runs `Release JS` dry run on every candidate
 
 ## Closes
 

@@ -53,13 +53,14 @@ class TargetsTest(unittest.TestCase):
             write(root, "rs/c/Cargo.toml", renamed.format("new"))
 
             targets.ROOT = root
-            self.assertEqual(targets.targets(targets.Tree(None))[:2], ({"kept", "new"}, {"c/new"}))
-            self.assertEqual(targets.targets(targets.Tree("HEAD"))[:2], ({"kept", "old", "removed"}, {"b/x", "c/old"}))
-            # A feature only one side of `c` declares is left out, as Cargo would reject it there.
+            self.assertEqual(targets.targets(targets.Tree(None)), ({"kept", "new"}, {"c/new"}))
+            self.assertEqual(targets.targets(targets.Tree("HEAD")), ({"kept", "old", "removed"}, {"b/x", "c/old"}))
+            # Both sides' features, including a renamed one only one side of `c` declares, since
+            # swole passes each side only those it declares.
             out = io.StringIO()
             with contextlib.redirect_stdout(out), unittest.mock.patch("sys.argv", ["targets.py", "HEAD"]):
                 targets.main()
-            self.assertEqual(out.getvalue().split("\n")[-2], "b/x")
+            self.assertEqual(out.getvalue().split("\n")[-2], "b/x,c/new,c/old")
 
 
 if __name__ == "__main__":

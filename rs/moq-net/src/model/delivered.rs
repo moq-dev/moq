@@ -345,11 +345,6 @@ impl Delivered {
 		self.runs.insert(0, last);
 	}
 
-	/// Whether `self` and `other` hold the exact same handed-out runs.
-	pub fn runs_eq(&self, other: &Self) -> bool {
-		self.runs == other.runs
-	}
-
 	/// The lowest key handed out above a gap.
 	pub fn above_gap(&self) -> Option<u64> {
 		let mut runs = self.runs.keys();

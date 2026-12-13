@@ -21,7 +21,7 @@ Public API: none. Wire: none.
 ## Related
 
 - [Repeatable instruction counts](/quest/0.22.0/repeatable-instruction-counts.md) - executable path-length determinism
-- [moq's release checks take about 20 minutes](/quest/m3/ci/release-checks-fast.md) - `Instructions` is a release-check member
+- [moq's release checks take about 20 minutes](/quest/0.22.0/ci/release-checks-fast.md) - `Instructions` is a release-check member
 
 ## Closes
 
