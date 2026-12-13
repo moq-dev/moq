@@ -434,9 +434,8 @@ impl Future for EndpointDriver {
 			None => endpoint.driver = Some(cx.waker().clone()),
 		}
 
-		let now = Instant::now();
 		let mut keep_going = false;
-		keep_going |= endpoint.drive_recv(cx, &this.0.slot, now)?;
+		keep_going |= endpoint.drive_recv(cx, &this.0.slot)?;
 		keep_going |= endpoint.handle_events(cx);
 
 		if std::mem::take(&mut endpoint.close_begun) {
@@ -628,7 +627,7 @@ pub(crate) struct State {
 }
 
 impl State {
-	fn drive_recv(&mut self, cx: &mut Context<'_>, slot: &Slot, now: Instant) -> Result<bool, io::Error> {
+	fn drive_recv(&mut self, cx: &mut Context<'_>, slot: &Slot) -> Result<bool, io::Error> {
 		let get_time = Instant::now;
 		self.recv_state.recv_limiter.start_cycle(get_time);
 		if let Some(socket) = &self.prev_socket {
@@ -639,7 +638,6 @@ impl State {
 				self.forward.as_mut(),
 				&mut |cx, bufs, meta| socket.poll_recv(cx, bufs, meta),
 				slot,
-				now,
 			);
 			if poll_res.is_err() {
 				self.prev_socket = None;
@@ -651,14 +649,13 @@ impl State {
 			self.forward.as_mut(),
 			&mut |cx, bufs, meta| slot.poll_recv(cx, bufs, meta),
 			slot,
-			now,
 		);
 		// Polled even when the socket used up the budget, which still admits one forward, so a
 		// busy socket cannot starve them.
 		let forwards = match self.forward.as_mut() {
 			Some(forward) => self
 				.recv_state
-				.poll_forwards(cx, &mut self.inner, forward, self.ipv6, slot, now),
+				.poll_forwards(cx, &mut self.inner, forward, self.ipv6, slot),
 			None => Ok(false),
 		};
 		self.recv_state.recv_limiter.finish_cycle(get_time);
@@ -999,7 +996,6 @@ impl RecvState {
 		mut forward: Option<&mut Forward>,
 		recv: &mut PollRecv<'_>,
 		slot: &Slot,
-		now: Instant,
 	) -> Result<PollProgress, io::Error> {
 		let mut received_connection_packet = false;
 		let mut metas = [RecvMeta::default(); BATCH_SIZE];
@@ -1020,6 +1016,8 @@ impl RecvState {
 					// A demuxing socket can hand back an empty batch after diverting every
 					// datagram it read; that read is still work, or a flood of it never yields.
 					self.recv_limiter.record_work(msgs.max(1));
+					// Each batch's own time, both its arrival and the connection's `now`: one read
+					// before the batches could predate the send of a packet a later batch acknowledges.
 					let received = Instant::now();
 					self.wall.sample(received, kio::clock::Wall::now());
 					// Copy the received batch into `datagrams` and split each datagram off as
@@ -1052,15 +1050,21 @@ impl RecvState {
 								}) {
 								continue;
 							}
-							let received = Received {
+							let datagram = Received {
 								remote: meta.addr,
 								local_ip: meta.dst_ip,
 								ecn: meta.ecn.map(proto_ecn),
 								data: buf,
 								arrival: arrival.take(),
 							};
-							received_connection_packet |=
-								Self::handle(&mut self.incoming, &mut self.connections, endpoint, now, received, slot);
+							received_connection_packet |= Self::handle(
+								&mut self.incoming,
+								&mut self.connections,
+								endpoint,
+								received,
+								datagram,
+								slot,
+							);
 						}
 					}
 				}
@@ -1142,7 +1146,6 @@ impl RecvState {
 		forward: &mut Forward,
 		ipv6: bool,
 		slot: &Slot,
-		now: Instant,
 	) -> Result<bool, io::Error> {
 		loop {
 			match forward.poll_recv(cx) {
@@ -1156,6 +1159,7 @@ impl RecvState {
 						(false, SocketAddr::V6(_)) => None,
 					};
 					if let Some(remote) = remote {
+						let now = Instant::now();
 						self.datagrams.extend_from_slice(unwrapped.packet);
 						let received = Received {
 							remote,
@@ -1164,7 +1168,7 @@ impl RecvState {
 							data: self.datagrams.split(),
 							// When the forward reached this server: the hop between servers is
 							// part of the client's path now, and their clocks are not shared.
-							arrival: Some(Instant::now()),
+							arrival: Some(now),
 						};
 						Self::handle(&mut self.incoming, &mut self.connections, endpoint, now, received, slot);
 					}
@@ -1243,7 +1247,6 @@ mod tests {
 						None,
 						&mut |cx, bufs, meta| socket.poll_recv(cx, bufs, meta),
 						&slot,
-						now,
 					)
 					.unwrap();
 				state.recv_limiter.finish_cycle(|| now);
