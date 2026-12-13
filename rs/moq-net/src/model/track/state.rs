@@ -3976,7 +3976,7 @@ impl TrackState {
 			return self.set_end(Position::group(0));
 		}
 		let next = self.next_key();
-		let end = self.own_dropped_end(next).map_or(next, |end| end.max(next));
+		let end = self.settled_edge();
 		self.set_end(Position::group(end))?;
 		if next >= end {
 			return Ok(());
@@ -3996,6 +3996,15 @@ impl TrackState {
 			self.skip_groups(run);
 		}
 		Ok(())
+	}
+
+	/// One past the newest group this track's own publisher produced or gave up with
+	/// [`Requests::drop_groups`]. A drop above its newest group moves its edge as a produced
+	/// group would, so the keys below are history a fill may still answer, not owed to the
+	/// live feed: a replay whose newest stored group was pruned ends just past it.
+	pub(super) fn settled_edge(&self) -> u64 {
+		let next = self.next_key();
+		self.own_dropped_end(next).map_or(next, |end| end.max(next))
 	}
 
 	/// One past the highest group at or past `from` this track's own publisher gave up with
@@ -4125,7 +4134,8 @@ impl TrackState {
 	/// Whether the track has reached its end: the final boundary is set and the live
 	/// edge has caught up to it, so no further group can arrive. A future boundary
 	/// (declared via [`Producer::finish_at`] ahead of the live edge) stays incomplete
-	/// until the remaining groups are produced, the last producer drops without them, or,
+	/// until the remaining groups are produced or the publisher drops one at or above them
+	/// ([`Self::settled_edge`]), the last producer drops without them, or,
 	/// on a received copy, the grace for them passes. Drives the end-of-stream signal from
 	/// the read methods (`recv_group` / `next_group` / `read_frame` return `None`).
 	///
@@ -4165,7 +4175,11 @@ impl TrackState {
 	/// (skipped or dropped), or a received copy's tail decides it instead: what it still
 	/// misses up to `fin` is waited for only while the subscription owes it.
 	pub(super) fn reaches(&self, fin: u64) -> bool {
-		let edge = self.next_key();
+		self.reaches_from(self.settled_edge(), fin)
+	}
+
+	/// [`Self::reaches`], from `edge` instead of the settled edge.
+	fn reaches_from(&self, edge: u64, fin: u64) -> bool {
 		edge >= fin
 			|| self.outcome.end().is_some_and(|end| end.tail.is_received())
 			|| self.cache_state().drops.map.gaps(&(edge..fin)).next().is_none()
@@ -4174,9 +4188,15 @@ impl TrackState {
 	/// Whether the largest can no longer advance while a producer is still held: the track
 	/// reached its declared end, and the largest group's content is final. Every key below
 	/// the end raised it already, and a group name fixes its content, so no legal write moves
-	/// it after this: not a late group below it, nor a recreated or fetched copy of it.
+	/// it after this: not a late group below it, nor a recreated or fetched copy of it. An end
+	/// settled past an own drop leaves keys below it a fill may still raise the largest with,
+	/// so the produced edge must reach the end too.
 	pub(super) fn largest_settled(&self) -> bool {
-		self.is_complete() && !self.cache.largest_open()
+		let filled = match &self.outcome {
+			Outcome::Ending(end) => (end.at.final_key()).is_some_and(|fin| self.reaches_from(self.next_key(), fin)),
+			_ => true,
+		};
+		self.is_complete() && filled && !self.cache.largest_open()
 	}
 
 	/// Whether a group below `fin` the wire subscription still owes has yet to arrive.
@@ -4743,6 +4763,32 @@ impl TrackState {
 			state.evict_for_debt(key);
 		}
 		cached
+	}
+
+	/// Give up `copy` of group `key`, whose stream this side's transport evicted, returning
+	/// whether the track cached it there. With no other copy left serving the key, the group is
+	/// lost to the cache as when the pool's debt evicts it, so a reader yet to take it asks for
+	/// it again or is told it was given up, rather than reading past it.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn evict_received(producer: &kio::Producer<Self>, key: u64, copy: &group::Handle) -> bool {
+		let Ok(mut state) = Self::modify(producer) else {
+			return false;
+		};
+		let Some(slot) =
+			(state.cache_state().lookup.get(&key)).filter(|slot| slot.copies().any(|held| held.is_copy(copy)))
+		else {
+			return false;
+		};
+		// As `Slot::serving` judges: a back-cut copy holds only part of the group.
+		let served = (slot.copies()).any(|held| !held.is_copy(copy) && !held.is_aborted() && !held.back_cut());
+		match served {
+			// Another copy still serves the key, so nothing is lost.
+			true => {
+				let _ = copy.close_aborted(group::Abort::Evicted);
+			}
+			false => state.evict_for_debt(key),
+		}
+		true
 	}
 
 	/// Record the group at `key` skipped for good, superseding any copy of it that did not

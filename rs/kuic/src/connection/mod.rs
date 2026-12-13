@@ -474,6 +474,7 @@ impl<R: Route> Conn<R> {
 	pub fn streams(&mut self) -> Streams<'_> {
 		Streams {
 			state: &mut self.streams,
+			pending: &mut self.spaces[SpaceId::Data].pending,
 			closed: self.state.is_closed(),
 		}
 	}
@@ -500,6 +501,7 @@ impl<R: Route> Conn<R> {
 		if let Some(err) = self.streams.waits.lost() {
 			return Poll::Ready(Err(err.clone()));
 		}
+		self.streams.begin_quiesce(code);
 		// The peer's stalled streams can fill `keep`, so look it up in constant time.
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
 		let sending = self.streams.sending(&keep);
@@ -536,6 +538,7 @@ impl<R: Route> Conn<R> {
 		allow(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
+		self.streams.begin_quiesce(code);
 		let quiesced = self.streams.quiesced();
 		self.reset_quiesced(quiesced);
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
@@ -928,8 +931,14 @@ impl<R: Route> Conn<R> {
 			let mut ack_eliciting = can_send.other || bandwidth_probe;
 			// ACKs due now go out alone when a limit holds back the data they would ride with:
 			// an ACK-only packet is not congestion controlled (RFC 9002 §7), and holding it stalls
-			// the peer's own sending.
-			let acks_alone = space_id == SpaceId::Data && can_send.acks;
+			// the peer's own sending. Not while an unvalidated path's challenge waits, though:
+			// they would spend the anti-amplification budget it waits on, which a peer sending
+			// only small packets refills slowly, so its ACKs wait for the window or the send rate
+			// cap with it.
+			let p = &self.paths[path];
+			let acks_alone = space_id == SpaceId::Data
+				&& can_send.acks
+				&& (p.data.validated || !p.data.challenge.is_some_and(|challenge| challenge.pending));
 			// Set once a limit held this space's data back and its ACKs went out alone, after
 			// which nothing ack-eliciting may follow in this call
 			let mut held = false;
@@ -1012,6 +1021,14 @@ impl<R: Route> Conn<R> {
 				// (see https://github.com/quinn-rs/quinn/issues/2785)
 				// A padded Initial counts in flight even when it carries only an ACK (RFC 9002
 				// §2), so the window holds it too, though the pacer lets an ACK out at once.
+				// The packet carrying a path's pending PATH_CHALLENGE skips the pacer, as a probe
+				// does: one the pacer holds can miss the path's validation timeout. Writing the
+				// challenge clears `pending`, so only that one datagram skips it.
+				let challenge = space_id == SpaceId::Data
+					&& self.paths[path]
+						.data
+						.challenge
+						.is_some_and(|challenge| challenge.pending);
 				if (ack_eliciting || padded) && self.paths[path].spaces[space_id].loss_probes == 0 && !close {
 					debug_assert!(untracked_bytes <= segment_size as u64);
 
@@ -1034,7 +1051,8 @@ impl<R: Route> Conn<R> {
 					}
 					// Check whether the next datagram is blocked by pacing
 					else if ack_eliciting
-						&& let Some(delay) = self.paths[path].data.congestion.pace(now, bytes_to_send)
+						&& !challenge && let Some(delay) =
+						self.paths[path].data.congestion.pace(now, bytes_to_send)
 					{
 						R::set_pacing(self, path, Some(delay));
 						send_blocked = true;
@@ -3317,8 +3335,7 @@ impl<R: Route> Conn<R> {
 
 		space
 			.crypto_stream
-			.insert(crypto.offset, crypto.data.clone(), payload_len)
-			.map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
+			.insert(crypto.offset, crypto.data.clone(), payload_len);
 
 		while let Some(chunk) = space.crypto_stream.read(usize::MAX) {
 			trace!("consumed {} CRYPTO bytes", chunk.len());

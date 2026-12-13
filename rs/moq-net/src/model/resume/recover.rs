@@ -29,6 +29,10 @@ pub(in super::super) struct Recover {
 	pub(super) logical: Option<kio::Consumer<track::TrackState>>,
 	/// A fetch of the rest of the group from the serving route, by its generation.
 	pub(super) fetch: Option<(u64, Fetch)>,
+	/// For a fetched group, the route's [`news`](Route::news) when it last asked that route:
+	/// a withdrawal after news since asks the same route again. `None` for a subscribed
+	/// group, whose copy's own loss has the front splice the track again.
+	pub(super) news: Option<u64>,
 	/// A recovery started and has not ended, so its events are logged once each.
 	pub(super) recovering: bool,
 	/// The group being read came from the reader's own fetch, which judged it under the reader's
@@ -71,6 +75,7 @@ impl Clone for Recover {
 			logical: self.logical.clone(),
 			// A clone reads in parallel, so it asks and logs for itself.
 			fetch: None,
+			news: self.news,
 			recovering: false,
 			judged: self.judged,
 			priority: self.priority,
@@ -241,7 +246,7 @@ impl Recover {
 			self.priority = track::Policy::of(reader.mirrored.ranges.values()).priority;
 		}
 		loop {
-			let (generation, serving, end, moves, staged) = {
+			let (generation, serving, end, moves, staged, news) = {
 				let route = self.route.consumer().read();
 				(
 					route.generation,
@@ -249,6 +254,7 @@ impl Recover {
 					route.phase.end(),
 					route.phase.moves(),
 					route.staged.as_ref().map(|(id, _)| *id),
+					route.news,
 				)
 			};
 			// Once no front will replace the copy, nothing comes after it.
@@ -262,7 +268,8 @@ impl Recover {
 				.consumer()
 				.poll(waiter, |route| {
 					let restaged = route.staged.as_ref().map(|(id, _)| *id) != staged;
-					match route.generation != generation || restaged || !route.phase.moves() {
+					let renewed = route.news != news;
+					match route.generation != generation || restaged || renewed || !route.phase.moves() {
 						true => Poll::Ready(()),
 						false => Poll::Pending,
 					}
@@ -290,8 +297,9 @@ impl Recover {
 			{
 				return Poll::Ready(Err(err.clone()));
 			}
-			// An unroutable copy waits for another route: asking its own again could only replace
-			// the withdrawal's cause with a refusal. None comes once the front is done.
+			// An unroutable copy waits for another route, or a fetch for news of its own: asking it
+			// again before could only replace the withdrawal's cause with a refusal. None comes
+			// once the front is done.
 			let withdrawn = failed.filter(|err| generation == self.generation && err.unroutable());
 			if let Some(err) = withdrawn
 				&& done
@@ -340,7 +348,7 @@ impl Recover {
 			}
 			// A peer can make one frame of progress per reset. Replaying a compressed
 			// prefix after every such reset would cost quadratic work.
-			if self.attempts == Some((generation, 2)) && self.fetch.is_none() {
+			if self.charged(generation) >= 2 && self.fetch.is_none() {
 				return Poll::Ready(Err(failed.cloned().unwrap_or(Error::Stream(StreamError::Evicted))));
 			}
 			let mut res = self.poll_serving(generation, &serving, index, cause, withdrawn.is_none(), waiter);
@@ -488,6 +496,27 @@ impl Recover {
 		}
 	}
 
+	/// Requests already issued to the route at `generation` for this group.
+	fn charged(&self, generation: u64) -> u8 {
+		self.attempts
+			.filter(|(route, _)| *route == generation)
+			.map_or(0, |(_, count)| count)
+	}
+
+	/// Ask `serving` for the rest of the group from frame `index`, noting the news it was asked at.
+	/// Each ask counts against the route's limit when issued.
+	fn ask(&mut self, generation: u64, serving: &track::Consumer, index: u64) -> Fetch {
+		if self.news.is_some() {
+			self.news = Some(self.route.consumer().read().news);
+		}
+		self.attempts = Some((generation, self.charged(generation) + 1));
+		let options = group::Fetch {
+			frame_start: index,
+			priority: self.priority,
+		};
+		Fetch::Pending(Box::new(serving.fetch_group(self.key, options).into_inner()))
+	}
+
 	/// Ask `serving` for the rest of the group from frame `index`, unless told not to `ask`, and
 	/// poll the answer: the group, a refusal that ends a copy that delivers no more (`settled`),
 	/// or nothing yet.
@@ -500,73 +529,80 @@ impl Recover {
 		ask: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Replacement>> {
-		// The subscription may still deliver it first.
-		if self.fetch.as_ref().is_none_or(|(asked, _)| *asked != generation) {
-			if !ask {
-				return Poll::Pending;
-			}
-			let attempts = self
-				.attempts
-				.filter(|(route, _)| *route == generation)
-				.map_or(0, |(_, count)| count);
-			self.attempts = Some((generation, attempts + 1));
-			let options = group::Fetch {
-				frame_start: index,
-				priority: self.priority,
+		loop {
+			// A fetched group asks a route that withdrew it again once the table moved since its
+			// last ask while that route still wins, as the front asks a track stranded on it, within
+			// the route's request limit.
+			let renewed = self.charged(generation) < 2
+				&& self
+					.news
+					.is_some_and(|asked| asked != self.route.consumer().read().news);
+			let stale = match &self.fetch {
+				Some((asked, Fetch::Refused(err))) if *asked == generation => renewed && err.unroutable(),
+				Some((asked, _)) => *asked != generation,
+				None => true,
 			};
-			self.fetch = Some((
-				generation,
-				Fetch::Pending(Box::new(serving.fetch_group(self.key, options).into_inner())),
-			));
-		}
-		let Some((_, fetch)) = &mut self.fetch else {
-			unreachable!("asked above")
-		};
-		let err = match fetch {
-			// That route failed: the next one is asked.
-			Fetch::Refused(err) if err.retryable() || copy_failed(serving) => return Poll::Pending,
-			Fetch::Refused(err) => err.clone(),
-			Fetch::Pending(pending) => match ready!(kio::Task::poll(&mut **pending, waiter)) {
-				Ok(group) => {
-					lend_head(&self.handoff, self.key, serving, &group);
-					let group = group.with_range(index..);
-					if group.index() == index {
-						return Poll::Ready(Ok(Replacement {
-							group,
-							generation,
-							copy: serving.clone(),
-							fetched: true,
-						}));
-					}
-					*fetch = Fetch::Refused(Error::Stream(StreamError::NotFound));
-					Error::Stream(StreamError::NotFound)
-				}
-				// That route is failing too: wait for the next one.
-				Err(err) if err.retryable() || copy_failed(serving) => {
-					*fetch = Fetch::Refused(err);
+			if stale {
+				// The subscription may still deliver it first.
+				if !ask && !renewed {
 					return Poll::Pending;
 				}
-				Err(err) => {
-					let lost = pending.lost_answer();
-					let accepted = lost.is_some();
-					let err = lost.unwrap_or(err);
-					if delivery_loss(&err) && self.attempts == Some((generation, 1)) && accepted {
-						self.fetch = None;
-						return self.poll_fetch(generation, serving, index, settled, ask, waiter);
+				self.fetch = Some((generation, self.ask(generation, serving, index)));
+			}
+			let Some((_, fetch)) = &mut self.fetch else {
+				unreachable!("asked above")
+			};
+			let err = match fetch {
+				// That route failed: the next one is asked.
+				Fetch::Refused(err) if err.retryable() || copy_failed(serving) => return Poll::Pending,
+				Fetch::Refused(err) => err.clone(),
+				Fetch::Pending(pending) => match ready!(kio::Task::poll(&mut **pending, waiter)) {
+					Ok(group) => {
+						lend_head(&self.handoff, self.key, serving, &group);
+						let group = group.with_range(index..);
+						if group.index() == index {
+							return Poll::Ready(Ok(Replacement {
+								group,
+								generation,
+								copy: serving.clone(),
+								fetched: true,
+							}));
+						}
+						*fetch = Fetch::Refused(Error::Stream(StreamError::NotFound));
+						Error::Stream(StreamError::NotFound)
 					}
-					*fetch = Fetch::Refused(err.clone());
-					err
-				}
-			},
-		};
-		// A refusal is a verdict only for a copy that delivers no more, and once the serving
-		// subscription will not deliver the group either.
-		let same = generation == self.generation;
-		if settled && (same || serving.poll_group(self.key, waiter).is_ready()) {
-			return Poll::Ready(Err(err));
+					// That route is failing too: wait for the next one, or ask it again on news
+					// that came while it was asked.
+					Err(err) if err.retryable() || copy_failed(serving) => {
+						let news = self.route.consumer().read().news;
+						let again = err.unroutable() && self.news.is_some_and(|asked| asked != news);
+						*fetch = Fetch::Refused(err);
+						if again {
+							continue;
+						}
+						return Poll::Pending;
+					}
+					Err(err) => {
+						let lost = pending.lost_answer();
+						let accepted = lost.is_some();
+						let err = lost.unwrap_or(err);
+						if delivery_loss(&err) && self.charged(generation) == 1 && accepted {
+							self.fetch = None;
+							continue;
+						}
+						*fetch = Fetch::Refused(err.clone());
+						err
+					}
+				},
+			};
+			// A refusal is a verdict only for a copy that delivers no more, and once the serving
+			// subscription will not deliver the group either.
+			let same = generation == self.generation;
+			if settled && (same || serving.poll_group(self.key, waiter).is_ready()) {
+				return Poll::Ready(Err(err));
+			}
+			return Poll::Pending;
 		}
-
-		Poll::Pending
 	}
 
 	/// The budget for a late group: the reader's current one, or none for a fetch, so that
@@ -621,6 +657,10 @@ impl Recover {
 			);
 		}
 		self.generation = replacement.generation;
+		// A copy the front spliced was asked when it was: no later news than now.
+		if !replacement.fetched && self.news.is_some() {
+			self.news = Some(self.route.consumer().read().news);
+		}
 		self.judged = replacement.fetched || std::mem::take(&mut self.excusing);
 		// The generation moved without `wants` seeing it ready, so it judges the new one.
 		self.route.reset();

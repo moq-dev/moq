@@ -1216,6 +1216,7 @@ impl Reader {
 			out: Some(out),
 			logical: None,
 			fetch: None,
+			news: None,
 			recovering: false,
 			judged: false,
 			priority: track::Policy::of(self.mirrored.ranges.values()).priority,

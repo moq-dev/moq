@@ -385,6 +385,12 @@ impl Attached {
 	}
 
 	fn recompute(&mut self) {
+		// A closed session's union holds its last value: its tokens ended with the session,
+		// not by any verdict, and its driver may still judge a broadcast on that wakeup.
+		// The handle's watchers skip a closed session anyway.
+		if self.closed.is_some() {
+			return;
+		}
 		let mut granted = self.slots.values().filter_map(|slot| slot.phase.grant()).peekable();
 		if granted.peek().is_none() && !self.replied {
 			return;
@@ -1788,7 +1794,6 @@ impl Link {
 					slot.phase = Phase::Ended(err.clone());
 				}
 			}
-			link.recompute();
 			Some(match state.bound {
 				true => state.abort(err.clone()),
 				false => None,
@@ -3244,6 +3249,11 @@ impl Enforce {
 		announced: &mut crate::origin::Routes,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<crate::Path>> {
+		// A closed session judges nothing: its close ended every token, a wait included,
+		// without a verdict, and the driver ends with the close's own reason.
+		if handle.closed().is_some() {
+			return Poll::Pending;
+		}
 		if !self.setup {
 			ready_or!(handle.poll_setup_answered(waiter));
 			self.setup = true;

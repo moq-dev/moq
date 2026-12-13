@@ -591,7 +591,7 @@ New children (outside m0, by the questline's routing):
 - Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
 - the supplemental benchmarks' split ([moq-dev/moq#11048](https://github.com/moq-dev/moq/pull/11048)): timed out two minutes short, a repeat of 11-25.
 - [lite-07 stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
-- [kuic on a reused address](/quest/0.22.0/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
+- [kuic on a reused address](https://github.com/moq-dev/moq/pull/11517) timed out in kuic-to-kuic `handshakecorruption`. Simulation confirmed the server accepts a fresh connection ID during drain. The next seven retained self-pair runs passed.
 
 Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
@@ -708,13 +708,15 @@ Owned by open PRs:
   [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
 
 New children:
-- `Fuzz (session_lite)`: [a long max-age subscription costs work linear in history](/quest/0.22.0/ci/nightly/fuzz-fill-history.md).
-  Latent (12-04's head is as slow); a peer's lite-05 SUBSCRIBE with a max age of 60 s or more makes
-  `model::track::fill`'s wanted walk grow faster than quadratically with retained groups.
+- `Fuzz (session_lite)`: a long max-age subscription costs work linear in history (fixed by
+  [moq-dev/moq#11486](https://github.com/moq-dev/moq/pull/11486)). Latent (12-04's head is as slow); a
+  stalled lite-05 peer with a max age of 60 s or more had the relay refetch every owed group the cache let go,
+  each time it did, so the cost grew faster than quadratically with retained groups.
 - `Tests (test drill-sensitivity)`: the backpressure drill misses subscriber-leaks-broadcasts (fixed by [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057)),
   bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
-- `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/0.22.0/ci/nightly/receive-windows-unresolved.md)
-  in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
+- `Nightly (Rust benchmark tests)`: an ordered reader waits on an unresolved group
+  in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit
+  (fixed by [moq-dev/moq#11489](https://github.com/moq-dev/moq/pull/11489)).
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
 - `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): moq-auth's key lookup, +14.5% (fixed by [moq-dev/moq#11054](https://github.com/moq-dev/moq/pull/11054)).
@@ -751,9 +753,10 @@ Fixed in [moq-dev/moq#10808](https://github.com/moq-dev/moq/pull/10808):
   `track::Producer`, which since [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616) stops the track.
 
 New quests:
-- `Nightly (Relay session benchmarks)`: [a lite-06 viewer's join through eight relays](/quest/0.22.0/relay-join-lite06.md),
-  +13.2%; suspect the lite-05/06 fill fixes [moq-dev/moq#10791](https://github.com/moq-dev/moq/pull/10791) and
-  [moq-dev/moq#10770](https://github.com/moq-dev/moq/pull/10770).
+- `Nightly (Relay session benchmarks)`: a lite-06 viewer's join through eight relays, +13.2% on the ARM runner.
+  [moq-dev/moq#11500](https://github.com/moq-dev/moq/pull/11500) traced it to the `Closest` correctness fix
+  [moq-dev/moq#10735](https://github.com/moq-dev/moq/pull/10735) and deleted the quest: the cost left on `main`
+  is about 1% (swole: within noise), accepted as the price of that fix.
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls's included master playlist](/quest/0.22.0/hls-include-master.md),
   all 9 `hls/include/master` cells +68.7% to +82.4%; suspect [moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737).
   That job's `parameter_sets` comparison was unavailable because its 12-05 base still carried the PPS panic that
@@ -783,7 +786,7 @@ scheduled TS [49041014884](https://github.com/moq-dev/moq/actions/runs/490410148
 
 Release-gating blockers filed in `quest/0/`:
 - [Windows `just` action missing `unzip`](/quest/0/windows-just-unzip.md): culprit [moq-dev/moq#11379](https://github.com/moq-dev/moq/pull/11379), breaking 8 jobs (`platform / Windows`, `libmoq`, `moq-cli`, `moq-relay`, `Release FFI / Shared moq-ffi`, `Release FFI / C++ native input`, `Release FFI / Release Go FFI / Package`, `Release FFI / Release Kotlin FFI / Package`).
-- [ARM `vst3.rs` clippy casts and `test_plugins` fixture](/quest/0/vst3-arm-casts-and-fixture.md): culprit [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026), breaking `Gate`, `features / Features (rs features lint)`, and `features / Features (rs features test)` (leaving 11,944/14,881 tests unexecuted).
+- ARM `vst3.rs` clippy casts and `test_plugins` fixture (fixed by [moq-dev/moq#11518](https://github.com/moq-dev/moq/pull/11518)): culprit [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026), breaking `Gate`, `features / Features (rs features lint)`, and `features / Features (rs features test)` (leaving 11,944/14,881 tests unexecuted).
 - [`kio::order::acquire` unused type parameter under `--release`](/quest/0/kio-order-release-warning.md): culprit [moq-dev/moq#10993](https://github.com/moq-dev/moq/pull/10993), breaking `x11 / SHM and GetImage`.
 - `api-diff` failure on `@moq/net` (fixed; `consumeBroadcast` becomes required in [0.23](/quest/0.23/js-session-consume-broadcast-required.md)): breaking `api-diff / Public API` on `@moq/net`'s `Connection.Session.consumeBroadcast`. The `moq-net` and `moq-tokio` failures were re-exports from other crates, which `sh/api-diff/reexports.py` now verifies against their released shapes; `ClaimShape` and `fuzz::evict` sit behind the private `_fuzz` feature.
 - [`Media (firefox player)` audio sample-rate change stall](/quest/0/media-firefox-sample-rate.md): `audioContext: "suspended"` in `audio-format`.
@@ -794,5 +797,5 @@ Owned elsewhere:
 
 Signal-only failures in run `49036477014` (not release blockers; separated by [nightly-split-signal](/quest/0.22.0/ci/nightly-split-signal.md)):
 - 8 benchmark jobs (`Rust bench targets`, `Rust shared bench targets`, `Relay session benchmarks`, `Rust benchmark tests`, `moq-net session benchmarks`, `moq-net track benchmarks`, `Rust supplemental benchmarks`, `Binding benchmark runners`), partially covered by open children in this epic and B2/release-build issues; re-triage after the `kio` release warning and `nightly-split-signal` land.
-- 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): signal-only, re-triage once separated into `nightly-signal.yml`.
+- 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): [restore the runner fetch](/quest/0.22.0/ci/nightly/quic-interop-runner.md).
 - 2 time-based audits (`Nightly (Audit)` and `Nightly (Go audit)`).

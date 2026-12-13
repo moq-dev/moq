@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 /// A byte limit written as bytes (`8GiB`, `512MB`, `1073741824`), a percentage of the
-/// memory this process can use (`10%`, honoring the cgroup limit when set), or `none`
+/// memory this process can use (`10%`, honoring the tightest cgroup memory limit when set), or `none`
 /// to turn it off.
 ///
 /// Zero means zero bytes, never no bound. A TOML file may also write bytes as an integer.
