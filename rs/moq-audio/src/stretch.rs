@@ -243,7 +243,8 @@ impl Stretch {
 	/// Decide the hop starting now, returning the shift a splice took, or zero.
 	/// The pace adds up until it reaches a hop, or at once when urgent, and a
 	/// splice then takes the most similar shift within a hop of that, inside
-	/// the decision's range, the cap's allowance, and what the stretch holds.
+	/// the decision's range, the cap's allowance, and what the stretch holds,
+	/// widened toward zero to hold a whole period of any tone it reaches.
 	pub fn next(&mut self, decision: Decision) -> i64 {
 		let hop = self.hop as f64;
 		let span = self.span as f64;
@@ -280,6 +281,19 @@ impl Stretch {
 			low = low.max(self.owed.ceil() as i64 - self.hop as i64);
 			high = high.min(self.owed.floor() as i64 + self.hop as i64);
 		}
+		// Every range from half its far end, or from half a hop, to that far end
+		// holds a whole period of any tone it reaches, so its near end gives way
+		// that far, to a hop short of the far end, rather than jump a tone's phase.
+		// A splice onto the clock waits until it reaches a hop, as a spent
+		// allowance or thin depth may not let it, so it keeps any period up to
+		// one; an urgent bridge cannot wait.
+		let hop = self.hop as i64;
+		let (near, far) = if direction > 0 { (low, high) } else { (-high, -low) };
+		if near > far || (!decision.urgent && far < hop) {
+			return 0;
+		}
+		let near = near.min((far - hop).max((hop / 2).min((far + 1) / 2)));
+		let (low, high) = if direction > 0 { (near, far) } else { (-far, -near) };
 		let shift = self.search(low, high, direction);
 		if shift == 0 {
 			return 0;
@@ -437,218 +451,4 @@ impl Stretch {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use serde::Deserialize;
-
-	#[derive(Deserialize)]
-	struct Rule {
-		name: String,
-		rate: u32,
-		lag: f64,
-		depth: f64,
-		bound: f64,
-		read: f64,
-		decision: Decision,
-	}
-
-	#[derive(Deserialize)]
-	struct Case {
-		name: String,
-		rate: u32,
-		channels: usize,
-		input: Vec<f32>,
-		decisions: Vec<Decision>,
-		shifts: Vec<i64>,
-		output: Vec<f32>,
-	}
-
-	/// Play interleaved `input` the way the ring does: topped up to a window
-	/// before each hop boundary decides.
-	fn play(stretch: &mut Stretch, channels: usize, input: &[f32], decisions: &[Decision]) -> (Vec<f32>, Vec<i64>) {
-		let frames = input.len() / channels;
-		let mut output = Vec::new();
-		let mut chunk = vec![0.0; stretch.hop * channels];
-		let mut shifts = Vec::new();
-		let mut fed = 0;
-		loop {
-			let count = (frames - fed)
-				.min(stretch.window.saturating_sub(stretch.queued()))
-				.min(stretch.room());
-			stretch
-				.spare(count)
-				.copy_from_slice(&input[fed * channels..(fed + count) * channels]);
-			stretch.commit(count);
-			fed += count;
-			if stretch.due() {
-				if stretch.queued() == 0 {
-					break;
-				}
-				let decision = decisions[shifts.len().min(decisions.len() - 1)];
-				shifts.push(stretch.next(decision));
-			}
-			let played = stretch.read(&mut chunk);
-			if played == 0 {
-				break;
-			}
-			output.extend_from_slice(&chunk[..played * channels]);
-		}
-		(output, shifts)
-	}
-
-	#[test]
-	fn shared_decision_vectors() {
-		let rules: Vec<Rule> =
-			serde_json::from_str(include_str!("../../../doc/concept/audio-jitter/stretch/decisions.json")).unwrap();
-		for rule in rules {
-			let inputs = Inputs {
-				lag: rule.lag,
-				depth: rule.depth,
-				bound: rule.bound,
-				read: rule.read,
-			};
-			assert_eq!(decide(rule.rate, inputs), rule.decision, "{}", rule.name);
-		}
-	}
-
-	#[test]
-	fn shared_pcm_vectors() {
-		let cases: Vec<Case> =
-			serde_json::from_str(include_str!("../../../doc/concept/audio-jitter/stretch/corpus.json")).unwrap();
-		for case in cases {
-			let mut stretch = Stretch::new(case.rate, case.channels);
-			let (output, shifts) = play(&mut stretch, case.channels, &case.input, &case.decisions);
-			assert_eq!(shifts, case.shifts, "{}", case.name);
-			assert_eq!(output.len(), case.output.len(), "{}", case.name);
-			for (index, (&actual, &expected)) in output.iter().zip(&case.output).enumerate() {
-				assert!(
-					(actual - expected).abs() <= 0.000001,
-					"{} sample {index}: {actual} != {expected}",
-					case.name
-				);
-			}
-		}
-	}
-
-	/// A 100 Hz tone at 8 kHz, whose 80-frame period is exactly one hop.
-	fn tone(frames: usize) -> Vec<f32> {
-		(0..frames)
-			.map(|i| 0.25 * (2.0 * std::f32::consts::PI * i as f32 / 80.0).sin())
-			.collect()
-	}
-
-	fn bridge(rate: u32) -> Decision {
-		decide(
-			rate,
-			Inputs {
-				lag: 0.0,
-				depth: 0.0,
-				bound: rate as f64,
-				read: 128.0,
-			},
-		)
-	}
-
-	#[test]
-	fn splices_no_faster_than_the_cap_refills_its_allowance() {
-		// A bridge asks to splice every hop: past a burst of one span, any run of
-		// hops repeats at most a tenth of what it plays.
-		let mut stretch = Stretch::new(8000, 1);
-		let (_, shifts) = play(&mut stretch, 1, &tone(8000), &[bridge(8000)]);
-		assert!(shifts.iter().filter(|&&shift| shift != 0).count() > 10);
-		for from in 0..shifts.len() {
-			let mut repeated = 0;
-			for (to, shift) in shifts.iter().enumerate().skip(from) {
-				repeated -= shift;
-				let limit = stretch.span as f64 + 0.1 * (to - from + 1) as f64 * stretch.hop as f64;
-				assert!(repeated as f64 <= limit, "hops {from}..={to} repeated {repeated}");
-			}
-		}
-	}
-
-	#[test]
-	fn never_reaches_back_across_a_boundary_it_forgot() {
-		let mut stretch = Stretch::new(8000, 1);
-		let input = tone(2 * stretch.window);
-		let window = stretch.window;
-		stretch.spare(window).copy_from_slice(&input[..window]);
-		stretch.commit(window);
-		stretch.next(HOLD);
-		let mut out = vec![0.0; stretch.hop];
-		stretch.read(&mut out);
-		let hop = stretch.hop;
-		stretch.spare(hop).copy_from_slice(&input[window..window + hop]);
-		stretch.commit(hop);
-		stretch.forget();
-		assert_eq!(
-			stretch.next(bridge(8000)),
-			0,
-			"without history there is nowhere to repeat from"
-		);
-	}
-
-	#[test]
-	fn maps_a_crossfades_played_share_onto_the_input_it_shifts_to() {
-		let mut stretch = Stretch::new(8000, 1);
-		let (window, hop) = (stretch.window, stretch.hop);
-		let input = tone(window + hop);
-		stretch.spare(window).copy_from_slice(&input[..window]);
-		stretch.commit(window);
-		// A hop of history, so the bridge can reach back one period.
-		stretch.next(HOLD);
-		stretch.read(&mut vec![0.0; hop]);
-		stretch.spare(hop).copy_from_slice(&input[window..]);
-		stretch.commit(hop);
-		assert_eq!(stretch.ahead(), window);
-
-		assert_eq!(stretch.next(bridge(8000)), -80);
-		// Half the crossfade moves the playhead half of a hop less the period it
-		// repeats: nowhere.
-		stretch.read(&mut vec![0.0; hop / 2]);
-		assert_eq!(stretch.ahead(), window);
-		assert_eq!(stretch.available(), window + hop / 2);
-		stretch.read(&mut vec![0.0; hop / 2]);
-		assert!(stretch.due());
-		assert_eq!(stretch.ahead(), window);
-	}
-
-	#[test]
-	fn a_discard_finishes_a_crossfade_and_holds_past_it() {
-		let mut stretch = Stretch::new(8000, 1);
-		let input = tone(stretch.window + stretch.hop);
-		let (window, hop) = (stretch.window, stretch.hop);
-		stretch.spare(window).copy_from_slice(&input[..window]);
-		stretch.commit(window);
-		stretch.next(HOLD);
-		stretch.read(&mut vec![0.0; hop]);
-		stretch.spare(hop).copy_from_slice(&input[window..]);
-		stretch.commit(hop);
-		assert_eq!(stretch.next(bridge(8000)), -80);
-		let available = stretch.available();
-		assert_eq!(stretch.discard(hop / 2), hop / 2);
-		assert_eq!(stretch.available(), available - hop / 2);
-		// Past the crossfade and across the next boundary, to the end of what it holds.
-		assert_eq!(stretch.discard(10 * hop), available - hop / 2);
-		assert_eq!(stretch.available(), 0);
-	}
-
-	#[test]
-	fn plays_without_allocating() {
-		let mut stretch = Stretch::new(48_000, 2);
-		let input = vec![0.25; stretch.window * 2];
-		let mut output = vec![0.0; 2 * stretch.hop];
-		let (_, allocations) = crate::allocation::measure(|| {
-			let window = stretch.window;
-			stretch.spare(window).copy_from_slice(&input);
-			stretch.commit(window);
-			stretch.next(Decision {
-				pace: 0.1,
-				low: 240,
-				high: 480,
-				urgent: true,
-			});
-			stretch.read(&mut output);
-		});
-		assert_eq!(allocations.operations, 0);
-	}
-}
+mod test;

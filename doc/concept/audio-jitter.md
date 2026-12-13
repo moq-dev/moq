@@ -953,6 +953,14 @@ when urgent. The shift's range is
 the decision's `[low, high]`, within ±`floor(allowance)`, at least `-head` (the
 history held) and at most what is held past the playhead less a hop; when not
 urgent, also within a hop of `owed`, `[ceil(owed) - hop, floor(owed) + hop]`.
+So a splice keeps a tone's phase, the range then widens toward zero. With
+`near` and `far` its ends' distances from zero in the pace's direction, a
+splice that is not urgent waits until `far >= hop`; then `near` becomes
+`min(near, max(far - hop, min(least, ceil(far / 2))))`. Every range from half
+its far end, or from `least`, to the far end holds a whole period of any tone it
+reaches, so a splice onto the clock keeps the phase of any period up to a hop,
+and a bridge, which cannot wait for a spent allowance to refill, that of any
+period up to its reach.
 An empty range, or a zero shift, splices nothing. A splice subtracts its shift
 from `owed`, clamped to ±`span`, and its size from the allowance, so past one
 span the stretch never moves the playhead faster than the cap.

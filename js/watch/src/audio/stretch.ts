@@ -176,7 +176,8 @@ export class Stretch {
 	/**
 	 * Decide the hop starting now, returning the shift a splice took, or zero. The pace adds up until it
 	 * reaches a hop, or at once when urgent, and a splice then takes the most similar shift within a hop
-	 * of that, inside the decision's range, the cap's allowance, and what the stretch holds.
+	 * of that, inside the decision's range, the cap's allowance, and what the stretch holds, widened toward
+	 * zero to hold a whole period of any tone it reaches.
 	 */
 	next(decision: Decision): number {
 		this.#until = this.hop;
@@ -201,7 +202,15 @@ export class Stretch {
 			low = Math.max(low, Math.ceil(this.#owed) - this.hop);
 			high = Math.min(high, Math.floor(this.#owed) + this.hop);
 		}
-		const shift = this.#search(low, high, direction);
+		// Every range from half its far end, or from half a hop, to that far end holds a whole period of any
+		// tone it reaches, so its near end gives way that far, to a hop short of the far end, rather than jump a
+		// tone's phase. A splice onto the clock waits until it reaches a hop, as a spent allowance or thin depth
+		// may not let it, so it keeps any period up to one; an urgent bridge cannot wait.
+		const near = direction > 0 ? low : -high;
+		const far = direction > 0 ? high : -low;
+		if (near > far || (!decision.urgent && far < this.hop)) return 0;
+		const reach = Math.min(near, Math.max(far - this.hop, Math.min(Math.floor(this.hop / 2), Math.ceil(far / 2))));
+		const shift = direction > 0 ? this.#search(reach, far, direction) : this.#search(-far, -reach, direction);
 		if (shift === 0) return 0;
 		this.#shift = shift;
 		this.#faded = 0;

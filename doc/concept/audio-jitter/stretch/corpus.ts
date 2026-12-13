@@ -75,6 +75,10 @@ function chord(rate: number, frames: number): Float32Array {
 	return out;
 }
 
+function sine(rate: number, frames: number, hz: number): Float32Array {
+	return Float32Array.from({ length: frames }, (_, i) => 0.25 * Math.sin((2 * Math.PI * hz * i) / rate));
+}
+
 function white(frames: number, seed: number): Float32Array {
 	const next = noise(seed);
 	return Float32Array.from({ length: frames }, () => 0.5 * next());
@@ -302,11 +306,27 @@ export const cases: Case[] = [
 	),
 	stretch(
 		"narrow-range",
-		"A decision's range bounds the splice whatever matches better past it.",
+		"A splice onto the clock whose range does not reach a hop from zero waits rather than splice off a period, however long the pace asks.",
 		8000,
 		1,
 		voiced(8000, ms(8000, 200), 190, 210, 7),
 		[{ pace: 0.1, low: 50, high: 60, urgent: false }],
+	),
+	stretch(
+		"tone-narrow-range",
+		"A range holding no whole period of a tone gives way toward half a hop until it spans a hop, so the splice keeps the tone's phase; its far end still bounds it.",
+		8000,
+		1,
+		sine(8000, ms(8000, 200), 160),
+		[{ pace: 0.1, low: 60, high: 90, urgent: false }],
+	),
+	stretch(
+		"tone-spent-bridge",
+		"A bridge whose allowance a splice spent cannot wait for it to refill, so its range reaches back toward zero to repeat a tone a whole number of periods.",
+		8000,
+		1,
+		sine(8000, ms(8000, 200), 220),
+		[running(8000)],
 	),
 	stretch(
 		"music",

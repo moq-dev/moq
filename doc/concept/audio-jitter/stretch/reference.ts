@@ -102,7 +102,14 @@ export function play(
 					low = Math.max(low, Math.ceil(owed) - h);
 					high = Math.min(high, Math.floor(owed) + h);
 				}
-				shift = search(low, high, sign);
+				// Distances from zero: the near end gives way to a hop short of the far end, no nearer than
+				// half of it or half a hop, and a splice that is not urgent waits until the far end reaches a hop.
+				let near = sign > 0 ? low : -high;
+				const far = sign > 0 ? high : -low;
+				if (near <= far && (decision.urgent || far >= h)) {
+					near = Math.min(near, Math.max(far - h, Math.min(Math.floor(h / 2), Math.ceil(far / 2))));
+					shift = sign > 0 ? search(near, far, sign) : search(-far, -near, sign);
+				}
 				if (shift !== 0) {
 					owed = clamp(owed - shift, -span, span);
 					allowance -= Math.abs(shift);
