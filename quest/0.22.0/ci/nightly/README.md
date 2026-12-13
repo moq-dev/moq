@@ -669,8 +669,9 @@ New children:
 - [Gate's `check py` on a read-only cache](/quest/0.22.0/ci/nightly/gate-py-readonly.md): repeated 12-03's
   `not writeable` rmeta, exposed by [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760) moving Gate to
   a hosted runner. Gate is a release-check member, but it stays in m3 under the 2026-12-03 rule.
-- [kuic's 256-stream cells](/quest/0.22.0/ci/nightly/kuic-256-streams.md) in `Nightly (Rust shared bench targets)`,
-  +11% to +23%.
+- kuic's 256-stream cells in `Nightly (Rust shared bench targets)`, +11% to +23%: accepted on
+  [moq-dev/moq#11495](https://github.com/moq-dev/moq/pull/11495) as the lease copy
+  [moq-dev/moq#10378](https://github.com/moq-dev/moq/pull/10378) added.
 - [A JS relay copy refills what it evicted](/quest/0.22.0/interop-green/relay-fill-js-evict.md): Interop's
   `relay_fill_javascript` lite-07 `evicted by the copy`, new in `caebaed0d3..848dc39221`.
 
