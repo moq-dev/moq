@@ -49049,7 +49049,7 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "e231929f3e1ebf64e76d79ff19837999b02a17ae";
+          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
           sha256 = "1q6cbk29y2lvij50bxij6lifw6q7hpi28bly9vsrkd05xff49kq5";
         };
         dependencies = [
@@ -49071,7 +49071,7 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "e231929f3e1ebf64e76d79ff19837999b02a17ae";
+          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
           sha256 = "1q6cbk29y2lvij50bxij6lifw6q7hpi28bly9vsrkd05xff49kq5";
         };
         procMacro = true;

@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
+import tomllib
+
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
@@ -404,6 +406,13 @@ def functions(annotate):
 # ---- Code size --------------------------------------------------------------------------------
 
 
+def fuzz_feature(tree):
+    """The name of kuic's fuzz-hook feature in a tree: `fuzz` before its rename to `_fuzz`. Delete once
+    no compared base predates the rename."""
+    features = tomllib.loads((tree / "rs" / PACKAGE / "Cargo.toml").read_text())["features"]
+    return "_fuzz" if "_fuzz" in features else "fuzz"
+
+
 def build(tree, side, env):
     """Build the counted bench targets natively, in a target directory of this side's own."""
     # Under the head's target directory, so the base's build outlives the scratch worktree it built from.
@@ -420,7 +429,7 @@ def build(tree, side, env):
         "-p",
         PACKAGE,
         "--features",
-        f"{PACKAGE}/_fuzz",
+        f"{PACKAGE}/{fuzz_feature(tree)}",
         "--no-run",
         "--message-format=json-render-diagnostics",
         "--target-dir",
@@ -703,7 +712,9 @@ def timing(sides, env, scratch):
     targets = sorted({target(name) for name in TIMING_ROWS})
     command = ["nix", "run", "--inputs-from", ROOT, "swole", "--", "bench", sides.counted]
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
-    command += ["--features", f"{PACKAGE}/_fuzz", *(arg for name in targets for arg in ("--bench", name))]
+    # swole passes each side only the spelling it declares (see `fuzz_feature`).
+    command += ["--features", f"{PACKAGE}/_fuzz,{PACKAGE}/fuzz"]
+    command += [arg for name in targets for arg in ("--bench", name)]
     # swole leases its own core and times both sides in pairs; the head is this checkout.
     run(command, stdout=sys.stderr, env=env)
     return timed(json.loads(report.read_text()))

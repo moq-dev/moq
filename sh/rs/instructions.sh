@@ -71,8 +71,13 @@ targets=(
     "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
     "kuic endpoint" "kuic receive" "kuic receive_bursts" "kuic sent_packets" "kuic streams" "kuic wire"
 )
-# The features a package's targets need.
+# The features a package's targets need, comma-separated.
 declare -A features=(["moq-json"]=bench ["moq-net"]=_fuzz ["kuic"]=_fuzz)
+# A base before the feature's rename to `_fuzz` names it `fuzz`; swole keeps each side's own, so a
+# comparison names both. Delete once no compared base (`release`, a bisect) predates the rename.
+if [[ $command == compare ]]; then
+    features["moq-net"]=_fuzz,fuzz features["kuic"]=_fuzz,fuzz
+fi
 
 # The targets the `--benchmarks` file names, and the package `--package` names, when given.
 # swole knows no `--package`, so it is taken out of the arguments passed on.
@@ -119,7 +124,8 @@ cargo=(--locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions")
 features_list=()
 for package in $(printf '%s\n' "${packages[@]}" | sort -u); do
     cargo+=(-p "$package")
-    [[ -n ${features[$package]:-} ]] && features_list+=("$package/${features[$package]}")
+    IFS=, read -ra wanted <<<"${features[$package]:-}"
+    for feature in "${wanted[@]}"; do features_list+=("$package/$feature"); done
 done
 ((${#features_list[@]})) && cargo+=(--features "$(
     IFS=,

@@ -342,7 +342,7 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             [run[:5] for run in self.swole_cargo(calls)],
-            [["--locked", "-p", "moq-net", "--features", "_fuzz"], ["--locked", "-p", "kio", "--bench", "tasks"]],
+            [["--locked", "-p", "moq-net", "--features", "_fuzz,fuzz"], ["--locked", "-p", "kio", "--bench", "tasks"]],
         )
         (net, _) = self.swole_cargo(calls)
         self.assertNotIn("session", net)
@@ -353,7 +353,7 @@ class NightlyTest(unittest.TestCase):
         (shared,) = self.swole_cargo(calls)
         for argument in ("http_idle", "worker_turns", "containers", "wire"):
             self.assertIn(argument, shared)
-        self.assertIn("moq-stats/bench,kuic/_fuzz", shared)
+        self.assertIn("moq-stats/bench,kuic/_fuzz,kuic/fuzz", shared)
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
         _, calls = self.run_group("rust-standalone")
         manifests = [
