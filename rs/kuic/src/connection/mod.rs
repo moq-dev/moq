@@ -4938,10 +4938,33 @@ impl<R: Route> Conn<R> {
 		// Only 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
 		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
 
-		// ACK, its receive timestamps leaving half the room to the frames that follow
+		// ACK, its receive timestamps leaving half the room to the frames that follow. One not yet
+		// due goes too once half the delay has passed, if it leaves room for the first frame
+		// scheduled behind it: STREAM frames fill a packet to its end, so it would otherwise wait
+		// out the delay and go alone, but a DATAGRAM it displaced would leave this packet only the
+		// ACK and a PING. It goes below the Ack-Eliciting Threshold too, as riding a packet sent
+		// anyway costs the peer less than the packet of its own it saves.
 		let acks_start = buf.len();
-		if numbers.pending_acks.can_send() {
-			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
+		let acks_end = if numbers.pending_acks.can_send() {
+			Some(max_size)
+		} else if space_id == SpaceId::Data
+			&& ack_eliciting
+			&& numbers.pending_acks.can_send_with_other_frames()
+			&& numbers
+				.pending_acks
+				.held_since(now, self.ack_frequency.max_ack_delay / 2)
+		{
+			let behind = self
+				.streams
+				.next_datagram()
+				.unwrap_or(0)
+				.max(frame::Stream::SIZE_BOUND + 1);
+			max_size.checked_sub(behind).filter(|&end| end > buf.len())
+		} else {
+			None
+		};
+		if let Some(acks_end) = acks_end {
+			let reserve = if ack_eliciting { (acks_end - buf.len()) / 2 } else { 0 };
 			Self::try_populate_acks(
 				now,
 				Self::ack_path(path, space_id),
@@ -4951,7 +4974,7 @@ impl<R: Route> Conn<R> {
 				numbers,
 				buf,
 				&mut self.stats.frame_tx,
-				max_size,
+				acks_end,
 				reserve,
 				// A packet of ACKs alone has nothing else to carry
 				space_id == SpaceId::Data && !ack_eliciting,
@@ -5171,11 +5194,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// STREAM and DATAGRAM, interleaved in schedule order
-		let mut piggybacked = 0;
 		if space_id == SpaceId::Data {
-			let start = buf.len();
-			self.piggyback_ack(now, path, &mut sent, buf, max_size);
-			piggybacked = buf.len() - start;
 			let datagrams = self.streams.write_frames(
 				buf,
 				pre_payload_len..max_size,
@@ -5204,7 +5223,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Bundle the ACK with the other frames when there is room for it
-		let any_frames_sent = buf.len() - acks_len - piggybacked > pre_payload_len;
+		let any_frames_sent = buf.len() - acks_len > pre_payload_len;
 		sent.elicits = any_frames_sent;
 		self.bundle_ack(now, path, space_id, any_frames_sent, &mut sent, buf, max_size);
 		if DATA
@@ -5270,47 +5289,6 @@ impl<R: Route> Conn<R> {
 				false,
 			);
 		}
-	}
-
-	/// Write `path`'s ACK ahead of the STREAM frames once half the ACK delay has passed since the
-	/// first packet it acknowledges arrived
-	///
-	/// STREAM frames fill a packet to its end, leaving a trailing ACK no room, so a sender that
-	/// is never application-limited would otherwise get each ACK in a packet of its own once the
-	/// delay runs out. Before half of it, the ACK waits for room or more packets to cover.
-	#[inline(always)]
-	fn piggyback_ack(
-		&mut self,
-		now: Instant,
-		path: R::Path,
-		sent: &mut SentFrames,
-		buf: &mut Vec<u8>,
-		max_size: usize,
-	) {
-		let half = self.ack_frequency.max_ack_delay / 2;
-		let p = &mut self.paths[path];
-		let numbers = &mut p.spaces[SpaceId::Data];
-		if sent.largest_acked.is_some()
-			|| !numbers.pending_acks.held_since(now, half)
-			|| !numbers.pending_acks.can_send_with_other_frames()
-		{
-			return;
-		}
-		// Receive timestamps leave half the room to the STREAM frames
-		let reserve = (max_size - buf.len()) / 2;
-		Self::try_populate_acks(
-			now,
-			Self::ack_path(path, SpaceId::Data),
-			p.receiving_ecn,
-			self.receive_timestamps.as_mut(),
-			sent,
-			numbers,
-			buf,
-			&mut self.stats.frame_tx,
-			max_size,
-			reserve,
-			false,
-		);
 	}
 
 	/// An ack-eliciting packet in which none of the frames planned for it went, but ACKs maybe: it

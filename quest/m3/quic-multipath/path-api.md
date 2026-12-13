@@ -82,7 +82,7 @@ Decided 2026-12-12 (maintainer, on
 Verify: `just api-diff` lists the additions and `Transmit`'s break alone;
 `cargo doc -D warnings`; both kuic suites, plain and through
 `just rs kuic-many`; `just test interop --all`; and `just bench-kuic count`
-against the merge-base, the one-path rows within 1%.
+against the merge-base, explaining every one-path row that rose.
 
 ## Waiting
 

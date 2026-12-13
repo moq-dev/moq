@@ -153,6 +153,59 @@ fn ack_rides_ahead_of_full_stream_packets() {
 	);
 }
 
+/// A client sending DATAGRAMs too large to share a packet with an ACK never sends its ACK of the
+/// server's PINGs in a packet of only that ACK and a PING, which elicits an ACK of its own
+#[test]
+fn ack_never_displaces_a_full_datagram() {
+	let _guard = subscribe();
+	let (mut pair, client) = pair(DEFAULT_DELAY, LATENCY);
+	let (client_ch, server_ch) = pair.connect_with(client);
+	pair.drive();
+	pair.to_server.bottleneck = Some(Bottleneck::new(RATE / 8, BUFFER / 8, false));
+	pair.server.capture_inbound_packets = true;
+	let max = pair.client_datagrams(client_ch).max_size().unwrap();
+	let start = pair.time;
+	let acks = pair.server_conn_mut(server_ch).stats().frame_rx.acks;
+	// One PING per ACK delay and more, so each waits for half the delay or the timer, never the
+	// Ack-Eliciting Threshold
+	let gap = DEFAULT_DELAY + LATENCY;
+	let mut pinged = start;
+	let mut pings = 0;
+	let (mut packets, mut ack_ping) = (0, 0);
+	drive_until(&mut pair, |pair| {
+		for packet in pair.server.captured_packets.drain(..) {
+			let frames: Vec<Frame> = frame::Iter::new(Bytes::from(packet), false)
+				.unwrap()
+				.map(Result::unwrap)
+				.collect();
+			let only = |frame: &Frame| matches!(frame, Frame::Ack(_) | Frame::Ping | Frame::Padding);
+			if frames.iter().all(only) && frames.iter().any(|frame| matches!(frame, Frame::Ping)) {
+				ack_ping += 1;
+			}
+			packets += 1;
+		}
+		while pair.client_datagrams(client_ch).send_buffer_space() >= max {
+			pair.client_datagrams(client_ch)
+				.send(Bytes::from(vec![0; max]), Default::default())
+				.unwrap();
+		}
+		if pair.time >= pinged.saturating_add(gap) {
+			pair.server_conn_mut(server_ch).ping();
+			pinged = pair.time;
+			pings += 1;
+		}
+		// Send what was just queued, so the next wakeup counts it
+		pair.drive_client();
+		pair.drive_server();
+		pair.time >= start.saturating_add(Duration::from_secs(2))
+	});
+	let acked = pair.server_conn_mut(server_ch).stats().frame_rx.acks - acks;
+	info!(packets, pings, acked, ack_ping, "datagrams");
+	// The full queue drops some of the ACKs
+	assert!(pings >= 10 && acked >= pings / 2, "{acked} ACKs of {pings} PINGs");
+	assert_eq!(ack_ping, 0, "of {packets} packets");
+}
+
 /// Video at 2 Mbit/s and 30 fps, a stream per frame
 const FPS: u64 = 30;
 const FRAME: usize = 250_000 / FPS as usize;

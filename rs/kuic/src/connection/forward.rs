@@ -642,14 +642,14 @@ impl Connection {
 		route!(&mut self.inner, c => c.set_reordering(packets))
 	}
 
-	/// Pretends the peer advertised `delay` as its min_ack_delay, as a stack with a coarser timer
-	/// does
 	/// The `max_ack_delay` transport parameter the peer advertised
 	#[cfg(test)]
 	pub(crate) fn peer_max_ack_delay(&self) -> VarInt {
 		route!(&self.inner, c => c.peer_max_ack_delay())
 	}
 
+	/// Pretends the peer advertised `delay` as its min_ack_delay, as a stack with a coarser timer
+	/// does
 	#[cfg(test)]
 	pub(crate) fn set_peer_min_ack_delay(&mut self, delay: Duration) {
 		route!(&mut self.inner, c => c.set_peer_min_ack_delay(delay))

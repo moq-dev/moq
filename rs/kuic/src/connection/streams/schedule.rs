@@ -535,8 +535,28 @@ impl<K: Copy, D> Schedule<K, D> {
 	}
 
 	fn pop_next(&mut self) -> Option<Next<K>> {
-		if let Some(next) = self.ungrouped.pop(None) {
-			return Some(next);
+		let group = self.turn()?;
+		Some(self.queue(group).pop(group).expect("checked non-empty"))
+	}
+
+	/// The frame bytes of the datagram [`Self::pop`] returns next, or `None` when a stream or
+	/// nothing comes next
+	///
+	/// It turns the round robin as far as that `pop` would, which takes nothing.
+	pub(super) fn next_datagram(&mut self) -> Option<usize> {
+		let group = self.turn()?;
+		let queue = self.queue(group);
+		match queue.items.last_key_value() {
+			Some((_, Item::Datagram(_, frame))) if queue.next.is_none() => Some(*frame),
+			_ => None,
+		}
+	}
+
+	/// The queue whose turn it is to send, the ungrouped one with `None`, turning the round robin
+	/// past groups out of credit
+	fn turn(&mut self) -> Option<Option<usize>> {
+		if self.ungrouped.next.is_some() || !self.ungrouped.items.is_empty() {
+			return Some(None);
 		}
 
 		loop {
@@ -553,7 +573,7 @@ impl<K: Copy, D> Schedule<K, D> {
 				continue;
 			}
 
-			return Some(group_state.queue.pop(Some(group)).expect("checked non-empty"));
+			return Some(Some(group));
 		}
 	}
 
@@ -996,6 +1016,47 @@ mod tests {
 		assert_eq!(sim.schedule.datagram_bytes(), 100);
 		assert!(sim.schedule.is_clean());
 		assert_eq!(sim.drain(), [kept]);
+	}
+
+	/// Looking at the datagram next in line, which turns the round robin, never changes what goes
+	/// next, and names exactly the datagrams that do
+	#[test]
+	fn next_datagram_takes_nothing() {
+		let build = || {
+			let mut sim = Sim::new();
+			let a = sim.schedule.open_group(0);
+			let b = sim.schedule.open_group(0);
+			let low = sim.schedule.open_group(-1);
+			sim.stream(Some(a), 0, 5_000);
+			sim.stream(Some(b), 0, 3_000);
+			sim.stream(Some(low), 0, 2_000);
+			let mut sizes = HashMap::new();
+			for (group, order, bytes) in [
+				(Some(a), 1, 900),
+				(Some(b), 0, 300),
+				(Some(low), 2, 700),
+				(None, 0, 1100),
+			] {
+				sizes.insert(sim.datagram(group, order, bytes, usize::MAX).0, bytes);
+			}
+			(sim, sizes)
+		};
+		let plain = build().0.drain();
+
+		let (mut sim, sizes) = build();
+		let mut peeked = Vec::new();
+		loop {
+			let next = sim.schedule.next_datagram();
+			// Twice, as a packet may look before the frames that follow write
+			assert_eq!(sim.schedule.next_datagram(), next);
+			let Some(id) = sim.step(1000) else {
+				assert_eq!(next, None);
+				break;
+			};
+			assert_eq!(next, sizes.get(&id).copied(), "{id}");
+			peeked.push(id);
+		}
+		assert_eq!(peeked, plain);
 	}
 
 	#[test]

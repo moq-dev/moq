@@ -1068,6 +1068,12 @@ impl StreamsState {
 		}
 	}
 
+	/// The frame bytes of the DATAGRAM [`Self::write_frames`] writes first, or `None` when it starts
+	/// with a STREAM frame, which splits to fit, or has nothing to write
+	pub(crate) fn next_datagram(&mut self) -> Option<usize> {
+		self.pending.next_datagram()
+	}
+
 	/// Write STREAM and DATAGRAM frames in schedule order until the packet is full.
 	///
 	/// `payload` is the packet's frame space in `buf`, which may already hold control frames.
