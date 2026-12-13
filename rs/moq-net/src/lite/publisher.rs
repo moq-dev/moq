@@ -187,8 +187,10 @@ impl Shared {
 	/// the node `node` that claims it: this node's own when it serves the claim itself,
 	/// else the claim it follows to `node`. `None` when nothing reaches that node or the
 	/// way would lead back to the peer. A request naming no node resolves through any
-	/// route. Waits while the session the request would leave on has yet to serve the claim,
-	/// whether or not the request names a node.
+	/// route, unless it pins an identity whose claim the router finds no way to, as when a
+	/// newer epoch no route reaches blocks its tier: it is then `None` too. Waits while the
+	/// session the request would leave on has yet to serve the claim, whether or not the
+	/// request names a node.
 	fn poll_node_filter(
 		&self,
 		origin: origin::Consumer,
@@ -203,11 +205,17 @@ impl Shared {
 			// serving it lands its route in the origin, each on its own task. A peer that
 			// asks the moment it hears must find that route, not an origin without one.
 			if let Some(claim) = claim {
-				let _ = ready!(
+				let via = ready!(
 					origin
 						.route_node()
 						.poll_forward(self.peer_setup.tag(), None, &claim, waiter)
 				);
+				// The router refuses a tier its winning claim cannot serve, such as a newer
+				// epoch no route reaches, which the origin may never have been handed: its
+				// lookup must not fall back to the superseded claim it does hold.
+				if via.is_none() {
+					return Poll::Ready(None);
+				}
 			}
 			return Poll::Ready(Some(origin));
 		};

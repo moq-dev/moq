@@ -2379,3 +2379,74 @@ async fn send_group_ranks_by_the_subscriber_then_the_publisher() {
 	assert!(groups[1].1 > groups[0].1, "the publisher's priority breaks the tie");
 	assert!(groups[2].1 > groups[1].1, "the subscriber's priority dominates");
 }
+
+/// A newer epoch the router holds unavailable blocks the tier of a superseded one filed
+/// beneath it, though the origin was never served the newer epoch, only the older: a
+/// request pinning the identity and naming no node is refused, as one naming a node is,
+/// rather than resolve the superseded epoch from the origin.
+#[kio::test]
+async fn a_blocked_tier_refuses_a_request_naming_no_node() {
+	use crate::route::relay;
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let identity = crate::Identity::random();
+	let mut hops = Hops::new();
+	hops.push(crate::Hop::new(10).unwrap()).unwrap();
+	// Epoch 1 of `src`, filed a level beneath its prefix.
+	let older = crate::origin::RouteInfo::new()
+		.with_identity(identity.clone(), 1)
+		.with_hops(hops)
+		.with_node(Some(crate::route::NodeName {
+			relay: 10,
+			marked: false,
+		}))
+		.with_lane(crate::model::origin::Lane {
+			above: 1,
+			..Default::default()
+		});
+	let _older = origin.forward("src/a", older).unwrap();
+	// A scoped neighbour's adopter gives the router epoch 2 of `src`, unavailable from the
+	// start, so no way to it ever serves the origin.
+	let port = relay::Port {
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		role: relay::Role::Scoped(vec![crate::Path::from_static("src")]),
+	};
+	let scoped = origin.route_node().connect(crate::lite::session_tag(), port).unwrap();
+	// It answers the node's ask for its claims.
+	scoped.recv(relay::Msg::Edited).unwrap();
+	let newer = relay::Claim {
+		item: crate::route::node::Attr { epoch: 2, above: 0 },
+		cost: 0,
+		priority: i8::MAX,
+		draining: false,
+		unavailable: true,
+		chain: vec![20],
+		marked: false,
+	};
+	let changes = vec![(
+		(crate::Path::from_static("src"), identity.clone()),
+		relay::Change::Live(newer),
+	)];
+	scoped.recv(relay::Msg::Announce { changes }).unwrap();
+	scoped.flush();
+
+	let session = ScriptedSession::new(Vec::new());
+	let transport = crate::driver::Transport::new(session.clone());
+	let stream = Stream::open(&transport, Version::Lite07).await.unwrap();
+	let estimate = kio::Producer::default();
+	let probe = probe_server(transport, stream, Version::Lite07, &estimate);
+	let filtered = probe.shared.poll_node_filter(
+		origin.consume(),
+		&crate::Path::from_static("src/a/b"),
+		Some(&identity),
+		None,
+		&kio::Waiter::noop(),
+	);
+	assert!(
+		matches!(filtered, Poll::Ready(None)),
+		"a blocked tier must refuse a request naming no node"
+	);
+}
