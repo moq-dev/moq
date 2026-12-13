@@ -2468,8 +2468,30 @@ async fn a_held_header_ages_out_while_the_reader_pauses() {
 	assert_eq!(drain(&mut sub, false), [2], "a held header outlived the budget");
 }
 
-/// Nor once the serving copy's newer groups present a full budget past it, however recently they
-/// landed, as a backlog does when a failover delivers it at once.
+/// The successor's arrival is on the serving track behind the inner front.
+#[kio::test]
+async fn a_held_header_ages_out_behind_a_nested_front() {
+	let routes = Producer::new();
+	let outer = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&outer, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let inner_routes = Producer::new();
+	let inner = logical(&inner_routes);
+	let b = copy();
+	inner_routes.serve(b.consume());
+	routes.serve(inner.consume());
+	write(&b, 2);
+	assert_eq!(recv(&mut sub).start, 2);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+}
+
+/// A backlog delivered at once can still age out the header by presentation time.
 #[test]
 fn a_held_header_ages_out_by_presentation_time() {
 	let routes = Producer::new();
@@ -7859,6 +7881,52 @@ async fn a_widened_budget_reads_late_groups_landing_on_an_expired_copy_past_a_ha
 		// Wide enough to read the copy again and keep 2 and 1, not 4: 5 arrived past it.
 		sub.update(Subscription::default().with_max(ms(2000))).unwrap();
 		assert_eq!(drain(&mut sub, false), [2, 1], "routed {routed}");
+	}
+}
+
+/// Only the replaced copy holds the finished group at the switch boundary. Its successor
+/// across the switch makes it stale for one second's budget but fresh for two.
+#[kio::test]
+async fn a_widened_budget_recovers_the_switch_boundary() {
+	for nested in [false, true] {
+		let routes = Producer::new();
+		let outer = logical(&routes);
+		let inner_routes = Producer::new();
+		let inner = logical(&inner_routes);
+		let a = copy();
+		if nested {
+			inner_routes.serve(a.consume());
+			routes.serve(inner.consume());
+		} else {
+			routes.serve(a.consume());
+		}
+		let mut sub = subscribe(&outer, Duration::from_secs(1));
+		write(&a, 0);
+		let held = recv(&mut sub);
+		assert_eq!(held.start, 0);
+		if !nested {
+			drop(held);
+		}
+		write(&a, 1);
+
+		let b = copy();
+		routes.serve(b.consume());
+		write(&b, 2);
+		assert_eq!(recv(&mut sub).start, 2);
+		kio::clock::sleep(Duration::from_millis(1500)).await;
+		write(&b, 3);
+		assert_eq!(recv(&mut sub).start, 3);
+		if nested {
+			// The lease keeps the copy while an idle read skips 1. Once 2 goes stale too,
+			// handing out 4 must still leave the gap at 1 open for a wider budget.
+			assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+			kio::clock::sleep(Duration::from_millis(1100)).await;
+			write(&b, 4);
+			assert_eq!(drain(&mut sub, false), [4]);
+		}
+		let wider = Duration::from_secs(if nested { 3 } else { 2 });
+		sub.update(Subscription::default().with_max(wider)).unwrap();
+		assert_eq!(drain(&mut sub, false), [1], "nested {nested}");
 	}
 }
 

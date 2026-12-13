@@ -920,6 +920,9 @@ class Reader implements ResumeSource {
 	/** Read `copy` as the newest one, or at `index`, recording the properties it commits. */
 	#add(copy: Copy, index = this.#copies.length): void {
 		const { source } = copy;
+		// An arrival take can pass the peeked group, so judge the actual group before the
+		// subscriber marks it delivered. A nested front passes the verdict down to its copies.
+		hooks.superseded(copy.sub, (key) => this.#superseded(copy, key) || this.#shell.superseded(key));
 		this.#stamp(copy);
 		source.retain();
 		this.#readWhole(copy);
@@ -1559,12 +1562,13 @@ class Reader implements ResumeSource {
 		});
 	}
 
-	#deliverable(copy: Copy, key: bigint, delivered: Delivered): boolean {
+	#deliverable(copy: Copy, key: bigint, delivered: Delivered, ordered: boolean): boolean {
 		const end = copyEnd(copy);
 		if (end !== undefined && key >= end) return false;
 		// A range a copy placed during this read may hold a group a fold counted handed out.
 		if (delivered.unjudged(key) && this.#window().holds(key)) this.#reopenFolded(delivered);
-		return !delivered.has(key);
+		// Arrival reads already applied the verdict before hand-out, so a wider budget can undo it.
+		return !delivered.has(key) && (!ordered || !this.#superseded(copy, key));
 	}
 
 	// Whether a copy's next group, `key`, waits for the reader's window to be placed, which decides
@@ -1635,7 +1639,7 @@ class Reader implements ResumeSource {
 				// The take may pass the offered group, such as one missing its head, for a later one
 				// the window leaves out: judge the group it got.
 				const key = recv.group.start;
-				const deliverable = this.#deliverable(next, key, delivered) && !this.#superseded(next, key);
+				const deliverable = this.#deliverable(next, key, delivered, ordered);
 				if (!deliverable || !this.#inWindow(key)) {
 					if (deliverable) this.#skip(next, key);
 					recv.group.close();
@@ -1675,7 +1679,7 @@ class Reader implements ResumeSource {
 				}
 				if (recv.kind === "group") {
 					const key = recv.group.start;
-					const deliverable = this.#deliverable(copy, key, delivered) && !this.#superseded(copy, key);
+					const deliverable = this.#deliverable(copy, key, delivered, ordered);
 					if (!deliverable || !this.#inWindow(key)) {
 						if (deliverable) this.#skip(copy, key);
 						recv.group.close();
@@ -2163,7 +2167,7 @@ class Reader implements ResumeSource {
 				);
 				// At or past `admit`, it stays next, unjudged.
 				if (key === undefined || this.#waits(copy, key) || (admit !== undefined && key >= admit)) break;
-				const deliverable = this.#deliverable(copy, key, delivered) && !this.#superseded(copy, key);
+				const deliverable = this.#deliverable(copy, key, delivered, ordered);
 				if (deliverable && this.#inWindow(key)) {
 					// A tie goes to the newer copy, so the serving one hands out its first group and
 					// bounds the copies it replaced.
@@ -2573,9 +2577,13 @@ class Reader implements ResumeSource {
 	 */
 	#superseded(copy: Copy, key: bigint, within?: number): boolean {
 		if (!copy.replaced || copy.fills) return false;
+		if (hooks.landed(copy.sub, key + 1n, copyEnd(copy) ?? UNBOUNDED) !== undefined) return false;
+		return this.#staleOnServing(copy, key, within);
+	}
+
+	#staleOnServing(copy: Copy, key: bigint, within?: number): boolean {
 		const serving = this.#copies.at(-1);
 		if (!serving || serving === copy) return false;
-		if (hooks.landed(copy.sub, key + 1n, copyEnd(copy) ?? UNBOUNDED) !== undefined) return false;
 		const stale = hooks.staleAt(serving.sub, key, undefined, this.within);
 		return within === undefined ? stale.expired() : (stale.aged?.(within) ?? stale.expired());
 	}
@@ -2587,8 +2595,9 @@ class Reader implements ResumeSource {
 	 */
 	#expired(copy: Copy, within: number): boolean {
 		if (this.#lapsed(copy, within)) return true;
+		if (!copy.replaced || copy.fills) return false;
 		const end = copyEnd(copy);
-		return end !== undefined && end > 0n && this.#superseded(copy, end - 1n, within);
+		return end !== undefined && end > 0n && this.#staleOnServing(copy, end - 1n, within);
 	}
 
 	/**
@@ -2939,10 +2948,10 @@ class Reader implements ResumeSource {
 		return max(copies, this.route.skips.skippedBelow(key));
 	}
 
-	/** Whether a route's copy serves the reader now. */
-	serving(): boolean {
+	/** The route's subscriber serving the reader now, if any. */
+	serving(): track.Subscriber | undefined {
 		this.sync();
-		return this.#serving() !== undefined;
+		return this.#serving()?.sub;
 	}
 
 	/**

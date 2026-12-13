@@ -547,9 +547,37 @@ test("a held header ages out while the reader pauses", async () => {
 	expect(drain(sub)).toEqual([2n]);
 });
 
+test("a held header ages out behind a nested front", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const inner = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const [ta, tb] = sources.map(copy);
+	front.serve(sources[0].consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		inner.consumer.close();
+		for (const source of sources) source.close();
+	});
+	ta.write(0n);
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(1n, 0, false);
+
+	inner.serve(sources[1].consume());
+	front.serve(inner.consumer);
+	await clock.advance(Duration.ZERO);
+	tb.write(2n);
+	const two = defined(sub.tryRecvGroup());
+	expect(two.start).toBe(2n);
+	two.close();
+	await clock.advance(Duration.secs(3));
+	expect(sub.tryRecvGroup()).toBeUndefined();
+});
+
 /**
- * Nor once the serving copy's newer groups present a full budget past it, however recently they
- * landed, as a backlog does when a failover delivers it at once. Mirrors the Rust
+ * A backlog delivered at once can still age out the header by presentation time. Mirrors the Rust
  * `a_held_header_ages_out_by_presentation_time`.
  */
 test("a held header ages out by presentation time", async () => {
@@ -6442,6 +6470,55 @@ test("a replaced copy's unread late groups outlive the serving copy's stale verd
 		}
 	}
 });
+
+for (const nested of [false, true]) {
+	test(`a widened budget recovers the switch boundary (nested=${nested})`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const inner = new Front();
+		const sources = [new BroadcastProducer(), new BroadcastProducer()];
+		const [ta, tb] = sources.map(copy);
+		if (nested) {
+			inner.serve(sources[0].consume());
+			front.serve(inner.consumer);
+		} else front.serve(sources[0].consume());
+		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(1) } }));
+		defer(() => {
+			sub.close();
+			front.consumer.close();
+			inner.consumer.close();
+			for (const source of sources) source.close();
+		});
+		ta.write(0n);
+		const held = defined(sub.tryRecvGroup());
+		expect(held.start).toBe(0n);
+		if (!nested) held.close();
+		else defer(() => held.close());
+		ta.write(1n);
+
+		front.serve(sources[1].consume());
+		await clock.advance(Duration.ZERO);
+		tb.write(2n);
+		const two = defined(sub.tryRecvGroup());
+		expect(two.start).toBe(2n);
+		two.close();
+		await clock.advance(Duration.millis(1_500));
+		tb.write(3n);
+		const three = defined(sub.tryRecvGroup());
+		expect(three.start).toBe(3n);
+		three.close();
+		if (nested) {
+			// The lease keeps the copy while an idle read skips 1. Once 2 goes stale too,
+			// handing out 4 must still leave the gap at 1 open for a wider budget.
+			expect(sub.tryRecvGroup()).toBeUndefined();
+			await clock.advance(Duration.millis(1_100));
+			tb.write(4n);
+			expect(drain(sub)).toEqual([4n]);
+		}
+		sub.update(withMax({ delay: { max: Duration.secs(nested ? 3 : 2) } }));
+		expect(drain(sub)).toEqual([1n]);
+	});
+}
 
 // A replaced copy's unread late groups stay owed while it is past the reader's budget, so a later
 // widened budget still reads them though the serving copy handed out groups meanwhile, as one

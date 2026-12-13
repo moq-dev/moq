@@ -655,6 +655,8 @@ export interface SkipRunCursor {
 
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
+	/** Whether a containing front judged this arrival stale on another copy. */
+	superseded(key: bigint): boolean;
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
 	readonly subscription: Getter<Subscription | undefined>;
 	/**
@@ -892,8 +894,8 @@ export interface ResumeSource {
 	covering(key: bigint): [bigint, number][];
 	/** Whether a time start the serving copy still waits to place holds back a gap; see `hooks.gapHeld`. */
 	gapHeld(at: bigint, end: bigint): boolean;
-	/** Whether a route's copy serves the reader now. */
-	serving(): boolean;
+	/** The route's subscriber serving the reader now, if any. */
+	serving(): Subscriber | undefined;
 	/** The parts of `[start, end)` any copy held or let go says its publisher skipped; see `hooks.skippedIn`. */
 	skippedIn(start: bigint, end: bigint): Run[];
 	/** Ask the serving copy's fills for kept-out keys an outer front owes; see `hooks.askUnproven`. */
@@ -1514,6 +1516,8 @@ interface Hooks {
 	 * crate-private `track::Subscriber::parked`. Returns the subscriber.
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
+	/** Judge arrivals against successors on a containing front's serving copy before hand-out. */
+	superseded: (subscriber: Subscriber, stale: (key: bigint) => boolean) => void;
 	/**
 	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
 	 * track's own fill handler answers past the live edge too. Mirrors the Rust
@@ -1572,9 +1576,9 @@ interface Hooks {
 	 */
 	forgetPastBudget: (subscriber: Subscriber, delivered: Delivered, terms: FoldTerms, keep?: bigint) => void;
 	/**
-	 * The lowest group the subscriber holds unread that another reader's `delivered` lacks, in its
-	 * range and window, on any copy it reads. Mirrors the Rust `track::Subscriber::lowest_unread`
-	 * as a front's compaction reads it. With `fresh`, only one not stale even at the track's max age.
+	 * The lowest unread group another reader's `delivered` lacks on any copy, including one skipped
+	 * under a narrower budget. With `fresh`, only one still fresh at the track's max age.
+	 * Mirrors the Rust `track::Subscriber::lowest_owed`.
 	 */
 	lowestBuffered: (subscriber: Subscriber, delivered: Delivered, fresh?: boolean) => bigint | undefined;
 	/** The first key the subscriber holds unread past `key`, on any copy it reads. Mirrors the Rust `TrackState::key_after`. */

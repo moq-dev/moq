@@ -1257,14 +1257,7 @@ impl Reader {
 	/// eviction can abort that group but cannot substitute a later one and advance the
 	/// logical reader past a gap.
 	pub(super) fn take(&mut self, candidate: Candidate) -> Result<group::Consumer> {
-		let index = self
-			.copies
-			.iter()
-			.position(|copy| Arc::ptr_eq(&copy.lease, &candidate.lease))
-			.expect("the candidate's lease retains its copy");
-		let Sub::Ready(sub) = &mut self.copies[index].sub else {
-			unreachable!("a candidate comes from a copy that answered")
-		};
+		let (index, sub) = candidate.subscriber(self);
 		let mut group = sub.take(candidate.reserved)?;
 		sub.settle_if_dropping(group.start);
 		sub.settle_record(Some(group.start));
@@ -1282,12 +1275,7 @@ impl Reader {
 		candidate: Candidate,
 		logical_delivered: &mut Delivered,
 	) -> Result<(group::Consumer, bool)> {
-		let index = self
-			.copies
-			.iter()
-			.position(|copy| Arc::ptr_eq(&copy.lease, &candidate.lease))
-			.expect("the candidate's lease retains its copy");
-		if self.copies.len() == 1 && index == 0 {
+		if self.copies.len() == 1 {
 			let budget = self.budget();
 			let Reader {
 				copies,
@@ -1435,13 +1423,13 @@ impl Reader {
 						// A copy resolves a time start against the groups it holds, which may place
 						// it below where the reader's window did: the window decides.
 						let deliverable = Self::deliverable(&self.copies[index], key, delivered);
-						let deliverable = deliverable && !self.superseded(index, key);
-						if !deliverable || !self.window().contains(key) {
+						let stale = deliverable && self.superseded(index, key);
+						if !deliverable || stale || !self.window().contains(key) {
 							// Skipping an ordered cursor past a group the window still owes below
 							// would lose it, though it may yet land on this copy: leave it there.
 							// The peek returned the held group, so only the copy's arrivals wake
 							// the read when the owed one lands: one already landed is peeked again.
-							if ordered && deliverable && self.owes_below(index, floor, key, delivered) {
+							if ordered && deliverable && !stale && self.owes_below(index, floor, key, delivered) {
 								let copy = &self.copies[index];
 								if copy.track.poll_arrived(arrivals, waiter).is_ready() {
 									arrivals = copy.track.arrived();
@@ -1454,6 +1442,8 @@ impl Reader {
 							};
 							if ordered {
 								sub.skip_ordered(key + 1);
+							} else if stale {
+								sub.skip_stale(reserved);
 							} else {
 								let _ = sub.take(reserved);
 							}

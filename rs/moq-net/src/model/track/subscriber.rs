@@ -695,6 +695,22 @@ impl Subscriber {
 		}
 	}
 
+	/// Skip an arrival reservation judged stale by a successor on another copy. Only a
+	/// wider budget may offer it again, as for a successor on this copy.
+	pub(in super::super) fn skip_stale(&mut self, reserved: Reserved) {
+		match (&mut self.inner, reserved) {
+			(Inner::Plain(cursor), Reserved::Plain(peeked)) => {
+				let key = peeked.group.start;
+				cursor.advance_arrival(key, peeked.arrival.expect("an unordered reservation"));
+				if let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) {
+					cursor.write_off_stale(key, peeked.group.content(), &drift, Stale::Budget);
+				}
+			}
+			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.skip_stale(*candidate),
+			_ => unreachable!("a reservation is skipped on the subscriber that made it"),
+		}
+	}
+
 	/// Hand out the group a [`Self::poll_peek_group`] on this subscriber reserved.
 	pub(in super::super) fn take(&mut self, reserved: Reserved) -> Result<group::Consumer> {
 		let meter = self.stats.meter();

@@ -415,8 +415,12 @@ impl Copy {
 	/// the cap lands to restart its clock. Parks `waiter` until it may have.
 	pub(super) fn expired(&self, within: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
 		self.lapsed(within, waiter)
-			|| (self.end().and_then(|end| end.checked_sub(1)))
-				.is_some_and(|last| self.superseded(last, within, serving, waiter))
+			|| (self.replaced
+				&& !self.fills
+				&& self
+					.end()
+					.and_then(|end| end.checked_sub(1))
+					.is_some_and(|last| serving.stale(last, within, waiter)))
 	}
 
 	/// Whether this copy drains group `key` for a reader from the local floor `start` within

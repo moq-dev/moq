@@ -196,15 +196,19 @@ impl Subscriber {
 			.collect()
 	}
 
+	/// Skip a reservation the containing front judged stale, on the copy that offered it.
+	pub(in super::super) fn skip_stale(&mut self, candidate: Candidate) {
+		self.disarm();
+		let mut reader = self.reader();
+		let (_, sub) = candidate.subscriber(&mut reader);
+		sub.skip_stale(candidate.reserved);
+	}
+
 	/// Park `waiter` on the group `candidate` reserved going stale, as its copy judges it.
 	pub(in super::super) fn watch_stale(&self, candidate: &Candidate, waiter: &kio::Waiter) {
 		let mut reader = self.reader();
-		let copy = (reader.copies.iter_mut())
-			.find(|copy| Arc::ptr_eq(&copy.lease, &candidate.lease))
-			.expect("the candidate's lease retains its copy");
-		if let Sub::Ready(sub) = &mut copy.sub {
-			sub.watch_stale(&candidate.reserved, waiter);
-		}
+		let (_, sub) = candidate.subscriber(&mut reader);
+		sub.watch_stale(&candidate.reserved, waiter);
 	}
 
 	/// Whether any copy folded `key` into its record's floor, where giving it back cannot untell it.
@@ -797,6 +801,19 @@ pub(in super::super) struct Candidate {
 }
 
 impl Candidate {
+	pub(super) fn subscriber<'a>(&self, reader: &'a mut Reader) -> (usize, &'a mut track::Subscriber) {
+		let (index, copy) = reader
+			.copies
+			.iter_mut()
+			.enumerate()
+			.find(|(_, copy)| Arc::ptr_eq(&copy.lease, &self.lease))
+			.expect("the candidate's lease retains its copy");
+		let Sub::Ready(sub) = &mut copy.sub else {
+			unreachable!("a candidate comes from a copy that answered")
+		};
+		(index, sub)
+	}
+
 	pub(in super::super) fn key(&self) -> u64 {
 		self.reserved.key()
 	}

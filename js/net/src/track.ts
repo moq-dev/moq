@@ -4356,6 +4356,8 @@ export class Subscriber {
 	// A wire publisher's reader parks past the end of a bounded window rather than end there:
 	// its peer would read the end of the stream as the track's. Set through `hooks.parked`.
 	#parks = false;
+	// A replaced copy may have no successor of its own to judge the last group by.
+	#superseded?: (key: bigint) => boolean;
 	// The local bounds {@link withRange} set.
 	#local: { start: bigint; end?: bigint } = { start: 0n };
 	// This reader's own ranges resolved to the groups it reads, whatever another subscriber
@@ -5030,13 +5032,7 @@ export class Subscriber {
 			if (!this.#driftedAt(gap.end, judged)) break;
 			if (!scanned) {
 				scanned = true;
-				const producer = this.#state.producer;
-				for (const key of this.#skipped.keys()) {
-					if (producer && !cachedHolds(producer, key)) this.#skipped.delete(key);
-					else kept = min(kept ?? key, key);
-				}
-				const owed = this.#lowestBuffered(delivered);
-				if (owed !== undefined) kept = min(kept ?? owed, owed);
+				kept = this.#lowestBuffered(delivered);
 				if (keep !== undefined) kept = min(kept ?? keep, keep);
 			}
 			const until = kept === undefined ? gap.end : min(kept, gap.end);
@@ -5130,7 +5126,7 @@ export class Subscriber {
 		return true;
 	}
 
-	// The lowest group buffered unread within this reader's range and window, not in `delivered`. With
+	// The lowest group held unread, including a stale skip a wider budget offers again. With
 	// `fresh`, only one not stale even at the track's max age, which bounds every budget.
 	#lowestBuffered(delivered: Delivered, fresh = false): bigint | undefined {
 		const groups = this.#state.groups.peek();
@@ -5138,13 +5134,19 @@ export class Subscriber {
 		// Judged within this read's own window and cap, at the max age alone.
 		const own = fresh ? this.#drift() : undefined;
 		const drift = own && { ...own, budget: Budget.uniform(NO_MAX_DELAY).clamped(own.bound) };
+		let lowest: bigint | undefined;
+		const producer = this.#state.producer;
+		for (const key of this.#skipped.keys()) {
+			if (producer && !cachedHolds(producer, key)) this.#skipped.delete(key);
+			else if (!drift || (!delivered.has(key) && !this.#staleAt(key, drift))) lowest = min(lowest ?? key, key);
+		}
 		for (let index = lowerBound(groups, start); index < groups.length; index++) {
 			const key = groups[index].start;
-			if (end !== undefined && key >= end) return undefined;
+			if ((end !== undefined && key >= end) || (lowest !== undefined && key >= lowest)) break;
 			if (!this.#window.contains(key) || delivered.has(key)) continue;
 			if (!drift || !this.#staleAt(key, drift)) return key;
 		}
-		return undefined;
+		return lowest;
 	}
 
 	// This subscriber's own fold terms: its budget, and its window once nothing waits on a first group.
@@ -6570,6 +6572,9 @@ export class Subscriber {
 			return producer !== undefined && receivedCopy(producer) && !subscriber.#state.dropsAnchors.peek();
 		};
 		hooks.tryRecvGroup = (subscriber, dispositions) => subscriber.#tryRecvGroup(dispositions);
+		hooks.superseded = (subscriber, stale) => {
+			subscriber.#superseded = stale;
+		};
 		hooks.parked = (subscriber) => {
 			subscriber.#parks = true;
 			return subscriber;
@@ -6795,6 +6800,8 @@ export class Subscriber {
 			!hooks.hasUnreadGroup(subscriber, start, end, delivered);
 		hooks.awaitsFill = (subscriber) => subscriber.#fillWait;
 		hooks.staleAt = (subscriber, key, fetched, within) => {
+			const serving = subscriber.#resume?.serving();
+			if (serving) return hooks.staleAt(serving, key, fetched, within);
 			const held: Superseded = {};
 			let drift = fetched ? () => subscriber.#driftFetched() : () => subscriber.#drift();
 			let changed = subscriber.#expiryChanged();
@@ -6910,6 +6917,7 @@ export class Subscriber {
 			const state = new TrackState(subscription ?? Subscription.default());
 			const subscriber = new Subscriber(name, state);
 			subscriber.#resume = source({
+				superseded: (key) => subscriber.#superseded?.(key) ?? false,
 				subscription: state.update,
 				since: () => Array.from(state.update.entries(), ([key]) => state.update.since(key)),
 				retuned: () => state.update.retuned,
@@ -7424,7 +7432,7 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			const stale = this.#stale(group.start, drift);
+			const stale = this.#stale(group.start, drift) ?? (this.#superseded?.(group.start) ? "budget" : undefined);
 			if (stale) {
 				const dropped = this.#writeOff(group, drift, stale, dispositions);
 				if (dropped) return dropped;
@@ -8461,7 +8469,7 @@ export class Subscriber {
 		const offers = (group: GroupConsumer) =>
 			!this.#delivered.has(group.start) &&
 			!this.#staleAt(group.start, drift) &&
-			(ordered || !this.#lacksHead(group));
+			(ordered || (!this.#lacksHead(group) && !this.#superseded?.(group.start)));
 		if (!ordered && this.#state.update.policy().order !== "ascending") {
 			let index = lowerBound(groups, cursor.end ?? UNBOUNDED) - 1;
 			while (index >= 0 && groups[index].start >= start) {
