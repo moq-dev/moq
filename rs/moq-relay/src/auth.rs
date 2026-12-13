@@ -381,8 +381,9 @@ enum Watch {
 	/// The connection lease asked its session to reconnect, so nothing is left to end
 	/// it but the drain.
 	Drained,
-	/// Every credential the session holds, once it answers AUTH requests itself.
-	Refresh(refresh::Refresh),
+	/// Every credential the session holds, once it answers AUTH requests itself. Boxed
+	/// so a lease without in-band credentials does not reserve its room.
+	Refresh(Box<refresh::Refresh>),
 }
 
 struct Source {
@@ -446,7 +447,7 @@ impl Lease {
 		role: Option<moq_net::setup::Role>,
 	) -> Result<Self, moq_net::Error> {
 		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
-		self.watch = Watch::Refresh(refresh);
+		self.watch = Watch::Refresh(Box::new(refresh));
 		Ok(self)
 	}
 
