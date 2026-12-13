@@ -107,7 +107,11 @@ async fn spawn_server(
 	let (trigger, shutdown) = moq_relay::shutdown::Observer::new(window);
 	let server = net.server(moq.server_config(), shutdown.admission().clone())?;
 	let certificates = server.certificates();
-	let cluster = attach_lan(cluster.clone(), moq, &server)?;
+	let mut cluster = attach_lan(cluster.clone(), moq, &server)?;
+	// Cluster dials leave from the listening socket, the address peers reach this process at.
+	if let Some(dialer) = server.dialer() {
+		cluster = cluster.with_dialer(dialer);
+	}
 	// The auth server or public grant a `--listen` endpoint admits through. A
 	// LAN-mesh listener with neither admits its peers alone; any other config
 	// `init` refuses stops startup.

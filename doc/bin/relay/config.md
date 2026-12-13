@@ -359,7 +359,9 @@ See [Clustering](/bin/relay/cluster).
 Settings for outbound dials (cluster peers, auth API). Where and with what
 credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
 `cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
-`tokens` key.
+`tokens` key. Cluster dials leave from the QUIC listening socket, so `bind`
+applies only to a relay without a tokio QUIC listener, such as one on the
+io\_uring workers, and is refused otherwise.
 
 ```toml
 [connect]
@@ -594,9 +596,10 @@ steering its own connections by connection ID, so handoff needs
 `[runtime] workers` (tokio or io\_uring) and halves the most workers a relay
 runs to 128. The new relay serves the old one's worker count, logging a warning
 when the config asks for another. A relay still serving beside the one it
-replaced refuses a third until that one exits. A relay dialing static or API
-cluster peers needs `[connect] bind` on port 0: their shared dial socket on a
-fixed port is bound at startup and not handed on. Packets on the QUIC port that
+replaced refuses a third until that one exits. A relay on the io\_uring
+workers dialing static or API cluster peers needs `[connect] bind` on port 0:
+their shared dial socket on a fixed port is bound at startup and not handed on.
+A tokio relay's dials leave from its QUIC port, which is handed on. Packets on the QUIC port that
 are not QUIC, such as WebRTC, go to the newest relay, so a WebRTC session on the old
 relay ends at the handoff.
 

@@ -42,7 +42,7 @@ pub(crate) const CLUSTER_PATH: &str = "/.cluster";
 const CONNECT_API_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long a peer client's reconnect loop retries before the redial loop takes over,
-/// with a fresh socket.
+/// resolving the peer's addresses again.
 const PEER_RETRY: Duration = Duration::from_secs(10);
 
 /// One cluster peer to dial, as listed in [`Config::connect`] or returned
@@ -1755,10 +1755,11 @@ pub(crate) struct Shared {
 	/// What peer dials go from in place of real sockets; see [`Options::sim`].
 	#[cfg(feature = "test-support")]
 	sim: Option<moq_tokio::client::Sim>,
-	/// The client static and API peers share when the template binds a fixed
-	/// `[connect]` port, so that port stays the cluster's egress port. Otherwise
-	/// `None`, and every session builds its own client on an ephemeral port. Built
-	/// by [`Cluster::start`] and joins [`Self::dialers`] once [`Started::run`] begins.
+	/// The listening socket every peer dial leaves from; see [`Cluster::with_dialer`].
+	/// `None` binds the dial template's own.
+	dialer: Option<moq_tokio::quic::Dialer>,
+	/// The client static and API peers share, so they dial from one socket. Built by
+	/// [`Cluster::start`] and joins [`Self::dialers`] once [`Started::run`] begins.
 	dial: Option<Arc<moq_tokio::Client>>,
 	/// Every dial client, shared by all clones, for [`Cluster::close`].
 	dialers: Dialers,
@@ -2109,6 +2110,7 @@ impl Cluster {
 				quic: None,
 				#[cfg(feature = "test-support")]
 				sim,
+				dialer: None,
 				dial: None,
 				dialers: Dialers::new(),
 				shutdown: shutdown.unwrap_or_else(crate::shutdown::Observer::disabled),
@@ -2268,10 +2270,10 @@ impl Cluster {
 	}
 
 	/// Attach the dial template every peer dial is built from, with the
-	/// [`Options::peer`] QUIC limits. Each peer session binds its own ephemeral
-	/// port on the template's bind address, so a redial leaves from a fresh one.
-	/// A fixed bind port is kept instead: static and API peers share one socket
-	/// on it, while LAN dials still take ephemeral ports.
+	/// [`Options::peer`] QUIC limits. Static and API peers share one socket, which
+	/// every redial reuses: the [`dialer`](Self::with_dialer)'s, else one bound on
+	/// the template's bind address. Without a dialer, each LAN dial takes its own
+	/// ephemeral port.
 	///
 	/// A peer is handed only `cluster.token` or its own `token`.
 	///
@@ -2280,6 +2282,15 @@ impl Cluster {
 	pub fn with_connect(mut self, connect: moq_tokio::connect::Config, quic: moq_tokio::quic::Config) -> Self {
 		self.shared_mut().connect = Some(Arc::new(connect));
 		self.shared_mut().quic = Some(Arc::new(quic));
+		self
+	}
+
+	/// Dial every peer from this listening socket, so a peer sees each dial come from
+	/// the address it would dial to reach this node, the one a NAT admits replies to.
+	///
+	/// The dial template's `bind` must then be unset: [`start`](Self::start) refuses it.
+	pub fn with_dialer(mut self, dialer: moq_tokio::quic::Dialer) -> Self {
+		self.shared_mut().dialer = Some(dialer);
 		self
 	}
 
@@ -2652,19 +2663,12 @@ impl Cluster {
 
 		// Built here, so a bad template fails startup rather than every dial, and
 		// last, so a start that fails earlier never binds a fixed `[connect]` port.
-		// Static and API peers share this client only on a fixed bind port, which
-		// names one source port. Otherwise every session builds its own (see
-		// `run_remote_session`), and this one only checks the template.
-		let fixed = self
-			.shared
-			.connect
-			.as_ref()
-			.is_some_and(|connect| connect.resolve().bind.port() != 0);
-		let shared = statics && fixed;
+		// Static and API peers share this client; a LAN-only node builds it only to
+		// check the template.
 		let client = self
-			.peer_client(!shared, None)
+			.peer_client(None)
 			.context("cluster peers configured but the dial template is unusable")?;
-		self.shared_mut().dial = shared.then(|| Arc::new(client));
+		self.shared_mut().dial = statics.then(|| Arc::new(client));
 
 		// After everything fallible, so a failed start leaves no credential behind.
 		if let Some(discovery) = &discovery {
@@ -3048,15 +3052,13 @@ impl Cluster {
 		let redacted = moq_tokio::RedactedUrl::new(first);
 		tracing::info!(url = %redacted, "dialing cluster peer");
 
-		// Each session gets its own client, so its own UDP socket and source port: a
-		// path that drops one 5-tuple strands this peer only until the reconnect loop
-		// gives up, and the next session leaves from a fresh port. A fixed `[connect]`
-		// bind port names a single source port, so static and API peers share the
-		// client bound to it instead.
+		// Static and API peers share one client, so every session and redial leaves from
+		// one socket. A LAN dial pins its peer's fingerprint, so it has a client of its own,
+		// still on the dialer's socket when there is one.
 		let (client, _held) = match (&self.shared.dial, target.lan) {
 			(Some(shared), false) => (moq_tokio::Client::clone(shared), None),
 			_ => {
-				let client = self.peer_client(true, Some(target))?;
+				let client = self.peer_client(Some(target))?;
 				let held = self.shared.dialers.hold(&client)?;
 				(client, Some(held))
 			}
@@ -3210,27 +3212,25 @@ impl Cluster {
 	}
 
 	/// A peer client from the dial template, with the [`Options::peer`] QUIC
-	/// limits, since every dial is a peer.
-	///
-	/// An `ephemeral` client is one session's alone: it binds an ephemeral port on
-	/// the template's bind address, and its reconnect loop always gives up, so a
-	/// redial moves to a fresh socket rather than retrying one the path may be
-	/// dropping.
+	/// limits, since every dial is a peer. It dials from the [`dialer`](Cluster::with_dialer)
+	/// when there is one.
 	///
 	/// Every peer client's reconnect loop gives up eventually: an unset or `none`
 	/// backoff timeout, which would retry forever, takes [`PEER_RETRY`] instead. The
-	/// redial loop already retries forever from a fresh socket.
+	/// redial loop already retries forever, resolving the peer's addresses again.
 	///
-	/// A LAN `target` keeps only request-path versions. A `target` fingerprint is
+	/// A LAN `target` keeps only request-path versions, and without a dialer binds an
+	/// ephemeral port beside the static peers' socket. A `target` fingerprint is
 	/// pinned on a clean TLS config, so the relay's CA roots cannot combine with it.
-	fn peer_client(&self, ephemeral: bool, target: Option<&DialTarget>) -> anyhow::Result<moq_tokio::Client> {
+	fn peer_client(&self, target: Option<&DialTarget>) -> anyhow::Result<moq_tokio::Client> {
 		let mut connect = self
 			.shared
 			.connect
 			.as_deref()
 			.cloned()
 			.context("cluster dial without a dial template (call Cluster::with_connect)")?;
-		if ephemeral {
+		let lan = target.is_some_and(|target| target.lan);
+		if lan && self.shared.dialer.is_none() {
 			let mut bind = connect.resolve().bind;
 			bind.set_port(0);
 			connect.bind = Some(bind);
@@ -3238,7 +3238,7 @@ impl Cluster {
 		if connect.backoff.timeout().is_none() {
 			connect.backoff.timeout = Some(PEER_RETRY.into());
 		}
-		if target.is_some_and(|target| target.lan) {
+		if lan {
 			connect.version = connect
 				.versions()
 				.iter()
@@ -3255,6 +3255,7 @@ impl Cluster {
 		let mut config = moq_tokio::client::Config::default();
 		config.connect = connect;
 		config.quic = quic;
+		config.dialer = self.shared.dialer.clone();
 		#[cfg(feature = "test-support")]
 		{
 			config.sim = self.shared.sim.clone();
@@ -3269,7 +3270,7 @@ impl Cluster {
 		let addrs = moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")?;
 		let origin = self.origin.clone().with_link(origin::Link::Peer);
 		let mut client = self
-			.peer_client(true, Some(target))?
+			.peer_client(Some(target))?
 			.with_publisher(&origin)
 			.with_subscriber(origin);
 		if let Some(cost) = target.cost {

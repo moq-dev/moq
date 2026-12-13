@@ -334,8 +334,8 @@ fn client_on(quic: moq_tokio::quic::Config, version: moq_net::Version) -> moq_to
 	config.init(quic).expect("client init")
 }
 
-/// How a drill's clients, and a relay dialing a peer, connect: trusting the
-/// generated certificate, over QUIC only, from an ephemeral loopback port.
+/// How a drill's clients connect: trusting the generated certificate, over QUIC
+/// only, from an ephemeral loopback port.
 fn dial() -> moq_tokio::connect::Config {
 	let mut config = moq_tokio::connect::Config::default();
 	config.bind = Some("127.0.0.1:0".parse().expect("parse client bind"));
@@ -347,6 +347,13 @@ fn dial() -> moq_tokio::connect::Config {
 	config.backoff.initial = Some((Duration::from_millis(50)).into());
 	config.backoff.max = Some((Duration::from_millis(200)).into());
 	config.backoff.timeout = Some((Duration::from_secs(5)).into());
+	config
+}
+
+/// How a relay dials a peer: as [`dial`], from its own listener.
+fn peer_dial() -> moq_tokio::connect::Config {
+	let mut config = dial();
+	config.bind = None;
 	config
 }
 
@@ -1065,11 +1072,10 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	peer_url.set_path("/");
 	let mut config = relay_config();
 	config.quic = relay_quic();
-	config.connect = dial();
-	// Each cluster session dials from its own socket and gives up after this
-	// budget, then the cluster redials from a fresh port. Keep it long: cutting a
-	// slow impaired handshake short mid-flap adds a redial wait the drill's budget
-	// does not cover. A stall still fails the drill.
+	config.connect = peer_dial();
+	// Each cluster session gives up after this budget, then the cluster redials. Keep
+	// it long: cutting a slow impaired handshake short mid-flap adds a redial wait the
+	// drill's budget does not cover. A stall still fails the drill.
 	config.connect.backoff.timeout = Some((Duration::from_secs(10)).into());
 	config.connect.version = match link {
 		PeerLink::Transport => vec![transport],
@@ -1635,7 +1641,7 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	peer_url.set_path("/");
 	let mut config = relay_config();
 	config.quic = relay_quic();
-	config.connect = dial();
+	config.connect = peer_dial();
 	config.limits.peer.quic.ping_interval = Some(PING.into());
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
 	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");

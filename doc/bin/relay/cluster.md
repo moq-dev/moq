@@ -529,13 +529,13 @@ services.moq-relay = {
 };
 ```
 
-Each dialed session binds its own UDP socket on an ephemeral port of
-`connect.bind`'s address. Once `connect.backoff.timeout` (10s when unset or `none`,
-which would otherwise retry forever) passes without a session, the redial leaves from a
-fresh port, so a network path that drops one UDP flow can't hold a link down
-while other ports to the same peer would work. A fixed `connect.bind` port opts
-out: static and API peers then share one socket on that port, and a redial
-reuses it.
+Every cluster dial, and every redial, leaves from the relay's QUIC listening
+socket: `cluster.listen.bind` when set, else `listen.bind`. A peer then sees each
+link arrive from the address it would dial to reach this relay, which is the
+address a NAT in front of it admits replies to. `connect.bind` does not apply and
+is refused. A relay on the io\_uring workers (`runtime.io_uring`) does not share
+its socket: without a cluster listener, its dials bind `connect.bind`, one socket
+for static and API peers and an ephemeral port per LAN dial.
 
 The `/nodes` [internal endpoint](/bin/relay/http#get-nodes) lists the peers
 this relay dials, including peers still retrying, with their live transports and

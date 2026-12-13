@@ -27,6 +27,11 @@ pub struct Config {
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
 	pub quic: crate::quic::Config,
 
+	/// Dial QUIC from this server's listening socket instead of binding one, so peers see
+	/// the address they reach the server at; see [`crate::quic::Dialer`]. `None` binds
+	/// [`connect.bind`](crate::connect::Config::bind), which must be unset otherwise.
+	pub dialer: Option<crate::quic::Dialer>,
+
 	/// What the client dials from in place of real sockets, for tests on `kio::clock::sim`.
 	/// `None` dials over sockets.
 	#[cfg(feature = "test-support")]
@@ -95,6 +100,7 @@ impl Config {
 		let Config {
 			connect: config,
 			quic,
+			dialer,
 			#[cfg(feature = "test-support")]
 			sim,
 		} = self;
@@ -112,6 +118,16 @@ impl Config {
 		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
 			return Err(Error::ZeroBound("connect.timeout"));
 		}
+		// A dialer replaces the socket these would pick, so neither may be quietly ignored.
+		if dialer.is_some() {
+			if config.bind.is_some() {
+				return Err(Error::DialerConflict("connect.bind"));
+			}
+			#[cfg(feature = "test-support")]
+			if sim.is_some() {
+				return Err(Error::DialerConflict("sim"));
+			}
+		}
 
 		// Only the rustls-backed transports use this. The plaintext qmux
 		// transports must not require a rustls crypto provider.
@@ -119,22 +135,28 @@ impl Config {
 
 		let qmux = crate::qmux_config(&quic.resolve());
 		// A provider that can't run QUIC still dials the stream transports.
-		let quic = match kuic::crypto::runs_quic(tls.crypto_provider()) {
-			// Every dial goes through the network, so a bound socket would only run its
-			// driver on a real runtime beside the simulator.
-			#[cfg(feature = "test-support")]
-			_ if matches!(sim, Some(Sim::Network(_))) => None,
-			#[cfg(not(feature = "test-support"))]
-			true => Some(crate::quic::Client::new(&config, &quic)?),
-			#[cfg(feature = "test-support")]
-			true => Some(match sim.clone() {
-				Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, host)?,
-				_ => crate::quic::Client::new(&config, &quic)?,
-			}),
-			// A simulated host reaches its network only over QUIC.
-			#[cfg(feature = "test-support")]
-			false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
-			false => None,
+		let runs_quic = kuic::crypto::runs_quic(tls.crypto_provider());
+		let quic = match (runs_quic, dialer) {
+			(true, Some(dialer)) => Some(crate::quic::Client::shared(&config, &quic, dialer)?),
+			// A dialer serves only QUIC, so it is never quietly left unused.
+			(false, Some(_)) => return Err(missing_quic_suite()),
+			(runs_quic, None) => match runs_quic {
+				// Every dial goes through the network, so a bound socket would only run its
+				// driver on a real runtime beside the simulator.
+				#[cfg(feature = "test-support")]
+				_ if matches!(sim, Some(Sim::Network(_))) => None,
+				#[cfg(not(feature = "test-support"))]
+				true => Some(crate::quic::Client::new(&config, &quic)?),
+				#[cfg(feature = "test-support")]
+				true => Some(match sim.clone() {
+					Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, host)?,
+					_ => crate::quic::Client::new(&config, &quic)?,
+				}),
+				// A simulated host reaches its network only over QUIC.
+				#[cfg(feature = "test-support")]
+				false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
+				false => None,
+			},
 		};
 
 		let versions = config.versions();

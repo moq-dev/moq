@@ -42,7 +42,6 @@ impl Node {
 		config.stats.enabled = true;
 		config.stats.node = Some(name.into());
 		config.stats.interval = Some(Duration::from_secs(3600).into());
-		config.connect.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.connect.tls.insecure = Some(true);
 		config.connect.websocket.enabled = Some(false);
 		// Only lite-07 carries the route layer, which a relay offers only when asked.
