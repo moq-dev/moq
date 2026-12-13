@@ -40,7 +40,7 @@ VOICE_SYSTEMD_USER_DIR="$tmp/units" \
     SYSTEMCTL="$tmp/bin/systemctl" \
     bash "$here/install-user-service.sh" >"$tmp/install.out"
 
-grep -Fxq '  MOQ_URL=https://cdn.moq.pro/demo?jwt=<token>' "$tmp/install.out"
+grep -Fxq '  MOQ_URL=https://cdn.moq.pro/<project>?jwt=<token>' "$tmp/install.out"
 grep -Fq 'scoped to publish voice and subscribe' "$tmp/install.out"
 grep -Fq 'viewer/voice. For local development, MOQ_URL=http://localhost:4443 needs' "$tmp/install.out"
 test "$(stat -c %a "$tmp/units")" = 700

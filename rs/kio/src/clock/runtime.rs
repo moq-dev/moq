@@ -347,8 +347,9 @@ mod guard {
 		exit(
 			WALL,
 			"the wall time was read from the host clock",
-			"(a `Deadlines` queue needs one installed, and a `Clock` captured outside it reads the \
-			 host's, so capture it inside), or take the wall time from the caller",
+			"(a `Deadlines` queue needs its own, from `Deadlines::with_wall`, or one installed, and a \
+			 `Clock` captured outside it reads the host's, so capture it inside), or take the wall time \
+			 from the caller",
 		)
 	}
 

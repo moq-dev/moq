@@ -125,5 +125,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
+- [Video hardware validation](/quest/parked/video-hardware.md) - hardware paths nothing runs yet
 - [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; its `nixos` row runs on `public-nvidia` once [GPU runners](/quest/m3/video-quality/gpu-runners.md) allowlists the video-quality workflow

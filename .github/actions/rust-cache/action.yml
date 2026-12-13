@@ -25,7 +25,7 @@ runs:
     # public mbx cache; `local` would blank MBX_REMOTE_URL. Other self-hosted
     # OSes (such as Windows, which only sets MBX_CACHE_DIR) stay on `local`.
     - name: Set up mbx (self-hosted)
-      uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+      uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
       id: mbx-self-hosted
       if: runner.environment == 'self-hosted'
       with:

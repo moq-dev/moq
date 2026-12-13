@@ -36,7 +36,7 @@ order, digits before letters), so finished version directories retire with
 - [0.22.x](/quest/0.22.x/README.md) (patch-safe additive): additive features,
   scale, telemetry, peripherals, and hardening with no public API break and no
   wire change, covering active correctness, formal verification, fuzzing,
-  simulation, UX quality, agent guardrails, `cut-gate/`, recurring audits, and
+  simulation, UX quality, agent guardrails, recurring audits, and
   relay/transport performance.
 - [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
   changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
@@ -46,8 +46,8 @@ order, digits before letters), so finished version directories retire with
   defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
   sets `version.json` `phase = "breaking"`, and removes the phase item
   under `## Waiting` and `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
-  ports, the recurring on-demand `release/cut.md`, `cut-gate/`, and signal-only
-  flakes until `0.23` publishes).
+  ports, the recurring on-demand `release/cut.md`, `audit-perf.md`,
+  `vendor-sync/`, and signal-only flakes until `0.23` publishes).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet
   (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
@@ -98,11 +98,16 @@ own PR, plus what let each class of finding in (a gate check, test, simpler
 design, or an `AGENTS.md` rule proposed under `## Waiting`). Work needing its
 own PR becomes follow-up quests (cross-repo work becomes issues), and each
 decision the PR's own changes need goes under PR `## Waiting` with a
-recommendation. The same PR plans the next run: it rewrites the quest in place
-(or moves it with `quest mv` when its milestone changes), keeping Goal and
-Role, carrying forward only baselines, exclusions, and check-first notes in
-Plan, setting `## Required` on the release or cycle cut it follows, and
-setting `## Scheduled` one week out. Until 2026-12-11 `quest audit <name>`
+recommendation. The same PR plans the next run: it deletes the finished quest with `quest rm`
+and creates a fresh next-run quest (or epic, for `vendor-sync/`) in the
+next-cycle holding milestone (currently `0.24/`) with `## Required` on its
+`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md` once created), keeping
+Goal, Role, and any standing procedures or settled decisions in Plan alongside
+updated baselines, exclusions, and check-first notes (dropping only one-off run
+findings and results), and setting `## Scheduled` one week out where
+applicable. Never move a finished recurring audit or `vendor-sync/` with
+`quest mv`: `quest mv` rewrites `cycle-cut.md`'s `## Required` into the holding
+milestone and forms a `quest check` cycle. Until 2026-12-11 `quest audit <name>`
 shipped these prompts; `quest` v0.39.6 removed it
 ([kixel-ai/quest#1825](https://github.com/kixel-ai/quest/pull/1825)).
 

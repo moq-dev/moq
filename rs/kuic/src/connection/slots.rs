@@ -147,11 +147,15 @@ impl<T> Slots<T> {
 			.take_while(move |&(pn, _)| pn < high)
 	}
 
-	/// Mutably iterate present entries in increasing packet-number order.
-	pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> + '_ {
-		self.chunks
-			.iter_mut()
-			.flat_map(|chunk| chunk.slots.iter_mut().filter_map(Option::as_mut))
+	/// Mutably iterate present entries numbered `low` or above, in increasing packet-number order.
+	pub(super) fn values_mut(&mut self, low: u64) -> impl Iterator<Item = &mut T> + '_ {
+		let start = self
+			.chunks
+			.partition_point(|chunk| chunk.offset + (CHUNK as u64) <= low);
+		self.chunks.range_mut(start..).flat_map(move |chunk| {
+			let from = low.saturating_sub(chunk.offset) as usize;
+			chunk.slots.iter_mut().skip(from).filter_map(Option::as_mut)
+		})
 	}
 
 	/// Consume the slots, yielding present entries in increasing packet-number order.
@@ -260,7 +264,7 @@ mod tests {
 		assert_eq!(slots.pop_first(), Some(1));
 		assert_eq!(slots.pop_first(), Some(2));
 		assert_eq!(slots.first(), Some((4, &4)));
-		for value in slots.values_mut() {
+		for value in slots.values_mut(0) {
 			*value += 1000;
 		}
 		assert_eq!(slots.get(4), Some(&1004));
@@ -269,6 +273,22 @@ mod tests {
 			values,
 			expected[2..].iter().map(|&(pn, _)| pn + 1000).collect::<Vec<_>>()
 		);
+	}
+
+	/// Mutable iteration from a packet number yields what `range` does from it, within a chunk,
+	/// across chunks, and past the end
+	#[test]
+	fn values_mut_from_a_packet_number() {
+		let mut slots = Slots::default();
+		for pn in (0..3 * N).filter(|pn| pn % 5 != 0) {
+			slots.insert(pn, pn);
+		}
+		slots.remove(N + 1);
+		for low in [0, 1, 7, N - 1, N, N + 1, N + 3, 2 * N + 63, 3 * N, 10 * N] {
+			let got: Vec<_> = slots.values_mut(low).map(|value| *value).collect();
+			let want: Vec<_> = entries(&slots, low..).into_iter().map(|(_, value)| value).collect();
+			assert_eq!(got, want, "from {low}");
+		}
 	}
 
 	#[test]

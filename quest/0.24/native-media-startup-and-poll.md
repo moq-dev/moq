@@ -19,5 +19,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A transcode ladder probes an unseen source shape without stalling its other rungs](/quest/m5/transcode-parallel-open.md) - parallelizes multi-rung probe startup in `moq-transcode`
+- [A transcode ladder probes an unseen source shape without stalling its other rungs](/quest/parked/transcode-parallel-open.md) - parallelizes multi-rung probe startup in `moq-transcode`
 - [Transcode rungs cold-start without a decoded-frame burst or a blind bounded window](/quest/m4/transcode-cold-rungs.md) - bounds transcode cold-start decode queue

@@ -153,12 +153,26 @@ impl Connection {
 		}
 	}
 
-	/// Carry data on path `id`, which failover will choose by ranking the paths
-	#[cfg(test)]
-	pub(crate) fn set_data_path(&mut self, id: crate::path::Id) {
+	/// Tell the peer how this end wants path `id` used; see [`Conn::set_path_status`]
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn set_path_status(
+		&mut self,
+		id: crate::path::Id,
+		status: crate::path::Status,
+	) -> Result<(), crate::path::Error> {
 		match &mut self.inner {
-			Inner::One(_) => assert_eq!(id, crate::path::Id::ZERO, "a one-path connection has path 0 alone"),
-			Inner::Many(c) => c.set_data_path(id),
+			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
+			Inner::One(_) => Err(crate::path::Error::NotNegotiated),
+			Inner::Many(c) => c.set_path_status(id, status),
+		}
+	}
+
+	/// The RFC 10069 frames without an RFC 9000 form sent and received, or `None` on one path
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn path_frame_stats(&self) -> Option<(super::PathFrameStats, super::PathFrameStats)> {
+		match &self.inner {
+			Inner::One(_) => None,
+			Inner::Many(c) => Some((c.route.frame_tx, c.route.frame_rx)),
 		}
 	}
 
@@ -918,6 +932,19 @@ impl Connection {
 		route!(&self.inner, c => c.data_path_id())
 	}
 
+	/// How the peer last said it wants path `id` used, which it may say before the path opens, and
+	/// how many path IDs this end keeps that for
+	pub(crate) fn remote_status(&self, id: crate::path::Id) -> (Option<crate::path::Status>, usize) {
+		match &self.inner {
+			Inner::One(_) => (None, 0),
+			Inner::Many(c) => {
+				let statuses = &c.route.remote_status;
+				let status = statuses.iter().find(|(at, ..)| *at == id).map(|&(.., status)| status);
+				(status, statuses.len())
+			}
+		}
+	}
+
 	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
 	pub(crate) fn requeue_lost_new_cid(&mut self, id: crate::path::Id) {
 		route!(&mut self.inner, c => c.requeue_lost_new_cid(id))
@@ -981,6 +1008,11 @@ impl Connection {
 	/// When path `id`'s loss detection timer fires, if it is set
 	pub(crate) fn loss_detection_at(&self, id: crate::path::Id) -> Option<Instant> {
 		route!(&self.inner, c => c.loss_detection_at(id))
+	}
+
+	/// How many of path `id`'s probe timeouts fired since the peer last acknowledged a packet on it
+	pub(crate) fn pto_count(&self, id: crate::path::Id) -> Option<u32> {
+		route!(&self.inner, c => c.pto_count(id))
 	}
 
 	/// Queue a keep-alive probe on path `id`, as its keep-alive timer does

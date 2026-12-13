@@ -16130,12 +16130,6 @@ rec {
             features = [ "alloc" ];
           }
           {
-            name = "tokio";
-            packageId = "tokio";
-            optional = true;
-            features = [ "rt" ];
-          }
-          {
             name = "tracing";
             packageId = "tracing";
             usesDefaultFeatures = false;
@@ -16164,7 +16158,6 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
-              "manual"
               "runtime"
               "sim"
             ];
@@ -16212,11 +16205,6 @@ rec {
             packageId = "swole";
           }
           {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "rt" ];
-          }
-          {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
             usesDefaultFeatures = false;
@@ -16236,8 +16224,6 @@ rec {
         features = {
           "_fuzz" = [
             "dep:arbitrary"
-            "dep:tokio"
-            "kio/manual"
             "sim"
             "_quiesce"
           ];

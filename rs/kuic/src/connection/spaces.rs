@@ -259,7 +259,7 @@ impl NumberSpace {
 		// probes for a whole batch, so taking only the oldest would let a STREAM replay too large
 		// for one probe crowd a later lost MAX_DATA out of the next.
 		let mut taken = 0;
-		for packet in self.sent_packets.values_mut() {
+		for packet in self.sent_packets.values_mut(0) {
 			if taken == self.loss_probes {
 				break;
 			}
@@ -299,11 +299,11 @@ impl NumberSpace {
 		}
 	}
 
-	/// Queue everything in flight here to go out again, on whichever path carries data next:
-	/// retransmittable frames move to `pending`, and STREAM data is queued again while it stays
-	/// on its packet, so an ACK of either copy credits it
-	pub(super) fn resend_in_flight(&mut self, pending: &mut Retransmits, streams: &mut StreamsState) {
-		for packet in self.sent_packets.values_mut() {
+	/// Queue what is in flight here numbered `from` or above to go out again, on whichever path
+	/// carries data next: retransmittable frames move to `pending`, and STREAM data is queued again
+	/// while it stays on its packet, so an ACK of either copy credits it
+	pub(super) fn resend_in_flight(&mut self, from: u64, pending: &mut Retransmits, streams: &mut StreamsState) {
+		for packet in self.sent_packets.values_mut(from) {
 			*pending |= mem::take(&mut packet.retransmits);
 			if !packet.bandwidth_probe {
 				for frame in packet.stream_frames.iter() {
@@ -653,6 +653,9 @@ pub(crate) struct PathFrames {
 	pub(super) paths_blocked: bool,
 	/// Each path to send PATH_CIDS_BLOCKED for
 	pub(super) cids_blocked: Vec<PathId>,
+	/// Each path to send this end's PATH_STATUS_AVAILABLE or PATH_STATUS_BACKUP for, with the
+	/// frame's sequence number: due, the path's latest, or carried, the one a packet sent
+	pub(super) status: Vec<(PathId, u64)>,
 }
 
 impl PathFrames {
@@ -675,13 +678,26 @@ impl PathFrames {
 		self.cids_blocked.retain(|&p| p != path);
 	}
 
+	/// Queue `path`'s PATH_STATUS with sequence number `sequence`, in place of any older one
+	pub(super) fn status(&mut self, path: PathId, sequence: u64) {
+		match self.status.iter_mut().find(|(p, _)| *p == path) {
+			Some(queued) => queued.1 = queued.1.max(sequence),
+			None => self.status.push((path, sequence)),
+		}
+	}
+
 	pub(super) fn is_empty(&self) -> bool {
-		self.abandon.is_empty() && !self.max_path_id && !self.paths_blocked && self.cids_blocked.is_empty()
+		self.abandon.is_empty()
+			&& !self.max_path_id
+			&& !self.paths_blocked
+			&& self.cids_blocked.is_empty()
+			&& self.status.is_empty()
 	}
 
 	/// Drop what is queued only for `path`, which is gone, but its PATH_ABANDON
 	pub(super) fn forget_path(&mut self, path: PathId) {
 		self.cids_blocked.retain(|&p| p != path);
+		self.status.retain(|&(p, _)| p != path);
 	}
 }
 

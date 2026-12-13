@@ -73,9 +73,9 @@ impl SentPackets {
 		self.packets.range(range)
 	}
 
-	/// Mutably iterate present entries in increasing packet-number order.
-	pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> + '_ {
-		self.packets.values_mut()
+	/// Mutably iterate present entries numbered `low` or above, in increasing packet-number order.
+	pub(super) fn values_mut(&mut self, low: u64) -> impl Iterator<Item = &mut SentPacket> + '_ {
+		self.packets.values_mut(low)
 	}
 
 	/// Consume the map, yielding present entries in increasing packet-number order.
@@ -260,7 +260,7 @@ mod tests {
 			m.insert(pn, eliciting(pn as u16));
 		}
 		m.remove(1);
-		for v in m.values_mut() {
+		for v in m.values_mut(0) {
 			v.size += 100;
 		}
 		assert_eq!(m.get(0).map(|p| p.size), Some(100));

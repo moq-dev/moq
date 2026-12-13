@@ -26,4 +26,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Batch frames and cut hot-path allocations in js/qmux](/quest/m4/js-qmux-perf.md) - lowers `js/qmux` credit replenishment to 1/8 and raises `DEFAULT_SEND_BUFFER_SIZE`
-- [Safari WebTransport returns when WebKit refills its windows](/quest/m5/safari-webtransport.md) - removes Safari's forced WebSocket path once WebKit bug 319818 ships
+- [Safari WebTransport returns when WebKit refills its windows](/quest/parked/safari-webtransport.md) - removes Safari's forced WebSocket path once WebKit bug 319818 ships

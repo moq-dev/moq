@@ -83,7 +83,10 @@ pub async fn web_connect(
 
 /// A default worker, or `None` after a note when the kernel lacks io_uring and
 /// `CI_STRICT` is unset, so `name`'s test skips loudly.
+///
+/// The worker runs on the host clock over real sockets, so the test opts into host time.
 pub fn worker(name: &str) -> Option<moq_uring::Worker> {
+	kio::clock::host_time();
 	match moq_uring::Worker::new(moq_uring::Config::default()) {
 		Ok(worker) => Some(worker),
 		Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {

@@ -45,6 +45,11 @@ const SETTLE: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(100);
 /// How far virtual time may jump to a timer before a stuck exchange fails loudly.
 const STALL: Duration = Duration::from_secs(10);
+/// The server's second address, which a client's backup path ([`Setup::backup_path`]) goes to, so
+/// a transmit names the path it leaves on by where it goes.
+const SERVER_BACKUP: SocketAddr = SocketAddr::new(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST), 4434);
+/// The first port of the client addresses a backup path leaves from, one per client.
+const BACKUP_PORT: u16 = 20_000;
 
 /// How a peer's application handles each stream the other side opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +97,9 @@ pub(crate) struct Setup {
 	pub(crate) server_paths: Option<NonZeroU8>,
 	/// The client's path limit.
 	pub(crate) client_paths: Option<NonZeroU8>,
+	/// Whether each client opens a second path, a backup that stays idle while path 0 carries the
+	/// data, once its handshake settles: a `*_negotiated4_backup` row's setup.
+	pub(crate) backup_path: bool,
 }
 
 impl Setup {
@@ -104,6 +112,16 @@ impl Setup {
 			server_paths: paths,
 			client_paths: paths,
 			..Self::default()
+		}
+	}
+
+	/// [`Self::negotiated`] at a limit of four paths, with each client holding a second path open as
+	/// an idle backup: a `*_negotiated4_backup` row's setup, judged against the one-path row of its
+	/// workload.
+	pub(crate) fn negotiated_backup() -> Self {
+		Self {
+			backup_path: true,
+			..Self::negotiated(4)
 		}
 	}
 }
@@ -120,6 +138,7 @@ impl Default for Setup {
 			tls: false,
 			server_paths,
 			client_paths,
+			backup_path: false,
 		}
 	}
 }
@@ -536,7 +555,9 @@ pub(crate) struct Pair {
 	/// window the sender encoded for, a few dozen packets.
 	pub(crate) lose_every: Option<u64>,
 	sent: u64,
-	by_addr: HashMap<SocketAddr, usize>,
+	/// Each client address the server sends to: the client's index, and whether it is the one its
+	/// backup path leaves from.
+	by_addr: HashMap<SocketAddr, (usize, bool)>,
 }
 
 impl Pair {
@@ -599,7 +620,7 @@ impl Pair {
 			let mut conn = conn;
 			conn.set_probe_target(setup.client_probe_target);
 			client.conns.insert(ch, conn);
-			pair.by_addr.insert(addr, index);
+			pair.by_addr.insert(addr, (index, false));
 			pair.clients.push(client);
 		}
 
@@ -624,7 +645,32 @@ impl Pair {
 				"a negotiated row's connection is not on the many-path route"
 			);
 		}
+		if setup.backup_path {
+			pair.open_backup_paths();
+		}
 		pair
+	}
+
+	/// Opens a backup path on every client, to the server's second address from one of its own, and
+	/// settles once each is live at both ends.
+	fn open_backup_paths(&mut self) {
+		let now = self.now;
+		for (index, client) in self.clients.iter_mut().enumerate() {
+			let addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), BACKUP_PORT + index as u16);
+			self.by_addr.insert(addr, (index, true));
+			assert!(
+				kuic::fuzz::open_path(client.conn(), now, 1, SERVER_BACKUP, true),
+				"the backup path did not open"
+			);
+		}
+		self.drive_until(|pair| {
+			pair.server
+				.conns
+				.values()
+				.chain(pair.clients.iter().flat_map(|c| c.conns.values()))
+				.all(|c| kuic::fuzz::live_paths(c) == 2)
+		});
+		self.settle();
 	}
 
 	/// The only client's connection.
@@ -648,23 +694,31 @@ impl Pair {
 	/// Runs every peer once and delivers what they sent, returning whether anything moved.
 	pub(crate) fn step(&mut self) -> bool {
 		let mut moved = false;
-		for client in &mut self.clients {
+		for (index, client) in self.clients.iter_mut().enumerate() {
 			client.process(self.now);
 			for (destination, datagram) in client.outbound.drain(..) {
-				assert_eq!(destination, self.server.addr);
+				// A backup path leaves from the client's second address, to the server's
+				let from = match destination {
+					SERVER_BACKUP => SocketAddr::new(Ipv6Addr::LOCALHOST.into(), BACKUP_PORT + index as u16),
+					_ => {
+						assert_eq!(destination, self.server.addr);
+						client.addr
+					}
+				};
 				moved = true;
 				self.sent += 1;
 				if self.lose_every.is_some_and(|n| self.sent.is_multiple_of(n)) {
 					continue;
 				}
-				self.server.inbound.push_back((client.addr, datagram));
+				self.server.inbound.push_back((from, datagram));
 			}
 		}
 
 		self.server.process(self.now);
 		for (destination, datagram) in self.server.outbound.drain(..) {
-			let client = &mut self.clients[self.by_addr[&destination]];
-			client.inbound.push_back((self.server.addr, datagram));
+			let (index, backup) = self.by_addr[&destination];
+			let from = if backup { SERVER_BACKUP } else { self.server.addr };
+			self.clients[index].inbound.push_back((from, datagram));
 			moved = true;
 		}
 		moved
