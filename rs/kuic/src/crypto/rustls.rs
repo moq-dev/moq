@@ -148,7 +148,10 @@ impl crypto::Session for TlsSession {
 				Connection::Client(_) => false,
 				Connection::Server(session) => session.server_name().is_some(),
 			};
-			if inner.alpn_protocol().is_some() || have_server_name || !inner.is_handshaking() {
+			// After a HelloRetryRequest the server knows the name, but picks the protocol only from
+			// the client's second ClientHello.
+			let retried = inner.handshake_kind() == Some(rustls::HandshakeKind::FullWithHelloRetryRequest);
+			if inner.alpn_protocol().is_some() || (have_server_name && !retried) || !inner.is_handshaking() {
 				*got_handshake_data = true;
 				return Ok(true);
 			}

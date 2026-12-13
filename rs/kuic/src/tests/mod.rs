@@ -1495,6 +1495,71 @@ fn alpn_success() {
 	assert_eq!(server.server_name.as_deref(), Some("localhost"));
 }
 
+/// A server that asks for a second ClientHello (HelloRetryRequest) knows the name from the first,
+/// but its handshake data waits for the protocol, which only the second one settles.
+#[test]
+fn alpn_after_hello_retry() {
+	let _guard = subscribe();
+	const ALPN: &[u8] = b"foo";
+
+	// The client's key share is X25519, which the server lacks, so it asks for P-256 instead.
+	let mut acceptor = default_provider();
+	acceptor.kx_groups = vec![rind_rustls::kx_group::SECP256R1];
+	let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(acceptor))
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(
+			vec![CERTIFIED_KEY.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+	server_tls.alpn_protocols = vec![ALPN.into()];
+
+	let mut dialer = default_provider();
+	dialer.kx_groups = vec![rind_rustls::kx_group::X25519, rind_rustls::kx_group::SECP256R1];
+	let dialer = Arc::new(dialer);
+	let mut roots = RootCertStore::empty();
+	roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+	let mut client_tls = rustls::ClientConfig::builder_with_provider(dialer.clone())
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_root_certificates(roots)
+		.with_no_client_auth();
+	client_tls.alpn_protocols = vec![ALPN.into()];
+
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server::Config::new(Arc::new(server_tls))),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let client = Endpoint::new(
+		endpoint::Config {
+			provider: Some(dialer),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(client, server);
+	let client_ch = pair.begin_connect(client::Config::new(Arc::new(client_tls)));
+
+	let mut ready = false;
+	while pair.step() {
+		for conn in pair.server.connections.values_mut() {
+			if !ready && has_handshake_data(conn) {
+				assert_eq!(conn.handshake_data().unwrap().alpn.as_deref(), Some(ALPN));
+				ready = true;
+			}
+		}
+	}
+	assert!(ready);
+	assert_established(pair.client_conn_mut(client_ch));
+}
+
 #[test]
 fn alpn_negotiation_refuses_without_a_shared_protocol() {
 	let _guard = subscribe();
