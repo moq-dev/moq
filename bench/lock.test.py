@@ -7,19 +7,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import lock
-
 LOCK = Path(__file__).with_name("lock.py")
 
 
 class Lock(unittest.TestCase):
-    def wait_behind(self, pid):
+    def wait_behind(self, pid, malformed=None):
         """Lock a file for pid, hand the lock to a process that outlives this call, and start a waiter on it."""
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "lock"
         fd = os.open(path, os.O_RDWR | os.O_CREAT)
-        lock.acquire(fd, pid, ["holder", "two words"])
+        subprocess.run(
+            [sys.executable, LOCK, path, str(fd), str(pid), "holder", "two words"], pass_fds=[fd], check=True
+        )
+        if malformed is not None:
+            path.write_bytes(malformed)
         keeper = subprocess.Popen(["cat"], stdin=subprocess.PIPE, pass_fds=[fd])
         os.close(fd)
         waiter = subprocess.Popen(
@@ -49,10 +51,8 @@ class Lock(unittest.TestCase):
         self.assertIn(f"PID {exited.pid} (exited; a process it started still holds the lock)", line)
 
     def test_unreadable_record(self):
-        self.assertEqual(lock.describe(b""), "an unrecorded holder")
-        self.assertEqual(lock.describe(b'{"pid": 1}'), "an unrecorded holder")
-        record = {"pid": os.getpid(), "started": "now", "cwd": "/", "command": None}
-        self.assertEqual(lock.describe(json.dumps(record).encode()), "an unrecorded holder")
+        for record in (b"", b'{"pid": 1}', b'{"pid": 1, "started": "now", "cwd": "/", "command": null}'):
+            self.assertIn("an unrecorded holder", self.wait_behind(os.getpid(), record))
 
     def test_refuses_a_link_in_place_of_the_lock(self):
         directory = tempfile.TemporaryDirectory()

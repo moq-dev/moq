@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Resolve Cargo's actual executable, including target-dir and cross-worktree overrides.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+binary=$(cd "$root" && cargo build --quiet --locked -p xtask --message-format=json-render-diagnostics 2>"$log" |
+	jq -r 'select(.executable != null) | .executable') || {
+	cat "$log" >&2
+	exit 1
+}
+[[ -x "$binary" ]] || {
+	echo "cargo did not produce xtask" >&2
+	exit 1
+}
+rm -f "$log"
+trap - EXIT
+if [[ $# == 0 ]]; then
+	printf '%s\n' "$binary"
+else
+	exec "$binary" "$@"
+fi

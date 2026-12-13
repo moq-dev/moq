@@ -1,0 +1,10 @@
+python3 sh/version.py
+actionlint
+zizmor --offline --quiet .github
+sh/gh/alert.sh check-coverage
+bun test ./sh/gh/alert.test.ts
+bun sh/gh/check-runs.ts
+python3 sh/gh/test-inventory.py
+python3 bench/relay.test.py
+python3 sh/gh/nightly.test.py NightlyTest.test_every_nightly_benchmark_test_exists
+python3 sh/rs/select.test.py SelectTest.test_dispatch_scope_covers_rust_reads
