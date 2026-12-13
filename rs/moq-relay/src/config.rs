@@ -134,7 +134,21 @@ pub struct Config {
 	/// Provenance from the last load, skipped in TOML.
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Option<usage_rs::config::Resolved>,
+	origins: Option<Origins>,
+}
+
+/// The merge's resolved values and provenance.
+///
+/// `Resolved` holds every setting's value verbatim, secrets included, and its derived
+/// `Debug` prints them all, so [`Config`]'s `Debug` (and `Config::load`'s trace) would
+/// bypass the redaction on `cluster::Peer` and `auth::Config`. Only provenance is read.
+#[derive(Clone)]
+struct Origins(usage_rs::config::Resolved);
+
+impl std::fmt::Debug for Origins {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Origins(..)")
+	}
 }
 
 /// Top-level relay configuration, loadable from CLI arguments, environment
@@ -341,7 +355,7 @@ impl Config {
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
 		programmatic.restore(self);
-		self.origins = Some(resolved);
+		self.origins = Some(Origins(resolved));
 		Ok(())
 	}
 
@@ -350,7 +364,7 @@ impl Config {
 	pub fn source(&self, key: &str) -> Option<&str> {
 		self.origins
 			.as_ref()
-			.and_then(|resolved| resolved.origin_key(key))
+			.and_then(|origins| origins.0.origin_key(key))
 			.map(usage_rs::config::Origin::describe)
 	}
 }
@@ -1519,6 +1533,28 @@ max_streams = 64
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(9));
 		assert_eq!(config.source("cluster.max_hops"), Some("--cluster-max-hops"));
+	}
+
+	/// `Config::load` traces the whole config, and embedders may format it: neither the
+	/// resolved-value provenance nor any URL field may print a credential.
+	#[test]
+	fn debug_redacts_secrets() {
+		if !test_env::Env::without(&["MOQ_CLUSTER_CONNECT", "MOQ_CLUSTER_API_URL", "MOQ_AUTH_URL"]).isolate() {
+			return;
+		}
+		let config = Config::parse([
+			"moq-relay",
+			"--cluster-connect=https://peer.example/?jwt=SECRET1",
+			"--cluster-api-url=https://user:SECRET2@api.example/peers?jwt=SECRET3",
+			"--auth-url=https://auth:SECRET4@auth.example/",
+		])
+		.unwrap();
+		let debug = format!("{config:?}");
+		assert!(!debug.contains("SECRET"), "Debug must not leak a credential: {debug}");
+		for host in ["peer.example", "api.example", "auth.example"] {
+			assert!(debug.contains(host), "Debug keeps the address {host}: {debug}");
+		}
+		assert_eq!(config.source("auth.url"), Some("--auth-url"));
 	}
 
 	/// Merging a file keeps the TLS settings an embedder set programmatically, which
