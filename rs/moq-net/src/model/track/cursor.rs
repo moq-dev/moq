@@ -3121,6 +3121,14 @@ impl Cursor {
 		(misses.lowest_wanted(), misses.has_filled(), misses.is_waiting())
 	}
 
+	/// A settled track end still stands for readers that needed no failed backfill.
+	fn end_read(&self) -> Result<Walked> {
+		match self.misses.as_ref().and_then(|misses| misses.failure.as_ref()) {
+			Some(err) => Err(err.clone()),
+			None => Ok(Walked::Ended),
+		}
+	}
+
 	/// Whether a fill still owes this cursor a group, so the end of the feed is not its end.
 	pub(super) fn awaits_fill(&self) -> bool {
 		self.misses.as_ref().is_some_and(|misses| misses.is_waiting())
@@ -3280,7 +3288,7 @@ impl Cursor {
 						}
 						// Nothing reads the kept-out keys now: a read polled again asks anew.
 						self.kept_out = None;
-						return Poll::Ready(Ok(Walked::Ended));
+						return Poll::Ready(self.end_read());
 					}
 					if self.owe_arrivals() {
 						drift = ready!(self.poll_drift(&self.servable, waiter))?;
@@ -3709,7 +3717,7 @@ impl Cursor {
 				// may count a conviction. This `None` can be an artifact of a floor
 				// that will lower again. A conviction never committed is dropped
 				// uncounted with the cursor.
-				return Poll::Ready(Ok(Walked::Ended));
+				return Poll::Ready(self.end_read());
 			};
 			// In order means a group a fill still owes below this one comes first. Its
 			// answer, or giving it up, wakes us.
