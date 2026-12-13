@@ -27491,6 +27491,46 @@ async fn a_fetch_asks_a_group_its_feed_dropped() {
 	}
 }
 
+/// An unbounded read of a sparse track asks a fill for a group its feed dropped above the
+/// newest held, though nothing arrives after it: another route can still deliver it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_live_read_asks_a_group_its_quiet_feed_dropped() {
+	for scoped in [false, true] {
+		let (producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
+		let mut reader = producer.subscribe(replay());
+		write_group(&producer, 0);
+		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
+		assert_eq!(read_now(&mut reader, false), None, "scoped {scoped}: live");
+		assert!(dynamic.requested_fill().now_or_never().is_none());
+		if scoped {
+			producer.drop_received(1..2, Vec::new());
+		} else {
+			producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+		}
+		assert_eq!(read_now(&mut reader, false), None, "scoped {scoped}: the fill is out");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.unwrap_or_else(|| panic!("scoped {scoped}: the dropped group is asked"))
+			.unwrap()
+			.expect("a live track");
+		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2), "scoped {scoped}");
+		let mut group = fill.accept(1, Info::timed()).unwrap().expect("a fresh group");
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"1")))
+			.unwrap();
+		group.finish().unwrap();
+		assert_eq!(
+			read_now(&mut reader, false),
+			Some(Some(1)),
+			"scoped {scoped}: recovered"
+		);
+	}
+}
+
 /// A fetch waiting on a group above the newest held, below the largest the upstream
 /// reported, asks for it once the feed stops covering it, though the feed's start stays,
 /// even when that start was pending as the feed changed.
