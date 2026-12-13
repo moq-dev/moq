@@ -738,8 +738,8 @@ export type Found = { kind: "group"; group: bigint } | { kind: "dropped"; floor:
  *
  * A start resolves when its range is placed, and again only when it is replaced. A live join
  * waits, reading everything, until {@link settle} names a first group. A time start the groups
- * held can't place yet waits too, reading only the groups from its time meanwhile, since whichever
- * group contains it starts at or before it.
+ * held can't place yet asks a history handler from zero and reads nothing until resolved.
+ * Without a handler it reads from its time while waiting for a group.
  */
 export class Window {
 	// What these were resolved from, by key, in key order.

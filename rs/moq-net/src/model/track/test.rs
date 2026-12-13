@@ -18361,6 +18361,41 @@ fn a_live_group_places_an_empty_tracks_time_start_first() {
 	}
 }
 
+#[test]
+#[cfg(feature = "async")]
+fn a_time_start_on_an_empty_finished_track_needs_no_answer() {
+	let producer = track_producer("test", Info::timed());
+	let _dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(5))]));
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_recv_group(&waiter).is_pending());
+	let _finished = producer.finish().unwrap();
+	assert!(matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
+	assert_eq!(subscriber.resolved_range(0).unwrap().start, 5);
+}
+
+/// A live group may land after the lookup checked the cache but before the read parks.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_group_wakes_a_time_start_before_the_read_parks() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]));
+	let Inner::Plain(cursor) = &mut subscriber.inner else {
+		unreachable!()
+	};
+	let (woken, waiter) = Flag::waiter();
+	cursor.look_up(&waiter);
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("the time start asks for its group");
+	};
+	woken.take();
+	write_group(&producer, 4);
+	assert!(woken.take());
+	assert_eq!(drain_groups(&mut subscriber), [4]);
+	assert_eq!(fill.wanted(), None);
+}
+
 /// A handler answering an empty track's time start with a group below the time, still open,
 /// places the start only once that group's frames or End say where it ends: one ending whole
 /// before the time starts the reader at its End, never at the group.

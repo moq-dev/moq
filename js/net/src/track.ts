@@ -5615,7 +5615,9 @@ export class Subscriber {
 				start = probed(stage.probe, time);
 				if (start === undefined) continue;
 			} else {
-				const answer = stage.lookup?.answer();
+				// An end at zero proves no group can answer, even with the publisher held.
+				const answer =
+					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
 				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
 					// A fill's group needs its own probe, even when already in the cache.
 					if (!producer || lookup.floor !== 0n) continue;

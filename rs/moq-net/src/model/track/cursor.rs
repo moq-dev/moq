@@ -2931,13 +2931,24 @@ impl Cursor {
 						if lookup.floor != 0 {
 							continue;
 						}
-						let state = self.state.read();
-						let Some((&key, slot)) = state.cache_state().lookup.range(..=time).next_back() else {
-							continue;
-						};
-						let start = slot.reached(key, time);
-						if !slot.filled && self.filter.window.found_live(time, start, &*state) {
-							drop(state);
+						// Register here: an arrival before the read parks must wake this lookup.
+						let placed = self.state.poll(waiter, |state| {
+							// An end at zero proves no group can answer, even with the publisher held.
+							if state.final_key() == Some(0) {
+								self.filter.window.found(time, Found::Dropped { floor: 0 }, &**state);
+								return Poll::Ready(());
+							}
+							let Some((&key, slot)) = state.cache_state().lookup.range(..=time).next_back() else {
+								return Poll::Pending;
+							};
+							let start = slot.reached(key, time);
+							if !slot.filled && self.filter.window.found_live(time, start, &**state) {
+								Poll::Ready(())
+							} else {
+								Poll::Pending
+							}
+						});
+						if matches!(placed, Poll::Ready(Ok(()))) {
 							lookup.stage = Look::Done;
 							*moved = true;
 						}

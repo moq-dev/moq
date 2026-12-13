@@ -1971,6 +1971,23 @@ test("fill: an open group answering an empty track's time start waits for its en
 	broadcast.close();
 });
 
+test("fill: a time start on an empty finished track needs no answer", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const reader = track.subscribe(fromTime(1700n));
+	const next = reader.recvGroup();
+	const fill = defined(await requests.requestedFill());
+	track.finish();
+	expect(hooks.servingResolved(reader)[0]?.start).toBe(1700n);
+	expect(fill.wanted()).toBeUndefined();
+	expect(await next).toBeUndefined();
+	fill.close();
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 test("fill: a time start keeps its answer when the producer closes before the next poll", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));

@@ -1591,8 +1591,8 @@ enum Placed {
 	/// At this group, and whether it names that group rather than reaching back to the
 	/// oldest one.
 	At(u64, bool),
-	/// A time start the groups held can't place yet, so it reads only the groups from that
-	/// time.
+	/// A time start the groups held can't place yet. With a history handler it looks up
+	/// from zero and reads nothing meanwhile. Otherwise it reads from its time.
 	Waiting,
 	/// Waiting on a latest group, reading everything meanwhile.
 	Pending,
@@ -1613,9 +1613,8 @@ fn start(anchor: Option<u64>, latest: Option<u64>, budget: Duration, holdings: &
 			Containing::Unknown if latest.is_none() && !holdings.resolves() => Placed::Pending,
 			// Nothing can arrive any more, so nothing held reaches past it.
 			Containing::Unknown if holdings.complete() => Placed::At(0, false),
-			// The groups held can't place it, so wait for one that can rather than guess from the
-			// latest: a copy can see the live edge before the groups its publisher resolved the
-			// time to.
+			// Leave it to a lookup or a group. A copy can see the live edge before the
+			// groups its publisher resolved the time to.
 			Containing::Unknown => Placed::Waiting,
 		},
 	}
