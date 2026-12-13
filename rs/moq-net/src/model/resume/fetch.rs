@@ -56,12 +56,19 @@ impl Fetching {
 		route.generation != generation || route.staged.as_ref().map(|(id, _)| *id) != staged
 	}
 
-	/// Poll for the serving copy or the staged one to change, or for no front to be left to
-	/// change it.
-	pub(super) fn poll_moved(&self, generation: u64, staged: Option<u64>, waiter: &kio::Waiter) -> Poll<()> {
+	/// Poll for the serving copy or the staged one to change, for news past `news` when given,
+	/// or for no front to be left to change it.
+	pub(super) fn poll_moved(
+		&self,
+		generation: u64,
+		staged: Option<u64>,
+		news: Option<u64>,
+		waiter: &kio::Waiter,
+	) -> Poll<()> {
 		match self.route.state.poll(waiter, |route| {
 			let moved = route.generation != generation || route.staged.as_ref().map(|(id, _)| *id) != staged;
-			match moved || !route.phase.moves() {
+			let renewed = news.is_some_and(|news| route.news != news);
+			match moved || renewed || !route.phase.moves() {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
@@ -111,7 +118,7 @@ impl kio::Task for Fetching {
 				(None, Some((id, copy))) if self.route.moves() => (Target::Staged(id), copy),
 				(None, _) => {
 					if self.route.moves() {
-						ready!(self.poll_moved(generation, staged_id, waiter));
+						ready!(self.poll_moved(generation, staged_id, None, waiter));
 						continue;
 					}
 					// The route moved since the snapshot, as the front left it.
@@ -131,7 +138,7 @@ impl kio::Task for Fetching {
 			};
 			// Re-read whenever the route moved past the snapshot, even if no front is left to
 			// move it again: the copy served last may answer what the snapshot's cannot.
-			if self.poll_moved(generation, staged_id, waiter).is_ready() && self.moved(generation, staged_id) {
+			if self.poll_moved(generation, staged_id, None, waiter).is_ready() && self.moved(generation, staged_id) {
 				continue;
 			}
 			// The same copy is asked again only when it withdrew the fetch and the table moved
@@ -205,30 +212,17 @@ impl kio::Task for Fetching {
 				}
 				// The route failed: ask the next one, unless none will come and none came since
 				// the snapshot, which a front may have spliced just before concluding. Kept as
-				// the answer, since the same copy is never asked twice.
+				// the answer, since the same copy is asked again only on news after withdrawing.
 				Err(err)
 					if (err.retryable() || copy_failed(&serving))
 						&& (self.route.moves() || self.moved(generation, staged_id)) =>
 				{
-					let unroutable = err.unroutable();
+					let mut renewed = None;
 					if let Some(asked) = &mut self.pending {
+						renewed = err.unroutable().then_some(asked.news);
 						asked.answer = Some(Err(err));
 					}
-					// A withdrawal is asked again on news since the ask.
-					let asked = self.pending.as_ref().map_or(news, |asked| asked.news);
-					if unroutable
-						&& self
-							.route
-							.state
-							.poll(waiter, |route| match route.news != asked {
-								true => Poll::Ready(()),
-								false => Poll::Pending,
-							})
-							.is_ready()
-					{
-						continue;
-					}
-					ready!(self.poll_moved(generation, staged_id, waiter));
+					ready!(self.poll_moved(generation, staged_id, renewed, waiter));
 					continue;
 				}
 				Err(err) => Poll::Ready(Err(err)),

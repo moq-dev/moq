@@ -11120,6 +11120,31 @@ async fn a_fetched_group_lost_after_the_table_moved_asks_its_route_again() {
 			.unwrap_or_else(|_| panic!("after={after}: the fetch asked its route again"))
 			.expect("request");
 		assert_eq!((request.key(), request.frame_start()), (0, 1));
+		// The table moves again while that ask is in flight, which then withdraws too: the
+		// move came after the ask, so it asks once more.
+		let _worst = producer
+			.forward(
+				"room",
+				RouteInfo::new()
+					.with_identity(identity(), 0)
+					.with_hops(hops(&[10]))
+					.with_cost(6),
+			)
+			.unwrap();
+		for _ in 0..10 {
+			kio::clock::sim::yield_now().await;
+		}
+		assert!((&mut read).now_or_never().is_none());
+		request.reject(Error::Stream(crate::StreamError::Unroutable));
+		for _ in 0..10 {
+			kio::clock::sim::yield_now().await;
+		}
+		assert!((&mut read).now_or_never().is_none());
+		let request = fills
+			.requested_fill_group()
+			.now_or_never()
+			.unwrap_or_else(|| panic!("after={after}: asked again on news during the ask"))
+			.expect("request");
 		let mut rest = request.accept(None).unwrap().expect("a fresh group");
 		rest.write_frame(Frame::new(rest.key_time(), b"b".as_ref())).unwrap();
 		rest.finish().unwrap();

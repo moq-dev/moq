@@ -347,11 +347,6 @@ impl Recover {
 					Cause::Cut | Cause::Failed(_) => {}
 				}
 			}
-			// A fetched group's route withdrew it, and the table moved since it asked while that
-			// route still wins: ask it again, as the front asks a track stranded on it.
-			if withdrawn.is_some() && self.news.is_some_and(|asked| asked != news) {
-				self.fetch = Some((generation, self.ask(&serving, index)));
-			}
 			let mut res = self.poll_serving(generation, &serving, index, settled, withdrawn.is_none(), waiter);
 			// A delayed Position-cut FIN arriving while the front stages a replacement route
 			// still polls the serving route so an already-available suffix does not stall,
@@ -507,54 +502,71 @@ impl Recover {
 		ask: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Replacement>> {
-		// The subscription may still deliver it first.
-		if self.fetch.as_ref().is_none_or(|(asked, _)| *asked != generation) {
-			if !ask {
-				return Poll::Pending;
-			}
-			self.fetch = Some((generation, self.ask(serving, index)));
-		}
-		let Some((_, fetch)) = &mut self.fetch else {
-			unreachable!("asked above")
-		};
-		let err = match fetch {
-			// That route failed: the next one is asked.
-			Fetch::Refused(err) if err.retryable() || copy_failed(serving) => return Poll::Pending,
-			Fetch::Refused(err) => err.clone(),
-			Fetch::Pending(pending) => match ready!(kio::Task::poll(&mut **pending, waiter)) {
-				Ok(group) => {
-					lend_head(&self.handoff, self.key, serving, &group);
-					let group = group.with_range(index..);
-					if group.index() == index {
-						return Poll::Ready(Ok(Replacement {
-							group,
-							generation,
-							copy: serving.clone(),
-							fetched: true,
-						}));
-					}
-					*fetch = Fetch::Refused(Error::Stream(StreamError::NotFound));
-					Error::Stream(StreamError::NotFound)
-				}
-				// That route is failing too: wait for the next one.
-				Err(err) if err.retryable() || copy_failed(serving) => {
-					*fetch = Fetch::Refused(err);
+		loop {
+			// A fetched group asks a route that withdrew it again once the table moved since its
+			// last ask while that route still wins, as the front asks a track stranded on it.
+			let renewed = self
+				.news
+				.is_some_and(|asked| asked != self.route.consumer().read().news);
+			let stale = match &self.fetch {
+				Some((asked, Fetch::Refused(err))) if *asked == generation => renewed && err.unroutable(),
+				Some((asked, _)) => *asked != generation,
+				None => true,
+			};
+			if stale {
+				// The subscription may still deliver it first.
+				if !ask && !renewed {
 					return Poll::Pending;
 				}
-				Err(err) => {
-					*fetch = Fetch::Refused(err.clone());
-					err
-				}
-			},
-		};
-		// A refusal is a verdict only for a copy that delivers no more, and once the serving
-		// subscription will not deliver the group either.
-		let same = generation == self.generation;
-		if settled && (same || serving.poll_group(self.key, waiter).is_ready()) {
-			return Poll::Ready(Err(err));
+				self.fetch = Some((generation, self.ask(serving, index)));
+			}
+			let Some((_, fetch)) = &mut self.fetch else {
+				unreachable!("asked above")
+			};
+			let err = match fetch {
+				// That route failed: the next one is asked.
+				Fetch::Refused(err) if err.retryable() || copy_failed(serving) => return Poll::Pending,
+				Fetch::Refused(err) => err.clone(),
+				Fetch::Pending(pending) => match ready!(kio::Task::poll(&mut **pending, waiter)) {
+					Ok(group) => {
+						lend_head(&self.handoff, self.key, serving, &group);
+						let group = group.with_range(index..);
+						if group.index() == index {
+							return Poll::Ready(Ok(Replacement {
+								group,
+								generation,
+								copy: serving.clone(),
+								fetched: true,
+							}));
+						}
+						*fetch = Fetch::Refused(Error::Stream(StreamError::NotFound));
+						Error::Stream(StreamError::NotFound)
+					}
+					// That route is failing too: wait for the next one, or ask it again on news
+					// that came while it was asked.
+					Err(err) if err.retryable() || copy_failed(serving) => {
+						let news = self.route.consumer().read().news;
+						let again = err.unroutable() && self.news.is_some_and(|asked| asked != news);
+						*fetch = Fetch::Refused(err);
+						if again {
+							continue;
+						}
+						return Poll::Pending;
+					}
+					Err(err) => {
+						*fetch = Fetch::Refused(err.clone());
+						err
+					}
+				},
+			};
+			// A refusal is a verdict only for a copy that delivers no more, and once the serving
+			// subscription will not deliver the group either.
+			let same = generation == self.generation;
+			if settled && (same || serving.poll_group(self.key, waiter).is_ready()) {
+				return Poll::Ready(Err(err));
+			}
+			return Poll::Pending;
 		}
-
-		Poll::Pending
 	}
 
 	/// The budget for a late group: the reader's current one, or none for a fetch, so that
