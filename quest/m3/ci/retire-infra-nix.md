@@ -17,7 +17,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan`):
 
 Implementation notes:
 
-- Carry forward the ranged `If-Match` NAR resume fix (`moq-dev/moq#9604`, `#9625`) when `kixel.quest` takes over `nix.moq.dev`, and verify every existing release tag closure substitutes from `nix.moq.dev` and `nix.kixel.quest` in a clean container before deleting `infra/nix/`.
+- Carry forward the ranged NAR resume, which checks the resumed answer's ETag and `Content-Range` rather than signing `If-Match` (`moq-dev/moq#9604`, `#9625`, `#11471`), and the 503 for an inconclusive read, when `kixel.quest` takes over `nix.moq.dev`, and verify every existing release tag closure substitutes from `nix.moq.dev` and `nix.kixel.quest` in a clean container before deleting `infra/nix/`.
 - Keep `nix.moq.dev` aliased to the shared cache Worker so existing pinned release flakes and user docs continue working with zero breakage.
 - If `quest cache push` writes through Nix's HTTP or S3 store, carry over `infra/nix/justfile`'s `--option connect-timeout 0`: Nix 2.36 never retries a timed-out request, and its default 15 s cap failed about 1 in 10 Cache runs against B2 (Nightly triage of 2026-12-01).
 

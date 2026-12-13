@@ -475,9 +475,11 @@ media-features *args:
 # The ignored tests are benchmarks and hardware tests, which run on real time by design.
 
 # Run library, binary, and integration tests, enforcing clippy from the same compile.
+# Arguments naming targets (`--lib`, `--test <name>`, `--bin <name>`) replace
+# `--tests`, which Cargo would otherwise build alongside them.
 [positional-arguments]
 test *args:
-    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
+    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked {{ if args =~ '(^| )--(lib|tests?|bins?|examples?|benches|bench|all-targets)( |=|$)' { '' } else { '--tests' } }} "$@"
 
 # kuic's tests again with both ends negotiating multipath at a limit of four paths, so each
 # single-path test also runs the many-path route; a test that cannot keeps one path and says why.

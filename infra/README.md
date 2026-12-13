@@ -43,12 +43,11 @@ the DNS record on first deploy.
 
 moq.sh also deploys from CI (`.github/workflows/moq-sh.yml`): on a push to
 `release` that touches `infra/moq-sh/`, and after every `moq-cli` release.
-Its `CLOUDFLARE_API_TOKEN` secret has the account-wide Workers Editor role,
-which can update an existing worker but not create one or change its route.
-So the first deploy, and any change to the custom domain, runs by hand under a
-maintainer's `wrangler login`. Whether Editor alone passes wrangler's
-custom-domain check on every deploy is unproven until the first `release`
-run; [the deploy quest](../quest/0.22.0/release/moq-sh-deploy.md) tracks it.
+Its `CLOUDFLARE_API_TOKEN` secret holds account Workers Scripts Write and
+Account Settings Read, plus Workers Routes Write on the `moq.sh` zone, which
+`wrangler deploy` needs to check the custom domain on every deploy. That can
+update the existing worker but not create one, so a new worker's first deploy
+runs by hand under a maintainer's `wrangler login`.
 
 ## Write credentials
 

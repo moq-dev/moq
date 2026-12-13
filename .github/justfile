@@ -166,11 +166,6 @@ test changed="--all":
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
 
-# Have Maven Central's Portal validate a Maven repository with a rust2 checkout's ffi/release/central.sh, then drop it unpublished.
-[positional-arguments]
-central-check rust2 repo:
-    "$1/ffi/release/central.sh" validate "$2"
-
 # Release workflow helpers, e.g. `just gh release parse-version moq-cli`.
 [positional-arguments]
 release *args:
