@@ -5405,7 +5405,7 @@ struct Request {
 struct Establish {
 	/// Its place in line for the peer's stream credit while its stream opens.
 	open: crate::transport::open::Open,
-	/// Lite-07 with live demand: whether that credit stopped returning.
+	/// Lite-07 with live demand, not one-shot: whether that credit stopped returning.
 	stall: crate::transport::open::Stall,
 	validity: crate::model::broadcast::RequestValidity,
 	serve: TrackServe,
@@ -5449,10 +5449,12 @@ impl Establish {
 			let version = self.serve.subscriber.version;
 			let opened = Stream::poll_open(&self.session, &mut self.open, version, waiter);
 			// A lite-07 live subscription's TRACK stays open until this answers, so credit held
-			// by subscriptions that never end could leave both waiting for good.
+			// by subscriptions that never end could leave both waiting for good. A one-shot
+			// recovery holds no TRACK, so it waits like a fill.
 			if opened.is_pending()
 				&& version.keeps_subscribe_open()
 				&& self.demand.is_some()
+				&& !self.fin
 				&& self.stall.poll(&self.open, &self.serve.subscriber.runtime, waiter).is_ready()
 			{
 				return Poll::Ready(Err(Error::StreamCredit));
