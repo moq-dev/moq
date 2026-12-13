@@ -40,7 +40,7 @@ export interface Inputs {
 export interface Decision {
 	/** The rate the playhead moves at, less real time: positive plays faster, zero holds. */
 	pace: number;
-	/** The least and most one splice may shift the playhead. */
+	/** The range one splice may shift the playhead, which {@link Stretch.next} may widen toward zero to keep a tone's phase. */
 	low: number;
 	high: number;
 	/** Splice as soon as the cap allows, rather than once the pace adds up to a hop, as audio about to run out must. */
@@ -58,9 +58,9 @@ function hop(rate: number): number {
 /**
  * The shared decision rule. Audio about to run out, with less received ahead of the playhead than two
  * hops and a device read, slows down at the cap, never trailing the clock past the bound. Otherwise a
- * lag past half a hop moves the playhead toward the clock at a rate proportional to it. A splice moves
- * the playhead at least half a hop, never carries it more than half a hop past the clock, and never
- * speeds up into that cushion, judged on the trough so the peak each arrival leaves is not stripped for
+ * lag past half a hop moves the playhead toward the clock at a rate proportional to it. A splice onto the
+ * clock moves the playhead at least half a hop, and no splice carries it more than half a hop past the
+ * clock or speeds up into that cushion, judged on the trough so the peak each arrival leaves is not stripped for
  * the next trough to bridge.
  */
 export function decide(rate: number, inputs: Inputs): Decision {

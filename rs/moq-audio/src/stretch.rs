@@ -44,7 +44,8 @@ pub(crate) struct Decision {
 	/// The rate the playhead moves at, less real time: positive plays faster,
 	/// zero holds.
 	pub pace: f64,
-	/// The least and most one splice may shift the playhead.
+	/// The range one splice may shift the playhead, which [`Stretch::next`]
+	/// may widen toward zero to keep a tone's phase.
 	pub low: i64,
 	pub high: i64,
 	/// Splice as soon as the cap allows, rather than once the pace adds up to
@@ -70,8 +71,8 @@ pub(crate) fn hop(rate: u32) -> usize {
 /// of the playhead than two hops and a device read, slows down at the cap,
 /// never trailing the clock past the bound. Otherwise a lag past half a hop
 /// moves the playhead toward the clock at a rate proportional to it. A splice
-/// moves the playhead at least half a hop, never carries it more than half a
-/// hop past the clock, and never speeds up into that cushion, judged on the
+/// onto the clock moves the playhead at least half a hop, and no splice carries
+/// it more than half a hop past the clock or speeds up into that cushion, judged on the
 /// trough so the peak each arrival leaves is not stripped for the next trough
 /// to bridge.
 pub(crate) fn decide(rate: u32, inputs: Inputs) -> Decision {
@@ -349,8 +350,10 @@ impl Stretch {
 	}
 
 	/// Drop up to `frames` of output as though played, deciding to hold at
-	/// each hop boundary they cross, and return how many.
+	/// each hop boundary they cross, and return how many. The depths the trough
+	/// noted no longer hold.
 	pub fn discard(&mut self, frames: usize) -> usize {
+		self.noted = 0;
 		let mut done = 0;
 		loop {
 			done += self.advance(frames - done, None);

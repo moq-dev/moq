@@ -901,7 +901,8 @@ At each hop boundary a player decides on five inputs, in frames:
 - `trough`: the least `depth` at the last 50 hop boundaries the player decided
   (500 ms), this one included, each less the shifts splices took since, so
   speeding up never takes the same room twice. A skip that drops what the
-  stretch holds starts it afresh.
+  stretch holds starts it afresh. Arrivals spaced further apart than the
+  window still cycle.
 - `bound`: how far audio may trail the clock: the player's `stretch` setting
   (200 ms by default), or for a buffered player the larger of it and the
   lookahead. It sizes nothing else.
@@ -909,9 +910,10 @@ At each hop boundary a player decides on five inputs, in frames:
   render quantum in the browser.
 
 With `cushion = 2 * hop + read` and `least = floor(hop / 2)`, the decision is a
-`pace` (the rate less real time: positive plays faster), the least and most one
-splice may shift the playhead (`low` and `high`; a positive shift skips ahead,
-a negative one repeats), and whether it is `urgent`:
+`pace` (the rate less real time: positive plays faster), the range one splice
+may shift the playhead (`low` and `high`, which the splice may widen toward
+zero; a positive shift skips ahead, a negative one repeats), and whether it is
+`urgent`:
 
 1. `bound <= 0`: hold.
 2. `depth < cushion` and `lag < bound`: bridge, with `pace = -CAP`,
@@ -922,9 +924,9 @@ a negative one repeats), and whether it is `urgent`:
    `high = floor(min(lag + least, trough - cushion))`; ahead of it,
    `low = ceil(lag - least)` and `high = -least`.
 
-Hold is `pace = low = high = 0`, not urgent. So a splice moves the playhead at
-least half a hop, never carries it more than half a hop past the clock, never
-speeds up into the bridge's cushion, and a bridge never lets audio trail the
+Hold is `pace = low = high = 0`, not urgent. So a splice onto the clock moves
+the playhead at least half a hop, no splice carries it more than half a hop
+past the clock or speeds up into the bridge's cushion, and a bridge never lets audio trail the
 clock past the bound. The cushion is the stretch's window less the hop a splice
 plays, and one device read: a slowdown must start while a splice still has
 received audio to search.
@@ -1068,7 +1070,9 @@ interleaved output PCM. The input is fed as a player does, topped up to a
 window before each boundary. Compare shifts exactly and output within 1e-6
 absolute sample amplitude. It covers a hold, speeding up and slowing down on
 a voiced signal, a bridge through its allowance and the refill after, a pace
-that turns around, a narrow range, music, noise, silence, linked stereo,
+that turns around, a range too narrow to splice onto the clock, tones kept in
+phase by a widened range and by a bridge with a spent allowance, music, noise,
+silence, linked stereo,
 stereo in opposite phase, and splices at 8, 16, 44.1, and 48 kHz.
 
 `stretch/reference.ts` generated both, from this page and not from either
