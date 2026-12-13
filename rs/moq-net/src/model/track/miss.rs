@@ -2110,6 +2110,9 @@ impl Misses {
 	fn settle_refusal(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) {
 		if let Some(err) = state.outcome.aborted().filter(|err| err.retryable())
 			&& state.cache_state().upstream.anchors.received()
+			// A settled feed may have sparse keys. Only a fill already joined when
+			// the route failed can still owe a reader history below that end.
+			&& (state.outcome.cut_off().is_some() || self.holders.overlaps(&groups))
 		{
 			self.failure = Some(err.clone());
 		} else {
