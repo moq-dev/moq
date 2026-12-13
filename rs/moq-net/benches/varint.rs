@@ -3,7 +3,7 @@
 //!
 //! The two versions share these layouts, so the only difference is the varint codec.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench varint`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench varint`.
 
 use std::fmt;
 

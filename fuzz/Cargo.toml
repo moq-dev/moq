@@ -160,13 +160,13 @@ name = "qmux"
 path = "fuzz_targets/qmux/qmux.rs"
 
 [dependencies]
-kuic = { path = "../rs/kuic", default-features = false, features = ["fuzz"] }
-kuic-sock = { path = "../rs/kuic-sock", features = ["fuzz"] }
+kuic = { path = "../rs/kuic", default-features = false, features = ["_fuzz"] }
+kuic-sock = { path = "../rs/kuic-sock", features = ["_fuzz"] }
 # Exact: the root lockfile that seeds this one does not hold it, so nothing else pins it.
 libfuzzer-sys = "=0.4.13"
-moq-archive = { path = "../rs/moq-archive", features = ["fuzz"] }
-moq-auth = { path = "../rs/moq-auth", features = ["fuzz"] }
-moq-mux = { path = "../rs/moq-mux", features = ["fuzz"] }
-moq-net = { path = "../rs/moq-net", features = ["fuzz"] }
-moq-uring = { path = "../rs/moq-uring", default-features = false, features = ["fuzz"] }
-qmux = { path = "../rs/qmux", default-features = false, features = ["fuzz"] }
+moq-archive = { path = "../rs/moq-archive", features = ["_fuzz"] }
+moq-auth = { path = "../rs/moq-auth", features = ["_fuzz"] }
+moq-mux = { path = "../rs/moq-mux", features = ["_fuzz"] }
+moq-net = { path = "../rs/moq-net", features = ["_fuzz"] }
+moq-uring = { path = "../rs/moq-uring", default-features = false, features = ["_fuzz"] }
+qmux = { path = "../rs/qmux", default-features = false, features = ["_fuzz"] }

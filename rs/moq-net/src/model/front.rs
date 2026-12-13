@@ -1739,13 +1739,13 @@ impl Front {
 
 /// A front with standbys on, for the standby bench: it serves route 1 with every alternate
 /// attached, and each of its read tracks watches one.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct StandbyBench {
 	front: Front,
 	next: u64,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl StandbyBench {
 	/// `tracks` read tracks, spliced and watching, on a front with `alternates` alternates.
 	pub(crate) fn new(tracks: usize, alternates: usize) -> Self {

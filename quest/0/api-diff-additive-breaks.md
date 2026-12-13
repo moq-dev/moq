@@ -22,7 +22,3 @@ Steps:
 - Confirm `just api-diff --deny` passes cleanly. If any break is intentionally breaking and requires a maintainer decision on reverting vs gating behind a feature or `0.23`, surface it under PR `## Waiting`.
 
 Public API: restores additive `0.22.x` compatibility on `moq-net`, `moq-tokio`, and `@moq/net`. Wire: none.
-
-## Related
-
-- [Run diff-scoped api-diff in main's merge queue during additive phase](/quest/0.22.0/queue-api-diff.md) - [PR #11336](https://github.com/moq-dev/moq/pull/11336) moves `api-diff` into `main`'s merge queue so new additive breaks cannot land

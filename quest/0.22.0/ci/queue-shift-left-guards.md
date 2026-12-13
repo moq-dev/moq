@@ -24,4 +24,3 @@ Public API: none. Wire: none.
 
 - [Fix missing unzip in .github/actions/just on Windows](/quest/0/windows-just-unzip.md) - motivating Windows action regression
 - [Fix ARM vst3.rs clippy casts and build test_plugins in rs features test](/quest/0/vst3-arm-casts-and-fixture.md) - motivating ARM `c_char` regression
-- [Run diff-scoped api-diff in main's merge queue during additive phase](/quest/0.22.0/queue-api-diff.md) - sibling shift-left queue guard
