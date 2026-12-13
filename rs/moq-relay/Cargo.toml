@@ -141,6 +141,11 @@ socket2 = { workspace = true, features = ["all"] }
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }
 
+# The cluster drills' simulated lane runs the relay on kio's QUIC simulator.
+[[test]]
+name = "drills"
+required-features = ["test-support"]
+
 [[bench]]
 name = "http_idle"
 harness = false
