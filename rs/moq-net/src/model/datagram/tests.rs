@@ -369,14 +369,14 @@ fn priority_changed_reports_the_current_value_then_each_change() {
 #[test]
 fn a_request_resolves_its_consumers() {
 	let request = Request::new("dg".into());
-	let consumer = request.weak().try_consume(stats::Scope::default()).unwrap();
+	let consumer = request.weak().try_consume(stats::Scope::default(), true).unwrap();
 	assert!(consumer.poll_info(&kio::Waiter::noop()).is_pending());
 	let info = Info::default().with_priority(3);
 	let _producer = request.accept(info);
 	assert!(matches!(consumer.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
 
 	let request = Request::new("dg".into());
-	let mut consumer = request.weak().try_consume(stats::Scope::default()).unwrap();
+	let mut consumer = request.weak().try_consume(stats::Scope::default(), true).unwrap();
 	request.reject(Error::Stream(crate::StreamError::NotFound));
 	assert!(matches!(
 		recv(&mut consumer),
