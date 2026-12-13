@@ -2348,8 +2348,47 @@ struct Alive {
 
 impl Drop for Producer {
 	fn drop(&mut self) {
-		// The same retryable teardown as [`Self::abort`]: a no-op once finished or aborted.
-		self.handle.abort_unfinished(Error::Stream(StreamError::Cancel));
+		// The same teardown as [`Self::abort`]: a no-op once finished or aborted.
+		self.handle.abandon();
+	}
+}
+
+/// A group made under its track's lock and not yet handed out. Dropped there, as an early
+/// return drops it, it aborts without telling the track, which never saw it and whose lock is
+/// held; [`Self::publish`] hands out its [`Producer`], whose drop tells the track.
+pub(super) struct Fresh(Option<Producer>);
+
+impl Fresh {
+	pub(super) fn new(producer: Producer) -> Self {
+		Self(Some(producer))
+	}
+
+	/// Hand out the producer, once the track holds the group.
+	pub(super) fn publish(mut self) -> Producer {
+		self.0.take().expect("held until published")
+	}
+}
+
+impl std::ops::Deref for Fresh {
+	type Target = Producer;
+
+	fn deref(&self) -> &Producer {
+		self.0.as_ref().expect("held until published")
+	}
+}
+
+impl std::ops::DerefMut for Fresh {
+	fn deref_mut(&mut self) -> &mut Producer {
+		self.0.as_mut().expect("held until published")
+	}
+}
+
+impl Drop for Fresh {
+	fn drop(&mut self) {
+		// Aborted first, so the producer's own drop finds nothing left to tell the track.
+		if let Some(group) = &self.0 {
+			group.handle.abort_unfinished(Error::Stream(StreamError::Cancel));
+		}
 	}
 }
 
@@ -2664,7 +2703,7 @@ impl Producer {
 		if state.content.is_some()
 			&& let Err(err) = state.canonicalize(state.next_index, &mut entry)
 		{
-			return Err(self.abort_conflict(state, err));
+			return Err(self.abort_conflict(state, (neighbors, track), err));
 		}
 		if declared.is_none() {
 			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
@@ -2817,7 +2856,7 @@ impl Producer {
 				continue;
 			}
 			if let Err(err) = state.canonicalize(state.next_index + index, &mut entry) {
-				return Err(self.abort_conflict(state, err));
+				return Err(self.abort_conflict(state, (neighbors, track), err));
 			}
 			prepared.push(entry);
 		}
@@ -3109,7 +3148,7 @@ impl Producer {
 	/// Give up the group because an in-flight frame couldn't complete (called by
 	/// [`frame::Producer::abort`] / its drop), as [`Self::abort`] does.
 	pub(super) fn frame_abort(&mut self) {
-		self.handle.abort_unfinished(Error::Stream(StreamError::Cancel));
+		self.handle.abandon();
 	}
 
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -3194,14 +3233,11 @@ impl Producer {
 	/// Give up this copy of the group for now: its readers end with [`StreamError::Cancel`],
 	/// and the track stops caching it at once as if it were evicted, though an end declared
 	/// above it settles clean only once the group is created again whole, skipped, or dropped.
-	/// Dropping the writer ends readers the same way but leaves the slot for a later
-	/// scan, so prefer this. A reader still owed it asks the track's [`track::Requests`]
-	/// for it again, or reads it as not found once no handler is left to serve it. Use
-	/// [`Self::skip`] for a group that will never exist.
+	/// Dropping the writer unfinished does the same. A reader still owed it asks the track's
+	/// [`track::Requests`] for it again, or reads it as not found once no handler is left to
+	/// serve it. Use [`Self::skip`] for a group that will never exist.
 	pub fn abort(self) {
-		if self.handle.abort_unfinished(Error::Stream(StreamError::Cancel)) {
-			self.handle.abandoned();
-		}
+		self.handle.abandon();
 	}
 
 	/// Give up the group for good: it will never be produced. Its readers end with
@@ -3217,10 +3253,13 @@ impl Producer {
 		}
 	}
 
-	/// Fail the group with a whole frame that another copy of it holds differently. A
+	/// Fail the group with a whole frame that another copy of it holds differently, and tell
+	/// the track once `track`, the lock frame 0's check reads it under, is released. A
 	/// compressed group already took the frame into its history, which no reader gets.
-	fn abort_conflict(&self, state: kio::Mut<'_, GroupState>, err: Error) -> Error {
+	fn abort_conflict<T>(&self, state: kio::Mut<'_, GroupState>, track: T, err: Error) -> Error {
 		self.handle.commit_abort(state, err.clone());
+		drop(track);
+		self.handle.abandoned();
 		err
 	}
 
@@ -3518,9 +3557,18 @@ impl Handle {
 		Ok(())
 	}
 
+	/// [`Self::abort_unfinished`] with [`StreamError::Cancel`], telling the track if it gave the
+	/// copy up. Takes the track lock, so never from a path that holds it: a group made under
+	/// it is a [`Fresh`] until handed out.
+	fn abandon(&self) {
+		if self.abort_unfinished(Error::Stream(StreamError::Cancel)) {
+			self.abandoned();
+		}
+	}
+
 	/// Tell the track this copy was given up for now, so it reclaims the slot at once: a
 	/// reader owed it misses it now rather than once a scan reclaims it. Takes the track lock,
-	/// so never from a path that may already hold it, as `Drop for Producer` may.
+	/// so never from a path that holds it.
 	fn abandoned(&self) {
 		if let Some(track) = self.cache.track() {
 			track::TrackState::abandon_group(&track, self.start);

@@ -3081,16 +3081,17 @@ impl TrackState {
 	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
 	/// rather than one answering a fill, samples the track's timeline too: a subscription
 	/// may deliver history as well, which the timeline tells apart as its frames complete.
-	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
+	/// Made under the track lock, so a [`group::Fresh`] until the track holds it.
+	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Fresh {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
 		let group = group.with_meter(self.ingress.meter());
-		match live {
+		group::Fresh::new(match live {
 			true => group.with_timing(self.ingest.timing().clone()),
 			false => group,
-		}
+		})
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -4927,7 +4928,7 @@ impl TrackState {
 			}
 		}
 		self.evict_expired();
-		Ok(Some(group))
+		Ok(Some(group.publish()))
 	}
 }
 
@@ -4971,7 +4972,7 @@ impl TrackState {
 			.entry(key)
 			.or_default()
 			.push(group.handle().detach());
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	/// The copy of its group `reader` rides at its frame, furthest along of those that admit

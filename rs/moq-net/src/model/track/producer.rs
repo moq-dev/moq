@@ -207,7 +207,7 @@ impl Writer<'_> {
 		};
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle(), state::Placement::Publish);
-		Ok(Some((Received::Group(group), adopted)))
+		Ok(Some((Received::Group(group.publish()), adopted)))
 	}
 
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
@@ -599,7 +599,7 @@ impl Producer {
 		drop(state);
 		deferred.wake();
 
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	#[cfg(all(test, feature = "async"))]
