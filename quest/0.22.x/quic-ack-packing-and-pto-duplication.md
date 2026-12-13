@@ -24,6 +24,12 @@ Guidance:
 
 Public API: additive (new field(s) on `#[non_exhaustive] transport::Config`). Wire: none (standard RFC 9000 `max_ack_delay` transport parameter and `draft-ietf-quic-ack-frequency`).
 
+## Waiting
+
+- Maintainer: How should kuic validate the new local `max_ack_delay`? It advertises a 1 ms minimum, and RFC 9000 requires less than 16384 ms. No current public `ConfigError` variant describes this failure.
+  - Add `ConfigError::MaxAckDelay` (Recommended) - reject out-of-range durations in `transport::Config::validate` and use the same whole milliseconds for the timer and wire.
+  - Use a validated duration newtype - keep invalid values out of the field at the cost of another public type and constructor.
+
 ## Related
 
 - [Adaptive ACK frequency for application-limited flows](/quest/0.22.x/quic-ack-frequency-app-limited.md) - extends the sender policy in [moq-dev/moq#11325](https://github.com/moq-dev/moq/pull/11325) to flows that stay in Startup
