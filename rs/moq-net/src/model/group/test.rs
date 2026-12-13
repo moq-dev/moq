@@ -2680,7 +2680,7 @@ fn reused_encoders_start_independent_group_streams() {
 	drop(reader);
 	assert_eq!(pool.used(), flate::ENCODER_HEAP, "the spare survives a sibling's abort");
 	drop(account);
-	assert_eq!(pool.used(), 0);
+	assert_eq!(pool.used(), flate::ENCODER_HEAP, "the pool, not the track, owns the spare");
 }
 
 /// A compressed group stores DEFLATE slices, hands plain readers the frames as written
@@ -2767,7 +2767,11 @@ fn compressed_group_stores_slices_and_inflates_once() {
 
 	drop((first, second, raw));
 	drop(group);
-	assert_eq!(pool.used(), 0, "the inflated copy is released with the group");
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the inflated copy is released with the group, leaving only the pool's spare encoder"
+	);
 }
 
 /// A compressed successor adopts a failed compressed copy's slices with their inflated
