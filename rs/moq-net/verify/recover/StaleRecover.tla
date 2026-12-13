@@ -47,7 +47,7 @@ VARIABLES
     judged,    \* the budget the publisher judged a stale copy under
     recorded,  \* the budget the subscriber recorded the verdict under
     rb,        \* the reader's budget
-    retry,      \* compare a per-group cap with a per-position cap
+    retry,      \* complete frames and requests on this route
     rd         \* the reader: "idle", "reading", "asked", "done", or "old"
 
 vars == <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb, retry, rd>>
@@ -71,7 +71,7 @@ Init ==
     /\ judged = 0 /\ recorded = 0
     /\ rb \in ReaderBudgets
     /\ rd = "idle"
-    /\ retry \in [policy : {"group", "position"}, offset : {0}, requests : {0}]
+    /\ retry = [offset |-> 0, requests |-> 0]
 
 (***************************************************************************)
 (* The relay's demand and the upstream publisher.                          *)
@@ -146,12 +146,11 @@ Request ==
 
 \* A recovery loses credit after delivering zero or more new complete frames.
 \* Model up to two frames of progress before the group end. A replayed prefix
-\* never advances the reader. Compare the two proposed bounds on this route.
+\* never advances the reader.
 LoseCredit ==
     /\ rd = "asked" /\ copy = "reset"
     /\ \E next \in retry.offset .. 2 :
-        LET again == IF retry.policy = "group" THEN retry.requests < 2
-                     ELSE next > retry.offset
+        LET again == retry.requests < 2
         IN /\ rd' = IF again THEN "asked" ELSE "failed"
            /\ retry' = [retry EXCEPT !.offset = next, !.requests = @ + (IF again THEN 1 ELSE 0)]
     /\ UNCHANGED <<asked, cur, retunes, superseded, age, copy, judged, recorded, rb>>
@@ -187,8 +186,8 @@ AnswersAsUpstream == rd = "old" => StaleUnder(rb)
 \* without a request of its own, so a live-edge reader costs the route nothing.
 AsksOnlyWhenWider == rd = "asked" /\ copy = "stale" => rb > Min(asked)
 
-\* A request either consumes one of two attempts or advances the reader.
+\* Neither progress nor replay replenishes the allowance.
 BoundedRequests ==
-    retry.requests <= (IF retry.policy = "group" THEN 2 ELSE retry.offset + 1)
+    retry.requests <= 2
 
 =============================================================================

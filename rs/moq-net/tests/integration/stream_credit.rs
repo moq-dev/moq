@@ -150,7 +150,12 @@ async fn a_newer_group_resets_an_unfinished_older_one() {
 /// A newer group takes the only credit. The ordered reader recovers the missing suffix.
 #[kio::test]
 async fn a_reset_group_is_fetched_whole() {
-	for (version, ietf) in [("moq-lite-07", false), ("moq-lite-07", true)] {
+	for (version, ietf) in [
+		("moq-lite-07", false),
+		("moq-lite-07", true),
+		("moq-lite-06", false),
+		("moq-lite-05", false),
+	] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -183,11 +188,11 @@ async fn a_reset_group_is_fetched_whole() {
 			.ordered(track::Order::Descending)
 			.with_max(Duration::from_secs(30));
 		let remote = remote.track("0").unwrap();
-		let mut subscriber = remote.subscribe(prefs).await.unwrap();
+		let mut subscriber = remote.subscribe(prefs).await.unwrap().ordered();
 
 		// Unfinished, so its stream holds the only credit until the newer group resets it.
 		let mut older = track.append_next(b"a".as_slice()).unwrap();
-		let mut reset = kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
+		let mut reset = kio::clock::timeout(Duration::from_secs(5), subscriber.next_group())
 			.await
 			.unwrap_or_else(|_| panic!("{version} ietf: {ietf}: the older group arrives"))
 			.unwrap()
@@ -201,7 +206,7 @@ async fn a_reset_group_is_fetched_whole() {
 
 		let newer = track.append_next(b"new".as_slice()).unwrap();
 		newer.finish().unwrap();
-		let group = kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
+		let group = kio::clock::timeout(Duration::from_secs(5), subscriber.next_group())
 			.await
 			.expect("the newer group takes the older one's credit")
 			.unwrap()
@@ -212,7 +217,11 @@ async fn a_reset_group_is_fetched_whole() {
 			.write_frame(Frame::new(older.at_start(), b"b".as_slice()))
 			.unwrap();
 		older.finish().unwrap();
-		let frame = reset.read_frame().await.unwrap().unwrap();
+		let frame = reset
+			.read_frame()
+			.await
+			.unwrap_or_else(|err| panic!("{version} {ietf} {err:?}"))
+			.unwrap();
 		assert_eq!(frame.payload, b"b".as_slice(), "{version} ietf: {ietf}");
 		assert!(reset.read_frame().await.unwrap().is_none());
 	}

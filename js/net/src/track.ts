@@ -6883,6 +6883,7 @@ export class Subscriber {
 					settles({ ...drop, start: key }, subscriber.#drift().budget, subscriber.#coverage()));
 			return {
 				error: wins ? holeError(drop) : own && holeError(own),
+				superseded: !!wins && drop.reason === "old" && drop.maxAge === undefined,
 				changed: [
 					drops.version,
 					refused,

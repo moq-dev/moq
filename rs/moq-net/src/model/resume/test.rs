@@ -6963,11 +6963,10 @@ fn a_fetched_group_wakes_when_the_route_changes() {
 }
 
 /// As [`a_fetched_group_outlives_its_delivery_giving_up`], mid-frame: the rest's request
-/// giving up after only the frame's header arrived ends the fetch rather than asking the
-/// route for the same frame again.
+/// losing the header again consumes the last attempt, even at the same offset.
 #[test]
 #[cfg(feature = "async")]
-fn a_fetched_frame_recovers_once_from_its_delivery_giving_up() {
+fn a_fetched_frame_bounds_repeated_delivery_loss() {
 	let resets = [
 		StreamError::Old,
 		StreamError::Evicted,
@@ -7008,6 +7007,15 @@ fn a_fetched_frame_recovers_once_from_its_delivery_giving_up() {
 		assert!(chunks.read_chunk().now_or_never().is_none(), "{reset:?}");
 
 		header.abort_with(Error::Stream(reset.clone()));
+		if reset != StreamError::Old {
+			assert!(chunks.read_chunk().now_or_never().is_none(), "{reset:?}");
+			let retry = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+			assert_eq!(retry.frame_start(), 0);
+			let last = retry.accept(None).unwrap().unwrap();
+			let header = last.create_frame(info).unwrap();
+			assert!(chunks.read_chunk().now_or_never().is_none());
+			header.abort_with(Error::Stream(reset.clone()));
+		}
 		let res = chunks.read_chunk().now_or_never();
 		assert!(dynamic.requested_fill_group().now_or_never().is_none(), "{reset:?}");
 		assert!(
@@ -7017,10 +7025,40 @@ fn a_fetched_frame_recovers_once_from_its_delivery_giving_up() {
 	}
 }
 
+/// A fill may lose its stream before the reader wakes to take it.
+#[test]
+#[cfg(feature = "async")]
+fn a_preempted_unread_fill_gets_one_more_attempt() {
+	let routes = Producer::new();
+	let a = copy();
+	let dynamic = a.requests();
+	routes.serve(a.consume());
+	let logical = logical(&routes);
+	let mut sub = subscribe(&logical, HOUR);
+	let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
+	arriving.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+	let reset = Error::Stream(StreamError::TooFarBehind);
+	arriving.handle().abort(reset.clone()).unwrap();
+	assert!(reading.read_frame().now_or_never().is_none());
+	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	let retry = request.accept(None).unwrap().unwrap();
+	retry.handle().abort(reset).unwrap();
+	let result = reading.read_frame().now_or_never();
+	assert!(result.is_none(), "{result:?}");
+	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	assert_eq!(request.frame_start(), 1);
+	let mut last = request.accept(None).unwrap().unwrap();
+	last.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+	last.finish().unwrap();
+	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+	assert_eq!(read(&mut reading), None);
+}
+
 /// A fetch answered from a group still arriving over a subscription outlives that
 /// delivery giving up on it, as too old, by preempting it as too far behind, or past its
-/// delivery timeout: the route is asked for the rest instead, once. The rest's own request
-/// giving up the same way stands, so a route preempting every answer costs one request.
+/// delivery timeout. Progress does not replenish the two recovery attempts.
 #[test]
 #[cfg(feature = "async")]
 fn a_fetched_group_outlives_its_delivery_giving_up() {
@@ -7051,7 +7089,8 @@ fn a_fetched_group_outlives_its_delivery_giving_up() {
 
 		// The publisher resets the subscription's stream for the group.
 		arriving.handle().abort(Error::Stream(reset.clone())).unwrap();
-		assert!(fetched.read_frame().now_or_never().is_none(), "{reset:?}");
+		let result = fetched.read_frame().now_or_never();
+		assert!(result.is_none(), "{reset:?} {result:?}");
 
 		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
 		assert_eq!((request.key(), request.frame_start()), (0, 1), "{reset:?}");
@@ -7059,9 +7098,17 @@ fn a_fetched_group_outlives_its_delivery_giving_up() {
 		rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
 		assert_eq!(read(&mut fetched), Some(b"b".to_vec()), "{reset:?}");
 		if again {
-			// The rest's own request giving up the same way ends the fetch: the copy it
-			// landed in answers, and the route is not asked again.
 			rest.handle().abort(Error::Stream(reset.clone())).unwrap();
+			if reset != StreamError::Old {
+				let result = fetched.read_frame().now_or_never();
+				assert!(result.is_none(), "{reset:?} {result:?}");
+				let retry = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+				assert_eq!(retry.frame_start(), 2);
+				let mut last = retry.accept(None).unwrap().unwrap();
+				last.write_frame(Frame::new(ts(2), b"c".as_ref())).unwrap();
+				assert_eq!(read(&mut fetched), Some(b"c".to_vec()));
+				last.handle().abort(Error::Stream(reset.clone())).unwrap();
+			}
 			let res = fetched.read_frame().now_or_never();
 			assert!(matches!(res, Some(Err(_))), "{reset:?}: {res:?}");
 			assert!(dynamic.requested_fill_group().now_or_never().is_none(), "{reset:?}");
@@ -7218,9 +7265,7 @@ fn only_delivery_codes_are_a_route_failing() {
 }
 
 /// A failure judging the group repeats on every copy from its route, so it ends a read or
-/// fetched group once without asking that route again. Too far behind judges only a
-/// subscription's delivery, so it is no verdict on a fetch's first copy (see
-/// `a_fetched_group_outlives_its_delivery_giving_up`).
+/// fetched group once without asking that route again.
 #[test]
 #[cfg(feature = "async")]
 fn a_verdict_is_never_asked_of_its_own_route() {
@@ -7228,14 +7273,10 @@ fn a_verdict_is_never_asked_of_its_own_route() {
 		Error::WrongSize,
 		Error::Stream(StreamError::GroupTooLarge),
 		Error::Stream(StreamError::MalformedTrack),
-		Error::Stream(StreamError::TooFarBehind),
 		Error::Stream(StreamError::Unauthorized),
 	];
 	for err in verdicts {
 		for fetched in [false, true] {
-			if fetched && matches!(err, Error::Stream(StreamError::TooFarBehind)) {
-				continue;
-			}
 			let routes = Producer::new();
 			let logical = logical(&routes);
 			let a = copy();

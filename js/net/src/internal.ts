@@ -1644,7 +1644,10 @@ interface Hooks {
 	 */
 	trackAborted: (subscriber: Subscriber) => Error | undefined;
 	/** The error the subscriber's track gave `key` up with, if it did, and what changes it. */
-	givenUp: (subscriber: Subscriber, key: bigint) => { error?: Error; changed: Getter<unknown>[] };
+	givenUp: (
+		subscriber: Subscriber,
+		key: bigint,
+	) => { error?: Error; superseded: boolean; changed: Getter<unknown>[] };
 	/**
 	 * An upstream subscription feeding this copy asks a live join under `budget` milliseconds, before
 	 * it reaches the wire: that upstream may judge a group too old under it from then on. Mirrors

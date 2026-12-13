@@ -5862,6 +5862,9 @@ impl Consumer {
 		let Some(copy) = ready!(self.poll_successor_at(waiter, self.cursor.index))? else {
 			return Poll::Ready(Ok(false));
 		};
+		if let Some(recover) = self.recover_mut() {
+			recover.successor(&copy);
+		}
 		self.adopt_copy(copy);
 		Poll::Ready(Ok(true))
 	}
@@ -6574,7 +6577,7 @@ pub struct Fetch {
 
 	/// Index of the first frame to fetch within the group. Defaults to 0, the whole group.
 	///
-	/// Only a route change sets it, filling the hole after a head another route already
+	/// Recovery sets it, filling the hole after a head the reader already
 	/// delivered. An application always fetches from a group's first frame, since a group is
 	/// the unit of decodability, and skips frames locally with [`Consumer::with_range`].
 	///

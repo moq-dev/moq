@@ -111,7 +111,7 @@ import {
 	widest,
 	withPolicy,
 } from "./window.ts";
-import { type Broadcast as BroadcastWire, metaWireOf, registerWire, wireOf } from "./wire.ts";
+import { type Broadcast as BroadcastWire, type FetchOptions, metaWireOf, registerWire, wireOf } from "./wire.ts";
 
 /** A copy claiming the same content with different metadata: refused rather than reinterpreted. */
 class Incompatible extends Error {
@@ -149,6 +149,32 @@ function closing(err: Error): boolean {
 // `Error::unroutable`.
 function unroutable(err: Error): boolean {
 	return retry(err) === Retry.Reroute;
+}
+
+// A reset gives up this delivery, without judging the group's content.
+function deliveryLoss(error: Error): boolean {
+	return (
+		error instanceof StreamError &&
+		(error.code === StreamCode.TooFarBehind ||
+			error.code === StreamCode.DeliveryTimeout ||
+			error.code === StreamCode.Evicted)
+	);
+}
+
+// Charge at issue, including a reset before the first frame. Progress cannot
+// replenish the allowance: replaying a compressed prefix would cost quadratic work.
+class Attempts {
+	#route?: number;
+	#count = 0;
+
+	take(route: number, failure: Error): void {
+		if (route !== this.#route) {
+			this.#route = route;
+			this.#count = 0;
+		}
+		if (this.#count === 2) throw failure;
+		this.#count++;
+	}
 }
 
 // A copy's delivery failure says nothing about its content. A terminal track verdict does.
@@ -584,6 +610,13 @@ function copyEnd(copy: Pick<Copy, "until">): bigint | undefined {
 
 /** One reader's subscription to a logical track; see the module docs. */
 class Reader implements ResumeSource {
+	recovery(index: number) {
+		return {
+			priority: rangesPolicy(this.#mirrored?.ranges ?? []).priority,
+			frameStart: this.#shell.info()?.compression === "none" ? index : 0,
+		};
+	}
+
 	readonly route: Route;
 	#shell: ResumeShell;
 	/** The route generation last read. */
@@ -3320,6 +3353,7 @@ function startFetch(
 	key: bigint,
 	generation: number,
 	signal: AbortSignal,
+	options: FetchOptions,
 ): Fetch {
 	// Its own controller, so a fetch a later route supersedes stops without ending the recovery.
 	const controller = new AbortController();
@@ -3334,12 +3368,12 @@ function startFetch(
 			if (fetch.outcome && "group" in fetch.outcome) fetch.outcome.group.close();
 		},
 	};
-	fetchGroup(name, key, { signal: controller.signal })
+	fetchGroup(name, key, { ...options, signal: controller.signal })
 		.then(
 			(group) => {
 				// A copy that already failed continues nothing: that is the route failing again.
 				const failed = group.closed.peek();
-				if (failed instanceof Error) {
+				if (failed instanceof Error && !deliveryLoss(failed)) {
 					group.close();
 					fetch.outcome = { error: failed };
 					return;
@@ -3406,6 +3440,7 @@ class Recover implements GroupRecover {
 	 * the route to one request more per group.
 	 */
 	#judged = false;
+	#attempts = new Attempts();
 	/** The recovery under way looks past a copy's too-old verdict. */
 	#excusing = false;
 
@@ -3477,7 +3512,7 @@ class Recover implements GroupRecover {
 	 * route is asked, which bounds a hostile route to one bad answer per route change.
 	 */
 	#undelivered(failed: Error, copy: Copy): boolean {
-		return routeFailed(failed) || copyFailed(copy) || this.#excuses(failed, copy);
+		return deliveryLoss(failed) || routeFailed(failed) || copyFailed(copy) || this.#excuses(failed, copy);
 	}
 
 	/**
@@ -3589,8 +3624,11 @@ class Recover implements GroupRecover {
 				// a fetch of the rest would answer. A copy that failed dropped its open groups with
 				// it, and a group the route failed is no verdict either.
 				const given = hooks.givenUp(serving.sub, this.key);
-				if (given.error && !routeFailed(given.error) && !copyFailed(serving)) {
-					if (!this.#excuses(given.error, serving)) throw given.error;
+				if (given.error && !deliveryLoss(given.error) && !routeFailed(given.error) && !copyFailed(serving)) {
+					// A legacy drop names no budget. The stream's typed reset tells
+					// us why this subscription lost the group.
+					const reset = given.superseded && serving === current && failed && deliveryLoss(failed);
+					if (!reset && !this.#excuses(given.error, serving)) throw given.error;
 					this.#excusing = true;
 				}
 				waits.push(...given.changed);
@@ -3613,7 +3651,8 @@ class Recover implements GroupRecover {
 				const fetchGroup = route.view(serving.source).fetchGroup;
 				if (!fetchGroup && settled) throw verdict ?? failed ?? standing();
 				if (fetchGroup && !verdict && !withdrawn && fetch?.generation !== generation) {
-					fetch = startFetch(fetchGroup, route.name, this.key, generation, signal);
+					this.#attempts.take(generation, failed ?? standing());
+					fetch = startFetch(fetchGroup, route.name, this.key, generation, signal, reader.recovery(index));
 					started(fetch);
 				}
 				// A fetch from an earlier route answers for that route, not this one.
@@ -4608,9 +4647,12 @@ export class Front {
 		// Too old and evicted judge a subscription's delivery, not whether the group exists, so
 		// neither is a verdict on a fetch: one answered from a group still arriving over a
 		// subscription asks the route again for the rest when that delivery gives up on it.
+		const attempts = new Attempts();
+		let judged = false;
 		const undelivered = (failed: Error) =>
 			routeFailed(failed) ||
-			(failed instanceof StreamError && (failed.code === StreamCode.Old || failed.code === StreamCode.Evicted));
+			deliveryLoss(failed) ||
+			(!judged && failed instanceof StreamError && failed.code === StreamCode.Old);
 		// Carried across route changes like a subscribed group, but by fetching again: a fetch has
 		// no copy of its own to find the rest in.
 		hooks.recoverGroup(fetched.group, {
@@ -4619,14 +4661,22 @@ export class Front {
 				if (cause.kind === "failed" && undelivered(cause.error)) return true;
 				return this.#source !== undefined && this.#source !== current;
 			},
-			replace: async (_index, cause, signal) => {
+			replace: async (index, cause, signal) => {
 				// A fetch that failed delivering may ask its own route again; a stalled or closed one,
 				// one a verdict ended, or one whose route withdrew only moves to another. A withdrawal
 				// keeps its cause once none will come.
 				const failed = cause.kind === "failed" ? cause.error : undefined;
 				const withdrawn = failed && unroutable(failed) ? failed : undefined;
 				const avoid = failed && undelivered(failed) && !withdrawn ? undefined : current;
-				const next = await this.#fetch(target, key, { ...options, signal }, avoid, withdrawn);
+				const frameStart = this.#info.get(name)?.info.compression === "none" ? index : 0;
+				const next = await this.#fetch(
+					target,
+					key,
+					{ ...options, signal, frameStart },
+					avoid,
+					withdrawn,
+					(source) => attempts.take(source.id, failed ?? new NotFound(`group ${key}`)),
+				);
 				// The fetch's hold on its route passes to the group on adoption, or goes with the discard.
 				return {
 					group: next.group,
@@ -4634,6 +4684,7 @@ export class Front {
 					adopt: () => {
 						current.release();
 						current = next.source;
+						judged = true;
 						judge.moved();
 						// Its fetch may hold its subscription until its reader lets go, and the
 						// reader is now `fetched.group`.
@@ -4671,9 +4722,10 @@ export class Front {
 	async #fetch(
 		target: TrackKey,
 		key: bigint,
-		options: track.FetchGroupOptions | undefined,
+		options: FetchOptions | undefined,
 		avoid?: Source,
 		ended?: Error,
+		charge?: (source: Source) => void,
 	): Promise<{ group: GroupConsumer; source: Source }> {
 		const { name, meta } = target;
 		for (;;) {
@@ -4683,6 +4735,7 @@ export class Front {
 				await this.#next(options?.signal);
 				continue;
 			}
+			charge?.(source);
 			source.retain();
 			// Abandoned once another route takes over, and asked of that one instead.
 			const retired = this.#retire.signal;
@@ -4695,7 +4748,7 @@ export class Front {
 				const fetchGroup = (meta ? source.meta : source.wire).fetchGroup;
 				const ahead = new AbortController();
 				let reported: Error | undefined;
-				const request: track.FetchGroupOptions & broadcast.FetchFrom = {
+				const request: FetchOptions & broadcast.FetchFrom = {
 					...options,
 					signal: AbortSignal.any([signal, ahead.signal]),
 					refused: (error) => {
@@ -4722,7 +4775,7 @@ export class Front {
 				});
 				// A copy that already failed continues nothing: that is the route failing again.
 				const failed = group.closed.peek();
-				if (failed instanceof Error) {
+				if (failed instanceof Error && !(charge && deliveryLoss(failed))) {
 					group.close();
 					throw failed;
 				}

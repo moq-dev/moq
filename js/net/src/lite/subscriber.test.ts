@@ -1873,7 +1873,7 @@ function handStream(version: Version) {
 // Answers a lite-07 one-shot fetch's SUBSCRIBE `id` on `request` at group `key`, and opens the Group
 // Stream carrying it, which the test feeds by hand. `stopped` settles with what the subscriber stops it
 // with.
-async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key = 0n) {
+async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key = 0n, frameStart = 0) {
 	const version = Version.DRAFT_07;
 	await respond(request, version, [{ start: answer(version, key) }]);
 	let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -1884,7 +1884,10 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 		},
 		cancel: (reason) => stopped.resolve(fromTransport(reason)),
 	});
-	const running = subscriber.runGroup(new Group({ subscribe: id, key }), new Reader(readable, undefined, version));
+	const running = subscriber.runGroup(
+		new Group({ subscribe: id, key, frameStart }),
+		new Reader(readable, undefined, version),
+	);
 	return {
 		frame: async (payload: Uint8Array, sent?: number) => controller.enqueue(await liteFrame(payload, sent)),
 		write: (chunk: Uint8Array) => controller.enqueue(chunk),
@@ -2669,6 +2672,38 @@ test("a failed TRACK_INFO fails the SUBSCRIBE sent alongside it", async () => {
 	await streams[1].cancelled;
 
 	subscriber.close();
+});
+
+test("a recovery requests its suffix separately from a concurrent whole-group fetch", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	try {
+		const path = Path.from("room");
+		const suffix = subscriber.fetchGroup(path, "video", 3n, { frameStart: 2, priority: 7 });
+		await answerTrackInfo(await opened(0), version);
+		const stream = await opened(1);
+		await stream.finished;
+		const sent = new Reader(stream.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const request = await Subscribe.decode(sent, version);
+		expect(request.ranges).toMatchObject([
+			{ start: { absolute: 3n, frame: 2 }, end: { absolute: 4n, frame: 0 }, priority: 7 },
+		]);
+		const whole = subscriber.fetchGroup(path, "video", 3n);
+		await answerTrackInfo(await opened(2), version);
+		const other = await opened(3);
+		const rest = await deliver(subscriber, stream, 0n, 3n, 2);
+		await rest.frame(Uint8Array.of(2));
+		rest.finish();
+		const all = await deliver(subscriber, other, 1n, 3n);
+		for (const frame of [0, 1, 2]) await all.frame(Uint8Array.of(frame));
+		all.finish();
+		expect((await (await suffix).readFrame())?.payload).toEqual(Uint8Array.of(2));
+		expect((await (await whole).readFrame())?.payload).toEqual(Uint8Array.of(0));
+	} finally {
+		subscriber.close();
+	}
 });
 
 // Coalesced fetches share one SUBSCRIBE. An abort releases only that caller's share; the stream is

@@ -74,7 +74,7 @@ import {
 	wireRanges,
 	wireSpan,
 } from "../window.ts";
-import { overrideBroadcastWire, wireOf } from "../wire.ts";
+import { type FetchOptions, overrideBroadcastWire, wireOf } from "../wire.ts";
 import {
 	type AnnounceBroadcast,
 	AnnounceHistory,
@@ -2228,7 +2228,7 @@ export class Subscriber {
 		broadcast: Path.Valid,
 		track: string,
 		key: bigint,
-		options: track.FetchGroupOptions = {},
+		options: FetchOptions = {},
 		consumed: Consumed = {},
 	): Promise<netGroup.Consumer> {
 		// On lite-05/06 a FIN unsubscribes, so the one-shot request would be cancelled at once.
@@ -2245,13 +2245,15 @@ export class Subscriber {
 		// cancelled once the last one leaves.
 		// A minted identity is an object, which JSON prints as {}, so key on its text and flag.
 		const pin = identity === undefined ? null : [Identity.text(identity), Identity.isMinted(identity)];
-		const slot = JSON.stringify([consumed.id, broadcast, pin, track, String(key)]);
+		const frameStart = options.frameStart ?? 0;
+		const slot = JSON.stringify([consumed.id, broadcast, pin, track, String(key), frameStart]);
 		let entry = this.#fetches.get(slot);
 		let consumer: netGroup.Consumer;
 		if (entry && entry.group.closed.peek() === undefined) {
 			consumer = entry.group.mirror();
 		} else {
 			const group = new netGroup.Producer(key);
+			hooks.startGroup(group, frameStart);
 			consumer = group.mirror();
 			entry = {
 				group,
@@ -2274,7 +2276,7 @@ export class Subscriber {
 
 	// Lite-07: one-shot bounded SUBSCRIBE([Position(key, frame), Position(key + 1, 0))) + immediate
 	// subscriber FIN alongside TRACK (1 RTT), delivering the incoming uni Group Stream directly
-	// into `group`, from the frame it starts at: 0 for a fetch, the riders' for a flight.
+	// into `group`, from the frame it starts at: the first missing frame for a recovery or flight.
 	async #runFetchSubscribe(
 		broadcast: Path.Valid,
 		consumed: Consumed,
