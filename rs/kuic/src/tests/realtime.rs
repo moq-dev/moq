@@ -1,4 +1,4 @@
-//! Realtime uplink congestion control: each candidate controller uploads as fast as it may
+//! Realtime uplink congestion control: each candidate sends bulk and adaptive uploads
 //! through sim replicas of moq-shaper's cellular uplink presets, and the bottleneck reports the
 //! queue it kept, beside the throughput it reached and how fast it answered the uplink dropping.
 //!
@@ -8,6 +8,7 @@
 //! a batch, which moq-shaper closes on a count or a window, becomes a scheduler grant releasing
 //! whatever arrived within each window at its end.
 //!
+//! The adaptive sender follows the bandwidth estimate and probes up to the initial rate.
 //! Every candidate runs each preset on the same seeds, alone and beside one CUBIC upload. The
 //! merge gate runs one preset on one seed; the `#[ignore]`d [`compare`] table runs nightly with
 //! `just rs quic-sim`.
@@ -138,7 +139,13 @@ const DELAY_BOUND: Candidate = Candidate {
 	},
 };
 
-/// One bulk upload over the shared uplink
+#[derive(Debug, Clone, Copy)]
+enum Sender {
+	Bulk,
+	Adaptive,
+}
+
+/// One upload over the shared uplink
 struct Flow {
 	client: ConnectionHandle,
 	server: ConnectionHandle,
@@ -151,6 +158,8 @@ struct Flow {
 /// What one run measured
 #[derive(Debug, Default)]
 struct Outcome {
+	/// Bytes of redundant data sent by native bandwidth probes
+	probe_bytes: u64,
 	/// Each packet's arrival at the bottleneck, since the start, and its queueing delay there
 	queue: Vec<(Duration, Duration)>,
 	/// Packets the full queue dropped
@@ -165,7 +174,7 @@ struct Outcome {
 }
 
 /// Uploads with `candidate` over `preset` on `seed`, beside a CUBIC upload if `competing`
-fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool) -> Outcome {
+fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool, sender: Sender) -> Outcome {
 	entropy::reseed(seed);
 	let mut server = server_config();
 	server.transport.limits.max_streams = NonZeroU64::new(10);
@@ -200,6 +209,13 @@ fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool) -> Ou
 	let start = pair.time;
 	let mut steps = vec![(RESTORE, preset.rate), (DROP, preset.dropped)];
 	let mut reaction = None;
+	let adaptive = matches!(sender, Sender::Adaptive);
+	if adaptive {
+		pair.client_conn_mut(flows[0].client).set_probe_target(preset.rate);
+	}
+	let mut frame = 0u64;
+	let mut pending = 0u64;
+	let frame_at = |n: u64| start.saturating_add(Duration::from_nanos(n * 1_000_000_000 / 30));
 	loop {
 		let now = pair.time;
 		if let Some(&(at, rate)) = steps.last()
@@ -208,11 +224,30 @@ fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool) -> Ou
 			pair.to_server.bottleneck.as_mut().unwrap().set_rate(rate);
 			steps.pop();
 		}
-		for flow in &flows {
-			while matches!(
-				pair.client_send(flow.client, flow.send).try_write(&mut &CHUNK[..]),
-				Poll::Ready(Ok(_))
-			) {}
+		// Match the SCReAM encoder's 30 fps, 60-frame GOP and fivefold keyframe.
+		if adaptive && now >= frame_at(frame) {
+			let estimate = pair.client_conn_mut(flows[0].client).stats().path.bandwidth_estimate;
+			let delta = estimate.unwrap_or(12_500).clamp(12_500, 1_250_000) * 2 / 64;
+			pending += if frame.is_multiple_of(60) { 5 * delta } else { delta };
+			frame += 1;
+		}
+		for (index, flow) in flows.iter().enumerate() {
+			let limited = adaptive && index == 0;
+			let mut stream = pair.client_send(flow.client, flow.send);
+			while !limited || pending > 0 {
+				let size = if limited {
+					CHUNK.len().min(pending as usize)
+				} else {
+					CHUNK.len()
+				};
+				let Poll::Ready(result) = stream.try_write(&mut &CHUNK[..size]) else {
+					break;
+				};
+				let written = result.unwrap();
+				if limited {
+					pending -= written as u64;
+				}
+			}
 		}
 
 		pair.drive_client();
@@ -246,6 +281,7 @@ fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool) -> Ou
 			break;
 		}
 		let wakeups = [
+			adaptive.then(|| frame_at(frame)),
 			pair.client.next_wakeup(),
 			pair.server.next_wakeup(),
 			steps.last().map(|&(at, _)| start.saturating_add(at)),
@@ -254,8 +290,14 @@ fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool) -> Ou
 	}
 
 	let bottleneck = pair.to_server.bottleneck.take().unwrap();
+	let probe_bytes = pair
+		.client_conn_mut(flows[0].client)
+		.stats()
+		.path
+		.sent_bandwidth_probe_bytes;
 	let mut flows = flows.into_iter();
 	Outcome {
+		probe_bytes,
 		queue: bottleneck
 			.trace
 			.unwrap()
@@ -333,8 +375,8 @@ impl Outcome {
 #[test]
 fn delay_bound_keeps_a_shorter_queue() {
 	let _guard = subscribe();
-	let bbr3 = run(&STEP, &BBR3, 1, false);
-	let bound = run(&STEP, &DELAY_BOUND, 1, false);
+	let bbr3 = run(&STEP, &BBR3, 1, false, Sender::Bulk);
+	let bound = run(&STEP, &DELAY_BOUND, 1, false, Sender::Bulk);
 	let (bbr3, bound) = (bbr3.queue(WARMUP..END, 0.95), bound.queue(WARMUP..END, 0.95));
 	assert!(
 		bound < bbr3,
@@ -347,8 +389,8 @@ fn delay_bound_keeps_a_shorter_queue() {
 #[test]
 fn kbr_keeps_a_shorter_queue() {
 	let _guard = subscribe();
-	let bbr3 = run(&STEP, &BBR3, 1, false);
-	let kbr = run(&STEP, &KBR, 1, false);
+	let bbr3 = run(&STEP, &BBR3, 1, false, Sender::Bulk);
+	let kbr = run(&STEP, &KBR, 1, false, Sender::Bulk);
 	let (bbr3, kbr) = (bbr3.queue(WARMUP..END, 0.95), kbr.queue(WARMUP..END, 0.95));
 	assert!(kbr < bbr3, "p95 queue {kbr:?} with KBR, {bbr3:?} with BBR3");
 }
@@ -359,30 +401,35 @@ fn kbr_keeps_a_shorter_queue() {
 fn compare() {
 	let _guard = subscribe();
 	println!(
-		"| preset | controller | queue p50 | p95 | p99 | p99 before the drop | utilization | after the drop | peak | reaction | drained | dropped | share beside CUBIC |"
+		"| sender | preset | controller | queue p50 | p95 | p99 | p99 before the drop | utilization | after the drop | peak | reaction | drained | dropped | share beside CUBIC | probe bytes |"
 	);
-	println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
-	for preset in [STEP, BURSTY, DEEP] {
-		for candidate in [BBR3, KBR, DELAY_BOUND] {
-			let alone: Vec<Outcome> = SEEDS.map(|seed| run(&preset, &candidate, seed, false)).collect();
-			let shared: Vec<Outcome> = SEEDS.map(|seed| run(&preset, &candidate, seed, true)).collect();
-			let ms = |f: &dyn Fn(&Outcome) -> Duration| avg(alone.iter().map(|o| f(o).as_secs_f64() * 1e3));
-			println!(
-				"| {} | {} | {:.0}ms | {:.0}ms | {:.0}ms | {:.0}ms | {:.0}% | {:.0}% | {:.0}ms | {} | {} | {:.0} | {:.0}% |",
-				preset.name,
-				candidate.name,
-				ms(&|o| o.queue(WARMUP..END, 0.5)),
-				ms(&|o| o.queue(WARMUP..END, 0.95)),
-				ms(&|o| o.queue(WARMUP..END, 0.99)),
-				ms(&|o| o.queue(WARMUP..DROP, 0.99)),
-				avg(alone.iter().map(|o| o.utilization(&preset, WARMUP..END))) * 100.0,
-				avg(alone.iter().map(|o| o.utilization(&preset, DROP..RESTORE))) * 100.0,
-				ms(&|o| o.peak().0),
-				latency(alone.iter().map(|o| o.reaction)),
-				latency(alone.iter().map(Outcome::drained)),
-				avg(alone.iter().map(|o| o.dropped as f64)),
-				avg(shared.iter().map(Outcome::share)) * 100.0,
-			);
+	println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+	for sender in [Sender::Bulk, Sender::Adaptive] {
+		for preset in [STEP, BURSTY, DEEP] {
+			for candidate in [BBR3, KBR, DELAY_BOUND] {
+				let alone: Vec<Outcome> = SEEDS
+					.map(|seed| run(&preset, &candidate, seed, false, sender))
+					.collect();
+				let shared: Vec<Outcome> = SEEDS.map(|seed| run(&preset, &candidate, seed, true, sender)).collect();
+				let ms = |f: &dyn Fn(&Outcome) -> Duration| avg(alone.iter().map(|o| f(o).as_secs_f64() * 1e3));
+				println!(
+					"| {sender:?} | {} | {} | {:.0}ms | {:.0}ms | {:.0}ms | {:.0}ms | {:.0}% | {:.0}% | {:.0}ms | {} | {} | {:.0} | {:.0}% | {:.0} |",
+					preset.name,
+					candidate.name,
+					ms(&|o| o.queue(WARMUP..END, 0.5)),
+					ms(&|o| o.queue(WARMUP..END, 0.95)),
+					ms(&|o| o.queue(WARMUP..END, 0.99)),
+					ms(&|o| o.queue(WARMUP..DROP, 0.99)),
+					avg(alone.iter().map(|o| o.utilization(&preset, WARMUP..END))) * 100.0,
+					avg(alone.iter().map(|o| o.utilization(&preset, DROP..RESTORE))) * 100.0,
+					ms(&|o| o.peak().0),
+					latency(alone.iter().map(|o| o.reaction)),
+					latency(alone.iter().map(Outcome::drained)),
+					avg(alone.iter().map(|o| o.dropped as f64)),
+					avg(shared.iter().map(Outcome::share)) * 100.0,
+					avg(alone.iter().map(|o| o.probe_bytes as f64)),
+				);
+			}
 		}
 	}
 }
