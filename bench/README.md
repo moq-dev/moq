@@ -1117,11 +1117,9 @@ The Instructions workflow counts each deterministic bench's instructions every
 night on `main`, under stock Valgrind on a hosted runner, through
 [swole](https://github.com/kixel-ai/swole). Each
 benchmark runs alone in its own Valgrind process and counts once, so a change of
-a few percent shows without pairing. Some counts still move
-between runs of the same code: some benches read the wall clock and follow the
-host's load, by up to 32%, and some shift with the checkout's path
-([quest](/quest/0.22.0/repeatable-instruction-counts.md)). CI counts one benchmark
-at a time (`--jobs 1`), so a bisect step counts under the nightly's load. Beside
+a few percent shows without pairing. swole pins each counted process's randomness
+and clock and launches it from constant-length paths, so the same code counts the
+same at any `--jobs`, host load, or checkout path. Beside
 each count, swole writes its estimated cycles, which weigh Callgrind's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and
 holds whatever another thread ran beside the call, which swole counts five
@@ -1153,12 +1151,7 @@ simulated CPU, glibc's tunables, the Valgrind version, the library swole preload
 into each counted process to pin its randomness and clock, and the cache and
 branch simulation with its cycle model, which swole's flake input pins. Counts
 compare only within one fingerprint, and a bump that moves any of them starts
-new series. A matching fingerprint reproduces CI's counts only when the
-bench executables' directory is as long as CI's: some counts follow that
-path's length, which still lands on the heap
-([kixel-ai/swole#121](https://github.com/kixel-ai/swole/issues/121)). To
-reproduce a nightly count, set `CARGO_TARGET_DIR` to an absolute path of 32
-characters, as long as `/home/runner/work/moq/moq/target`. On x86-64 Linux:
+new series. A matching fingerprint reproduces CI's counts exactly. On x86-64 Linux:
 
 ```bash
 nix develop --command just rs instructions fingerprint
@@ -1174,10 +1167,8 @@ names the missing ones on stderr and in a GitHub Actions job summary, failing
 only when the commit has none of them. `compare` counts the base and the working tree from one
 worktree under `~/.cache/swole`, so a path the build compiles in moves
 neither side, and selects each side's packages and targets from what that side
-has, so a package or target only one side has reads as added or removed. Both
-sides' executables share one path, so a change it reports repeats at any
-`--jobs`, though its counts match a nightly's only as above. It keeps the worktree and its build for
-the next compare; delete the directory, then `git worktree prune`, to reclaim
+has, so a package or target only one side has reads as added or removed. It
+keeps the worktree and its build for the next compare; delete the directory, then `git worktree prune`, to reclaim
 them.
 
 ### Kixel Quest
