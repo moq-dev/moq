@@ -2805,8 +2805,15 @@ impl<R: Route> Conn<R> {
 
 	fn pto_time_and_space(&self, now: Instant, path: R::Path) -> Option<(Instant, SpaceId)> {
 		let p = &self.paths[path];
-		let backoff = |max| 2u32.pow(p.pto_count.min(max));
-		let duration = p.data.rtt.pto_base() * backoff(MAX_BACKOFF_EXPONENT);
+		let base = p.data.rtt.pto_base();
+		// ApplicationData adds max_ack_delay, and backs off no further than its own cap.
+		let duration = |space| match space {
+			SpaceId::Data => {
+				(base + self.ack_frequency.max_ack_delay_for_pto())
+					* 2u32.pow(p.pto_count.min(MAX_DATA_BACKOFF_EXPONENT))
+			}
+			_ => base * 2u32.pow(p.pto_count.min(MAX_BACKOFF_EXPONENT)),
+		};
 
 		let spaces = &p.spaces;
 		// A client with nothing in flight arms a PTO while the server may be held by its
@@ -2818,7 +2825,7 @@ impl<R: Route> Conn<R> {
 				_ => SpaceId::Initial,
 			};
 			if spaces.has(space) {
-				return Some((now.saturating_add(duration), space));
+				return Some((now.saturating_add(duration(space)), space));
 			}
 		}
 
@@ -2843,14 +2850,6 @@ impl<R: Route> Conn<R> {
 			{
 				since = since.max(fired);
 			}
-			// ApplicationData adds max_ack_delay, and backs off no further than its own cap.
-			let duration = match space {
-				SpaceId::Data => {
-					let backoff = backoff(MAX_DATA_BACKOFF_EXPONENT);
-					(p.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto()) * backoff
-				}
-				_ => duration,
-			};
 			// While another path could take over, a probe timeout that decides whether the path went
 			// silent counts from the oldest packet the peer has not answered, which later sends would
 			// otherwise push back
@@ -2861,7 +2860,7 @@ impl<R: Route> Conn<R> {
 			{
 				since = since.min(oldest);
 			}
-			let pto = since.saturating_add(duration);
+			let pto = since.saturating_add(duration(space));
 			if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
 				result = Some((pto, space));
 			}

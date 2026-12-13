@@ -432,7 +432,10 @@ fn capped_probe_timeouts_stop_growing_the_sent_history() {
 	let _guard = subscribe();
 	let early = unacknowledged_excess(false, 14);
 	let late = unacknowledged_excess(false, 28);
-	assert!(late <= early, "{late} bytes past the window after 28 s, {early} after 14 s");
+	assert!(
+		late <= early,
+		"{late} bytes past the window after 28 s, {early} after 14 s"
+	);
 }
 
 /// A short header, PING, IMMEDIATE_ACK, padding for header protection and the AEAD tag
