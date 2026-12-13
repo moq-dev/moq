@@ -2705,7 +2705,8 @@ struct Legacy {
 	broadcast: crate::broadcast::Consumer,
 	name: String,
 	/// The name's datagram track, asked for beside the stream track: `None` until asked, as
-	/// a relayed broadcast's stays, and `Some(None)` once a handler refused it.
+	/// a relayed broadcast's stays, and `Some(None)` once a handler refused it. Held as a
+	/// lookup, so it counts no subscription until a SUBSCRIBE sets its priority.
 	datagrams: Option<Option<datagram::Consumer>>,
 	/// A SUBSCRIBE's: the holds its datagram track is read from (see [`HeldDatagrams`]).
 	held: Option<HeldDatagrams>,
@@ -2767,7 +2768,7 @@ impl Legacy {
 			}
 			// So is a name nothing can answer yet, such as before a handler exists: only a
 			// handler's refusal is final.
-			let Ok(consumer) = this.broadcast.datagrams(&this.name) else {
+			let Ok(consumer) = this.broadcast.datagrams_lookup(&this.name) else {
 				return Poll::Pending;
 			};
 			this.datagrams = Some(Some(consumer));
@@ -2800,7 +2801,7 @@ impl Legacy {
 		}
 		let asked = match legacy.datagrams.take() {
 			Some(asked) => asked,
-			None => legacy.broadcast.datagrams(&legacy.name).ok(),
+			None => legacy.broadcast.datagrams_lookup(&legacy.name).ok(),
 		};
 		Ok(legacy.adopt(asked.ok_or(err)?))
 	}
