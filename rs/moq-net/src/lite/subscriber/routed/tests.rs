@@ -1184,7 +1184,8 @@ fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
 
 /// A limit change re-files only the claims a changed prefix reaches, which leaves every
 /// claim filed where re-filing them all would: checked over seeded runs of claims and limits
-/// drawn from one small tree, so they nest, overlap, and repeat.
+/// drawn from one small tree, so they nest, overlap, and repeat, on origins with and without
+/// exact paths.
 #[kio::test]
 async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 	const PATHS: [&str; 10] = ["a", "a/b", "a/b!", "a/b!/c", "a/b/c", "a/c", "b", "b/a", "b/a/d", "c"];
@@ -1195,8 +1196,12 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 		seed ^= seed << 17;
 		(seed % below as u64) as usize
 	};
-	for _ in 0..128 {
-		let (subscriber, _consumer) = subscriber();
+	for run in 0..128 {
+		let (mut subscriber, _consumer) = subscriber();
+		if run % 2 == 1 {
+			let exact: Vec<Path> = (0..4).map(|_| Path::new(PATHS[next(PATHS.len())]).unwrap()).collect();
+			subscriber.origin = subscriber.origin.scope_exact("", &exact).unwrap();
+		}
 		let mut routed = asking(&subscriber, &Permit::default());
 		for _ in 0..next(12) {
 			let start = Wire::Start {
