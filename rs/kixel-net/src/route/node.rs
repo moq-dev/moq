@@ -553,6 +553,17 @@ impl Node {
 		}
 	}
 
+	/// Whether the node refuses every request for `broadcast` naming no node: it knows the
+	/// claims of its tier, and none of them is available, as when a newer epoch no route
+	/// reaches outranks an older one it still holds a way to.
+	///
+	/// A scoped reader that never saw the newer epoch may also miss its withdrawal.
+	/// After a refusal it waits for a change to its covering routes, so it may need a
+	/// fresh request once the tier clears.
+	pub fn blocks(&self, broadcast: &Broadcast) -> bool {
+		self.lock().router.blocks(broadcast)
+	}
+
 	/// Let go of everything closed sessions left behind, which nothing serves again once
 	/// nothing owns the origin: each claim goes offline, so no reader waits on it.
 	pub fn release_orphans(&self) {
