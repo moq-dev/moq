@@ -1,6 +1,7 @@
 [workspace]
 # Bump only workspace crates: third-party Cargo.lock upgrades come through
-# Dependabot on main (with its supply-chain cooldown) and reach release via cuts,
-# since unreviewed lock upgrades on release-plz PRs fail release's merge gate.
+# Dependabot on main (with its supply-chain cooldown) and reach release via cuts
+# or backports, since unreviewed lock upgrades on release-plz PRs fail release's
+# merge gate.
 dependencies_update = false
 git_release_enable = false
