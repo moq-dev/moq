@@ -550,7 +550,8 @@ impl Track {
 			if self.declared.is_some() || depth.is_some() {
 				self.release(name, jitter, true)?;
 			}
-			self.declared = depth.map(DeclaredClock::new);
+			let prior = self.declared.take();
+			self.declared = depth.map(|depth| DeclaredClock::after(prior, depth));
 			// The frame was just read, or is the first, held while the source read no further.
 			self.declared_group = self.source.group();
 		}
@@ -586,11 +587,14 @@ impl Track {
 		}
 		let pts = pending.frame.timestamp;
 		let high = (self.high).and_then(|(restart, high)| (restart == pending.restart).then_some(high));
+		// A keyframe presents after every frame of the groups before it (its leading pictures
+		// present before it but trail it in decode order), which a short group's clock, holding
+		// no more than the depth frames, cannot tell.
 		let stepped = high.is_some_and(|high| pts < high)
 			&& match self.kind {
 				Kind::Video(_) => (self.declared)
 					.as_ref()
-					.is_some_and(|clock| clock.reorders_past(to_ticks(pts))),
+					.is_some_and(|clock| pending.frame.keyframe || clock.reorders_past(to_ticks(pts))),
 				_ => true,
 			};
 		if stepped {
@@ -5960,7 +5964,8 @@ mod tests {
 				track.declared = track.declared.take().map(super::DeclaredClock::restart);
 			}
 			if keyframe {
-				track.declared = reorder.map(super::DeclaredClock::new);
+				let prior = track.declared.take();
+				track.declared = reorder.map(|depth| super::DeclaredClock::after(prior, depth));
 			}
 			let pts = super::to_ticks(ms(at));
 			match &mut track.declared {
@@ -6017,6 +6022,24 @@ mod tests {
 			0,
 			"in-bound reordering past the delay"
 		);
+		// A group no deeper than the depth holds too few frames to bound a reorder, but a keyframe
+		// presents after every frame before it.
+		let short = [(10_000, true), (10_040, false), (9_000, true), (9_040, false)];
+		assert_eq!(video_steps(Some(2), &short).await, 1, "a short group stepped back");
+		// Open-GOP leading pictures present before their keyframe, after the group before.
+		let open = [
+			(10_000, true),
+			(10_160, false),
+			(10_080, false),
+			(10_040, false),
+			(10_120, false),
+			(10_360, true),
+			(10_240, false),
+			(10_200, false),
+			(10_280, false),
+			(10_320, false),
+		];
+		assert_eq!(video_steps(Some(2), &open).await, 0, "open-GOP leading pictures");
 	}
 
 	/// Video that declares no `reorder` is left as it is: neither a deep reorder nor a step back

@@ -1345,8 +1345,9 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 }
 
 /// A rendition that declares its reorder depth decodes each group from that group's frames: its
-/// first frames a tick apart below its earliest presentation, wrapping the 33-bit DTS below the
-/// timeline's zero, and the rest at its presentation slots.
+/// first frames a frame period apart below its earliest presentation, wrapping the 33-bit DTS
+/// below the timeline's zero, and the rest at its presentation slots. The first group, with no
+/// cadence before it, steps by the least spacing of its frames held, two frames in a B-pyramid.
 #[tokio::test(start_paused = true)]
 async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let (mut export, _keep) = export_declared(2, &[&[0, 160, 80, 40, 120], &[400, 560, 480, 440, 520]]).await;
@@ -1360,13 +1361,13 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	assert_eq!(
 		video_pes_timing(&bytes),
 		[
-			(ms(0), wrap - 2),
-			(ms(160), wrap - 1),
+			(ms(0), wrap - ms(160)),
+			(ms(160), wrap - ms(80)),
 			(ms(80), 0),
 			(ms(40), ms(40)),
 			(ms(120), ms(80)),
-			(ms(400), ms(400) - 2),
-			(ms(560), ms(400) - 1),
+			(ms(400), ms(320)),
+			(ms(560), ms(360)),
 			(ms(480), ms(400)),
 			(ms(440), ms(440)),
 			(ms(520), ms(480)),
@@ -1395,8 +1396,8 @@ async fn trimmed_leading_pictures_keep_their_slots() {
 	assert_eq!(
 		kept[5..],
 		[
-			(ms(400), ms(320) - 2),
-			(ms(320), ms(320) - 1),
+			(ms(400), ms(240)),
+			(ms(320), ms(280)),
 			(ms(360), ms(320)),
 			(ms(560), ms(360)),
 			(ms(480), ms(400)),
