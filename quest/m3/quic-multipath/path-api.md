@@ -8,9 +8,9 @@ the path limit in `transport::Config`, the `path` module, `Connection`'s path
 methods and per-path stats, the five RFC 10069 frame counters in
 `FrameStats`, and `Transmit`'s local handle. The handle is the one breaking
 change, so this lands in the cycle's breaking phase. A connection that did
-not negotiate multipath stays within
-[the kuic performance rule](/rs/kuic/AGENTS.md)'s 1% bound, and a negotiated
-one within the budget `rs/kuic/README.md` records.
+not negotiate multipath explains every row that rose, per
+[the kuic performance rule](/rs/kuic/AGENTS.md), and a negotiated
+one stays within the budget `rs/kuic/README.md` records.
 
 This is the sans-IO crate only. Drivers, config, and built binaries are
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md).

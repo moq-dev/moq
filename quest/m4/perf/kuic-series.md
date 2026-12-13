@@ -56,7 +56,8 @@ What exists, to build on and not beside:
   their determinism. Nothing here redoes those.
 - **Wall clock, nightly.** Nightly's paired comparison times every bench
   on hosted runners and confirms a regression past 10%: right for a
-  shared VM, ten times too coarse for kuic's 1%.
+  shared VM, far too coarse for the fractions of a percent kuic's
+  exact counts resolve.
 - **A relay, by hand.** `just bench-relay BASE` and `just bench-profile
   instructions`. [Loaded cells](/quest/m4/perf/bench-loaded-cells.md)
   makes the latter refuse a figure another process disturbed; use its
