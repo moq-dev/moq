@@ -18297,6 +18297,67 @@ fn a_looked_up_time_range_reads_the_history() {
 	assert_eq!(read, [5, 7, 6]);
 }
 
+/// A time start on a track's own publisher holding no group yet asks its handler from 0
+/// rather than wait for a live group, while a received copy, whose upstream places the
+/// time, keeps waiting on it.
+#[test]
+#[cfg(feature = "async")]
+fn a_time_start_on_an_empty_track_asks_its_handler() {
+	for received in [false, true] {
+		let mut producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		if received {
+			producer.received();
+			producer.anchored();
+		}
+		let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]));
+		let waiter = kio::Waiter::noop();
+		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
+		let fill = dynamic.poll_requested_fill(&waiter);
+		if received {
+			assert!(fill.is_pending(), "a copy waits on its upstream");
+			continue;
+		}
+		let Poll::Ready(Ok(Some(start))) = fill else {
+			panic!("the time start asks for its group");
+		};
+		assert_eq!((start.start(), start.floor(), start.end()), (Position::group(5), 0, 6));
+		write_filled(start.accept(4, None), 4);
+		drop(start);
+		assert_eq!(drain_groups(&mut subscriber), [4], "the group containing the time");
+	}
+}
+
+/// A live group placing an empty track's time start before its lookup answers places it as
+/// with no handler, and the lookup is no longer wanted; one left unanswered as its handler
+/// goes waits on a group again.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_group_places_an_empty_tracks_time_start_first() {
+	let range = || replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]);
+	let waiter = kio::Waiter::noop();
+
+	let mut producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(range());
+	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
+	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the time start asks for its group");
+	};
+	write_group(&producer, 4);
+	assert_eq!(drain_groups(&mut subscriber), [4]);
+	assert_eq!(start.wanted(), None, "the live group answered it");
+
+	let mut producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(range());
+	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
+	drop(dynamic);
+	write_group(&producer, 4);
+	write_group(&producer, 3);
+	assert_eq!(drain_groups(&mut subscriber), [4], "placed by the first group to arrive");
+}
+
 /// A handler that can tell which group holds a time, as from an index, answers a time
 /// start with a group starting below it, down to the floor: the reader starts there and
 /// asks the keys after it as misses. Below the floor is outside the fill, since the

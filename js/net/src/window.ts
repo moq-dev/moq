@@ -1134,8 +1134,9 @@ export class Window {
 		span.start = start;
 		span.floored = floored;
 		span.waiting = false;
+		// A lookup asked while it waited gives way to the groups held placing it.
 		const floor = unresolved(at, start, floored, holdings);
-		if (floor !== undefined) span.looking = { time: at, floor };
+		span.looking = floor !== undefined ? { time: at, floor } : undefined;
 		this.#count(key, span);
 	}
 
@@ -1336,15 +1337,19 @@ export class Window {
 			if (found.kind === "group") {
 				span.start = found.group;
 				span.floored = true;
+				span.waiting = false;
 			} else if (found.kind === "dropped") {
 				// A floor is one past the group held below the time, which then holds it; from 0, no
 				// group starts at or before it, so the span reads from the time on.
 				span.start = found.floor > 0n ? found.floor - 1n : at;
 				span.floored = true;
+				span.waiting = false;
 			} else {
 				const containing = holdings.containing(at, this.#budgetOf(key));
 				span.start = typeof containing === "object" ? containing.at : 0n;
 				span.floored = typeof containing === "object";
+				// Still nothing held to place it: wait on a group again, as with no handler.
+				span.waiting = containing === "unknown" && !holdings.complete();
 				if (asked !== undefined) {
 					// Nothing held at or before the time any more, maybe nothing at all: the group containing
 					// it may start anywhere below the floor asked.
@@ -1499,8 +1504,11 @@ export class Window {
 			return;
 		}
 		if (start === "waiting") {
-			// Reads only the groups from its time until the groups held place it; see #startWaiting.
-			this.#count(key, { at, start: 0n, end, floored: false, waiting: true, budget });
+			// Reads only the groups from its time until the groups held place it; see #startWaiting. A
+			// handler serving the history may hold it already: look it up from the oldest key meanwhile,
+			// unless a group arriving first places it.
+			const looking = at !== undefined && holdings.looksUp?.() ? { time: at, floor: 0n } : undefined;
+			this.#count(key, { at, start: 0n, end, floored: false, looking, waiting: true, budget });
 			return;
 		}
 		// A time start the groups held can't place reads nothing until its lookup answers.

@@ -891,3 +891,34 @@ fn a_time_start_is_not_looked_up_without_a_history() {
 		]
 	);
 }
+
+/// A time start with no group held yet looks its group up from 0 while it waits on one:
+/// the first group arriving places it instead, and a lookup left unanswered waits on a
+/// group again, as with no handler.
+#[test]
+fn a_time_start_before_any_group_looks_up_while_it_waits() {
+	for answered in [false, true] {
+		let mut keys = Keys::default();
+		keys.looks_up = true;
+		let mut window = Window::new(&[range(time(500), None)], None, &keys);
+		assert_eq!(window.lookups().collect::<Vec<_>>(), [(500, 0)]);
+		if !answered {
+			assert!(window.found(500, Found::Unanswered, &keys));
+			assert_eq!(window.lookups().count(), 0);
+		}
+		keys.held.insert(400);
+		assert!(window.settle(Some(400), &keys));
+		assert_eq!(window.lookups().count(), 0, "answered: {answered}");
+		keys.held.insert(300);
+		window.settle(Some(400), &keys);
+		assert_eq!(
+			window.resolved(),
+			[Some(Resolved {
+				start: 400,
+				end: None,
+				floored: true
+			})],
+			"answered: {answered}"
+		);
+	}
+}

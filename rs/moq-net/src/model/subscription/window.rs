@@ -59,7 +59,7 @@ pub(in crate::model) trait Holdings {
 
 	/// Whether a [`Requests`](crate::track::Requests) handler serving the track's history
 	/// may look up a time its groups can't resolve: a time start before every group held
-	/// then waits on that lookup.
+	/// then waits on that lookup, and one with no group held yet looks up while it waits on one.
 	fn looks_up(&self) -> bool {
 		false
 	}
@@ -960,9 +960,10 @@ impl Window {
 		let mut span = self.spans.remove(&key).expect("a waiting span");
 		self.uncount(key, &span);
 		(span.start, span.floored, span.waiting) = (start, floored, false);
-		if let Some(floor) = unresolved(time, start, floored, holdings).filter(|_| span.asks) {
-			span.looking = Some(Looking { time, floor });
-		}
+		// A lookup asked while it waited gives way to the groups held placing it.
+		span.looking = unresolved(time, start, floored, holdings)
+			.filter(|_| span.asks)
+			.map(|floor| Looking { time, floor });
 		self.count(key, span);
 	}
 
@@ -1260,14 +1261,16 @@ impl Window {
 			let mut span = self.spans.remove(&key).expect("a span looking up its start");
 			self.uncount(key, &span);
 			let asked = span.looking.take().map(|looking| looking.floor);
-			(span.start, span.floored) = match found {
-				Found::Group(group) => (group, true),
+			(span.start, span.floored, span.waiting) = match found {
+				Found::Group(group) => (group, true, false),
 				// A floor is one past where the groups held placed it, which then holds it; from 0,
 				// no group starts at or before it, so the span reads from the time on.
-				Found::Dropped { floor } => (floor.checked_sub(1).unwrap_or(time), true),
+				Found::Dropped { floor } => (floor.checked_sub(1).unwrap_or(time), true, false),
 				Found::Unanswered => match holdings.containing(time, self.ranges[&key].budget()) {
-					Containing::At(start) => (start, true),
-					_ => (0, false),
+					Containing::At(start) => (start, true, false),
+					// Still nothing held to place it: wait on a group again, as with no handler.
+					Containing::Unknown if !holdings.complete() => (0, false, true),
+					_ => (0, false, false),
 				},
 			};
 			if let Found::Unanswered = found {
@@ -1404,8 +1407,13 @@ impl Window {
 			}
 			// Reads only the groups from its time until the groups held place it; see
 			// [`Self::start_waiting`].
+			// A handler serving the history may hold it already: look it up from the oldest key
+			// meanwhile, unless a group arriving first places it.
 			Placed::Waiting => {
-				let span = Span::new(anchor, asks, 0, end, false, budget, None);
+				let looking = anchor
+					.filter(|_| asks && holdings.looks_up())
+					.map(|time| Looking { time, floor: 0 });
+				let span = Span::new(anchor, asks, 0, end, false, budget, looking);
 				self.count(key, Span { waiting: true, ..span });
 				return;
 			}
