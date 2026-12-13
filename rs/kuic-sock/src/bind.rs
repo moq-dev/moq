@@ -594,7 +594,10 @@ mod tests {
 		}
 
 		if let Err(err) = tcp("[::]:0".parse().unwrap()) {
-			panic!("failed to bind IPv6 TCP listener past {} IPv6 holders: {err}", holders.len());
+			panic!(
+				"failed to bind IPv6 TCP listener past {} IPv6 holders: {err}",
+				holders.len()
+			);
 		}
 	}
 
