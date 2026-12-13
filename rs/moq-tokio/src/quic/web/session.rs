@@ -1930,14 +1930,20 @@ mod tests {
 		let (err, code) = connect_stream_end(&[0x00, 0x05, 0x01], |send| drop(send.finish())).await;
 		assert!(matches!(err, Error::Http3 { code: 0x010e, .. }), "{err:?}");
 		assert_eq!(code, 0x010e);
-		assert!(logs_contain("failed to read capsule"), "a truncated capsule was not reported");
+		assert!(
+			logs_contain("failed to read capsule"),
+			"a truncated capsule was not reported"
+		);
 	}
 
 	/// A CONNECT stream finished without a capsule closes the session cleanly with code 0.
 	#[tokio::test]
 	async fn connect_fin_without_capsule_closes_cleanly() {
 		let (err, code) = connect_stream_end(&[0x21, 0x00], |send| drop(send.finish())).await;
-		assert!(matches!(err, Error::Closed(0, ref reason) if reason.is_empty()), "{err:?}");
+		assert!(
+			matches!(err, Error::Closed(0, ref reason) if reason.is_empty()),
+			"{err:?}"
+		);
 		assert_eq!(code, web_transport_proto::error_to_http3(0));
 	}
 
@@ -1953,7 +1959,11 @@ mod tests {
 				|err| matches!(err, Error::Closed(0, reason) if reason.is_empty()),
 				web_transport_proto::error_to_http3(0),
 			),
-			(wt7, |err| matches!(err, Error::Closed(7, reason) if reason.is_empty()), wt7),
+			(
+				wt7,
+				|err| matches!(err, Error::Closed(7, reason) if reason.is_empty()),
+				wt7,
+			),
 			(
 				0x0102,
 				|err| matches!(err, Error::Http3 { code: 0x0102, reason } if reason.is_empty()),
