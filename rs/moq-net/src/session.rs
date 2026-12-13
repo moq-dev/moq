@@ -995,11 +995,10 @@ impl Supervisor {
 				crate::transport::CloseKind::Closed if err.session_error().is_none() => None,
 				_ => return Poll::Ready(self.version.transport_error(err)),
 			},
-			// A peer that is gone never lets some transports confirm a close, such as a
-			// WebTransport close waiting for its capsule's acknowledgement until the idle
-			// timeout. So a close this side sent, by a handle or the protocol, ends the
-			// session after three round trips and at least [`CLOSE_GRACE`], the time a live
-			// peer takes; the transport goes on delivering it on its own.
+			// A peer that is gone may never let a transport confirm a close, so a close this
+			// side sent, by a handle or the protocol, ends the session after three round trips
+			// and at least [`CLOSE_GRACE`], the time a live peer takes, however long the
+			// transport takes; the transport goes on delivering it on its own.
 			Poll::Pending => {
 				if self.unconfirmed.is_none() && self.session.closing().is_sent() {
 					let rtt = self.session.metrics().rtt().unwrap_or_default();
@@ -1512,13 +1511,20 @@ impl Slots {
 	/// they would run past the cap.
 	pub(crate) fn take(&self, count: usize) -> Result<Slot, Error> {
 		use std::sync::atomic::Ordering;
-		let held = self
-			.live
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-				live.checked_add(count).filter(|held| *held <= self.max)
-			})
-			.map_err(|_| Error::TooManyRequests)?
-			+ count;
+		let mut live = self.live.load(Ordering::Acquire);
+		let held = loop {
+			let held = live
+				.checked_add(count)
+				.filter(|held| *held <= self.max)
+				.ok_or(Error::TooManyRequests)?;
+			match self
+				.live
+				.compare_exchange_weak(live, held, Ordering::AcqRel, Ordering::Acquire)
+			{
+				Ok(_) => break held,
+				Err(actual) => live = actual,
+			}
+		};
 		Ok(self.held(held, count))
 	}
 

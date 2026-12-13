@@ -28,6 +28,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A finished archive replay settles when its newest group was dropped](/quest/0.22.0/archive-finish-pruned-newest.md) - PR #11455 exposed this parity blind spot
 - [Fetch dropped runs above the newest received group on unbounded sparse tracks](/quest/0.22.0/dropped-run-above-newest-fetch.md) - tracks `#10214`
 - [Check moq-net bounded histories once per candidate with klaw::History](/quest/0.22.x/net-klaw-history-models.md) - later `klaw::History` migration touching `publisher_accounting.rs`
