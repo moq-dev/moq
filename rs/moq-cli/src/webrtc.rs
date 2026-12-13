@@ -171,6 +171,7 @@ mod tests {
 	/// published its catalog yet, and never announces a pull that fails before then.
 	#[tokio::test]
 	async fn a_whep_pull_hides_its_broadcast_until_the_catalog_exists() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let consumer = origin.consume();
 		let mut announced = consumer.announced();

@@ -1092,7 +1092,7 @@ mod test {
 	/// A program a later PAT adds publishes, one it drops retires alone, its catalog finished and
 	/// its broadcast closed, and one it restores publishes a new identity that counts on from the
 	/// retired one, while the program no PAT touched runs throughout.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn programs_follow_the_pat() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -1139,6 +1139,7 @@ mod test {
 	/// than ending on that program's refusal, and the program after it keeps reading its PIDs.
 	#[test]
 	fn a_dropped_program_does_not_end_the_multiplex() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1166,6 +1167,7 @@ mod test {
 	/// PMT arrives. One whose PMT arrives listing no stream is not late.
 	#[test]
 	fn a_late_pmt_ends_only_its_own_program() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1216,6 +1218,7 @@ mod test {
 	/// still wait on it.
 	#[test]
 	fn a_late_pmt_on_a_running_programs_pid_counts_once() {
+		let _clock = crate::clock::mock();
 		let pmt_error = |listed: &[(u16, u16)]| {
 			let origin = crate::source::produce_origin();
 			let mut programs = Programs::new(
@@ -1243,6 +1246,7 @@ mod test {
 	/// section with a bad CRC still restarts the interval, so it counts as a CRC error alone.
 	#[test]
 	fn a_late_pmt_with_a_bad_crc_counts_only_its_crc() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1267,6 +1271,7 @@ mod test {
 	/// that added it.
 	#[test]
 	fn a_late_pmt_times_on_from_a_retired_programs_pid() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1303,6 +1308,7 @@ mod test {
 	/// which that program delivers itself at the next picture, so the picture counts once.
 	#[test]
 	fn a_picture_a_retired_program_flushed_counts_once() {
+		let _clock = crate::clock::mock();
 		const H264: u8 = 0x1b;
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -1338,6 +1344,7 @@ mod test {
 	/// still running no longer carry, though one keeps its clock and its row there.
 	#[test]
 	fn a_picture_a_retired_program_flushed_alone_counts() {
+		let _clock = crate::clock::mock();
 		const H264: u8 = 0x1b;
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -1375,6 +1382,7 @@ mod test {
 	/// any program, so a bad CRC on it counts for the programs still waiting on that PID.
 	#[test]
 	fn a_section_a_moved_program_left_unfinished_counts() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1406,6 +1414,7 @@ mod test {
 	/// still running is that program's to count, and its own PMT PID keeps its count.
 	#[test]
 	fn a_retired_program_keeps_what_it_alone_counted() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1437,6 +1446,7 @@ mod test {
 	/// earliest reader's count stands, while they all run and as they leave.
 	#[test]
 	fn programs_sharing_a_stream_count_it_once() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1468,6 +1478,7 @@ mod test {
 	/// than timing the PID only from its own next PTS.
 	#[test]
 	fn a_pts_outage_counts_on_across_a_handover() {
+		let _clock = crate::clock::mock();
 		#[derive(PartialEq)]
 		enum Leave {
 			Stay,
@@ -1646,6 +1657,7 @@ mod test {
 	/// listing it run and as one leaves.
 	#[test]
 	fn a_stream_refused_without_a_pcr_counts_once() {
+		let _clock = crate::clock::mock();
 		const SECTIONS: u8 = 0x05;
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -1670,6 +1682,7 @@ mod test {
 	/// units and the clock's PCR checks, each from the program reading it that way.
 	#[test]
 	fn a_pid_read_as_a_clock_and_a_stream_counts_both() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1712,6 +1725,7 @@ mod test {
 	/// the picture counts once.
 	#[test]
 	fn a_picture_a_dropped_route_flushed_counts_once() {
+		let _clock = crate::clock::mock();
 		const H264: u8 = 0x1b;
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -1747,6 +1761,7 @@ mod test {
 	/// at once: the programs left read on, their own PIDs and the shared ones alike.
 	#[test]
 	fn a_pat_dropping_several_programs_keeps_the_rest_reading() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1786,6 +1801,7 @@ mod test {
 	/// same bytes fed in two calls announce it, so the input declared a track.
 	#[test]
 	fn a_program_that_starts_and_leaves_in_one_call_is_announced() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1805,6 +1821,7 @@ mod test {
 	/// one, even when it lists none of them.
 	#[test]
 	fn a_pat_naming_another_transport_stream_is_refused() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1925,7 +1942,7 @@ mod test {
 
 	/// A PAT too big for one packet is read whole, so the program listed in its second packet
 	/// publishes, and the forty-nine without a PMT start nothing.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_pat_spanning_two_packets_is_read_whole() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -1996,7 +2013,7 @@ mod test {
 
 	/// A PAT in two sections starts both programs, each handed the whole table
 	/// rather than only the section that completed it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_pat_in_two_sections_starts_every_program() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -2060,7 +2077,7 @@ mod test {
 
 	/// A PAT naming a thousand programs starts only the two whose PMTs the input carries, even
 	/// where an undescribed program shares a described one's PMT PID.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn only_programs_a_pmt_describes_publish() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -2104,7 +2121,7 @@ mod test {
 
 	/// A later PAT moves a waiting program to its new PMT PID and drops one it no longer lists,
 	/// so neither the stale PMT nor the dropped program's PMT starts anything.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_later_pat_revises_the_waiting_programs() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -2135,7 +2152,7 @@ mod test {
 	}
 
 	/// Of two revisions of a PMT in one packet, the program starts on the later.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_program_starts_on_the_last_pmt_in_its_packet() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -2155,7 +2172,7 @@ mod test {
 
 	/// A PMT spanning two packets starts its program, which carries on from the first packet
 	/// rather than reading the second alone.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_pmt_spanning_two_packets_starts_its_program() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
@@ -2180,6 +2197,7 @@ mod test {
 	/// do, including after a PAT moves a started program onto a waiting one's PID.
 	#[test]
 	fn a_corrupt_pmt_counts_once_whoever_reads_it() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -2303,6 +2321,7 @@ mod test {
 	/// replaces it rather than resuming into it.
 	#[test]
 	fn every_program_names_its_own_identity() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -2329,6 +2348,7 @@ mod test {
 	/// so a relay that queries it the moment it is announced finds them.
 	#[test]
 	fn a_program_announces_once_it_declares_its_tracks() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -2377,6 +2397,7 @@ mod test {
 	/// there must fail without making an empty program discoverable.
 	#[test]
 	fn input_ending_after_pmts_but_before_media_fails_unannounced() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -2441,6 +2462,7 @@ mod test {
 	/// continuity chain, so a counter gap right after its PMT still counts.
 	#[test]
 	fn a_shared_pid_keeps_its_chain_when_another_program_claims_it() {
+		let _clock = crate::clock::mock();
 		const MP2: u8 = 0x03;
 		let es = |cc: u8| {
 			let mut pkt = vec![0x47, 0x00, 0x61, 0x10 | cc];
@@ -2473,7 +2495,7 @@ mod test {
 	/// The input is held until the PAT is whole, then each program publishes as its own
 	/// broadcast carrying only that program, its catalog clock anchored on its own first frame
 	/// apart on one shared clock.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn every_program_publishes_its_own_broadcast() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(

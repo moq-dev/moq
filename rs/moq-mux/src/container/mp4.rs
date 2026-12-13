@@ -1322,7 +1322,7 @@ fn sample_table(stsd: &mp4_atom::Stsd, track: &Written, timeline: &Timeline) -> 
 
 #[cfg(test)]
 mod tests {
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn received_metadata_is_bounded() {
 		use crate::container::fmp4::metadata::tests::{attacks, measure};
 		use mp4_atom::Encode;

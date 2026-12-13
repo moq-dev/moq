@@ -268,6 +268,8 @@ mod tests {
 	/// A multiplex refusal names the flag that resolves it; other errors pass through unchanged.
 	#[test]
 	fn a_multiplex_suggests_the_program_flag() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = moq_mux::container::ts::Import::new(broadcast, catalog.reserve());

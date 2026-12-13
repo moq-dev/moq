@@ -927,6 +927,7 @@ mod test {
 	use super::*;
 
 	fn open() -> (Passthrough, crate::catalog::Producer<super::super::Ext>) {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config =
 			crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());
@@ -1018,6 +1019,7 @@ mod test {
 	/// that was there before, which this passthrough never measured.
 	#[test]
 	fn a_rate_recorded_by_another_lane_is_kept() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config =
 			crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());

@@ -183,6 +183,7 @@ fn run(data: &[u8]) -> crate::catalog::hang::Catalog {
 }
 
 fn try_run(data: &[u8]) -> crate::Result<crate::catalog::hang::Catalog> {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
@@ -194,6 +195,7 @@ fn try_run(data: &[u8]) -> crate::Result<crate::catalog::hang::Catalog> {
 
 // A supported malformed track must fail the import, even beside a usable track.
 fn assert_out_of_range(track: MatroskaSpec, field: &str) {
+	let _clock = crate::clock::mock();
 	for reverse in [false, true] {
 		let mut tracks = vec![track_entry_audio_opus(1, 48_000.0, 2), track.clone()];
 		if reverse {
@@ -301,6 +303,7 @@ fn numeric_range_representable_values_keep_existing_conversion() {
 
 #[test]
 fn numeric_range_unsupported_codecs_are_refused() {
+	let _clock = crate::clock::mock();
 	use MatroskaSpec::*;
 	for (kind, codec, fields) in [
 		(
@@ -560,6 +563,7 @@ fn container_aspect_display_dimensions_and_crop() {
 }
 
 fn assert_invalid_aspect(data: &[u8], context: &str) {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -615,7 +619,7 @@ fn container_aspect_malformed_track_is_not_skipped() {
 	}
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn container_aspect_unsupported_role_keeps_audio() {
 	use MatroskaSpec::*;
 	for reverse in [false, true] {
@@ -951,6 +955,7 @@ fn test_mp3_catalog() {
 
 #[test]
 fn unsupported_audio_codec_is_refused() {
+	let _clock = crate::clock::mock();
 	// Mix of supported (Opus) and unsupported (Vorbis) audio tracks. The Vorbis track
 	// must refuse the import, including when a usable Opus track precedes it.
 	let data = MkvBuilder::new()
@@ -1016,7 +1021,7 @@ async fn import_chunked(data: &[u8], chunk: usize) -> Imported {
 }
 
 /// Incomplete elements span chunks, and each completed block publishes exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn chunked_decode_publishes_each_block_once() {
 	let data = MkvBuilder::new()
 		.header("webm")
@@ -1044,7 +1049,7 @@ async fn chunked_decode_publishes_each_block_once() {
 
 /// A feed an hour into its own timeline publishes its block timestamps verbatim, and the
 /// catalog clock maps its first block to the arrival time.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn import_publishes_block_timestamps_on_an_arrival_clock() {
 	let data = MkvBuilder::new()
 		.header("webm")
@@ -1075,7 +1080,7 @@ async fn import_publishes_block_timestamps_on_an_arrival_clock() {
 
 /// A cluster that restarts the timeline is a new epoch: the import refuses the rewind rather
 /// than dropping it, keeping everything published before it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn import_refuses_a_restart() {
 	let data = MkvBuilder::new()
 		.header("webm")
@@ -1097,7 +1102,7 @@ async fn import_refuses_a_restart() {
 
 /// The catalog is first published at the first block, carrying the clock that block anchors,
 /// rather than at the Tracks element on a provisional clock a copy-once reader would keep.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn first_catalog_carries_the_anchored_clock() {
 	let data = MkvBuilder::new()
 		.header("webm")
@@ -1157,7 +1162,7 @@ fn text_entry(number: u64, codec: &str, language: &str, name: &str) -> MatroskaS
 }
 
 /// Opus packets packed like mkvmerge's laced audio blocks retain their boundaries and times.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn laced_opus_frames() {
 	use webm_iterable::matroska_spec::{BlockLacing, Frame};
 	for lacing in [BlockLacing::Xiph, BlockLacing::Ebml, BlockLacing::FixedSize] {
@@ -1213,7 +1218,7 @@ async fn laced_opus_frames() {
 	}
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lacing_requires_default_duration() {
 	use webm_iterable::matroska_spec::BlockLacing;
 	for duration in [None, Some(0)] {
@@ -1240,7 +1245,7 @@ async fn lacing_requires_default_duration() {
 	}
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn malformed_lacing_is_refused() {
 	use webm_iterable::matroska_spec::BlockLacing;
 	for (lacing, payload) in [
@@ -1489,6 +1494,7 @@ fn import_result(data: &[u8], initial: bool) -> crate::Result<()> {
 
 #[test]
 fn malformed_track_metadata_fails_through_the_container() {
+	let _clock = crate::clock::mock();
 	use MatroskaSpec::*;
 	let cases = [
 		TrackEntry(Master::Full(vec![TrackType(2), CodecID("A_OPUS".into())])),
@@ -1539,6 +1545,7 @@ fn malformed_track_metadata_fails_through_the_container() {
 
 #[test]
 fn duplicate_track_numbers_fail_even_for_skipped_roles() {
+	let _clock = crate::clock::mock();
 	use MatroskaSpec::*;
 	for second in [
 		track_entry_audio_opus(1, 44_100.0, 1),
@@ -1573,6 +1580,7 @@ fn duplicate_track_numbers_fail_even_for_skipped_roles() {
 
 #[test]
 fn invalid_timestamp_scales_are_refused() {
+	let _clock = crate::clock::mock();
 	for initial in [false, true] {
 		let zero = MkvBuilder::new()
 			.header("webm")
@@ -1591,6 +1599,7 @@ fn invalid_timestamp_scales_are_refused() {
 
 #[test]
 fn block_tick_overflow_is_refused_before_timestamp_conversion() {
+	let _clock = crate::clock::mock();
 	for (cluster, relative, scale) in [(u64::MAX, 1, 1), (u64::MAX, 0, 2)] {
 		for initial in [false, true] {
 			let data = MkvBuilder::new()
@@ -1627,6 +1636,8 @@ fn block_tick_overflow_is_refused_before_timestamp_conversion() {
 /// A subtitle cue's WebVTT length depends on its content, so no subtitle track is advertised.
 #[test]
 fn subtitle_tracks_are_refused_before_their_rendition() {
+	let _clock = crate::clock::mock();
+	let _clock = crate::clock::mock();
 	for codec in ["S_TEXT/UTF8", "S_TEXT/WEBVTT", "S_TEXT/ASS"] {
 		for reverse in [false, true] {
 			let mut tracks = vec![
@@ -1695,6 +1706,7 @@ async fn tiny_chunks_preserve_tracks_and_skip_only_unsupported_roles() {
 
 #[test]
 fn partial_track_metadata_is_refused_at_eof() {
+	let _clock = crate::clock::mock();
 	let data = MkvBuilder::new()
 		.header("webm")
 		.segment_start()
@@ -1720,6 +1732,7 @@ fn partial_track_metadata_is_refused_at_eof() {
 
 #[test]
 fn block_ticks_above_the_signed_range_are_not_misreported_as_negative() {
+	let _clock = crate::clock::mock();
 	for (cluster, relative) in [(i64::MAX as u64, 1i16), (u64::MAX, -1)] {
 		let data = MkvBuilder::new()
 			.header("webm")
@@ -1741,6 +1754,7 @@ fn block_ticks_above_the_signed_range_are_not_misreported_as_negative() {
 
 #[test]
 fn invalid_track_number_fields_are_refused() {
+	let _clock = crate::clock::mock();
 	use MatroskaSpec::*;
 	for (fields, duplicate) in [
 		(vec![TrackNumber(0)], false),
@@ -1908,6 +1922,7 @@ async fn multibyte_track_numbers_split_anywhere() {
 /// A CMAF `moof` describes a payload before it, so MKV import refuses CMAF before any rendition.
 #[test]
 fn cmaf_output_is_refused_before_its_rendition() {
+	let _clock = crate::clock::mock();
 	let data = MkvBuilder::new()
 		.header("webm")
 		.segment_start()
@@ -1996,6 +2011,7 @@ fn projection_and_stereo_mode_fill_the_catalog() {
 
 #[test]
 fn projection_and_stereo_mode_the_catalog_cannot_describe_are_refused() {
+	let _clock = crate::clock::mock();
 	use MatroskaSpec::*;
 	let quarter = 1 << 30;
 	let mut short = vec![0; 4];
@@ -2059,6 +2075,7 @@ fn opus_webm(head: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn opus_family_two_is_ambisonic() {
+	let _clock = crate::clock::mock();
 	let catalog = run(&opus_webm(ambisonic_head(4)));
 	let audio = catalog.audio.renditions.values().next().unwrap();
 	assert_eq!(audio.layout, Some(hang::catalog::AudioLayout::Ambisonic));
@@ -2082,6 +2099,7 @@ fn opus_family_two_is_ambisonic() {
 /// Opus, AV1, and AAC decoder configurations hold only what their supported layout defines.
 #[test]
 fn decoder_config_extras_are_refused() {
+	let _clock = crate::clock::mock();
 	use MatroskaSpec::*;
 	let mut extended = ambisonic_head(4);
 	extended.push(0);
@@ -2144,6 +2162,7 @@ fn decoder_config_extras_are_refused() {
 /// with its renditions, finished or not, so the catalog holds only the live generation's state.
 #[test]
 fn repeated_reinit_keeps_flat_state() {
+	let _clock = crate::clock::mock();
 	let data = MkvBuilder::new()
 		.header("webm")
 		.segment_start()

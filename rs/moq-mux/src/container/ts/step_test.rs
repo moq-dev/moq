@@ -136,6 +136,7 @@ fn feed(data: &[u8], chunk: usize) -> Result<Option<(Restart, Vec<u8>)>, super::
 
 /// An importer onto a fresh broadcast, with the catalog it must outlive.
 fn open() -> (crate::catalog::Producer<Ext>, Import<Ext>) {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(
 		&mut broadcast,

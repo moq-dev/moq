@@ -1603,7 +1603,7 @@ mod tests {
 		assert_eq!(other.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn redirected_master_resolves_against_its_final_url() {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1630,7 +1630,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn redirected_media_playlist_resolves_against_its_final_url() {
 		let (init, fragments) = fmp4_parts(1);
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1808,6 +1808,8 @@ mod tests {
 	/// Joining a live window must start near its edge, not replay the whole thing.
 	#[test]
 	fn first_anchor_joins_near_the_live_edge() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 10 - ANCHOR_SEGMENTS);
 	}
@@ -1815,6 +1817,8 @@ mod tests {
 	/// A window shorter than the rewind is consumed whole rather than skipped.
 	#[test]
 	fn first_anchor_takes_a_short_window_whole() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(0, 2, false)).unwrap(), 0);
 	}
@@ -1823,6 +1827,8 @@ mod tests {
 	/// it would end cleanly on a recording the import never followed.
 	#[test]
 	fn first_anchor_refuses_an_ended_playlist() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		for len in [2, 10] {
 			let mut track = track_state();
 			let err = track.anchor(&window(100, len, true)).unwrap_err();
@@ -1834,6 +1840,8 @@ mod tests {
 	/// when the playlist ends in the same reload.
 	#[test]
 	fn an_empty_live_join_resumes_at_its_first_segment() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(100, 0, false)).unwrap(), 0);
 		assert_eq!(track.anchor(&window(100, 1, true)).unwrap(), 0);
@@ -1841,6 +1849,8 @@ mod tests {
 
 	#[test]
 	fn contiguous_anchor_resumes_where_it_left_off() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(105);
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 5);
@@ -1851,6 +1861,8 @@ mod tests {
 	/// A followed playlist that ends keeps importing from where it left off, through its end.
 	#[test]
 	fn contiguous_anchor_follows_a_playlist_into_its_end() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(105);
 		assert_eq!(track.anchor(&window(100, 10, true)).unwrap(), 5);
@@ -1859,6 +1871,8 @@ mod tests {
 	/// An upstream sequence reset leaves us "ahead"; rejoin near the live edge.
 	#[test]
 	fn anchor_ahead_of_playlist_rejoins_near_the_live_edge() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(500);
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 10 - ANCHOR_SEGMENTS);
@@ -1869,6 +1883,8 @@ mod tests {
 	/// reset or an eviction, is rejoined near its edge and finishes: the live stream ended.
 	#[test]
 	fn a_followed_playlist_that_ends_is_rejoined() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 10 - ANCHOR_SEGMENTS);
 		track.next_sequence = Some(500);
@@ -1884,6 +1900,8 @@ mod tests {
 	/// Falling out of the window loses media either way; take everything still there.
 	#[test]
 	fn anchor_behind_playlist_resumes_from_the_oldest_segment() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(5);
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 0);
@@ -1893,6 +1911,8 @@ mod tests {
 	/// A window whose sequence runs past `u64` is refused before anything is anchored.
 	#[test]
 	fn anchor_refuses_a_window_past_the_last_sequence() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		let err = track.anchor(&window(u64::MAX, 1, false)).unwrap_err();
 		assert!(matches!(
@@ -1905,7 +1925,7 @@ mod tests {
 		assert!(!track.followed);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn variantless_master_is_not_treated_as_media() {
 		let dir = temp_dir();
 		let path = dir.join("master.m3u8");
@@ -2105,7 +2125,7 @@ mod tests {
 		assert_redacted(&err);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn imports_single_file_with_implicit_segment_ranges() {
 		let (init, fragments) = fmp4_parts(2);
 		let mut resource = init.clone();
@@ -2284,7 +2304,7 @@ mod tests {
 
 	/// A rendition that has stopped making progress is dropped after a few consecutive
 	/// failures, which closes its recorders and retires its catalog entries.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_persistently_failing_rendition_is_evicted() {
 		let (init, fragments) = fmp4_parts(2);
 		let mut resource = init.clone();
@@ -2320,7 +2340,7 @@ mod tests {
 
 	/// A segment the importer refuses ends the import, unwrapped or CMAF: it is not retried, and
 	/// the rendition is not evicted and rejoined as fresh tracks.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_malformed_segment_ends_the_import() {
 		for cmaf in [false, true] {
 			let dir = temp_dir();
@@ -2354,7 +2374,7 @@ mod tests {
 
 	/// A segment that fails before the importer reads any of it leaves the generation to retry,
 	/// while one that fails part way retires it, and the next pass rejoins through a new importer.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_segment_cut_short_retires_its_generation() {
 		let dir = temp_dir();
 		write_synth(&dir, &synth(true), "video", &[5_000_000, 7_000_000]);
@@ -2400,7 +2420,7 @@ mod tests {
 	}
 
 	/// A playlist or init segment, which must be held whole, is refused once it passes its bound.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn oversized_playlist_and_init_are_refused() {
 		let dir = temp_dir();
 		let path = dir.join("big.m3u8");
@@ -2430,7 +2450,7 @@ mod tests {
 
 	/// An ended rendition is never fetched again, so losing its playlist while its siblings
 	/// are still running cannot evict the finished rendition.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_ended_rendition_is_not_evicted() {
 		let (resource, playlist) = recording(2, false);
 		let dir = temp_dir();
@@ -2455,7 +2475,7 @@ mod tests {
 	/// prefix. m3u8-rs attaches `EXT-X-MAP` only to the segment right after the tag, so
 	/// without that replay the importer is never built and every segment fails with
 	/// `MissingMap`; the offset-less byte ranges would not resolve either.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn joins_mid_window_using_prefix_map_and_byte_ranges() {
 		// Every HLS segment starts a decodable group, as a real one does. The fixture
 		// interleaves per-track moofs, so only fragments 0, 1, 2 and 4 open a group;
@@ -2495,7 +2515,7 @@ mod tests {
 		assert_eq!(catalog.snapshot().video.renditions.len(), 1);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn map_change_replaces_importer_and_catalog_generation() {
 		let (init, fragments) = fmp4_parts(2);
 		let second_init = init.len() + fragments[0].len();
@@ -2752,7 +2772,7 @@ mod tests {
 
 	/// A contiguous `EXT-X-MAP` change while a TTML cue waits for the fragment that ends it fails
 	/// only the text track: the rendition keeps importing under the new init.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn contiguous_map_change_fails_only_a_held_cue() {
 		let dir = temp_dir();
 		let muxer = synth(false);
@@ -2798,7 +2818,7 @@ mod tests {
 
 	/// A segment truncated mid-sample right before a contiguous `EXT-X-MAP` change still stops the
 	/// import: only a held cue fails just its own track.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn contiguous_map_change_reports_a_truncated_segment() {
 		let dir = temp_dir();
 		let muxer = synth(false);
@@ -2838,7 +2858,7 @@ mod tests {
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn forward_discontinuity_preserves_source_time_and_identity() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -2853,7 +2873,7 @@ mod tests {
 
 	/// A playlist that moved past segments rejoins at the next one, and every later keyframe still
 	/// opens a group of its own.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_media_sequence_jump_keys_each_later_group_at_its_keyframe() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -2993,7 +3013,7 @@ mod tests {
 	/// CMAF, with or without the discontinuity the source should have signalled, and
 	/// without publishing anything for it: the track keeps its media and its name, and no group
 	/// (not even an aborted one) opens for the refused segment.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn timestamp_reset_is_refused() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -3015,7 +3035,7 @@ mod tests {
 
 	/// A decode failure, here a rewind, ends the import at once, even while a sibling rendition
 	/// is healthy: it is not retried, and the rendition is not evicted and rejoined as fresh tracks.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_decode_failure_ends_the_import() {
 		let dir = temp_dir();
 		write_synth(&dir, &synth(true), "video", &[5_000_000, 7_000_000]);
@@ -3060,7 +3080,7 @@ mod tests {
 	/// A different `EXT-X-MAP` resource, even with identical bytes.
 	const CHANGED_MAP: &str = "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"other.mp4\"\n";
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn changed_map_discontinuity_publishes_a_fresh_identity() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -3174,7 +3194,7 @@ mod tests {
 
 	/// A master with a separate audio rendition: variants publish video only, the
 	/// alternate rendition publishes audio only.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn discover_splits_separate_audio() {
 		let master = "#EXTM3U\n\
 			#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",URI=\"audio.m3u8\"\n\
@@ -3189,7 +3209,7 @@ mod tests {
 		assert!(audio.select.has_audio() && !audio.select.has_video());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn discovery_logs_redact_playlist_credentials() {
 		let audio = signed(&Url::parse("https://example.com/audio.m3u8").unwrap());
@@ -3211,7 +3231,7 @@ mod tests {
 
 	/// A master whose variant carries muxed A/V (no separate audio group) publishes
 	/// every track.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn discover_muxed_variant_keeps_both() {
 		let master = "#EXTM3U\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"avc1.4d401f\"\n\
@@ -3226,7 +3246,7 @@ mod tests {
 	/// The catalog consumer jumps to the newest snapshot, so this looks while the second
 	/// rendition's playlist is still withheld: on a pass that publishes early, that read is
 	/// already the first catalog, and it must list every rendition.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn first_catalog_lists_every_rendition() {
 		let (init, fragments) = fmp4_parts(2);
 		let mut media = init.clone();
