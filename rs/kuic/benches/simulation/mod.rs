@@ -51,10 +51,14 @@ impl Outcomes {
 
 /// Fixed Nightly cases, or exactly the local replay seed.
 pub fn seeds() -> Vec<u64> {
-	match std::env::var("KIO_SIM_SEED") {
-		Ok(seed) => vec![seed.parse().expect("KIO_SIM_SEED must be a u64")],
-		Err(std::env::VarError::NotPresent) => vec![1, 7],
-		Err(err) => panic!("KIO_SIM_SEED: {err}"),
+	match std::env::var_os("KIO_SIM_SEED") {
+		Some(seed) => vec![
+			seed.to_str()
+				.expect("KIO_SIM_SEED must be UTF-8")
+				.parse()
+				.expect("KIO_SIM_SEED must be a u64"),
+		],
+		None => vec![1, 7],
 	}
 }
 
@@ -65,13 +69,17 @@ pub fn run(seed: u64, scenario: impl AsyncFnOnce(udp::Network) -> Outcomes) {
 	impl Drop for Replay {
 		fn drop(&mut self) {
 			if std::thread::panicking() {
-				eprintln!("Replay with KIO_SIM_SEED={}", self.0);
+				eprintln!(
+					"Replay with KIO_SIM_SEED={} and the same KIO_SIM_SCHEDULE and KIO_SIM_PROBE",
+					self.0
+				);
 			}
 		}
 	}
 	let _replay = Replay(seed);
 	kio::clock::sim::run_seeded(seed, async move {
-		let network = udp::Network::new(seed);
+		// Keep link draws independent of kio's application RNG.
+		let network = udp::Network::new(seed ^ u64::from_le_bytes(*b"udp-path"));
 		scenario(network.clone()).await.report(network.totals());
 	});
 }

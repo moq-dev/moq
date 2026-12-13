@@ -63,18 +63,18 @@ impl Network {
 	/// If `addr` is already bound.
 	pub fn bind(&self, addr: SocketAddr) -> Socket {
 		Socket {
-			udp: self.udp.bind(addr).unwrap(),
+			udp: self.udp.bind(addr).unwrap_or_else(|e| panic!("{addr}: {e}")),
 			rules: self.rules.clone(),
 		}
 	}
 
-	/// Bind a direct driver endpoint with its seed drawn from this network.
+	/// Bind a direct driver endpoint drawing its seed from this network unless supplied.
 	pub fn endpoint(
 		&self,
 		addr: SocketAddr,
 		mut config: super::endpoint::Config,
 	) -> Result<super::endpoint::Endpoint, super::endpoint::Error> {
-		config.rng_seed = Some(self.udp.endpoint_seed());
+		config.rng_seed.get_or_insert_with(|| self.udp.endpoint_seed());
 		super::endpoint::Endpoint::new(config, self.bind(addr))
 	}
 

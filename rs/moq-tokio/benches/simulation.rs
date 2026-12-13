@@ -68,10 +68,16 @@ fn udp(case: Case) {
 		// Drain concurrently so a slow viewer cannot inflate another's latencies.
 		let samples = futures::future::join_all(viewers.into_iter().map(|viewer| async move {
 			let mut samples = Vec::new();
+			let mut next = vec![0x80; usize::from(case.publishers)];
 			for _ in 0..4 * case.publishers {
-				viewer.recv().await;
+				let packet = viewer.recv().await;
 				samples.push(kio::clock::now() - start);
+				assert_eq!(packet.from, SocketAddr::from(([10, 0, 0, 2], packet.from.port())));
+				let marker = &mut next[usize::from(packet.from.port() - 1000)];
+				assert_eq!(packet.contents, [*marker; 1000]);
+				*marker += 1;
 			}
+			assert!(next.iter().all(|marker| *marker == 0x84));
 			samples
 		}))
 		.await;
@@ -116,18 +122,24 @@ fn transfer(seed: u64, (server, client): Configs) {
 	});
 }
 
-#[bench(args = seeds())]
-fn plaintext(seed: u64) {
-	transfer(seed, (Plaintext::server(), Plaintext::client()));
+// Swole creates owned setup inputs before each timed call. Borrowing would
+// share the client's session tickets and validation tokens across handshakes.
+fn plain_configs(seed: u64) -> (u64, Configs) {
+	(seed, (Plaintext::server(), Plaintext::client()))
 }
 
-fn configs(seed: u64) -> (u64, Configs) {
+#[bench(args = seeds(), setup = plain_configs)]
+fn plaintext(input: (u64, Configs)) {
+	transfer(input.0, input.1);
+}
+
+fn tls_configs(seed: u64) -> (u64, Configs) {
 	(seed, tls::tls("moq-lite-07"))
 }
 
-#[bench(args = seeds(), setup = configs)]
-fn encrypted(input: &(u64, Configs)) {
-	transfer(input.0, input.1.clone());
+#[bench(args = seeds(), setup = tls_configs)]
+fn encrypted(input: (u64, Configs)) {
+	transfer(input.0, input.1);
 }
 
 fn main() {
