@@ -280,7 +280,10 @@ fn swapped_controller_hears_its_own_ce_marks_after_the_old_flight() {
 			.write(&mut &[0xab; 16 * 1024][..])
 			.unwrap();
 		pair.drive_client();
-		assert!(pair.server.inbound.len() > 4, "many={many}: a flight of several packets");
+		assert!(
+			pair.server.inbound.len() > 4,
+			"many={many}: a flight of several packets"
+		);
 
 		let new = Arc::new(Recorders::default());
 		let now = pair.time;
@@ -349,7 +352,10 @@ fn blackout_spanning(many: bool, swap: bool) -> Arc<Mutex<Log>> {
 fn swapped_controller_hears_no_persistent_congestion_from_before() {
 	for many in [false, true] {
 		let log = blackout_spanning(many, false);
-		assert!(log.lock().unwrap().persistent, "many={many}: the blackout is persistent");
+		assert!(
+			log.lock().unwrap().persistent,
+			"many={many}: the blackout is persistent"
+		);
 
 		let log = blackout_spanning(many, true);
 		let log = log.lock().unwrap();
