@@ -12,7 +12,7 @@ Decided 2026-12-12 (maintainer, `/quest-plan`):
 
 - ✅ Replay one shared JSON corpus across Rust and JS and emit drop-in JSON on failure (rejected: dropping; omitting `json-properties` follow-up).
 - ✅ Create top-level `vectors/` now (`vectors/resume-model/regressions.json`) and wire `vectors/` into `sh/dispatch.sh` (rejected: placing fixtures under `rs/moq-net/tests/` until `vectors-and-test-layout.md` moves them).
-- ✅ Fix small latent cross-language failures uncovered by unifying the 43 Rust and 60 JS cases in the same PR; for deep bugs, allow a temporary per-case `skip` (`rust` or `js`) naming a follow-up fix quest in `quest/0.22.0/`, failing loudly if a skipped case passes (rejected: blocking the PR until every deep latent bug is fixed).
+- ✅ Fix small latent cross-language failures uncovered by unifying all inline Rust and JS cases in the same PR; for deep bugs, allow a temporary per-case `skip` (`rust` or `js`) naming a follow-up fix quest in `quest/0.22.0/`, failing loudly if a skipped case passes (rejected: blocking the PR until every deep latent bug is fixed).
 
 Steps:
 
@@ -20,12 +20,11 @@ Steps:
    - Add `vectors/` to `module rs` and `module js` in `sh/dispatch.sh`.
    - Confirm `sh/rs/reads.sh` and `sh/js/workspace.py` detect the relative cross-tree reads into `vectors/resume-model/regressions.json` and cover the selection in `sh/rs/select.test.py`.
 2. **Share one JSON schema backed directly by the runtime types** (no translation layer between runtime `Case`, printed failure output, and committed fixture):
-   - Derive `serde::Serialize` and `serde::Deserialize` on `Case`, `Op`, `Spec`, and `Budget` in `rs/moq-net/src/model/resume_model.rs` matching JS's existing tagged-union shape (`kind` in `"up" | "down" | "write" | "giveUp" | "close" | "end" | "advance" | "expire" | "join" | "leave" | "ranges" | "bounds" | "read"`, `budget` in `"hour" | "short"`, optional `range: [start, end]`, `finish: bool`, optional `local: bool` defaulting to `false`).
+   - Derive `serde::Serialize` and `serde::Deserialize` on `Case`, `Op`, `Spec`, and `Budget` in `rs/moq-net/src/model/resume_model.rs` matching JS's existing tagged-union shape (`kind` in `"up" | "down" | "write" | "giveUp" | "close" | "end" | "advance" | "expire" | "join" | "leave" | "ranges" | "bounds" | "read"`, `budget` in `"hour" | "short"`, optional `range: [start, end]`, `finish: bool`, optional `local: bool` with `#[serde(default)]`). Use `#[serde(skip_serializing_if = "Option::is_none")]` on every `Option` field (`Spec.range`, `Op::Write.group`, `Op::Close.group`, `Op::Ranges.range`, `Op::Bounds.range`) so Rust omits absent fields instead of emitting `null` where JS checks `=== undefined`.
    - Add `local: bool` support to Rust's `Model::up` (skipping `track.received()` when `local` is true, matching `js/net/src/resume.model.test.ts`) so JS's `local: true` regressions replay in both languages.
-   - Wrap each corpus entry in `vectors/resume-model/regressions.json` as `{ name, note?, case, skip?: [{ target: "rust" | "js", quest: "/quest/..." }] }` (omitting `skip` when empty). When a case is marked skipped for the running target, still run it and fail loudly if it passes so stale skips cannot linger; also assert each referenced `quest` file exists.
+   - Wrap each corpus entry in `vectors/resume-model/regressions.json` as `{ name, note?, case, skip?: [{ target: "rust" | "js", quest: "/quest/..." }] }` (omitting `skip` when empty). When a case is marked skipped for the running target, still run it and fail loudly if it passes so stale skips cannot linger; do not check that `skip.quest` exists on disk from Rust/JS unit tests (CI selection does not watch `quest/` for `rs`/`js` tests).
 3. **Deduplicate and migrate existing regressions**:
-   - Merge Rust's 43 inline cases and JS's 60 inline cases (deduplicating the mirrored pairs while preserving explanatory notes) into `vectors/resume-model/regressions.json`.
-   - Delete the duplicated inline regression arrays from both `rs/moq-net/src/model/resume_model.rs` and `js/net/src/resume.model.test.ts` and load the shared JSON file instead.
+   - Export both inline regression arrays once through the new serializers, deduplicate by normalized case content (merging mirrored pairs while preserving explanatory notes) into `vectors/resume-model/regressions.json`, and delete the inline regression arrays from both `rs/moq-net/src/model/resume_model.rs` and `js/net/src/resume.model.test.ts`.
 4. **Triage cross-language results**:
    - Fix small/local failures uncovered by running previously untested cases on the opposite language in the same PR.
    - For any deep latent bug, file a follow-up quest in `quest/0.22.0/` and attach its `skip` entry on that case.
