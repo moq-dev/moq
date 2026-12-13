@@ -902,9 +902,11 @@ impl<S: Shape> Node<S> {
 
 	/// Accept a snapshot unless the node already delivered a newer one.
 	///
-	/// The timestamp totally orders a node's snapshots: the producer writes one
-	/// frame per drain, drains are at least a millisecond apart, the timescale
-	/// is milliseconds, and the clock never moves back (see `produce.rs`). A
+	/// The timestamp totally orders one producer process's snapshots: it writes
+	/// one frame per drain, drains are at least a millisecond apart, the
+	/// timescale is milliseconds, and its clock never moves back (see
+	/// `produce.rs`). A restart on a clock behind the watermark is ignored
+	/// until it catches up, which the adoption design accepts. A
 	/// re-resolve or retry can join a lagging relay behind the newest snapshot,
 	/// and an adopted identity can re-reach an older one; applying either would
 	/// fold its counters as a reset or a restart.
