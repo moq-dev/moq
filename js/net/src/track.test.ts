@@ -1435,6 +1435,28 @@ test("a live join reads nothing until the groups held measure the live edge", ()
 	expect(readable(reader)).toEqual([10n, 9n, 8n, 7n, 6n]);
 });
 
+// A live join measures the live edge from a tail's newest frame, as the drift judges against it,
+// though the tail's first frame is unknown. Mirrors the Rust `TrackState::join`, whose edge counts a
+// tail as `live_edge` does.
+test("a live join measures its edge from a tail", () => {
+	manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	// Keys by sequence, so the join places by first frames against the edge.
+	hooks.startsAtKeys(producer);
+	putGroup(producer, 0n, 0);
+	putGroup(producer, 1n, 1000);
+	const tail = hooks.receiveGroup(producer, { start: 2n, offset: 1 });
+	tail.writeFrame(textFrame("edge", Timestamp.fromMillis(2000)));
+	const reader = producer.subscribe(
+		withMax({ delay: { max: null }, ranges: [{ start: { live: { min: Duration.millis(500), max: null } } }] }),
+	);
+	// 500 ms behind the tail's 2 s is past group 1's first frame, so the join starts there.
+	expect(readable(reader)).toEqual([2n, 1n]);
+	reader.close();
+	tail.finish();
+	producer.close();
+});
+
 test("a live join reaches back by ticks rounded up, at any timestamp the track accepts", () => {
 	const producer = new TrackProducer("test", {});
 	producer.accept({ timescale: Timescale.MILLI, maxAge: null });
@@ -2574,6 +2596,52 @@ test("an evicted empty group keeps the start evicted above it", async () => {
 			producer.close();
 			clock.installed.close();
 		}
+	}
+});
+
+// A departure record a reader does not serve judges none of the owed keys around it, even with the
+// stamp of a group gone above it that the reader serves: that stamp bounds only the keys below its
+// own group, while a gap's lowest owed key stands for the rest. Mirrors the Rust
+// `a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key`.
+test("a stamp kept on an unserved record passes no fresh owed group", async () => {
+	const clock = manualTime(10_000);
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	// A proven feed's holes stay owed however long the cache takes to let 500 and 900 go.
+	hooks.proveTrack(producer);
+	try {
+		putGroup(producer, 0n, 0);
+		putGroup(producer, 500n);
+		putGroup(producer, 900n, 900);
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS / 2);
+		// Group 0 stays, so the holes above it stay owed.
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		const held = hooks.cachedGroup(reader, 0n);
+		if (!held) throw new Error("group 0 is cached");
+		hooks.refreshGroup(held);
+		held.close();
+		reader.close();
+		clock.set(10_000 + CACHE_WINDOW_MS + 200);
+		const edge = hooks.createEmpty(producer, 2000n);
+		edge.writeFrame(textFrame("x", Timestamp.fromMillis(2000)));
+		edge.writeFrame(textFrame("edge", Timestamp.fromMillis(3000)));
+		expectEvicted(producer, [0n, 500n, 900n, 2000n], [500n, 900n]);
+		const live = { live: { min: null, max: Duration.millis(1500) } };
+		const subscriber = producer.subscribe({
+			ranges: [{ start: live, end: 399n }, { start: live }],
+			placed: new Map([
+				[0, 0n],
+				[1, 800n],
+			]),
+		});
+		// 900's stamp puts the keys below 500 past the budget, but 2000 bounds those from 800 at
+		// 1 s behind the edge, inside it.
+		expect(hooks.owes(subscriber, 1n, 2000n)).toBe(true);
+		subscriber.close();
+		edge.finish();
+	} finally {
+		producer.finish();
+		producer.close();
+		clock.installed.close();
 	}
 });
 
@@ -6484,6 +6552,39 @@ test("track: a fresh start judges within the cap and defers to an answering upst
 		expect(hooks.freshStart(reader, 0n, 200, undefined)).toBe(0n);
 	} finally {
 		producer.close();
+	}
+});
+
+// A join past a run of empty groups finds the stamped group above them once, not once a key, so a
+// publisher sending empty groups costs a join linear work. Mirrors the Rust `track_empty_join` bench.
+test("track: a join past a run of empty groups searches it once", () => {
+	const clock = manualTime(10_000);
+	const producer = new TrackProducer("test", { maxAge: null, timescale: Timescale.MILLI });
+	const minimum = hooks.groupMinimum;
+	try {
+		const empty = 1000n;
+		putGroup(producer, 0n, 0);
+		for (let key = 1n; key <= empty; key++) putGroup(producer, key);
+		const edge = hooks.createEmpty(producer, empty + 1n);
+		edge.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+		edge.writeFrame(textFrame("edge", Timestamp.fromMillis(3000)));
+		const reader = producer.subscribe();
+		let reads = 0;
+		hooks.groupMinimum = (group) => {
+			reads++;
+			return minimum(group);
+		};
+		// The edge bounds every group below it at 2 s behind, past the budget.
+		expect(hooks.joinStart(reader, 0n, 1000)).toBe(empty + 1n);
+		expect(hooks.freshStart(reader, 0n, 1000, undefined)).toBe(empty + 1n);
+		// A search per key reads about half a million.
+		expect(reads).toBeLessThan(Number(empty) * 8);
+		reader.close();
+		edge.finish();
+	} finally {
+		hooks.groupMinimum = minimum;
+		producer.close();
+		clock.installed.close();
 	}
 });
 

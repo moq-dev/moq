@@ -556,75 +556,111 @@ impl Servable {
 	}
 }
 
-/// What lies above a key and bounds it, as [`TrackState::drifted_by`] asks for it.
-pub(super) trait Above<'a> {
-	/// What [`TrackState::arrived_above`] finds.
-	fn arrived(&mut self) -> Option<crate::clock::Instant>;
-	/// What [`TrackState::successor`] finds.
-	fn successor(&mut self) -> Option<(u64, Timestamp)>;
-}
-
-/// [`Above`] found afresh for one key.
-pub(super) struct Afresh<'a> {
-	pub(super) state: &'a TrackState,
-	pub(super) key: u64,
-	pub(super) servable: &'a Servable,
-}
-
-impl<'a> Above<'a> for Afresh<'a> {
-	fn arrived(&mut self) -> Option<crate::clock::Instant> {
-		self.state
-			.arrived_above(self.key, self.servable)
-			.map(|(_, arrived)| arrived)
-	}
-
-	fn successor(&mut self) -> Option<(u64, Timestamp)> {
-		self.state.successor(self.key, self.servable, None)
-	}
-}
-
 /// What a search found above the key it was asked from, which holds for any key from there up
 /// to just below the group it found.
 pub(super) type Seen<T> = Option<(u64, Option<(u64, T)>)>;
 
-/// [`Above`] carried up a walk over keys, lowest first: each group a search found above one key
-/// serves every later key below it, so the groups between that bound nothing cost one walk.
+/// What a successor search found above the key it was asked from: the first stamped group held
+/// there, which decides which departure records count, and [`TrackState::successor`] itself.
+#[derive(Clone, Copy)]
+pub(super) struct Above {
+	pub(super) from: u64,
+	pub(super) held: Option<(u64, Timestamp)>,
+	pub(super) successor: Option<(u64, Timestamp)>,
+}
+
+/// What lies above a key and bounds it, as [`TrackState::drifted_by`] asks for it, carried along a
+/// walk over keys: what a search found above one key serves every key up to the group it found,
+/// and a key below it searches only up to there, so the groups between that bound nothing cost one
+/// scan up or down the keys, not one per key.
 pub(super) struct Walk<'a> {
-	pub(super) state: &'a TrackState,
-	pub(super) servable: &'a Servable,
+	state: &'a TrackState,
+	servable: &'a Servable,
 	/// The key judged now.
 	pub(super) key: u64,
-	pub(super) arrived: Seen<crate::clock::Instant>,
-	pub(super) successor: Seen<Timestamp>,
+	arrived: Seen<crate::clock::Instant>,
+	successor: Option<Above>,
 }
 
-impl Walk<'_> {
-	/// What `seen` holds for `key`, or what `find` finds afresh from it.
-	pub(super) fn reuse<T: Copy>(
-		seen: &mut Seen<T>,
-		key: u64,
-		find: impl FnOnce() -> Option<(u64, T)>,
-	) -> Option<(u64, T)> {
-		match *seen {
-			Some((from, group)) if from <= key && group.is_none_or(|(start, _)| key < start) => group,
-			_ => {
-				let group = find();
-				*seen = Some((key, group));
-				group
-			}
+impl<'a> Walk<'a> {
+	pub(super) fn new(state: &'a TrackState, servable: &'a Servable) -> Self {
+		Self {
+			state,
+			servable,
+			key: 0,
+			arrived: None,
+			successor: None,
 		}
 	}
-}
 
-impl<'a> Above<'a> for Walk<'a> {
-	fn arrived(&mut self) -> Option<crate::clock::Instant> {
+	/// What [`TrackState::arrived_above`] finds.
+	pub(super) fn arrived(&mut self) -> Option<crate::clock::Instant> {
 		let (state, key, servable) = (self.state, self.key, self.servable);
-		Self::reuse(&mut self.arrived, key, || state.arrived_above(key, servable)).map(|(_, arrived)| arrived)
+		let reused = match self.arrived {
+			Some((from, group)) if from <= key && group.is_none_or(|(start, _)| key < start) => group,
+			_ => {
+				let group = state.arrived_above(key, servable);
+				self.arrived = Some((key, group));
+				group
+			}
+		};
+		reused.map(|(_, arrived)| arrived)
 	}
 
-	fn successor(&mut self) -> Option<(u64, Timestamp)> {
-		let (state, key, servable) = (self.state, self.key, self.servable);
-		Self::reuse(&mut self.successor, key, || state.successor(key, servable, None))
+	/// What [`TrackState::successor`] finds.
+	pub(super) fn successor(&mut self) -> Option<(u64, Timestamp)> {
+		let key = self.key;
+		let above = match self.successor {
+			Some(found) if found.from <= key && found.successor.is_none_or(|(start, _)| key < start) => {
+				return found.successor;
+			}
+			Some(found) if key < found.from => Some(found),
+			_ => None,
+		};
+		self.successor = self.state.successor_below(key, self.servable, None, above);
+		self.successor.and_then(|found| found.successor)
+	}
+}
+
+/// Judges keys as [`TrackState::stale`] does, finding what lies above them once along a [`Walk`]
+/// up or down them.
+pub(super) struct Judge<'a> {
+	state: &'a TrackState,
+	edge: &'a Edge,
+	above: Walk<'a>,
+	/// Along the whole track, which the max age judges against where `edge` stops short.
+	whole: Walk<'a>,
+}
+
+impl<'a> Judge<'a> {
+	pub(super) fn new(state: &'a TrackState, edge: &'a Edge) -> Self {
+		Self {
+			state,
+			edge,
+			above: Walk::new(state, &edge.servable),
+			whole: Walk::new(state, &Servable::ALL),
+		}
+	}
+
+	/// [`TrackState::stale`] for `key`.
+	pub(super) fn stale(&mut self, key: u64, budget: Duration) -> Option<Stale> {
+		let state = self.state;
+		if key < state.cache_floor(budget) {
+			return Some(Stale::Budget);
+		}
+		if !state.cache_state().lookup.contains_key(&key) {
+			return None;
+		}
+		if state.aged_past(key, self.edge, &mut self.whole) {
+			return Some(Stale::MaxAge);
+		}
+		self.above.key = key;
+		(state.drifted_by(key, self.edge, budget, true, &mut self.above)).then_some(Stale::Budget)
+	}
+
+	/// [`TrackState::is_stale`] for `key`.
+	pub(super) fn is_stale(&mut self, key: u64, budget: Duration) -> bool {
+		self.stale(key, budget).is_some()
 	}
 }
 
@@ -2053,10 +2089,11 @@ impl Cursor {
 		let state = self.state.read();
 		let owed = state.serves_bounded(&self.filter.window);
 		let mut best: Option<(u64, Taken, Rank)> = None;
+		let mut judge = Judge::new(&state, &drift.edge);
 		for (range, run) in self.filter.window.reads() {
 			let policy = range.policy();
 			let budget = clamp_max_delay(range.budget(), drift.bound);
-			let wants = |key: u64| !state.is_stale(key, &drift.edge, budget);
+			let wants = |key: u64| !judge.is_stale(key, budget);
 			let ascending = policy.order == Order::Ascending;
 			let Some((key, taken)) = self.first_unread(&state, owed, run, ascending, wants) else {
 				continue;
@@ -2085,7 +2122,7 @@ impl Cursor {
 		owed: bool,
 		run: ops::RangeInclusive<u64>,
 		ascending: bool,
-		wants: impl Fn(u64) -> bool,
+		mut wants: impl FnMut(u64) -> bool,
 	) -> Option<(u64, Taken)> {
 		let owed_keys = owed
 			.then(|| {
@@ -2140,7 +2177,7 @@ impl Cursor {
 		// Each source's first that `wants` takes, then the first of those in the run's order.
 		// Newest first too, one stale is no proof the older are: groups arriving out of order age
 		// by their own successors.
-		let first = |mut source: Box<dyn Iterator<Item = (u64, Taken)> + '_>| -> Option<(u64, Taken)> {
+		let mut first = |mut source: Box<dyn Iterator<Item = (u64, Taken)> + '_>| -> Option<(u64, Taken)> {
 			source.find(|(key, _)| wants(*key))
 		};
 		[
@@ -2159,7 +2196,11 @@ impl Cursor {
 	/// The lowest group at or above `from` this arrival read holds unread: owed and cached,
 	/// answered by a fill, or a head answered. Costs the owed runs up to it.
 	pub(super) fn lowest_unread(&self, from: u64) -> Option<group::Consumer> {
-		let state = self.state.read();
+		self.lowest_unread_in(&self.state.read(), from)
+	}
+
+	/// [`Self::lowest_unread`] in `state`, already read.
+	fn lowest_unread_in(&self, state: &TrackState, from: u64) -> Option<group::Consumer> {
 		let owed = (self.filter.owed.overlapping(&(from..=u64::MAX))).find_map(|run| {
 			let mut slots = state.cache_state().lookup.range((*run.start()).max(from)..=*run.end());
 			slots.find(|(_, slot)| slot.is_walked()).map(|(_, slot)| slot.serving())
@@ -2180,7 +2221,6 @@ impl Cursor {
 			.flatten()
 			.min_by_key(|group| group.start)
 			.map(|group| group.consume());
-		drop(state);
 		let head = self
 			.heads
 			.as_ref()
@@ -2317,15 +2357,16 @@ impl Cursor {
 			return None;
 		};
 		let bound = drift.bound.unwrap_or(Duration::MAX);
-		let stale = |key: u64| self.state.read().is_stale(key, &drift.edge, bound);
-		while let Some(group) = self.lowest_unread(from) {
+		let state = self.state.read();
+		let mut judge = Judge::new(&state, &drift.edge);
+		while let Some(group) = self.lowest_unread_in(&state, from) {
 			// Past the whole run handed out, not each group held in it: a copy replaced
 			// mid-run holds many the serving copy delivered.
 			if delivered.contains(group.start) {
 				from = delivered.gaps(group.start..u64::MAX).next()?.start;
 				continue;
 			}
-			if !stale(group.start) {
+			if !judge.is_stale(group.start, bound) {
 				return Some(group.start);
 			}
 			from = group.start.checked_add(1)?;

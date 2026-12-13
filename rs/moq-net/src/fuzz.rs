@@ -254,6 +254,21 @@ impl LiveEdges {
 	}
 }
 
+/// A track whose live join judges a run of empty groups, for the track bench.
+pub struct EmptyJoin(crate::model::track::JoinBench);
+
+impl EmptyJoin {
+	/// `empty` empty groups beneath a stamped edge whose span outruns the join's budget.
+	pub fn new(empty: u64) -> Self {
+		Self(crate::model::track::JoinBench::new(empty))
+	}
+
+	/// Place a live join at the oldest group, returning where it starts.
+	pub fn join(&self) -> u64 {
+		self.0.join()
+	}
+}
+
 /// A front with standbys on, for the standby bench.
 pub struct Standbys(crate::model::StandbyBench);
 

@@ -4561,7 +4561,12 @@ export class Subscriber {
 		for (let i = lowerBound(departed, key + 1n); i < departed.length; i++) {
 			if (until !== undefined && departed[i].start >= until) break;
 			const first = departed[i].first;
-			if (first && (until === undefined || first.start < until) && this.#judges(first.start, scope))
+			if (
+				first &&
+				(until === undefined || first.start < until) &&
+				this.#judges(departed[i].start, scope) &&
+				this.#judges(first.start, scope)
+			)
 				return { start: departed[i].start, stamp: first.stamp };
 		}
 		const stamp = held && hooks.groupMinimum(held);
@@ -4659,6 +4664,22 @@ export class Subscriber {
 		return this.#driftedAt(key, drift, wake, held, walked) ? "budget" : undefined;
 	}
 
+	// {@link #stale} for keys judged lowest first, along one walk under `drift` and another over the
+	// whole track for its max age, so a run of groups costs one search, not one per key. Mirrors the
+	// Rust `Judge`.
+	#staleness(drift: Drift): (key: bigint) => Stale | undefined {
+		const along = { own: true, walk: this.#walk(drift) };
+		let whole: Walked | undefined;
+		return (key) => {
+			const fetched = this.#maxAgePast(key, drift);
+			if (fetched !== undefined) {
+				whole ??= { own: true, walk: this.#walk(fetched) };
+				if (this.#driftedAt(key, fetched, false, undefined, whole)) return "maxAge";
+			}
+			return this.#driftedAt(key, drift, false, undefined, along) ? "budget" : undefined;
+		};
+	}
+
 	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
 	// stops short of it past `key`: a cap, a window that ends, such as a bounded range, or a gap
 	// between `key` and the run reaching past every group. Its own budget only
@@ -4729,13 +4750,14 @@ export class Subscriber {
 		const received = receivedCopy(producer);
 		const feed = received ? (vouch ? vouchedFeed(producer) : sourceStart(producer)) : undefined;
 		let from = typeof feed === "bigint" ? max(placed, feed) : placed;
+		const stale = this.#staleness(drift);
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
 			if (received && !this.#state.drops.givenUp(from, group.start, budget)) break;
-			if (!this.#staleAt(group.start, drift)) return group.start;
+			if (!stale(group.start)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
@@ -4754,13 +4776,14 @@ export class Subscriber {
 		const whole = this.#drift(WHOLE, cap);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		let from = placed;
+		const stale = this.#staleness(drift);
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
 			if (cap !== undefined && group.start >= cap) break;
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
-			if (!this.#staleAt(group.start, drift)) return group.start;
+			if (!stale(group.start)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
@@ -5132,12 +5155,12 @@ export class Subscriber {
 		const { start, end } = this.#cursor.peek();
 		// Judged within this read's own window and cap, at the max age alone.
 		const own = fresh ? this.#drift() : undefined;
-		const drift = own && { ...own, budget: Budget.uniform(NO_MAX_DELAY).clamped(own.bound) };
+		const stale = own && this.#staleness({ ...own, budget: Budget.uniform(NO_MAX_DELAY).clamped(own.bound) });
 		for (let index = lowerBound(groups, start); index < groups.length; index++) {
 			const key = groups[index].start;
 			if (end !== undefined && key >= end) return undefined;
 			if (!this.#window.contains(key) || delivered.has(key)) continue;
-			if (!drift || !this.#staleAt(key, drift)) return key;
+			if (!stale?.(key)) return key;
 		}
 		return undefined;
 	}
@@ -5485,11 +5508,12 @@ export class Subscriber {
 			// group the copy lacks, as on a timed track.
 			return { time: 0n };
 		}
-		const stamped = newest((group) => hooks.groupTimestamp(group) !== undefined);
+		// A tail counts by its known frames, as `#drift` measures the edge.
+		const stamped = newest((group) => hooks.groupMinimum(group) !== undefined);
 		// In the track's own scale, which holds every timestamp it accepted. Floored exactly, as
 		// Rust's `Timestamp::convert`: an accepted timestamp may sit between ticks.
 		const reach = (group: GroupConsumer | undefined) => {
-			const latest = group && (hooks.groupLatest(group) ?? hooks.groupTimestamp(group));
+			const latest = group && hooks.groupLatest(group);
 			return latest && BigInt(floorAt(latest, scale));
 		};
 		// The newest group's newest frame, held or let go of by the cache: its publisher reached it.

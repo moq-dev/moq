@@ -5115,6 +5115,94 @@ fn a_departure_record_keeps_the_lowest_stamped_group_in_any_order() {
 	);
 }
 
+/// A walk finds what a fresh search would, whichever way it moves over the keys: up past the group
+/// it found, down below where it searched from, or anywhere, over groups stamped, empty, open,
+/// aborted, or gone past a departure record, within a window of one run or several.
+#[test]
+fn a_walk_finds_what_a_fresh_search_does() {
+	let seed = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15_u64);
+	let next = |bound: u64| {
+		let mut x = seed.get();
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		seed.set(x);
+		x % bound
+	};
+	const KEYS: u64 = 24;
+	let mut found = 0;
+	for round in 0..300 {
+		let producer = track_producer("walk", Info::timed());
+		let mut open = Vec::new();
+		for _ in 0..48 {
+			let key = next(KEYS);
+			match next(6) {
+				0..=2 => {
+					let Ok(mut group) = producer.create_empty(group::Info { start: key }) else {
+						continue;
+					};
+					match next(4) {
+						0 => drop(group.finish().unwrap()),
+						1 => open.push(group),
+						_ => {
+							let frame = Frame::new(Timestamp::from_millis(key * 10).unwrap(), &b"x"[..]);
+							group.write_frame(frame).unwrap();
+							open.push(group);
+						}
+					}
+				}
+				3 if producer.state.read().cache_state().lookup.contains_key(&key) => {
+					evict(&producer, key);
+					open.retain(|group| group.start != key);
+				}
+				4 => {
+					if let Some(index) = open.iter().position(|group| group.start == key) {
+						let _ = open
+							.swap_remove(index)
+							.handle()
+							.abort(Error::Stream(StreamError::Cancel));
+					}
+				}
+				_ => {}
+			}
+		}
+		let runs = (0..1 + next(4)).map(|_| {
+			let start = next(KEYS);
+			start..=start + next(8)
+		});
+		let servable = match next(3) {
+			0 => Servable::ALL,
+			1 => Servable::Run {
+				start: next(8),
+				end: Some(KEYS - next(8)),
+			},
+			_ => Servable::covering(
+				super::super::subscription::Cover::new(runs),
+				(next(3) == 0).then(|| next(KEYS + 2)),
+				&Default::default(),
+			),
+		};
+		let state = producer.state.read();
+		let mut walk = Walk::new(&state, &servable);
+		let mut key = next(KEYS);
+		for step in 0..40 {
+			key = match next(4) {
+				0 => key.saturating_add(next(6)),
+				1 => key.saturating_sub(next(6)),
+				2 => next(KEYS + 2),
+				_ => key,
+			};
+			walk.key = key;
+			let fresh = state.successor(key, &servable, None);
+			found += usize::from(fresh.is_some());
+			assert_eq!(walk.successor(), fresh, "round {round} step {step}: key {key}");
+			let arrived = state.arrived_above(key, &servable).map(|(_, arrived)| arrived);
+			assert_eq!(walk.arrived(), arrived, "round {round} step {step}: key {key}");
+		}
+	}
+	assert!(found > 1000, "only {found} successors found");
+}
+
 /// A finished track's live join measures the edge its publisher produced, not the newest
 /// group its cache still holds.
 #[test]
@@ -14032,7 +14120,9 @@ fn an_ordered_read_gives_up_a_head_still_asked_past_its_budget() {
 }
 
 /// A bounded ordered read whose last group lacks its head ends once the budget gives that
-/// head up, as an arrival read does, rather than wait on a fill that may never answer.
+/// head up, as an arrival read does, rather than wait on a fill that may never answer. Only a
+/// group above the head ages it, here past the reader's end, where the track's max age alone
+/// sees it.
 #[test]
 #[cfg(feature = "async")]
 fn a_bounded_ordered_read_ends_past_its_last_head_gone_stale() {
@@ -14077,6 +14167,67 @@ fn a_bounded_ordered_read_ends_past_its_last_head_gone_stale() {
 			"finished {finished}"
 		);
 		drop(request);
+	}
+}
+
+/// The newest group has no successor, so neither clock gives up its missing head: a bounded
+/// ordered read whose last group is the newest and lacks its head waits for the fill, or for
+/// the track to close, however long either takes.
+#[test]
+#[cfg(feature = "async")]
+fn a_bounded_ordered_read_waits_on_the_newest_head() {
+	for filled in [true, false] {
+		let producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(100)));
+		let dynamic = producer.requests();
+
+		let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
+		first
+			.write_frame(Frame::new(first.key_time(), bytes::Bytes::from_static(b"x")))
+			.unwrap();
+		first.finish().unwrap();
+		let mut live = producer.create_empty(group::Info { start: 1 }).unwrap();
+		live.start_at(1).unwrap();
+		live.write_frame(Frame::new(
+			Timestamp::from_millis(1).unwrap(),
+			bytes::Bytes::from_static(b"delta"),
+		))
+		.unwrap();
+		live.finish_at(2).unwrap();
+		producer.finish_shared().unwrap();
+
+		let mut ordered = producer.subscribe(within(Duration::from_millis(100), 1)).ordered();
+		let (flag, waiter) = Flag::waiter();
+		assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 0));
+		assert!(ordered.poll_next_group(&waiter).is_pending(), "the head is still asked");
+		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+		assert_eq!(request.key(), 1);
+
+		elapse(&producer, Duration::from_millis(200));
+		assert!(
+			ordered.poll_next_group(&waiter).is_pending(),
+			"nothing ages the newest head, filled {filled}"
+		);
+		flag.take();
+		if filled {
+			let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
+			for payload in [&b"snapshot"[..], b"delta"] {
+				head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
+					.unwrap();
+			}
+			head.finish().unwrap();
+			assert!(flag.take(), "the fill wakes the read");
+			assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 1));
+		} else {
+			drop(producer);
+			assert!(flag.take(), "the close wakes the read");
+			let next = ordered.poll_next_group(&waiter);
+			assert!(
+				matches!(next, Poll::Ready(Ok(None))),
+				"{:?}",
+				next.map(|next| next.map(|group| group.map(|group| group.start)))
+			);
+			drop(request);
+		}
 	}
 }
 

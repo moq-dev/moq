@@ -1074,7 +1074,7 @@ use upstream::Upstream;
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
 use cursor::{
-	Above, Admitted, Afresh, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk,
+	Above, Admitted, Cursor, DropCursor, Edge, Filter, Judge, LiveWalk, PresentationEdge, Published, Servable, Walk,
 	WholeEdge, since_of,
 };
 pub(super) use cursor::{FoldTerms, Live, Peeked};
@@ -1093,8 +1093,6 @@ use futures::FutureExt;
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
-pub(crate) use producer::EdgesBench;
 #[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) use producer::Routed;
 use producer::{
@@ -1102,6 +1100,8 @@ use producer::{
 };
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use producer::{EdgesBench, JoinBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};

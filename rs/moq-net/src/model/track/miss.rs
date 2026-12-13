@@ -36,7 +36,7 @@ use super::super::delivered::Delivered;
 use super::super::subscription::{Budget, Cover};
 pub(super) use super::fill::Asking;
 use super::fill::{Ask, FillState, Join};
-use super::{Drift, Hole, Order, Position, TrackState};
+use super::{Drift, Hole, Order, Position, TrackState, Walk};
 
 /// What a probe judges against: the span read, the feed's newest group, where the feed
 /// and readers start, and the drops revision.
@@ -1527,6 +1527,8 @@ impl Misses {
 		// A stretch under one budget with no group the cache let go of inside it shares one
 		// successor, so its newest key judges it. One that lands late restarts the clock of the
 		// keys below it, so each piece cut at such a group is judged by its own newest key.
+		// Judged lowest first, so one walk finds each group above the pieces once.
+		let mut above = Walk::new(state, &drift.edge.servable);
 		let stale: Vec<(ops::Range<u64>, Duration)> = (asks.iter())
 			.flat_map(|run| drift.budget.runs(run.clone()))
 			.flat_map(|(run, budget)| {
@@ -1534,7 +1536,10 @@ impl Misses {
 					.split_at_departed(run, &drift.edge.servable)
 					.map(move |piece| (piece, budget))
 			})
-			.filter(|(piece, budget)| state.drifted(piece.end - 1, &drift.edge, *budget))
+			.filter(|(piece, budget)| {
+				above.key = piece.end - 1;
+				state.drifted_by(piece.end - 1, &drift.edge, *budget, true, &mut above)
+			})
 			.collect();
 		for (run, budget) in stale {
 			asks.remove(run.clone());

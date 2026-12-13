@@ -1753,7 +1753,7 @@ impl TrackState {
 
 	/// A whole group's declared end wins. Otherwise any higher frame bounds this group
 	/// or hole, since groups never overlap. A walk can judge a hole even at a held key.
-	pub(super) fn reach<'a>(&'a self, key: u64, own: bool, above: &mut impl Above<'a>) -> Option<Timestamp> {
+	pub(super) fn reach<'a>(&'a self, key: u64, own: bool, above: &mut Walk<'a>) -> Option<Timestamp> {
 		if own && let Some(end) = self.own_end(key) {
 			return Some(end);
 		}
@@ -1797,40 +1797,71 @@ impl TrackState {
 	/// The lowest known timestamp above `key`. Groups never overlap and frames never
 	/// decrease, so take the first stamped group and its first known frame, even on a tail.
 	/// Paired with the lowest key it holds for: a departure record's own key when the stamp
-	/// came from a group gone above it, since a lookup from that key no longer sees it.
+	/// came from a group gone above it, since a lookup from that key no longer sees it. Such a
+	/// record counts only for a reader serving its own key too: one judging the keys up to its
+	/// next served group by their lowest would carry the stamp past the group it bounds.
 	pub(super) fn successor(
 		&self,
 		key: u64,
 		servable: &Servable,
 		waiter: Option<&kio::Waiter>,
 	) -> Option<(u64, Timestamp)> {
+		self.successor_below(key, servable, waiter, None)?.successor
+	}
+
+	/// [`Self::successor`] of `key`, given what a search from a key `above` it found: only the keys
+	/// up to that one are searched, so a walk down the keys scans each group once.
+	pub(super) fn successor_below(
+		&self,
+		key: u64,
+		servable: &Servable,
+		waiter: Option<&kio::Waiter>,
+		above: Option<Above>,
+	) -> Option<Above> {
 		self.timescale()?;
 		let from = key.checked_add(1)?;
-		let held = self.find_servable(servable, from, false, |slot| {
-			if !slot.succeeds() || !slot.group.is_started() {
-				return None;
-			}
-			let stamp = slot.group.timestamp()?;
-			if let Some(waiter) = waiter
-				&& slot.group.poll_aborted(waiter).is_ready()
-				&& !slot.group.is_released()
-			{
-				return None;
-			}
-			Some((slot.group.start, stamp))
-		});
-		let until = held.map_or(Bound::Unbounded, |(key, _)| Bound::Excluded(key));
-		let mut departed = self
-			.cache_ref()?
-			.eviction
-			.departed
-			.range((Bound::Included(from), until));
-		departed
-			.find_map(|(&key, gone)| {
-				let (source, stamp) = gone.first?;
-				(servable.contains(source) && held.is_none_or(|(held, _)| source < held)).then_some((key, stamp))
+		let ceil = above.map(|above| above.from);
+		debug_assert!(ceil.is_none_or(|ceil| key < ceil), "searched down from above");
+		let near = self
+			.find_servable(servable, from, false, |slot| {
+				if ceil.is_some_and(|ceil| slot.group.start > ceil) {
+					return Some(None);
+				}
+				if !slot.succeeds() || !slot.group.is_started() {
+					return None;
+				}
+				let stamp = slot.group.timestamp()?;
+				if let Some(waiter) = waiter
+					&& slot.group.poll_aborted(waiter).is_ready()
+					&& !slot.group.is_released()
+				{
+					return None;
+				}
+				Some(Some((slot.group.start, stamp)))
 			})
-			.or(held)
+			.flatten();
+		let held = near.or(above.and_then(|above| above.held));
+		// The records `above` never saw: below the group found here, or up to where it searched from.
+		let until = match (near, ceil) {
+			(Some((near, _)), _) => Bound::Excluded(near),
+			(None, Some(ceil)) => Bound::Included(ceil),
+			(None, None) => held.map_or(Bound::Unbounded, |(held, _)| Bound::Excluded(held)),
+		};
+		let mut departed = (self.cache_ref()?.eviction.departed).range((Bound::Included(from), until));
+		let record = departed.find_map(|(&key, gone)| {
+			let (source, stamp) = gone.first?;
+			(servable.contains(key) && servable.contains(source) && held.is_none_or(|(held, _)| source < held))
+				.then_some((key, stamp))
+		});
+		let successor = match (near, above) {
+			(None, Some(above)) => record.or(above.successor),
+			_ => record.or(held),
+		};
+		Some(Above {
+			from: key,
+			held,
+			successor,
+		})
 	}
 
 	/// The group after `key` that starts its wall clock: like [`Self::successor`], but
@@ -1877,7 +1908,7 @@ impl TrackState {
 	/// a group that lands between the two restarts the clock, and an aborted successor
 	/// hands it to the next one. The clock is read only once there is a successor,
 	/// so judging the newest group, the common case, costs no clock read.
-	pub(super) fn superseded<'a>(&'a self, budget: Duration, above: &mut impl Above<'a>) -> bool {
+	pub(super) fn superseded<'a>(&'a self, budget: Duration, above: &mut Walk<'a>) -> bool {
 		above.arrived().is_some_and(|arrived| self.aged(arrived, budget))
 	}
 
@@ -1948,16 +1979,7 @@ impl TrackState {
 
 	/// [`Self::is_stale`], saying why: the max age first, whose verdict no wider budget overturns.
 	pub(super) fn stale(&self, key: u64, edge: &Edge, budget: Duration) -> Option<Stale> {
-		if key < self.cache_floor(budget) {
-			return Some(Stale::Budget);
-		}
-		if !self.cache_state().lookup.contains_key(&key) {
-			return None;
-		}
-		if self.aged_past(key, edge) {
-			return Some(Stale::MaxAge);
-		}
-		self.drifted(key, edge, budget).then_some(Stale::Budget)
+		Judge::new(self, edge).stale(key, budget)
 	}
 
 	/// Whether group `key` is past the track's max age against the whole track, where the
@@ -1965,19 +1987,20 @@ impl TrackState {
 	/// ends before the track does, such as a bounded range, still never gets a group a fetch of
 	/// it refuses as old. Its own budget only ever judges within its window; the max age is the
 	/// publisher's, and holds whatever follows the window. Within it, the reader's budget, never
-	/// wider than the max age, already judges what this would.
-	pub(super) fn aged_past(&self, key: u64, edge: &Edge) -> bool {
+	/// wider than the max age, already judges what this would. `whole` walks the whole track.
+	pub(super) fn aged_past<'a>(&'a self, key: u64, edge: &Edge, whole: &mut Walk<'a>) -> bool {
 		let Some(bound) = self.max_age_past(key, &edge.servable) else {
 			return false;
 		};
-		let whole = Edge {
+		let all = Edge {
 			presentation: WholeEdge(std::sync::OnceLock::from(
 				*edge.whole.0.get_or_init(|| self.live_edge(&Servable::ALL)),
 			)),
 			whole: WholeEdge::default(),
 			servable: Servable::ALL,
 		};
-		self.drifted(key, &whole, bound)
+		whole.key = key;
+		self.drifted_by(key, &all, bound, true, whole)
 	}
 
 	/// The track's max age, when `servable` stops short of the whole track past `key`, so that
@@ -2025,11 +2048,12 @@ impl TrackState {
 			FeedStart::Declared(start) | FeedStart::Resolved(start) if received => placed.max(start),
 			_ => placed,
 		};
+		let mut judge = Judge::new(self, &edge);
 		for (&key, _) in self.walked(from..) {
 			if received && !self.given_up_for(from..key, budget) {
 				break;
 			}
-			if !self.is_stale(key, &edge, budget) {
+			if !judge.is_stale(key, budget) {
 				return key;
 			}
 			from = key.saturating_add(1);
@@ -2052,8 +2076,9 @@ impl TrackState {
 		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
 		let edge = self.drift_edge(&Servable::ALL.below(cap));
 		let mut from = placed;
+		let mut judge = Judge::new(self, &edge);
 		for (&key, _) in self.walked(placed..cap.unwrap_or(u64::MAX).max(placed)) {
-			if !self.is_stale(key, &edge, budget) {
+			if !judge.is_stale(key, budget) {
 				return key;
 			}
 			from = key.saturating_add(1);
@@ -2089,11 +2114,8 @@ impl TrackState {
 	/// Whether group `key`, cached or not, has a successor a full `budget` behind
 	/// the edge, or one that arrived a full `budget` ago.
 	pub(super) fn drifted(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
-		let mut above = Afresh {
-			state: self,
-			key,
-			servable: &edge.servable,
-		};
+		let mut above = Walk::new(self, &edge.servable);
+		above.key = key;
 		self.drifted_by(key, edge, budget, true, &mut above)
 	}
 
@@ -2106,7 +2128,7 @@ impl TrackState {
 		edge: &Edge,
 		budget: Duration,
 		own: bool,
-		above: &mut impl Above<'a>,
+		above: &mut Walk<'a>,
 	) -> bool {
 		if self.superseded(budget, above) {
 			return true;
@@ -2147,13 +2169,8 @@ impl TrackState {
 				.next()
 				.is_none()
 		{
-			let mut above = Walk {
-				state: self,
-				servable: &edge.servable,
-				key: first.end - 1,
-				arrived: None,
-				successor: None,
-			};
+			let mut above = Walk::new(self, &edge.servable);
+			above.key = first.end - 1;
 			return self.drifted_by(first.end - 1, edge, budget, false, &mut above);
 		}
 		// Each key, and whether its own end counts.
@@ -2172,13 +2189,7 @@ impl TrackState {
 		judged.retain(|(key, _)| !delivered.contains(*key));
 		judged.sort_unstable();
 		judged.dedup();
-		let mut above = Walk {
-			state: self,
-			servable: &edge.servable,
-			key: 0,
-			arrived: None,
-			successor: None,
-		};
+		let mut above = Walk::new(self, &edge.servable);
 		judged.into_iter().all(|(key, own)| {
 			above.key = key;
 			self.drifted_by(key, edge, budget, own, &mut above)
