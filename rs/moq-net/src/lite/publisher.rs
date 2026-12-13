@@ -6598,7 +6598,11 @@ pub struct UpdateBench {
 	/// The oldest live Range ID.
 	oldest: u64,
 	priority: u8,
-	_track: track::Producer,
+	/// The next Range ID [`Self::retune`] moves.
+	retuning: u64,
+	track: track::Producer,
+	/// Groups left open, so their streams stay in flight.
+	_inflight: Vec<crate::group::Producer>,
 	_routed: Option<track::Routed>,
 	_peer: crate::transport::memory::Session,
 }
@@ -6616,6 +6620,25 @@ impl UpdateBench {
 	pub fn routed(ranges: u64) -> Self {
 		Self::with(ranges, true)
 	}
+
+	/// [`Self::new`] with the first [`Self::INFLIGHT`] ranges' groups open and streaming, so each
+	/// update re-ranks the groups in flight.
+	pub fn inflight(ranges: u64) -> Self {
+		let mut this = Self::with(ranges, false);
+		for id in 0..Self::INFLIGHT.min(ranges) {
+			let key = crate::Timestamp::from_millis(2 * id).expect("a small time");
+			let group = (this.track)
+				.append_group(crate::frame::Frame::new(key, bytes::Bytes::from_static(b"x")))
+				.expect("a new group");
+			this._inflight.push(group);
+		}
+		this.settle();
+		assert_eq!(this.run.children.len() as u64, Self::INFLIGHT.min(ranges), "every group streams");
+		this
+	}
+
+	/// Groups [`Self::inflight`] holds open.
+	const INFLIGHT: u64 = 32;
 
 	fn with(ranges: u64, routed: bool) -> Self {
 		let version = Version::Lite07;
@@ -6651,7 +6674,12 @@ impl UpdateBench {
 			}
 			None => track.subscribe(bounds.groups()),
 		};
-		let steer = kio::Producer::new(Steer::default());
+		// Each range ranks its groups by its own policy, as a lite-07 SUBSCRIBE sets it.
+		let steer = Steer {
+			ranges: Arc::new((0..).zip(wire.iter().map(Steering::of)).collect()),
+			..Steer::default()
+		};
+		let steer_tx = kio::Producer::new(steer.clone());
 		let ctx = Subscription {
 			session,
 			id: 0,
@@ -6659,8 +6687,8 @@ impl UpdateBench {
 			priority: PriorityQueue::default(),
 			publisher: 0,
 			group: None,
-			steer: steer.consume(),
-			steer_seen: Steer::default(),
+			steer: steer_tx.consume(),
+			steer_seen: steer,
 			version,
 			stamp: None,
 			outcomes: Default::default(),
@@ -6668,12 +6696,14 @@ impl UpdateBench {
 			meta: false,
 		};
 		let mut this = Self {
-			run: TrackRun::new(ctx, subscriber, bounds, 0, steer),
+			run: TrackRun::new(ctx, subscriber, bounds, 0, steer_tx),
 			live: lite::LiveRanges::new(version, &wire),
 			writer: Writer::new(stream, version),
 			oldest: 0,
 			priority: 0,
-			_track: track,
+			retuning: 0,
+			track,
+			_inflight: Vec::new(),
 			_routed: routed,
 			_peer: peer,
 		};
@@ -6703,6 +6733,28 @@ impl UpdateBench {
 				remove,
 				add,
 				retune: Vec::new(),
+			},
+			0,
+		);
+	}
+
+	/// Give one live range, the next in turn, a new priority.
+	pub fn retune(&mut self) {
+		let id = self.oldest + self.retuning;
+		self.retuning = (self.retuning + 1) % (self.live.next() - self.oldest);
+		self.priority ^= 1;
+		let retune = lite::Retune {
+			policy: lite::Policy {
+				priority: self.priority as i8,
+				order: Order::Ascending,
+			},
+			max: None,
+		};
+		self.apply(
+			lite::RangeEdit::Edit {
+				remove: Vec::new(),
+				add: Vec::new(),
+				retune: vec![(id, retune)],
 			},
 			0,
 		);

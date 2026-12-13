@@ -9,7 +9,8 @@
 //!
 //! `publisher_update` feeds a lite-07 subscription of `ranges` one-group ranges a stream of
 //! SUBSCRIBE_UPDATEs, each retiring the `edited` oldest ranges and adding as many, then serving
-//! until parked; `steer` moves only the priority, and `routed_edit` edits on a relay's front,
+//! until parked; `steer` moves only the priority, `inflight_retune` retunes one range's priority
+//! with a few dozen groups streaming (as `inflight_edit` edits), and `routed_edit` edits on a relay's front,
 //! which mirrors each update into its route's copy. A cost that grows with the live ranges
 //! rather than the edit shows up as a slope over `ranges`.
 //!
@@ -75,6 +76,18 @@ mod publisher_update {
 	#[bench(args = LIVE, setup = UpdateBench::new, items = |_: u64| 1)]
 	fn steer(run: &mut UpdateBench) {
 		run.steer()
+	}
+
+	// The same with groups in flight, which each update re-ranks.
+
+	#[bench(args = LIVE, setup = UpdateBench::inflight, items = |_: u64| 1)]
+	fn inflight_edit1(run: &mut UpdateBench) {
+		run.edit(1)
+	}
+
+	#[bench(args = LIVE, setup = UpdateBench::inflight, items = |_: u64| 1)]
+	fn inflight_retune(run: &mut UpdateBench) {
+		run.retune()
 	}
 
 	// The same on a relay's front, which mirrors each update into its route's copy.
