@@ -15,5 +15,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Stop the ranked read rescanning a stale live backlog per group](/quest/0.22.x/ranked-stale-scan.md) - the per-range half of the same read's cost
 - [Bound the demand fold per range change across several policies](/quest/0.22.0/lite07-demand-mixed-fold.md) - the other cost a mixed-policy retune pays
