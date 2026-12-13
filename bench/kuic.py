@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
-import tomllib
+import legacy_fuzz
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
@@ -409,8 +409,8 @@ def functions(annotate):
 def fuzz_feature(tree):
     """The name of kuic's fuzz-hook feature in a tree: `fuzz` before its rename to `_fuzz`. Delete once
     no compared base predates the rename."""
-    features = tomllib.loads((tree / "rs" / PACKAGE / "Cargo.toml").read_text())["features"]
-    return "_fuzz" if "_fuzz" in features else "fuzz"
+    manifest = (tree / "rs" / PACKAGE / "Cargo.toml").read_text()
+    return "_fuzz" if legacy_fuzz.declares(manifest, "_fuzz") else "fuzz"
 
 
 def build(tree, side, env):
@@ -712,8 +712,7 @@ def timing(sides, env, scratch):
     targets = sorted({target(name) for name in TIMING_ROWS})
     command = ["nix", "run", "--inputs-from", ROOT, "swole", "--", "bench", sides.counted]
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
-    # swole passes each side only the spelling it declares (see `fuzz_feature`).
-    command += ["--features", f"{PACKAGE}/_fuzz,{PACKAGE}/fuzz"]
+    command += ["--features", legacy_fuzz.features(sides.counted, f"{PACKAGE}/_fuzz")]
     command += [arg for name in targets for arg in ("--bench", name)]
     # swole leases its own core and times both sides in pairs; the head is this checkout.
     run(command, stdout=sys.stderr, env=env)

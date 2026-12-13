@@ -315,6 +315,43 @@ class NightlyTest(unittest.TestCase):
         runner = json.loads((ROOT / "flake.lock").read_text())["nodes"]["swole"]["locked"]["rev"]
         self.assertEqual(library, {runner})
 
+    def test_only_a_pre_rename_base_takes_the_legacy_fuzz_feature(self):
+        # Cargo rejects a feature its package lacks, and swole one neither side declares.
+        with tempfile.TemporaryDirectory() as repo:
+            git = [
+                "git",
+                "-C",
+                repo,
+                "-c",
+                "user.name=n",
+                "-c",
+                "user.email=n@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ]
+            subprocess.run([*git, "init", "-q"], check=True)
+            manifest = Path(repo) / "rs/kuic/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            for feature in ("fuzz", "_fuzz"):
+                manifest.write_text(f'[package]\nname = "kuic"\n\n[features]\n{feature} = []\n')
+                subprocess.run([*git, "add", "-A"], check=True)
+                subprocess.run([*git, "commit", "-q", "-m", feature], check=True)
+            parent = subprocess.run([*git, "rev-parse", "HEAD~1"], capture_output=True, text=True).stdout.strip()
+
+            def features(**environment):
+                result, calls = self.run_group("rust-shared", cwd=repo, **environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return [run[run.index("--features") + 1] for run in self.swole_cargo(calls)]
+
+            self.assertEqual(features(BENCH_BASE="HEAD~1"), ["moq-stats/bench,kuic/_fuzz,kuic/fuzz"])
+            self.assertEqual(features(BENCH_BASE="HEAD"), ["moq-stats/bench,kuic/_fuzz"])
+            self.assertEqual(features(), ["moq-stats/bench,kuic/_fuzz"])
+            # The head timed alone after a failed pair takes only its own spelling.
+            self.assertEqual(
+                features(BENCH_BASE="HEAD~1", NIGHTLY_FAIL_LIKE=f"* bench {parent} *"),
+                ["moq-stats/bench,kuic/_fuzz,kuic/fuzz", "moq-stats/bench,kuic/_fuzz"],
+            )
+
     def test_paired_base_applies_only_to_rust_bench_groups(self):
         for group in ("js", "rust-test", "rust-test-apps", "bindings"):
             result, calls = self.run_group(group, BENCH_BASE="HEAD")
@@ -342,7 +379,10 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             [run[:5] for run in self.swole_cargo(calls)],
-            [["--locked", "-p", "moq-net", "--features", "_fuzz,fuzz"], ["--locked", "-p", "kio", "--bench", "tasks"]],
+            [
+                ["--locked", "-p", "moq-net", "--features", "moq-net/_fuzz"],
+                ["--locked", "-p", "kio", "--bench", "tasks"],
+            ],
         )
         (net, _) = self.swole_cargo(calls)
         self.assertNotIn("session", net)
@@ -353,7 +393,7 @@ class NightlyTest(unittest.TestCase):
         (shared,) = self.swole_cargo(calls)
         for argument in ("http_idle", "worker_turns", "containers", "wire"):
             self.assertIn(argument, shared)
-        self.assertIn("moq-stats/bench,kuic/_fuzz,kuic/fuzz", shared)
+        self.assertIn("moq-stats/bench,kuic/_fuzz", shared)
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
         _, calls = self.run_group("rust-standalone")
         manifests = [
