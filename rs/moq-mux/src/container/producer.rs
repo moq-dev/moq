@@ -1885,6 +1885,7 @@ mod tests {
 
 	/// Video renditions sharing one catalog, each opened with a keyframe at 0.
 	fn renditions(names: &[&str]) -> (moq_net::broadcast::Producer, crate::catalog::Producer, Vec<Rendition>) {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut tracks = Vec::new();

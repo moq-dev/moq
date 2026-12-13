@@ -1059,7 +1059,7 @@ mod tests {
 
 	/// A rung the grant cannot fund stops encoding, drops what is written, and advertises itself
 	/// disabled; resumed, it opens a fresh encoder and advertises itself again.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[expect(
 		clippy::await_holding_lock,
 		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
@@ -1111,7 +1111,7 @@ mod tests {
 
 	/// A rung whose resumed encoder refuses the funded rate stays disabled rather than open at a
 	/// ceiling the grant cannot fund, and from then on resumes only at its full ceiling.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[expect(
 		clippy::await_holding_lock,
 		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
@@ -1438,7 +1438,7 @@ mod tests {
 
 	/// A rung must sit above the rendition it falls back to: one that does not fails before its
 	/// track exists.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_rung_at_or_below_its_lower_rendition_is_refused() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -1453,7 +1453,7 @@ mod tests {
 
 	/// A rung takes the priority below the rendition it falls back to, so the allocator funds
 	/// that one first.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_rung_takes_the_priority_below_its_lower_rendition() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1470,7 +1470,7 @@ mod tests {
 
 	/// A track asked for again after its producer dropped while read is served by a producer on
 	/// the request, published with the same options, and its reader reads on.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_requested_producer_serves_a_renewal() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1509,7 +1509,7 @@ mod tests {
 
 	/// A renewal served with options that change its track info ends the track with
 	/// `MalformedTrack`, so the producer fails rather than advertise a rendition nothing will carry.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_requested_producer_refuses_a_renewal_it_would_change() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1535,7 +1535,7 @@ mod tests {
 
 	/// A rendition the catalog refuses, here a name another producer claims, drops its track
 	/// unfinished, so a subscriber already waiting on it isn't left waiting.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_refused_rendition_drops_its_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -1561,7 +1561,7 @@ mod tests {
 
 	/// A request names its track, so a requested producer given a name of its own fails and
 	/// rejects the request, ending the subscriber waiting on it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_requested_producer_refuses_another_name() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
@@ -1602,7 +1602,7 @@ mod tests {
 
 	/// A discontinuity drains the encoder and marks the break once, however often it is called,
 	/// and the next frame opens a fresh encoder on a keyframe.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_discontinuity_marks_the_break_once() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1624,7 +1624,7 @@ mod tests {
 
 	/// A disabled rung's last frames reach the track before its break marker, and it resumes on
 	/// a keyframe, so a subscriber reads the gap as a break rather than a stall.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_disabled_rung_resumes_on_a_new_group() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1650,7 +1650,7 @@ mod tests {
 
 	/// A rung resumed at a ceiling past its declared level publishes a new track, and its
 	/// bandwidth claim moves there with it rather than watching the track that ended.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_resume_past_the_declared_level_moves_the_claim() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1679,7 +1679,7 @@ mod tests {
 
 	/// A disable that fails partway leaves the catalog and the encoder agreeing, so viewers
 	/// never wait on a rendition the catalog calls enabled while its frames are dropped.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_failed_disable_leaves_the_catalog_and_encoder_agreeing() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1709,7 +1709,7 @@ mod tests {
 
 	/// A lost tail must reach the subscriber as a dropped track: finishing the track anyway would
 	/// report a truncated stream as a complete one, and only the publisher would ever know.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[expect(
 		clippy::await_holding_lock,
 		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"

@@ -99,7 +99,7 @@ struct Live {
 
 impl Live {
 	async fn new(scale: f64, audio_lag: i64) -> Self {
-		let clock = kio::clock::Deadlines::new(kio::clock::now());
+		let clock = kio::clock::Deadlines::with_wall(kio::clock::now(), kio::clock::Manual::WALL_START);
 		let entered = clock.enter();
 		Self::on(clock, Some(entered), scale, audio_lag).await
 	}

@@ -380,6 +380,7 @@ mod tests {
 	/// fails once that identity's route dies.
 	#[tokio::test]
 	async fn a_whep_viewer_stays_on_its_identity_until_the_route_dies() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let (old_route, mut old, old_catalog) = publish_opus(&origin, moq_net::Identity::random());
 		let mut live = Live::new(&mut *old);
@@ -414,6 +415,7 @@ mod tests {
 	/// closing the peer connection so the viewer learns to reconnect rather than freeze.
 	#[tokio::test]
 	async fn a_whep_viewer_ends_with_its_broadcast() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let (_route, mut bridge, mut catalog) = publish_opus(&origin, moq_net::Identity::random());
 		let mut live = Live::new(&mut *bridge);
@@ -458,6 +460,7 @@ mod tests {
 	/// its end before its session closes.
 	#[tokio::test]
 	async fn a_whep_viewer_joining_after_the_catalog_ends_plays_the_rest() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let (_route, mut bridge, mut catalog) = publish_opus(&origin, moq_net::Identity::random());
 		let mut live = Live::new(&mut *bridge);
@@ -497,6 +500,7 @@ mod tests {
 	/// new session: the new session's ICE confirms the path, so the address moves to it.
 	#[tokio::test]
 	async fn a_reoffer_from_the_same_address_plays() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let (_route, mut bridge, _catalog) = publish_opus(&origin, moq_net::Identity::random());
 		let mut live = Live::new(&mut *bridge);
@@ -520,6 +524,7 @@ mod tests {
 	/// [`Client::publish`] fails once that identity's route dies.
 	#[tokio::test]
 	async fn a_whip_push_stays_on_its_identity_until_the_route_dies() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let (old_route, mut old, old_catalog) = publish_opus(&origin, moq_net::Identity::random());
 		let mut live = Live::new(&mut *old);
@@ -635,6 +640,7 @@ mod tests {
 	#[tokio::test]
 	#[tracing_test::traced_test]
 	async fn a_capped_whip_publisher_is_steered_by_remb() {
+		kio::clock::host_time(); // real sockets
 		/// Wait for the logs to contain `line`: the REMB is only visible in the client's.
 		async fn logged(line: &str) {
 			kio::clock::timeout(TIMEOUT, async {
@@ -683,6 +689,7 @@ mod tests {
 	/// closed with the typed error.
 	#[tokio::test]
 	async fn a_whip_publisher_past_its_cap_plus_burst_is_closed() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let (_route, mut opus, _catalog) = publish_opus(&origin, moq_net::Identity::random());
 		// 8 kbps with a tenth of a second of burst allows 100 bytes up front.
@@ -710,6 +717,7 @@ mod tests {
 	#[tokio::test]
 	#[tracing_test::traced_test]
 	async fn whip_and_whep_round_trip_opus() {
+		kio::clock::host_time(); // real sockets
 		let source_origin = moq_tokio::origin::spawn();
 		let source_consumer = source_origin.consume();
 		let mut announcements = source_consumer.announced();

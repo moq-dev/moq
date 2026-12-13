@@ -812,7 +812,7 @@ mod test {
 
 	/// The `mpegts` section is not hang-only: the same JSON rides the MSF catalog track, so a
 	/// broadcast demuxed from MPEG-TS can be re-muxed from either catalog.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn section_rides_the_msf_catalog() {
 		use crate::catalog::Stream as _;
 

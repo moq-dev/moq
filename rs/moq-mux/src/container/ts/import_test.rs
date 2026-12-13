@@ -36,6 +36,7 @@ fn import_ts(data: &[u8]) -> crate::catalog::hang::Catalog {
 
 /// Like [`import_ts`], with a catalog that carries the `mpegts` section.
 fn import_ts_ext(data: &[u8]) -> crate::catalog::hang::Catalog<crate::container::ts::Ext> {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(
 		&mut broadcast,
@@ -53,6 +54,7 @@ fn import_ts_ext(data: &[u8]) -> crate::catalog::hang::Catalog<crate::container:
 
 #[test]
 fn import_bbb_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/bbb.ts");
 	let catalog = import_ts(data);
 
@@ -111,6 +113,7 @@ async fn public_container_preserves_loc_for_ts() {
 /// its decode buffer correctly. The stream is ~30 fps, so the reorder is ~5 * 33 ms.
 #[test]
 fn import_kyrion_video_jitter_captures_reorder() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/scte35/kyrion_dirtystart.ts");
 	let catalog = import_ts(data);
 
@@ -128,6 +131,7 @@ fn import_kyrion_video_jitter_captures_reorder() {
 /// header-derived config and no description (verbatim carriage).
 #[test]
 fn import_kyrion_mp2_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/scte35/kyrion_dirtystart.ts");
 	let catalog = import_ts(data);
 
@@ -150,6 +154,7 @@ fn import_kyrion_mp2_catalog() {
 /// lfeon bit: 5 full-bandwidth channels (acmod 3/2) plus the LFE = 6.
 #[test]
 fn import_ac3_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/ac3.ts");
 	let catalog = import_ts(data);
 
@@ -169,6 +174,7 @@ fn import_ac3_catalog() {
 /// -af "pan=quad|FL=c0|FR=c0|BL=c0|BR=c0" -c:a aac -b:a 128k -f mpegts aac_quad.ts`.
 #[test]
 fn import_aac_program_config_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/aac_quad.ts");
 	let catalog = import_ts(data);
 
@@ -195,6 +201,7 @@ fn import_aac_program_config_catalog() {
 /// real ffmpeg control-header framing, not just our own exporter's.
 #[test]
 fn import_opus_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/opus.ts");
 	let catalog = import_ts(data);
 
@@ -214,6 +221,7 @@ fn import_opus_catalog() {
 /// or the track has no OpusHead a decoder accepts.
 #[test]
 fn import_opus_surround_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/opus_5_1.ts");
 	let catalog = import_ts(data);
 
@@ -283,7 +291,7 @@ async fn import_opus_frames() {
 /// An Opus config comes from the PMT, before any PES, yet the catalog is first published at the
 /// first PES, carrying the clock it anchors rather than a provisional one a copy-once reader
 /// would keep.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn opus_catalog_carries_the_anchored_clock() {
 	// An hour in, so the anchored clock lands far from the provisional one.
 	let data = shift_clock(include_bytes!("test_data/opus.ts"), 3_600 * 90_000);
@@ -317,6 +325,7 @@ async fn opus_catalog_carries_the_anchored_clock() {
 /// the AC-3 fixture.
 #[test]
 fn import_eac3_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/eac3.ts");
 	let catalog = import_ts(data);
 
@@ -381,6 +390,7 @@ fn import_leaves_a_vbr_mux_rate_absent() {
 
 #[test]
 fn import_kyrion_ac3_mp2_catalog() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/kyrion_mpeg2av_ac3.ts");
 	let catalog = import_ts(data);
 
@@ -403,6 +413,7 @@ fn import_kyrion_ac3_mp2_catalog() {
 
 #[test]
 fn resyncs_past_false_sync_byte() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/bbb.ts");
 	// Lead with a non-sync byte so demux enters resync, then a stray 0x47 (payload-like)
 	// whose byte 188 ahead is not a sync byte. The confirmation must reject that candidate
@@ -417,6 +428,7 @@ fn resyncs_past_false_sync_byte() {
 
 #[test]
 fn resyncs_across_chunk_boundaries() {
+	let _clock = crate::clock::mock();
 	// Misaligned start fed in small chunks, so a resync candidate often lands at a buffer
 	// tail and is carried, pending confirmation, into the next decode call. The sync lock
 	// must re-confirm it there (with the trailing bytes) rather than trust it blindly.
@@ -708,7 +720,7 @@ async fn import_stream_sent(chunks: &[(&[u8], Option<std::time::Duration>)]) -> 
 
 /// A feed ten hours into its own PTS publishes those timestamps verbatim, H.264 and AAC keeping
 /// the offset their PES headers gave them, and the catalog clock maps it to the arrival time.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn import_publishes_stream_pts_on_an_arrival_clock() {
 	let data: &[u8] = super::fixture::BBB_CBR;
 	let hours = std::time::Duration::from_secs(10 * 3600);
@@ -857,6 +869,7 @@ fn assert_legal(ts: &[u8], stimulus: &[u8]) {
 /// Import `ts` with an `mpegts` catalog, snapshotting the stats once the program clock
 /// reaches each of `at`, and once more at the end of the input.
 fn sample(ts: &[u8], at: &[std::time::Duration]) -> Vec<crate::container::ts::stats::Snapshot> {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let _catalog = crate::catalog::Producer::new(
 		&mut broadcast,
