@@ -19462,8 +19462,9 @@ fn an_ordered_reader_refills_an_evicted_group_in_order() {
 	assert_eq!(next(&mut subscriber), Some(3));
 }
 
-/// An ordered reader asks again for a refill evicted while it waits on a lower one, rather
-/// than giving it up: a key it is owed is never lost to the cache.
+/// An ordered reader still owes a refill evicted while it waits on a lower one, rather than
+/// giving it up, since a key it is owed is never lost to the cache, but asks for it again
+/// only once it reads up to it: asked now, nothing would hold it until then.
 #[test]
 #[cfg(feature = "async")]
 fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
@@ -19490,15 +19491,20 @@ fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
 	evict(&producer, 2);
 	assert_eq!(next(&mut subscriber), None, "still waiting on group 1");
 	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up");
+	assert!(
+		dynamic.poll_requested_fill(&waiter).is_pending(),
+		"group 2 waits until the reader gets to it"
+	);
+	write_filled(fill.accept(1, None), 1);
+	drop(fill);
+	assert_eq!(next(&mut subscriber), Some(1));
+	assert_eq!(next(&mut subscriber), None, "group 2 comes before 3");
 	let Poll::Ready(Ok(Some(again))) = dynamic.poll_requested_fill(&waiter) else {
 		panic!("group 2 is asked again");
 	};
 	assert_eq!((again.start().group, again.end()), (2, 3));
 	write_filled(again.accept(2, None), 2);
-	write_filled(fill.accept(1, None), 1);
-	drop(fill);
-	let read = [next(&mut subscriber), next(&mut subscriber), next(&mut subscriber)];
-	assert_eq!(read, [Some(1), Some(2), Some(3)]);
+	assert_eq!([next(&mut subscriber), next(&mut subscriber)], [Some(2), Some(3)]);
 	drop(again);
 	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up");
 }

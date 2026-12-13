@@ -81,12 +81,18 @@ const PEER: &str = "peer";
 
 /// Drive a moq-lite session.
 pub fn session_lite(data: &[u8]) -> bool {
-	session(true, data)
+	session(true, data, ADVANCE)
+}
+
+/// Drive a moq-lite session as [`session_lite`] does, letting its script pass up to
+/// `advance` rather than the fuzzer's cap, so a bench can sweep how long the peer plays.
+pub fn session_lite_advancing(data: &[u8], advance: Duration) -> bool {
+	session(true, data, advance)
 }
 
 /// Drive a moq-transport session.
 pub fn session_ietf(data: &[u8]) -> bool {
-	session(false, data)
+	session(false, data, ADVANCE)
 }
 
 /// The versions of one protocol a relay accepts.
@@ -98,8 +104,9 @@ fn versions(lite: bool) -> Vec<Version> {
 		.collect()
 }
 
-/// Play `data` against a relay, returning whether the relay accepted the session.
-fn session(lite: bool, data: &[u8]) -> bool {
+/// Play `data` against a relay, letting its script pass up to `advance`, returning whether
+/// the relay accepted the session.
+fn session(lite: bool, data: &[u8], advance: Duration) -> bool {
 	let versions = versions(lite);
 	let Some((&index, script)) = data.split_first() else {
 		return false;
@@ -116,7 +123,7 @@ fn session(lite: bool, data: &[u8]) -> bool {
 			streams: Vec::new(),
 			lite,
 			form: version.into(),
-			advance: ADVANCE,
+			advance,
 		};
 		let mut script = Script(script);
 		// The bystander publishes on its own clock, so its groups interleave with whatever

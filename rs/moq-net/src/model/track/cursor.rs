@@ -3095,12 +3095,13 @@ impl Cursor {
 	/// yet, asking again for any evicted before it got to them.
 	pub(super) fn next_filled(&mut self, order: Order) -> Option<group::Handle> {
 		let misses = self.misses.as_mut().filter(|misses| misses.has_filled())?;
-		let (mut lost, mut given_up) = (RangeSet::new(), Vec::new());
-		let group = misses.next_filled(&self.state.read(), order, &mut lost, &mut given_up);
-		if !lost.is_empty() {
+		let mut given_up = Vec::new();
+		let group = misses.next_filled(&self.state.read(), order, &mut given_up);
+		// One evicted lapses, asked again once it is the front.
+		if misses.can_promote() {
 			let fills = self.state.read().cache_state().fills.clone();
 			let asking = asking(&self.subscription, self.key_order);
-			misses.ask(&self.state, &fills, &lost, &asking, &mut given_up);
+			misses.ask(&self.state, &fills, &RangeSet::new(), &asking, &mut given_up);
 		}
 		if self.drops.is_some() {
 			for (run, hole) in given_up {
