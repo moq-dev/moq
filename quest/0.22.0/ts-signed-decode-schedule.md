@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq export ts` spaces a declared rendition's first group by its frame period even when that group presents from PTS 0, as it does every later group and any first group presenting past `depth * step`. The leading frames' DTS fall before the timeline's zero. The schedule, the jitter buffer, and the PCR then time them at those signed decode times, rather than clamping them to zero a tick apart. Padded and unpadded output both keep each unit's T-STD buffer model exact, the PCR never passes a unit's DTS, and the wire PTS and DTS stay the source's (the 33-bit fields wrap below zero as they do today).
+`moq export ts` spaces the leading frames of a declared rendition's group by its frame period even when the group presents from PTS 0: the first group of a stream starting at zero, or the first after a timeline restart to zero. Every other group already gets that spacing. The leading frames' DTS fall before the timeline's zero. The schedule, the jitter buffer, and the PCR then time them at those signed decode times, rather than clamping them to zero a tick apart. Padded and unpadded output both keep each unit's T-STD buffer model exact, the PCR never passes a unit's DTS, and the wire PTS and DTS stay the source's (the 33-bit fields wrap below zero as they do today).
 
 ## Plan
 

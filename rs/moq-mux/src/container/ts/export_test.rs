@@ -1375,6 +1375,84 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	);
 }
 
+/// A declared rendition the catalog renames onto the PID of one it dropped decodes its first group
+/// after the dropped one's last frame, though that group's leading frames would otherwise step two
+/// frames apart: DTS never steps back on the PID.
+#[tokio::test(start_paused = true)]
+async fn a_track_taking_over_a_pid_decodes_after_the_one_before() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut rendition = |name: &str| {
+		let track = broadcast
+			.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut config = VideoConfig::new(H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		});
+		config.reorder = Some(2);
+		let mut guard = catalog.modify(None).unwrap();
+		guard.video.renditions.retain(|_, _| false);
+		guard.video.renditions.insert(name.into(), config);
+		guard.ext.mpegts.tracks.insert(name.into(), tscat::Track::new(0x101));
+		track
+	};
+	let write = |track: &moq_net::track::Producer, stamps: &[u64]| {
+		let mut group = Lazy::new(track);
+		let frames: Vec<_> = (stamps.iter().enumerate())
+			.map(|(index, &ms)| Frame {
+				timestamp: Timestamp::from_millis(ms).unwrap(),
+				decode: None,
+				duration: None,
+				keyframe: index == 0,
+				payload: match index {
+					0 => annexb(&[SPS, PPS, &[0x65, 0xab, 0xcd]]),
+					_ => annexb(&[&[0x41, 0xab, 0xcd]]),
+				},
+			})
+			.collect();
+		HangWire::legacy(Kind::Video)
+			.write(&mut group.writer(), &frames)
+			.unwrap();
+		group.finish().unwrap();
+	};
+
+	let old = rendition("a");
+	write(&old, &[0, 160, 80, 40, 120]);
+	write(&old, &[200, 360, 280, 240, 320]);
+	let mut export = open_ts(
+		crate::source::announced(&consumer).await,
+		crate::catalog::CatalogFormat::Hang,
+		RECORDING_MAX_AGE,
+	)
+	.await
+	.unwrap()
+	.with_replay();
+	let mut frames = drain_frames(&mut export).await;
+	let new = rendition("b");
+	write(&new, &[400, 560, 480, 440, 520]);
+	write(&new, &[600, 760, 680, 640, 720]);
+	let (_old, _new) = (old.finish().unwrap(), new.finish().unwrap());
+	catalog.finish().unwrap();
+	let (rest, end) = drain_to_end(&mut export).await;
+	end.unwrap();
+	frames.extend(rest);
+
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let timing = video_pes_timing(&bytes);
+	assert_eq!(timing.len(), 20, "both renditions went out whole");
+	// Signed, so the first group's leading frames, wrapped below zero, sort first.
+	let dts: Vec<i64> = (timing.iter()).map(|&(_, dts)| ((dts << 31) as i64) >> 31).collect();
+	assert!(dts.is_sorted_by(|a, b| a < b), "DTS stepped back on the PID: {dts:?}");
+}
+
 /// Open-GOP leading pictures an export trims, because it started at their group, still take
 /// their slots: the group's other frames decode where they do on an export that read the group
 /// before and kept them.

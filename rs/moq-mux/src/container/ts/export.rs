@@ -430,8 +430,9 @@ struct Track {
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
 	/// it may share.
 	released: Option<(Timestamp, Timestamp, Option<PesStart>)>,
-	/// The restart count and signed DTS of the last video frame queued, which a declared group's
-	/// leading frames decode after on the same timeline, whichever clock or source it came from.
+	/// The restart count and signed DTS of the last video frame queued, or of the stream whose PID
+	/// it waits for, which a declared group's leading frames decode after on the same timeline,
+	/// whichever clock or source it came from.
 	last_dts: Option<(u64, i128)>,
 }
 
@@ -575,8 +576,9 @@ impl Track {
 	///
 	/// Audio presents in decode order, so any frame below one read before it is out of order.
 	/// Video reorders within only the catalog `reorder` its rendition declares, so the frame must
-	/// also follow more frames than that in presentation order ([`DeclaredClock::reorders_past`]).
-	/// Video that declares none is left as it is: its decode clock infers reordering from the
+	/// also follow more frames than that in presentation order ([`DeclaredClock::reorders_past`]),
+	/// unless it is a keyframe, which presents after every frame of the groups before it. Video
+	/// that declares none is left as it is: its decode clock infers reordering from the
 	/// timestamps, so nothing tells a step back from a reorder deeper than any it has seen, and a
 	/// guess would restart a healthy stream.
 	///
@@ -2507,6 +2509,20 @@ where
 	/// keyframe that carries the parameter sets. [`ExportSource`] has already transformed
 	/// Annex-B input into length-prefixed form and resolved the avcC/hvcC.
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
+		// A track waiting on a PID a dropped stream still drains on ([`Self::list`]) decodes after
+		// that stream's last frame, so its first group's leading frames never step DTS back there.
+		if self.program.tracks.values().any(|track| !track.listed) {
+			let held: Vec<(u16, i128)> = (self.program.tracks.values())
+				.filter(|track| track.listed)
+				.filter_map(|track| Some((track.pid, track.last_dts?.1)))
+				.collect();
+			for track in self.program.tracks.values_mut().filter(|track| !track.listed) {
+				if let Some(&(_, dts)) = held.iter().find(|(pid, _)| *pid == track.pid) {
+					let own = (track.last_dts).filter(|&(restart, _)| restart == track.restart);
+					track.last_dts = Some((track.restart, own.map_or(dts, |(_, own)| own.max(dts))));
+				}
+			}
+		}
 		let mut input = Input {
 			waiting_for_header: self.program.psi.is_none(),
 			video_start: self.program.video_out.and(self.program.video_start),
