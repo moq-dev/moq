@@ -322,6 +322,7 @@ impl Epoch {
 		// these routes together, after replacements for any of their paths
 		// but with the notice before any offer can remove its witness.
 		let mut cuts = BTreeMap::new();
+		let mut affected = BTreeMap::<Step, Vec<&Wired>>::new();
 		let mut withdrawals = BTreeMap::<Step, Vec<&Path>>::new();
 		let mut roots = Vec::new();
 		if !self.dead.is_empty() {
@@ -335,12 +336,14 @@ impl Epoch {
 				if wired.ended {
 					continue;
 				}
-				if let Some(&(_, step)) = wired.path.iter().filter_map(|hop| notices.get(hop)).min() {
+				// Only the earliest notice owns the origin's messages, but any
+				// notice on its path can be scheduled first and cut its claims.
+				let notices = wired.path.iter().filter_map(|hop| notices.get(hop));
+				if let Some(&(_, step)) = notices.clone().min() {
 					cuts.insert(id, step);
-					withdrawals
-						.entry(step)
-						.or_default()
-						.extend(wired.claims.iter().map(|(path, _)| path));
+					for &(_, notice) in notices {
+						affected.entry(notice).or_default().push(wired);
+					}
 				}
 			}
 		}
@@ -355,10 +358,7 @@ impl Epoch {
 			{
 				released += wired.claims.len() + 1;
 				if !cuts.contains_key(&id) {
-					withdrawals
-						.entry(step)
-						.or_default()
-						.extend(wired.claims.iter().map(|(path, _)| path));
+					affected.entry(step).or_default().push(wired);
 				}
 			}
 			if origin.fresh && matches!(origin.route, Route::Offer(_) | Route::Reset(_)) {
@@ -389,7 +389,17 @@ impl Epoch {
 		// each arrival once, even if many origins withdraw the same path. A visited
 		// origin has either finished or is an ancestor, in which case the move cycles.
 		let mut order = Vec::new();
-		let mut visit = |step| (step, withdrawals.remove(&step).unwrap_or_default());
+		// Borrow the claims instead of copying the paths for each closed hop.
+		// A nested visit can cut a route before the outer visit finishes.
+		let mut visit = |step| {
+			let implicit = affected
+				.remove(&step)
+				.into_iter()
+				.flatten()
+				.flat_map(|wired| wired.claims.iter().map(|(path, _)| path));
+			let explicit = withdrawals.remove(&step).into_iter().flatten();
+			(step, implicit.chain(explicit).rev().peekable())
+		};
 		let mut visited = BTreeSet::new();
 		let mut stack = Vec::new();
 		for root in roots.into_iter().map(|(_, _, _, step)| step).chain(cuts.into_values()) {
@@ -398,7 +408,7 @@ impl Epoch {
 			}
 			stack.push(visit(root));
 			while let Some((id, paths)) = stack.last_mut() {
-				let Some(path) = paths.last() else {
+				let Some(path) = paths.peek() else {
 					order.push(*id);
 					if let Some(group) = members.remove(id) {
 						order.extend(group.into_iter().map(Step::Origin));
@@ -411,7 +421,7 @@ impl Epoch {
 						stack.push(visit(next));
 					}
 				} else {
-					paths.pop();
+					paths.next();
 				}
 			}
 		}

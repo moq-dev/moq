@@ -719,6 +719,59 @@ fn a_dead_hop_waits_for_an_independent_replacement() {
 }
 
 #[test]
+fn overlapping_dead_hops_both_wait_for_the_replacement() {
+	let first = hop(5, 1);
+	let shared = hop(3, 1);
+	let last = hop(1, 1);
+	for nested in [false, true] {
+		let mut outbox = holding(&[hop(9, 0), first, hop(7, 2), shared, last], &["p", "z"]);
+		let route = |origin, offer: Option<Offer>| {
+			let held = offer.is_none();
+			queued(Msg::Route { origin, offer }, &[held])
+		};
+		outbox.flushed([
+			route(FAR, Some(offer(&[hop(7, 0), shared, last]))),
+			update(FAR, vec![(cast("q"), live(1, false))], &[false], 1),
+		]);
+		sent(&mut outbox);
+
+		// The shared hop cuts ORIGIN even when FAR sorts first.
+		let other = hop(6, 0);
+		let start = route(other.node, Some(offer(&[other, last])));
+		let replacement = update(other.node, vec![(cast("p"), live(2, false))], &[false], 1);
+		outbox.flushed([
+			start.clone(),
+			replacement.clone(),
+			queued(
+				Msg::Dead {
+					hop: first,
+					far: ORIGIN,
+				},
+				&[],
+			),
+			route(ORIGIN, None),
+			queued(Msg::Dead { hop: shared, far: FAR }, &[]),
+			route(FAR, None),
+		]);
+		if nested {
+			// ORIGIN now depends on FAR for z. Visiting the shared hop
+			// inside that handoff must still wait for the independent p.
+			outbox.flushed([
+				route(FAR, Some(offer(&[hop(7, 0), last]))),
+				update(FAR, vec![(cast("z"), live(2, false))], &[false], 2),
+			]);
+		}
+		let msgs = sent(&mut outbox);
+		assert_eq!(&msgs[..2], &[start.msg, replacement.msg]);
+		assert!(msgs.contains(&Msg::Dead { hop: shared, far: FAR }));
+		for origin in [ORIGIN, FAR] {
+			let end = Msg::Route { origin, offer: None };
+			assert_eq!(msgs.iter().filter(|msg| **msg == end).count(), 1);
+		}
+	}
+}
+
+#[test]
 fn a_late_restatement_does_not_delay_freeing_another_origins_slot() {
 	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["z", "keep"]);
 	outbox.flushed([queued(
