@@ -101,12 +101,13 @@ decision the PR's own changes need goes under PR `## Waiting` with a
 recommendation. The same PR plans the next run: it deletes the finished quest with `quest rm`
 and creates a fresh next-run quest (or epic, for `vendor-sync/`) in the
 next-cycle holding milestone (currently `0.24/`) with `## Required` on its
-`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md`), keeping Goal and Role,
-carrying forward only baselines, exclusions, and check-first notes in Plan, and
-setting `## Scheduled` one week out where applicable. Never move a finished
-recurring audit or `vendor-sync/` with `quest mv`: `quest mv` rewrites
-`cycle-cut.md`'s `## Required` into the holding milestone and forms a
-`quest check` cycle. Until 2026-12-11 `quest audit <name>`
+`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md` once created), keeping
+Goal, Role, and any standing procedures or settled decisions in Plan alongside
+updated baselines, exclusions, and check-first notes (dropping only one-off run
+findings and results), and setting `## Scheduled` one week out where
+applicable. Never move a finished recurring audit or `vendor-sync/` with
+`quest mv`: `quest mv` rewrites `cycle-cut.md`'s `## Required` into the holding
+milestone and forms a `quest check` cycle. Until 2026-12-11 `quest audit <name>`
 shipped these prompts; `quest` v0.39.6 removed it
 ([kixel-ai/quest#1825](https://github.com/kixel-ai/quest/pull/1825)).
 

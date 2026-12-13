@@ -43,7 +43,10 @@ Follow the shared rubric and mechanical rules in
      `/quest/m3/release/cut.md` to `/quest/0.24/cycle-cut.md` so unmigrated
      `m4`/`m5` quests never unblock before `m4-triage` and `m5-triage` finish.
    - Retire `/quest/m3/release/cut.md` with `quest rm` (dropping it from every
-     remaining `Required`).
+     remaining `Required`), verifying its open
+     `[#10476](https://github.com/moq-dev/moq/issues/10476)` `@moq/libav` npm
+     publish check (closing `#10476` if published, or carrying its check and
+     `## Closes` into `/quest/0.22.0/release/cut.md` if not).
 2. **Release epic (`quest/m3/release/`):**
    - Move `0.22.0` post-publication proofs and adoption quests (`assets-release`,
      `cpp-release`, `demos-deploy`, `doc-markdown`, `moq-sh-deploy`,
