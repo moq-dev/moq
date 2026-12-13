@@ -11077,3 +11077,114 @@ proptest::proptest! {
 		}
 	}
 }
+
+impl RouteTable {
+	/// [`Self::best_route`] as a scan of every claim covering `path`, the reference the indexed
+	/// ranking must agree with.
+	fn best_route_scan(
+		&self,
+		path: &Path,
+		horizon: Horizon,
+		excluded: &HashSet<u64>,
+		only: impl Fn(&RouteEntry) -> bool,
+	) -> Option<&RouteEntry> {
+		let (above, at) = self.split(path);
+		let candidates = (above.iter().copied().chain(at).enumerate())
+			.flat_map(|(depth, node)| {
+				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
+			})
+			.filter(|(_, entry)| entry.live())
+			.filter(|(_, entry)| entry.authorizes(path))
+			.filter(|(_, entry)| horizon.admits(entry))
+			.filter(|(_, entry)| !excluded.contains(&entry.id))
+			.filter(|(_, entry)| only(entry));
+		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
+		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
+		let epochs = Epochs::of(tier.clone());
+		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
+		let closest = Closest::of(eligible.clone());
+		eligible
+			.filter(|entry| !closest.standby(entry))
+			.min_by_key(|entry| route_order(path, entry))
+	}
+}
+
+/// A request resolves through the per-prefix ranking to what a scan of every claim covering
+/// its path picks, over seeded tables of stacked, nested, superseded, standby, unavailable,
+/// draining, and broadcast routes, through every horizon a node filter makes. Each identity's
+/// lite-07 ways claim one prefix, as the ways of a showing do, wherever each is filed.
+#[test]
+fn a_request_resolves_as_a_scan_of_every_claim_would() {
+	const PATHS: [&str; 4] = ["", "src", "src/a", "src/a/b"];
+	let mut seed: u64 = 0xbe57_9a7e;
+	let mut next = move |below: u64| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		seed % below
+	};
+	let identities: Vec<crate::Identity> = (0..3).map(|i| format!("id{i}").parse().unwrap()).collect();
+	for run in 0..1024 {
+		let producer = Config {
+			update_hold: Duration::ZERO,
+			..Config::from(origin(1))
+		}
+		.produce();
+		let mut held = Vec::new();
+		let mut broadcasts = Vec::new();
+		let claimed: Vec<u64> = identities.iter().map(|_| next(PATHS.len() as u64)).collect();
+		for _ in 0..1 + next(12) {
+			let which = next(3) as usize;
+			let identity = identities[which].clone();
+			let above = next(PATHS.len() as u64 - claimed[which]);
+			let mut at = next(PATHS.len() as u64) as usize;
+			if next(6) == 0 {
+				let options = RouteOptions::default().with_identity(identity, next(3));
+				if let Ok(route) = producer.route(PATHS[at], options) {
+					broadcasts.push(route);
+				}
+				continue;
+			}
+			let relay = 10 + next(3);
+			let lane = Lane {
+				above: above as u8,
+				primary: next(2) == 0,
+				exported: next(2) == 0,
+				lifecycle: next(2),
+				priority: None,
+			};
+			let mut route = RouteInfo::new()
+				.with_identity(identity, next(3))
+				.with_hops(hops(&[relay]))
+				.with_cost(next(3))
+				.with_available(next(4) != 0)
+				.with_draining(next(4) == 0);
+			route = match next(3) {
+				0 => route,
+				_ => {
+					at = (claimed[which] + above) as usize;
+					route.with_node(Some(node_id(relay))).with_lane(lane)
+				}
+			};
+			let handle = producer.clone().with_link([Link::Peer, Link::Local, Link::Upstream][next(3) as usize]);
+			if let Ok(forwarded) = handle.forward(PATHS[at], route) {
+				held.push(forwarded);
+			}
+		}
+		let table = producer.shared.read();
+		for path in PATHS {
+			let path = Path::new(path).unwrap();
+			for node in [NodeFilter::Any, NodeFilter::Own, NodeFilter::Route { node: node_id(10) }] {
+				let horizon = Horizon { node, ..Horizon::default() };
+				for only in [None, Some(&identities[0])] {
+					let filter = |entry: &RouteEntry| only.is_none_or(|identity| entry.identity == *identity);
+					let indexed = table.routes.best_route(&path, horizon, &HashSet::new(), filter).map(|entry| entry.id);
+					let scanned = table.routes.best_route_scan(&path, horizon, &HashSet::new(), filter).map(|entry| entry.id);
+					assert_eq!(indexed, scanned, "run {run}, {path:?} through {node:?}, only {only:?}");
+				}
+			}
+		}
+		drop(table);
+		drop((held, broadcasts));
+	}
+}

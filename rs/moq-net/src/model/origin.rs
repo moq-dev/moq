@@ -5334,9 +5334,7 @@ impl FrontServe {
 		{
 			let best = best.map(|entry| entry.id);
 			let alternates: Vec<Candidate> = (table.routes)
-				.ranked(&self.path, self.horizon, self.front.excluded_routes(), |entry| {
-					entry.identity == *identity
-				})
+				.ranked(&self.path, self.horizon, self.front.excluded_routes(), identity)
 				.into_iter()
 				.filter(|entry| Some(entry.id) != best)
 				.map(candidate)
@@ -7374,6 +7372,11 @@ impl RouteNode {
 }
 
 impl RouteTable {
+	/// The route a request for `path` resolves to: the most specific claim covering it, then
+	/// the first eligible serving one in [`route_order`]. Ranked as a cursor presenting `path`
+	/// at its root ranks it ([`Self::best_at_root`]), so a peer stacking claims at `path` costs
+	/// work only in those ranked above the winner. A most specific tier with nothing serving
+	/// `path` still shadows what is broader, and resolves to nothing.
 	fn best_route(
 		&self,
 		path: &Path,
@@ -7381,52 +7384,31 @@ impl RouteTable {
 		excluded: &HashSet<u64>,
 		only: impl Fn(&RouteEntry) -> bool,
 	) -> Option<&RouteEntry> {
-		// The most specific claims covering the path are the whole answer, serving or not: one
-		// that refuses the path still shadows what is broader. A claim shown above its own
-		// prefix is filed deeper than it is, so the claims of one tier may sit at several
-		// nodes, and they rank against each other wherever each is filed.
-		let (above, at) = self.split(path);
-		// How specific each claim is: its node's depth less how far above it the claim was
-		// shown, as [`RouteEntry::specificity`] counts without walking the prefix.
-		// Borrowed, so the clones below copy no node list.
-		let candidates = (above.iter().copied().chain(at).enumerate())
-			.flat_map(|(depth, node)| {
-				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
-			})
-			.filter(|(_, entry)| entry.live())
-			.filter(|(_, entry)| entry.authorizes(path))
-			.filter(|(_, entry)| horizon.admits(entry))
-			.filter(|(_, entry)| !excluded.contains(&entry.id))
-			.filter(|(_, entry)| only(entry));
-		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
-		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
-		let epochs = Epochs::of(tier.clone());
-		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
-		let closest = Closest::of(eligible.clone());
-		eligible
-			.filter(|entry| !closest.standby(entry))
-			.min_by_key(|entry| route_order(path, entry))
+		let visible = |_: &Entries, entry: &RouteEntry| {
+			entry.live()
+				&& entry.authorizes(path)
+				&& horizon.admits(entry)
+				&& !excluded.contains(&entry.id)
+				&& only(entry)
+		};
+		let own = horizon.node == NodeFilter::Own;
+		(self.best_at_root(path, own, visible)).filter(|entry| entry.serves(path))
 	}
 
-	/// Every route [`Self::best_route`] chooses among, best first: the most specific tier's
-	/// serving routes at their newest epoch.
-	fn ranked(
-		&self,
-		path: &Path,
-		horizon: Horizon,
-		excluded: &HashSet<u64>,
-		only: impl Fn(&RouteEntry) -> bool,
-	) -> Vec<&RouteEntry> {
+	/// Every route of `identity` [`Self::best_route`] would choose among were it the only one,
+	/// best first: the most specific tier's serving routes at their newest epoch. Reads only that
+	/// identity's routes, however many others a peer stacks at the path.
+	fn ranked(&self, path: &Path, horizon: Horizon, excluded: &HashSet<u64>, identity: &Identity) -> Vec<&RouteEntry> {
 		let (above, at) = self.split(path);
 		let candidates = (above.iter().copied().chain(at).enumerate())
 			.flat_map(|(depth, node)| {
-				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
+				(node.entries.of(identity))
+					.map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
 			})
 			.filter(|(_, entry)| entry.live())
 			.filter(|(_, entry)| entry.authorizes(path))
 			.filter(|(_, entry)| horizon.admits(entry))
-			.filter(|(_, entry)| !excluded.contains(&entry.id))
-			.filter(|(_, entry)| only(entry));
+			.filter(|(_, entry)| !excluded.contains(&entry.id));
 		let Some(specificity) = candidates.clone().map(|(specific, _)| specific).max() else {
 			return Vec::new();
 		};
