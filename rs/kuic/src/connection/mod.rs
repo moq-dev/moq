@@ -2644,7 +2644,7 @@ impl<R: Route> Conn<R> {
 			return;
 		}
 
-		let Some((_, space)) = self.pto_time_and_space(now, path) else {
+		let Some((due, space)) = self.pto_time_and_space(now, path) else {
 			error!("PTO expired while unset");
 			return;
 		};
@@ -2685,7 +2685,7 @@ impl<R: Route> Conn<R> {
 		if matches!(count, 1 | 2)
 			&& let Some(conn) = R::many(self)
 		{
-			conn.on_pto(R::id(path), count);
+			conn.on_pto(R::id(path), count, due);
 		}
 		// After `on_pto`, whose verdict on the first decides what the next one counts from
 		self.set_loss_detection_timer(now, path);
