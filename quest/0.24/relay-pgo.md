@@ -15,10 +15,13 @@ Why: MsQuic ships PGO-optimized builds trained on throughput/RPS/HPS workloads (
 Implementation guidance:
 1. **Repeatable local PGO build and measurement**:
    - Add a `just` / `bench/` recipe that builds two release `moq-relay` binaries with identical Cargo features, LTO, and codegen-units: baseline vs PGO (`RUSTFLAGS="-Cprofile-generate=..."` -> train on representative `just bench-relay` `chat`, `fanout`, and `video` workloads over `quic` -> merge with rustup `llvm-tools`'s `llvm-profdata merge` -> rebuild with `RUSTFLAGS="-Cprofile-use=... -Cllvm-args=-pgo-warn-missing-function"`).
-   - Run at least 5 alternating A/B trials under `/tmp/moq-bench.lock` on a quiet Linux host, reporting median and range for relay CPU/frame, throughput, binary size, and build time, plus error counts.
+   - Reuse `bench/run.sh` (extending it if needed to accept prebuilt baseline and PGO binaries) for at least 5 alternating A/B trials under `/tmp/moq-bench.lock` on a quiet Linux host, reporting median and range for relay CPU/frame, throughput, binary size, and build time, plus error counts.
 2. **Decision gate (`>= 5%` CPU win past noise)**:
    - **If `< 5%` or within noise**: do not complicate release workflows; record the measured table in the PR, drop the workflow edits, and delete this quest.
-   - **If `>= 5%` past noise**: wire the two-pass PGO train+build into `.github/workflows/release-binary.yml` (scoped to `CRATE == 'moq-relay'` on native Linux runners `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, skipping cross-compiled targets) and `.github/workflows/docker.yml`, factoring in nightly dry-run cost from `.github/workflows/nightly.yml` (`release-moq-relay` and `release-docker`), ensuring `llvm-tools` comes from the pinned `rust-toolchain.toml` toolchain, and verifying the resulting binary passes smoke tests (`just test`).
+   - **If `>= 5%` past noise**:
+     - First verify that the instrumented and profile-use builds link and run cleanly through `cargo zigbuild --target "$TARGET.2.34"` (`.github/workflows/release-binary.yml:105`) on both native Linux runners (`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, skipping cross-compiled targets).
+     - Wire PGO into `.github/workflows/release-binary.yml` (scoped to `CRATE == 'moq-relay'`) and into the Docker/flake build (`Dockerfile:29` builds via `nix build .#moq-relay` from `nix/overlay.nix:67`, so pass the externally trained profile into the Nix derivation rather than assuming `docker.yml` invokes `cargo` directly), factoring in nightly dry-run cost from `.github/workflows/nightly.yml` (`release-moq-relay` and `release-docker`).
+     - Ensure `llvm-tools` comes from the pinned `rust-toolchain.toml` toolchain and verify the PGO-built `moq-relay` binary directly (e.g., running a `just bench-relay` smoke round against the PGO binary plus the release workflow's packaging check).
 
 Public API: none. Wire: none.
 

@@ -22,8 +22,8 @@ Implementation guidance:
    - Match congestion controller, MTU ceiling, and CPU pinning (`taskset` separating server and client cores; note `msquic` sets its own thread affinity so report server CPU s/GB and µs/req alongside aggregate Gbit/s).
 3. **Runner (`just bench-quic-perf`, holding `/tmp/moq-bench.lock` via `bench/lock.sh`)**:
    - Workloads: single-stream bulk download/upload matrix (all pairs), 32-client bulk fan-out (server CPU s/GB), 64-client small request/response (server CPU µs/req), and handshake rate (HPS).
-   - Run at least 5 alternating trials per cell; print error counts, pinned SHAs, host CPU/kernel, and median + range per `quest context perf`.
-   - Explicitly inspect kernel `RcvbufErrors` and throughput when `kuic` serves `picoquic` (default 212 KiB rcvbuf); if large GSO trains (`max_gso_segments = 64`) overflow receiver buffers past noise, file a follow-up quest for adaptive GSO burst capping.
+   - Run at least 5 alternating trials per cell; reuse `moq-bench`'s host sampler (`rs/moq-bench/src/host.rs`) for server CPU and UDP counter sampling, and print error counts, pinned SHAs, host CPU/kernel, and median + range per `quest context perf`.
+   - Measure actual transmit segment counts alongside kernel `RcvbufErrors` and throughput when `kuic` serves `picoquic` (default 212 KiB rcvbuf): `kuic-sock` advertises up to 64 segments, while `kuic` caps a transmit at 65,507 bytes (`rs/kuic/src/connection/mod.rs:728`, up to 54 segments at 1,200 MTU / 45 at 1,452 MTU, further clamped by `congestion.burst()`). Test the hypothesis that large GSO bursts overflow default-rcvbuf peers; if measured overflow regresses throughput past noise, file a follow-up quest for adaptive GSO burst capping.
 4. **Verification**:
    - Functional interop check confirming exact byte counts and zero errors in all directions (`kuic` <-> `msquic`, `kuic` <-> `picoquic`, `kuic` <-> `kuic`) before timing runs.
    - Unit tests for the `perf` framing/header parser and runner summary formatting.
