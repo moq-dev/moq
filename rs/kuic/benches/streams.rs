@@ -5,12 +5,21 @@
 //! The zero-credit case isolates blocked writes and resets across live-writer counts, with
 //! connection setup and dropping the remaining state outside the measurement. The
 //! reprioritize case moves streams that stay queued, never sending them. The group churn case
-//! moves and cancels send groups, one per subscription, while the rest have data queued.
+//! moves and cancels send groups, one per subscription, while the rest have data queued. The
+//! grouped write case writes as the write size case does, on streams in send groups, so writes
+//! pass the grouped admission checks and, through a full send window, wait in its ordered line.
 
-use std::{fmt, task::Poll};
+use std::{
+	fmt,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+	task::{Poll, Wake, Waker},
+};
 
 use bytes::Bytes;
-use kuic::stream::Dir;
+use kuic::{send, stream::Dir};
 use swole::bench;
 
 #[allow(
@@ -201,11 +210,20 @@ const LOSE_EVERY: u64 = 16;
 /// Opens `streams` streams across `priorities` levels, writes `writes` writes of `size` bytes to
 /// each, and drives until the server has read them all.
 fn send(pair: &mut Pair, streams: usize, priorities: usize, writes: usize, size: usize) {
+	send_in(pair, &[], streams, priorities, writes, size);
+}
+
+/// [`send`] with each stream in the next of `groups` in turn, or ungrouped when there are none.
+fn send_in(pair: &mut Pair, groups: &[send::Group], streams: usize, priorities: usize, writes: usize, size: usize) {
 	let data = payload(size);
 	let target = pair.server.received.finished + streams as u64;
 	let conn = pair.client();
 	for index in 0..streams {
-		let id = conn.streams().open_now(Dir::Uni, Default::default());
+		let options = send::Options {
+			group: (!groups.is_empty()).then(|| &groups[index % groups.len()]),
+			priority: 0,
+		};
+		let id = conn.streams().open_now(Dir::Uni, options);
 		let mut stream = conn.send_stream(id);
 		// `as _` follows the priority type, which a scheduler rewrite widens.
 		stream.set_priority((index % priorities) as _).unwrap();
@@ -344,7 +362,6 @@ fn subscriptions(case: Churn) -> Subscriptions {
 /// close the group, open its replacement), and drives until the server has seen every stream.
 #[bench(args = churns(), setup = subscriptions, items = |case: Churn| case.subs)]
 fn group_churn(state: &mut Subscriptions) {
-	use kuic::send;
 	let Churn { subs, churn } = state.case;
 	state.round += 1;
 	let round = state.round;
@@ -418,6 +435,62 @@ fn send_windowed(pair: &mut Pair, total: usize, size: usize) {
 	pair.settle();
 }
 
+/// A waker that raises a flag, for a driver that runs the one task it wakes.
+#[derive(Default)]
+struct Flag(AtomicBool);
+
+impl Flag {
+	/// Whether it was woken since the last call.
+	fn take(&self) -> bool {
+		self.0.swap(false, Ordering::Relaxed)
+	}
+}
+
+impl Wake for Flag {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		self.0.store(true, Ordering::Relaxed);
+	}
+}
+
+/// [`send_windowed`] on a stream in `group`, whose writer waits in admission's line whenever the
+/// window is full and writes again only once a grant wakes it.
+fn send_windowed_in(pair: &mut Pair, group: &send::Group, total: usize, size: usize) {
+	let data = payload(size);
+	let target = pair.server.received.finished + 1;
+	let options = send::Options {
+		group: Some(group),
+		priority: 0,
+	};
+	let id = pair.client().streams().open_now(Dir::Uni, options);
+	let woken = Arc::new(Flag::default());
+	// A no-op waiter takes no place in line, so this one wakes a flag.
+	let waiter = kio::Waiter::new(Waker::from(woken.clone()));
+	let mut written = 0;
+	while written < total {
+		// A write the window cuts short resumes mid-chunk, so every chunk boundary stays put.
+		let start = written % size;
+		match pair
+			.client()
+			.send_stream(id)
+			.poll_write(&waiter, &mut data.slice(start..))
+		{
+			Poll::Ready(Ok(n)) => written += n,
+			Poll::Pending => pair.drive_until(|_| woken.take()),
+			Poll::Ready(Err(err)) => panic!("{err}"),
+		}
+	}
+	pair.client().send_stream(id).finish().unwrap();
+	pair.drive_until(|pair| pair.server.received.finished >= target);
+	pair.settle();
+}
+
+/// Bytes per write in every `send_write_size` and `send_write_grouped` writer.
+const WRITE_SIZES: [usize; 3] = [64, 1024, 16384];
+
 /// Bytes `send_write_size` writes to each stream.
 const WRITE_BYTES: usize = 64 << 10;
 /// Bytes a `send_write_size` window case writes to its one stream.
@@ -449,14 +522,19 @@ impl WriteSize {
 	}
 }
 
+impl fmt::Display for Writer {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match *self {
+			Writer::Streams(streams) => write!(f, "streams_{streams}"),
+			Writer::Window { window, holes: false } => write!(f, "window_{}k", window >> 10),
+			Writer::Window { window, holes: true } => write!(f, "window_{}k_holes", window >> 10),
+		}
+	}
+}
+
 impl fmt::Display for WriteSize {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match self.writer {
-			Writer::Streams(streams) => write!(f, "streams_{streams}")?,
-			Writer::Window { window, holes: false } => write!(f, "window_{}k", window >> 10)?,
-			Writer::Window { window, holes: true } => write!(f, "window_{}k_holes", window >> 10)?,
-		}
-		write!(f, "/bytes_{}", self.size)
+		write!(f, "{}/bytes_{}", self.writer, self.size)
 	}
 }
 
@@ -471,7 +549,7 @@ fn write_sizes() -> Vec<WriteSize> {
 		.into_iter()
 		.chain(windows.map(|(window, holes)| Writer::Window { window, holes }));
 	writers
-		.flat_map(|writer| [64, 1024, 16384].map(|size| WriteSize { writer, size }))
+		.flat_map(|writer| WRITE_SIZES.map(|size| WriteSize { writer, size }))
 		.collect()
 }
 
@@ -501,6 +579,89 @@ fn send_write_size((case, pair): &mut (WriteSize, Pair)) {
 	match case.writer {
 		Writer::Streams(streams) => send(pair, streams, 1, WRITE_BYTES / case.size, case.size),
 		Writer::Window { .. } => send_windowed(pair, WINDOW_TOTAL, case.size),
+	}
+}
+
+/// Group priorities in a `send_write_grouped` case that spreads its streams: more than
+/// admission's eight headroom tiers, so the lowest group's headroom depth hits its cap.
+const GROUP_LEVELS: usize = 16;
+
+/// A `send_write_size` case on streams in send groups at `priorities` distinct priorities.
+#[derive(Clone, Copy)]
+struct GroupedWrite {
+	write: WriteSize,
+	priorities: usize,
+}
+
+impl fmt::Display for GroupedWrite {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		let WriteSize { writer, size } = self.write;
+		write!(f, "{writer}/priorities_{}/bytes_{size}", self.priorities)
+	}
+}
+
+fn grouped_writes() -> Vec<GroupedWrite> {
+	let window = Writer::Window {
+		window: 64 << 10,
+		holes: false,
+	};
+	[
+		(Writer::Streams(1), 1),
+		(Writer::Streams(64), 1),
+		(Writer::Streams(64), GROUP_LEVELS),
+		(window, 1),
+		(window, GROUP_LEVELS),
+	]
+	.into_iter()
+	.flat_map(|(writer, priorities)| {
+		WRITE_SIZES.map(|size| GroupedWrite {
+			write: WriteSize { writer, size },
+			priorities,
+		})
+	})
+	.collect()
+}
+
+/// A pair with a send group at each of a case's priorities, lowest first.
+struct Grouped {
+	case: GroupedWrite,
+	pair: Pair,
+	groups: Vec<send::Group>,
+}
+
+fn grouped_pair(case: GroupedWrite) -> Grouped {
+	let (_, mut pair) = write_pair(case.write);
+	let conn = pair.client();
+	let groups: Vec<_> = (0..case.priorities)
+		.map(|priority| conn.send_groups().open(priority as i64))
+		.collect();
+	if let Writer::Window { .. } = case.write.writer {
+		// The window's writer takes the lowest group. An open stream that is never written makes
+		// each group above it a member level, which its headroom keeps room for.
+		for group in &groups[1..] {
+			let options = send::Options {
+				group: Some(group),
+				priority: 0,
+			};
+			conn.streams().open_now(Dir::Uni, options);
+		}
+	}
+	Grouped { case, pair, groups }
+}
+
+/// `send_write_size` on streams in send groups, at one priority and at more than admission
+/// counts headroom tiers for, so writes take the grouped admission path moq's media streams do.
+///
+/// The `streams` cases spread their streams over the groups in turn, on a send window too large
+/// for headroom to reach. The `window` cases write through a full send window from the lowest
+/// group, below idle members of every other, so each write keeps headroom free above it, and a
+/// writer the window blocks waits in admission's ordered line until a grant wakes it.
+#[bench(args = grouped_writes(), setup = grouped_pair, bytes = |case: GroupedWrite| case.write.bytes())]
+fn send_write_grouped(state: &mut Grouped) {
+	let WriteSize { writer, size } = state.case.write;
+	match writer {
+		Writer::Streams(streams) => send_in(&mut state.pair, &state.groups, streams, 1, WRITE_BYTES / size, size),
+		Writer::Window { .. } => send_windowed_in(&mut state.pair, &state.groups[0], WINDOW_TOTAL, size),
 	}
 }
 
