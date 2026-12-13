@@ -6,28 +6,32 @@ import { Snapshot } from "@moq/json";
 import * as Msf from "@moq/msf";
 import { Identity, Origin, Path, Time, Track } from "@moq/net";
 import { Signal } from "@moq/signals";
-import { parseText, VTTCue } from "media-captions";
+import type { VTTCue } from "media-captions";
 import { manual } from "../../net/src/mock.ts";
 import { defined } from "./defined.test-util.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
+import { SpanCue, toVTTCues } from "./text/layout.ts";
+import * as Vtt from "./text/vtt.ts";
 
 // Skip only the Vite URL loader. The node runs the actual processor.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:render" }));
 
 // Captions render through media-captions, which needs a real DOM: note what each frame shows instead.
 const shown: { at: number; text: string[] }[] = [];
+// The text a cue draws: a decoded cue carries it as spans.
+const drawn = (cue: VTTCue) => (cue instanceof SpanCue ? cue.spans.map((span) => span.text).join("") : cue.text);
 class Captions {
 	#cues: VTTCue[] = [];
 	changeTrack({ cues }: { cues: VTTCue[] }) {
 		this.#cues = cues;
 	}
 	set currentTime(at: number) {
-		const text = this.#cues.filter((cue) => at >= cue.startTime && at < cue.endTime).map((cue) => cue.text);
+		const text = this.#cues.filter((cue) => at >= cue.startTime && at < cue.endTime).map(drawn);
 		shown.push({ at: Math.round(at * 1000), text });
 	}
 	destroy() {}
 }
-mock.module("./text/captions.ts", () => ({ CaptionsRenderer: Captions, OVERLAY_CSS: "", VTTCue, parseText }));
+mock.module("./text/captions.ts", () => ({ Overlay: Captions, OVERLAY_CSS: "", toVTTCues, Vtt }));
 
 // Just enough of an element to hold a caption overlay.
 const element = () => ({ style: {}, appendChild() {}, remove() {} });

@@ -3,9 +3,10 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
-import type { VTTCue, VTTRegion } from "media-captions";
+import type { ParseError, VTTCue, VTTRegion } from "media-captions";
 import { mediaOrder, nextMedia, resolving, subscribeDvr, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
+import type { Overlay } from "./captions.ts";
 import * as Cea608 from "./cea608/index.ts";
 import * as Grid from "./grid.ts";
 import { renderable, type Source } from "./source.ts";
@@ -46,35 +47,6 @@ export type CueStore = {
 	cues: VTTCue[];
 	clears: number[];
 };
-
-/**
- * Neutralize a cue payload before the renderer splices it into `innerHTML`.
- *
- * [media-captions](https://github.com/vidstack/captions) decodes a fixed set of HTML entities in
- * cue text *after* tokenizing it, then concatenates the result into an HTML string and assigns that
- * to `innerHTML`. So `&amp;lt;img src=x onerror=…&amp;gt;` never presents a literal `<` for the
- * tokenizer to intercept, gets decoded once it is too late, and becomes a live element whose
- * `onerror` runs script in the page's origin. Its tag allowlist does not help, and
- * `pointer-events: none` does not stop a load handler. Annotation values (`<v Name>`) are also
- * interpolated into attributes without quote escaping.
- *
- * Escaping one level deeper than usual means that single decode pass lands on the ordinary escape,
- * so the text renders exactly as the publisher wrote it and no markup survives. `&amp;` becomes
- * `&amp;amp;amp;`, decodes to `&amp;amp;`, and displays as `&amp;`. Since no raw `<` is left, no tags
- * are built and the attribute hole closes with it.
- *
- * VTT styling tags are lost, which is the same trade the publish side already makes when it escapes
- * outgoing cues. Rendering an allowlist of WebVTT elements as real DOM nodes is the upgrade path.
- *
- * @internal
- */
-export function sanitizeCue(text: string): string {
-	return text
-		.replaceAll("&", "&amp;amp;")
-		.replaceAll("<", "&amp;lt;")
-		.replaceAll(">", "&amp;gt;")
-		.replaceAll('"', "&amp;quot;");
-}
 
 // Merge `incoming` into `stored`, both sorted by `key`, keeping the latest MAX_RETAINED. Sorting the
 // payload once and merging in one pass keeps a payload of n entries O(n log n); a splice per entry
@@ -248,6 +220,9 @@ export class Renderer {
 	// publisher costs one line instead of one per cue.
 	#skewWarned = false;
 
+	// Whether the current track has already warned of a VTT payload that held no cues.
+	#emptyWarned = false;
+
 	constructor(props: RendererProps) {
 		this.source = props.source;
 		this.sync = props.sync;
@@ -295,8 +270,9 @@ export class Renderer {
 		const active = broadcast.relativeBroadcast(effect, config.broadcast);
 		if (!active) return;
 
-		// A new track gets its own chance to complain about its clock.
+		// A new track gets its own chance to complain about its clock and its cues.
 		this.#skewWarned = false;
+		this.#emptyWarned = false;
 
 		// Pick the frame container. Text uses `legacy`, `loc`, `raw`, or `cts`; anything else
 		// (e.g. `cmaf`) would misread the cue payload, so skip it rather than render garbage.
@@ -356,19 +332,19 @@ export class Renderer {
 			effect.cleanup(() => overlay.remove());
 
 			let transcript: TranscriptOverlay | undefined;
-			let renderer: import("media-captions").CaptionsRenderer | undefined;
+			let renderer: Overlay | undefined;
 			if (config.format === "transcript") {
 				overlay.style.cssText +=
 					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
 				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
 			} else {
-				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
+				const { Overlay, OVERLAY_CSS } = await import("./captions.ts");
 				if (abort.aborted) return;
 				const style = document.createElement("style");
 				style.textContent = OVERLAY_CSS;
 				container.appendChild(style);
 				effect.cleanup(() => style.remove());
-				renderer = new CaptionsRenderer(overlay);
+				renderer = new Overlay(overlay);
 				effect.cleanup(() => renderer?.destroy());
 			}
 
@@ -528,19 +504,19 @@ export class Renderer {
 	// Parse one cue payload into the cue/region store. The frame timestamp is the authoritative cue
 	// start on the media clock; a VTT payload also carries its own absolute timing.
 	async #ingest(format: string, sample: Container.Frame, store: CueStore): Promise<void> {
-		const { VTTCue, parseText } = await import("./captions.ts");
+		const { toVTTCues, Vtt } = await import("./captions.ts");
 		const text = new TextDecoder().decode(sample.payload);
-		const start = sample.timestamp.asSecs();
+		const start = sample.timestamp;
 
 		if (format === "utf8") {
 			// An empty payload clears the caption (per the hang draft) rather than showing nothing,
 			// so it still has to be scheduled: it just ends the current cue instead of adding one.
 			if (text.length === 0) {
-				clearCue(store, start);
+				clearCue(store, start.asSecs());
 				return;
 			}
 
-			const cue = new VTTCue(start, start + MAX_CUE.asSecs(), sanitizeCue(text));
+			const [cue] = toVTTCues([{ start, end: start.add(MAX_CUE), spans: [{ text }] }]);
 			insertCues(store, [cue]);
 			rollUp(store, cue);
 			return;
@@ -548,30 +524,33 @@ export class Renderer {
 
 		if (text.length === 0) return;
 
-		// vtt: a self-contained WEBVTT segment. `strict: false` (the default) tolerates a missing header.
-		let parsed: Awaited<ReturnType<typeof parseText>>;
+		// vtt: a self-contained WEBVTT segment.
+		let cues: Awaited<ReturnType<typeof Vtt.decode>>;
+		const errors: ParseError[] = [];
 		try {
-			parsed = await parseText(text, { type: "vtt" });
+			cues = await Vtt.decode(text, errors);
 		} catch (err) {
 			console.warn("captions: failed to parse VTT cue", err);
 			return;
+		}
+		if (cues.length === 0 && text.includes("-->") && !this.#emptyWarned) {
+			this.#emptyWarned = true;
+			console.warn("captions: a VTT payload held no cues the parser accepted", errors);
 		}
 
 		// The spec requires the payload's timing to be absolute on the same clock as the frame
 		// timestamp. A publisher emitting segment-relative times (the usual WebVTT-in-fMP4 habit)
 		// would otherwise place every cue silently wrong, so say so once rather than never.
-		const first = parsed.cues.at(0);
-		if (!this.#skewWarned && first && Math.abs(first.startTime - start) > SKEW_TOLERANCE.asSecs()) {
+		const first = cues.at(0);
+		if (!this.#skewWarned && first && first.start.absDiff(start).gt(SKEW_TOLERANCE)) {
 			this.#skewWarned = true;
 			console.warn(
-				`captions: cue timing is ${(first.startTime - start).toFixed(3)}s off its frame timestamp; ` +
+				`captions: cue timing is ${(first.start.asSecs() - start.asSecs()).toFixed(3)}s off its frame timestamp; ` +
 					"the payload must carry absolute times on the media clock",
 			);
 		}
 
-		// The payload is untrusted, and the renderer builds HTML out of this text.
-		for (const cue of parsed.cues) cue.text = sanitizeCue(cue.text);
-		insertCues(store, parsed.cues);
+		insertCues(store, toVTTCues(cues));
 	}
 
 	/** Stop and release everything this holds. */

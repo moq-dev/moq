@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, onTestFinished, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import type * as Catalog from "@moq/hang/catalog";
@@ -15,7 +15,6 @@ import {
 	pruneCues,
 	Renderer,
 	rollUp,
-	sanitizeCue,
 } from "./renderer.ts";
 import type { Source } from "./source.ts";
 
@@ -228,69 +227,6 @@ describe("pruneCues", () => {
 			"short 19",
 			"short 20",
 		]);
-	});
-});
-
-describe("sanitizeCue", () => {
-	// The renderer decodes HTML entities in cue text and then splices the result into innerHTML, so
-	// an entity-encoded element in an untrusted payload becomes a live one. Assert against the
-	// library's real render path rather than just this helper, since that is what ships.
-	let render: (cue: VTTCue) => string;
-
-	beforeAll(async () => {
-		const url = new URL("../../../../node_modules/media-captions/dist/prod/index.js", import.meta.url);
-		const src = await Bun.file(url).text();
-		const start = src.indexOf("const DIGIT_RE");
-		const end = src.indexOf("function updateTimedVTTCueNodes");
-		if (start < 0 || end < 0 || start >= end) {
-			throw new Error("media-captions internals moved; update the sanitizer test extraction markers");
-		}
-		const snippet = src.slice(start, end);
-		render = new Function(`${snippet}; return renderVTTCueString;`)() as (cue: VTTCue) => string;
-	});
-
-	const html = (text: string) => render(new VTTCue(0, 1, text));
-
-	test("the unsanitized payload really is an injection (guards the premise)", () => {
-		expect(html("&lt;img src=x onerror=alert(1)&gt;")).toContain("<img");
-	});
-
-	// The invariant that matters: the rendered string carries no raw `<` (so innerHTML cannot build
-	// an element) and no raw `"` (so nothing can break out of an attribute). The payload's own words
-	// may still appear, because displaying them verbatim is the point.
-	const inert = (payload: string) => {
-		const out = html(sanitizeCue(payload));
-		expect(out).not.toContain("<");
-		expect(out).not.toContain('"');
-		return out;
-	};
-
-	test("an entity-encoded element cannot create one", () => {
-		inert("&lt;img src=x onerror=alert(1)&gt;");
-	});
-
-	test("a raw tag cannot create one", () => {
-		inert("<img src=x onerror=alert(1)>");
-	});
-
-	test("a script tag cannot create one", () => {
-		inert("&lt;script&gt;alert(1)&lt;/script&gt;");
-	});
-
-	// Annotation values are interpolated into attributes with no quote escaping.
-	test("a quote-bearing voice annotation cannot inject an attribute", () => {
-		inert('<v Sneaky" style="pointer-events:auto" onmouseover="alert(1)>hi</v>');
-	});
-
-	test("double-encoded entities cannot smuggle a tag through", () => {
-		inert("&amp;lt;img src=x onerror=alert(1)&amp;gt;");
-	});
-
-	test("ordinary text still renders as written", () => {
-		expect(html(sanitizeCue("Tom & Jerry"))).toBe("Tom &amp; Jerry");
-		expect(html(sanitizeCue("a < b > c"))).toBe("a &lt; b &gt; c");
-		expect(html(sanitizeCue('she said "hi"'))).toBe("she said &quot;hi&quot;");
-		expect(html(sanitizeCue("[BUNNY SNORES]"))).toBe("[BUNNY SNORES]");
 	});
 });
 
