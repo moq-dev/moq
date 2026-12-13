@@ -995,9 +995,8 @@ impl Supervisor {
 				crate::transport::CloseKind::Closed if err.session_error().is_none() => None,
 				_ => return Poll::Ready(self.version.transport_error(err)),
 			},
-			// A peer that is gone never lets some transports confirm a close, such as a
-			// WebTransport close waiting for its capsule's acknowledgement until the idle
-			// timeout. So a close this side sent, by a handle or the protocol, ends the
+			// A peer that is gone never lets some transports confirm a close, such as one
+			// waiting for an acknowledgement until the idle timeout. So a close this side sent, by a handle or the protocol, ends the
 			// session after three round trips and at least [`CLOSE_GRACE`], the time a live
 			// peer takes; the transport goes on delivering it on its own.
 			Poll::Pending => {
