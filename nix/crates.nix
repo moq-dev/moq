@@ -93,7 +93,7 @@ let
   # native build both are the same set, so a crate the host and target both use
   # would be one derivation; tag the build side so `profile` builds the host
   # copy apart, as cargo does. Its own buildPackages stays tagged.
-  hostPkgs = pkgs // {
+  hostPkgs = pkgs.buildPackages // {
     moqHost = true;
     buildPackages = hostPkgs;
   };
@@ -106,7 +106,8 @@ let
   # share a file name. It also hands a crate every transitive dependency of its
   # proc macros, which would put host copies beside target ones in its
   # target/deps, where one shadows the other. rustc loads a proc macro without
-  # its dependencies, so a proc macro passes none on.
+  # its dependencies, so a proc macro passes none on. buildRustCrate reads a
+  # dependency's completeDeps through lib.getLib, so this patches that too.
   hideProcMacroDeps =
     crate: drv:
     if crate.procMacro or false then
@@ -119,6 +120,14 @@ let
       }
     else
       drv;
+
+  # cargo's release build-override. Opt-level 0 alone would turn on rustc's
+  # debug assertions and overflow checks, which the release profile keeps off.
+  buildOverride = [
+    "-C opt-level=0"
+    "-C debug-assertions=off"
+    "-C overflow-checks=off"
+  ];
 
   # Cargo.toml's `[profile.release]`, which buildRustCrate does not read:
   # codegen-units 1, and fat LTO and stripped symbols on the final artifact.
@@ -159,9 +168,9 @@ let
         extraRustcOpts =
           lib.filter (o: !lib.hasPrefix "-C target-feature=" o) (crate.extraRustcOpts or [ ])
           ++ rustflags
-          ++ lib.optional host "-C opt-level=0"
+          ++ lib.optionals host buildOverride
           ++ lib.optional bitcode "-C linker-plugin-lto";
-        extraRustcOptsForBuildRs = rustflags ++ [ "-C opt-level=0" ];
+        extraRustcOptsForBuildRs = rustflags ++ buildOverride;
         # Cargo exports this to build scripts; buildRustCrate does not.
         CARGO_CFG_TARGET_FEATURE = lib.concatStringsSep "," targetFeatures;
       }
