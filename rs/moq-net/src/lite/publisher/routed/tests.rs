@@ -917,7 +917,7 @@ fn withdrawn_claims_give_back_their_room() {
 	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
 	sent(&mut answer, &mut writer, &mut peer);
 	burst(&origin, &mut answer, &mut writer, &mut peer);
-	assert!(answer.live.capacity() <= DRAINED, "{}", answer.live.capacity());
+	assert!(answer.live.map.capacity() <= DRAINED, "{}", answer.live.map.capacity());
 }
 
 /// The same for a routing peer, sent the claims under the node's route.

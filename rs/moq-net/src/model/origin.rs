@@ -2336,6 +2336,11 @@ pub(crate) struct Mounted {
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl Mounted {
+	/// The handle-side mount point, which every claim read through it is named at or beneath.
+	pub fn at(&self) -> &Path {
+		&self.mount.at
+	}
+
 	/// How the handle names a claim at the absolute, origin-side `path`, which lies at
 	/// or beneath the interest: at or beneath the mount point.
 	pub fn name(&self, path: &Path) -> Option<Path> {

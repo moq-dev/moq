@@ -709,6 +709,24 @@ impl Permit {
 	}
 }
 
+/// The members of one set that the other lacks, either way, in one walk of both.
+pub(crate) fn differing<'a>(a: &'a Prefixes, b: &'a Prefixes) -> Vec<&'a crate::Prefix> {
+	let mut differ = Vec::new();
+	let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+	loop {
+		match (a.peek(), b.peek()) {
+			(None, None) => return differ,
+			(Some(left), Some(right)) if left == right => {
+				a.next();
+				b.next();
+			}
+			(Some(left), Some(right)) if left < right => differ.extend(a.next()),
+			(Some(_), None) => differ.extend(a.next()),
+			(_, Some(_)) => differ.extend(b.next()),
+		}
+	}
+}
+
 /// The paths `prefixes` confine every path to, or `None` when they allow every path. A
 /// prefix too long for a path confines to nothing a peer could name, so it drops.
 #[cfg(feature = "async")]

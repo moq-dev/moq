@@ -944,7 +944,7 @@ impl Routed {
 		if !permit.same_grant(&self.permit) {
 			let all = crate::Prefixes::all();
 			let before = self.permit.grant().unwrap_or(&all);
-			for prefix in differing(before, permit.grant().unwrap_or(&all)) {
+			for prefix in crate::auth::differing(before, permit.grant().unwrap_or(&all)) {
 				if let Ok(region) = Path::new(prefix.as_str()) {
 					reask |= reaching(&self.wants, &region).next().is_some();
 				}
@@ -1252,7 +1252,7 @@ fn overlapping(set: &BTreeSet<Path>, region: &Path) -> bool {
 fn moved(by_path: &BTreeMap<Path, BTreeSet<u64>>, root: &Path, before: &crate::Prefixes, after: &crate::Prefixes) -> BTreeSet<u64> {
 	let mut moved = BTreeSet::new();
 	let absolute = |prefix: &crate::Prefix| Path::new(prefix.as_str()).ok().and_then(|path| root.join(&path).ok());
-	for prefix in differing(before, after) {
+	for prefix in crate::auth::differing(before, after) {
 		// A prefix too long for a path holds no claim, and files none.
 		let Some(region) = absolute(prefix) else {
 			continue;
@@ -1302,24 +1302,6 @@ fn beneath<'a>(prefixes: &'a crate::Prefixes, prefix: &'a crate::Prefix) -> impl
 		let mut parts = kixel_net::path::parts(member.as_str());
 		kixel_net::path::parts(prefix.as_str()).all(|part| parts.next() == Some(part))
 	})
-}
-
-/// The members of one set that the other lacks, either way, in one walk of both.
-fn differing<'a>(a: &'a crate::Prefixes, b: &'a crate::Prefixes) -> Vec<&'a crate::Prefix> {
-	let mut differ = Vec::new();
-	let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-	loop {
-		match (a.peek(), b.peek()) {
-			(None, None) => return differ,
-			(Some(left), Some(right)) if left == right => {
-				a.next();
-				b.next();
-			}
-			(Some(left), Some(right)) if left < right => differ.extend(a.next()),
-			(Some(_), None) => differ.extend(a.next()),
-			(_, Some(_)) => differ.extend(b.next()),
-		}
-	}
 }
 
 /// Whether `permit` trusts the peer with the whole tree: neither grant confines it,
