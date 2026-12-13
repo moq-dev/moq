@@ -560,6 +560,66 @@ async fn a_datagram_track_lists_with_its_datagrams() {
 	}
 }
 
+/// Lite-05/06: a TRACK lookup of a datagram-only name holds the datagram track to answer it,
+/// adding demand but listing nothing while the peer holds its TRACK stream. The track lists
+/// with one subscription only once the SUBSCRIBE beside it arrives.
+#[kio::test]
+async fn a_legacy_datagram_lookup_lists_only_once_subscribed() {
+	for version in ["moq-lite-05", "moq-lite-06"] {
+		let publisher = produce_origin(1);
+		let downstream = produce_origin(2);
+		let registry = tracked();
+		let session = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+		options.client_subscribe = Some(downstream.clone());
+		options.server_publish = Some(publisher.consume().with_hidden(true));
+		options.server_stats = session.clone();
+		let _pair = connect_mock(options).await;
+
+		let broadcast = publisher
+			.route("room", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let info = moq_net::datagram::Info::default().with_timescale(Timescale::MILLI);
+		let producer = broadcast.broadcast().create_datagrams("audio", info).unwrap();
+		broadcast.announce().unwrap();
+
+		let remote = kio::clock::timeout(TIMEOUT, downstream.consume().follow("room", None).unwrap().available())
+			.await
+			.expect("resolve timeout")
+			.expect("broadcast resolves")
+			.unwrap();
+		let lookup = remote.track("audio").unwrap();
+		kio::clock::timeout(TIMEOUT, lookup.info())
+			.await
+			.expect("info timeout")
+			.expect("TRACK_INFO answered by the datagram track");
+		assert!(
+			producer.priority().is_some(),
+			"{version}: the TRACK stream holds the track"
+		);
+		assert_eq!(session.tracks(), Vec::new(), "{version}: a lookup lists nothing");
+
+		let _subscriber = kio::clock::timeout(
+			TIMEOUT,
+			lookup.subscribe(Subscription::from(moq_net::track::Range::default().with_priority(3))),
+		)
+		.await
+		.expect("subscribe timeout")
+		.expect("subscribed");
+		kio::clock::timeout(TIMEOUT, support::datagram_priority(&producer, Some(3)))
+			.await
+			.expect("the SUBSCRIBE never reached the publisher");
+		assert_eq!(
+			egress(&session, "audio").map(|egress| egress.0),
+			Some(1),
+			"{version}: the SUBSCRIBE is the only subscription"
+		);
+		drop(lookup);
+	}
+}
+
 /// Only payload subscriptions list a track: a held lookup, as answering a peer's question
 /// about the track holds, and a metadata subscription list nothing.
 #[kio::test]

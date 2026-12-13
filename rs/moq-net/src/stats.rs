@@ -1977,9 +1977,6 @@ struct Carried {
 	tracks: Weak<Tracks>,
 	key: TrackKey,
 	subscriptions: AtomicU64,
-	/// Whether any subscription ever opened, which lists the track even after the last one
-	/// closes with nothing sent.
-	subscribed: AtomicBool,
 	bytes: AtomicU64,
 	frames: AtomicU64,
 	groups: AtomicU64,
@@ -1987,8 +1984,8 @@ struct Carried {
 }
 
 impl Carried {
-	/// Its entry, or `None` while nothing was ever subscribed or sent on it, such as for a
-	/// track a peer only asked about.
+	/// Its entry, or `None` while it has no open subscription and has sent no payload, such
+	/// as for a track a peer only asked about.
 	fn entry(&self) -> Option<TrackEntry> {
 		let egress = TrackTraffic {
 			subscriptions: self.subscriptions.load(Ordering::Relaxed),
@@ -1997,8 +1994,7 @@ impl Carried {
 			groups: self.groups.load(Ordering::Relaxed),
 			datagrams: self.datagrams.load(Ordering::Relaxed),
 		};
-		let used = self.subscribed.load(Ordering::Relaxed) || egress != TrackTraffic::default();
-		used.then(|| TrackEntry {
+		(egress != TrackTraffic::default()).then(|| TrackEntry {
 			path: self.key.path.clone(),
 			name: self.key.name.clone(),
 			egress,
@@ -2060,7 +2056,8 @@ impl Session {
 	}
 
 	/// The track `name` of the broadcast at the absolute `path`, if this context serves it
-	/// its peer: some handle of the context holds it, and it was subscribed to or sent on.
+	/// its peer: some handle of the context holds it, and it has an open subscription or has
+	/// sent payload.
 	/// Always `None` for an untracked path, a disabled registry, or one not configured to
 	/// keep tracks apart ([`Config::tracks`]).
 	pub fn track(&self, path: &Path, name: &str) -> Option<TrackEntry> {
@@ -2074,7 +2071,7 @@ impl Session {
 	}
 
 	/// The tracks this context serves its peer, in no order: each one some handle of the
-	/// context still holds that was subscribed to or sent on.
+	/// context still holds that has an open subscription or has sent payload.
 	///
 	/// A track's entry goes once the context holds no handle on it; a later subscription
 	/// to the track starts its counters from zero. Always empty unless [`Config::tracks`]
@@ -2323,7 +2320,6 @@ impl SessionInner {
 				tracks: Arc::downgrade(tracks),
 				key: key.clone(),
 				subscriptions: AtomicU64::new(0),
-				subscribed: AtomicBool::new(false),
 				bytes: AtomicU64::new(0),
 				frames: AtomicU64::new(0),
 				groups: AtomicU64::new(0),
@@ -3025,7 +3021,6 @@ impl Reading {
 		let account = account.filter(|account| account.track.is_some()).cloned();
 		if let Some(track) = account.as_ref().and_then(|account| account.track.as_ref()) {
 			track.subscriptions.fetch_add(1, Ordering::Relaxed);
-			track.subscribed.store(true, Ordering::Relaxed);
 		}
 		Self(account)
 	}

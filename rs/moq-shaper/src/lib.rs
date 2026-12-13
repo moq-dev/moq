@@ -1603,13 +1603,11 @@ mod tests {
 		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the restored path lost datagrams");
 	}
 
-	/// On the host clock: no profile timer needs stepping, and a paused clock would race the
-	/// echoes on real sockets, so each delivery is awaited rather than given up on.
-	#[tokio::test]
+	/// On the paused clock, which the in-memory sockets keep from moving while a datagram is
+	/// in flight, so a quiet window passes only once everything sent was handled.
+	#[tokio::test(start_paused = true)]
 	async fn a_held_direction_delivers_in_order_on_release() {
-		kio::clock::host_time(); // real sockets
 		const TIMEOUT: Duration = Duration::from_secs(10);
-		// Long past an unheld datagram's loopback hop, so a leak shows within it.
 		const QUIET: Duration = Duration::from_millis(50);
 
 		/// The next `count` numbered datagrams.
@@ -1639,14 +1637,13 @@ mod tests {
 		for i in 0..10u32 {
 			client.send(&i.to_be_bytes()).await.unwrap();
 		}
-		let treated = kio::clock::timeout(TIMEOUT, async {
-			while !matches!(shaper.stats(), Stats { up, down, .. } if (up.packets, down.packets) == (10, 10)) {
-				kio::clock::sleep(Duration::from_millis(1)).await;
-			}
-		})
-		.await;
-		assert!(treated.is_ok(), "a hold still treats what arrives: {}", shaper.stats());
 		assert_eq!(leaked(&client).await, None, "a held direction delivered");
+		let stats = shaper.stats();
+		assert_eq!(
+			(stats.up.packets, stats.down.packets),
+			(10, 10),
+			"a hold still treats what arrives: {stats}"
+		);
 
 		// A second hold keeps the direction held past the first's release.
 		let again = shaper.hold(ingress::Direction::Down);

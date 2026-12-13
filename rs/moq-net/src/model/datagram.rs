@@ -315,14 +315,15 @@ pub(super) struct Weak {
 }
 
 impl Weak {
-	/// Join the track as a new consumer, unless it already ended.
-	pub(super) fn try_consume(&self, stats: stats::Scope) -> Option<Consumer> {
-		Consumer::join(self.name.clone(), &self.state, stats, Some(DEFAULT_PRIORITY))
+	/// Join the track as a new consumer, unless it already ended. An uncounted one adds
+	/// demand but lists no subscription until its priority is set, as for a peer's lookup.
+	pub(super) fn try_consume(&self, stats: stats::Scope, counted: bool) -> Option<Consumer> {
+		Consumer::join(self.name.clone(), &self.state, stats, Some(DEFAULT_PRIORITY), counted)
 	}
 
 	/// Observe a live track without adding demand; its stream subscription already holds that.
 	pub(super) fn observe(&self, stats: stats::Scope) -> Option<Consumer> {
-		Consumer::join(self.name.clone(), &self.state, stats, None)
+		Consumer::join(self.name.clone(), &self.state, stats, None, false)
 	}
 }
 
@@ -446,6 +447,7 @@ impl Producer {
 			&self.state,
 			stats::Scope::default(),
 			Some(DEFAULT_PRIORITY),
+			true,
 		)
 		.unwrap_or_else(|| Consumer::ended(self.name.clone(), &self.state))
 	}
@@ -646,7 +648,8 @@ pub struct Consumer {
 	// The absolute index of the next datagram to read.
 	cursor: u64,
 	stats: stats::Scope,
-	// Counts this consumer among its track's subscriptions while it adds demand.
+	// Counts this consumer among its track's subscriptions: from the start for a subscriber,
+	// or once its priority is set for an observer or a reader held for a peer's lookup.
 	reading: Option<stats::Reading>,
 	// A wire publisher counts each datagram once the transport takes it, see [`Self::delegate`].
 	delegated: bool,
@@ -656,8 +659,14 @@ pub struct Consumer {
 type Delivered = (Datagram, Option<u64>);
 
 impl Consumer {
-	/// Join a live track, or `None` once it ended.
-	fn join(name: Arc<str>, state: &kio::Shared<State>, stats: stats::Scope, priority: Option<i8>) -> Option<Self> {
+	/// Join a live track, or `None` once it ended, counted among its subscriptions if `counted`.
+	fn join(
+		name: Arc<str>,
+		state: &kio::Shared<State>,
+		stats: stats::Scope,
+		priority: Option<i8>,
+		counted: bool,
+	) -> Option<Self> {
 		let mut guard = state.lock();
 		if guard.end.is_some() {
 			return None;
@@ -670,7 +679,7 @@ impl Consumer {
 			state: state.clone(),
 			slot: Some(slot),
 			cursor,
-			reading: priority.map(|_| stats.read_datagrams()),
+			reading: counted.then(|| stats.read_datagrams()),
 			stats,
 			delegated: false,
 		})
@@ -696,14 +705,6 @@ impl Consumer {
 	pub(crate) fn delegate(&mut self) -> stats::Scope {
 		self.delegated = true;
 		self.stats.clone()
-	}
-
-	/// This reader counted as a lookup rather than a subscription, for one held to answer a
-	/// peer's question about the track: it still adds demand, but lists no subscription.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn held_for_lookup(mut self) -> Self {
-		self.reading = None;
-		self
 	}
 
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {

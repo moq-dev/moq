@@ -2768,10 +2768,10 @@ impl Legacy {
 			}
 			// So is a name nothing can answer yet, such as before a handler exists: only a
 			// handler's refusal is final.
-			let Ok(consumer) = this.broadcast.datagrams(&this.name) else {
+			let Ok(consumer) = this.broadcast.datagrams_lookup(&this.name) else {
 				return Poll::Pending;
 			};
-			this.datagrams = Some(Some(consumer.held_for_lookup()));
+			this.datagrams = Some(Some(consumer));
 		}
 		let asked = this.datagrams.as_mut().expect("asked above");
 		let Some(consumer) = asked else {
@@ -2801,11 +2801,7 @@ impl Legacy {
 		}
 		let asked = match legacy.datagrams.take() {
 			Some(asked) => asked,
-			None => legacy
-				.broadcast
-				.datagrams(&legacy.name)
-				.ok()
-				.map(datagram::Consumer::held_for_lookup),
+			None => legacy.broadcast.datagrams_lookup(&legacy.name).ok(),
 		};
 		Ok(legacy.adopt(asked.ok_or(err)?))
 	}

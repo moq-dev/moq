@@ -1226,24 +1226,33 @@ fn a_track_lists_while_its_session_holds_and_uses_it() {
 	assert_eq!(ctx.track(&path, "data").unwrap().egress.bytes, 0);
 }
 
-/// A track stays listed after its last subscription closes while the session still holds it,
-/// as to fetch from it or to finish a delivery, even before anything was sent.
+/// A held track lists only while it has an open subscription or has sent payload: one whose
+/// subscription closed with nothing sent lists no all-zero row, and one that sent does.
 #[test]
-fn a_once_subscribed_track_lists_while_held_with_nothing_sent() {
+fn a_held_track_lists_only_once_it_sent_after_its_subscription_closed() {
 	let stats = tracked_stats();
 	let ctx = stats
 		.tier(Tier::default())
 		.session(SessionInfo::new(crate::Path::from_static("root")));
 	let path = crate::Path::from_static("demo/bbb");
-	let scope = ctx.egress(path.clone()).track("data");
-	drop(scope.subscribe());
+	let idle = ctx.egress(path.clone()).track("idle");
+	drop(idle.subscribe());
+	let sent = ctx.egress(path.clone()).track("sent");
+	let subscription = sent.subscribe();
+	sent.meter().bytes(10);
+	drop(subscription);
+
+	assert_eq!(ctx.track(&path, "idle"), None, "held, but nothing open or sent");
+	let entry = ctx.track(&path, "sent").expect("held, and sent on");
 	assert_eq!(
-		ctx.track(&path, "data").map(|entry| entry.egress),
-		Some(TrackTraffic::default()),
-		"subscribed once, and still held"
+		entry.egress,
+		TrackTraffic {
+			bytes: 10,
+			..Default::default()
+		}
 	);
-	assert_eq!(ctx.tracks().len(), 1);
-	drop(scope);
+	assert_eq!(ctx.tracks(), vec![entry]);
+	drop((idle, sent));
 	assert!(ctx.tracks().is_empty());
 }
 
