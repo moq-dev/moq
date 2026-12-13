@@ -47,6 +47,7 @@ mod characterize;
 mod endpoint_paths;
 mod keep_alive;
 mod multipath;
+mod outage;
 mod path_lifecycle;
 mod path_schedules;
 mod probe;

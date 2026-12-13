@@ -2465,19 +2465,21 @@ impl<R: Route> Conn<R> {
 		self.streams.end_ack_batch();
 
 		if largest_tracked && ack_eliciting_acked {
-			let ack_delay = if space != SpaceId::Data {
-				Duration::from_micros(0)
-			} else {
-				cmp::min(
-					self.ack_frequency.peer_max_ack_delay,
-					Duration::from_micros(ack.delay_micros(self.peer_params.ack_delay_exponent.0)),
-				)
+			let ack_delay = match space {
+				SpaceId::Data => Duration::from_micros(ack.delay_micros(self.peer_params.ack_delay_exponent.0)),
+				_ => Duration::ZERO,
 			};
-			let p = &mut self.paths[path];
-			let rtt = now.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
-			p.data.rtt.update(ack_delay, rtt);
-			if p.data.first_packet_after_rtt_sample.is_none() {
-				p.data.first_packet_after_rtt_sample = Some((space, p.spaces[space].next_packet_number));
+			// A peer that held the largest past a probe timeout sent earlier ACKs of it that were
+			// lost, as in an outage both ways, so the sample spans that loss rather than the path:
+			// the capped delay would leave nearly all of it in. Queueing delays the ACK, not the report.
+			if ack_delay <= self.pto(path, space) {
+				let ack_delay = cmp::min(self.ack_frequency.peer_max_ack_delay, ack_delay);
+				let p = &mut self.paths[path];
+				let rtt = now.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
+				p.data.rtt.update(ack_delay, rtt);
+				if p.data.first_packet_after_rtt_sample.is_none() {
+					p.data.first_packet_after_rtt_sample = Some((space, p.spaces[space].next_packet_number));
+				}
 			}
 		}
 
