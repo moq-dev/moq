@@ -27,6 +27,9 @@
 //! [`clock`] is the time those waits run on: logical instants, wall time,
 //! deadlines, timers, and a deterministic simulator for tests.
 //!
+//! [`sim_always!`] and [`sim_sometimes!`] mark invariants and edge cases in library code
+//! for the simulator to check; without the `sim` feature they compile to nothing.
+//!
 //! With the `model` feature, `kio::model` checks a pure state machine by visiting every
 //! state it can reach, printing the shortest trace to a broken rule.
 //!
@@ -62,6 +65,7 @@ use std::{
 	sync::atomic::{AtomicUsize, Ordering},
 };
 
+mod assert;
 mod channel;
 mod lock;
 mod order;

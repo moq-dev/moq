@@ -54,9 +54,11 @@ use std::{
 use futures::FutureExt;
 use rand::SeedableRng;
 
+mod assertions;
 mod replay;
 mod schedule;
 
+pub use assertions::{Assertions, hit};
 use replay::Trace;
 pub use replay::{Replay, getrandom, replayable};
 use schedule::{Config, Priority, Scheduler};

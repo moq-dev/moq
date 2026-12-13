@@ -138,6 +138,31 @@ that shrinks calls `run` once per candidate, so every shrink step runs fresh too
 `sim::trace(note)` adds the case's own lines to the schedule the two runs must
 agree on.
 
+### Simulation assertions
+
+`kio::sim_always!(cond, "site")` and `kio::sim_sometimes!(cond, "site")` mark
+invariants and edge cases in library code. Built with kio's `sim` feature (a
+dev-dependency feature, so only test builds turn it on), a false `sim_always!`
+panics naming its site, and a true `sim_sometimes!` inside a simulated run records
+a hit. Without `sim` both type-check their arguments and compile to nothing, so
+production builds pay nothing.
+
+A sweep names the sites it must reach, observes its runs, and fails if a refactor
+left one dead:
+
+```rust
+let mut sites = kio::clock::sim::Assertions::new(["retried", "reconnected"]);
+sites.observe(|| {
+    for seed in 0..16 {
+        replay.run(seed, &faults_for(seed)); // or sim::run_seeded(seed, ...)
+    }
+});
+sites.verify(); // panics naming each site no run hit
+```
+
+A `Replay` case's hits come back from its fresh processes, and its two runs must
+record the same hits.
+
 ## Driving a tokio runtime by hand
 
 Paused tokio and the simulator both jump to the next timer once everything

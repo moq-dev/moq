@@ -30,17 +30,20 @@ use std::{
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::schedule::Config;
+use super::{assertions::Hits, schedule::Config};
 
 /// Names the case file a process runs. Set, the process runs that one case and exits.
 const CASE: &str = "KIO_SIM_CASE";
-/// Names the directory a replica writes its trace and output to.
+/// Names the directory a replica writes its trace, output, and hits to.
 const REPLICA: &str = "KIO_SIM_REPLICA";
 /// The case's seed, as a plain run reads it.
 const SEED: &str = "KIO_SIM_SEED";
 
 /// The lines of a failed case's log its panic quotes.
 const LOG_TAIL: usize = 20;
+
+/// The file a replica writes its case's [`sim_sometimes!`](crate::sim_sometimes) hits to.
+const HITS: &str = "hits.json";
 
 /// The two replicas every case runs as.
 const REPLICAS: [&str; 2] = ["a", "b"];
@@ -158,7 +161,9 @@ impl Trace {
 ///
 /// Requires Linux with glibc, a test binary that invokes
 /// [`replayable!`](crate::clock::sim::replayable), and the libtest harness.
-/// `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` carry over to each case.
+/// `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` carry over to each case, and a passing case's
+/// [`sim_sometimes!`](crate::sim_sometimes) hits count toward the
+/// [`Assertions`](super::Assertions) observing `run`.
 ///
 /// ```ignore
 /// kio::clock::sim::replayable!();
@@ -343,6 +348,14 @@ where
 				kept.display()
 			)
 		});
+		let hits: Hits = serde_json::from_slice(&read(&a.join(HITS))).unwrap_or_else(|err| {
+			panic!(
+				"kio::clock::sim::Replay: read the case's hits from {}: {err}; its files are kept in {}",
+				a.display(),
+				kept.display()
+			)
+		});
+		super::assertions::merge(hits.iter().map(|(site, count)| (site.as_str(), *count)));
 		std::fs::remove_dir_all(&kept).unwrap_or_else(|err| panic!("remove {}: {err}", kept.display()));
 		output
 	}
@@ -354,8 +367,8 @@ impl<I, O> fmt::Debug for Replay<I, O> {
 	}
 }
 
-/// Run the case in `path` on a fresh thread seeded from `KIO_SIM_SEED`, and write its trace
-/// and output to `KIO_SIM_REPLICA` when that is set.
+/// Run the case in `path` on a fresh thread seeded from `KIO_SIM_SEED`, and write its trace,
+/// output, and hits to `KIO_SIM_REPLICA` when that is set.
 fn run_case<I, O, C, F>(path: &Path, at: &'static Location<'static>, case: C)
 where
 	C: FnOnce(I) -> F + Send + 'static,
@@ -407,10 +420,13 @@ where
 			);
 			let trace = replica.as_ref().map(|dir| Arc::new(Trace::create(&dir.join("trace"))));
 			// Called inside the run, so a timer the case makes up front is a simulated one.
-			let output = super::enter(seed, None, config, trace, async move { case(input).await });
+			let (output, hits) =
+				super::assertions::collect(|| super::enter(seed, None, config, trace, async move { case(input).await }));
 			if let Some(dir) = &replica {
 				let output = serde_json::to_vec(&output).expect("serialize a kio::clock::sim::Replay output");
 				write(&dir.join("output.json"), &output);
+				let hits = serde_json::to_vec(&hits).expect("serialize a kio::clock::sim::Replay case's hits");
+				write(&dir.join(HITS), &hits);
 			}
 		})
 		.expect("spawn a case thread")
@@ -499,9 +515,12 @@ fn diverge(a: &Path, b: &Path, outcomes: [bool; 2]) -> Option<String> {
 			outcome(outcomes[1])
 		));
 	}
-	let output = |dir: &Path| std::fs::read(dir.join("output.json")).ok();
-	if output(a) != output(b) {
+	let file = |dir: &Path, name: &str| std::fs::read(dir.join(name)).ok();
+	if file(a, "output.json") != file(b, "output.json") {
 		return Some("in the case's output".to_string());
+	}
+	if file(a, HITS) != file(b, HITS) {
+		return Some("in the case's sim_sometimes! hits".to_string());
 	}
 	None
 }

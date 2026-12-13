@@ -58,12 +58,8 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
 Public API: none. Wire: none.
 
 Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification, refined after round-1 review):
-- ✅ Run in `0.22.0` ahead of [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) and [cluster-fault-schedules](/quest/0.22.0/cluster-fault-schedules.md), in parallel with [sim-assertions](/quest/0.22.0/sim-assertions.md), so live `KIO_SIM_PROBE=1` and random-schedule failures are cleared immediately without forcing cross-`nextest`-process aggregation before `just rs sweep` has any `sim_sometimes!` sites (rejected: gating this quest on `sim-assertions`; leaving it behind `sim-metamorphic-cache`).
+- ✅ Run in `0.22.0` ahead of [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) and [cluster-fault-schedules](/quest/0.22.0/cluster-fault-schedules.md), in parallel with sim-assertions, so live `KIO_SIM_PROBE=1` and random-schedule failures are cleared immediately without forcing cross-`nextest`-process aggregation before `just rs sweep` has any `sim_sometimes!` sites (rejected: gating this quest on `sim-assertions`; leaving it behind `sim-metamorphic-cache`).
 
 ## Closes
 
 - [#10485](https://github.com/moq-dev/moq/issues/10485)
-
-## Related
-
-- [Add sim_always! and sim_sometimes! assertions with Replay aggregation to kio](/quest/0.22.0/sim-assertions.md) - parallel foundation for `Replay`-based reachability sweeps

@@ -193,3 +193,50 @@ fn rand_draws_replay() {
 	let replay = Replay::new(|()| async { rand::random::<u64>() });
 	replay.run(0, &());
 }
+
+/// Each passing case's `sim_sometimes!` hits count toward the `Assertions` observing the
+/// sweep, and a site no case hit fails it.
+#[test]
+fn case_hits_count_toward_assertions() {
+	let replay = Replay::new(|seed: u64| async move {
+		kio::sim_sometimes!(seed % 2 == 0, "even");
+		kio::sim_sometimes!(seed % 2 == 1, "odd");
+	});
+	let mut sites = sim::Assertions::new(["even", "odd", "never"]);
+	sites.observe(|| {
+		for seed in 0..3 {
+			replay.run(seed, &seed);
+		}
+	});
+	assert_eq!((sites.hits("even"), sites.hits("odd")), (2, 1));
+	let failure = std::panic::catch_unwind(|| sites.verify()).expect_err("never is unhit");
+	let failure = failure.downcast_ref::<String>().expect("a formatted panic");
+	assert!(failure.contains(r#"["never"]"#), "{failure}");
+}
+
+/// Replicas whose hits differ diverge, though their schedules and outputs agree.
+#[test]
+fn hits_from_an_unseeded_thread_diverge() {
+	let replay = Replay::new(|()| async {
+		let site = format!("site-{}", unseeded(rand::random::<u64>));
+		kio::sim_sometimes!(Box::leak(site.into_boxed_str()));
+	});
+	let (failure, kept) = failure(|| {
+		replay.run(0, &());
+	});
+	std::fs::remove_dir_all(kept).unwrap();
+	assert!(failure.contains("diverged in the case's sim_sometimes! hits"), "{failure}");
+}
+
+/// A broken `sim_always!` fails its case, naming the site and the seed that replays it.
+#[test]
+fn a_broken_always_fails_its_case() {
+	let replay = Replay::new(|seed: u64| async move { kio::sim_always!(seed != 3, "not-three") });
+	replay.run(2, &2);
+	let (failure, kept) = failure(|| {
+		replay.run(3, &3);
+	});
+	std::fs::remove_dir_all(kept).unwrap();
+	assert!(failure.contains(r#"kio::sim_always!("not-three") failed: seed != 3"#), "{failure}");
+	assert!(failure.contains("KIO_SIM_SEED=3"), "{failure}");
+}
