@@ -4,7 +4,8 @@ name: API diff
 # `main` and runs it only while the cycle's `phase` in version.json is
 # `additive`, failing on any break, so a break that lands early surfaces within
 # a day rather than at the cut. `release`'s merge queue runs `just api-diff`
-# itself on every PR into `release` (queue-build.yml; see RELEASE.md).
+# itself on every PR into `release`, and `main`'s on the surfaces each group
+# changes while the cycle is additive (queue-build.yml; see RELEASE.md).
 permissions:
   contents: read
 

@@ -447,7 +447,7 @@ pub struct Stream<'a> {
 
 impl<'a> Stream<'a> {
 	/// Drive a bare `StreamsState` without a connection, for the `streams` fuzz target
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn new(id: StreamId, state: &'a mut StreamsState, pending: &'a mut Retransmits, closed: bool) -> Self {
 		Self {
 			id,
@@ -480,7 +480,7 @@ impl<'a> Stream<'a> {
 	}
 
 	/// [`Self::poll_write`] without waiting, for tests and the fuzz target.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn try_write(&mut self, data: &mut impl Buf) -> Poll<Result<usize, Error>> {
 		self.poll_write(&kio::Waiter::noop(), data)
 	}
@@ -939,7 +939,7 @@ pub struct Offset {
 impl Offset {
 	/// The same stream's offset `value` bytes in, at or before this one, for tests and the fuzz
 	/// target.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn rewind(self, value: u64) -> Self {
 		assert!(value <= self.value, "rewound past {}", self.value);
 		Self { value, ..self }
