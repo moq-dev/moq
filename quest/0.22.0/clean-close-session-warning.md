@@ -5,7 +5,7 @@
 A session this side closes cleanly, such as `moq` exiting on SIGTERM or after
 an export ends, logs at info, not `WARN moq_net::lite::session: session error
 err=no error` plus a `subscribe error ... err=no error` for every open track.
-Found reproducing [moq-dev/moq#9786](https://github.com/moq-dev/moq/issues/9786)
+Found while reproducing the `no error` exit report
 in [moq-dev/moq#11541](https://github.com/moq-dev/moq/pull/11541): the only
 `no error` lines left on `main` come from this shutdown.
 
