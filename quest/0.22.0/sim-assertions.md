@@ -1,26 +1,28 @@
-# [S] Add sim_always!, sim_sometimes!, and sim_reachable! assertions to kio::clock::sim
+# [S] Add sim_always! and sim_sometimes! assertions with Replay aggregation to kio
 
 ## Goal
 
-Provide lightweight, test/sim-gated Antithesis-style assertion and reachability macros (`sim_always!`, `sim_sometimes!`, `sim_reachable!`) and a sweep-end verifier (`SimAssertions::verify()` or equivalent) in `rs/kio` (`kio::clock::sim`) so deterministic simulation sweeps fail if any invariant fails or any declared edge-case/recovery site stops firing across a multi-seed run, with zero overhead in release builds.
+Provide lightweight Antithesis-style simulation assertion macros (`sim_always!` and `sim_sometimes!`) and a sweep-end reachability verifier (`SimAssertions::verify()` or equivalent) in `rs/kio` that aggregate hits across both in-process `kio::clock::sim` runs and fresh-process `kio::clock::sim::Replay` sweeps, so multi-seed simulation suites fail if any invariant breaks or any declared edge-case/recovery site stops firing, with zero runtime or binary-size overhead when `kio`'s `sim` feature is off.
 
-Non-goals: altering production wire or runtime behavior, adding persistent `.patch` mutation scripts for sim suites, or building the `moq-net` cache oracle itself (kept in [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md)).
+Non-goals: altering production wire or runtime behavior, adding cross-`nextest`-process shell aggregation for `just rs sweep`, adding persistent `.patch` mutation scripts for sim suites, or building the `moq-net` cache oracle itself (kept in [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md)).
 
 ## Plan
 
-Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification):
-- ✅ Split `sim_always!`, `sim_sometimes!`, and `sim_reachable!` out of [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) into a standalone `[S]` prerequisite quest in `0.22.0` so [sim-adversarial-sweep](/quest/0.22.0/sim-adversarial-sweep.md), [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md), and [cluster-fault-schedules](/quest/0.22.0/cluster-fault-schedules.md) can adopt reachability checks immediately without waiting on the full cache oracle (rejected: keeping the macros bundled inside `sim-metamorphic-cache.md`).
+Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification, refined after round-1 review):
+- ✅ Split simulation assertion and reachability macros out of [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) into a standalone `[S]` prerequisite quest in `0.22.0` so [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) and [cluster-fault-schedules](/quest/0.22.0/cluster-fault-schedules.md) can adopt reachability checks immediately without waiting on the full cache oracle, while running in parallel with [sim-adversarial-sweep](/quest/0.22.0/sim-adversarial-sweep.md) (rejected: keeping the macros bundled inside `sim-metamorphic-cache.md`; gating `sim-adversarial-sweep` on this quest before `just rs sweep` has any sites).
 
 Implementation steps:
-- Add `sim_always!`, `sim_sometimes!`, and `sim_reachable!` macros in `rs/kio`, gated behind `cfg(test)` or the `sim` feature so non-sim / release builds compile them out with zero runtime or binary-size cost.
-- Track per-site pass/fail and hit counts inside the active `kio::clock::sim` harness and expose a sweep-end check (`SimAssertions::verify()` or equivalent) that fails a multi-seed run if any `sim_always!` failed or any declared `sim_sometimes!` / `sim_reachable!` site recorded zero hits across the sweep, printing the site name and location on failure.
-- Ensure site registration handles declared-but-unexecuted branches cleanly (for example, via a small registry or explicit expected-site list per sweep so a refactored dead branch is still flagged as unhit).
-- Add unit tests in `rs/kio` including negative controls proving that a violated `sim_always!` and an unhit `sim_sometimes!` both fail `SimAssertions::verify()`, and verify a plain release build of `kio` compiles them out cleanly.
+- **Unconditional macro surface driven by `kio`'s `sim` feature**: export `sim_always!` and `sim_sometimes!` unconditionally from `rs/kio` (never gated on `cfg(test)`, which is false when downstream crates like `moq-net`, `moq-relay`, and `kuic` compile library code under their test suites). When `not(feature = "sim")`, both macros expand to zero-cost `{}` no-ops so library recovery branches can be instrumented without per-crate `#[cfg]` boilerplate and production builds pay zero cost. When `feature = "sim"` is unified in by `[dev-dependencies]` (as `moq-net`, `kuic`, and `moq-relay` already do), both macros are active:
+  - `sim_always!(cond, "site", ...)` panics immediately on failure with the site name and source location so `kio::clock::sim::Replay` reports the failing seed and `proptest` shrinks it cleanly.
+  - `sim_sometimes!(cond, "site")` (covering reachability too, via `sim_sometimes!(true, "site")` or a 1-arg arm `sim_sometimes!("site")`) records a hit for `"site"` when `cond` evaluates true inside the active `kio::clock::sim` runtime.
+- **Cross-process `Replay` aggregation**: `kio::clock::sim::Replay::run` (`rs/kio/src/clock/sim/replay.rs`) executes each case in fresh child processes and cleans up the replica directory on pass. Extend `Replay` so each child persists its recorded per-site hit map alongside `output.json` in its replica directory (included in replica determinism checks, or verified identical across replicas), and `Replay::run` merges the passing case's hit counts into a parent-process `SimAssertions` accumulator (supporting both in-process `kio::clock::sim` loops and multi-seed `Replay` sweeps).
+- **Sweep-end verification**: provide `SimAssertions::verify()` (taking or checking the suite's expected `sim_sometimes!` site list, or using explicit site registration) that fails a multi-seed sweep if any declared `sim_sometimes!` site recorded zero hits across the sweep, printing the unhit site names so refactored dead recovery branches cannot silently turn a fault test into a no-op.
+- **Tests and zero-cost check**: add unit tests in `rs/kio` covering both in-process runs and multi-case `Replay` sweeps, including negative controls proving that a violated `sim_always!` panics with its site/seed and an unhit `sim_sometimes!` fails `SimAssertions::verify()`. Confirm a plain build without `kio/sim` compiles instrumented call sites to no-ops and passes `just api-diff --deny`.
 
-Public API: additive test/sim-only macros and verifier in `kio` (behind `test` or `sim` feature); no production API change. Wire: none.
+Public API: additive macros in `kio` (`0.7.0`, off the shared minor; no-ops unless `sim` dev-dependency feature is enabled) and `sim`-gated `SimAssertions` / `Replay` aggregation hooks; zero API break. Wire: none.
 
 ## Related
 
-- [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - wires `sim_sometimes!` reachability into existing sim sweeps
-- [Metamorphic cache-transparency oracle](/quest/0.22.0/sim-metamorphic-cache.md) - instruments `moq-net`/`moq-relay`/`kuic` recovery branches and checks cache transparency
-- [Random fault schedules run against a simulated relay cluster](/quest/0.22.0/cluster-fault-schedules.md) - uses `sim_sometimes!` to verify fault and recovery paths fire across schedules
+- [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - runs in parallel on `just rs sweep` to clear live `KIO_SIM_PROBE=1` and random-schedule failures
+- [Metamorphic cache-transparency oracle](/quest/0.22.0/sim-metamorphic-cache.md) - instruments `moq-net`/`moq-relay`/`kuic` recovery branches with `sim_sometimes!` and verifies them across `Replay` sweeps
+- [Random fault schedules run against a simulated relay cluster](/quest/0.22.0/cluster-fault-schedules.md) - uses `sim_sometimes!` across `Replay` fault schedules to prove fault and recovery paths fire

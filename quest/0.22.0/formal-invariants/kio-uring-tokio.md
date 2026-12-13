@@ -26,7 +26,7 @@ Scope of implicit invariants to extract and check:
 
 Guidance:
 - Keep fast `kla` checks in `cargo nextest` (`just check`); place Verus proofs under Nightly `just rs verify` (`nix develop .#verus`, Linux only), preserving zero Verus build cost for plain builds.
-- Assert witness reachability on each `kla` machine (under the 2026-12-12 tiered sensitivity rule) so checked invariants and liveness properties cannot pass vacuously.
+- Assert witness reachability on each `kla` machine so checked invariants and liveness properties cannot pass vacuously.
 - For any `unsafe` block whose invariant is simpler to eliminate by switching to safe Rust at equal measured performance, prefer removing the `unsafe` block (or file a follow-up if non-trivial).
 
 Public API: none. Wire: none.

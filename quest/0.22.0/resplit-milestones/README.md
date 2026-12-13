@@ -22,7 +22,7 @@ Classify each quest by **release compatibility** first (per
 1. **`0`**: release blockers, red release-check suites, `kuic` landing-count
    regressions, and urgent fixes that cannot wait for their milestone, breaking
    or not.
-2. **`0.22.0`** (patch-safe fixes, development velocity, and release ports: no
+2. **`0.22.0`** (patch-safe fixes, development velocity, prioritized core verification, and release ports: no
    public API break and no wire change):
    - Bug fixes and regressions in shipped code (such as `ts-import-bugs`,
      `ts-export-bugs`, PSI cache eviction, keep-alive jitter, and shipped crash
@@ -31,6 +31,12 @@ Classify each quest by **release compatibility** first (per
      `test-flakes-N`, local dev-loops, test pruning, and test-harness
      guardrails; also move `quest/0.22.x/test-flakes-6/` into `0.22.0` once
      [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges).
+   - Prioritized core verification wave (decided 2026-12-12): `formal-invariants/`,
+     `send-credit-machine`, `drill-sensitivity-coverage`, `sim-assertions`,
+     `sim-adversarial-sweep`, `sim-metamorphic-cache`, `cluster-fault-schedules`,
+     `relay-soak`, `audio-bufferbloat-av`, `watch-av-replay-gate`, `js-verify-bfs`,
+     and `tsan-ffi-media-relay` (including test/sim-only additive macros in `kio`
+     with zero API break).
    - Post-`0.22.0` release wrap-up, recurring on-demand cut, and `release`
      backport ports.
 3. **`0.22.x`** (patch-safe additive: no public API break and no wire change):
@@ -47,11 +53,10 @@ Classify each quest by **release compatibility** first (per
      `capture-cursor`, `capture-portal-session`, `hang-thumbnail`,
      `quic-deadline`, `quic-multipath-redundancy`, unpublished `moq-e2ee`
      format).
-   - Active correctness, formal verification (`formal-invariants`, `kla`,
-     Kani/TSan), fuzzing, simulation (`sim-adversarial-sweep`,
-     `cluster-fault-schedules`, `kuic-cc-sim`), UX quality (`video-quality`,
-     `video-frame-drops`), agent guardrails, recurring audits, and
-     relay/transport performance work.
+   - Remaining verification, hardening, and quality work outside the prioritized
+     `0.22.0` core verification wave (`kla-non-core`, `kuic-cc-sim`, `ts-verify`,
+     gateway/JS parser fuzzing, `video-quality`, `video-frame-drops`), agent
+     guardrails, recurring audits, and relay/transport performance work.
 4. **`0.23`** (all breaking changes: API, CLI, config, env-var, binding, and
    wire):
    - Breaking API changes (`ffi-exporter`, `c/`, `embedder-slots` breaking

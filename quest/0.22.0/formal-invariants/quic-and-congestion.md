@@ -23,7 +23,7 @@ Scope of implicit invariants to extract and check:
 
 Guidance:
 - Keep fast `kla` checks in `cargo nextest` (`just check`); place Verus proofs under Nightly `just rs verify` and Kani harnesses under Nightly `just rs kani` (matching codec-kani (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864))).
-- Assert witness reachability on each `kla` machine (under the 2026-12-12 tiered sensitivity rule) so checked invariants and liveness properties cannot pass vacuously.
+- Assert witness reachability on each `kla` machine so checked invariants and liveness properties cannot pass vacuously.
 
 Public API: none. Wire: none.
 

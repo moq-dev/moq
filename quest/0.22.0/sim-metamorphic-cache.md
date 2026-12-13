@@ -34,7 +34,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Add sim_always!, sim_sometimes!, and sim_reachable! assertions to kio::clock::sim](/quest/0.22.0/sim-assertions.md) - provides the reachability macros and sweep-end verification used here
+- [Add sim_always! and sim_sometimes! assertions with Replay aggregation to kio](/quest/0.22.0/sim-assertions.md) - provides the reachability macros and cross-process `Replay` aggregation used here
 - [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - clears live `KIO_SIM_PROBE=1` and `KIO_SIM_SCHEDULE=random` failures and establishes the shared Nightly sim sweep
 
 ## Related

@@ -39,6 +39,6 @@ Public API: none. Wire: none.
 
 - linux - io_uring and `/proc` sampling
 
-## Required
+## Related
 
-- [Random fault schedules run against a simulated relay cluster](/quest/0.22.0/cluster-fault-schedules.md) - catches deterministic table and state leaks in seconds before the real-process nightly soak
+- [Random fault schedules run against a simulated relay cluster](/quest/0.22.0/cluster-fault-schedules.md) - simulated soak catching deterministic table leaks in seconds (independent of this real-process allocator/FD/socket/`io_uring` soak)
