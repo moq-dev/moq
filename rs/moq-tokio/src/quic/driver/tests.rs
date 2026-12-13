@@ -1061,11 +1061,9 @@ impl AsyncUdpSocket for HoldUntilRetry {
 					.segment_size
 					.map_or(1, |size| transmit.contents.len().div_ceil(size));
 				state.held += segments;
-				state.queue.push((
-					transmit.destination,
-					transmit.contents.to_vec(),
-					transmit.segment_size,
-				));
+				state
+					.queue
+					.push((transmit.destination, transmit.contents.to_vec(), transmit.segment_size));
 				return Ok(());
 			}
 		}
