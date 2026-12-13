@@ -25,8 +25,9 @@ and the release comparison in [release-perf.md](/.github/release-perf.md).
 
 ### Release baseline
 
-The run's last step, once the rest of its milestone has merged, so `main` is
-what the cut ships. Pair it with the last cut, keeping the evidence outside
+The run's last step, once the rest of its milestone's selected work has merged
+or been deferred (unrelated outside waits do not hold it), so `main` is close
+to what the cut ships; the cycle cut rechecks these results on its candidate. Pair it with the last cut, keeping the evidence outside
 the checkout, and record `/proc/loadavg` around each run:
 
 ```bash

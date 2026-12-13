@@ -2,8 +2,8 @@
 
 ## Goal
 
-The cycle's breaking release (`0.23`, one minor above the last published
-`0.22`) merges into `release` with its finalized wire versions and shared
+The cycle's breaking release (one minor above the last published one: `0.23`
+after `0.22`) merges into `release` with its finalized wire versions and shared
 minor, every package it bumps publishes, `main` returns to
 `phase = "additive"`, and the version-named milestones roll over so the next
 cycle's fixes, additive, breaking, and holding milestones exist, every leftover
@@ -50,6 +50,11 @@ before executing it.
   shared minor: check each against its registry by hand, bump any that changed past
   its newest published version, and raise its workspace requirement to match.
   Regenerate `rs/Cargo.nix` with `just rs cargo-nix`.
+- List every package the cut publishes that its registry does not have yet.
+  First-publish each new crate by token (confirm `CARGO_REGISTRY_TOKEN` still
+  exists) and add its trusted publisher afterward, and create each new npm
+  package's trusted publisher no more than about 48 hours before publishing
+  it, since npm expires one no OIDC exchange has validated.
 - Re-check each changed package's `MIGRATE.md` `<prev> -> <v>` section on the
   candidate, including breaks from the `release`-to-`main` merge and the
   version bump, and compile-check the new-side examples.
@@ -64,15 +69,14 @@ before executing it.
   visibly invalidates it, and land it through the `release` merge queue.
 - After `<v>` merges into `release` and every package it bumps is published
   (crates.io, npm, and the binding GitHub releases), check **Release
-  remeasure** and its pin-update PR, check that the first release-plz PR after
-  the cut regenerates `rs/Cargo.nix` and passes the `release` queue, reset
-  `version.json` `phase = "additive"` on `main`, and perform the rollover
-  below in that PR.
+  remeasure** and its pin-update PR, reset `version.json`
+  `phase = "additive"` on `main`, and perform the rollover below in that PR.
 
 ### Versioned-milestone rollover
 
-With `<v>` the published minor (`0.23`), `<v+1>` the current holding milestone
-(`0.24`), and `<v+2>` the next one (`0.25`):
+With `<v>` the published minor (`0.23`), `<prev>` the minor before it
+(`0.22`), `<v+1>` the current holding milestone (`0.24`), and `<v+2>` the next
+one (`0.25`):
 
 1. Create the successor milestones without `## Required` or `## Waiting` yet,
    so no `quest mv` or `quest rm` sees an empty prerequisite: `<v>.0` (fixes,
@@ -93,7 +97,7 @@ With `<v>` the published minor (`0.23`), `<v+1>` the current holding milestone
      omitting it once `c-publish.md` has finished, and dropping the finished
      cut's `Required`).
    - Low-priority work nobody waits on yet -> `<v+2>`.
-3. Move every quest still open in `0.22.0` and `0.22.x` (such as
+3. Move every quest still open in `<prev>.0` and `<prev>.x` (such as
    `test-flakes-N`, `interop-green`, velocity work, still-relevant fixes or
    additive work) into `<v>.0` or `<v>.x` (or `<v+2>` if deferred), so the
    retired patch milestones empty cleanly and never linger ahead of `<v>.0`.
@@ -113,12 +117,12 @@ With `<v>` the published minor (`0.23`), `<v+1>` the current holding milestone
 7. Update the milestone list in [quest/README.md](/quest/README.md) and the
    links in [quest/0/README.md](/quest/0/README.md) to the new active
    milestones, delete this finished cut, and retire every empty finished
-   version directory (`0.22.0`, `0.22.x`, `0.23`) with `quest rm`.
+   version directory (`<prev>.0`, `<prev>.x`, `<v>`) with `quest rm`.
 
 Only `/quest-delete` ends the recurrence.
 
 ## Required
 
-- [0.23](/quest/0.23/README.md) - the cycle's breaking API and wire work finishes or is deferred
+- [0.23](/quest/0.23/README.md) - the cycle's breaking milestone (`<v>`) finishes or defers its work
 - [Performance audit](/quest/0.22.x/audit-perf.md) - `main` is no slower than `release` before the cut
 - [Vendor sync](/quest/0.22.x/vendor-sync/README.md) - vendored code has the upstream fixes it needs before the cut
