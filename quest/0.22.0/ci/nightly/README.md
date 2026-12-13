@@ -781,7 +781,7 @@ Release-gating blockers filed in `quest/0/`:
 - [ARM `vst3.rs` clippy casts and `test_plugins` fixture](/quest/0/vst3-arm-casts-and-fixture.md): culprit [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026), breaking `Gate`, `features / Features (rs features lint)`, and `features / Features (rs features test)` (leaving 11,944/14,881 tests unexecuted).
 - [`kio::order::acquire` unused type parameter under `--release`](/quest/0/kio-order-release-warning.md): culprit [moq-dev/moq#10993](https://github.com/moq-dev/moq/pull/10993), breaking `x11 / SHM and GetImage`.
 - [`api-diff` failures on `moq-net`, `moq-tokio`, and `@moq/net`](/quest/0/api-diff-additive-breaks.md): breaking `api-diff / Public API` (genuine additive-phase breaks including `ClaimShape`, `fuzz::evict`, and `@moq/net` `Connection.Session.consumeBroadcast`, plus rustdoc-JSON moved-type verification).
-- [`Media (firefox player)` audio sample-rate change stall](/quest/0/media-firefox-sample-rate.md): `audioContext: "suspended"` in `audio-format`.
+- `Media (firefox player)`: the Chromium publisher rejected the 24 kHz Opus track before listing it. The `media-firefox` log shows 156 input samples of pre-skip versus 312 at 48 kHz. Firefox suspended while idle. `just test media --media-engines firefox --media-cases audio-format` reproduced the failure on main and followed the new 24 kHz track within the same four-second window on [moq-dev/moq#11512](https://github.com/moq-dev/moq/pull/11512).
 - [`TS long recovery` `export error: Lag` panic](/quest/0/ts-long-recovery-lag.md): consecutive scheduled `ts.yml` failures on `long_faults_hold_their_latency` plus missing `Upload failure artifacts` path.
 
 Owned elsewhere:
