@@ -503,3 +503,97 @@ fn stale_routes_drain() {
 		});
 	}
 }
+
+/// A subscription whose WebTransport session dies under it ends with the session's cause: a
+/// path that stays dead past [`IDLE`] fails the reader with the idle timeout, not the bare
+/// cancel of a connection this side closed itself.
+#[test]
+fn a_dead_session_fails_its_subscription_with_the_cause() {
+	let version: Version = "moq-lite-06".parse().unwrap();
+	kio::clock::sim::run(async move {
+		let network = Network::new(4);
+		for (from, to) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
+			network.path(from, to, |path| path.latency = Duration::from_millis(20));
+		}
+		let publisher = origin_producer();
+		let viewer = origin_producer();
+		let broadcast = publisher.route("live", origin::RouteOptions::hidden()).unwrap();
+		let mut source = broadcast
+			.broadcast()
+			.create_track("video", track::Info::default().with_timescale(Timescale::MILLI))
+			.unwrap();
+		broadcast.announce().unwrap();
+
+		let (mut server_config, mut client_config) = tls(web::ALPN);
+		for transport in [&mut server_config.transport, &mut client_config.transport] {
+			transport.idle_timeout = Some(IDLE);
+			transport.limits.ping_interval = Some(PROBE);
+		}
+		let server =
+			driver::endpoint::Endpoint::new(endpoint(4, 1).with_server(server_config), network.bind(SERVER)).unwrap();
+		let client = driver::endpoint::Endpoint::new(endpoint(4, 2), network.bind(CLIENT)).unwrap();
+		let accept = async {
+			let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
+			let response = web::ConnectResponse::new(http::StatusCode::OK).with_protocol(version.alpn());
+			let session = web::Request::accept(conn)
+				.await
+				.unwrap()
+				.respond(response)
+				.await
+				.unwrap();
+			let (session, driver) = moq_net::Server::new()
+				.with_versions(version.into())
+				.with_publisher(publisher.consume())
+				.accept(kio::clock::now(), session)
+				.await
+				.unwrap();
+			spawn(driver);
+			session
+		};
+		let connect = async {
+			let conn = client
+				.connect(&client_config, SERVER, "localhost")
+				.unwrap()
+				.await
+				.unwrap();
+			let url = url::Url::parse("https://localhost/").unwrap();
+			let request = web::ConnectRequest::new(url).with_protocol(version.alpn());
+			let session = web::Session::connect(conn, request).await.unwrap();
+			let (session, driver) = moq_net::Client::new()
+				.with_versions(version.into())
+				.with_subscriber(viewer.clone())
+				.connect(kio::clock::now(), session)
+				.await
+				.unwrap();
+			spawn(driver);
+			session
+		};
+		let (_server, client) = futures::join!(accept, connect);
+
+		let remote = viewer.consume().request("live", None).await.unwrap();
+		let mut reader = remote
+			.track("video")
+			.unwrap()
+			.subscribe(track::Subscription::default())
+			.await
+			.unwrap();
+		while source.subscription_changed().await.unwrap().is_none() {}
+		source
+			.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), vec![0u8; 16]))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let group = kio::clock::timeout(IDLE, reader.recv_group()).await;
+		assert!(matches!(group, Ok(Ok(Some(_)))), "no group before the collapse");
+
+		collapse(&network);
+		let err = kio::clock::timeout(2 * IDLE, reader.recv_group()).await.unwrap();
+		assert!(
+			matches!(err, Err(moq_net::Error::IdleTimeout)),
+			"the reader saw {:?}",
+			err.err()
+		);
+		let closed = kio::clock::timeout(IDLE, client.closed()).await.unwrap();
+		assert!(matches!(closed, moq_net::Error::IdleTimeout), "{closed:?}");
+	});
+}
