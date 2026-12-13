@@ -27,6 +27,50 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub fanout: Option<String>,
 
+	/// Enable churn with this many alternating media and lossless publishers.
+	#[usage(long, env = "MOQ_BENCH_PUBLISHERS", setting = "publishers")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) publishers: Option<u64>,
+
+	/// Seed for Zipf subscriber placement.
+	#[usage(long, env = "MOQ_BENCH_SEED", default = "42", setting = "seed")]
+	pub(crate) seed: u64,
+
+	/// Media broadcast lifetime in milliseconds.
+	#[usage(
+		long,
+		env = "MOQ_BENCH_MEDIA_LIFETIME_MS",
+		default = "3200",
+		setting = "media_lifetime_ms"
+	)]
+	pub(crate) media_lifetime_ms: u64,
+
+	/// Lossless broadcast lifetime in milliseconds.
+	#[usage(
+		long,
+		env = "MOQ_BENCH_CHAT_LIFETIME_MS",
+		default = "2400",
+		setting = "chat_lifetime_ms"
+	)]
+	pub(crate) chat_lifetime_ms: u64,
+
+	/// Media subscription lifetime in milliseconds.
+	#[usage(
+		long,
+		env = "MOQ_BENCH_MEDIA_REJOIN_MS",
+		default = "1300",
+		setting = "media_rejoin_ms"
+	)]
+	pub(crate) media_rejoin_ms: u64,
+
+	/// Lossless subscription lifetime in milliseconds.
+	#[usage(long, env = "MOQ_BENCH_CHAT_REJOIN_MS", default = "900", setting = "chat_rejoin_ms")]
+	pub(crate) chat_rejoin_ms: u64,
+
+	/// Lossless groups per burst.
+	#[usage(long, env = "MOQ_BENCH_BURST", default = "8", setting = "burst")]
+	pub(crate) burst: u64,
+
 	/// Spread connection and subscription startup over this duration to avoid a thundering herd.
 	#[usage(long, env = "MOQ_BENCH_STARTUP", default = "10s", setting = "startup")]
 	pub(crate) startup: moq_tokio::cli::Duration,
@@ -130,6 +174,13 @@ impl Default for Config {
 		Self {
 			name: "bench".into(),
 			fanout: None,
+			publishers: None,
+			seed: 42,
+			media_lifetime_ms: 3200,
+			chat_lifetime_ms: 2400,
+			media_rejoin_ms: 1300,
+			chat_rejoin_ms: 900,
+			burst: 8,
 			startup: Duration::from_secs(10).into(),
 			duration: None,
 			report: Duration::from_secs(1).into(),
@@ -284,6 +335,34 @@ impl Config {
 		// `Stats::report` feeds this into `kio::clock::interval`, which panics on a
 		// zero period. Reject it up front with a clear message.
 		anyhow::ensure!(!config.report().is_zero(), "--report must be greater than 0s");
+		if let Some(publishers) = config.publishers {
+			anyhow::ensure!(
+				config.fanout.is_none() && config.broadcasts.is_none() && config.subscribe.is_none(),
+				"--publishers owns the churn shape"
+			);
+			anyhow::ensure!(
+				publishers >= 2
+					&& config
+						.connections
+						.min
+						.min(config.connections.max)
+						.saturating_sub(publishers)
+						>= 2,
+				"churn needs at least two publishers and two subscribers"
+			);
+			anyhow::ensure!(
+				[
+					config.media_lifetime_ms,
+					config.chat_lifetime_ms,
+					config.media_rejoin_ms,
+					config.chat_rejoin_ms,
+					config.burst
+				]
+				.into_iter()
+				.all(|v| v > 0),
+				"churn lifetimes, rejoin intervals and burst must be positive"
+			);
+		}
 		if let Some(fanout) = &config.fanout {
 			anyhow::ensure!(!fanout.is_empty(), "--fanout must name a broadcast");
 			let connections = config.connections();
@@ -371,7 +450,7 @@ impl Config {
 
 	/// Whether this configuration expects subscribers to receive media.
 	pub fn expects_delivery(&self) -> bool {
-		self.fanout.is_some() || self.subscribe().min.max(self.subscribe().max) > 0
+		self.publishers.is_some() || self.fanout.is_some() || self.subscribe().min.max(self.subscribe().max) > 0
 	}
 
 	/// Whether any connection may publish a generated broadcast.

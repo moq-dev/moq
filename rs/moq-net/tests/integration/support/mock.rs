@@ -258,8 +258,7 @@ impl poll::SendStream for MockSendStream {
 		}
 		// A logged stream writes one chunk at a time, so the log sees each byte.
 		if self.log.is_some() {
-			let chunk = buf.chunk().to_vec();
-			let written = poll::SendStream::poll_write(self, waiter, &chunk);
+			let written = poll::SendStream::poll_write(self, waiter, buf.chunk());
 			if let Poll::Ready(Ok(size)) = written {
 				buf.advance(size);
 			}
