@@ -564,7 +564,11 @@ mod tests {
 				"{frame_drops:?}: throwaway encode starved following P frames ({emitted}/10 vs baseline {base_emitted}/10)"
 			);
 			enc.set_bitrate(opened).unwrap();
-			assert_eq!(enc.read_bitrate(), opened as i64, "{frame_drops:?}: raise back to opening");
+			assert_eq!(
+				enc.read_bitrate(),
+				opened as i64,
+				"{frame_drops:?}: raise back to opening"
+			);
 
 			// Extreme drop on high-entropy noise: the throwaway IDR overshoots
 			// the lowered target by a wide margin, yet the forced IDR still emits.
