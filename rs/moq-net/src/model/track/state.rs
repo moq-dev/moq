@@ -633,9 +633,9 @@ impl TrackState {
 			.range(..key)
 			.next_back()
 			.map_or(0, |(&below, _)| below + 1);
-		let start = self.started_at(slot);
+		let first = self.started_at(slot).map(|stamp| (key, stamp));
 		if let Some((_, lower)) = self.cache_state_mut().eviction.departed.range_mut(below..key).next() {
-			lower.start = lower.start.or(start);
+			lower.first = lower.first.or(first);
 			return;
 		}
 		let shadowed = self.forget_departed_above(key);
@@ -643,7 +643,7 @@ impl TrackState {
 			key,
 			Departed {
 				arrived: slot.arrived,
-				start: start.or(shadowed.and_then(|gone| gone.start)),
+				first: first.or(shadowed.and_then(|gone| gone.first)),
 			},
 		);
 	}
@@ -1788,6 +1788,8 @@ impl TrackState {
 
 	/// The lowest known timestamp above `key`. Groups never overlap and frames never
 	/// decrease, so take the first stamped group and its first known frame, even on a tail.
+	/// Paired with the lowest key it holds for: a departure record's own key when the stamp
+	/// came from a group gone above it, since a lookup from that key no longer sees it.
 	pub(super) fn successor(
 		&self,
 		key: u64,
@@ -1816,7 +1818,10 @@ impl TrackState {
 			.departed
 			.range((Bound::Included(from), until));
 		departed
-			.find_map(|(&key, gone)| servable.contains(key).then_some((key, gone.start?)))
+			.find_map(|(&key, gone)| {
+				let (source, stamp) = gone.first?;
+				(servable.contains(source) && held.is_none_or(|(held, _)| source < held)).then_some((key, stamp))
+			})
 			.or(held)
 	}
 

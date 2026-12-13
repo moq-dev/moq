@@ -2540,14 +2540,18 @@ test("an evicted successor still bounds the reach", async () => {
 });
 
 // An evicted empty group does not hide the stamped group the cache let go of above it, whichever
-// landed first: the lowest record keeps the lowest first frame. The budget outlasts the idle wait,
-// so only media time can convict. Mirrors the Rust
-// `an_evicted_empty_group_keeps_the_start_evicted_above_it`.
+// landed first: the lowest record keeps the lowest stamped group, which a reader not serving it
+// never judges by. The budget outlasts the idle wait, so only media time can convict. Mirrors the
+// Rust `an_evicted_empty_group_keeps_the_start_evicted_above_it`.
 test("an evicted empty group keeps the start evicted above it", async () => {
-	for (const order of [
-		[500n, 1000n],
-		[1000n, 500n],
-	]) {
+	const skipping = [{ end: 500n }, { start: 120_000n }];
+	const cases: [bigint[], typeof skipping | undefined, bigint[]][] = [
+		[[500n, 1000n], undefined, [120_000n]],
+		[[1000n, 500n], undefined, [120_000n]],
+		[[500n, 1000n], skipping, [120_000n, 0n]],
+		[[1000n, 500n], skipping, [120_000n, 0n]],
+	];
+	for (const [order, ranges, read] of cases) {
 		const clock = manualTime(10_000);
 		const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 		try {
@@ -2563,8 +2567,8 @@ test("an evicted empty group keeps the start evicted above it", async () => {
 			clock.set(10_000 + CACHE_WINDOW_MS + 200);
 			putGroup(producer, 120_000n, 120_000);
 			expectEvicted(producer, [0n, 500n, 1000n], [500n, 1000n]);
-			const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-			expect({ order, read: drainGroups(subscriber) }).toEqual({ order, read: [120_000n] });
+			const subscriber = producer.subscribe(withMax({ ranges, delay: { max: Duration.millis(60_000) } }));
+			expect({ order, ranges, read: drainGroups(subscriber) }).toEqual({ order, ranges, read });
 		} finally {
 			producer.finish();
 			producer.close();

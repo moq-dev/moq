@@ -5011,11 +5011,12 @@ fn an_evicted_successor_past_an_unserved_one_still_bounds_the_reach() {
 }
 
 /// An evicted empty group does not hide the stamped group the cache let go of above it, in
-/// either eviction order: the lowest record in the stretch keeps the lowest known start.
+/// either eviction order: the lowest record in the stretch keeps the lowest stamped group. A
+/// reader that does not serve that group is not judged by it.
 #[test]
 #[cfg(feature = "async")]
 fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
-	let read = |order: [u64; 2]| {
+	let read = |order: [u64; 2], served: Option<u64>| {
 		let producer = track_producer("test", Info::timed());
 		write_group(&producer, 0);
 		producer
@@ -5028,22 +5029,32 @@ fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
 		for key in order {
 			evict(&producer, key);
 		}
+		let mut ranges = vec![Range {
+			start: crate::track::Start::Oldest,
+			end: served,
+			..Default::default()
+		}];
+		if served.is_some() {
+			ranges.push(Range {
+				start: crate::track::Start::Time(3000),
+				end: None,
+				..Default::default()
+			});
+		}
 		let mut subscriber = producer.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Oldest,
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges(ranges)
 				.with_max(Duration::from_secs(1)),
 		);
 		drain_groups(&mut subscriber)
 	};
 	for order in [[500, 1000], [1000, 500]] {
+		let all = read(order, None);
+		assert!(!all.contains(&0), "the evicted 1000 bounds it: {all:?}");
+		let skipping = read(order, Some(500));
 		assert!(
-			!read(order).contains(&0),
-			"the evicted 1000 bounds it: {:?}",
-			read(order)
+			skipping.contains(&0),
+			"1000 is not served, so 3000 bounds it: {skipping:?}"
 		);
 	}
 }

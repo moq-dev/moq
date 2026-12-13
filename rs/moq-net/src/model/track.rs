@@ -1001,9 +1001,10 @@ impl TrackState {
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
-	/// The lowest start known among it and the groups gone above it before the next cached
-	/// group, which bounds the reach of the groups below it.
-	start: Option<Timestamp>,
+	/// The lowest-keyed stamped group among it and those gone above it before the next cached
+	/// group, and its first timestamp, which bounds the reach of the groups below it. Keyed by
+	/// its own group, so a reader not serving that group never judges by it.
+	first: Option<(u64, Timestamp)>,
 }
 
 /// A publisher-produced group in [`TrackState::arrival`].

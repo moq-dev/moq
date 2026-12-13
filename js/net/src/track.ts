@@ -1080,12 +1080,13 @@ type CachedGroup = {
 };
 
 // A live group the cache let go of, which the group below it is still judged by: when it arrived,
-// and the lowest first frame known among it and the groups gone above it before the next cached
-// group. Mirrors the Rust `Departed`.
+// and the lowest-keyed stamped group among it and those gone above it before the next cached group,
+// with its first frame, keyed by its own group so a reader not serving it never judges by it.
+// Mirrors the Rust `Departed`.
 interface Departed {
 	start: bigint;
 	arrived: Instant;
-	first?: Timestamp;
+	first?: { start: bigint; stamp: Timestamp };
 }
 
 // A group's checked start, kept by key.
@@ -3131,11 +3132,12 @@ export class Producer {
 		const departed = this.#departed;
 		const at = lowerBound(departed, key);
 		if (at > 0 && (held === undefined || departed[at - 1].start > held)) {
-			departed[at - 1].first ??= span.first;
+			departed[at - 1].first ??= span.first && { start: key, stamp: span.first };
 			return;
 		}
 		const shadowed = this.#forgetDepartedAbove(key);
-		departed.splice(at, 0, { start: key, arrived: entry.arrived, first: span.first ?? shadowed?.first });
+		const first = span.first ? { start: key, stamp: span.first } : shadowed?.first;
+		departed.splice(at, 0, { start: key, arrived: entry.arrived, first });
 	}
 
 	// Forget the group gone between `key` and the next cached group, returning it: one at or below
@@ -4541,11 +4543,20 @@ export class Subscriber {
 	}
 
 	// Groups never overlap, so the first stamped group above the key has the lowest
-	// known timestamp. An empty group starts the wall clock but gives no media bound.
+	// known timestamp. An empty group starts the wall clock but gives no media bound. Paired with
+	// the lowest key it holds for: a departure record's own key when the stamp came from a group
+	// gone above it, since a lookup from that key no longer sees it.
 	#successor(key: bigint, end?: bigint, scope?: Scope): { start: bigint; stamp: Timestamp } | undefined {
 		const held = this.#after(key, end, (group) => hooks.groupMinimum(group) !== undefined, scope);
-		const gone = this.#departedAbove(key, end, held?.start, scope, true);
-		if (gone?.first) return { start: gone.start, stamp: gone.first };
+		const until = held?.start ?? end;
+		const producer = this.#state.producer;
+		const departed = producer ? departedOf(producer) : [];
+		for (let i = lowerBound(departed, key + 1n); i < departed.length; i++) {
+			if (until !== undefined && departed[i].start >= until) break;
+			const first = departed[i].first;
+			if (first && (until === undefined || first.start < until) && this.#judges(first.start, scope))
+				return { start: departed[i].start, stamp: first.stamp };
+		}
 		const stamp = held && hooks.groupMinimum(held);
 		return held && stamp && { start: held.start, stamp };
 	}
@@ -4565,7 +4576,6 @@ export class Subscriber {
 		end: bigint | undefined,
 		held: bigint | undefined,
 		scope?: Scope,
-		stamped = false,
 	): Departed | undefined {
 		const producer = this.#state.producer;
 		if (!producer) return undefined;
@@ -4574,7 +4584,7 @@ export class Subscriber {
 			const gone = departed[i];
 			if ((held !== undefined && gone.start >= held) || (end !== undefined && gone.start >= end))
 				return undefined;
-			if ((!stamped || gone.first) && this.#judges(gone.start, scope)) return gone;
+			if (this.#judges(gone.start, scope)) return gone;
 		}
 		return undefined;
 	}
