@@ -1183,9 +1183,10 @@ pub(super) struct Subscriber {
 	draining: crate::goaway::Draining,
 	// Our grant: a subscription it stops covering is cancelled.
 	auth: crate::auth::Link,
-	// Namespaces the peer may have announced at once (`session::Limits::announces`), and
-	// tracks it lists to us.
+	// Namespaces the peer may have announced at once (`session::Limits::announces`).
 	pub(super) announces: crate::session::Slots,
+	// Tracks SUBSCRIBE_TRACKS lists to us at once (`session::Limits::tracks`).
+	pub(super) tracks: crate::session::Slots,
 	// What SUBSCRIBE_TRACKS lists of the peer's tracks.
 	listings: Lock<tracks::Listings>,
 }
@@ -1298,6 +1299,7 @@ impl Subscriber {
 			draining,
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			tracks: Default::default(),
 			listings: Default::default(),
 			validity: Default::default(),
 		}

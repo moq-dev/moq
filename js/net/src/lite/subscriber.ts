@@ -154,7 +154,7 @@ import {
 } from "./version.ts";
 
 // A peer's buffered TRACKS events decode without reaching a task boundary, and a flood of adds
-// and removals of one name never reaches the announces cap: yield so it cannot starve the host.
+// and removals of one name never reaches the tracks cap: yield so it cannot starve the host.
 const listingBudget = new Budget();
 const datagramBudget = new Budget();
 // The datagrams held for unanswered subscriptions at once, as many as a Rust pass holds: past it,
@@ -423,6 +423,8 @@ export class Subscriber {
 	#quic: WebTransport;
 	// Advertisements the peer holds live across every announce stream on this session.
 	#announces: Slots;
+	// Tracks the peer's TRACKS listings hold live across every broadcast on this session.
+	#tracks: Slots;
 	// The identities minted for the paths the peer advertises without one, shared by every
 	// announce stream on this session.
 	#minted = new Minted();
@@ -525,6 +527,7 @@ export class Subscriber {
 			() => this.#quicClosed.set(true),
 		);
 		this.#announces = new Slots(limits.announces, { quic, reason: "too many announcements" });
+		this.#tracks = new Slots(limits.tracks, { quic, reason: "too many listed tracks" });
 		const bytes = new Slots(limits.announceBytes, { quic, reason: "too many announced path bytes" });
 		this.version = version;
 		this.hop = hop;
@@ -1392,7 +1395,7 @@ export class Subscriber {
 				if (event.kind === "added") {
 					if (listed(event.type).has(event.name))
 						throw new ProtocolViolation(`track listed twice: ${event.name}`);
-					if (!this.#announces.tryAcquire()) {
+					if (!this.#tracks.tryAcquire()) {
 						throw new SessionError(SessionCode.TooManyRequests, { reason: "too many listed tracks" });
 					}
 					listed(event.type).add(event.name);
@@ -1405,7 +1408,7 @@ export class Subscriber {
 				} else if (event.kind === "removed" || event.kind === "finished") {
 					if (!listed(event.type).delete(event.name))
 						throw new ProtocolViolation(`unlisted track removed: ${event.name}`);
-					this.#announces.release();
+					this.#tracks.release();
 					if (event.kind === "finished") lister.finish(event.name, event.type);
 					else lister.remove(event.name, event.type);
 				} else {
@@ -1437,7 +1440,7 @@ export class Subscriber {
 		} finally {
 			disposeGrant?.();
 			disposeWanted();
-			this.#announces.release(listedTracks.size + listedDatagrams.size);
+			this.#tracks.release(listedTracks.size + listedDatagrams.size);
 		}
 	}
 
