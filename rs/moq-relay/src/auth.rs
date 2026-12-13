@@ -193,6 +193,20 @@ pub enum Error {
 	/// The relay could not build the request the server needs.
 	#[error("{0}")]
 	Request(String),
+
+	/// The grant caps a bitrate that nothing under this session's transport enforces, such
+	/// as on WebSocket or a gateway without that direction's limit. Carries the grant's stats
+	/// `label` and `tier` so the refusal is attributed to the credential that asked.
+	#[error("{reason}")]
+	#[non_exhaustive]
+	Unenforced {
+		/// The refused grant's stats label.
+		label: Option<String>,
+		/// The refused grant's stats tier.
+		tier: Option<String>,
+		/// Why the cap could not be held.
+		reason: String,
+	},
 }
 
 impl From<moq_auth::Error> for Error {
@@ -224,7 +238,7 @@ impl From<&Error> for http::StatusCode {
 			// A server-side problem, not a credential problem: the client may retry.
 			Error::Unavailable(_) => http::StatusCode::BAD_GATEWAY,
 			Error::Request(_) => http::StatusCode::BAD_REQUEST,
-			Error::Forbidden(_) => http::StatusCode::FORBIDDEN,
+			Error::Forbidden(_) | Error::Unenforced { .. } => http::StatusCode::FORBIDDEN,
 			Error::Refused(refusal) if refusal.reason == moq_auth::refusal::Reason::Forbidden => {
 				http::StatusCode::FORBIDDEN
 			}
@@ -248,7 +262,7 @@ impl From<&Error> for moq_net::SessionError {
 				moq_auth::refusal::Reason::Malformed => Self::MalformedAuthToken,
 				_ => Self::Unauthorized,
 			},
-			Error::Forbidden(_) => Self::Unauthorized,
+			Error::Forbidden(_) | Error::Unenforced { .. } => Self::Unauthorized,
 			// The status is what separates "your credential is bad" from "the auth server is
 			// down". Collapsing both into Unauthorized tells a client to stop reconnecting
 			// through an outage it could have waited out.
@@ -420,7 +434,11 @@ impl Lease {
 	fn from_grant(path: &str, grant: &Grant, consumer: lease::Consumer, pacer: Option<Pacer>) -> Result<Self, Error> {
 		let caps = Caps::of(grant);
 		if !Pacer::supports(pacer.as_ref(), caps) {
-			return Err(Error::Forbidden(caps::UNENFORCED.into()));
+			return Err(Error::Unenforced {
+				label: grant.label.clone(),
+				tier: grant.tier.clone(),
+				reason: caps::UNENFORCED.into(),
+			});
 		}
 		let token = Granted::new(path, grant)?;
 		if let Some(pacer @ Pacer::Gateway(_)) = &pacer {
@@ -1489,7 +1507,7 @@ mod tests {
 						.unwrap()
 						.grant(lease::Consumer::fixed(grant.clone()));
 				});
-				let Err(Error::Forbidden(message)) = result else {
+				let Err(Error::Unenforced { reason: message, .. }) = result else {
 					panic!("{transport} admitted a cap it cannot enforce");
 				};
 				assert_eq!(message, caps::UNENFORCED, "{transport}");
@@ -1508,7 +1526,7 @@ mod tests {
 
 				assert!(matches!(
 					Lease::new("/room", lease::Consumer::fixed(grant)),
-					Err(Error::Forbidden(_))
+					Err(Error::Unenforced { .. })
 				));
 			}
 		}
@@ -1572,7 +1590,7 @@ mod tests {
 		grant.subscribe.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
 		assert!(matches!(
 			Lease::gateway("/room", lease::Consumer::fixed(grant.clone()), limits),
-			Err(Error::Forbidden(_))
+			Err(Error::Unenforced { .. })
 		));
 		producer.update(grant);
 		assert_eq!(lease.ended().await.to_string(), caps::UNENFORCED);
