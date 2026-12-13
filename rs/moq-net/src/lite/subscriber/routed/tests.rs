@@ -1045,7 +1045,7 @@ async fn ended_routes_and_claims_give_back_their_room() {
 /// of the origin's root.
 #[test]
 fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
-	let paths = |paths: &[&str]| paths.iter().map(|path| Path::new(*path).unwrap()).collect::<Vec<_>>();
+	let paths = |paths: &[&str]| paths.iter().map(|path| Path::new(path).unwrap()).collect::<Vec<_>>();
 	let (origin, _driver) =
 		crate::origin::Producer::new(crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()));
 	let filed = |origin: &crate::origin::Producer, permit: &Permit, path: &str| {
