@@ -1,7 +1,8 @@
 //! A reader's misses: the keys it reads that the cache doesn't hold and the live feed
 //! will never deliver, asked of the track's fills until each arrives or is given up.
 //!
-//! Nothing above the newest group the feed produced is a miss, since it arrives live, so a
+//! While the feed runs, groups above its newest production still arrive live. Once it ends,
+//! history reaches through the largest group reported even if the feed never asked for it. A
 //! fill is bounded by construction. Below it, a hole is a miss once the feed is past it:
 //! under where the feed starts, or accounted for by the arrival ledger without being cached
 //! (evicted, or a gap the feed skipped). A hole the ledger still waits for is deferred and
@@ -1077,11 +1078,16 @@ impl Misses {
 			.iter()
 			.next_back()
 			.map(|(run, _)| run.end - 1);
+		// A bounded feed can settle without delivering the largest group it reported.
+		// Until then the group may still arrive live.
+		let mut newest = state.cache_state().newest_produced;
+		if state.is_complete() {
+			newest = newest.max(state.cache.largest().map(|position| position.group));
+		}
 		// A group its own publisher gave up above its newest bounds the history owed, as a
 		// produced one would.
 		let abandoned = state.own_dropped_end(state.next_key()).map(|end| end - 1);
-		let Some(newest) = (state.cache_state().newest_produced.max(bound).max(unknown).max(dropped)).max(abandoned)
-		else {
+		let Some(newest) = newest.max(bound).max(unknown).max(dropped).max(abandoned) else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still

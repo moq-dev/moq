@@ -5697,6 +5697,37 @@ fn a_complete_received_copy_places_a_join_past_every_group() {
 	group.finish().unwrap();
 }
 
+/// A bounded history subscription can settle without ever asking for the final group.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_reader_fills_the_tail_beyond_a_settled_history_read() {
+	let info = Info::timed();
+	let mut producer = track_producer("test", info.clone());
+	producer.received();
+	producer.anchored();
+	producer.proven();
+	producer.answers_joins();
+	let requests = producer.requests();
+	producer.set_idle();
+	producer
+		.set_live_ahead(Some(Position::group(407)), Some(true), Some(0))
+		.unwrap();
+	producer.skip_groups(0..407);
+	producer.finish_at(Position::group(408)).unwrap();
+	producer.finish_shared().unwrap();
+
+	let mut reader = producer.subscribe(Subscription::default().with_max(Duration::from_secs(60)));
+	let noop = kio::Waiter::noop();
+	assert!(reader.poll_recv_group(&noop).is_pending());
+	let Poll::Ready(Ok(fill)) = requests.poll_requested_fill_group(&noop) else {
+		panic!("no fill for the missing tail");
+	};
+	assert_eq!(fill.key(), 407);
+	fill.accept(info).unwrap().unwrap().finish().unwrap();
+	assert_eq!(drain_groups(&mut reader), [407]);
+	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(None))));
+}
+
 /// A lite-07 copy's end alone leaves a waiting join to its upstream's answer, which may come
 /// as late as the end: the read neither ends nor places it from the cache. Its settled end
 /// can land on another thread between a read settling its window and walking the track: the
