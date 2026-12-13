@@ -16,10 +16,14 @@ track lock.
 ## Plan
 
 Index the stamped groups, held and departed, in `TrackState` and the JS track state: one ordered
-map from key to stamp, kept where a group's first frame lands and where eviction merges a
-departure record, so `successor` seeks the first stamped group above a key instead of walking the
-empty ones. The walks this PR added then reuse the seek. Add a swole benchmark of a reader taking N
-empty groups beneath one stamped group, swept over N, and show the per-group cost flat with
-`swole sim`; mirror it with a JS test counting group reads.
+map from key to stamp, kept where a group's first frame lands and where the cache lets a group go,
+so `successor` seeks the first stamped group above a key instead of walking the empty ones. Keep a
+departed stamped group under its own key, the lowest between two cached groups, rather than merged
+into the departure record below it. That retires `Departed.first`, `keep_lowest`/`keepLowest`, and
+the record-key guard in `successor`, and leaves departure records to the wall clock alone. Delete
+the successor half of `Walk`, `Judge`, `successor_below`, and JS `#staleness` where the seek makes
+them redundant. Add a swole benchmark of a reader taking N empty groups beneath one stamped group,
+swept over N, and show the per-group cost flat with `swole sim`; mirror it with a JS test counting
+group reads.
 
 Public API: none. Wire: none.
