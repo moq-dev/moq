@@ -610,9 +610,11 @@ fn a_pending_history_lookup_keeps_what_it_may_answer() {
 	}
 	// Its pending lookup ranks no group: it reads none until the answer places it.
 	let mut coverage = Vec::new();
-	window.coverage([0, 1].into_iter(), |id| ranges.get(&id), |id, groups, unresolved| {
-		coverage.push((id, groups.is_some_and(|groups| groups.contains(&6000)), unresolved))
-	});
+	window.coverage(
+		[0, 1].into_iter(),
+		|id| ranges.get(&id),
+		|id, groups, unresolved| coverage.push((id, groups.is_some_and(|groups| groups.contains(&6000)), unresolved)),
+	);
 	assert_eq!(coverage, [(0, true, false), (1, false, true)]);
 	// Answered, it keeps only the groups it reads.
 	assert!(window.found(8500, Found::Group(8000), &keys));
