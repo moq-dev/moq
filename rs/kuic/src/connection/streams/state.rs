@@ -105,7 +105,7 @@ impl Observations {
 }
 
 pub(crate) struct StreamsState {
-	pub(crate) observations: Observations,
+	pub(crate) observations: Option<Box<Observations>>,
 	pub(super) side: Side,
 	// Set of streams that are currently open, or could be immediately opened by the peer
 	pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
@@ -1226,8 +1226,8 @@ impl StreamsState {
 		let id = frame.id;
 		let buffered = stream.pending.buffered();
 		let was_pending = stream.is_pending();
-		if self.observations.bytes != 0 {
-			self.observations.ack(&frame);
+		if let Some(observations) = &mut self.observations {
+			observations.ack(&frame);
 		}
 		let finished = stream.ack(frame);
 		self.buffered_data -= buffered - stream.pending.buffered();
@@ -1820,8 +1820,8 @@ impl StreamsState {
 
 	/// Drop a send stream's state, keeping how it ended until the application releases its ID
 	fn send_freed(&mut self, id: StreamId, mut stream: Box<Send>) {
-		if self.observations.bytes != 0 {
-			self.observations.remove(id);
+		if let Some(observations) = &mut self.observations {
+			observations.remove(id);
 		}
 		self.pending.leave(&mut stream.slot);
 		// Its grant, and room its group's level kept as headroom, pass on at the end of the ACK

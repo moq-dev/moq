@@ -766,16 +766,20 @@ impl<'a> Stream<'a> {
 	/// If `offset` came from another stream.
 	pub fn observe_acks(&mut self, offset: Offset, mut report: Box<dyn FnMut(u64, u64) + std::marker::Send + Sync>) {
 		let offset = self.own(offset);
-		report(
-			offset.saturating_sub(self.sent_len()),
-			offset.saturating_sub(self.acked_len()),
-		);
-		if !self.closed
+		let sent = self.sent_len().min(offset);
+		let acked = self.acked_len().min(offset);
+		report(offset - sent, offset - acked);
+		if acked < sent
+			&& !self.closed
 			&& let Some(Some(stream)) = self.state.send.get(&self.id)
 		{
-			self.state
-				.observations
-				.register(self.id, stream, offset, self.state.send_window, report);
+			self.state.observations.get_or_insert_default().register(
+				self.id,
+				stream,
+				offset,
+				self.state.send_window,
+				report,
+			);
 		}
 	}
 

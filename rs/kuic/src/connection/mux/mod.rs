@@ -1013,6 +1013,7 @@ impl Connection {
 		if self.is_closed() {
 			return;
 		}
+		self.streams.observations = None;
 		self.streams.waits.lose(error.clone());
 		self.end = End::Closing { error, frame };
 	}

@@ -5446,7 +5446,7 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn close_common(&mut self) {
-		self.streams.observations = Default::default();
+		self.streams.observations = None;
 		trace!("connection closed");
 		for &timer in &Timer::VALUES {
 			self.timers.stop(timer);
