@@ -19529,21 +19529,45 @@ fn an_ordered_reader_refills_an_evicted_group_in_order() {
 	assert_eq!(next(&mut subscriber), Some(3));
 }
 
-/// An ordered reader asks again for a refill evicted while it waits on a lower one, rather
-/// than giving it up: a key it is owed is never lost to the cache.
+/// An ordered reader still owes a refill evicted while it waits on a lower one, rather than
+/// giving it up, since a key it is owed is never lost to the cache, but asks for it again
+/// only once it reads up to it: asked now, nothing would hold it until then.
 #[test]
 #[cfg(feature = "async")]
 fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
+	check_lapsed_refill(replay(), None);
+}
+
+/// Stepping over a stale refill must request the next owed group before the reader parks.
+/// The second range keeps group 2 due even after group 1 expires.
+#[test]
+#[cfg(feature = "async")]
+fn an_ordered_reader_asks_again_past_a_stale_refill() {
+	let budget = Duration::from_millis(50);
+	let mut both = Subscription::default().with_ranges([
+		Range::from(Start::within(budget)),
+		Range::from(Start::Live {
+			min: Some(Duration::from_secs(1)),
+			max: None,
+		}),
+	]);
+	both.placed = [(0, 0), (1, 2)].into();
+	check_lapsed_refill(both, Some(budget));
+}
+
+#[cfg(feature = "async")]
+fn check_lapsed_refill(subscription: Subscription, expire: Option<Duration>) {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
+	let mut subscriber = producer.subscribe(subscription.ordered(Order::Ascending));
 	for key in 0..4 {
 		write_group(&producer, key);
 	}
 	let waiter = kio::Waiter::noop();
 	let next = |subscriber: &mut Subscriber| match subscriber.poll_next_group(&kio::Waiter::noop()) {
 		Poll::Ready(Ok(Some(group))) => Some(group.start),
-		_ => None,
+		Poll::Pending => None,
+		_ => panic!("the read ended"),
 	};
 	assert_eq!(next(&mut subscriber), Some(0));
 	evict(&producer, 1);
@@ -19557,17 +19581,27 @@ fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
 	evict(&producer, 2);
 	assert_eq!(next(&mut subscriber), None, "still waiting on group 1");
 	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up");
+	assert!(
+		dynamic.poll_requested_fill(&waiter).is_pending(),
+		"group 2 waits until the reader gets to it"
+	);
+	write_filled(fill.accept(1, None), 1);
+	drop(fill);
+	if let Some(budget) = expire {
+		// Only group 1 expires. The second range still owes group 2.
+		elapse(&producer, budget);
+	} else {
+		assert_eq!(next(&mut subscriber), Some(1));
+	}
+	assert_eq!(next(&mut subscriber), None, "group 2 comes before 3");
 	let Poll::Ready(Ok(Some(again))) = dynamic.poll_requested_fill(&waiter) else {
 		panic!("group 2 is asked again");
 	};
 	assert_eq!((again.start().group, again.end()), (2, 3));
 	write_filled(again.accept(2, None), 2);
-	write_filled(fill.accept(1, None), 1);
-	drop(fill);
-	let read = [next(&mut subscriber), next(&mut subscriber), next(&mut subscriber)];
-	assert_eq!(read, [Some(1), Some(2), Some(3)]);
+	assert_eq!([next(&mut subscriber), next(&mut subscriber)], [Some(2), Some(3)]);
 	drop(again);
-	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up");
+	assert_eq!(drained_drops(&mut subscriber), expire.map(|_| (1, 2)).as_slice());
 }
 
 /// A fill holds the group it wrote, which eviction passes over, only while a reader wants
