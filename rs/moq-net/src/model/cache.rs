@@ -3008,7 +3008,13 @@ impl Extra {
 	/// Take one of the pool's spare encoders with its charge, or bill a new one.
 	pub(super) fn take_encoder(&self) -> flate::Encoder {
 		if let Some(track) = &self.track {
-			let encoder = track.pool.inner.encoders.lock().unwrap_or_else(PoisonError::into_inner).pop();
+			let encoder = track
+				.pool
+				.inner
+				.encoders
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.pop();
 			if let Some(mut encoder) = encoder {
 				// Moving existing heap is not a write and must not accrue eviction debt.
 				self.bytes.fetch_add(flate::ENCODER_HEAP, Ordering::Relaxed);
