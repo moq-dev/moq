@@ -308,7 +308,12 @@ impl Endpoint {
 	///
 	/// The first close's code and reason stand, and a lost driver leaves nothing to close.
 	fn close_now(&self, error_code: VarInt, reason: &str) {
-		let endpoint = &mut *self.inner.state.lock();
+		// Also run by `Listener::drop`, which may unwind from a panic that poisoned the state.
+		// A caller that awaits the close still reaches the poisoned lock.
+		let Some(mut endpoint) = self.inner.state.lock_for_drop() else {
+			return;
+		};
+		let endpoint = &mut *endpoint;
 		let connections = &mut endpoint.recv_state.connections;
 		if !connections.lifecycle.is_running() {
 			return;
@@ -475,10 +480,9 @@ impl Drop for EndpointDriver {
 		// outlive the endpoint.
 		self.0.slot.release();
 		let Some(mut endpoint) = self.0.state.lock_for_drop() else {
-			// A panic poisoned the state, maybe this driver's own: mark the driver lost and fail
-			// every waiter, so it reaches the poisoned lock instead of hanging.
+			// A panic poisoned the state, maybe this driver's own: wake every waiter, so it
+			// reaches the poisoned lock and panics instead of hanging.
 			if let Some(mut endpoint) = self.0.state.poisoned() {
-				endpoint.recv_state.connections.lifecycle = Lifecycle::DriverLost;
 				// Each connection's driver hears its endpoint is gone.
 				endpoint.recv_state.connections.senders.clear();
 				endpoint.incoming_waiters.wake();
@@ -582,10 +586,17 @@ impl EndpointInner {
 	}
 
 	pub(crate) fn refuse(&self, incoming: kuic::endpoint::Incoming) {
-		// Also run by `Incoming::drop`, which may unwind from a panic that poisoned the state.
-		let Some(mut state) = self.state.lock_for_drop() else {
-			return;
-		};
+		self.refuse_locked(&mut self.state.lock(), incoming);
+	}
+
+	/// [`refuse`](Self::refuse) for a drop, which may unwind from a panic that poisoned the state
+	pub(crate) fn refuse_for_drop(&self, incoming: kuic::endpoint::Incoming) {
+		if let Some(mut state) = self.state.lock_for_drop() {
+			self.refuse_locked(&mut state, incoming);
+		}
+	}
+
+	fn refuse_locked(&self, state: &mut State, incoming: kuic::endpoint::Incoming) {
 		let mut response_buffer = Vec::new();
 		let transmit = state.inner.refuse(incoming, &mut response_buffer);
 		respond(transmit, &response_buffer, &self.slot);
@@ -936,7 +947,9 @@ impl Drop for EndpointRef {
 			return;
 		}
 
-		let Some(mut endpoint) = self.0.state.lock_for_drop() else {
+		// A panic that poisoned the state may have left the driver parked: waking it still
+		// releases the socket, as its next poll panics and its drop frees the slot.
+		let Some(mut endpoint) = self.0.state.lock_for_drop().or_else(|| self.0.state.poisoned()) else {
 			return;
 		};
 		// If the driver is about to be on its own, ensure it can shut down if the last
@@ -1261,18 +1274,29 @@ mod tests {
 		}
 	}
 
-	/// A driver that panics still marks itself lost and wakes its waiters as it unwinds, and the
-	/// endpoint it leaves poisoned drops without a second panic, which would abort the process.
+	#[derive(Default)]
+	struct Woken(std::sync::atomic::AtomicBool);
+
+	impl std::task::Wake for Woken {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Ordering::Relaxed);
+		}
+	}
+
+	/// Closes the endpoint on drop without awaiting it, as `Listener::drop` does
+	struct CloseOnDrop(Endpoint);
+
+	impl Drop for CloseOnDrop {
+		fn drop(&mut self) {
+			drop(self.0.close(VarInt::from_u32(0), "server shutdown"));
+		}
+	}
+
+	/// A driver that panics still wakes its waiters as it unwinds. A waiter's accept then panics
+	/// on the poisoned state, and the listener that unwinding drops closes the endpoint without a
+	/// second panic, which would abort the process past any `catch_unwind`.
 	#[test]
 	fn endpoint_driver_panic_does_not_abort() {
-		#[derive(Default)]
-		struct Woken(std::sync::atomic::AtomicBool);
-		impl std::task::Wake for Woken {
-			fn wake(self: Arc<Self>) {
-				self.0.store(true, Ordering::Relaxed);
-			}
-		}
-
 		let endpoint = Endpoint {
 			inner: EndpointRef::new(
 				Slot::new(Box::new(PanickingSocket)),
@@ -1297,10 +1321,47 @@ mod tests {
 		assert_eq!(panic.downcast_ref::<&str>(), Some(&"receive panic"));
 
 		assert!(woken.0.load(Ordering::Relaxed));
-		let state = endpoint.inner.state.poisoned().expect("the panic poisoned the state");
-		assert!(!state.recv_state.connections.lifecycle.is_running());
-		drop(state);
+		let listener = CloseOnDrop(endpoint.clone());
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+			let _ = listener.0.poll_accept(&waiter);
+		}))
+		.expect_err("accepting on a poisoned endpoint panics");
 		drop(endpoint);
+	}
+
+	/// The last handle dropping wakes a driver parked on an endpoint another holder's panic
+	/// poisoned, so it ends and releases the socket instead of keeping it bound.
+	#[test]
+	fn last_handle_wakes_driver_on_poisoned_endpoint() {
+		let endpoint = Endpoint {
+			inner: EndpointRef::new(
+				Slot::new(Box::new(UnusedSocket)),
+				kuic::endpoint::Endpoint::new(Config::default(), true).unwrap(),
+				"127.0.0.1:0".parse().unwrap(),
+				Config::default().max_udp_payload_size,
+				1,
+				crate::runtime::Spawner::current(),
+				None,
+			),
+		};
+		let woken = Arc::new(Woken::default());
+		let mut driver = std::pin::pin!(EndpointDriver(endpoint.inner.clone(), None));
+		assert!(
+			driver
+				.as_mut()
+				.poll(&mut Context::from_waker(&Waker::from(woken.clone())))
+				.is_pending()
+		);
+
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let _state = endpoint.inner.state.lock();
+			panic!("holder panic");
+		}))
+		.unwrap_err();
+		assert!(!woken.0.load(Ordering::Relaxed));
+
+		drop(endpoint);
+		assert!(woken.0.load(Ordering::Relaxed));
 	}
 
 	/// A socket whose receive panics, as a bug in the driver might

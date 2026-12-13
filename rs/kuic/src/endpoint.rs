@@ -572,7 +572,9 @@ impl Endpoint {
 		mut reserve: impl FnMut(&mut ConnectionIndex, ConnectionId) -> bool,
 	) -> Option<ConnectionId> {
 		// A generator that overstates its `entropy_bits` can hold far fewer CIDs than `cids_full`
-		// counts on, so the search is bounded too.
+		// counts on, so the search is bounded too. An honest one, at most 7/8 held below
+		// `cids_full`, misses all 64 tries with odds under (7/8)^64 (about 2e-4) at that edge,
+		// and far less below it; the caller then issues fewer CIDs or refuses the connection.
 		const MAX_CID_ATTEMPTS: usize = 64;
 		if self.cids_full() {
 			return None;
