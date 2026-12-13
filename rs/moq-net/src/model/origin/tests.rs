@@ -11128,6 +11128,10 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 		seed % below
 	};
 	let identities: Vec<crate::Identity> = (0..3).map(|i| format!("id{i}").parse().unwrap()).collect();
+	let hop = |id: u64| Hop::from(NonZeroU64::new(id).unwrap());
+	// The sessions routes are announced through, and the peers a split horizon may exclude.
+	let vias = [Hop::UNKNOWN, hop(10), hop(20)];
+	let peers = [Hop::UNKNOWN, hop(10), hop(11), hop(20), hop(99)];
 	for run in 0..1024 {
 		let producer = Config {
 			update_hold: Duration::ZERO,
@@ -11162,7 +11166,8 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 				.with_hops(hops(&[relay]))
 				.with_cost(next(3))
 				.with_available(next(4) != 0)
-				.with_draining(next(4) == 0);
+				.with_draining(next(4) == 0)
+				.with_via(vias[next(vias.len() as u64) as usize]);
 			route = match next(3) {
 				0 => route,
 				_ => {
@@ -11201,6 +11206,34 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 						.map(|entry| entry.id);
 					assert_eq!(indexed, scanned, "run {run}, {path:?} through {node:?}, only {only:?}");
 				}
+				// A request pinned to an identity, or a front sticking to it, reads its routes alone.
+				for identity in &identities {
+					let indexed = (table.routes)
+						.best_of(&path, horizon, &HashSet::new(), identity)
+						.map(|entry| entry.id);
+					let scanned = (table.routes)
+						.best_route_scan(&path, horizon, &HashSet::new(), |entry| entry.identity == *identity)
+						.map(|entry| entry.id);
+					assert_eq!(
+						indexed, scanned,
+						"run {run}, {path:?} through {node:?}, pinned to {identity:?}"
+					);
+				}
+			}
+			// A split horizon excludes a peer only where some route covering the path passes
+			// through it or came from it.
+			for peer in peers {
+				let horizon = Horizon {
+					exclude: Some(peer),
+					..Horizon::default()
+				};
+				let hides = (table.routes.covering(&path)).any(|entry| !entry.visible_to(Some(peer)));
+				let excluded = horizon.effective(&table.routes, &path).exclude;
+				assert_eq!(
+					excluded,
+					hides.then_some(peer),
+					"run {run}, {path:?} excluding {peer:?}"
+				);
 			}
 		}
 		drop(table);
