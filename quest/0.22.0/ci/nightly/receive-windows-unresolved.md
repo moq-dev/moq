@@ -50,5 +50,5 @@ Public API: none expected. Wire: none expected.
 
 ## Related
 
-- [lite-07 stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md) -
+- [lite-07 stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md) -
   the browser stream-credit cells, a different symptom on the same mechanism
