@@ -937,7 +937,10 @@ mod tests {
 			("moqt://relay.invalid/", Missing::Quic),
 		] {
 			let err = client.dialable(&url.parse().unwrap()).unwrap_err();
-			assert!(matches!(err, Error::Undialable { missing: m, .. } if m == missing), "{url}: {err}");
+			assert!(
+				matches!(err, Error::Undialable { missing: m, .. } if m == missing),
+				"{url}: {err}"
+			);
 		}
 	}
 
