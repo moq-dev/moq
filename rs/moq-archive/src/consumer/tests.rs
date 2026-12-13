@@ -1270,7 +1270,7 @@ async fn a_time_start_before_the_first_object_waits_for_it() {
 	let subscription = Subscription::default()
 		.with_ranges([track::Range::from(track::Start::Time(4_500)).with_order(Order::Ascending)]);
 	let mut reader = track.subscribe(subscription).await.unwrap().ordered();
-	tokio::time::sleep(2 * REFRESH).await;
+	kio::clock::sleep(2 * REFRESH).await;
 	stored(&archive, 0..10).await;
 	assert_eq!(
 		sequence(&mut reader).await,
