@@ -88,7 +88,3 @@ mocked time, mirrored in `js/net` where JS has the same path).
    Caused by [moq-dev/moq#9767](https://github.com/moq-dev/moq/pull/9767) (found by reviewer)
 
 Public API: none (docs only for item 6). Wire: none.
-
-## Related
-
-- [History budget and drop cursor fixes](/quest/0.22.0/history-budget-rereview-fixes.md) - the sibling quest for the same cursor's budget judging
