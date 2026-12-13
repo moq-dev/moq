@@ -6,7 +6,7 @@ Talk to a [Pipecat](https://github.com/pipecat-ai/pipecat) voice agent over Medi
 ├── moq_voice_demo/   # worker, Pipecat pipeline, session budget, voice.json timeline
 ├── systemd/          # rootless user unit for an always-on Linux host
 ├── tests/            # offline unit tests
-└── justfile          # `just voice <recipe>`
+└── ../justfile          # `just voice <recipe>`
 ```
 
 ## Running locally

@@ -19,7 +19,7 @@ Steps:
    - `kt/` -> `sdk/kt/`
    - `py/` -> `sdk/py/` (updating every `py/` path in root `pyproject.toml`: `readme`, `python-source`, `[tool.uv.workspace]` `members`, and `[tool.pyright]` `include` and `extraPaths`, until [py-manifest-into-sdk](/quest/0.24/py-manifest-into-sdk.md) moves the root manifest too)
    - `swift/` -> `sdk/swift/` (preserving Swift mirror staging into `moq-dev/moq-swift` and `moq-dev/moq-swift-ffi`)
-2. **Add `sdk/manifest.toml` and wire `rs/xtask sdk`**:
+2. **Expand `sdk/manifest.toml` and `rs/xtask sdk`**:
    - Declare each SDK's directory, version file/pattern, FFI dependency constraint pattern, doc-sample runner, in-process FFI bench command, and release target matrix in `sdk/manifest.toml`.
    - Drive `just sdk check|fix|bench|package [--lang ...]` through `rs/xtask` reading `sdk/manifest.toml`, deleting per-language boilerplate scripts under `sh/{c,cpp,go,kt,py,swift}/` that duplicate the same flow.
    - Parameterize duplicated `release-*-ffi.yml` / `release-<lang>*.yml` wrapper steps via reusable workflow templates only where not already scheduled for replacement by `rust2-ffi`'s `release.yml` (`ffi-exporter`).
@@ -29,10 +29,6 @@ Steps:
 4. Verify with `just ci` and `just test interop --all`.
 
 Public API: none (all published package names, import paths, and mirror repo layouts stay identical). Wire: none.
-
-## Required
-
-- [Add targeted Rust xtask for shared relay harness and slim justfiles](/quest/0.22.0/repo-layout/xtask-harness-and-justfiles.md) - provides `rs/xtask` that reads `sdk/manifest.toml`
 
 ## Related
 

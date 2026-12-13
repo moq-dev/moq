@@ -1,7 +1,7 @@
 # Cross-language tests
 
 Harnesses that span more than one language or need a server. Per-language unit
-tests live in each language's own justfile and are selected by `just check`.
+tests live in the Rust, JavaScript and SDK menus and are selected by `just check`.
 Run `just --list test` for the full recipe list; the table below routes common
 questions to a harness. For builds and CI selection, see the
 [development guide](../doc/setup/dev.md#checks-and-tests).
@@ -53,9 +53,11 @@ needs. Binary overrides are staged too, including nested wire-compat cells.
 `/tmp/moq-test-ports-<uid>` (`HARNESS_PORT_ROOT`), held for the whole run, and
 released on the way out. That reservation is the point: probing for a free port and then
 releasing it is a race, and two runs that probe at the same moment pick the same
-number. The walk starts at `HARNESS_PORT_BASE` (4500). A reservation whose owner
+number. The Rust allocator starts at `HARNESS_PORT_BASE` (4500), scans up to
+8192 ports through 65535 and wraps to the base. Each call resumes after the
+last claim. Use `harness_ports LABEL COUNT` for a batch in `HARNESS_BATCH`. A reservation whose owner
 process is gone is reclaimed, atomically, so two reclaimers cannot both win.
-Replacement is serialized by `flock` on Linux or `lockf` on macOS, and the
+Replacement takes a per-port advisory file lock. The
 reservation records the owner's process start so a reused PID is not mistaken
 for the original run.
 
