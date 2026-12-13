@@ -1219,6 +1219,8 @@ impl Reader {
 			news: None,
 			recovering: false,
 			judged: false,
+			priority: track::Policy::of(self.mirrored.ranges.values()).priority,
+			attempts: None,
 			excusing: false,
 			live: Arc::default(),
 			stale_under: None,

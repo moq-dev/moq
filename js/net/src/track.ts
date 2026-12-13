@@ -47,6 +47,7 @@ import {
 	insertDrops,
 	insertRun,
 	type Land,
+	LegacyDrop,
 	NO_MAX_DELAY,
 	type Opening,
 	type Recv,
@@ -1081,6 +1082,11 @@ interface Departed {
 interface CheckedStart {
 	start: bigint;
 	first: Timestamp;
+}
+
+// Only an untyped legacy drop leaves the reason for a lost delivery unknown.
+function legacyDrop(hole: Hole | undefined): boolean {
+	return hole?.reason === "old" && hole.maxAge === undefined;
 }
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
@@ -2494,7 +2500,7 @@ export class Producer {
 		// the readers it covers, so a fill asked by any other is still owed.
 		if (hole.maxAge === undefined) this.#fills.dropped(start, end);
 		for (const run of runs) this.#setDrops(run.start, run.end, hole);
-		for (const group of arriving) hooks.abortGroup(group, holeError(hole));
+		for (const group of arriving) hooks.abortGroup(group, legacyDrop(hole) ? new LegacyDrop() : holeError(hole));
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
 		// run out while it is held, as in Rust: arriving it would open a gap below it, dated now,
 		// which folds before a group still landing there arrives.
@@ -4364,7 +4370,7 @@ export class Subscriber {
 	#cursor = new Signal<{ start: bigint; end?: bigint }>({ start: 0n });
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
-	#fetch = false;
+	#fetch?: "fetch" | "recovery";
 	// Whether a lite-07 publisher reads only named groups for its peer, a fetch, undefined until it
 	// says: see `hooks.fetches`.
 	#wireFetch?: boolean;
@@ -6879,9 +6885,10 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
 		};
-		hooks.givenUp = (subscriber, key) => {
+		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
-			const drop = drops.at(key);
+			const held = drops.at(key);
+			const drop = lost && legacyDrop(held) ? undefined : held;
 			const own =
 				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
@@ -6991,8 +6998,8 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key) => subscriber.#askFetch(key);
-		hooks.asFetch = (subscriber) => {
-			subscriber.#fetch = true;
+		hooks.asFetch = (subscriber, recovering) => {
+			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;
 			// Its group resolves by start now; see `#holdings`.
 			subscriber.#resolve();
@@ -7600,6 +7607,12 @@ export class Subscriber {
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
 		// touches.
 		const { drops, refused } = this.#state;
+		// A recovery asks for just this key. Its own fill decides it, even if
+		// the subscription that lost the delivery still reports OLD to siblings.
+		if (this.#fetch === "recovery" && legacyDrop(drops.at(start))) {
+			const own = dropAt(refused.peek(), start);
+			return own && this.#report(start, start + 1n, own);
+		}
 		const refusals = refused.peek();
 		const refusalFeed = refusals.length > 0 ? this.#refusalFeed() : undefined;
 		const refusalEnd = refusalFeed && this.#state.end.peek();

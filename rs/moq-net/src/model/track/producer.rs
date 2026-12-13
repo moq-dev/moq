@@ -248,7 +248,7 @@ impl Writer<'_> {
 		deferred.wake();
 		// Ended with the track guard released.
 		for group in writers {
-			group.abort_dropped(Error::Stream(StreamError::Cancel));
+			group.abort_unfinished(group::Abort::Received(Error::Stream(StreamError::Cancel)));
 		}
 	}
 
@@ -353,9 +353,13 @@ impl Writer<'_> {
 	/// Settle the readers of each group still arriving that `hole` ended, with the track guard
 	/// released.
 	pub(super) fn abort_open(open: Vec<group::Handle>, hole: &Hole) {
-		let error = Error::Stream(hole.error());
+		let abort = if *hole == Hole::superseded() {
+			group::Abort::LegacyDrop
+		} else {
+			group::Abort::Received(Error::Stream(hole.error()))
+		};
 		for group in open {
-			group.abort_dropped(error.clone());
+			group.abort_unfinished(abort.clone());
 		}
 	}
 }

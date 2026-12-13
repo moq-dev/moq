@@ -349,18 +349,20 @@ asks for history.
 On moq-lite 05 and later, a publisher explicitly reports groups that will not arrive.
 This lets a finished subscription settle without waiting for missing groups.
 On moq-lite 07 a report says why: the publisher skipped the group, so readers pass over it; judged it stale under a max age, so a reader no wider ends with `OLD`; or dropped it from this subscription alone, so a relay asks for it again on a request of its own and a reader nothing delivers it to ends with `NOT_FOUND`.
-Before moq-lite 07 every reported group, including one still arriving, ends with `OLD`.
+On moq-lite 05 and 06 a drop reads as `OLD` unless a routed reader already holds the arriving group. That reader can recover without waiting for a stream reset.
 Datagram delivery stays best effort.
 
 A peer that grants fewer streams than its subscriptions have groups in flight, as a
 browser does at about 100, gets them for the highest-priority groups. To make room
 the publisher resets the lowest-priority group's stream with `TOO_FAR_BEHIND`, on
 every moq-lite version, and from moq-lite 05 also reports that group as dropped.
-Its reader ends with that error after the frames that arrived, and no later
-stream carries the rest, even for a reader of history. A reader that still
-wants the group fetches it, which returns it whole on a stream the subscriber
-opens, outside the cap. Over moq-lite 05 and 06 that fetch is a subscription of its
-own, whose group stream the publisher opens under the same cap.
+From moq-lite 05, a routed Origin reader that still wants the group continues
+on the same handle, making up to two recovery requests per group on each route.
+On moq-lite 07 it requests the missing frames of a known uncompressed group.
+Otherwise it replays from the start and skips frames already read. Recovery
+streams compete for the same credit. A bare subscriber has no route to ask.
+In JS, moq-lite 05 and 06 announcements lack a stable broadcast identity,
+so Origin hands out bare subscribers for those announcements.
 
 Ranges are both a request and a filter. A subscriber reads only the groups its
 own ranges cover, resolved again whenever it replaces them, even when another
