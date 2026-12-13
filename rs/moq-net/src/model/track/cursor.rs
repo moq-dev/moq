@@ -2662,9 +2662,9 @@ impl Cursor {
 		match logical {
 			Some((logical_delivered, logical_terms)) => {
 				logical_delivered.insert(key);
-				self.forget_past_budget_pair(&mut delivered, terms, logical_delivered, logical_terms);
+				self.forget_past_budget([(&mut delivered, terms), (logical_delivered, logical_terms)], None);
 			}
-			None => self.forget_past_budget(&mut delivered, terms, None),
+			None => self.forget_past_budget([(&mut delivered, terms)], None),
 		}
 		self.record.delivered = delivered;
 		self.retire_written_off();
@@ -2738,80 +2738,32 @@ impl Cursor {
 	/// [`Delivered::fold_below`]).
 	///
 	/// One edge for every group judged, so forgetting N gaps never resolves it N times.
-	pub(super) fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms<'_>, keep: Option<u64>) {
-		if delivered.above_gap().is_none() {
-			return;
-		}
-		let owed = self.filter.owed.first().map(|run| *run.start());
-		let state = self.state.read();
-		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).chain(keep).min();
-		let budgets = terms.budget.clamped(state.max_age_bound());
-		if matches!(budgets, Budget::Uniform(Duration::MAX)) {
-			return;
-		}
-		let edge = state.drift_edge(&self.servable);
-		let now = state.cache.pool().now_wall();
-		Self::forget_past_budget_locked(&state, &edge, now, &budgets, kept, delivered, terms.ranges, None);
-	}
-
-	fn forget_past_budget_pair(
+	pub(super) fn forget_past_budget<const N: usize>(
 		&self,
-		copy_delivered: &mut Delivered,
-		copy_terms: FoldTerms<'_>,
-		logical_delivered: &mut Delivered,
-		logical_terms: FoldTerms<'_>,
+		histories: [(&mut Delivered, FoldTerms<'_>); N],
+		keep: Option<u64>,
 	) {
-		if copy_delivered.above_gap().is_none() && logical_delivered.above_gap().is_none() {
+		if histories.iter().all(|(delivered, _)| delivered.above_gap().is_none()) {
 			return;
 		}
 		let owed = self.filter.owed.first().map(|run| *run.start());
+		let kept = self.record.skipped.lowest().into_iter().chain(owed).chain(keep).min();
 		let state = self.state.read();
-		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).min();
-		let copy_budgets = copy_terms.budget.clamped(state.max_age_bound());
-		let logical_budgets = logical_terms.budget.clamped(state.max_age_bound());
-		if matches!(copy_budgets, Budget::Uniform(Duration::MAX))
-			&& matches!(logical_budgets, Budget::Uniform(Duration::MAX))
-		{
-			return;
-		}
-		let edge = state.drift_edge(&self.servable);
-		let now = state.cache.pool().now_wall();
-		// Equal budgets let the logical set share the copy's gap judgments when it holds the same runs.
-		let mut mirrored = false;
-		if copy_delivered.above_gap().is_some() && !matches!(copy_budgets, Budget::Uniform(Duration::MAX)) {
-			let mirror = (copy_budgets == logical_budgets).then_some((&mut *logical_delivered, logical_terms.ranges));
-			mirrored = Self::forget_past_budget_locked(
-				&state,
-				&edge,
-				now,
-				&copy_budgets,
-				kept,
-				copy_delivered,
-				copy_terms.ranges,
-				mirror,
-			);
-		}
-		if !mirrored
-			&& logical_delivered.above_gap().is_some()
-			&& !matches!(logical_budgets, Budget::Uniform(Duration::MAX))
-		{
-			Self::forget_past_budget_locked(
-				&state,
-				&edge,
-				now,
-				&logical_budgets,
-				kept,
-				logical_delivered,
-				logical_terms.ranges,
-				None,
-			);
+		let bound = state.max_age_bound();
+		// Share the edge and clock across the copy and logical reader. Judge each one's oldest
+		// gaps independently: comparing their entire histories would walk every fresh gap too.
+		let mut snapshot = None;
+		for (delivered, terms) in histories {
+			let budgets = terms.budget.clamped(bound);
+			if matches!(budgets, Budget::Uniform(Duration::MAX)) {
+				continue;
+			}
+			let (edge, now) =
+				snapshot.get_or_insert_with(|| (state.drift_edge(&self.servable), state.cache.pool().now_wall()));
+			Self::forget_past_budget_locked(&state, edge, *now, &budgets, kept, delivered, terms.ranges);
 		}
 	}
 
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "carries the locked state, pre-resolved edge, and optional mirrored logical delivered set"
-	)]
 	fn forget_past_budget_locked(
 		state: &TrackState,
 		edge: &Edge,
@@ -2820,10 +2772,7 @@ impl Cursor {
 		kept: Option<u64>,
 		delivered: &mut Delivered,
 		judged: Option<&Cover>,
-		mut mirror: Option<(&mut Delivered, Option<&Cover>)>,
-	) -> bool {
-		// Whether `mirror` took every fold `delivered` did, and at least one.
-		let mut mirrored = false;
+	) {
 		while let Some(oldest) = delivered.above_gap() {
 			// The gap below takes this verdict only judged under a budget at least as wide as its own.
 			let budget = budgets.max_in(delivered.floor()..oldest + 1);
@@ -2863,20 +2812,11 @@ impl Cursor {
 			if !state.drifted_through(delivered.floor()..until, delivered, edge, budget) {
 				break;
 			}
-			// Compared only once there is a fold to share, so a handout doing no work scans no runs.
-			if !mirrored && mirror.as_ref().is_some_and(|(other, _)| !delivered.runs_eq(other)) {
-				mirror = None;
-			}
 			delivered.fold_below(until, judged);
-			if let Some((other, other_judged)) = &mut mirror {
-				other.fold_below(until, *other_judged);
-				mirrored = true;
-			}
 			if until < last {
 				break;
 			}
 		}
-		mirrored
 	}
 
 	/// Hand `group` out whole from its first frame, expiring against its budget.
