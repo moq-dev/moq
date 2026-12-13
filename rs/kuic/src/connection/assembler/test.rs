@@ -258,11 +258,12 @@ fn gaps_past_max_chunks_switch_to_dense() {
 	for gap in (0..offset - 1).step_by(4) {
 		x.insert(gap, Bytes::from_static(b"g"), 1);
 	}
-	chunks(&x);
+	dense(&x);
 	let mut got = Vec::new();
 	while let Some(chunk) = x.read(usize::MAX) {
 		got.extend_from_slice(&chunk);
 	}
+	chunks(&x);
 	assert_eq!(got, b"ggap".repeat(MAX_CHUNKS * 8));
 }
 
@@ -320,21 +321,15 @@ fn dense(x: &Assembler) -> &Dense {
 	}
 }
 
-/// Panics unless chunks are in `Buffer::cmp` order, or dense storage's accounting is off
+/// Panics unless chunks are in `Buffer::cmp` order, and dense storage covers the unread bytes
 #[track_caller]
 fn assert_sorted(x: &Assembler) {
 	let data = match &x.store {
 		Store::Chunks(chunks) => &chunks.data,
 		Store::Dense(dense) => {
-			assert!(dense.missing > 0, "dense storage without gaps");
+			assert!(!dense.bytes.is_empty());
 			assert!(dense.base <= x.bytes_read && x.bytes_read - dense.base < 64);
 			let end = dense.end(x.bytes_read);
-			let mut missing = 0;
-			for at in x.bytes_read..end {
-				let rel = at - dense.base;
-				missing += u64::from(dense.present[(rel / 64) as usize] >> (rel % 64) & 1 == 0);
-			}
-			assert_eq!(missing, dense.missing);
 			assert_eq!(dense.present.len() as u64, (end - dense.base).div_ceil(64));
 			return;
 		}
@@ -353,13 +348,16 @@ fn assert_sorted(x: &Assembler) {
 
 #[test]
 fn assemble_random() {
-	assert!(!random_stream(2048, 32, 0, 64), "small frames stayed chunked");
+	assert!(
+		!random_stream(2048, 32, 0, 64),
+		"small frames switched to dense storage"
+	);
 }
 
 #[test]
 fn assemble_random_dense() {
 	// Frames claiming a whole packet's allocation compact early, past which gaps go dense
-	assert!(random_stream(8192, 2, 1200, 4), "tiny frames switched to dense storage");
+	assert!(random_stream(8192, 2, 1200, 4), "tiny frames stayed chunked");
 }
 
 /// Fragments arriving retransmitted and shuffled must still read back as the exact stream,
@@ -392,15 +390,12 @@ fn random_stream(len: usize, max_frag: usize, allocation: usize, runs: usize) ->
 
 		let mut x = Assembler::new();
 		let mut delivered = vec![false; len];
-		for (i, (offset, size)) in frags.into_iter().enumerate() {
+		for (offset, size) in frags {
 			let bytes = Bytes::copy_from_slice(&stream[offset as usize..offset as usize + size]);
 			x.insert(offset, bytes, size.max(allocation));
 			let is_dense = matches!(x.store, Store::Dense(_));
 			went_dense |= is_dense;
-			// Checking dense accounting scans the whole window, so sample it
-			if !is_dense || i % 64 == 0 {
-				assert_sorted(&x);
-			}
+			assert_sorted(&x);
 			if rng.random_ratio(1, 3) {
 				let max = rng.random_range(1..=64);
 				drain(&mut x, max, &stream, &mut delivered);
@@ -542,8 +537,7 @@ fn lossy_window(window: usize) {
 		x.insert(at as u64, stream.slice(at..end), BATCH);
 	}
 	assert!(x.is_contiguous_to(window as u64));
-	// Filled gaps hand back to zero-copy chunks
-	chunks(&x);
+	dense(&x);
 	let mut got = Vec::with_capacity(window);
 	while let Some(chunk) = x.read(usize::MAX) {
 		got.extend_from_slice(&chunk);
@@ -573,7 +567,7 @@ fn adversarial_one_byte_gaps_stay_bounded() {
 		peak = peak.max(footprint(&x));
 	}
 	dense(&x);
-	// Dense storage is the window plus a bit per byte; capacity doubling may add up to as much again
+	// Dense storage is the window plus a bit per byte; allocation growth may add up to as much again
 	assert!(
 		peak <= 2 * (WINDOW + WINDOW / 8) + 64 * 1024,
 		"peak footprint {peak} for a {WINDOW} byte window"
@@ -582,7 +576,7 @@ fn adversarial_one_byte_gaps_stay_bounded() {
 }
 
 #[test]
-fn dense_reads_truncates_and_settles() {
+fn dense_reads_and_truncates() {
 	let mut x = Assembler::new();
 	// Enough 1-byte gaps to leave chunks
 	for i in 0..(COMPACT_THRESHOLD as u64 + 1) {
@@ -623,6 +617,64 @@ fn dense_truncate_keeps_gaps_below() {
 		x.insert(i, Bytes::from_static(b"b"), 1);
 	}
 	x.insert(0, Bytes::from_static(b"b"), 1);
-	chunks(&x);
 	assert_eq!(x.read(usize::MAX).map(|b| b.len()), Some(101));
+	chunks(&x);
+}
+
+fn gapped_window() -> Assembler {
+	let mut x = Assembler::new();
+	for at in (0..8192).step_by(2) {
+		x.insert(at, Bytes::from_static(b"a"), 1);
+	}
+	x.insert(65535, Bytes::from_static(b"a"), 1);
+	dense(&x);
+	x
+}
+
+#[test]
+fn dense_reset_releases_capacity() {
+	let mut x = gapped_window();
+	x.truncate(101);
+	assert!(footprint(&x) <= 2 * (101 + 16));
+	assert!(!x.is_contiguous_to(101));
+}
+
+#[test]
+fn dense_read_releases_capacity() {
+	let mut x = gapped_window();
+	x.insert(0, Bytes::from(vec![b'a'; 65533]), 65533);
+	assert_eq!(x.read(usize::MAX).unwrap().len(), 65533);
+	assert!(footprint(&x) <= 2 * (3 + 8));
+	assert!(x.read(1).is_none());
+}
+
+#[test]
+fn dense_repeated_gap_fills() {
+	let mut x = gapped_window();
+	x.insert(0, Bytes::from(vec![b'a'; 65536]), 65536);
+	for start in (65536..98304).step_by(8192) {
+		for at in (start + 1..start + 8192).step_by(2) {
+			x.insert(at, Bytes::from_static(b"b"), 1);
+		}
+		for at in (start..start + 8192).step_by(2) {
+			x.insert(at, Bytes::from_static(b"b"), 1);
+		}
+		dense(&x);
+	}
+	assert_eq!(x.read(65536).unwrap(), vec![b'a'; 65536]);
+	assert_eq!(x.read(usize::MAX).unwrap(), vec![b'b'; 32768]);
+	chunks(&x);
+}
+
+#[test]
+fn dense_sliding_window() {
+	let mut x = gapped_window();
+	x.insert(0, Bytes::from(vec![0; 65536]), 65536);
+	let mut expected = VecDeque::from(vec![0u8; 65536]);
+	for i in 1..=32u8 {
+		let at = x.bytes_read() + 65536;
+		assert_eq!(x.read(4097).unwrap(), expected.drain(..4097).collect::<Vec<_>>());
+		expected.extend(std::iter::repeat_n(i, 4097));
+		x.insert(at, Bytes::from(vec![i; 4097]), 4097);
+	}
 }

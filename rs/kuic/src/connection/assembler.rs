@@ -39,11 +39,17 @@ impl Assembler {
 		Self::default()
 	}
 
-	/// Get the the next chunk
+	/// Get the next chunk
 	pub(super) fn read(&mut self, max_length: usize) -> Option<Bytes> {
 		let chunk = match &mut self.store {
 			Store::Chunks(chunks) => chunks.read(self.bytes_read, max_length)?,
-			Store::Dense(dense) => dense.read(self.bytes_read, max_length)?,
+			Store::Dense(dense) => {
+				let chunk = dense.read(self.bytes_read, max_length)?;
+				if dense.bytes.is_empty() {
+					self.store = Store::default();
+				}
+				chunk
+			}
 		};
 		self.bytes_read += chunk.len() as u64;
 		Some(chunk)
@@ -78,24 +84,14 @@ impl Assembler {
 				let Store::Chunks(chunks) = mem::take(&mut self.store) else {
 					unreachable!()
 				};
-				self.store = Dense::new(self.bytes_read, chunks.data).settle(self.bytes_read);
+				self.store = Store::Dense(Dense::new(self.bytes_read, chunks.data));
 			}
 			Store::Dense(dense) => {
 				if bytes.is_empty() {
 					return;
 				}
 				dense.write(self.bytes_read, offset, &bytes);
-				if dense.missing == 0 {
-					self.settle();
-				}
 			}
-		}
-	}
-
-	/// Return to zero-copy chunks once dense storage has no gaps left
-	fn settle(&mut self) {
-		if let Store::Dense(dense) = mem::take(&mut self.store) {
-			self.store = dense.settle(self.bytes_read);
 		}
 	}
 
@@ -113,7 +109,7 @@ impl Assembler {
 	pub(super) fn is_contiguous_to(&self, end: u64) -> bool {
 		match &self.store {
 			Store::Chunks(chunks) => chunks.is_contiguous_to(self.bytes_read, end),
-			Store::Dense(dense) => self.bytes_read + dense.run(self.bytes_read) >= end,
+			Store::Dense(dense) => self.bytes_read + dense.run(self.bytes_read, end) >= end,
 		}
 	}
 
@@ -125,8 +121,8 @@ impl Assembler {
 			Store::Chunks(chunks) => chunks.truncate(end),
 			Store::Dense(dense) => {
 				dense.truncate(self.bytes_read, end);
-				if dense.missing == 0 {
-					self.settle();
+				if dense.bytes.is_empty() {
+					self.store = Store::default();
 				}
 			}
 		}
@@ -317,28 +313,25 @@ impl Chunks {
 
 /// The unread window copied into one buffer, with a bit per byte marking what has arrived
 ///
-/// Costs at most the span from `bytes_read` to the highest byte received plus an eighth of
-/// it, however the peer splits that span, so loss never needs a chunk limit.
+/// Stay dense until drained so filling gaps cannot repeatedly copy the same unread prefix.
+/// Including spare capacity, the bytes and bitmap take about 2.25 times the unread span at most.
 #[derive(Debug)]
 struct Dense {
 	/// Bytes from `bytes_read` up to the highest byte received, zero where not yet received
-	bytes: BytesMut,
+	bytes: VecDeque<u8>,
 	/// One bit per offset from `base`, set once that byte is received
 	present: VecDeque<u64>,
 	/// Offset of the first bit of `present`, a multiple of 64 at or below `bytes_read`
 	base: u64,
-	/// Unset bits in `bytes`
-	missing: u64,
 }
 
 impl Dense {
 	/// Copy compacted, non-overlapping `data` starting at or after `bytes_read`
 	fn new(bytes_read: u64, data: VecDeque<Buffer>) -> Box<Self> {
 		let mut dense = Box::new(Self {
-			bytes: BytesMut::new(),
+			bytes: VecDeque::new(),
 			present: VecDeque::new(),
 			base: bytes_read - bytes_read % 64,
-			missing: 0,
 		});
 		dense.grow(bytes_read, data.back().map_or(bytes_read, Buffer::end));
 		for buffer in data {
@@ -347,19 +340,22 @@ impl Dense {
 		dense
 	}
 
-	/// Back to chunks if nothing is missing, as one chunk sharing this buffer
-	fn settle(self: Box<Self>, bytes_read: u64) -> Store {
-		if self.missing > 0 {
-			return Store::Dense(self);
+	// Grow by half and shrink below half capacity. Doubling on growth would let a single
+	// read undo a growth and the next insert force another full copy.
+	fn extend<T: Default + Clone>(buf: &mut VecDeque<T>, len: usize) {
+		if len > buf.capacity() {
+			buf.reserve_exact((len - buf.len()).max(buf.capacity() / 2));
 		}
-		let mut chunks = Chunks::default();
-		if !self.bytes.is_empty() {
-			let buffer = Buffer::new_defragmented(bytes_read, self.bytes.freeze());
-			chunks.buffered = buffer.bytes.len();
-			chunks.allocated = buffer.allocation_size;
-			chunks.data.push_back(buffer);
+		buf.resize(len, T::default());
+	}
+
+	fn shrink(&mut self) {
+		if self.bytes.len() < self.bytes.capacity().div_ceil(2) {
+			self.bytes.shrink_to_fit();
 		}
-		Store::Chunks(chunks)
+		if self.present.len() < self.present.capacity().div_ceil(2) {
+			self.present.shrink_to_fit();
+		}
 	}
 
 	fn end(&self, bytes_read: u64) -> u64 {
@@ -372,9 +368,8 @@ impl Dense {
 		if end <= old {
 			return;
 		}
-		self.bytes.resize((end - bytes_read) as usize, 0);
-		self.present.resize((end - self.base).div_ceil(64) as usize, 0);
-		self.missing += end - old;
+		Self::extend(&mut self.bytes, (end - bytes_read) as usize);
+		Self::extend(&mut self.present, (end - self.base).div_ceil(64) as usize);
 	}
 
 	/// Store a frame starting at or after `bytes_read`
@@ -383,18 +378,19 @@ impl Dense {
 		self.grow(bytes_read, end);
 		let at = (offset - bytes_read) as usize;
 		// A retransmission carries the same bytes, so overwriting received ones is harmless
-		self.bytes[at..at + data.len()].copy_from_slice(data);
-		let mut added = 0;
-		self.for_each_word(offset, end, |word, mask| {
-			added += (mask & !*word).count_ones() as u64;
-			*word |= mask;
-		});
-		self.missing -= added;
+		let (front, back) = self.bytes.as_mut_slices();
+		let split = front.len().saturating_sub(at).min(data.len());
+		if split > 0 {
+			front[at..at + split].copy_from_slice(&data[..split]);
+		}
+		let rest = at.saturating_sub(front.len());
+		back[rest..rest + data.len() - split].copy_from_slice(&data[split..]);
+		self.for_each_word(offset, end, |word, mask| *word |= mask);
 	}
 
 	/// Number of received bytes in a row from `from`
-	fn run(&self, from: u64) -> u64 {
-		let end = self.base + self.present.len() as u64 * 64;
+	fn run(&self, from: u64, limit: u64) -> u64 {
+		let end = limit.min(self.end(from));
 		let mut at = from;
 		while at < end {
 			let bit = (at - self.base) % 64;
@@ -405,23 +401,26 @@ impl Dense {
 				break;
 			}
 		}
-		// Bits past `bytes` are never set, so this stops within it
-		at.min(end) - from
+		at.min(end).saturating_sub(from)
 	}
 
 	fn read(&mut self, bytes_read: u64, max_length: usize) -> Option<Bytes> {
-		let run = self.run(bytes_read);
+		let run = self.run(bytes_read, bytes_read.saturating_add(max_length.max(1) as u64));
 		if run == 0 {
 			return None;
 		}
 		let len = (run as usize).min(max_length);
-		let chunk = self.bytes.split_to(len).freeze();
-		// A gap remains past what was read, so `present` keeps at least its word
+		if len == self.bytes.len() {
+			return Some(Bytes::from(Vec::from(mem::take(&mut self.bytes))));
+		}
+		// Give the caller only the requested bytes. A shared slice would pin the whole window.
+		let chunk = Bytes::from(self.bytes.drain(..len).collect::<Vec<_>>());
 		let read = bytes_read + len as u64;
 		while self.base + 64 <= read {
 			self.present.pop_front();
 			self.base += 64;
 		}
+		self.shrink();
 		Some(chunk)
 	}
 
@@ -429,14 +428,10 @@ impl Dense {
 	fn truncate(&mut self, bytes_read: u64, end: u64) {
 		let old = self.end(bytes_read);
 		let end = end.clamp(bytes_read, old);
-		let mut dropped = 0;
-		self.for_each_word(end, old, |word, mask| {
-			dropped += (mask & !*word).count_ones() as u64;
-			*word &= !mask;
-		});
-		self.missing -= dropped;
+		self.for_each_word(end, old, |word, mask| *word &= !mask);
 		self.bytes.truncate((end - bytes_read) as usize);
 		self.present.truncate((end - self.base).div_ceil(64) as usize);
+		self.shrink();
 	}
 
 	/// Visit each word of `present` covering `[from, to)` with the mask of bits in range
