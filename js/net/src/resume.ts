@@ -499,9 +499,9 @@ interface Copy {
 	 */
 	done?: Error | number;
 	/**
-	 * When a newer group superseded every group under the bound: the newer copy's first group, or
-	 * the track's end. What the reader still lacks from it is waited for from here, for no longer
-	 * than the reader's budget.
+	 * When the budget for every group under the bound started where the serving copy holds no newer
+	 * group to judge it by: once the track ended, or for a backfill, when it was asked. Otherwise
+	 * the serving copy's groups judge it; see `Reader.#expired`.
 	 */
 	since?: Instant;
 	/** Groups still read that came from this copy, which keep a replaced copy subscribed. */
@@ -580,15 +580,6 @@ function raised(range: track.Range | undefined, floor: bigint | undefined): bigi
 function copyEnd(copy: Pick<Copy, "until">): bigint | undefined {
 	if (copy.until === undefined) return undefined;
 	return copy.until === null ? 0n : copy.until + 1n;
-}
-
-/**
- * Note when the serving copy's newest group, `edge`, first passes `copy`'s cap: that group
- * supersedes every group under it; see {@link Copy.since}. Mirrors the Rust `Copy::supersede`.
- */
-function supersede(copy: Copy, edge: bigint | undefined): void {
-	const end = copyEnd(copy);
-	if (copy.since === undefined && end !== undefined && edge !== undefined && edge >= end) copy.since = now();
 }
 
 /** One reader's subscription to a logical track; see the module docs. */
@@ -1540,7 +1531,6 @@ class Reader implements ResumeSource {
 		for (const replaced of this.#copies) {
 			if (replaced === copy || !replaced.replaced || replaced.until !== undefined) continue;
 			replaced.until = bound < 0n ? null : bound;
-			replaced.since = now();
 			this.#update(replaced);
 			this.#bound(replaced);
 		}
@@ -1645,7 +1635,7 @@ class Reader implements ResumeSource {
 				// The take may pass the offered group, such as one missing its head, for a later one
 				// the window leaves out: judge the group it got.
 				const key = recv.group.start;
-				const deliverable = this.#deliverable(next, key, delivered);
+				const deliverable = this.#deliverable(next, key, delivered) && !this.#superseded(next, key);
 				if (!deliverable || !this.#inWindow(key)) {
 					if (deliverable) this.#skip(next, key);
 					recv.group.close();
@@ -1685,7 +1675,7 @@ class Reader implements ResumeSource {
 				}
 				if (recv.kind === "group") {
 					const key = recv.group.start;
-					const deliverable = this.#deliverable(copy, key, delivered);
+					const deliverable = this.#deliverable(copy, key, delivered) && !this.#superseded(copy, key);
 					if (!deliverable || !this.#inWindow(key)) {
 						if (deliverable) this.#skip(copy, key);
 						recv.group.close();
@@ -2135,14 +2125,16 @@ class Reader implements ResumeSource {
 			key < (copyEnd(copy) ?? UNBOUNDED) &&
 			taking?.(key) === true &&
 			!copyFailed(copy) &&
-			hooks.holdsGroup(copy.sub, key, true)
+			hooks.holdsGroup(copy.sub, key, true) &&
+			!this.#superseded(copy, key, this.#budget())
 		);
 	}
 
-	// Whether `copy` may still feed groups: its channel has not run out, and what it holds is
-	// within the reader's budget, which ends a full budget after a newer group superseded it.
+	// Whether `copy` may still feed groups: its channel has not run out, nor a full budget passed
+	// since a drain or a backfill's ask started it (see {@link Copy.since}). Each group a switch's
+	// copy offers is judged on its own; see {@link #superseded}.
 	#feeds(copy: Copy): boolean {
-		return copy.done === undefined && !this.#expired(copy, this.#budget());
+		return copy.done === undefined && !this.#lapsed(copy, this.#budget());
 	}
 
 	// `copy` gave up `key`, a group outside the reader's window, for good: a widened window asks
@@ -2161,14 +2153,6 @@ class Reader implements ResumeSource {
 		const owing: Copy[] = [];
 		const floor = ordered ? (delivered.runEnd(0n) ?? 0n) : 0n;
 		const ascending = ordered || rangesPolicy(this.#shell.subscription.peek()?.ranges ?? []).order === "ascending";
-		// A reader that always finds a newer group never reaches #letGo, so a replaced copy's budget
-		// starts here too: otherwise the group at its cap, the newest it holds, never ages out of it,
-		// however long ago the serving copy passed it.
-		if (this.#copies.some((copy) => copy.replaced && copy.since === undefined)) {
-			const last = this.#copies.at(-1);
-			const edge = last && hooks.latestKey(last.sub);
-			for (const copy of this.#copies) if (copy.replaced) supersede(copy, edge);
-		}
 		for (const copy of this.#copies) {
 			if (!this.#feeds(copy)) continue;
 			for (;;) {
@@ -2179,7 +2163,7 @@ class Reader implements ResumeSource {
 				);
 				// At or past `admit`, it stays next, unjudged.
 				if (key === undefined || this.#waits(copy, key) || (admit !== undefined && key >= admit)) break;
-				const deliverable = this.#deliverable(copy, key, delivered);
+				const deliverable = this.#deliverable(copy, key, delivered) && !this.#superseded(copy, key);
 				if (deliverable && this.#inWindow(key)) {
 					// A tie goes to the newer copy, so the serving one hands out its first group and
 					// bounds the copies it replaced.
@@ -2362,7 +2346,6 @@ class Reader implements ResumeSource {
 		this.#learnEnd();
 		if (this.#closed) return false;
 		const last = this.#copies.at(-1);
-		const edge = last && hooks.latestKey(last.sub);
 		const cursor = this.#shell.cursor.peek();
 		const asking = this.#asking(delivered);
 		let asked: Copy | undefined;
@@ -2381,7 +2364,7 @@ class Reader implements ResumeSource {
 				// A group read from a copy it replaced may still continue from it.
 				if (this.#backs(copy, true, grace(Duration.millis(this.#budget())))) return true;
 			} else {
-				const retains = this.#retains(copy, delivered, edge);
+				const retains = this.#retains(copy, delivered);
 				if (retains === "wait") waits = true;
 				if (retains || copy === asked) return true;
 				// Let go with a group a walk left it to drain, which it gave up by its own verdict:
@@ -2430,16 +2413,14 @@ class Reader implements ResumeSource {
 
 	/**
 	 * How the reader still needs replaced `copy`: `"wait"` while a group the reader lacks may still
-	 * land on it, `"keep"` while it holds one unread or backs a group handed out. `edge` is the
-	 * newest group the serving copy has.
+	 * land on it, `"keep"` while it holds one unread or backs a group handed out.
 	 */
-	#retains(copy: Copy, delivered: Delivered, edge: bigint | undefined): "wait" | "keep" | undefined {
+	#retains(copy: Copy, delivered: Delivered): "wait" | "keep" | undefined {
 		// Until the first group read, no cached copy needs to be retained.
 		if (!this.#groupsRead) return undefined;
 		// An incumbent not yet bounded may still feed a group the new copy never has.
 		if (copy.until === undefined && copy.done === undefined) return "wait";
 		const end = copyEnd(copy);
-		supersede(copy, edge);
 		const budget = this.#budget();
 		// One whose wire names every start waits for it to, however long that takes.
 		const wait = hooks.provenTrack(copy.sub) ? undefined : grace(Duration.millis(budget));
@@ -2581,10 +2562,40 @@ class Reader implements ResumeSource {
 	}
 
 	/**
-	 * Whether `within` passed since `copy` was superseded; see {@link Copy.since}. Arms a wakeup
-	 * for then, so a read waiting on the copy looks again.
+	 * Whether group `key`, which `copy` offers, fell behind on the serving copy, once a switch
+	 * replaced `copy` and it holds no group past `key` under its bound: the reader's next group past
+	 * it is then the serving copy's, which `copy` never gets, so nothing there ages it out. One past
+	 * it on `copy` is its successor, which `copy`'s own reads judge it by, as one track's would.
+	 * Judged within the reader's window and cap, under its budget for `key`, or `within`
+	 * milliseconds when given. A backfill is judged by {@link #lapsed} alone: it fills groups under
+	 * the serving copy's resume point, which that copy's groups would judge stale before they land.
+	 * Mirrors the Rust `Copy::superseded`.
+	 */
+	#superseded(copy: Copy, key: bigint, within?: number): boolean {
+		if (!copy.replaced || copy.fills) return false;
+		const serving = this.#copies.at(-1);
+		if (!serving || serving === copy) return false;
+		if (hooks.landed(copy.sub, key + 1n, copyEnd(copy) ?? UNBOUNDED) !== undefined) return false;
+		const stale = hooks.staleAt(serving.sub, key, undefined, this.within);
+		return within === undefined ? stale.expired() : (stale.aged?.(within) ?? stale.expired());
+	}
+
+	/**
+	 * Whether everything under replaced `copy`'s bound fell `within` milliseconds behind, landed or
+	 * not: once {@link #lapsed}, or the group at the bound {@link #superseded}, since nothing under
+	 * the bound lands to restart its clock. Mirrors the Rust `Copy::expired`.
 	 */
 	#expired(copy: Copy, within: number): boolean {
+		if (this.#lapsed(copy, within)) return true;
+		const end = copyEnd(copy);
+		return end !== undefined && end > 0n && this.#superseded(copy, end - 1n, within);
+	}
+
+	/**
+	 * Whether `within` passed since {@link Copy.since} started `copy`'s budget. Arms a wakeup for
+	 * then, so a read waiting on the copy looks again.
+	 */
+	#lapsed(copy: Copy, within: number): boolean {
 		if (copy.since === undefined) return false;
 		// Plain nanoseconds: an unenforced budget is infinite, which no Duration holds.
 		const at = copy.since.since(Instant.ZERO).asNanos() + within * 1_000_000;
@@ -2771,6 +2782,12 @@ class Reader implements ResumeSource {
 			this.route.skips.changed.changed(once),
 		);
 		for (const copy of this.#copies) disposes.push(hooks.groupChanged(copy.sub, once));
+		// What a replaced copy holds ages on the serving copy (see #superseded), which a let-go waits on.
+		const serving = this.#copies.at(-1);
+		if (serving && this.#copies.some((copy) => copy !== serving && copy.replaced && !copy.fills)) {
+			for (const signal of hooks.staleAt(serving.sub, 0n, undefined, this.within).changed)
+				disposes.push(signal.changed(once));
+		}
 		return dispose;
 	}
 

@@ -370,30 +370,26 @@ impl MockChunks {
 
 	/// The next whole chunk, FIN, or error, once it has arrived.
 	fn poll_event(&mut self, waiter: &kio::Waiter) -> Poll<Event> {
-		if let Some(split) = &self.line.split
-			&& self.chunks > 0
-			&& split
-				.poll(waiter, |released| match **released {
-					true => Poll::Ready(()),
-					false => Poll::Pending,
-				})
-				.is_pending()
-		{
-			// The held rest never arrives, but a reset or the connection's close still does.
-			if let Some(inner) = self.inner.as_mut()
-				&& let Poll::Ready(err) = poll::RecvStream::poll_reset(inner, waiter)
-			{
-				return Poll::Ready(Err(err));
-			}
-			return Poll::Pending;
-		}
+		let held = self.line.split.as_ref().is_some_and(|split| {
+			self.chunks > 0
+				&& split
+					.poll(waiter, |released| match **released {
+						true => Poll::Ready(()),
+						false => Poll::Pending,
+					})
+					.is_pending()
+		});
 
 		if self.flight.is_none() {
 			let Some(inner) = self.inner.as_mut() else {
 				return Poll::Ready(Err(memory::Error::Closed));
 			};
-			// Below the buffering, so each event is one whole message the writer sent.
-			let event = ready!(poll::Chunks::poll_read_chunk(inner.get_mut(), waiter, usize::MAX));
+			let event = match held {
+				// The held rest never arrives, but a reset or the connection's close still does.
+				true => Err(ready!(poll::RecvStream::poll_reset(inner, waiter))),
+				// Below the buffering, so each event is one whole message the writer sent.
+				false => ready!(poll::Chunks::poll_read_chunk(inner.get_mut(), waiter, usize::MAX)),
+			};
 			let arrival = match &event {
 				Err(memory::Error::Reset(_)) => self.line.reset.lock().unwrap().take(),
 				Ok(_) => self.line.arrivals.lock().unwrap().pop_front(),

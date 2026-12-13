@@ -2446,6 +2446,76 @@ async fn a_held_header_ages_out_while_the_reader_takes_newer_groups() {
 	);
 }
 
+/// A replaced copy holding only the header of the group at its cap offers that group no longer
+/// than the reader's budget after its successor landed on the serving copy, however long the
+/// reader went without looking.
+#[kio::test]
+async fn a_held_header_ages_out_while_the_reader_pauses() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	write(&b, 1);
+	write(&b, 2);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert_eq!(drain(&mut sub, false), [2], "a held header outlived the budget");
+}
+
+/// Nor once the serving copy's newer groups present a full budget past it, however recently they
+/// landed, as a backlog does when a failover delivers it at once.
+#[test]
+fn a_held_header_ages_out_by_presentation_time() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	// Group `key` presents at `key` seconds: the newest is three seconds past where group 1 ends.
+	for key in 1..6 {
+		let mut group = b.create_empty(group::Info { start: key }).unwrap();
+		group.write_frame(Frame::new(ts(key * 1000), b"x".as_ref())).unwrap();
+		group.finish().unwrap();
+	}
+	let read = drain(&mut sub, false);
+	assert!(!read.contains(&1), "a held header outlived the budget: {read:?}");
+}
+
+/// A replaced copy's group under the reader's local cap is judged only by the serving copy's
+/// groups under that cap: newer groups it holds past the cap for other readers supersede nothing
+/// of this reader's, even under no budget at all.
+#[test]
+fn a_capped_reader_takes_a_held_group_the_serving_copy_passed_past_its_cap() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::ZERO);
+	sub.set_range(..2);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	write(&a, 1);
+
+	let b = copy();
+	for key in 2..5 {
+		write(&b, key);
+	}
+	routes.serve(b.consume());
+	assert_eq!(drain(&mut sub, false), [1], "a fresh group under the cap was lost");
+}
+
 /// A received stale run the reader held back is unknown again once a new upstream
 /// subscription supersedes it on the serving copy, which may deliver it, so it is not
 /// reported meanwhile.

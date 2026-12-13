@@ -63,10 +63,9 @@ pub(super) struct Copy {
 	/// then, since one arriving later is still in flight below its end, which a read still
 	/// open takes.
 	pub(super) done: Option<Result<usize>>,
-	/// When a newer group superseded every group under the cap: once the serving copy holds a
-	/// group past it or drained, or for a backfill, when it was asked. What the reader still
-	/// lacks from it is waited for from here, for no longer than the reader's budget, so the
-	/// boundary group, the latest, is never past it.
+	/// When the budget for every group under the cap started where the serving copy holds no
+	/// newer group to judge it by: once that copy drained, or for a backfill, when it was asked.
+	/// Otherwise the serving copy's groups judge it; see [`Self::expired`].
 	pub(super) since: Option<Instant>,
 	/// Held by every group handed out from this copy, so a replaced copy stays subscribed
 	/// while one is still read from it.
@@ -387,25 +386,37 @@ impl Copy {
 		}
 	}
 
-	/// Note when the serving copy's newest group, `edge`, first passes this copy's cap: that
-	/// group supersedes every group under it; see [`Self::since`].
-	pub(super) fn supersede(&mut self, edge: Option<u64>) {
-		if self.since.is_none()
-			&& let Some(end) = self.end()
-			&& edge.is_some_and(|edge| edge >= end)
-		{
-			self.since = Some(self.track.now());
-		}
-	}
-
-	/// Whether `within` passed since this copy was superseded; see [`Self::since`]. Parks
-	/// `waiter` until it has, so a reader waiting on the copy looks again then.
-	pub(super) fn expired(&self, within: Duration, waiter: &kio::Waiter) -> bool {
+	/// Whether `within` passed since [`Self::since`] started this copy's budget. Parks `waiter`
+	/// until it has, so a reader waiting on the copy looks again then.
+	pub(super) fn lapsed(&self, within: Duration, waiter: &kio::Waiter) -> bool {
 		self.since.is_some_and(|since| {
 			since
 				.checked_add(within)
 				.is_some_and(|at| self.track.poll_wall(at, waiter).is_ready())
 		})
+	}
+
+	/// Whether group `key`, which this copy offers, fell `budget` behind on the serving copy,
+	/// once a switch replaced this one and it holds no group past `key` under its cap: the
+	/// reader's next group past it is then the serving copy's, which this copy never gets, so
+	/// nothing here ages it out. One past it here is its successor, which this copy's own reads
+	/// judge it by, as one track's would. A backfill is judged by [`Self::lapsed`] alone: it fills
+	/// groups under the serving copy's resume point, which that copy's groups would judge stale
+	/// before they land. Parks `waiter` until it may have fallen behind.
+	pub(super) fn superseded(&self, key: u64, budget: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
+		self.replaced
+			&& !self.fills
+			&& (self.track.key_after(key)).is_none_or(|next| self.end().is_some_and(|end| next >= end))
+			&& serving.stale(key, budget, waiter)
+	}
+
+	/// Whether everything under this replaced copy's cap fell `within` behind, landed or not:
+	/// once [`Self::lapsed`], or the group at the cap [`Self::superseded`], since nothing under
+	/// the cap lands to restart its clock. Parks `waiter` until it may have.
+	pub(super) fn expired(&self, within: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
+		self.lapsed(within, waiter)
+			|| (self.end().and_then(|end| end.checked_sub(1)))
+				.is_some_and(|last| self.superseded(last, within, serving, waiter))
 	}
 
 	/// Whether this copy drains group `key` for a reader from the local floor `start` within
@@ -420,16 +431,18 @@ impl Copy {
 		taking: Option<&track::Taking<'_>>,
 		start: u64,
 		budget: Duration,
+		serving: &Serving<'_>,
 		waiter: &kio::Waiter,
 	) -> bool {
 		self.replaced
 			&& self.done.is_none()
-			&& !self.expired(budget, waiter)
+			&& !self.lapsed(budget, waiter)
 			&& self.start(start) <= key
 			&& self.end().is_some_and(|end| key < end)
 			&& taking.is_some_and(|taking| taking.may_take(key))
 			&& !copy_failed(&self.track)
 			&& self.track.peek_group(key).is_some_and(|group| group.first_frame() == 0)
+			&& !self.superseded(key, budget, serving, waiter)
 	}
 
 	/// How a reader still needs this copy, once replaced.
@@ -438,7 +451,6 @@ impl Copy {
 		if !reader.groups_read {
 			return Retains::No;
 		}
-		self.supersede(reader.edge);
 		// The copy is let go as a whole, so it waits out the widest budget any group gets. One
 		// whose wire names every start waits for it to, however long that takes.
 		let budget = reader.widest;
@@ -449,7 +461,7 @@ impl Copy {
 		// What is under the bound is past the reader's budget a full budget after a newer
 		// group superseded it, landed or not.
 		if self.done.is_none()
-			&& !self.expired(budget, reader.waiter)
+			&& !self.expired(budget, &reader.serving, reader.waiter)
 			&& let Some(end) = self.end()
 		{
 			let start = reader.groups.0;
@@ -513,7 +525,7 @@ impl Copy {
 		}
 		// A group still read from it, or that it holds or may yet get within the grace a late
 		// group is waited for: a failure of the copy that group is read from continues here.
-		let lands = !self.expired(grace, reader.waiter);
+		let lands = !self.expired(grace, &reader.serving, reader.waiter);
 		let backs = |key: u64| {
 			// A group at or past where it was asked to start may land even before its first
 			// arrival; without a floor, only what follows its first arrival can.
@@ -535,8 +547,7 @@ pub(super) struct Retain<'a> {
 	/// The widest budget any of the reader's groups gets.
 	pub(super) widest: Duration,
 	pub(super) groups_read: bool,
-	/// The newest group the serving copy has.
-	pub(super) edge: Option<u64>,
+	pub(super) serving: Serving<'a>,
 	pub(super) delivered: &'a Delivered,
 	pub(super) out: &'a [(u64, Weak<()>)],
 	/// What the reader lacks under the serving copy's resume point that only a fill may still
@@ -547,6 +558,30 @@ pub(super) struct Retain<'a> {
 	/// caps: no copy waits for it.
 	pub(super) skipped: &'a RangeSet<u64>,
 	pub(super) waiter: &'a kio::Waiter,
+}
+
+/// The serving copy's track, which judges the groups a copy it replaced still holds: within the
+/// reader's window and local cap, as a group moved onto it is (see [`Recover::poll_old`]). Its
+/// newer groups outside them, held for other readers, supersede nothing of the reader's.
+pub(super) struct Serving<'a> {
+	pub(super) track: Option<&'a track::Consumer>,
+	/// The reader's window's groups, `None` while a live join waits on a first group.
+	pub(super) groups: Option<&'a Cover>,
+	/// The reader's local exclusive cap.
+	pub(super) cap: Option<u64>,
+	/// The reader's index of the serving copy's live groups, kept across polls.
+	pub(super) live: &'a Arc<track::Live>,
+}
+
+impl Serving<'_> {
+	/// Whether group `key` fell a full `budget` behind the serving copy's live edge, as a reader
+	/// would judge it there, whether that copy holds it or not. Parks `waiter` until it may.
+	pub(super) fn stale(&self, key: u64, budget: Duration, waiter: &kio::Waiter) -> bool {
+		self.track.is_some_and(|track| {
+			let within = Some((self.groups.cloned(), self.cap));
+			track.poll_stale(key, budget, within, self.live, waiter).is_ready()
+		})
+	}
 }
 
 /// How a reader still needs a replaced copy; see [`Copy::retains`].

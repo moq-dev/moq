@@ -515,6 +515,102 @@ test("a held header ages out while the reader takes newer groups", async () => {
 	expect(drain(sub)).toEqual([]);
 });
 
+/**
+ * A replaced copy holding only the header of the group at its cap offers that group no longer than
+ * the reader's budget after its successor landed on the serving copy, however long the reader went
+ * without looking. Mirrors the Rust `a_held_header_ages_out_while_the_reader_pauses`.
+ */
+test("a held header ages out while the reader pauses", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(copy);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(1n, 0, false);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.write(1n);
+	tb.write(2n);
+	await clock.advance(Duration.secs(3));
+	expect(drain(sub)).toEqual([2n]);
+});
+
+/**
+ * Nor once the serving copy's newer groups present a full budget past it, however recently they
+ * landed, as a backlog does when a failover delivers it at once. Mirrors the Rust
+ * `a_held_header_ages_out_by_presentation_time`.
+ */
+test("a held header ages out by presentation time", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(timedCopy);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(1n, 0, false);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	// The newest presents three seconds past where group 1 ends.
+	for (const key of [1n, 2n, 3n, 4n, 5n]) tb.write(key);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).not.toContain(1n);
+});
+
+/**
+ * A replaced copy's group under the reader's cap is judged only by the serving copy's groups under
+ * that cap: newer groups it holds past the cap for other readers supersede nothing of this
+ * reader's, even under no budget at all. Mirrors the Rust
+ * `a_capped_reader_takes_a_held_group_the_serving_copy_passed_past_its_cap`.
+ */
+test("a capped reader takes a held group the serving copy passed past its cap", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(copy);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.ZERO } }));
+	sub.withRange({ end: { excluded: 2n } });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(1n);
+	for (const key of [2n, 3n, 4n]) tb.write(key);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([1n]);
+});
+
 test("a closed copy still holding groups hands them out in the reader's new Group Order", async () => {
 	const { clock } = manual();
 	const front = new Front();
