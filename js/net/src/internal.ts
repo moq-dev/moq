@@ -1826,6 +1826,7 @@ interface Hooks {
 	 * its source group wanted. Assigned by `group.ts`.
 	 */
 	groupReads: (group: GroupConsumer, reads: boolean) => void;
+	groupMinimum: (group: GroupConsumer) => Timestamp | undefined;
 	groupTimestamp: (group: GroupConsumer) => Timestamp | undefined;
 	groupLatest: (group: GroupConsumer) => Timestamp | undefined;
 	/** Return when a group joined its track at this hop, on the installed clock. */

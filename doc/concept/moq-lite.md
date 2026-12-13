@@ -415,10 +415,11 @@ subscription, it asks upstream at the highest priority, newest first if any of t
 asks it, and still sends each subscriber its groups in that subscriber's own order. Over
 moq-transport the upstream order is fixed by whichever subscriber arrived first.
 
-A live join's max starts counting when a group's successor arrives, on two clocks, and
-whichever reaches it first skips the group: the wall clock since the successor
-arrived at this hop, and how far the successor's first timestamp trails the
-live edge. Media time catches a backlog delivered as a burst; the wall clock
+A live join skips a superseded group once either clock reaches its max.
+The wall clock starts when the next group arrives at this hop. Media time
+measures how far the group's end trails the live edge. For a gap or an
+incomplete group, use the earliest frame time known in any higher group.
+Media time catches a backlog delivered as a burst; the wall clock
 catches a publisher whose timestamps stall and an untimed track. The newest
 group has no successor, so it is never skipped. Both ends apply it: the
 publisher skips a group rather than sending it, and the subscriber skips it
@@ -467,17 +468,15 @@ may still cap it lower under their own ceiling. The Rust and JS libraries give a
 zero, the live edge only, unless its publisher asks for more or for no limit;
 media tracks declare 30 seconds, so a segmented egress can still find its
 segments. A relay bounds what it keeps with its own cache, not the publisher's
-default. Max age ages a group by the
-same two clocks as a live join's max, and makes the newest group stale only once it
-finished whole and its own end stands in for a successor. A fetch
+default. Max age uses the same two clocks as a live join's max. A fetch
 obeys the same bound and names none of its own.
 moq-transport drops it: its `MAX_CACHE_DURATION` would also expire the newest group,
 so a hop past one keeps superseded groups only as long as its own cache allows.
 
 A moq-lite 07 relay trusts the declared max age: it serves a finished group it holds to a
 fetch or a bounded range without asking upstream while the max age keeps the group fresh,
-and refuses one as old itself once a successor or the group's own end proves it past. A
-group it holds with neither, and no live subscription that would bring a successor, expires
+and refuses one as old itself once a successor proves it past. A
+group it holds without a successor, and no live subscription that would bring a successor, expires
 by its arrival at the relay instead, at once under a max age of zero: the next read of it
 is a cache miss that asks upstream, and readers already holding it read on.
 

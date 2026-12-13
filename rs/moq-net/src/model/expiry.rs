@@ -12,8 +12,8 @@ use super::Timestamp;
 /// A track's parked group reads, indexed by the events that can expire them, so a frame
 /// write or a group insert wakes only the reads whose verdict it could change.
 ///
-/// A parked read goes stale once the live edge reaches its deadline: where its immediate
-/// successor starts, plus its budget. The edge only ever takes a timestamp some frame
+/// A parked read goes stale once the live edge reaches its deadline: the group's end or the lowest
+/// known timestamp above it, plus its budget. The edge only ever takes a timestamp some frame
 /// write presented, so the write that crosses a deadline wakes the reads behind it and
 /// nobody else. The successor itself is watched per group (its first frame, its abort),
 /// except for a group landing between the read and it, which reads park on by key.

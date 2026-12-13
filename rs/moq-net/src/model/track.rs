@@ -190,8 +190,8 @@ pub struct Info {
 	/// How long a superseded group stays fresh. The newest group is never stale.
 	///
 	/// A group is stale once either clock reaches the budget: the wall-clock time since
-	/// its successor arrived at this hop, or how far its successor's first timestamp
-	/// trails the live edge (see [`Start::Live`]). An untimed track is judged
+	/// its successor arrived at this hop, or how far its end (for a whole group) or the
+	/// lowest known timestamp above it trails the live edge (see [`Start::Live`]). An untimed track is judged
 	/// by the wall clock alone, and a peer whose timestamps stop advancing cannot pin a
 	/// superseded group.
 	///
@@ -199,8 +199,8 @@ pub struct Info {
 	/// `Cache-Control: max-age`. A live join's `max` is clamped to this, since a
 	/// group can't be waited for once it is stale. Reported in TRACK_INFO so
 	/// relays re-serve with the same bound: a relay serves a group it holds without asking
-	/// upstream while this keeps it fresh. One it holds with no successor, no timed end, and
-	/// no live feed that would bring either expires by its arrival there instead, becoming a
+	/// upstream while this keeps it fresh. One it holds with no successor and
+	/// no live feed that would bring one expires by its arrival there instead, becoming a
 	/// cache miss that asks upstream.
 	///
 	/// An authored track defaults to `Some(Duration::ZERO)`: a superseded group is stale at once,

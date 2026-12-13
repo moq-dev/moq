@@ -243,8 +243,8 @@ export interface Info {
 	/**
 	 * Publisher Max Age: how long, in milliseconds, a superseded group stays fresh, or `null` for
 	 * no publisher limit. It is stale once either clock reaches the budget: the wall-clock time
-	 * since its successor arrived at this hop, or how far its successor's first timestamp trails
-	 * the live edge. The newest group is never stale, and an untimed track is judged by the wall
+	 * since its successor arrived at this hop, or how far its end (for a whole group) or the
+	 * lowest known timestamp above it trails the live edge. The newest group is never stale, and an untimed track is judged by the wall
 	 * clock alone. Reported in TRACK_INFO (Lite05+) so relays re-serve with the same bound. A
 	 * track received without one has no limit; zero serves only the live edge.
 	 * This clamps each subscriber budget. A freshness bound, not retention: a hop's cache bounds
@@ -1824,7 +1824,7 @@ export class Producer {
 
 	// Whether cached group `entry` outlived the track's max age by its own arrival here with nothing
 	// that would ever judge it against the publisher's live edge: no subscription feeds this copy past
-	// it, it has no timed end, and no successor arrived or departed. Upstream may since have moved on,
+	// it and no successor arrived or departed. Upstream may since have moved on,
 	// so the group expires from new reads into a miss rather than this copy answering it stale. Judged
 	// for a read opened at `opened`: a group that arrived since may be the answer to it, so it stays.
 	//
@@ -1841,8 +1841,6 @@ export class Producer {
 		// A group still arriving is the publisher's to finish, which serves it meanwhile.
 		if (entry.group.closed.peek() !== null) return false;
 		if (this.#feedsFrom(key) || now().since(entry.arrived).lt(maxAge)) return false;
-		const wholeEnd = hooks.groupWholeEnd(entry.group);
-		if (info.timescale !== null && wholeEnd !== undefined && wholeEnd > key) return false;
 		if (this.#departed.some((gone) => gone.start > key)) return false;
 		const keys = this.#keys;
 		for (let i = keyIndex(keys, key + 1n); i < keys.length; i++) {
@@ -4258,7 +4256,7 @@ type Superseded = { successor?: Successor };
 // found above one key serves every later key below it. Mirrors the Rust `Walk`.
 type Walk = {
 	arrival(key: bigint): GroupConsumer | undefined;
-	successor(key: bigint): GroupConsumer | undefined;
+	successor(key: bigint): { start: bigint; stamp: Timestamp } | undefined;
 	departed(key: bigint, held: bigint | undefined): Departed | undefined;
 };
 
@@ -4506,9 +4504,9 @@ export class Subscriber {
 		for (let i = top - 1; i >= 0; i--) {
 			const group = timeline[i];
 			if (hooks.groupFailed(group) || !this.#judges(group.start, scope)) continue;
-			const timestamp = hooks.groupTimestamp(group);
+			const timestamp = hooks.groupLatest(group);
 			if (timestamp === undefined) continue;
-			presentation = { key: group.start, at: (hooks.groupLatest(group) ?? timestamp).asMillis() };
+			presentation = { key: group.start, at: timestamp.asMillis() };
 			break;
 		}
 
@@ -4533,16 +4531,14 @@ export class Subscriber {
 		return { ...this.#drift(WHOLE), budget: named.clamped(bound), named, bound };
 	}
 
-	// The group after `key` that bounds it: the first servable one below `end` that
-	// counts as content (its first frame landed, or it ended), stamped or not.
-	//
-	// Its first timestamp is the furthest presentation time `key` could still reach.
-	// An upper bound, deliberately: a frame's duration is not on the wire, so a group's own
-	// last timestamp says where it starts presenting, not where it ends. A group whose header
-	// landed without a frame is not content yet, so the next one is the bound; an unstamped
-	// successor leaves the reach unbounded.
-	#successor(key: bigint, end?: bigint, scope?: Scope): GroupConsumer | undefined {
-		return this.#after(key, end, hooks.groupStarted, scope);
+	// Groups never overlap, so the first stamped group above the key has the lowest
+	// known timestamp. An empty group starts the wall clock but gives no media bound.
+	#successor(key: bigint, end?: bigint, scope?: Scope): { start: bigint; stamp: Timestamp } | undefined {
+		const held = this.#after(key, end, (group) => hooks.groupMinimum(group) !== undefined, scope);
+		const gone = this.#departedAbove(key, end, held?.start, scope, true);
+		if (gone?.first) return { start: gone.start, stamp: gone.first };
+		const stamp = held && hooks.groupMinimum(held);
+		return held && stamp && { start: held.start, stamp };
 	}
 
 	// The group after `key` that starts its wall clock: like {@link #successor}, but
@@ -4560,6 +4556,7 @@ export class Subscriber {
 		end: bigint | undefined,
 		held: bigint | undefined,
 		scope?: Scope,
+		stamped = false,
 	): Departed | undefined {
 		const producer = this.#state.producer;
 		if (!producer) return undefined;
@@ -4568,7 +4565,7 @@ export class Subscriber {
 			const gone = departed[i];
 			if ((held !== undefined && gone.start >= held) || (end !== undefined && gone.start >= end))
 				return undefined;
-			if (this.#judges(gone.start, scope)) return gone;
+			if ((!stamped || gone.first) && this.#judges(gone.start, scope)) return gone;
 		}
 		return undefined;
 	}
@@ -4604,13 +4601,8 @@ export class Subscriber {
 	// live edge advances. A group is abandoned only once everything it could still present
 	// falls outside the budget.
 	//
-	// A group's reach is bounded by its nearest successor: it cannot present past where the
-	// next group begins. Its own frames say nothing, since a frame's duration is not on the
-	// wire, and the candidate needs no timestamp of its own: an empty group is bounded by
-	// its stamped successor the same way. The bound is exclusive, so the comparison is `>=`:
-	// the freshest frame a group could still hold sits just below its reach, so an age equal
-	// to the budget already puts every frame in it strictly past the budget. A zero budget
-	// falls out for free.
+	// A whole group's end or a higher frame bounds its reach. The bound is exclusive,
+	// so equality exhausts the budget too.
 	//
 	// The wall clock judges it too: a group is also stale once its successor arrived a full
 	// budget ago, so a peer whose timestamps stop advancing or an empty successor that never
@@ -4669,11 +4661,9 @@ export class Subscriber {
 			: walk
 				? walk.departed(key, arrival?.start)
 				: this.#departedAbove(key, drift.end, arrival?.start, drift.scope);
-		let arrived = this.#arrivals
+		const arrived = this.#arrivals
 			? this.#keptSupersededAt(key, drift, held)
 			: (gone?.arrived ?? this.#supersededAt(arrival, drift, held));
-		// A group finished whole ages from its own end without a successor.
-		if (arrived === undefined && walked?.own !== false && !this.#arrivals) arrived = this.#endedAt(key);
 		if (arrived === undefined) return false;
 		const budget = drift.budget.at(key);
 		// Plain arithmetic: an unenforced budget is infinite, which no duration brand holds.
@@ -4781,33 +4771,13 @@ export class Subscriber {
 		return scale == null ? undefined : (Number(value) * 1000) / scale;
 	}
 
-	// The furthest presentation time, in milliseconds, group `key` could still reach: its own
-	// end once finished whole, unless `walked` judges it as a key this track does not hold, else where
-	// its immediate successor below `end` begins, undefined when nothing proves where it stops. Mirrors
-	// the Rust `TrackState::reach`.
+	// A whole group's end wins. For a hole or any other group, any higher frame bounds it.
 	#reach(key: bigint, end: bigint | undefined, scope?: Scope, walked?: Walked): number | undefined {
 		const ended = walked?.own === false ? undefined : this.#held(key)?.end;
 		if (ended !== undefined) return this.#presented(ended);
 		const walk = walked?.walk;
 		const successor = walk ? walk.successor(key) : this.#successor(key, end, scope);
-		const gone = walk
-			? walk.departed(key, successor?.start)
-			: this.#departedAbove(key, end, successor?.start, scope);
-		if (gone) return gone.first?.asMillis();
-		if (!successor) return undefined;
-		return hooks.groupTimestamp(successor)?.asMillis();
-	}
-
-	// When group `key`, finished whole, stops presenting on the wall clock: its arrival plus
-	// its span, which stands in for a successor arriving, so the last group of a paused or
-	// finished track ages out without one. A scale-less group's span is no time, so it waits
-	// for a successor. Mirrors the Rust `TrackState::ended_at`.
-	#endedAt(key: bigint): Instant | undefined {
-		const group = this.#held(key);
-		const end = group?.end;
-		if (group === undefined || end === undefined || end <= key) return undefined;
-		const span = this.#presented(end - key);
-		return span === undefined ? undefined : hooks.groupArrived(group).checkedAdd(Duration.millis(span));
+		return successor?.stamp.asMillis();
 	}
 
 	// When the wall clock starts: the cached `arrival`'s arrival, or that of the one `held`
@@ -5056,8 +5026,8 @@ export class Subscriber {
 	#walk(drift: Drift): Walk {
 		// The group a search found above the key it was asked from, which holds for any key from there
 		// up to just below that group.
-		const reuse = (find: (key: bigint) => GroupConsumer | undefined) => {
-			let seen: { from: bigint; found?: GroupConsumer } | undefined;
+		const reuse = <T extends { start: bigint }>(find: (key: bigint) => T | undefined) => {
+			let seen: { from: bigint; found?: T } | undefined;
 			return (key: bigint) => {
 				if (!seen || seen.from > key || (seen.found && key >= seen.found.start)) {
 					seen = { from: key, found: find(key) };
@@ -5095,8 +5065,7 @@ export class Subscriber {
 	// the key just below each such group, as one the track does not hold, never key by key. A group the
 	// track holds without an end of its own is judged exactly so. One with an explicit end is judged by
 	// it too, since its successor's leading frames may start presenting before that end. A group
-	// landing late restarts the clock of the keys below it, and an unstamped one leaves their reach
-	// unbounded, so no group above them stands in for their own. Mirrors the Rust
+	// landing late restarts the wall clock below it even if it has no frames. Mirrors the Rust
 	// `TrackState::drifted_through`.
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
@@ -5994,7 +5963,7 @@ export class Subscriber {
 				i >= 0 &&
 				(hooks.groupFailed(timeline[i]) ||
 					!this.#judges(timeline[i].start, scope) ||
-					!hooks.groupStarted(timeline[i]))
+					hooks.groupMinimum(timeline[i]) === undefined)
 			)
 				i--;
 			return i < 0 ? 0n : timeline[i].start;
@@ -6003,7 +5972,7 @@ export class Subscriber {
 	}
 
 	// Whether the first group after `key` that #after would count, failed and out-of-scope ones
-	// skipped, has yet to start: one that starts with no timestamp leaves `key` unbounded.
+	// skipped, has yet to start and could tighten the bound.
 	#awaitsStart(key: bigint, drift: Drift): boolean {
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, key + 1n); i < timeline.length; i++) {
@@ -6047,7 +6016,7 @@ export class Subscriber {
 					i >= 0 &&
 					(hooks.groupFailed(timeline[i]) ||
 						!this.#judges(timeline[i].start) ||
-						!hooks.groupStarted(timeline[i]))
+						hooks.groupMinimum(timeline[i]) === undefined)
 				)
 					i--;
 				insertRun(this.#unjudged, i < 0 ? 0n : timeline[i].start + 1n, run.end);
@@ -8792,11 +8761,9 @@ export class Subscriber {
  * reported as a gap rather than delivered out of turn, as is every group the read gives up on
  * (see {@link Ordered.nextGroup}).
  *
- * A live range's {@link Live.max} applies as this cursor reads, exactly as it does on the arrival cursor: a
- * group is skipped once its reach, where its immediate successor begins, is that far
- * behind the newest frame on the track. Nothing weaker convicts it, since the reach is
- * the only proof that every frame it could still hold is past the budget, so a backlog
- * inside the budget is still delivered whole, as a burst in order. The budget follows a
+ * A live range's {@link Live.max} applies as it does on the arrival cursor. The wall clock
+ * starts at the next arrival. Media time measures from a whole group's end or the lowest
+ * known timestamp in any higher group, even across holes. The budget follows a
  * group already handed out too: a stalled group's pending frame read rejects once newer
  * content has pulled that far ahead.
  *

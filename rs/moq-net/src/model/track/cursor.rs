@@ -561,7 +561,7 @@ pub(super) trait Above<'a> {
 	/// What [`TrackState::arrival`] finds.
 	fn arrival(&mut self) -> Option<&'a Slot>;
 	/// What [`TrackState::successor`] finds.
-	fn successor(&mut self) -> Option<&'a Slot>;
+	fn successor(&mut self) -> Option<(u64, Timestamp)>;
 	/// What [`TrackState::departed_above`] finds below `held`.
 	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)>;
 }
@@ -578,8 +578,8 @@ impl<'a> Above<'a> for Afresh<'a> {
 		self.state.arrival(self.key, self.servable)
 	}
 
-	fn successor(&mut self) -> Option<&'a Slot> {
-		self.state.successor(self.key, self.servable)
+	fn successor(&mut self) -> Option<(u64, Timestamp)> {
+		self.state.successor(self.key, self.servable, None)
 	}
 
 	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
@@ -599,7 +599,7 @@ pub(super) struct Walk<'a> {
 	/// The key judged now.
 	pub(super) key: u64,
 	pub(super) arrival: Seen<&'a Slot>,
-	pub(super) successor: Seen<&'a Slot>,
+	pub(super) successor: Seen<Timestamp>,
 	pub(super) departed: Option<Scanned<'a>>,
 }
 
@@ -638,12 +638,9 @@ impl<'a> Above<'a> for Walk<'a> {
 		.map(|(_, slot)| slot)
 	}
 
-	fn successor(&mut self) -> Option<&'a Slot> {
+	fn successor(&mut self) -> Option<(u64, Timestamp)> {
 		let (state, key, servable) = (self.state, self.key, self.servable);
-		Self::reuse(&mut self.successor, key, || {
-			state.successor(key, servable).map(|slot| (slot.group.start, slot))
-		})
-		.map(|(_, slot)| slot)
+		Self::reuse(&mut self.successor, key, || state.successor(key, servable, None))
 	}
 
 	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
@@ -2785,14 +2782,11 @@ impl Cursor {
 			};
 			let shared = if now.saturating_duration_since(arrival.arrived) >= budget {
 				arrival.group.start
-			} else if let Some(successor) = match arrival.group.is_started() {
-				true => Some(arrival),
-				false => state.successor(oldest, &edge.servable),
-			} && let Some(timestamp) = successor.group.timestamp()
+			} else if let Some((successor, timestamp)) = state.successor(oldest, &edge.servable, None)
 				&& let Some(live) = state.live_above(oldest, edge)
 				&& live.behind(Some(timestamp), budget)
 			{
-				successor.group.start.min(live.key)
+				successor.min(live.key)
 			} else {
 				break;
 			};

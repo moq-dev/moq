@@ -2405,6 +2405,40 @@ test("a startup burst ages out by media time", () => {
 	}
 });
 
+test("the latest whole group never ages", () => {
+	const clock = manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: Duration.ZERO });
+	const group = hooks.appendNext(producer);
+	group.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+	group.finishAt(40n);
+	clock.set(11_000);
+	expect(drain(producer.subscribe())).toEqual([0n]);
+	hooks.createEmpty(producer, 50n);
+	expect(drain(producer.subscribe())).toEqual([50n]);
+});
+
+test("media expiry reaches past an empty group", () => {
+	manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.appendNext(producer);
+	hooks.appendNext(producer).finish();
+	appendAt(producer, 1000);
+	appendAt(producer, 2000);
+	expect(drain(producer.subscribe(withMax({ delay: { max: Duration.millis(1000) } })))).toEqual([3n, 2n]);
+});
+
+test("a tail bounds earlier groups without placing frame zero", () => {
+	manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.appendNext(producer);
+	const tail = hooks.receiveGroup(producer, { start: 1n, offset: 1 });
+	tail.writeFrame(textFrame("first known", Timestamp.fromMillis(1000)));
+	tail.writeFrame(textFrame("edge", Timestamp.fromMillis(2000)));
+	const read = (ms: number) => drain(producer.subscribe(withMax({ delay: { max: Duration.millis(ms) } })));
+	expect(read(1001)).toContain(0n);
+	expect(read(1000)).not.toContain(0n);
+});
+
 // A read parked on a superseded group is released by the wall clock alone: nothing is
 // written after its successor arrives, so no write could wake it.
 test("a parked read wakes at its wall deadline", async () => {
@@ -7778,10 +7812,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 	}
 });
 
-// Where an arrival read's fill floor passed is judged from the track as it is: an empty group landing
-// below a group the floor passed leaves the keys below it unbounded, so a widened reader asks for them
-// as one that never passed that group does, by the empty group's arrival.
-test("an arrival read asks for the keys below a late empty group under a group its fill floor passed", async () => {
+test("a late empty group does not reopen fills already past the media budget", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
@@ -7815,11 +7846,11 @@ test("an arrival read asks for the keys below a late empty group under a group i
 		drainArrivals(reader);
 		await yieldNow();
 		expect(owes29()).toBe(false);
-		// An empty group at 30 bounds nothing below it, and arrives now.
+		// 30 restarts the wall clock, but 40 still bounds the hole by media time.
 		hooks.createEmpty(producer, 30n).finish();
 		drainArrivals(reader);
 		await yieldNow();
-		expect(owes29()).toBe(true);
+		expect(owes29()).toBe(false);
 		reader.close();
 	} finally {
 		requests.close();
@@ -7966,7 +7997,7 @@ test("an arrival read judges the keys below a late group again", async () => {
 });
 
 // A reader's fold judges a gap by its own successor: an empty group landing late, after the group
-// above it, bounds nothing below it and restarts their wall clock, so the keys below it stay owed
+// above it, restarts the wall clock while the media age is only 190 ms, so the keys below it stay owed
 // after the group above goes stale, as a reader that never folded judges them.
 test("an arrival read keeps the gap below a late empty group it handed out", async () => {
 	const clock = new Manual();
@@ -7983,8 +8014,8 @@ test("an arrival read keeps the gap below a late empty group it handed out", asy
 		expect(drainArrivals(reader)).toEqual([30n]);
 		// 40 arrived a full budget ago, 30 only half of one.
 		await clock.advance(Duration.millis(100));
-		putGroup(producer, 300n, 300);
-		expect(drainArrivals(reader)).toEqual([300n]);
+		putGroup(producer, 230n, 230);
+		expect(drainArrivals(reader)).toEqual([230n]);
 		expect(hooks.handedOut(reader, 29n)).toBe(false);
 		putGroup(producer, 29n, 29);
 		expect(drainArrivals(reader)).toEqual([29n]);
@@ -8020,8 +8051,7 @@ test("a closed reader's fold keeps the keys below a late group it kept the arriv
 });
 
 // A cached group outside the reader's window, ended by its own end at a gap's top, judges no key
-// below it: those share the late unstamped group above as successor, which leaves their reach
-// unbounded. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
+// below it: their wall clock starts at 40 and their media bound is 60. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
 test("a fold keeps the keys below a group outside the window ended at a gap's top", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
@@ -8037,9 +8067,9 @@ test("a fold keeps the keys below a group outside the window ended at a gap's to
 		ended.finishAt(40n);
 		// 60 arrived a full budget ago, 40 only half of one.
 		await clock.advance(Duration.millis(100));
-		putGroup(producer, 300n, 300);
+		putGroup(producer, 250n, 250);
 		const delivered = new Delivered();
-		for (const key of [0n, 40n, 60n, 300n]) delivered.add(key);
+		for (const key of [0n, 40n, 60n, 250n]) delivered.add(key);
 		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(200), ranges: undefined });
 		expect(delivered.has(38n)).toBe(false);
 		reader.close();
