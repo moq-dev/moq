@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies and their seeds, plus the
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies and their seeds, plus the
 //! plaintext crypto and sent-packet storage the benches run on.
 //!
 //! Each `pub fn` here is one target: it takes raw fuzzer bytes and drives a parser or
@@ -34,7 +34,7 @@ use crate::{
 	transport_parameters::{PreferredAddress, TransportParameters},
 };
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use crate::connection::BenchSentPackets as SentPackets;
 pub use crate::connection::mux::fuzz::mux_wire;
 pub use bench::{Protection, TokenLog, ack_receive_timestamps, decode_frames, stream_frames};

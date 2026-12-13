@@ -1,13 +1,15 @@
 /* Exercises the installed package end to end over a real QUIC session from plain C: a returned
  * error, a loopback connect naming the package, a frame read through a callback, a cancelled
  * read, a retrying first dial's state, a callback in flight at shutdown, and every callback run
- * on this thread through a custom dispatcher. */
+ * on this thread through a custom dispatcher. With an argument, it commits one fault instead
+ * (see fault). */
 
 /* clock_gettime and the pthread timed wait under strict C11. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <moq/moq.h>
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -357,8 +359,41 @@ static void minted_identity(void)
 	moq_origin_producer_free(origin);
 }
 
-int main(void)
+/* Negative controls for `just c sanitize`: each mode commits one fault that one sanitizer reports,
+ * and exits 0 if none does, so a lane that stopped instrumenting fails instead of passing. */
+static int fault(int argc, const char *mode)
 {
+	if (strcmp(mode, "leak") == 0) {
+		/* A handle the caller never frees. */
+		moq_origin_config config = moq_origin_config_default();
+		moq_origin_producer *volatile leaked = moq_origin_producer_new(&config);
+		leaked = NULL;
+		(void)leaked;
+		return 0;
+	}
+	if (strcmp(mode, "overflow") == 0) {
+		char *volatile buffer = malloc(8);
+		/* argc (2) keeps the index, one past the end, opaque to the compiler. */
+		int read = buffer[argc + 6];
+		free(buffer);
+		return read & 0;
+	}
+	if (strcmp(mode, "undefined") == 0) {
+		volatile int base = INT_MAX;
+		/* Stored, so the compiler cannot fold the overflowing sum away. */
+		volatile int sum = base + argc;
+		(void)sum;
+		return 0;
+	}
+	fprintf(stderr, "unknown fault: %s\n", mode);
+	return 2;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 1) {
+		return fault(argc, argv[1]);
+	}
 #ifdef _WIN32
 	InitializeSRWLock(&loop.lock);
 	InitializeConditionVariable(&loop.ready);

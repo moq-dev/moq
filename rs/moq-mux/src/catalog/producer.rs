@@ -1851,8 +1851,11 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		Some((name.to_string(), namespace))
 	};
 
-	let has_multiple_video = catalog.video.renditions.len() > 1;
-	for (name, config) in &catalog.video.renditions {
+	// MSF has no disabled flag, so listing a disabled rendition would make it selectable.
+	// Map order rather than `enabled()`'s ranking, so a later duplicate identity still wins below.
+	let video = || catalog.video.renditions.iter().filter(|(_, config)| config.enabled);
+	let has_multiple_video = video().nth(1).is_some();
+	for (name, config) in video() {
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {
@@ -1886,11 +1889,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	for (name, config) in &catalog.audio.renditions {
-		// MSF has no disabled flag, so listing this track would make it selectable.
-		if !config.enabled {
-			continue;
-		}
+	for (name, config) in catalog.audio.renditions.iter().filter(|(_, config)| config.enabled) {
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {
@@ -2023,6 +2022,32 @@ mod test {
 		catalog.audio.renditions.get_mut("disabled").unwrap().enabled = true;
 		let msf = to_msf_media::<()>(&catalog, &base);
 		assert!(msf.tracks.iter().any(|track| track.name == "disabled"));
+	}
+
+	#[test]
+	fn msf_omits_disabled_video_and_its_alternate_group() {
+		let mut catalog = hang::Catalog::default();
+		for name in ["video-hd", "video-sd"] {
+			let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+			config.enabled = name != "video-sd";
+			catalog.video.insert(name, config).unwrap();
+		}
+		let msf = to_msf_media::<()>(&catalog, &moq_net::Path::empty());
+		let tracks: Vec<_> = msf
+			.tracks
+			.iter()
+			.map(|track| (track.name.as_str(), track.alt_group))
+			.collect();
+		assert_eq!(tracks, [("video-hd", None)]);
+
+		catalog.video.renditions.get_mut("video-sd").unwrap().enabled = true;
+		let msf = to_msf_media::<()>(&catalog, &moq_net::Path::empty());
+		let tracks: Vec<_> = msf
+			.tracks
+			.iter()
+			.map(|track| (track.name.as_str(), track.alt_group))
+			.collect();
+		assert_eq!(tracks, [("video-hd", Some(1)), ("video-sd", Some(1))]);
 	}
 
 	#[tokio::test(start_paused = true)]

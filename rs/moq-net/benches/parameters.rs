@@ -2,7 +2,7 @@
 //!
 //! Keep the full fuzz round trip in its own executable: its broad codec call graph
 //! perturbs message-codec timings even when this target's benchmarks are not selected.
-//! Run with `cargo bench -p moq-net --features fuzz --bench parameters`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench parameters`.
 
 use moq_net::fuzz::{encode_varints, lite_wire};
 use swole::bench;

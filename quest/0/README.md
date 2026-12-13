@@ -20,7 +20,8 @@ This is the permanent first milestone in `comparePaths` sort order (`0 < 0.22.0
   has also hit it.
 - **Red release-gating suites:** maintainers file red release-gating suite
   blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships
-  (which will also target the first milestone in `comparePaths` order).
+  ([kixel-ai/quest#1939](https://github.com/kixel-ai/quest/issues/1939), which
+  will also target the first milestone in `comparePaths` order).
 - **Pre-queue check:** before queueing any cut, backport, or `release-plz` patch
   into `release`, confirm that `main`'s `quest/0/` holds no quest (recorded in
   [Releases](/RELEASE.md#releases)).

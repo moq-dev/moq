@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies for the media parsers an
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the media parsers an
 //! untrusted publisher reaches (LOC frames included) and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way

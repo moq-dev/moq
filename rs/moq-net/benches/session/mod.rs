@@ -11,6 +11,8 @@
 //! route table they occupy, not a publisher writing into its own cache.
 //!
 //! Each round's cache tick runs before it, outside the measurement.
+//! `session_group_open` compares one group per frame with one open group. Its live
+//! cases fill the reader's budget first, then age one gap per new group over lite-07.
 //! `session_delivery_group_cost` sweeps publishers and viewers independently for SUBSCRIBE
 //! and FETCH; its constrained cases release held streams only after a real blocked write.
 //! A one-relay FETCH fixture asserts one upstream request per group during setup.
@@ -77,7 +79,7 @@
 //! Everything else runs on one current-thread runtime, so the only work measured is
 //! protocol and relay work, never scheduling across threads.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench session`, which runs each case
+//! Run with `cargo bench -p moq-net --features _fuzz --bench session`, which runs each case
 //! once, or time them with swole.
 
 #![allow(
@@ -1168,13 +1170,20 @@ impl<T> Drop for Running<T> {
 /// Frames per sample, enough to amortize the one group opening in the open-group control.
 const GROUP_OPEN_FRAMES: usize = 64;
 
-/// A 50 Hz timed stream leaves unused keys between successive group starts.
-const GROUP_OPEN_FRAME_MS: u64 = 20;
+#[derive(Clone, Copy)]
+enum Timeline {
+	Untimed,
+	Timed,
+	/// One group per second of media time, so even under a profiler the timestamps drive expiry.
+	Live {
+		groups: usize,
+	},
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct GroupOpenCase {
 	viewers: usize,
-	timed: bool,
+	timeline: Timeline,
 	frames_per_group: usize,
 }
 
@@ -1184,35 +1193,48 @@ impl GroupOpenCase {
 	}
 
 	fn stamp(self, group: u64, frame: u64) -> Timestamp {
-		if self.timed {
-			Timestamp::from_millis((group + frame) * GROUP_OPEN_FRAME_MS).unwrap()
-		} else {
-			Timestamp::unscaled(group)
+		match self.timeline {
+			Timeline::Untimed => Timestamp::unscaled(group),
+			// A 50 Hz stream leaves unused keys between successive group starts.
+			Timeline::Timed => Timestamp::from_millis((group + frame) * 20).unwrap(),
+			Timeline::Live { .. } => Timestamp::from_millis((group + frame) * 1000).unwrap(),
 		}
 	}
 }
 
 impl fmt::Display for GroupOpenCase {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		write!(
-			f,
-			"viewers={},timed={},frames_per_group={}",
-			self.viewers, self.timed, self.frames_per_group
-		)
+		write!(f, "viewers={},", self.viewers)?;
+		match self.timeline {
+			Timeline::Live { groups } => write!(f, "live_groups={groups}"),
+			timeline => write!(
+				f,
+				"timed={},frames_per_group={}",
+				matches!(timeline, Timeline::Timed),
+				self.frames_per_group
+			),
+		}
 	}
 }
 
 pub(crate) fn group_open_cases() -> impl Iterator<Item = GroupOpenCase> {
 	[1, 16].into_iter().flat_map(|viewers| {
-		[true, false].into_iter().flat_map(move |timed| {
-			[1, GROUP_OPEN_FRAMES]
-				.into_iter()
-				.map(move |frames_per_group| GroupOpenCase {
-					viewers,
-					timed,
-					frames_per_group,
-				})
-		})
+		let controls = [Timeline::Timed, Timeline::Untimed]
+			.into_iter()
+			.flat_map(move |timeline| {
+				[1, GROUP_OPEN_FRAMES]
+					.into_iter()
+					.map(move |frames_per_group| GroupOpenCase {
+						viewers,
+						timeline,
+						frames_per_group,
+					})
+			});
+		controls.chain([64, 1024].map(|groups| GroupOpenCase {
+			viewers,
+			timeline: Timeline::Live { groups },
+			frames_per_group: 1,
+		}))
 	})
 }
 
@@ -1229,13 +1251,12 @@ pub(crate) struct GroupOpen {
 }
 
 pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
-	Running::retired(runtime(), async move {
+	let mut room = Running::retired(runtime(), async move {
 		let (publisher, _) = make_origin(1, Some(RELAY_CACHE), false);
 		let route = publisher.route("group-open", origin::RouteOptions::default()).unwrap();
-		let info = if case.timed {
-			timed()
-		} else {
-			track::Info::default().with_max_age(None)
+		let info = match case.timeline {
+			Timeline::Untimed => track::Info::default().with_max_age(None),
+			_ => timed(),
 		};
 		let producer = route.broadcast().create_track(TRACK, info).unwrap();
 		let mut subscribers = Vec::with_capacity(case.viewers);
@@ -1256,7 +1277,17 @@ pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
 				.await
 				.unwrap()
 				.unwrap();
-			let subscriber = broadcast.track(TRACK).unwrap().subscribe(None).await.unwrap();
+			let subscription = match case.timeline {
+				Timeline::Live { groups } => Some(track::Subscription::from(
+					track::Range::from(track::Start::Live {
+						min: Some(Duration::ZERO),
+						max: Some(Duration::from_secs(groups as u64)),
+					})
+					.with_order(track::Order::Ascending),
+				)),
+				_ => None,
+			};
+			let subscriber = broadcast.track(TRACK).unwrap().subscribe(subscription).await.unwrap();
 			subscribers.push(subscriber);
 			origins.push(origin);
 		}
@@ -1279,7 +1310,13 @@ pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
 			payload,
 			next: 1,
 		}
-	})
+	});
+	if let Timeline::Live { groups } = case.timeline {
+		for _ in 0..groups.div_ceil(GROUP_OPEN_FRAMES) {
+			group_open_round(&mut room);
+		}
+	}
+	room
 }
 
 /// Write and read each frame before writing the next, as a live publisher does.
@@ -1313,7 +1350,10 @@ pub(crate) fn group_open_round(fixture: &mut Running<GroupOpen>) {
 			for mut group in groups.drain(..) {
 				assert!(group.read_frame().await.unwrap().is_none());
 			}
-			fixture.next += if case.timed { case.frames_per_group as u64 } else { 1 };
+			fixture.next += match case.timeline {
+				Timeline::Untimed => 1,
+				_ => case.frames_per_group as u64,
+			};
 		}
 	});
 }

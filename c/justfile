@@ -13,6 +13,10 @@ default: check
 check *args:
     {{ quote(justfile_directory() / "sh/c/check.sh") }} "$@"
 
+# Build the package and its probe under ASan, LSan, and UBSan and run them (Linux; Nightly).
+sanitize:
+    bash ../sh/sanitize.sh c
+
 # Format the handwritten C with clang-format (.clang-format).
 fix:
     bash ../sh/clang-format.sh c

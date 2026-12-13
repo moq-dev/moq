@@ -51,7 +51,7 @@ moq-hls = { path = ".", default-features = false, features = ["async"] }
 moq-json = { path = "../moq-json" }
 # Mints an identity for a test through the `fuzz` module, and evicts a finished group as the
 # cache pool does.
-moq-net = { path = "../moq-net", features = ["fuzz", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_fuzz", "test-support"] }
 moq-tokio = { path = "../moq-tokio" }
 mp4-atom = { workspace = true }
 object_store = { workspace = true }

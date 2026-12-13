@@ -33,7 +33,3 @@ medium bugs in `m1`; all medium bugs in `m3`).
 Public API: none (stricter validation of invalid inputs). Wire: clarifies
 `hang-04` edge-case conformance. Add unit tests for each validation rule in
 `rs/hang` (and `js/hang` if PCM rules touch both) and run `just drafts check`.
-
-## Related
-
-- [Fix catalog conformance bugs in @moq/watch, moq-mux, and moq-msf](/quest/0.22.0/catalog-container-conformance.md) - owns `## Closes` for `#11189`
