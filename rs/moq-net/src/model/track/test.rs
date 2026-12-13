@@ -18304,7 +18304,7 @@ fn a_looked_up_time_range_reads_the_history() {
 #[cfg(feature = "async")]
 fn a_time_start_on_an_empty_track_asks_its_handler() {
 	for received in [false, true] {
-		let mut producer = track_producer("test", Info::timed());
+		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		if received {
 			producer.received();
@@ -18337,7 +18337,7 @@ fn a_live_group_places_an_empty_tracks_time_start_first() {
 	let range = || replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]);
 	let waiter = kio::Waiter::noop();
 
-	let mut producer = track_producer("test", Info::timed());
+	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
 	let mut subscriber = producer.subscribe(range());
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
@@ -18348,14 +18348,18 @@ fn a_live_group_places_an_empty_tracks_time_start_first() {
 	assert_eq!(drain_groups(&mut subscriber), [4]);
 	assert_eq!(start.wanted(), None, "the live group answered it");
 
-	let mut producer = track_producer("test", Info::timed());
+	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
 	let mut subscriber = producer.subscribe(range());
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
 	drop(dynamic);
 	write_group(&producer, 4);
 	write_group(&producer, 3);
-	assert_eq!(drain_groups(&mut subscriber), [4], "placed by the first group to arrive");
+	assert_eq!(
+		drain_groups(&mut subscriber),
+		[4],
+		"placed by the first group to arrive"
+	);
 }
 
 /// A handler that can tell which group holds a time, as from an index, answers a time

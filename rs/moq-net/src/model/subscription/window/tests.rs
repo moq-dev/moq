@@ -898,8 +898,10 @@ fn a_time_start_is_not_looked_up_without_a_history() {
 #[test]
 fn a_time_start_before_any_group_looks_up_while_it_waits() {
 	for answered in [false, true] {
-		let mut keys = Keys::default();
-		keys.looks_up = true;
+		let mut keys = Keys {
+			looks_up: true,
+			..Keys::default()
+		};
 		let mut window = Window::new(&[range(time(500), None)], None, &keys);
 		assert_eq!(window.lookups().collect::<Vec<_>>(), [(500, 0)]);
 		if !answered {
