@@ -80,4 +80,4 @@ audit). Wire: none.
 
 ## Related
 
-- [SRT rate handle](/quest/m3/srt-rate-handle.md) - the same pacing and retransmit charging on SRT
+- [SRT rate handle](/quest/0.22.x/srt-rate-handle.md) - the same pacing and retransmit charging on SRT

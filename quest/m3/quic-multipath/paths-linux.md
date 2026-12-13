@@ -21,7 +21,7 @@ Recommended:
 - One socket, with the egress interface chosen per packet through the
   interface index in `IP_PKTINFO` and `IPV6_PKTINFO`, which `kuic_sock::udp`
   already encodes as zero. It keeps
-  [one socket per relay](/quest/m3/relay-one-socket.md) and needs no
+  [one socket per relay](/quest/0.22.x/relay-one-socket.md) and needs no
   privilege, where `SO_BINDTODEVICE` needs one. Confirm the kernel honors
   it for the routing lookup before building on it.
 - Config nests under `[quic]` with typed fields (an interface and a role

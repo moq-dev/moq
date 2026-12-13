@@ -37,5 +37,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A front's ordered read never passes a lost group a copy still owes](/quest/m3/resume-owed-gap-fixes.md) - the owed-group rules in both languages
+- [A front's ordered read never passes a lost group a copy still owes](/quest/0.22.0/resume-owed-gap-fixes.md) - the owed-group rules in both languages
 - [Withhold aborted live groups in @moq/net recvGroup](/quest/0.22.0/js-withhold-aborted-live-group.md) - aborted-group delivery in JS

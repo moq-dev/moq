@@ -5,7 +5,8 @@
 All semver-breaking changes for `0.23`: breaking public API, CLI flag, config
 key, environment variable, and binding changes together with wire-changing and
 combined API+wire work (`kixel-01-wip`, `moq-lite-08-wip`, catalog or container
-format breaks, unbounded-group wire changes, and session handover).
+format breaks, unbounded-group wire changes, and in-place MPEG-TS descriptor
+updates).
 
 ## Plan
 

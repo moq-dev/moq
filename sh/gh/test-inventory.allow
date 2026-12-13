@@ -18,7 +18,7 @@ ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_minimize_or_hide_pause
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_reopens_with_cursor_on_and_off /quest/m5/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_resize_ends_for_reopen_at_the_new_size /quest/m5/video-hardware.md
 ignore rs/moq-video/src/decode/decoder.rs::mediafoundation_resized_texture_reencodes_in_place /quest/m5/video-hardware.md
-ignore rs/moq-video/src/encode/backend/vaapi.rs::vaapi_1080p_ladder_stays_on_the_gpu /quest/m3/vaapi-render-tests.md
+ignore rs/moq-video/src/encode/backend/vaapi.rs::vaapi_1080p_ladder_stays_on_the_gpu /quest/0.22.x/vaapi-render-tests.md
 ignore rs/moq-video/src/encode/encoder.rs::mediafoundation_camera_texture /quest/m5/video-hardware.md
 ignore rs/moq-video/src/encode/encoder.rs::mediafoundation_cpu_rgba /quest/m5/video-hardware.md
 ignore rs/moq-video/src/encode/encoder.rs::wgc_nv12_encodes_with_matching_color_on_gpu_and_software /quest/m5/video-hardware.md
@@ -35,8 +35,8 @@ ignore rs/moq-video/src/render/export/dx12.rs::exports_an_nv12_texture /quest/m5
 ignore rs/moq-video/src/render/export/dx12.rs::media_foundation_encodes_the_export_in_place /quest/m5/video-hardware.md
 ignore rs/moq-video/src/render/export/vulkan.rs::radv_exporter_prefers_vulkan_to_vaapi /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/render/export/vulkan.rs::vulkan_export_round_trips /quest/m3/gpu-ci.md
-ignore rs/moq-video/src/render/renderer.rs::decoded_frames_reach_the_gpu_without_a_download /quest/m3/vaapi-render-tests.md
-ignore rs/moq-video/src/render/renderer.rs::packed_dmabuf_renders_through_vulkan /quest/m3/vaapi-render-tests.md
-ignore rs/moq-video/src/render/renderer.rs::recycled_decoder_surfaces_draw_the_latest_picture /quest/m3/vaapi-render-tests.md
-ignore rs/moq-video/src/render/renderer.rs::the_i420_dmabuf_import_matches_the_cpu_path /quest/m3/vaapi-render-tests.md
-ignore rs/moq-video/src/render/renderer.rs::the_nv12_dmabuf_import_matches_the_cpu_path /quest/m3/vaapi-render-tests.md
+ignore rs/moq-video/src/render/renderer.rs::decoded_frames_reach_the_gpu_without_a_download /quest/0.22.x/vaapi-render-tests.md
+ignore rs/moq-video/src/render/renderer.rs::packed_dmabuf_renders_through_vulkan /quest/0.22.x/vaapi-render-tests.md
+ignore rs/moq-video/src/render/renderer.rs::recycled_decoder_surfaces_draw_the_latest_picture /quest/0.22.x/vaapi-render-tests.md
+ignore rs/moq-video/src/render/renderer.rs::the_i420_dmabuf_import_matches_the_cpu_path /quest/0.22.x/vaapi-render-tests.md
+ignore rs/moq-video/src/render/renderer.rs::the_nv12_dmabuf_import_matches_the_cpu_path /quest/0.22.x/vaapi-render-tests.md
