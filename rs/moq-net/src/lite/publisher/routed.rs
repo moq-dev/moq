@@ -1301,5 +1301,120 @@ impl RequestBench {
 	}
 }
 
+/// A lite-07 peer reading the root whose grant moves while it holds `claims` claims, each at a
+/// path of its own beneath `a/live`, for the `claims` bench.
+#[cfg(feature = "_fuzz")]
+pub struct GrantBench {
+	answer: Answer,
+	auth: crate::auth::Link,
+	writer: Writer,
+	peer: crate::transport::memory::Session,
+	/// What the peer reads its answers on, once the first is sent.
+	reader: Option<crate::transport::memory::RecvStream>,
+	_routes: Vec<origin::Route>,
+	_origin: origin::Producer,
+}
+
+#[cfg(feature = "_fuzz")]
+impl GrantBench {
+	/// A peer granted `a`, sent every claim.
+	pub fn new(claims: usize) -> Self {
+		let (local, peer) = crate::transport::memory::pair(Default::default());
+		let session = crate::driver::Transport::new(local);
+		let Poll::Ready(Ok(stream)) = session.poll_open_uni(
+			&mut Default::default(),
+			&kio::Waiter::noop(),
+			crate::transport::poll::SendOptions::default(),
+		) else {
+			panic!("a memory stream opens at once");
+		};
+		let (origin, driver) = crate::origin::Producer::new(crate::origin::Config::default());
+		// Never polled: the answer's work on the table is synchronous.
+		std::mem::forget(driver);
+		let routes = (0..claims)
+			.map(|n| {
+				let options = crate::origin::RouteOptions::default().with_identity(Identity::random(), 0);
+				origin
+					.route(format!("a/live/{n:x}").as_str(), options)
+					.expect("the claim is routed")
+			})
+			.collect();
+		let auth = crate::auth::Link::new(false);
+		auth.handle().authorize(&Self::grant(&["a"]));
+		let mut this = Self {
+			answer: Answer::alone_on(origin.consume(), auth.clone()),
+			auth,
+			writer: Writer::new(stream, Version::Lite07),
+			peer,
+			reader: None,
+			_routes: routes,
+			_origin: origin,
+		};
+		this.answer
+			.request(false, Vec::new(), vec![(Path::empty(), false)])
+			.expect("a valid edit");
+		this.drain();
+		assert_eq!(this.answer.live.map.len(), claims, "the peer is sent every claim");
+		this.regrant(&[]);
+		assert_eq!(this.answer.live.map.len(), 0, "the revoked claims end");
+		this.regrant(&["a/live"]);
+		assert_eq!(
+			this.answer.live.map.len(),
+			claims,
+			"the narrower grant still shows every claim"
+		);
+		this.regrant(&["a"]);
+		this
+	}
+
+	/// Revoke the grant of `a`, ending every claim, then restore it, starting each again.
+	pub fn revoke(&mut self) {
+		self.regrant(&[]);
+		self.regrant(&["a"]);
+	}
+
+	/// Narrow the grant from `a` to `a/live` and widen it back: both show every claim, so
+	/// nothing is sent, though each change re-reads them all.
+	pub fn narrow(&mut self) {
+		self.regrant(&["a/live"]);
+		self.regrant(&["a"]);
+	}
+
+	/// What the peer may subscribe to: `regions`.
+	fn grant(regions: &[&str]) -> crate::auth::Grant {
+		let mut grant = crate::auth::Grant::default();
+		grant.subscribe = (regions.iter())
+			.map(|region| crate::Prefix::try_from(*region).expect("a valid prefix"))
+			.collect();
+		grant
+	}
+
+	fn regrant(&mut self, regions: &[&str]) {
+		self.auth.handle().authorize(&Self::grant(regions));
+		self.answer
+			.poll_permit(&kio::Waiter::noop())
+			.expect("the grant changes");
+		self.drain();
+	}
+
+	/// Send everything queued, and read it as the peer.
+	fn drain(&mut self) {
+		use crate::transport::poll::{RecvStream as _, Session as _};
+		self.answer.drain(&mut self.writer).expect("the answer sends");
+		let waiter = kio::Waiter::noop();
+		assert!(self.writer.poll_flush(&waiter).is_ready(), "the peer reads everything");
+		let reader = match &mut self.reader {
+			Some(reader) => reader,
+			None => {
+				let Poll::Ready(Ok(reader)) = self.peer.poll_accept_uni(&waiter) else {
+					panic!("the answer's stream arrives at once");
+				};
+				self.reader.insert(reader)
+			}
+		};
+		while let Poll::Ready(Ok(Some(_))) = reader.poll_read_chunk(&waiter, usize::MAX) {}
+	}
+}
+
 #[cfg(test)]
 mod tests;

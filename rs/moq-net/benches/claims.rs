@@ -19,6 +19,12 @@
 //! grant region beside the one holding every interest, each asked of the peer. Both pairs start
 //! with the computed permit, after the session combines tokens.
 //!
+//! `revoke` revokes and restores the grant of a region holding claims, as the publisher answers a
+//! peer reading the root: each claim ends and starts once per change, so the cost should grow with
+//! them. `narrow` moves the grant from that region to the one beneath it holding every claim, and
+//! back: the peer is sent nothing, but the publisher re-reads every claim through the narrowed read,
+//! so the cost still grows with them until the grant carries its delta.
+//!
 //! `token` re-grants one of the session's tokens, each granted its own region, with a region
 //! another token already covers added or dropped, so the union stays put; `token_moving` adds
 //! and drops one no token covers, so the union moves each time.
@@ -27,7 +33,7 @@
 
 use std::fmt;
 
-use moq_net::fuzz::{ClaimBench, ClaimShape, RequestBench, TokenBench};
+use moq_net::fuzz::{ClaimBench, ClaimShape, GrantBench, RequestBench, TokenBench};
 use swole::bench;
 
 /// Claims the session holds.
@@ -146,6 +152,17 @@ fn token(bench: &mut TokenBench) {
 #[bench(args = TOKENS, setup = TokenBench::moving)]
 fn token_moving(bench: &mut TokenBench) {
 	bench.regrant();
+}
+
+/// One revocation and one restoration, each ending or starting every claim.
+#[bench(args = CLAIMS, setup = GrantBench::new, items = |claims: usize| 2 * claims)]
+fn revoke(bench: &mut GrantBench) {
+	bench.revoke();
+}
+
+#[bench(args = CLAIMS, setup = GrantBench::new, items = |_: usize| 2)]
+fn narrow(bench: &mut GrantBench) {
+	bench.narrow();
 }
 
 fn main() {
