@@ -70,10 +70,12 @@ mod tests {
 
 	#[tokio::test]
 	async fn http_error_redacts_url() {
-		// A freed port refuses the connection, so reqwest fails with the dialed URL attached.
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-		let address = listener.local_addr().expect("local address");
-		drop(listener);
+		kio::clock::host_time(); // real sockets
+		// A bound, unlistening socket keeps the port reserved while refusing dials with ECONNREFUSED,
+		// so reqwest fails with the dialed URL attached without racing parallel tests.
+		let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+		socket.bind("127.0.0.1:0".parse().expect("address")).expect("bind");
+		let address = socket.local_addr().expect("local address");
 
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
@@ -85,6 +87,7 @@ mod tests {
 			.pull(url, &broadcast, &catalog)
 			.await
 			.expect_err("dial a closed port");
+		drop(socket);
 
 		assert!(matches!(err, crate::Error::Http(_)), "unexpected error: {err}");
 		let printed = format!("{err} {err:?}");

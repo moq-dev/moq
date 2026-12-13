@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 /// Dynamic peer-list source, independent from mesh TLS trust.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(usage_rs::Args, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
@@ -37,4 +37,20 @@ pub struct Config {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for Config {
+	/// Redact the URL: `Config::load` traces the whole resolved config, and an
+	/// endpoint may carry userinfo or a `?jwt=` token. A local path or unparseable
+	/// value prints as `...`, since it could be a mangled URL with the same secrets.
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let url = self.url.as_deref().map(|url| match url::Url::parse(url) {
+			Ok(url) => moq_tokio::RedactedUrl::new(&url).to_string(),
+			Err(_) => "...".to_string(),
+		});
+		f.debug_struct("Config")
+			.field("url", &url)
+			.field("root", &self.root)
+			.finish()
+	}
 }

@@ -22,5 +22,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Start @moq/watch playback as soon as the preferred rendition passes its codec probe](/quest/m3/watch-preferred-probe-start.md) - cuts local codec-probe delay before first frame
-- [Audio continuity, video freeze budgets, and ABR adaptation under bufferbloat](/quest/0.22.x/audio-bufferbloat-av.md) - end-to-end A/V playback verification
+- [Start @moq/watch playback as soon as the preferred rendition passes its codec probe](/quest/0.22.0/watch-preferred-probe-start.md) - cuts local codec-probe delay before first frame
+- [Audio continuity, video freeze budgets, and ABR adaptation under bufferbloat](/quest/0.22.0/audio-bufferbloat-av.md) - end-to-end A/V playback verification

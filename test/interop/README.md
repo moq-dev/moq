@@ -367,7 +367,12 @@ token and assert its normalized root and permission scope. Current and released
 headers, checking the exact timestamp and payload. These are format checks,
 independent of a media decoder.
 
-The session lanes take the moq-lite drafts from each CLI's `--connect-version`
+The [drain harness](../drain/README.md) runs twice, from released to current
+and back. A current JS viewer keeps one moq-lite-07 subscription across each
+GOAWAY and checks for missing, repeated, or corrupt groups. The report names
+the direction, candidate commit, and released relay version.
+
+The media session lanes take the moq-lite drafts from each CLI's `--connect-version`
 choices. IETF drafts are left out on purpose: our clients and relays always
 prefer moq-lite with each other. `just test interop --versions ietf` covers
 moq-transport within this checkout (see [moq-transport](#moq-transport)). The relay

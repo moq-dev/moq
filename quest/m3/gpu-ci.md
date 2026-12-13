@@ -59,7 +59,7 @@ skipping inside the Nix shell.
   the NVIDIA device nodes and the host driver's libraries bound in, as
   [GPU runners](/quest/m3/video-quality/gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
-  conflicts with the [CI epic](/quest/m3/ci/README.md)'s choice of kernel
+  conflicts with the [CI epic](/quest/0.22.0/ci/README.md)'s choice of kernel
   sandboxing over a VM). The container-over-VM choice still holds; the
   2026-12-06 entry replaces only which runner it is.
 - Decided 2026-11-30 (maintainer, /quest-run,
@@ -125,5 +125,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
+- [Video hardware validation](/quest/parked/video-hardware.md) - hardware paths nothing runs yet
 - [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; its `nixos` row runs on `public-nvidia` once [GPU runners](/quest/m3/video-quality/gpu-runners.md) allowlists the video-quality workflow

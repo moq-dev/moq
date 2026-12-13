@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use axum::http::Method;
 use futures::FutureExt;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
@@ -272,8 +273,14 @@ fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
 
 /// Serve HLS and DASH over HTTP for the single broadcast `name` (reached at
 /// `/<name>/master.m3u8` and `/<name>/manifest.mpd`); other broadcasts in the
-/// Origin are not served.
-pub async fn export(origin: moq_net::origin::Consumer, args: ExportArgs, name: String) -> anyhow::Result<()> {
+/// Origin are not served. A recording waits for the broadcast to be served, unless `stop` is
+/// cancelled first.
+pub async fn export(
+	origin: moq_net::origin::Consumer,
+	args: ExportArgs,
+	name: String,
+	stop: CancellationToken,
+) -> anyhow::Result<()> {
 	let scope = moq_net::Prefixes::from(
 		moq_net::Prefix::try_from(name.as_str()).with_context(|| format!("invalid broadcast name `{name}`"))?,
 	);
@@ -316,11 +323,14 @@ pub async fn export(origin: moq_net::origin::Consumer, args: ExportArgs, name: S
 		};
 		// Wait for a covering route rather than asking on the spot: a recording started beside
 		// its publisher, or over a session that discovers only watched paths, sees no route yet.
-		scoped
-			.follow(name.as_str(), None)?
-			.available()
-			.await
-			.with_context(|| format!("failed to resolve broadcast `{name}`"))?;
+		let path = moq_net::Path::new(&name)?;
+		let format = moq_mux::catalog::CatalogFormat::Hang;
+		if crate::follow::serving(&scoped, path, format, stop.cancelled_owned())
+			.await?
+			.is_none()
+		{
+			return Ok(());
+		}
 		let broadcaster = server
 			.broadcaster(&name)
 			.await
@@ -429,7 +439,7 @@ mod test {
 	/// A finite playlist can publish its catalog and end in one poll, which the race between
 	/// the run and the catalog sees either way round; both must announce. `select!` picks its
 	/// first branch at random, so this repeats.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_ended_playlist_announces_its_catalog() {
 		for _ in 0..32 {
 			let (_dir, mut importer, mut listed, producer) = joined_then_ended(1).await.unwrap();
@@ -440,7 +450,7 @@ mod test {
 
 	/// What `run_announced` relies on when the run wins: a run that ended has already published
 	/// the catalog it declared, so the listing is ready without waiting.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_finished_run_has_published_its_catalog() {
 		let (_dir, mut importer, mut listed, _producer) = joined_then_ended(1).await.unwrap();
 		importer.run().await.unwrap();
@@ -449,7 +459,7 @@ mod test {
 	}
 
 	/// A playlist that ends having declared nothing still fails, and announces nothing.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_empty_playlist_fails_unannounced() {
 		let (_dir, mut importer, mut listed, producer) = joined_then_ended(0).await.unwrap();
 		let result = run_announced(&mut importer, &mut listed, &producer).await;
@@ -471,7 +481,7 @@ mod test {
 			cors: Default::default(),
 		};
 		let origin = moq_tokio::origin::spawn();
-		let exporting = export(origin.consume(), args, "live".to_string());
+		let exporting = export(origin.consume(), args, "live".to_string(), CancellationToken::new());
 		let result = kio::clock::timeout(std::time::Duration::from_secs(1), exporting).await;
 		assert!(result.is_err(), "the recording gave up: {result:?}");
 	}

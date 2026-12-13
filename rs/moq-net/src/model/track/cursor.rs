@@ -2662,9 +2662,9 @@ impl Cursor {
 		match logical {
 			Some((logical_delivered, logical_terms)) => {
 				logical_delivered.insert(key);
-				self.forget_past_budget_pair(&mut delivered, terms, logical_delivered, logical_terms);
+				self.forget_past_budget([(&mut delivered, terms), (logical_delivered, logical_terms)], None);
 			}
-			None => self.forget_past_budget(&mut delivered, terms, None),
+			None => self.forget_past_budget([(&mut delivered, terms)], None),
 		}
 		self.record.delivered = delivered;
 		self.retire_written_off();
@@ -2738,80 +2738,32 @@ impl Cursor {
 	/// [`Delivered::fold_below`]).
 	///
 	/// One edge for every group judged, so forgetting N gaps never resolves it N times.
-	pub(super) fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms<'_>, keep: Option<u64>) {
-		if delivered.above_gap().is_none() {
-			return;
-		}
-		let owed = self.filter.owed.first().map(|run| *run.start());
-		let state = self.state.read();
-		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).chain(keep).min();
-		let budgets = terms.budget.clamped(state.max_age_bound());
-		if matches!(budgets, Budget::Uniform(Duration::MAX)) {
-			return;
-		}
-		let edge = state.drift_edge(&self.servable);
-		let now = state.cache.pool().now_wall();
-		Self::forget_past_budget_locked(&state, &edge, now, &budgets, kept, delivered, terms.ranges, None);
-	}
-
-	fn forget_past_budget_pair(
+	pub(super) fn forget_past_budget<const N: usize>(
 		&self,
-		copy_delivered: &mut Delivered,
-		copy_terms: FoldTerms<'_>,
-		logical_delivered: &mut Delivered,
-		logical_terms: FoldTerms<'_>,
+		histories: [(&mut Delivered, FoldTerms<'_>); N],
+		keep: Option<u64>,
 	) {
-		if copy_delivered.above_gap().is_none() && logical_delivered.above_gap().is_none() {
+		if histories.iter().all(|(delivered, _)| delivered.above_gap().is_none()) {
 			return;
 		}
 		let owed = self.filter.owed.first().map(|run| *run.start());
+		let kept = self.record.skipped.lowest().into_iter().chain(owed).chain(keep).min();
 		let state = self.state.read();
-		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).min();
-		let copy_budgets = copy_terms.budget.clamped(state.max_age_bound());
-		let logical_budgets = logical_terms.budget.clamped(state.max_age_bound());
-		if matches!(copy_budgets, Budget::Uniform(Duration::MAX))
-			&& matches!(logical_budgets, Budget::Uniform(Duration::MAX))
-		{
-			return;
-		}
-		let edge = state.drift_edge(&self.servable);
-		let now = state.cache.pool().now_wall();
-		// Equal budgets let the logical set share the copy's gap judgments when it holds the same runs.
-		let mut mirrored = false;
-		if copy_delivered.above_gap().is_some() && !matches!(copy_budgets, Budget::Uniform(Duration::MAX)) {
-			let mirror = (copy_budgets == logical_budgets).then_some((&mut *logical_delivered, logical_terms.ranges));
-			mirrored = Self::forget_past_budget_locked(
-				&state,
-				&edge,
-				now,
-				&copy_budgets,
-				kept,
-				copy_delivered,
-				copy_terms.ranges,
-				mirror,
-			);
-		}
-		if !mirrored
-			&& logical_delivered.above_gap().is_some()
-			&& !matches!(logical_budgets, Budget::Uniform(Duration::MAX))
-		{
-			Self::forget_past_budget_locked(
-				&state,
-				&edge,
-				now,
-				&logical_budgets,
-				kept,
-				logical_delivered,
-				logical_terms.ranges,
-				None,
-			);
+		let bound = state.max_age_bound();
+		// Share the edge and clock across the copy and logical reader. Judge each one's oldest
+		// gaps independently: comparing their entire histories would walk every fresh gap too.
+		let mut snapshot = None;
+		for (delivered, terms) in histories {
+			let budgets = terms.budget.clamped(bound);
+			if matches!(budgets, Budget::Uniform(Duration::MAX)) {
+				continue;
+			}
+			let (edge, now) =
+				snapshot.get_or_insert_with(|| (state.drift_edge(&self.servable), state.cache.pool().now_wall()));
+			Self::forget_past_budget_locked(&state, edge, *now, &budgets, kept, delivered, terms.ranges);
 		}
 	}
 
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "carries the locked state, pre-resolved edge, and optional mirrored logical delivered set"
-	)]
 	fn forget_past_budget_locked(
 		state: &TrackState,
 		edge: &Edge,
@@ -2820,10 +2772,7 @@ impl Cursor {
 		kept: Option<u64>,
 		delivered: &mut Delivered,
 		judged: Option<&Cover>,
-		mut mirror: Option<(&mut Delivered, Option<&Cover>)>,
-	) -> bool {
-		// Whether `mirror` took every fold `delivered` did, and at least one.
-		let mut mirrored = false;
+	) {
 		while let Some(oldest) = delivered.above_gap() {
 			// The gap below takes this verdict only judged under a budget at least as wide as its own.
 			let budget = budgets.max_in(delivered.floor()..oldest + 1);
@@ -2863,20 +2812,11 @@ impl Cursor {
 			if !state.drifted_through(delivered.floor()..until, delivered, edge, budget) {
 				break;
 			}
-			// Compared only once there is a fold to share, so a handout doing no work scans no runs.
-			if !mirrored && mirror.as_ref().is_some_and(|(other, _)| !delivered.runs_eq(other)) {
-				mirror = None;
-			}
 			delivered.fold_below(until, judged);
-			if let Some((other, other_judged)) = &mut mirror {
-				other.fold_below(until, *other_judged);
-				mirrored = true;
-			}
 			if until < last {
 				break;
 			}
 		}
-		mirrored
 	}
 
 	/// Hand `group` out whole from its first frame, expiring against its budget.
@@ -3152,15 +3092,17 @@ impl Cursor {
 	}
 
 	/// The next group a fill answered for this cursor in `order`, cached and not handed out
-	/// yet, asking again for any evicted before it got to them.
+	/// yet. One evicted before it got to it lapses, asked again once it is the front.
 	pub(super) fn next_filled(&mut self, order: Order) -> Option<group::Handle> {
 		let misses = self.misses.as_mut().filter(|misses| misses.has_filled())?;
-		let (mut lost, mut given_up) = (RangeSet::new(), Vec::new());
-		let group = misses.next_filled(&self.state.read(), order, &mut lost, &mut given_up);
-		if !lost.is_empty() {
+		let mut given_up = Vec::new();
+		let group = misses.next_filled(&self.state.read(), order, &mut given_up);
+		// Asked with the subscription's order now, which picks the front.
+		let asking = asking(&self.subscription, self.key_order);
+		misses.update(&asking);
+		if misses.can_promote() {
 			let fills = self.state.read().cache_state().fills.clone();
-			let asking = asking(&self.subscription, self.key_order);
-			misses.ask(&self.state, &fills, &lost, &asking, &mut given_up);
+			misses.ask(&self.state, &fills, &RangeSet::new(), &asking, &mut given_up);
 		}
 		if self.drops.is_some() {
 			for (run, hole) in given_up {
@@ -3295,9 +3237,25 @@ impl Cursor {
 					let index = Cell::new(self.index);
 					let floor = self.floor();
 					let arrived = std::cell::RefCell::new(std::mem::take(&mut self.filter.arrived));
+					// A feed that ended while a fill still owes a group parks on the track under the
+					// same lock that found it ended: its fill's answer wakes the read, as does a
+					// group landing first, which a publisher's writer may still create below the
+					// end without answering any fill.
+					let awaits_fill = self.awaits_fill();
+					let parked = Cell::new(false);
 					let polled = self.poll(waiter, |state| {
-						state.poll_arrivals(&index, floor, &self.filter.window, &mut arrived.borrow_mut())
+						match state.poll_arrivals(&index, floor, &self.filter.window, &mut arrived.borrow_mut()) {
+							Poll::Ready(Ok(false)) if awaits_fill => {
+								parked.set(true);
+								Poll::Pending
+							}
+							res => res,
+						}
 					});
+					let polled = match parked.get() {
+						true => Poll::Ready(Ok(false)),
+						false => polled,
+					};
 					self.filter.arrived = arrived.into_inner();
 					self.index = index.get();
 					// A moved window moved the servable edge `drift` was judged against. A feed found
@@ -3316,8 +3274,8 @@ impl Cursor {
 						continue;
 					}
 					if !ready!(polled)? {
-						// The feed ended, but a fill still owes a group. Its answer wakes us.
-						if self.awaits_fill() {
+						// The feed ended, but a fill still owes a group; parked above.
+						if awaits_fill {
 							return Poll::Pending;
 						}
 						// Nothing reads the kept-out keys now: a read polled again asks anew.
@@ -3789,6 +3747,15 @@ impl Cursor {
 				// group's latest observed content.
 				self.seek_pending
 					.insert(group.start, (group.content(), drift.named_for(group.start, stale)));
+				// Stepped over, a fill's answer is no longer the front: a group lapsed past it
+				// is asked again. A wider budget finds it in the cache, or misses it afresh.
+				if let Some(misses) = &mut self.misses {
+					misses.take_filled(group.start);
+					// Probe again before parking: nothing can wake us for an unasked refill.
+					if misses.can_promote() {
+						return Poll::Ready(Ok(Walked::Again));
+					}
+				}
 				floor = group.start.saturating_add(1);
 				continue;
 			}

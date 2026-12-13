@@ -414,13 +414,18 @@ impl Pool {
 		let Some(budget) = self.inner.pin_budget else {
 			return true;
 		};
-		self.inner
-			.pins
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pins| {
-				let fits = pins.max(0).unsigned_abs().saturating_add(size) <= budget;
-				fits.then(|| pins.saturating_add(size.min(i64::MAX.unsigned_abs()).cast_signed()))
-			})
-			.is_ok()
+		let pins = &self.inner.pins;
+		let mut held = pins.load(Ordering::Relaxed);
+		loop {
+			if held.max(0).unsigned_abs().saturating_add(size) > budget {
+				return false;
+			}
+			let next = held.saturating_add(size.min(i64::MAX.unsigned_abs()).cast_signed());
+			match pins.compare_exchange_weak(held, next, Ordering::Relaxed, Ordering::Relaxed) {
+				Ok(_) => return true,
+				Err(actual) => held = actual,
+			}
+		}
 	}
 
 	/// Release a reservation [`Self::reserve_pins`] made.
@@ -1134,7 +1139,7 @@ impl Edges {
 	}
 
 	/// Bytes the session's live edges bill now.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(super) fn used(&self) -> u64 {
 		self.budget
 			.as_ref()
@@ -1943,15 +1948,26 @@ impl Track {
 	/// records and tails bill beyond what they already owe.
 	pub(super) fn owe_readers(&self, debt: &mut u64) {
 		let readers = &self.readers;
-		let mut shifted = 0;
 		let over = self.pool.records_over();
-		let _ = readers.debt.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owed| {
+		let mut owed = readers.debt.load(Ordering::Relaxed);
+		loop {
 			let billed = readers.bytes.load(Ordering::Relaxed);
 			let room = billed.min(over).saturating_sub(owed);
-			shifted = room.min(*debt);
-			(shifted > 0).then_some(owed + shifted)
-		});
-		*debt -= shifted;
+			let shifted = room.min(*debt);
+			if shifted == 0 {
+				break;
+			}
+			match readers
+				.debt
+				.compare_exchange_weak(owed, owed + shifted, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				Ok(_) => {
+					*debt -= shifted;
+					break;
+				}
+				Err(actual) => owed = actual,
+			}
+		}
 	}
 
 	/// Bill `bytes` of a failed group's head while a hand-off holds it for a successor route.
@@ -2426,14 +2442,14 @@ impl Footprint {
 
 	/// Take up to `n` from `count`, returning its prior value and what it took.
 	fn take(count: &AtomicU64, n: u64) -> (u64, u64) {
-		let mut taken = 0;
-		let prior = count
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
-				taken = n.min(prior & BYTES);
-				Some(prior - taken)
-			})
-			.expect("always updates");
-		(prior, taken)
+		let mut prior = count.load(Ordering::Relaxed);
+		loop {
+			let taken = n.min(prior & BYTES);
+			match count.compare_exchange_weak(prior, prior - taken, Ordering::Relaxed, Ordering::Relaxed) {
+				Ok(_) => return (prior, taken),
+				Err(actual) => prior = actual,
+			}
+		}
 	}
 }
 
@@ -2906,9 +2922,18 @@ impl Reader {
 			// Whatever a record frees pays toward its readers' debt, however it shrank.
 			let shrunk = self.bytes - bytes;
 			billed.fetch_sub(shrunk, Ordering::Relaxed);
-			let _ = readers.debt.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
-				(debt > 0).then(|| debt.saturating_sub(shrunk))
-			});
+			let mut debt = readers.debt.load(Ordering::Relaxed);
+			while debt > 0 {
+				match readers.debt.compare_exchange_weak(
+					debt,
+					debt.saturating_sub(shrunk),
+					Ordering::Relaxed,
+					Ordering::Relaxed,
+				) {
+					Ok(_) => break,
+					Err(actual) => debt = actual,
+				}
+			}
 			self.track.pool.inner.recorded.fetch_sub(shrunk, Ordering::Relaxed);
 			self.track.pool.sub(shrunk);
 			self.bytes = bytes;
@@ -3035,12 +3060,13 @@ impl Extra {
 	/// Release `n` billed bytes of codec state.
 	pub(super) fn sub_state(&self, n: u64) {
 		if let Some(track) = &self.track {
-			let prior = self
-				.state
-				.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-					Some(state.saturating_sub(n))
-				})
-				.expect("always updates");
+			let mut prior = self.state.load(Ordering::Relaxed);
+			while let Err(actual) =
+				self.state
+					.compare_exchange_weak(prior, prior.saturating_sub(n), Ordering::Relaxed, Ordering::Relaxed)
+			{
+				prior = actual;
+			}
 			self.bytes.fetch_sub(prior.min(n), Ordering::Relaxed);
 			track.pool.sub(prior.min(n));
 			self.footprint_fixed(track, prior.min(n), false);
@@ -3082,12 +3108,13 @@ impl Extra {
 	/// Release `n` billed bytes.
 	pub(super) fn sub(&self, n: u64) {
 		if let Some(track) = &self.track {
-			let prior = self
-				.bytes
-				.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
-					Some(bytes.saturating_sub(n))
-				})
-				.expect("always updates");
+			let mut prior = self.bytes.load(Ordering::Relaxed);
+			while let Err(actual) =
+				self.bytes
+					.compare_exchange_weak(prior, prior.saturating_sub(n), Ordering::Relaxed, Ordering::Relaxed)
+			{
+				prior = actual;
+			}
 			track.pool.sub(prior.min(n));
 			self.footprint(track, prior.min(n), false);
 		}

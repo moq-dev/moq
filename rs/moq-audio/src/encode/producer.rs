@@ -1245,7 +1245,7 @@ mod tests {
 
 	/// A track asked for again after its producer dropped while read is served by a producer on
 	/// the request, published with the same options, and its reader reads on.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_requested_producer_serves_a_renewal() {
 		let input = Input::default();
 		let options = Options {
@@ -1324,7 +1324,7 @@ mod tests {
 
 	/// A packet that fails to publish drops the track and releases its catalog rendition while the
 	/// producer is still held, and every later call reports the same cause.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_failed_publish_releases_the_rendition() {
 		let input = Input::default();
 		let options = Options {
@@ -1349,7 +1349,7 @@ mod tests {
 
 	/// A renewal served with options that change its track info ends the track with
 	/// `MalformedTrack`, so the producer fails rather than advertise a rendition nothing will carry.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_requested_producer_refuses_a_renewal_it_would_change() {
 		let input = Input::default();
 		let options = Options {
@@ -1377,7 +1377,7 @@ mod tests {
 
 	/// A name the catalog already gives another producer is refused before the request is
 	/// accepted, rejecting it with `NotFound` rather than a drop its reader would ask again for.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_requested_producer_rejects_a_name_the_catalog_refuses() {
 		let input = Input::default();
 		let options = Options {
@@ -1406,7 +1406,7 @@ mod tests {
 
 	/// A request names its track, so a requested producer given a name of its own fails and
 	/// rejects the request, ending the subscriber waiting on it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_requested_producer_refuses_another_name() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
@@ -1444,7 +1444,7 @@ mod tests {
 	}
 
 	/// The catalog's stats follow the encoder's target from the first rendition on.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn stats_follow_the_target_bitrate() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -1927,6 +1927,8 @@ mod tests {
 
 	#[test]
 	fn raw_history_expires_without_more_capture() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let mut producer = Producer::new(&broadcast, catalog, Input::default(), &Options::default()).unwrap();
@@ -1945,6 +1947,8 @@ mod tests {
 	/// its input was captured on time, so retention ages from the capture clock.
 	#[test]
 	fn retention_ignores_the_priming_room() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let input = Input::new(48_000, Layout::Mono);
@@ -2017,7 +2021,7 @@ mod tests {
 		let _finished = producer.finish().unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn demand_follows_subscribers_and_closes_with_the_producer() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
@@ -2107,6 +2111,79 @@ mod tests {
 		}
 		assert_eq!(backend.resources(), 0);
 		assert_eq!(retired.len(), 16);
+	}
+
+	/// Each utterance shorter than an Opus packet goes out as a group its end opens, so the second
+	/// one's end arrives behind the first's: the decoder still treats it as a fresh encoder,
+	/// trimming its pre-skip so its audio lands at its own stamp.
+	#[kio::test]
+	async fn consecutive_sub_frame_utterances_each_trim_the_pre_skip() {
+		const FRAMES: usize = 860;
+		const IMPULSE: usize = 700;
+		let input = Input {
+			format: Format::F32,
+			sample_rate: 48_000,
+			layout: Layout::Mono,
+		};
+		let options = Options {
+			track: Some("audio".to_string()),
+			config: Config {
+				layout: Layout::Mono,
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(128_000)),
+				..Config::default()
+			},
+			..Options::default()
+		};
+		let mut decoder_config = Encoder::new(&options.config).unwrap().catalog();
+		decoder_config.warmup = None;
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let consumer = broadcast.consume();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		let mut audio = AudioConsumer::new(
+			&consumer,
+			&decoder_config,
+			"audio",
+			DecodeOptions {
+				delay: crate::decode::Delay {
+					max: Some(Duration::from_secs(10)),
+					..Default::default()
+				},
+				..DecodeOptions::new()
+			},
+		)
+		.await
+		.unwrap();
+
+		let mut pcm = vec![0.0f32; FRAMES];
+		pcm[IMPULSE] = 1.0;
+		producer.write(&pcm_frame(&pcm, 0)).unwrap();
+		producer.discontinuity().unwrap();
+		producer.write(&pcm_frame(&pcm, 1_000_000)).unwrap();
+		let _finished = producer.finish().unwrap();
+
+		// Each utterance's samples, by where they land relative to its start.
+		let mut utterances = [Vec::new(), Vec::new()];
+		while let Some(frame) = decoded_frame(&mut audio).await.unwrap() {
+			let micros = frame.timestamp.as_micros().unwrap();
+			let (utterance, start) = if micros < 1_000_000 { (0, 0) } else { (1, 1_000_000) };
+			let offset = usize::try_from((micros - start) * 48_000 / 1_000_000).unwrap();
+			let samples = &mut utterances[utterance];
+			let pcm = Format::F32.as_interleaved_f32(&frame.data, 1).unwrap();
+			samples.resize(offset, 0.0);
+			samples.extend_from_slice(&pcm);
+		}
+		for (utterance, samples) in utterances.iter().enumerate() {
+			assert_eq!(samples.len(), FRAMES, "utterance {utterance} length");
+			let peak = (0..samples.len())
+				.max_by(|&a, &b| samples[a].abs().total_cmp(&samples[b].abs()))
+				.unwrap();
+			assert!(
+				peak.abs_diff(IMPULSE) <= 4,
+				"utterance {utterance} impulse landed at {peak}, not {IMPULSE}"
+			);
+		}
 	}
 
 	/// Terminal Opus lookahead samples survive both exact-frame and partial-frame input.
@@ -2608,7 +2685,7 @@ mod tests {
 	/// A voice encode publishes push-to-talk's wire shape: libopus's hangover, an end where its
 	/// discontinuous transmission starts, nothing for the rest of the silence, and resumed speech
 	/// in a new group on the same timeline. Every join bounds the group speech ended in.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn voice_sends_nothing_while_its_talker_is_silent() {
 		use moq_mux::container::Read;
 
@@ -2676,7 +2753,7 @@ mod tests {
 	}
 
 	/// Only voice suppresses silence: music, and audio of no known kind, publish every frame.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn other_kinds_send_their_silence() {
 		let frames = talk();
 		for kind in [None, Some(super::super::Kind::Music)] {
@@ -2840,7 +2917,7 @@ mod tests {
 
 	/// A join of zero would open a group per packet, so the producer refuses it
 	/// before advertising a track that would never carry the requested layout.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_zero_join_is_refused() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -3146,7 +3223,7 @@ mod tests {
 	/// Priming starting where the packets before a reanchor end lands on the break's marker, so the
 	/// muxer writes its first packet a unit later. Stopping with only priming in the open group
 	/// still cuts it at or past its packets, keeping the track.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn stopping_after_priming_on_a_marker_keeps_the_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -3366,7 +3443,7 @@ mod tests {
 	/// `Options::track = None` derives a codec-suffixed name rather than making
 	/// the caller invent one, mirroring the video side. Pins the exact name the
 	/// docs promise, and that a second producer doesn't collide with the first.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn default_options_derive_the_track_name() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -3405,7 +3482,7 @@ mod tests {
 	}
 
 	/// The rendition a producer publishes is the encoder's own catalog, so neither can drift.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn publishes_the_encoder_catalog() {
 		for codec in [crate::encode::Codec::Opus, crate::encode::Codec::Pcm] {
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3426,7 +3503,7 @@ mod tests {
 
 	/// A resampler holds input past the frame it completes, so a resampled rendition leaves its
 	/// delay to measurement instead of stating the encoder's zero.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_resampled_rendition_measures_its_delay() {
 		for (rate, delay) in [(48_000, Some(Duration::ZERO)), (44_100, None)] {
 			let mut broadcast = moq_net::broadcast::Info::new().produce();

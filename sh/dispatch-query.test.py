@@ -153,7 +153,7 @@ class QueryTests(unittest.TestCase):
 
     def test_quest_only_has_no_tests_but_keeps_repository_lints(self):
         self.change("quest/m1/example.md")
-        self.expect(True, rust=False)
+        self.expect(True, rust=True)
 
     def test_quest_check_uses_the_checkout_pin(self):
         self.change("quest/m1/example.md")
@@ -189,6 +189,9 @@ class QueryTests(unittest.TestCase):
         self.assertIn("go check", calls)
 
     def test_rust_cache_follows_modules_that_compile_rust(self):
+        # The always-on gh check runs xtask. Exclude it and tooling to exercise
+        # whether the selected language itself needs the Rust cache.
+        self.env["CHECK_MODULES"] = "-gh -tooling"
         for path, rust in (
             ("rs/moq-net/src/lib.rs", True),
             ("py/moq-rs/example.py", True),
@@ -248,7 +251,7 @@ class QueryTests(unittest.TestCase):
 
     def test_release_pr_base_and_merge_group_base(self):
         self.env["GITHUB_BASE_REF"] = "release"
-        self.expect(True, base="", rust=False)
+        self.expect(True, base="", rust=True)
         # The entry queued ahead changes Rust and has not merged; this one changes a quest.
         self.change("rs/moq-net/src/lib.rs")
         self.git("add", ".")
@@ -373,6 +376,7 @@ class QueryTests(unittest.TestCase):
     def test_carla_bridge_follows_the_rs_crates_it_builds(self):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
+            ("demo/justfile", True),
             ("rs/deep/src/lib.rs", True),
             ("rs/dev/src/lib.rs", False),
             ("clippy.toml", True),
@@ -387,6 +391,7 @@ class QueryTests(unittest.TestCase):
     def test_relay_free_checks_follow_producer_and_viewer_changes(self):
         for path, rust, smoke in (
             ("demo/relay-free/src/main.rs", True, True),
+            ("demo/justfile", True, True),
             ("rs/deep/src/lib.rs", True, True),
             ("rs/other/src/lib.rs", False, False),
             ("js/watch/src/video/decoder.ts", False, True),

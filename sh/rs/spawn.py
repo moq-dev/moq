@@ -2,7 +2,7 @@
 """Hold the raw tokio spawns in library code to the reviewed list in sh/rs/spawn.allow.
 
 Libraries run their work as `kio::Tasks` children that an owner polls; only binaries and the
-bindings' runtime spawn root tasks (quest/m3/spawn-audit.md). A detached `tokio::spawn`,
+bindings' runtime spawn root tasks (quest/0.22.x/spawn-audit.md). A detached `tokio::spawn`,
 `spawn_local`, or `spawn_blocking` in a library outlives whatever started it, so each one left
 is listed with its count per file. A file spawning more than its count fails, and so does one
 spawning fewer, so the list shrinks as the spawn audit converts them.
@@ -120,7 +120,7 @@ def read_allow(path: Path) -> dict[str, int]:
 
 HEADER = """\
 # Raw tokio spawns left in library code, per file, which sh/rs/spawn.py holds to these counts.
-# Convert one to a `kio::Tasks` child its owner polls and lower its count (quest/m3/spawn-audit.md);
+# Convert one to a `kio::Tasks` child its owner polls and lower its count (quest/0.22.x/spawn-audit.md);
 # a new one needs a reason the reviewer accepts. `python3 sh/rs/spawn.py --write` rewrites this.
 """
 

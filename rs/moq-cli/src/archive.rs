@@ -9,6 +9,7 @@ use anyhow::Context;
 use moq_tokio::RedactedUrl;
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectStore, ObjectStoreScheme};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::moq::notify_ready;
@@ -54,11 +55,17 @@ type Identity = (moq_net::Path, moq_net::Identity);
 ///
 /// A broadcast that fails to record, or whose path cannot be followed, is logged and dropped:
 /// every other broadcast keeps recording, whatever one publisher does. Only the origin
-/// failing, or a task panicking, ends the export.
+/// failing, or a task panicking, ends the export. A path not served yet is waited for until
+/// `stop` is cancelled.
 ///
 /// A wire that carries no identity has its relay mint one per announcement, so each one records
 /// under a key of its own: a restarted export never stitches two streams together.
-pub async fn export(origin: moq_net::origin::Consumer, prefix: String, args: ExportArgs) -> anyhow::Result<()> {
+pub async fn export(
+	origin: moq_net::origin::Consumer,
+	prefix: String,
+	args: ExportArgs,
+	stop: CancellationToken,
+) -> anyhow::Result<()> {
 	let dvr = match (args.retention, args.retention_grace) {
 		(Some(window), grace) => Some(moq_archive::producer::Dvr::new(
 			window.into(),
@@ -91,7 +98,7 @@ pub async fn export(origin: moq_net::origin::Consumer, prefix: String, args: Exp
 				match event.context("announcements ended")? {
 					moq_net::announce::Event::Present(announce) if announce.prefix.has_prefix(&prefix) => {
 						let path = announce.prefix;
-						let follower = following.spawn(follow(origin.clone(), path.clone(), served.clone()));
+						let follower = following.spawn(follow(origin.clone(), path.clone(), served.clone(), stop.clone()));
 						if let Some(old) = followers.insert(path, follower) {
 							old.abort();
 						}
@@ -143,32 +150,29 @@ pub async fn export(origin: moq_net::origin::Consumer, prefix: String, args: Exp
 	}
 }
 
-/// Report each identity serving `path` as it comes online or takes over. An identity comes
-/// again after the path went offline, since a return is announced anew.
+/// Report each identity serving `path` as it comes online or takes over, until `stop` is
+/// cancelled. An identity comes again after the path went offline, since a return is announced
+/// anew, and a handler refusing the path waits for the route serving it to change.
 ///
-/// Fails when the path cannot be followed or a handler refuses it, as a recording would;
-/// the export drops the path then, as it drops a failed recording.
+/// Fails when the path cannot be followed, as a recording would; the export drops the path
+/// then, as it drops a failed recording.
 async fn follow(
 	origin: moq_net::origin::Consumer,
 	path: moq_net::Path,
 	served: tokio::sync::mpsc::UnboundedSender<Identity>,
+	stop: CancellationToken,
 ) -> anyhow::Result<()> {
-	let unavailable = || format!("broadcast `{path}` is unavailable");
-	let mut following = origin.follow(&path, None).with_context(unavailable)?;
-	loop {
-		let change = match following.available().await {
-			Ok(change) => change,
-			// The origin closed, which ends the export through its announcements.
-			Err(moq_net::Error::Closed) => return Ok(()),
-			Err(err) => return Err(err).with_context(unavailable),
-		};
-		let Some(identity) = change.and_then(|broadcast| broadcast.info().identity.clone()) else {
+	let mut following = crate::follow::Follower::new(&origin, path.clone(), stop.cancelled_owned())
+		.with_context(|| format!("broadcast `{path}` is unavailable"))?;
+	while let Some(broadcast) = following.next().await {
+		let Some(identity) = broadcast.info().identity.clone() else {
 			continue;
 		};
 		if served.send((path.clone(), identity)).is_err() {
-			return Ok(());
+			break;
 		}
 	}
+	Ok(())
 }
 
 /// The broadcasts being recorded. Announcements read after another identity took over all
@@ -428,7 +432,7 @@ mod tests {
 			retention: None,
 			retention_grace: None,
 		};
-		let recording = tokio::spawn(export(origin.consume(), "live".into(), args));
+		let recording = tokio::spawn(export(origin.consume(), "live".into(), args, CancellationToken::new()));
 
 		let info = track::Info::default()
 			.with_timescale(Timescale::MILLI)
@@ -536,7 +540,7 @@ mod tests {
 			retention_grace: None,
 		};
 		let origin = moq_tokio::origin::spawn();
-		let recording = tokio::spawn(export(origin.consume(), "live".into(), args));
+		let recording = tokio::spawn(export(origin.consume(), "live".into(), args, CancellationToken::new()));
 
 		// `live/a` already holds a recording whose track has another timescale.
 		let bad = publish(&origin, "live/a", Timescale::MILLI);
@@ -569,9 +573,10 @@ mod tests {
 		drop(bad);
 	}
 
-	/// A handler refusing a listed path drops that path, not the export.
+	/// A handler refusing a listed path, as a dynamic claim does before its publisher starts,
+	/// leaves the others recording and waits for the path to be served.
 	#[tokio::test(start_paused = true)]
-	async fn a_refused_path_leaves_the_others_recording() {
+	async fn a_refused_path_waits_for_its_publisher() {
 		let dir = tempfile::tempdir().unwrap();
 		let args = ExportArgs {
 			store: Url::from_directory_path(dir.path()).unwrap(),
@@ -582,7 +587,7 @@ mod tests {
 		let claim = origin
 			.claim("live/a", moq_net::origin::RouteOptions::default())
 			.unwrap();
-		let recording = tokio::spawn(export(origin.consume(), "live".into(), args));
+		let recording = tokio::spawn(export(origin.consume(), "live".into(), args, CancellationToken::new()));
 
 		let request = kio::clock::timeout(Duration::from_secs(10), claim.requested())
 			.await
@@ -595,7 +600,16 @@ mod tests {
 		finish(good).await;
 		complete(dir.path(), good_end).await;
 		assert!(!recording.is_finished(), "a refused path ended the export");
+
+		// Idle until the follower of `live/a` took the refusal and waits for a route change;
+		// publishing earlier would race it into resolving the publisher on its first ask.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let late = publish(&origin, "live/a", Timescale::MILLI);
+		let late_end = format!("live/a/@{}/.end", moq_hls::export::token(&late.0.identity()));
+		finish(late).await;
+		complete(dir.path(), late_end).await;
 		recording.abort();
+		drop(claim);
 	}
 
 	/// A track dropped unfinished, then its route dropped, ends only its own recording. The
@@ -610,7 +624,7 @@ mod tests {
 			retention_grace: None,
 		};
 		let origin = moq_tokio::origin::spawn();
-		let recording = tokio::spawn(export(origin.consume(), "live".into(), args));
+		let recording = tokio::spawn(export(origin.consume(), "live".into(), args, CancellationToken::new()));
 
 		let (gone, mut track) = publish(&origin, "live/a", Timescale::MILLI);
 		kio::clock::timeout(Duration::from_secs(10), track.subscription_changed())

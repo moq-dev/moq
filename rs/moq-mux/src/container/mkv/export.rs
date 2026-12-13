@@ -202,7 +202,8 @@ impl MkvTrack {
 		if self.declared.is_some() || depth.is_some() {
 			self.release(name, jitter, true)?;
 		}
-		self.declared = depth.map(crate::container::declared::DeclaredClock::new);
+		let prior = self.declared.take();
+		self.declared = depth.map(|depth| crate::container::declared::DeclaredClock::after(prior, depth));
 		Ok(())
 	}
 

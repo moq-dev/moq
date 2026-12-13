@@ -18,7 +18,13 @@ import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config.ts";
+import {
+	type DecoderConfig,
+	displayAspect,
+	hardwareAcceleration,
+	type PlaybackIdentity,
+	playbackIdentity,
+} from "./config.ts";
 import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
 import type { Source } from "./source.ts";
@@ -1121,8 +1127,7 @@ class Rendition {
 		decoder.configure({
 			codec: this.#codec,
 			description: this.#description,
-			displayAspectWidth: this.config.displayAspectWidth,
-			displayAspectHeight: this.config.displayAspectHeight,
+			...displayAspect(this.config),
 			optimizeForLatency: this.config.optimizeForLatency,
 			hardwareAcceleration: hardwareAcceleration(this.config),
 			// @ts-expect-error Only supported by Chrome, so the renderer has to flip manually.

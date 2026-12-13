@@ -498,15 +498,6 @@ impl Answer {
 		self.origin.root().is_empty() && self.origin.covers(&Path::empty()) && self.permit.matches("")
 	}
 
-	/// Ready once the peer reads its stream too slowly for what the node queued.
-	pub(in crate::lite) fn poll_overrun(&self, waiter: &kio::Waiter) -> Poll<()> {
-		let mut streams = std::iter::once(&*self.main).chain(self.mounts.values().map(|mount| &mount.stream));
-		match streams.any(|stream| stream.poll_overrun(waiter).is_ready()) {
-			true => Poll::Ready(()),
-			false => Poll::Pending,
-		}
-	}
-
 	/// Send one thing a mount queued, if any has.
 	pub(in crate::lite) fn poll_mounts(
 		&mut self,
@@ -1038,7 +1029,7 @@ impl Answer {
 	}
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl Answer {
 	/// An answer on a session of its own to the origin's node, whose peer asked for
 	/// nothing yet.
@@ -1082,7 +1073,7 @@ impl Answer {
 /// A lite-07 peer's ANNOUNCE_REQUEST edits against the prefixes it already holds, for the
 /// `claims` bench: each edit removes the oldest prefix and adds a fresh one, so the set keeps
 /// its size and an edit's cost shows up as a slope over it.
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub struct RequestBench {
 	answer: Answer,
 	writer: Writer,
@@ -1099,7 +1090,7 @@ pub struct RequestBench {
 	_origin: origin::Producer,
 }
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 impl RequestBench {
 	/// A peer holding `prefixes` prefixes, added over as many edits as fit a message each.
 	pub fn new(prefixes: usize) -> Self {

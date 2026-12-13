@@ -11,7 +11,7 @@ past a series' own noise files a regression, and its bisect runs on the
 same host.
 
 This is the hardware-benchmark half of measuring kuic, paired with pre-release
-hardware comparisons ([Performance audit](/quest/m3/audit-perf.md) and
+hardware comparisons ([Performance audit](/quest/0.22.x/audit-perf.md) and
 `RELEASE.md`). Per-PR instruction counts stay in
 [its own epic](/quest/m3/kuic-perf/README.md).
 
@@ -30,7 +30,7 @@ Decided 2026-12-08 (maintainer, triggered by
 [moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)):
 ✅ hardware benchmarks are no longer required per PR; run them nightly (this
 quest, once its dedicated runner is active) and before releases
-([Performance audit](/quest/m3/audit-perf.md) and `RELEASE.md`) instead
+([Performance audit](/quest/0.22.x/audit-perf.md) and `RELEASE.md`) instead
 (superseding the 2026-11-30 PR-time hardware rule in
 [kuic-perf](/quest/m3/kuic-perf/README.md)). Until the dedicated nightly runner
 exists, pre-release runs on the quiet measurement host provide kuic's hardware
@@ -52,7 +52,7 @@ What exists, to build on and not beside:
   [the batch count](/quest/m3/landing-counts/batch-count.md) counts every
   other crate's range, and kuic for landings the landing count missed, and
   bisects it.
-  [Repeatable counts](/quest/m3/repeatable-instruction-counts.md) owns
+  [Repeatable counts](/quest/0.22.0/repeatable-instruction-counts.md) owns
   their determinism. Nothing here redoes those.
 - **Wall clock, nightly.** Nightly's paired comparison times every bench
   on hosted runners and confirms a regression past 10%: right for a
@@ -113,6 +113,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [kuic's cost is measured before a change merges](/quest/m3/kuic-perf/README.md) - the per-PR instruction-count rule and epic
-- [Performance audit](/quest/m3/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
+- [Performance audit](/quest/0.22.x/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
 - [The instruction bench rejects cells measured on a busy host](/quest/m4/perf/bench-loaded-cells.md) - the rule for refusing a disturbed run
-- [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - determinism of the counts this adds hardware beside
+- [Every counted bench repeats its instruction count](/quest/0.22.0/repeatable-instruction-counts.md) - determinism of the counts this adds hardware beside

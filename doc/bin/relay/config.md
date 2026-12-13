@@ -388,8 +388,9 @@ duration = "30s"                     # Set the cache idle window and cap every t
 pins = "1%"                          # Let in-process consumers pin this much past pressure (the default).
 ```
 
-With no settings, the relay targets 10% of system memory free (the cgroup limit
-when set). It checks again each time the cache grows by a quarter of the headroom
+With no settings, the relay targets 10% of system memory free (the tightest cgroup
+`memory.max` or `memory.high`, such as systemd's `MemoryMax=` or `MemoryHigh=`, when
+set on its cgroup or an ancestor). It checks again each time the cache grows by a quarter of the headroom
 (between 1 MiB and 64 MiB) and, on Linux with memory pressure stall information
 (PSI, unprivileged since kernel 6.5), whenever memory pressure stalls the relay's
 cgroup or the host. Where it can't watch its own cgroup's pressure (another OS, or a

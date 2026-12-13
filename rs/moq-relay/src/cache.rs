@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Size;
 
+mod cgroup;
 #[cfg(target_os = "linux")]
 mod psi;
 
@@ -57,7 +58,7 @@ const STEP_MAX: u64 = 64 << 20;
 #[non_exhaustive]
 pub struct Config {
 	/// Target bytes of cached group payload, e.g. "8GiB", "512MB", or a
-	/// percentage of memory like "75%" (respecting the cgroup limit when set).
+	/// percentage of memory like "75%" (respecting the tightest cgroup memory limit when set).
 	/// Unbounded when unset or "none", apart from what `headroom` frees; "0" targets
 	/// nothing past each track's newest group.
 	///
@@ -69,7 +70,7 @@ pub struct Config {
 	pub capacity: Option<Size>,
 
 	/// Target at least this much system memory available, e.g. "2GiB" or "10%".
-	/// Defaults to "10%" (respecting the cgroup limit when set); "none" disables it,
+	/// Defaults to "10%" (respecting the tightest cgroup memory limit when set); "none" disables it,
 	/// and a zero is refused.
 	///
 	/// Runs a background governor that re-sizes the cache as it grows (every
@@ -201,38 +202,48 @@ impl Config {
 	}
 }
 
-/// Total memory this process can use: the cgroup limit when confined (e.g. a
-/// container), otherwise physical memory.
+/// Total memory this process can use: the tightest cgroup limit when confined (e.g. a
+/// container or a systemd unit's `MemoryMax=` or `MemoryHigh=`), otherwise physical memory.
 pub(crate) fn total_memory() -> anyhow::Result<u64> {
 	let mut sys = system()?;
 	sys.refresh_memory();
-	Ok(match cgroup_limits(&mut sys) {
-		Some(limits) => limits.total_memory,
+	Ok(match cgroup_limit(&mut sys) {
+		Some(limit) => limit.total.min(sys.total_memory()),
 		None => sys.total_memory(),
 	})
 }
 
-/// The memory limits of this process's own cgroup, such as a systemd unit's `MemoryMax`.
+/// The tightest memory limit on this process's own cgroup or its ancestors, such as a
+/// systemd unit's `MemoryMax=` or `MemoryHigh=`.
 ///
-/// Not [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can
-/// see: that is the container's own only under a private cgroup namespace, so a service
-/// limited by its parent cgroup would be sized against the whole host.
-fn cgroup_limits(sys: &mut sysinfo::System) -> Option<sysinfo::CGroupLimits> {
+/// cgroup v2 is read directly ([`cgroup::limit`]); sysinfo answers whenever that finds no
+/// limit, which covers cgroup v1. Not
+/// [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can see:
+/// that is the container's own only under a private cgroup namespace, so a service limited
+/// by its parent cgroup would be sized against the whole host.
+fn cgroup_limit(sys: &mut sysinfo::System) -> Option<cgroup::Limit> {
+	if let Some(limit) = cgroup::limit() {
+		return Some(limit);
+	}
 	let pid = sysinfo::get_current_pid().ok()?;
 	sys.refresh_processes_specifics(
 		sysinfo::ProcessesToUpdate::Some(&[pid]),
 		false,
 		sysinfo::ProcessRefreshKind::nothing(),
 	);
-	sys.process(pid)?.cgroup_limits()
+	let limits = sys.process(pid)?.cgroup_limits()?;
+	Some(cgroup::Limit {
+		total: limits.total_memory,
+		available: limits.free_memory,
+	})
 }
 
-/// Memory this process could still take: its cgroup's room, unless the host as a
-/// whole has less.
+/// Memory this process could still take: its cgroups' room under `memory.max` and
+/// `memory.high`, unless the host as a whole has less.
 fn available(sys: &mut sysinfo::System) -> u64 {
 	sys.refresh_memory();
-	match cgroup_limits(sys) {
-		Some(limits) => limits.free_memory.min(sys.available_memory()),
+	match cgroup_limit(sys) {
+		Some(limit) => limit.available.min(sys.available_memory()),
 		None => sys.available_memory(),
 	}
 }

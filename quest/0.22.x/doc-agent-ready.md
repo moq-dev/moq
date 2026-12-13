@@ -14,7 +14,7 @@ release.
 - Baseline: the maintainer's 2026-11-29 scan of the live site ("Content
   Site" profile). robots.txt, sitemap, Markdown negotiation, AI bot rules, and
   Content Signals failed only because `release` lacks the doc worker;
-  [doc-markdown.md](/quest/m3/release/doc-markdown.md) checks them after the
+  [doc-markdown.md](/quest/0.22.0/release/doc-markdown.md) checks them after the
   cut. Fix nothing for them here.
 - Link headers: `doc/worker.ts` already fronts every page; add a `Link`
   header with each page's Markdown copy (`rel="alternate"; type="text/markdown"`)
@@ -48,4 +48,4 @@ release.
 
 ## Related
 
-- [doc.moq.dev's robots.txt](/quest/m3/release/doc-markdown.md) - the cut fixes the rest of the scan
+- [doc.moq.dev's robots.txt](/quest/0.22.0/release/doc-markdown.md) - the cut fixes the rest of the scan

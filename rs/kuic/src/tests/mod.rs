@@ -42,6 +42,7 @@ use util::*;
 
 mod ack_frequency;
 mod acked;
+mod admission;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;
@@ -53,6 +54,7 @@ mod provider;
 mod quiesce;
 mod rate;
 mod realtime;
+mod rebinding;
 mod receive_ts;
 mod reset_stream_at;
 mod scream;

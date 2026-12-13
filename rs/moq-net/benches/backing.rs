@@ -27,7 +27,7 @@
 //! heap the cache keeps per payload byte. The control's is the baseline: a backing whose ratio
 //! climbs above it keeps receive allocations alive. The reader's unit test pins the copy.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench backing`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench backing`.
 
 use std::fmt;
 
@@ -337,7 +337,7 @@ impl Cache {
 		for track in (0..media.tracks).filter(|track| media.is_video(*track)) {
 			let groups = &mut self.groups[track];
 			for group in groups.drain(..keep.evict(groups.len())) {
-				moq_net::fuzz::evict(group);
+				group.evict();
 			}
 		}
 	}

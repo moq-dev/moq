@@ -698,14 +698,21 @@ impl Consumer {
 					};
 					self.lost(timestamp, duration)?;
 				}
-				// The resampler keeps running: the stopped encoder's final packets follow in
-				// the marker's group and continue its media. What it still holds comes out
+				// The resampler keeps running, unless a fresh encoder's end opens a later group
+				// behind a prior end: the stopped encoder's final packets follow in the marker's
+				// group and continue its media. What it still holds comes out
 				// after the end, starting before it, once a fresh encoder or the track's end
 				// drains it.
 				Some(Step::End { .. }) => {
 					let Some(Step::End { group, end }) = self.steps.pop_front() else {
 						unreachable!("the front step is an end");
 					};
+					// A later group opening with its own end comes from a fresh encoder too,
+					// before any of its packets begin.
+					if self.end.is_some() && group != self.end_group {
+						self.restart()?;
+						self.fresh_encoder();
+					}
 					self.boundary = Some(Duration::try_from(end)?);
 					self.end = Some(end);
 					self.end_group = group;

@@ -4,7 +4,7 @@
 
 Collapse `kuic` and `moq-uring` transport, crypto, and driver CPU from ~50k instructions/frame down to ~3k to 6k instructions/frame on `chat`/`fanout` and lift single-core bulk GSO video throughput to 15 to 40+ Gbps/core, without changing RFC 9000 wire behavior or breaking `moq-tokio` on non-Linux hosts.
 
-Non-goals: kernel bypass via `AF_XDP` (owned by [AF_XDP QUIC](/quest/m5/quic-af-xdp.md)); changing QUIC wire protocol or public `moq-tokio` API.
+Non-goals: kernel bypass via `AF_XDP` (owned by [AF_XDP QUIC](/quest/parked/quic-af-xdp.md)); changing QUIC wire protocol or public `moq-tokio` API.
 
 ## Plan
 
@@ -18,7 +18,7 @@ Workstreams (measure each performance sub-change with `rs/kuic/benches/`, `just 
    - Accept borrowed `&mut [u8]` slices from the `io_uring` provided-buffer ring into `Endpoint::handle` for in-place 1-RTT decryption (eliminating `BytesMut::from(packet.payload())` at `rs/moq-uring/src/quic/driver/endpoint.rs:300`), while keeping receive-budget accounting bounded so a retained slice cannot pin an entire GRO batch.
    - Stop snapshotting `conn.stats()` + BBR3 metrics on every RX/TX (`connection.rs:898`, `endpoint.rs:351`); compute/export stats lazily or per tick.
    - Cache `SendHdr`/`sockaddr_storage`/CMSG templates per transmit path instead of zeroing and rebuilding them per `sendmsg` (`rs/moq-uring/src/udp.rs:1245-1354`). Keep the transmit's local handle, destination, and interface metadata together and refresh the template when they change. Drive `poll_transmit` directly from the worker's fanout batch instead of bouncing through 2,000 separate `kio::Tasks` `Driver` wakeups.
-   - Define the caller-owned TX buffer / lease contract (`poll_transmit` writing into caller-owned TX pool buffers with stable ownership) that [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md), [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md), and [the runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) build on.
+   - Define the caller-owned TX buffer / lease contract (`poll_transmit` writing into caller-owned TX pool buffers with stable ownership) that [Registered TX buffers](/quest/parked/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md), [SENDMSG_ZC](/quest/parked/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md), and [the runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) build on.
 4. **`moq-tokio` ingress queue bound and driver contention** (absorbed 2026-12-07 from deleted `quic-lock-contention` and `quic-io-boundary`):
    - **Safety bound (exempt from the measurable-win drop rule):** bound the endpoint-to-connection ingress event queue (`rs/moq-tokio/src/quic/driver/events.rs:66-75`, currently an unbounded `VecDeque::push_back`) by design at the packet boundary through batch dispatch or backpressure into the socket read, rather than with a dropping queue cap (maintainer decision, 2026-10-27 audit), so a fast peer cannot grow per-connection ingress queues without bound.
    - Profile `moq-tokio`'s connection mutex under GRO/batching and evaluate whether quinn's batched `read_datagrams` (`2697de1e`) pays off once `kuic` stream scheduling and cipher overhead drop.
@@ -37,7 +37,7 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 
 ## Required
 
-- [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - the last of the multipath protocol's three pieces, which rebuild [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897): the many-path route, and the transmit metadata (`Transmit::local`) the last one makes public; the loops this rewrites are `Conn<R>`'s, compiled once per route, and rewriting them first would port the pieces' per-path changes twice
+- [kuic opens multipath to its users](/quest/m3/quic-multipath/path-api.md) - the last of the multipath protocol's pieces, which rebuild [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897): the many-path route, and the transmit metadata (`Transmit::local`) the last one makes public; the loops this rewrites are `Conn<R>`'s, compiled once per route, and rewriting them first would port the pieces' per-path changes twice
 
 ## Closes
 
@@ -47,4 +47,4 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 
 ## Related
 
-- [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches this ceiling
+- [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/parked/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches this ceiling

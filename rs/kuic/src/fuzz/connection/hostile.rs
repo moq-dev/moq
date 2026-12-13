@@ -5,9 +5,10 @@
 //! lifecycle, and the client may open its extra paths before the first.
 //!
 //! Its honest mode keeps to what correct peers and a lossy network do: no forged, corrupted, or
-//! injected packet, no reset, stop, close, key update, or rebinding, and only the client abandons
-//! a path, and only while another one is live at both ends. Neither end times out idle, so the
-//! run must end connected with every byte written read, except on a stream the reader evicted.
+//! injected packet, no reset, stop, close, or key update, only the client's own rebinding to a
+//! fresh port, and only the client abandons a path, and only while another one is live at both
+//! ends. Neither end times out idle, so the run must end connected with every byte written read,
+//! except on a stream the reader evicted.
 
 use super::*;
 use crate::{ConnectionId, RESET_TOKEN_SIZE, path, range_set::ArrayRangeSet};
@@ -446,21 +447,37 @@ fn rebind(pair: &mut Pair, moves: u8, challenges: u8, back: bool, len: u16, deli
 	}
 }
 
+/// The plain `op` as an honest run takes it, or `None` for one no correct peer or network does
+pub(super) fn honest_plain(op: super::Op) -> Option<super::Op> {
+	use super::Op as P;
+	Some(match op {
+		P::Reset { .. }
+		| P::ResetAt { .. }
+		| P::Stop { .. }
+		| P::Corrupt { .. }
+		| P::Inject { .. }
+		| P::KeyUpdate { .. } => {
+			return None;
+		}
+		P::ReceiveWindow { who, window } => P::ReceiveWindow {
+			who,
+			window: window.max(HONEST_WINDOW),
+		},
+		P::SendWindow { who, window } => P::SendWindow {
+			who,
+			window: window.max(HONEST_WINDOW),
+		},
+		op => op,
+	})
+}
+
 /// `op` as an honest run takes it, or `None` for one no correct peer or network does
 fn honest_op(pair: &Pair, op: Op) -> Option<Op> {
-	use super::Op as P;
 	use extensions::Op as E;
 	use paths::Op as Q;
 	Some(match op {
-		Op::Plain(
-			P::Reset { .. }
-			| P::ResetAt { .. }
-			| P::Stop { .. }
-			| P::Corrupt { .. }
-			| P::Inject { .. }
-			| P::KeyUpdate { .. },
-		)
-		| Op::Extensions(E::Quiesce { .. } | E::RebindClient)
+		Op::Plain(op) => Op::Plain(honest_plain(op)?),
+		Op::Extensions(E::Quiesce { .. })
 		| Op::Paths(Q::Forge { .. } | Q::Gaps { .. } | Q::NoAckFrequency { .. })
 		| Op::Forge { .. }
 		| Op::Gaps { .. }
@@ -471,14 +488,6 @@ fn honest_op(pair: &Pair, op: Op) -> Option<Op> {
 			path: abandonable(pair, path)?,
 		}),
 		Op::Paths(Q::AbandonPath { who: Who::Server, .. }) => return None,
-		Op::Plain(P::ReceiveWindow { who, window }) => Op::Plain(P::ReceiveWindow {
-			who,
-			window: window.max(HONEST_WINDOW),
-		}),
-		Op::Plain(P::SendWindow { who, window }) => Op::Plain(P::SendWindow {
-			who,
-			window: window.max(HONEST_WINDOW),
-		}),
 		Op::Extensions(E::Rate { who, send, rate }) => Op::Extensions(E::Rate {
 			who,
 			send,
@@ -503,7 +512,7 @@ fn abandonable(pair: &Pair, path: u8) -> Option<u8> {
 }
 
 /// Drain until every byte written arrived, checking neither end closed
-fn deliver_everything(pair: &mut Pair) {
+pub(super) fn deliver_everything(pair: &mut Pair) {
 	for _ in 0..HONEST_ROUNDS {
 		pair.drain_round();
 		if undelivered(pair).is_none() {

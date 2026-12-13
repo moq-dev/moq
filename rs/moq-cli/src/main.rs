@@ -12,6 +12,7 @@ mod complete;
 #[cfg(feature = "capture")]
 mod devices;
 mod fetch;
+mod follow;
 mod hls;
 #[cfg(test)]
 mod integration;
@@ -302,6 +303,9 @@ struct Shutdown {
 struct Recordings {
 	/// Cancelled to tell every recording to finish its file.
 	finish: CancellationToken,
+	/// Cancelled before the MoQ side detaches, after any drain, telling every follower to stop
+	/// waiting for its broadcast: the origin closing next fails each wait at once.
+	detach: CancellationToken,
 	tasks: JoinSet<anyhow::Result<()>>,
 }
 
@@ -656,6 +660,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	.await;
 
 	// Even on a setup error.
+	recordings.detach.cancel();
 	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
 	result
 }
@@ -972,6 +977,7 @@ fn spawn_export(
 	}
 
 	if let Some(container) = export.sink.container() {
+		let stop = recordings.detach.clone();
 		let (tasks, finish) = match container.output {
 			Some(_) => (&mut recordings.tasks, recordings.finish.clone()),
 			None => (tasks, CancellationToken::new()),
@@ -998,12 +1004,13 @@ fn spawn_export(
 			name,
 			connection,
 		});
-		tasks.spawn(async move { run_container(consumer, name, args, echo, finish).await });
+		tasks.spawn(async move { run_container(consumer, name, args, echo, finish, stop).await });
 	} else {
+		let stop = recordings.detach.clone();
 		match export.sink {
 			ExportSink::Hls(args) => {
 				let name = require_broadcast(name, "export hls")?;
-				tasks.spawn(hls::export(origin.consume(), args, name));
+				tasks.spawn(hls::export(origin.consume(), args, name, stop));
 			}
 			ExportSink::Rtmp(rtmp) => {
 				let delay = rtmp.delay.into();
@@ -1011,7 +1018,7 @@ fn spawn_export(
 					let name = require_broadcast(name, "export rtmp --listen")?;
 					tasks.spawn(rtmp::listen_export(origin.consume(), addr, name, delay));
 				} else if let Some(url) = rtmp.endpoint.connect {
-					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, delay));
+					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, delay, stop));
 				}
 			}
 			ExportSink::Srt(srt) => {
@@ -1036,20 +1043,20 @@ fn spawn_export(
 						},
 					));
 				} else if let Some(url) = webrtc.connect {
-					tasks.spawn(webrtc::connect_export(origin.consume(), url, name));
+					tasks.spawn(webrtc::connect_export(origin.consume(), url, name, stop));
 				}
 			}
 			ExportSink::Archive(args) => {
-				tasks.spawn(archive::export(origin.consume(), name, args));
+				tasks.spawn(archive::export(origin.consume(), name, args, stop));
 			}
 			ExportSink::Report => {
-				tasks.spawn(report::print_report(origin.consume(), name));
+				tasks.spawn(report::print_report(origin.consume(), name, stop));
 			}
 			ExportSink::Health => {
-				tasks.spawn(report::print_health(origin.consume(), name));
+				tasks.spawn(report::print_health(origin.consume(), name, stop));
 			}
 			ExportSink::Echo => {
-				tasks.spawn(report::print_echo(origin.consume(), name));
+				tasks.spawn(report::print_echo(origin.consume(), name, stop));
 			}
 			_ => unreachable!("container formats are handled by container() above"),
 		}
@@ -1060,28 +1067,33 @@ fn spawn_export(
 
 /// Subscribe to `name` from the Origin and write it to stdout or record it, publishing feedback
 /// beside it where the catalog solicits it when `echo` is set. A recording returns once
-/// `finish` is cancelled, after finishing its file.
+/// `finish` is cancelled, after finishing its file. Waits for the broadcast to be served until
+/// either is cancelled.
 async fn run_container(
 	consumer: moq_net::origin::Consumer,
 	name: String,
 	args: SubscribeArgs,
 	echo: Option<report::EchoTarget>,
 	finish: CancellationToken,
+	stop: CancellationToken,
 ) -> anyhow::Result<()> {
 	let catalog = args.catalog_format(&name);
 
-	// Wait for the broadcast to be announced; the export resolves any sibling broadcast a
+	// Wait for the broadcast to be served; the export resolves any sibling broadcast a
 	// rendition's `broadcast` field references (e.g. "./source") through the same origin.
-	let mut follow = consumer.follow(name.as_str(), None)?;
-	let broadcast = tokio::select! {
-		broadcast = follow.available() => broadcast
-			.with_context(|| format!("failed to resolve broadcast `{name}`"))?
-			.context("went offline before serving")?,
-		() = finish.cancelled() => return Ok(()),
+	let path = moq_net::Path::new(&name)?;
+	let finished = finish.clone();
+	let stop = async move {
+		tokio::select! {
+			() = stop.cancelled() => {}
+			() = finished.cancelled() => {}
+		}
+	};
+	let Some(source) = follow::serving(&consumer, path, catalog, stop).await? else {
+		return Ok(());
 	};
 
-	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
-	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, broadcast), catalog, args).with_finish(finish);
+	let subscribe = Subscribe::new(source, catalog, args).with_finish(finish);
 	let Some(echo) = echo else {
 		return subscribe.run().await;
 	};

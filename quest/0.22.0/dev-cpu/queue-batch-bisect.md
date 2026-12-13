@@ -4,13 +4,13 @@
 
 Migrate `moq-dev/moq`'s `main` merge queue from GitHub's native single-PR `merge_queue` (`concurrency 1`) onto `quest land watch`'s batch-and-bisect queue with automatic/adaptive batch sizing (no manual per-repo `--batch-size` tuning), cutting merge-queue CI CPU and drain wall time by `N`x during PR bursts while keeping `main` `queue-build.yml` single-job (preserving shared `target/` and `moq-ffi` builds).
 
-Non-goals: speculative parallel merge-queue builds (rejected in [kixel-ai/quest#1754](https://github.com/kixel-ai/quest/pull/1754)); sharding `main` PR builds across multiple runner slots (which duplicates checkout, Nix eval, and `moq-ffi` work); sharding `release` Gate runs (already owned by [release-checks-fast](/quest/m3/ci/release-checks-fast.md)); weakening `release` full-gate or `api-diff` checks.
+Non-goals: speculative parallel merge-queue builds (rejected in [kixel-ai/quest#1754](https://github.com/kixel-ai/quest/pull/1754)); sharding `main` PR builds across multiple runner slots (which duplicates checkout, Nix eval, and `moq-ffi` work); sharding `release` Gate runs (already owned by [release-checks-fast](/quest/0.22.0/ci/release-checks-fast.md)); weakening `release` full-gate or `api-diff` checks.
 
 ## Plan
 
 Decided 2026-12-10 (maintainer, `/quest-plan` 10x dev CPU):
 
-- ✅ Migrate `moq` to `quest land` batch-and-bisect with **automatic/adaptive batch sizing** (e.g. `O(log N)` / queue-depth and failure-rate adaptive, never requiring a manual `--batch-size` knob per repo) once upstream lands, keeping `main` `queue-build.yml` single-job and leaving `release` Gate sharding to [release-checks-fast](/quest/m3/ci/release-checks-fast.md) (rejected: manual fixed `--batch-size`; sharding every `main` PR across 3 runner slots now).
+- ✅ Migrate `moq` to `quest land` batch-and-bisect with **automatic/adaptive batch sizing** (e.g. `O(log N)` / queue-depth and failure-rate adaptive, never requiring a manual `--batch-size` knob per repo) once upstream lands, keeping `main` `queue-build.yml` single-job and leaving `release` Gate sharding to [release-checks-fast](/quest/0.22.0/ci/release-checks-fast.md) (rejected: manual fixed `--batch-size`; sharding every `main` PR across 3 runner slots now).
 
 Implementation steps once `kixel-ai/quest#1742` and `#1786` land and the `quest` flake input is bumped:
 
@@ -34,4 +34,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Cut development and merge-queue CPU 10x](/quest/0.22.0/dev-cpu/README.md) - parent epic
-- [moq's release checks take about 20 minutes](/quest/m3/ci/release-checks-fast.md) - owns `release` Gate sharding and reusable release-check orchestration
+- [moq's release checks take about 20 minutes](/quest/0.22.0/ci/release-checks-fast.md) - owns `release` Gate sharding and reusable release-check orchestration

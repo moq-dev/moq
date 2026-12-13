@@ -29,4 +29,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - shared fast test-runner dev-loop plan
-- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - reduces `moq-net` hub-edit rebuild cascades
+- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - reduces `moq-net` hub-edit rebuild cascades

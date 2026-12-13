@@ -481,10 +481,34 @@ for (const share of [true, false] as const) {
 			handle.enabled.set(false);
 			await advance();
 			expect(handle.origin.peek()).toBeUndefined();
+			expect(handle.error.peek()).toBeUndefined();
 			handle.enabled.set(true);
 			await advance();
 			expect(dials.count()).toBeGreaterThan(givenUp);
 			expect(handle.closed.peek()).toBeUndefined();
+		} finally {
+			handle.close();
+		}
+	});
+
+	test(`clearing url after give-up clears error on a ${share ? "shared" : "private"} handle`, async () => {
+		const stale = new URL(`https://example.com/pool?jwt=clear-${share}`);
+		const dials = stubUnauthorized(stale);
+
+		const handle = new Connection({ url: stale, ...opts });
+		try {
+			await advance();
+			expect(handle.error.peek()).toBeDefined();
+			const givenUp = dials.count();
+
+			handle.url.set(undefined);
+			await advance();
+			expect(handle.origin.peek()).toBeUndefined();
+			expect(handle.error.peek()).toBeUndefined();
+
+			handle.url.set(stale);
+			await advance();
+			expect(dials.count()).toBeGreaterThan(givenUp);
 		} finally {
 			handle.close();
 		}

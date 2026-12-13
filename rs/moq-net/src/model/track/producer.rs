@@ -490,7 +490,7 @@ impl Producer {
 
 	/// Create group `group` with no frame yet, as a received GROUP header opens it: for tests
 	/// that write its frames themselves.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn create_empty(&self, group: group::Info) -> Result<group::Producer> {
 		self.writer().create_unopened(group)
 	}
@@ -609,7 +609,7 @@ impl Producer {
 
 	/// [`Self::append_empty`] one past every group this track holds, or at 0 on an empty
 	/// track: for tests that count groups rather than time them.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn append_next(&self) -> Result<group::Producer> {
 		let state = self.modify()?;
 		let start = state.next_key();
@@ -682,7 +682,8 @@ impl Producer {
 	/// already exists, or a group [`Requests::drop_groups`] gave up, is
 	/// [`Error::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
 	/// is forgotten instead. Consumers only see end-of-stream
-	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish at the live
+	/// once the live edge reaches the end's group, where a [`Requests::drop_groups`] above the
+	/// newest group moves the edge as a produced group would. Use [`Self::finish`] to finish at the live
 	/// edge, or past it when [`Requests::drop_groups`] gave up a higher group.
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
@@ -957,7 +958,7 @@ impl Producer {
 
 	/// Record that the publisher has no copy of `groups`, at any start; the public form is
 	/// [`Requests::drop_groups`].
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn drop_groups(&self, groups: ops::Range<u64>) {
 		self.give_up(groups, Hole::Drop);
 	}
@@ -1805,6 +1806,10 @@ impl Requests {
 	/// re-creates a group it dropped breaks that for its own broadcast alone. Unlike a group, a
 	/// drop needs no track info, so it lands before the request is accepted too.
 	///
+	/// On the publisher's own track, a drop above its newest group moves the live edge as a
+	/// produced group would: an end declared just past it settles, and readers ask fills for the
+	/// keys below, as history rather than as owed to the live feed.
+	///
 	/// Once the track declared its end, naming any group at or past it is [`Error::Closed`], and
 	/// nothing is recorded: no group exists there to give up. A handle a renewal retired records
 	/// nothing either, with [`Error::Dropped`].
@@ -2194,7 +2199,7 @@ pub(super) fn clamp_combined(combined: Option<Subscription>, bound: Option<Durat
 }
 
 /// A front's logical track served from one route's copy, for benches.
-#[cfg(any(feature = "fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) struct Routed {
 	/// The logical track readers subscribe to.
 	pub logical: Producer,
@@ -2208,7 +2213,7 @@ pub(crate) struct Routed {
 	pub(super) routes: super::super::resume::Producer,
 }
 
-#[cfg(any(feature = "fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 impl Routed {
 	/// A logical track named `name`, and a copy of it serving it, both with `info`.
 	pub(crate) fn new(name: &str, info: Info) -> Self {
@@ -2232,7 +2237,7 @@ impl Routed {
 /// A session at its live-edge budget, for benches: `quiet` edges that moved first, each
 /// holding one frame nobody read, and one edge written a frame at a time, which a reader
 /// takes as it lands. Each write past the budget reclaims.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct EdgesBench {
 	pub(super) _quiet: Vec<(Producer, group::Producer)>,
 	pub(super) written: Producer,
@@ -2242,7 +2247,7 @@ pub(crate) struct EdgesBench {
 	pub(super) frames: usize,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl EdgesBench {
 	/// Frames the written edge takes before it moves to a new group.
 	pub(super) const GROUP: usize = 1024;

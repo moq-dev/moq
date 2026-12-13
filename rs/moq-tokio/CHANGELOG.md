@@ -9,12 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Connecting::drain` and `Connecting::hold`, so a connection still on its first dial drains as `Connection::drain` does: a session published before the drain gets a GOAWAY, and a dial still running stops.
 - `server::Request::link`, the session's `server::Link`.
 - `server::Request::without_publisher` and `without_subscriber` clear an origin the server config set, as `moq_net::server::Handshake` does.
 
 - `tls::Listen::resolver` is consulted first on every handshake, and when it returns `None` the certificates from `cert`/`key`, `generate`, and `identity` answer by SNI as usual, so an embedder that obtains some certificates itself, such as from an ACME CA, keeps a file or generated fallback. A resolver alone is enough; fingerprints cover only the loaded certificates.
 
 - `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
+
+- `Connection::peer_identity`, the server certificate chain the live session's TLS dial (QUIC, WebTransport, `tls://`, or `wss://`) verified against `tls::Connect`'s trust, tracing `lineage()` to the custom root it verified against. `None` off TLS, with `insecure`, and for an `http://` dial that pinned a fingerprint fetched over plaintext. `tls::Connect::peer` builds the same identity for a dialer outside MoQ.
 
 ### Changed
 

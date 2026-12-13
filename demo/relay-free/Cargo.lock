@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1430,7 +1430,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "fastbloom",
- "indexmap 2.14.2",
  "kio",
  "kongest",
  "lru-slab",

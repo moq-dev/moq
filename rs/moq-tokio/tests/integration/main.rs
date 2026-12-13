@@ -13,6 +13,7 @@ mod fresh_port;
 mod keylog;
 mod max_age;
 mod migrate;
+mod peer_identity;
 mod provider;
 mod receive_credit;
 mod reconnect;
@@ -25,6 +26,7 @@ mod stream_code;
 mod stream_limits;
 mod subscription_end_integrity;
 mod tokens;
+mod track_stats;
 mod unannounce;
 mod worker;
 

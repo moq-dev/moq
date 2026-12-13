@@ -6,7 +6,7 @@
 # rename. A line's declaration is the nearest line above it indented less, so an
 # added line inside a declaration the baseline has is judged by that declaration;
 # a whole new declaration only adds. Inside an existing declaration, an optional
-# TypeScript property (`name?: T`) adds, since no caller must pass it. For JS, so
+# TypeScript property or method (`name?: T`, `name?(): T`) adds, since no caller must pass it. For JS, so
 # does a new declaration in a namespace, a new member of a class other than an
 # abstract one, which every subclass must implement, and a zod `ZodOptional` field
 # in a zod object. A new overload of a JS function the baseline declares in the
@@ -77,7 +77,7 @@ function path(   j, joined) {
 
 # Whether `member`, added inside the unchanged declaration `owner`, only adds.
 function adds(owner, member) {
-    if (member ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*\?:/) return 1
+    if (member ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*\?[:(<]/) return 1
     # A whole C++ method declaration, unlike a `(*` field, a field whose type or attribute has a
     # call, a pure virtual `= 0;` one, or one derived from a Rust trait.
     if (lang == "ffi") return member ~ /^[^=(]*[A-Za-z0-9_]\(.*\)[[:space:]]*(const[[:space:]]*)?;[[:space:]]*$/ &&

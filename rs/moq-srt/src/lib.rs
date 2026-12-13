@@ -24,8 +24,10 @@
 //!
 //! A connection encrypts with the [`Import::passphrase`] or [`Export::passphrase`] it was
 //! accepted with, which an embedder may pick per connection from its stream id. A caller whose
-//! encryption does not match is refused during the handshake with libsrt's reason, and the
-//! listener keeps serving everyone else.
+//! encryption does not match is refused during the handshake with libsrt's reason, failing with
+//! [`Error::Refused`], and the listener keeps serving everyone else. To learn that outcome before
+//! the session runs, [`Publish::handshake`] or [`Play::handshake`] first, then `serve` the
+//! handle it returns.
 //!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ
@@ -49,7 +51,7 @@ mod srt;
 mod ts;
 
 pub use dial::Client;
-pub use error::{Error, Result};
+pub use error::{Error, Refused, Result};
 pub use passphrase::Passphrase;
-pub use server::{Config, Export, Import, Play, Publish, Reject, Request, Server};
+pub use server::{Config, Export, Import, Play, Played, Publish, Published, Reject, Request, Server};
 pub use ts::Program;

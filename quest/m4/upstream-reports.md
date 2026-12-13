@@ -56,8 +56,8 @@ Not to be filed:
   so this and three more become candidates once their quests show the
   public API cannot do it: [DTLS waits for ICE](/quest/m4/webrtc-dtls-after-ice.md),
   [the typed DTLS timeout](/quest/m4/webrtc-dtls-timeout.md),
-  [several bandwidth lines](/quest/m5/webrtc-sdp-bandwidth.md), and the
-  NACK hook of [WHEP pacing](/quest/m3/rtc-pacing.md). Each needs the
+  [several bandwidth lines](/quest/parked/webrtc-sdp-bandwidth.md), and the
+  NACK hook of [WHEP pacing](/quest/0.22.x/rtc-pacing.md). Each needs the
   maintainer's approval and a read of the repository's AI policy before it
   is filed.
 - **str0m:** no setting refuses an offered data channel, so moq-webrtc

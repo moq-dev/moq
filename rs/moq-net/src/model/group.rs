@@ -31,7 +31,7 @@ use crate::cache;
 use crate::frame::{self, Cached, FrameBuf, Payload};
 use crate::{Timescale, stats, track, util::SendCell};
 use bytes::Bytes;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use content::StorageBench;
 pub(super) use content::{Content, Contents, Key as ContentKey};
 use content::{Input, Spec};
@@ -2714,7 +2714,7 @@ impl Producer {
 	/// The batch is validated before anything is written, so a rejected frame leaves
 	/// both the group and the buffer exactly as they were, ready to retry or redirect,
 	/// unless it fails the group: held differently by another copy.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn write_frames<const N: usize>(&mut self, frames: &mut frame::Buffer<N>) -> Result<()> {
 		if self.handle.alive.meta {
 			return Err(Error::Stream(StreamError::NotSupported));
@@ -3346,9 +3346,26 @@ impl std::ops::Deref for Finished {
 }
 
 impl Finished {
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(test)]
 	pub(crate) fn handle(&self) -> Handle {
 		self.handle.clone()
+	}
+
+	/// Evict the group as the cache pool pays a debt, for a test of a reader's eviction
+	/// handling: forced, whatever would otherwise protect the group (a pin, the live edge, or
+	/// recent access). A reader yet to take its frames reads `Error::Stream(StreamError::Evicted)`,
+	/// or rides a flight of the group when the track has a [`track::Requests`] handler.
+	///
+	/// Behind the `test-support` feature: a test's door, not an API.
+	#[cfg(any(test, feature = "test-support"))]
+	pub fn evict(self) {
+		let handle = self.handle;
+		let cached =
+			(handle.cache.track()).is_some_and(|track| track::TrackState::evict_copy(&track, handle.start, &handle));
+		if !cached {
+			// No track caches this copy: end its unread frames as an eviction would.
+			let _ = handle.close_aborted(Abort::Evicted);
+		}
 	}
 
 	/// The number of frames the group holds, counting any it started past.
@@ -6089,7 +6106,7 @@ impl Consumer {
 	/// waiting for `out` to fill. A zero count means the group ended when the buffer
 	/// has non-zero capacity.
 	#[cfg(feature = "async")]
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn poll_read_frames<const N: usize>(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -6121,7 +6138,7 @@ impl Consumer {
 	/// Fill `out` with every frame that is ready, blocking until a frame arrives or
 	/// the group ends. Returns the current batch, empty only at the end of the group.
 	#[cfg(feature = "async")]
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) async fn read_frames<'a, const N: usize>(
 		&mut self,
 		out: &'a mut frame::Buffer<N>,

@@ -237,22 +237,15 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't
 	/// reset a second time and overwrite the reason with a plain `Error::Stream(StreamError::Cancel)`.
-	pub fn abort(mut self, err: &Error) {
-		self.settle();
-		if let Some(mut stream) = self.stream.take() {
-			// The code comes from the negotiated protocol's registry: the same number means
-			// different things on the two wires, so the version is what picks the table.
-			stream.reset(self.version.encode_stream_code(&StreamError::from(err)));
-		}
+	pub fn abort(self, err: &Error) {
+		let code = self.version.encode_stream_code(&StreamError::from(err));
+		self.reset(code);
 	}
 
 	/// Reset the stream with `code`, for a condition no [`StreamError`] names, which the
 	/// caller has already looked up in the negotiated protocol's registry.
 	pub(crate) fn reset(mut self, code: u32) {
-		self.settle();
-		if let Some(mut stream) = self.stream.take() {
-			stream.reset(code);
-		}
+		self.reset_stream(code);
 	}
 
 	/// Finish the stream and wait for the peer to acknowledge everything written.
@@ -575,19 +568,39 @@ impl<S: crate::transport::poll::SendStream> Writer<S, ietf::Version> {
 	}
 }
 
+impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
+	fn reset_stream(&mut self, code: u32) {
+		let Some(mut stream) = self.stream.take() else { return };
+		if let Some(mut billing) = self.billing.take() {
+			billing.poll(&stream, self.written, &kio::Waiter::noop());
+			let Billing {
+				mut delivery,
+				ack,
+				mark,
+			} = *billing;
+			let asked = match ack {
+				Ack::Asking(mut asks) => asks.pop_back(),
+				Ack::Ended => None,
+			};
+			if let Some((offset, through)) = [asked, mark].into_iter().flatten().max_by_key(|x| x.1)
+				&& delivery.waiting(through)
+			{
+				stream.observe_acks(
+					&offset,
+					Box::new(move |unsent, unacked| {
+						delivery.after_reset(through.saturating_sub(unsent), through.saturating_sub(unacked));
+					}),
+				);
+			}
+		}
+		stream.reset(code);
+	}
+}
+
 impl<S: crate::transport::poll::SendStream, V> Drop for Writer<S, V> {
 	fn drop(&mut self) {
-		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
-			billing.poll(stream, self.written, &kio::Waiter::noop());
-		}
-		if let Some(mut stream) = self.stream.take() {
-			// Unlike the Quinn default, we abort the stream on drop.
-			//
-			// A `Drop` impl cannot add the bound that would reach the version's registry, and
-			// it does not need one: CANCELLED is 0x1 in moq-lite and in every moq-transport
-			// draft we negotiate, which `both_registries_agree_about_a_cancellation` pins.
-			stream.reset(StreamError::Cancel.to_code());
-		}
+		// Drop cannot add the version bound. Both protocol registries use the same cancel code.
+		self.reset_stream(StreamError::Cancel.to_code());
 	}
 }
 #[cfg(test)]

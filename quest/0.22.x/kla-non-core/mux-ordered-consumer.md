@@ -26,6 +26,6 @@ Scope:
 
 Public API: none. Wire: none.
 
-## Waiting
+## Required
 
-- kixel-ai/kla: publish a `kla` release with the serial `History` API; verify with `cargo info kla` (whichever quest runs first bumps `kla` in workspace `Cargo.toml`, coordinating with [moq-dev/moq#11390](https://github.com/moq-dev/moq/issues/11390))
+- [Check moq-net bounded histories once per candidate with klaw::History](/quest/0.22.x/net-klaw-history-models.md) - bumps workspace `kla` to a `klaw` release shipping `History` and validates the pattern in `moq-net`

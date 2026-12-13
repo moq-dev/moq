@@ -5478,7 +5478,7 @@ mod tests {
 			buffer.poll_min_timestamp(&waiter, &FailingDecode, false),
 			Poll::Ready(Some(ts(0)))
 		);
-		moq_net::fuzz::evict(group);
+		group.evict();
 
 		let _ = buffer.look_all(&waiter, &FailingDecode);
 		assert!(
@@ -5958,7 +5958,7 @@ mod tests {
 		assert_eq!(frames.len(), 1);
 	}
 
-	/// A finished group aborted afterwards (idle past the cache pool's expiry window)
+	/// A finished group evicted afterwards (by the cache pool under memory pressure)
 	/// keeps serving the frames it still holds: an abort only matters where a frame is
 	/// missing, so a reader that stopped short of the end drains the rest and moves on
 	/// to the next buffered group instead of ending the track.
@@ -5989,8 +5989,8 @@ mod tests {
 		let first = consumer.read_frame().await.unwrap().unwrap();
 		assert_eq!(first.timestamp, ts(0));
 
-		// Expiry aborts the finished group while the reader is still inside it.
-		moq_net::fuzz::evict(group0);
+		// Eviction aborts the finished group while the reader is still inside it.
+		group0.evict();
 
 		let rest = read_all(&mut consumer).await.unwrap();
 		assert_eq!(rest.len(), 2, "expected the held frame then group 1, got {rest:?}");

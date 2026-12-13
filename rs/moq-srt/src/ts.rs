@@ -698,7 +698,7 @@ mod tests {
 
 	/// The max age the caller configured has to reach the media tracks the TS importer
 	/// mints off the PMT, not stop at the catalog producer it was set on.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn publisher_declares_the_configured_max_age() {
 		let origin = produce_origin();
 		let mut publisher = Publisher::new(

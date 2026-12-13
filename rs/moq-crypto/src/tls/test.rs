@@ -861,6 +861,40 @@ fn a_listener_peer_traces_to_its_root() {
 	assert_eq!(peer.lineage().unwrap(), hashes(&[&leaf, &intermediate, &root]));
 }
 
+/// [`Connect::peer`] carries the custom roots its builds trusted, and authenticates
+/// nothing once verification is disabled.
+#[test]
+fn a_dialer_peer_traces_to_its_root() {
+	let (root, root_issuer) = lineage_ca(None);
+	let (intermediate, intermediate_issuer) = lineage_ca(Some(&root_issuer));
+	let leaf = lineage_leaf(&intermediate_issuer);
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("root.pem");
+	std::fs::write(&path, pem::encode(&pem::Pem::new("CERTIFICATE", root.to_vec()))).unwrap();
+
+	let connect = Connect {
+		root: vec![path],
+		..Default::default()
+	};
+	let chain = vec![leaf.clone(), intermediate.clone()];
+	let unbuilt = connect.peer(chain.clone()).unwrap();
+	assert_eq!(
+		unbuilt.lineage().unwrap(),
+		hashes(&[&leaf, &intermediate]),
+		"no root until a build trusts one"
+	);
+	connect.build().unwrap();
+	let peer = connect.peer(chain.clone()).unwrap();
+	assert_eq!(peer.lineage().unwrap(), hashes(&[&leaf, &intermediate, &root]));
+
+	let insecure = Connect {
+		insecure: Some(true),
+		..Default::default()
+	};
+	insecure.build().unwrap();
+	assert!(insecure.peer(chain).is_none());
+}
+
 /// A root rotated out stays reachable, so an identity built after the rotation
 /// still ends at the root its handshake verified against.
 #[test]
@@ -871,7 +905,7 @@ fn client_roots_keep_a_rotated_out_root() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("root.pem");
 	let provider = crypto::provider();
-	let roots = ClientRoots::default();
+	let roots = TrustedRoots::default();
 	let load = |root: &CertificateDer<'static>| {
 		std::fs::write(&path, pem::encode(&pem::Pem::new("CERTIFICATE", root.to_vec()))).unwrap();
 		Listen::build_client_verifier(std::slice::from_ref(&path), false, &provider, &roots).unwrap();
@@ -1233,7 +1267,7 @@ fn client_roots_disable_server_resumption() {
 
 	// The same client against a plain rustls config resumes, so the check below
 	// is not vacuous.
-	let verifier = Listen::build_client_verifier(&paths, false, &provider, &ClientRoots::default()).unwrap();
+	let verifier = Listen::build_client_verifier(&paths, false, &provider, &TrustedRoots::default()).unwrap();
 	let control = Arc::new(
 		rustls::ServerConfig::builder_with_provider(provider.clone())
 			.with_safe_default_protocol_versions()
@@ -1296,11 +1330,11 @@ fn custom_roots_reload_for_new_client_and_server_handshakes() {
 	})
 	.unwrap();
 
-	let initial = Listen::build_client_verifier(&paths, false, &provider, &ClientRoots::default()).unwrap();
+	let initial = Listen::build_client_verifier(&paths, false, &provider, &TrustedRoots::default()).unwrap();
 	let reload_paths = paths.clone();
 	let reload_provider = provider.clone();
 	let client_verifier = ReloadingClientVerifier::new(&paths, initial, move || {
-		Listen::build_client_verifier(&reload_paths, false, &reload_provider, &ClientRoots::default())
+		Listen::build_client_verifier(&reload_paths, false, &reload_provider, &TrustedRoots::default())
 	})
 	.unwrap();
 

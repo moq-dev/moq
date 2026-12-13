@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import kuic
@@ -42,6 +44,19 @@ class Names(unittest.TestCase):
 
     def test_target_from_swole_name(self):
         self.assertEqual(kuic.target(RECEIVE), "receive")
+
+
+class FuzzFeature(unittest.TestCase):
+    def test_each_tree_gets_its_own_spelling(self):
+        for features, spelling in (('_fuzz = ["sim"]', "_fuzz"), ('fuzz = ["sim"]', "fuzz")):
+            with tempfile.TemporaryDirectory() as directory:
+                manifest = Path(directory) / "rs" / "kuic" / "Cargo.toml"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(f'[package]\nname = "kuic"\n\n[features]\nsim = []\n{features}\n')
+                self.assertEqual(kuic.fuzz_feature(Path(directory)), spelling)
+
+    def test_this_tree_uses_the_private_spelling(self):
+        self.assertEqual(kuic.fuzz_feature(Path(__file__).resolve().parent.parent), "_fuzz")
 
 
 class Bounds(unittest.TestCase):
@@ -92,6 +107,7 @@ NEGOTIATED4 = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negoti
 LEASE = "rs/kuic/benches/receive.rs::receive_lease_counted[read/streams_1/packets_2]"
 LEASE_NEGOTIATED = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated[read/streams_1/packets_2]"
 LEASE_NEGOTIATED4 = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated4[read/streams_1/packets_2]"
+LEASE_BACKUP = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"
 
 
 class Negotiated(unittest.TestCase):
@@ -103,6 +119,7 @@ class Negotiated(unittest.TestCase):
         self.assertEqual(kuic.one_path(NEGOTIATED4), HANDSHAKE)
         self.assertEqual(kuic.one_path(LEASE_NEGOTIATED), LEASE)
         self.assertEqual(kuic.one_path(LEASE_NEGOTIATED4), LEASE)
+        self.assertEqual(kuic.one_path(LEASE_BACKUP), LEASE)
         self.assertIsNone(kuic.one_path(HANDSHAKE))
         self.assertIsNone(kuic.one_path(LEASE))
 
@@ -125,6 +142,12 @@ class Negotiated(unittest.TestCase):
         self.assertTrue(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
         result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED4: (None, 1080)})
         self.assertFalse(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
+
+    def test_a_row_with_a_backup_open_keeps_the_per_packet_budget(self):
+        result = self.judge({LEASE: (1000, 1000), LEASE_BACKUP: (None, 1081)})
+        self.assertTrue(result["receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"].miss)
+        result = self.judge({LEASE: (1000, 1000), LEASE_BACKUP: (None, 1080)})
+        self.assertFalse(result["receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"].miss)
 
     def test_a_negotiated_row_pairs_with_its_one_path_row_at_the_head(self):
         result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1085)})

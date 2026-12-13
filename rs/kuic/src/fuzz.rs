@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies and their seeds, plus the
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies and their seeds, plus the
 //! plaintext crypto and sent-packet storage the benches run on.
 //!
 //! Each `pub fn` here is one target: it takes raw fuzzer bytes and drives a parser or
@@ -34,7 +34,7 @@ use crate::{
 	transport_parameters::{PreferredAddress, TransportParameters},
 };
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use crate::connection::BenchSentPackets as SentPackets;
 pub use crate::connection::mux::fuzz::mux_wire;
 pub use bench::{Protection, TokenLog, ack_receive_timestamps, decode_frames, stream_frames};
@@ -64,6 +64,36 @@ pub fn set_max_paths(transport: &mut crate::transport::Config, paths: Option<std
 #[cfg(feature = "_multipath")]
 pub fn max_paths(conn: &crate::connection::Connection) -> Option<std::num::NonZeroU8> {
 	conn.max_paths()
+}
+
+/// Opens a path on `conn` from local end `local` to `remote`, a backup when `backup`, returning
+/// whether it opened, for the benches to count a connection holding a second path.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn open_path(
+	conn: &mut crate::connection::Connection,
+	now: crate::Instant,
+	local: u32,
+	remote: std::net::SocketAddr,
+	backup: bool,
+) -> bool {
+	let mut open = crate::path::Open::new(crate::path::Local(local), remote);
+	if backup {
+		open.status = crate::path::Status::Backup;
+	}
+	conn.open_path(now, open).is_ok()
+}
+
+/// How many of `conn`'s paths are live, for the benches to wait out a path's validation.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn live_paths(conn: &crate::connection::Connection) -> usize {
+	conn.paths()
+		.into_iter()
+		.filter(|&id| conn.path_state(id) == Some(crate::path::State::Live))
+		.count()
 }
 
 /// Counts send streams whose frames may still be unacknowledged.
@@ -460,6 +490,11 @@ pub fn seeds() -> Vec<Seed> {
 				let mut honest = [connection::HOSTILE, &data].concat();
 				honest[connection::HOSTILE.len()] |= connection::HONEST;
 				seeds.push(Seed { target, data: honest });
+				// The run whose links go down while data fails over
+				seeds.push(Seed {
+					target,
+					data: [connection::FAILOVER, &data].concat(),
+				});
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -611,6 +646,7 @@ mod tests {
 					&& !data.starts_with(connection::EXTENSIONS)
 					&& !data.starts_with(connection::PATHS)
 					&& !data.starts_with(connection::HOSTILE)
+					&& !data.starts_with(connection::FAILOVER)
 				{
 					connection::connection_on_one_path(&data);
 				}

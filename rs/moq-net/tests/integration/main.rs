@@ -83,6 +83,7 @@ mod replacement;
 mod request_caps;
 mod route_acceptance;
 mod route_audit;
+mod route_backpressure;
 mod route_change;
 mod route_cluster;
 mod route_failover;

@@ -165,8 +165,8 @@ impl Subscriber {
 		self.reader().take(candidate)
 	}
 
-	/// [`Self::take`] for an unordered read, folding `logical_delivered` in the same pass when
-	/// only one copy is active.
+	/// [`Self::take`] for an unordered read, folding `logical_delivered` under the same track
+	/// lock as the serving copy's record when only one copy is active.
 	pub(in super::super) fn take_unordered(
 		&mut self,
 		candidate: Candidate,

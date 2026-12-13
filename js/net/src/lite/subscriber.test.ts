@@ -527,6 +527,131 @@ test("a lite-07 restart replaces the identity, and the next consume subscribes f
 	subscriber.close();
 });
 
+test("lite-07 sends a burst of sibling watches in one request", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	expect(b.synced.peek()).toBe(false);
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(b.synced.peek()).toBe(true);
+	a.close();
+	b.close();
+	subscriber.close();
+});
+
+test("lite-07 releases an empty snapshot during a disjoint edit", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	const c = subscriber.routes(Path.from("c"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	const child = subscriber.routes(Path.from("a/child"));
+	await settle();
+	expect(child.synced.peek()).toBe(true);
+	for (const reader of [b, c]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(b.synced.peek()).toBe(true);
+	expect(c.synced.peek()).toBe(false);
+	for (const reader of [a, b, c, child]) reader.close();
+	subscriber.close();
+});
+
+test("lite-07 reconsiders deferred sync when a hidden watch leaves mid-edit", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	const hidden = subscriber.routes(Path.from("a/.private"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(hidden.synced.peek()).toBe(false);
+	expect(a.synced.peek()).toBe(false);
+	hidden.close();
+	await settle();
+	expect(a.synced.peek()).toBe(true);
+	expect(b.synced.peek()).toBe(false);
+	a.close();
+	b.close();
+	subscriber.close();
+});
+
+test("lite-07 a retiring parent cannot sync a replacement child", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const parent = subscriber.routes(Path.from("a"));
+	const child = subscriber.routes(Path.from("a/x"));
+	await ok();
+	parent.close();
+	await settle();
+	const again = subscriber.routes(Path.from("a"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	for (const reader of [child, again]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(child.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 2n });
+	for (const reader of [child, again]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
+test("lite-07 waits for the replacement prefix and releases siblings independently", async () => {
+	const v = Version.DRAFT_07;
+	const { subscriber, ok, settle } = announceHarness(v);
+	const synced = (prefix: bigint) => subscriber.announce({ status: "synced", prefix });
+	const child = subscriber.routes(Path.from("room/a/x"));
+	await ok();
+	const parent = subscriber.routes(Path.from("room/a"));
+	await settle();
+	const sibling = subscriber.routes(Path.from("room/a!"));
+	// The first snapshot ends while the peer is replacing it with its parent.
+	await synced(0n);
+	expect(child.synced.peek()).toBe(false);
+	await ok();
+	await ok();
+	const duplicate = subscriber.routes(Path.from("room/a/x"));
+	await synced(2n);
+	expect(sibling.synced.peek()).toBe(true);
+	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(false);
+	await synced(1n);
+	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(true);
+	for (const reader of [parent, child, duplicate, sibling]) reader.close();
+	subscriber.close();
+});
+
+test("a grant widened during an edit waits for a subsequent acknowledgement", async () => {
+	const grant = new Signal<Grant | undefined>({
+		publish: new Path.Prefixes(),
+		subscribe: Path.Prefixes.parse(["a"]),
+	});
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.routes();
+	await settle();
+	grant.set({ publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a", "b"]) });
+	const b = subscriber.routes(Path.from("b"));
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	for (const reader of [all, a, b]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
 // The peer answers a prefix wider than our grant region by region, so a region the grant gains
 // under a prefix already asked for is sent without a new prefix: the subscriber edits nothing, and
 // a reader overlapping the region, synced or not, waits for that edit's answer, which follows the
@@ -572,6 +697,10 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(everything.synced.peek()).toBe(true);
 	expect(a.synced.peek()).toBe(true);
 
+	const duplicate = subscriber.routes(Path.from("a"));
+	await settle();
+	expect(duplicate.synced.peek()).toBe(true);
+	duplicate.close();
 	a.close();
 	b.close();
 	everything.close();
@@ -614,12 +743,10 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	const signal = new Signal<Grant | undefined>(grant("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, signal);
 	const readers = Array.from({ length: 17 }, (_, i) => subscriber.routes(Path.from(`a/${i}${"x".repeat(4000)}`)));
-	// The first reader is asked for alone, and the rest then move the ask to the root.
+	// The burst is coarsened to one request for the root.
 	await settle();
 	await ok();
-	await settle();
-	await ok();
-	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 1n }, v));
+	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
 	await settle();
 	expect(readers.every((reader) => reader.synced.peek())).toBe(true);
 

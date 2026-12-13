@@ -22,7 +22,7 @@ process it started exit. It serializes benchmarks only: builds and tests from
 other agents still run, so pick a quiet host and check the load each run
 records. Bench a host as one Unix user: Linux's `fs.protected_regular` keeps a
 second user from opening a lock file the first one created, whatever its mode,
-and `lock.py` refuses a link in the lock file's place.
+and `xtask harness lock` refuses a link in the lock file's place.
 
 ## Commands
 
@@ -31,8 +31,8 @@ and `lock.py` refuses a link in the lock file's place.
 process, alone or paired with a base commit's build:
 
 ```bash
-nix develop --command nix run --inputs-from . swole -- bench -- -p moq-net --features fuzz --bench varint
-nix develop --command nix run --inputs-from . swole -- bench origin/main -- -p moq-net --features fuzz --bench varint
+nix develop --command nix run --inputs-from . swole -- bench -- -p moq-net --features _fuzz --bench varint
+nix develop --command nix run --inputs-from . swole -- bench origin/main -- -p moq-net --features _fuzz --bench varint
 ```
 
 `just bench` runs the same command under the benchmark lock, passing its
@@ -63,7 +63,7 @@ Measure small-group session cost over independent publisher and viewer counts,
 for SUBSCRIBE and FETCH:
 
 ```bash
-nix develop --command just bench -- -p moq-net --features fuzz --bench session
+nix develop --command just bench -- -p moq-net --features _fuzz --bench session
 ```
 
 Run the same session scenarios through relay admission, auth, cluster routing,
@@ -94,7 +94,7 @@ Measure datagram delivery the same way, over publishers and viewers, payload
 size, and cadence (datagrams per track between reads):
 
 ```bash
-nix develop --command just bench -- -p moq-net --features fuzz --bench session
+nix develop --command just bench -- -p moq-net --features _fuzz --bench session
 ```
 
 Throughput counts delivered datagrams. Every one must arrive with its sequence
@@ -244,7 +244,7 @@ also run during timing. Every call reads and checks all payload bytes, returns
 lease credit, and fills each stream again. Throughput counts delivered payload
 once. Nightly's standalone Rust benchmark leg records the series and keeps the
 memory output with its raw results. The broader MoQ session transport
-and version sweep remains in [its quest](/quest/m5/bench-transport-sweep.md).
+and version sweep remains in [its quest](/quest/parked/bench-transport-sweep.md).
 
 Compare one multi-threaded Tokio runtime with the same number of independent
 Tokio/epoll and io\_uring workers:
@@ -484,11 +484,13 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    do not apply or do not build there, those rows show as head only and
    nothing judges them. A `*_negotiated` row counts a connection that
    negotiated multipath at a limit of one path, and a `*_negotiated4` row at a
-   limit of four, both on the many-path route with one path open, and is held
+   limit of four, both on the many-path route with one path open, and a
+   `*_negotiated4_backup` row at a limit of four with a second path open as an
+   idle backup. Each is held
    to no merge-base bound: it is paired with the one-path row of its workload
    at the head, the row named without the suffix, and may cost at most 8% more
-   than that row (the maintainer's budget, per packet at either limit and per
-   handshake at a limit of one path), or 35% for the handshake at a limit of
+   than that row (the maintainer's budget, per packet at either limit, with the
+   backup open, and per handshake at a limit of one path), or 35% for the handshake at a limit of
    four, which issues a connection ID and its stateless reset token for each
    path ID either end may open (set on
    [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717)). A
@@ -838,8 +840,8 @@ uses one fixture against every checkout's allocator, sweeping connections,
 reservations, priority tiers, idle reservations and observers. It times an estimate
 change, a demand change and a ceiling change until the allocator republishes, and a
 peek of every reservation, checking every grant against a reference division. Its
-Rust counterpart is `just bench -- -p moq-net --features fuzz --bench bandwidth`, and
-`BANDWIDTH_COUNTS=<iterations> cargo bench -p moq-net --features fuzz --bench bandwidth`
+Rust counterpart is `just bench -- -p moq-net --features _fuzz --bench bandwidth`, and
+`BANDWIDTH_COUNTS=<iterations> cargo bench -p moq-net --features _fuzz --bench bandwidth`
 prints allocations and wakes per operation instead of timing.
 The drift sweep includes untimed controls and timed groups whose timestamps
 never decrease, independently varying publisher and reader counts and retained history.
@@ -946,12 +948,12 @@ flagged as tonight's result. A series missing from its source's newest run was
 retired and leaves the table. Re-runs of the same commit collapse to the latest
 point.
 
-The Nightly workflow keeps history on one `gh-pages` branch, where
-`github-action-benchmark` appends each night's points to `bench/{costs,rates}/data.js`
-with its alerts, comments, and charts unused. The publisher runs only on `main`,
-serializes history writes, renders the table from that history even when every
-source failed, and deploys the branch explicitly by the uploaded artifact's ID, so
-re-running its job in place deploys that attempt's upload.
+The Nightly workflow keeps history in the public `pages-moq-dev` Backblaze B2
+bucket (`sh/gh/pages-bucket.sh`) as `bench/history.json`: each recorded commit
+once, by ID, and each series' values across the commits it spans. The publisher
+runs only on `main`, serializes history writes, renders the table from that
+history even when every source failed, and deploys the site explicitly by the
+uploaded artifact's ID, so re-running its job in place deploys that attempt's upload.
 
 The table includes these measurements:
 
@@ -995,9 +997,11 @@ table.
 Render the table from the published history:
 
 ```bash
-git fetch origin gh-pages
-git worktree add .tmp/pages origin/gh-pages
-nix develop --command just gh benchmark-report index .tmp/pages
+mkdir -p .tmp/pages
+bucket=https://f005.backblazeb2.com/file/pages-moq-dev
+curl -fsSo .tmp/pages/history.json "$bucket/bench/history.json"
+curl -fsSo .tmp/pages/paired.json "$bucket/site/bench/paired.json"
+nix develop --command just gh benchmark-report index .tmp/pages/history.json .tmp/pages/bench --paired .tmp/pages/paired.json
 ```
 
 Then open `.tmp/pages/bench/index.html`. Without `--commit`, the newest
@@ -1024,9 +1028,9 @@ and `outcome.json` containing `{ "status": "success" }`. Names must be unique
 within a source; dimensions belong in the name. Supported units are `ns`, `us`,
 `µs`, `ms`, `s`, `ms/MB`, `x`, `bytes`, `B`, `MiB`, `packets`, `messages`, `streams`,
 `instructions`, `MB/s`, `MiB/s`, `B/s`, `ops/s`, `frames/s`, `frames`, and `vmaf`. Optional `range` and `extra` fields retain uncertainty
-and context. Validate and split sources into cost and throughput histories with
+and context. Validate and combine sources into one night's `report.json` with
 `just gh benchmark-report prepare INPUT_DIRECTORY OUTPUT_DIRECTORY`; extending
-the table requires no new renderer or data branch. A source's `paired.json`, as
+the table requires no new renderer or history file. A source's `paired.json`, as
 `just gh benchmark-report rust` writes for a paired run, joins the paired comparison.
 
 ### Paired comparison
@@ -1081,7 +1085,7 @@ benchmark runs alone in its own Valgrind process and counts once, so a change of
 a few percent shows without pairing. Some counts still move
 between runs of the same code: some benches read the wall clock and follow the
 host's load, by up to 32%, and some shift with the checkout's path
-([quest](/quest/m3/repeatable-instruction-counts.md)). CI counts one benchmark
+([quest](/quest/0.22.0/repeatable-instruction-counts.md)). CI counts one benchmark
 at a time (`--jobs 1`), so a bisect step counts under the nightly's load. Beside
 each count, swole writes its estimated cycles, which weigh Callgrind's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and

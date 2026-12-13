@@ -11,7 +11,7 @@ Found by [moq-dev/moq#7536](https://github.com/moq-dev/moq/pull/7536), which swe
 - filters every live route through `permitted` (a match against the new permit) to find what the new grant revokes, and
 - when the grant grew, takes a fresh `origin.announced()` snapshot of every route under its prefix and matches each one it doesn't hold.
 
-So one `AUTH_OK` costs routes × members per stream, times K announce streams, a product [peer grant bound](/quest/m5/peer-grant-bound.md), which bounds decoding and comparing the grant itself, leaves alone.
+So one `AUTH_OK` costs routes × members per stream, times K announce streams, a product [peer grant bound](/quest/parked/peer-grant-bound.md), which bounds decoding and comparing the grant itself, leaves alone.
 
 Since [moq-dev/moq#9251](https://github.com/moq-dev/moq/pull/9251) a grant is a sorted set of prefixes (`Prefixes` in `moq-net`), and matching one path costs a binary search per segment of the path, so the per-route factor is log members rather than members. The walk over every live route remains, and is what this quest bounds.
 
@@ -30,4 +30,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Bound peer grant processing by design](/quest/m5/peer-grant-bound.md) - the cost of decoding and comparing one grant, which this builds on
+- [Bound peer grant processing by design](/quest/parked/peer-grant-bound.md) - the cost of decoding and comparing one grant, which this builds on

@@ -1512,13 +1512,20 @@ impl Slots {
 	/// they would run past the cap.
 	pub(crate) fn take(&self, count: usize) -> Result<Slot, Error> {
 		use std::sync::atomic::Ordering;
-		let held = self
-			.live
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-				live.checked_add(count).filter(|held| *held <= self.max)
-			})
-			.map_err(|_| Error::TooManyRequests)?
-			+ count;
+		let mut live = self.live.load(Ordering::Acquire);
+		let held = loop {
+			let held = live
+				.checked_add(count)
+				.filter(|held| *held <= self.max)
+				.ok_or(Error::TooManyRequests)?;
+			match self
+				.live
+				.compare_exchange_weak(live, held, Ordering::AcqRel, Ordering::Acquire)
+			{
+				Ok(_) => break held,
+				Err(actual) => live = actual,
+			}
+		};
 		Ok(self.held(held, count))
 	}
 

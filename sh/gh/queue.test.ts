@@ -168,8 +168,9 @@ const gates = [build.jobs.build.steps, nightly.jobs.gate.steps]
 	.filter((step: { run?: string }) => /\bjust (ci|gate|api-diff)\b(?!-)/.test(step.run ?? ""));
 assert.equal(gates.length, 4);
 for (const step of gates) assert.match(step.run, /^exec nix develop --command just (ci|gate|api-diff)\b/m, step.name);
-// A main group checks its diff; a release group runs every module and refuses
-// any break of the published API, unless it is a cut outside the additive phase.
+// A main group checks its diff and, while the cycle is additive, refuses a break
+// of a published API its diff can change; a release group runs every module and
+// refuses any break, unless it is a cut outside the additive phase.
 const release = "github.event.merge_group.base_ref == 'refs/heads/release'";
 const step = (name: string) => build.jobs.build.steps.find((s: { name?: string }) => s.name === name);
 assert.equal(step("Check").if, release.replace("==", "!="));
@@ -181,13 +182,14 @@ assert.equal(build.jobs.build.outputs.nvidia, "${{ steps.nvidia.outputs.affected
 assert.equal(build.on.workflow_call.outputs.nvidia.value, "${{ jobs.build.outputs.nvidia }}");
 assert.equal(step("Gate").if, release);
 assert.match(step("Gate").run, /just gate$/m);
-assert.equal(step("API diff").if, release);
+assert.equal(step("API diff").if, undefined);
 assert.match(step("API diff").run, /^args=\(--deny\)$/m);
 assert.match(step("API diff").run, /^exec nix develop --command just api-diff "\$\{args\[@\]\}"$/m);
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-assert.equal(step("API diff").env.API_DIFF_BASE, "${{ github.event.merge_group.base_sha }}");
-// Run the step in a scratch repository: only a merge whose second parent is on
-// main, outside the additive phase, drops --deny.
+assert.equal(step("API diff").env.REF, "${{ github.event.merge_group.base_ref }}");
+// Run the step in a scratch repository: on release, only a merge whose second
+// parent is on main, outside the additive phase, drops --deny; on main, only the
+// additive phase runs it, scoped to the group's diff.
 const apiRepo = mkdtempSync(join(tmpdir(), "moq-queue-api-diff-"));
 try {
 	const git = (...args: string[]) => {
@@ -226,26 +228,53 @@ try {
 	Bun.spawnSync(["mkdir", bin]);
 	// `nix develop --command <cmd...>` runs the command; `just` prints its arguments.
 	writeFileSync(join(bin, "nix"), '#!/usr/bin/env bash\nshift 2\nexec "$@"\n', { mode: 0o755 });
-	writeFileSync(join(bin, "just"), '#!/usr/bin/env bash\necho "$*"\n', { mode: 0o755 });
-	const diff = (merge: () => void) => {
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion, not a template.
+	writeFileSync(join(bin, "just"), '#!/usr/bin/env bash\necho "$*${API_DIFF_BASE:+ base=$API_DIFF_BASE}"\n', {
+		mode: 0o755,
+	});
+	const output = join(apiRepo, ".output");
+	const diff = (merge: () => void, ref = "refs/heads/release") => {
 		git("checkout", "-q", "--detach", base);
 		merge();
+		writeFileSync(output, "");
 		const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step("API diff").run], {
 			cwd: apiRepo,
-			env: { PATH: `${bin}:${process.env.PATH}` },
+			env: { PATH: `${bin}:${process.env.PATH}`, REF: ref, BASE: base, GITHUB_OUTPUT: output },
 		});
 		assert.equal(run.exitCode, 0, run.stderr.toString());
-		return run.stdout.toString().trim();
+		const ran = readFileSync(output, "utf8") === "ran=1\n";
+		const printed = run.stdout.toString().trim().replace(` base=${base}`, " base=BASE");
+		assert.equal(ran, printed !== "", "the step reports whether it ran, which keeps the report");
+		return printed;
 	};
 	const merge = (head: string) => () => git("merge", "-q", "--no-ff", "-m", "merge", head);
-	assert.equal(diff(merge(mainBreaking)), "api-diff", "a cut in the breaking phase only reports");
+	assert.equal(diff(merge(mainBreaking)), "api-diff base=BASE", "a cut in the breaking phase only reports");
 	git("update-ref", "refs/remotes/origin/main", mainAdditive);
-	assert.equal(diff(merge(mainAdditive)), "api-diff --deny", "a cut in the additive phase denies");
-	assert.equal(diff(merge(backport)), "api-diff --deny", "a backport denies");
+	assert.equal(diff(merge(mainAdditive)), "api-diff --deny base=BASE", "a cut in the additive phase denies");
+	assert.equal(diff(merge(backport)), "api-diff --deny base=BASE", "a backport denies");
 	assert.equal(
 		diff(() => git("cherry-pick", mainBreaking)),
-		"api-diff --deny",
+		"api-diff --deny base=BASE",
 		"a single-parent group, even of main's change, denies",
+	);
+	// A main group diffs against the published releases, so it leaves the JS baseline on `release`.
+	const onMain = (phase: string) => () => {
+		writeFileSync(join(apiRepo, "version.json"), JSON.stringify({ phase }));
+		git("commit", "-q", "-am", phase);
+	};
+	assert.equal(
+		diff(onMain("additive"), "refs/heads/main"),
+		`api-diff --deny --changed=${base}`,
+		"an additive main group denies a break its diff can make",
+	);
+	assert.equal(diff(onMain("breaking"), "refs/heads/main"), "", "a breaking main group skips the diff");
+	assert.equal(
+		diff(() => {
+			git("rm", "-q", "version.json");
+			git("commit", "-q", "-m", "none");
+		}),
+		"api-diff --deny base=BASE",
+		"a release group before the first shared cut has no version.json and denies",
 	);
 } finally {
 	rmSync(apiRepo, { recursive: true, force: true });

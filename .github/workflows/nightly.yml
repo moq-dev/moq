@@ -348,13 +348,14 @@ jobs:
         if: ${{ matrix.paired && steps.workload.outcome == 'success' }}
         run: nix develop .#base --command just gh benchmark-report gate "${{ matrix.artifact-path }}"
 
-  # gh-pages is the one Pages site, and each directory has one writer: this job owns
-  # bench/ (the regression table and its history) and the root index listing every
-  # report, smoke.yml owns relays/, and interop.yml owns interop/. Each commits only
-  # its own directory, deploys the whole branch, and holds the benchmark-pages group
-  # so they never race. `queue: max` keeps every waiting writer; the default queue
-  # holds one and cancels the older, which would silently drop a night's report.
-  # Explicit Pages deployment works with GITHUB_TOKEN; a branch push alone does not.
+  # moq has one Pages site, and each directory has one writer: this job owns bench/
+  # (the regression table, from the history it appends to in the Pages bucket),
+  # smoke.yml owns relays/ and interop-runner/, and interop.yml owns interop/. Each
+  # stores its own rendered directory in the bucket, deploys every directory the
+  # bucket holds, and holds the benchmark-pages group so they never race (see
+  # sh/gh/pages-publish.sh). `queue: max` keeps every waiting writer; the default
+  # queue holds one and cancels the older, which would silently drop a night's report.
+  # Explicit Pages deployment works with GITHUB_TOKEN.
   benchmark-site:
     name: Benchmark site
     needs: [nightly, sizes, video-quality]
@@ -366,7 +367,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -375,10 +376,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Only main-branch publishers push the shared history branch.
-          persist-credentials: true
+          persist-credentials: false
       - uses: ./.github/actions/nix
-      # No dev shell: these recipes need only just, the runner's python3 and git.
+      # No dev shell: these recipes need only just, rclone, the runner's python3 and git.
       # Building the shell's uncached tools outlasted this job's timeout.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -387,38 +387,11 @@ jobs:
       - name: Validate completed reports
         id: reports
         run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-report prepare benchmark-inputs benchmark-reports
-      - name: Prepare history
-        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-publish init
-      - name: Store time, CPU and ratio history
-        if: steps.reports.outputs.costs == 'true'
-        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
-        with:
-          name: MoQ nightly costs
-          tool: customSmallerIsBetter
-          output-file-path: benchmark-reports/costs.json
-          benchmark-data-dir-path: bench/costs
-          skip-fetch-gh-pages: true
-          github-token: ${{ github.token }}
-          ref: ${{ github.sha }}
-          auto-push: false
-          comment-on-alert: false
-          fail-on-alert: false
-      - name: Store throughput history
-        if: steps.reports.outputs.rates == 'true'
-        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
-        with:
-          name: MoQ nightly throughput
-          tool: customBiggerIsBetter
-          output-file-path: benchmark-reports/rates.json
-          benchmark-data-dir-path: bench/rates
-          skip-fetch-gh-pages: true
-          github-token: ${{ github.token }}
-          ref: ${{ github.sha }}
-          auto-push: false
-          comment-on-alert: false
-          fail-on-alert: false
-      - name: Publish shared history
-        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-publish finish benchmark-site benchmark-reports/paired.json
+      - name: Publish history and site
+        run: nix shell --inputs-from . nixpkgs#just nixpkgs#rclone --command just gh benchmark-publish benchmark-reports benchmark-site
+        env:
+          PAGES_B2_ACCESS_KEY_ID: ${{ secrets.PAGES_B2_ACCESS_KEY_ID }}
+          PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - id: pages
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -468,8 +441,8 @@ jobs:
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
         # `test route-sweep` checks random lite-07 meshes against the route rules, and that a withdrawal retracts once, from a fresh seed; PRs run a fixed 8 and 25.
-        # It also runs the multicast router's ignored sweeps.
-        # `test route-bench` prints the route benchmarks' tables (multicast router, warmth) in a job of its own.
+        # It also runs the anycast and multicast routers' ignored sweeps.
+        # `test route-bench` measures anycast, multicast, discovery, track sharing and warmth.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
@@ -483,6 +456,8 @@ jobs:
         # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
+        # `c sanitize` and `cpp sanitize` run c/moq's and cpp/moq's probes under ASan, LSan, and
+        # UBSan, with negative controls proving each sanitizer still fires (see sh/sanitize.sh).
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady).
@@ -531,6 +506,14 @@ jobs:
             shell: .#rs
           - recipe: js worklet-matrix
             shell: .#js
+          # On x86, where the sanitizer lanes were proven; the sanitizers' shadow layout is
+          # address-space specific, as `rs tsan` found on ARM.
+          - recipe: c sanitize
+            shell: .#ffi
+            runner: ubuntu-24.04
+          - recipe: cpp sanitize
+            shell: .#ffi
+            runner: ubuntu-24.04
           - recipe: test steady
             shell: .#rs
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's

@@ -97,4 +97,4 @@ This README's own work, once the children land:
 
 ## Related
 
-- [Realtime uplink congestion control](/quest/m5/quic-realtime.md) - a delay-based alternative to BBR3 on native uplinks; it must implement native probing to ship (decided 2026-10-25)
+- [Realtime uplink congestion control](/quest/0.24/quic-realtime.md) - a delay-based alternative to BBR3 on native uplinks; it must implement native probing to ship (decided 2026-10-25)
