@@ -1,0 +1,31 @@
+# [M] Evaluate Profile-Guided Optimization on moq-relay
+
+## Goal
+
+Measure Profile-Guided Optimization (PGO) on Linux `moq-relay` release builds (trained on `just bench-relay` workloads) across at least 5 alternating A/B trials, and wire PGO into `.github/workflows/release-binary.yml` and `.github/workflows/docker.yml` for Linux `moq-relay` builds if and only if PGO delivers a verified `>= 5%` relay CPU reduction past noise.
+
+Non-goals: PGO on PRs or the merge queue, `moq-cli` or FFI libraries, Windows/macOS builds, or post-link BOLT optimization.
+
+## Plan
+
+Decided 2026-12-13 (maintainer, `/quest-plan` from MsQuic research): ✅ measure PGO on `moq-relay` (trained on `bench-relay` workloads) and wire it into Linux release builds in `release-binary.yml` and `docker.yml` only if it clears a `>= 5%` CPU win (rejected: also PGO-ing `moq-cli`; local-only measurement without release workflow integration).
+
+Why: MsQuic ships PGO-optimized builds trained on throughput/RPS/HPS workloads (`docs/PGO.md`), commonly recovering 10–20% CPU on branch-heavy QUIC/TLS/routing state machines with zero source complexity. Because release workflows only run on release tags (never PRs or merge queue), a two-pass release build has zero impact on developer velocity if the win justifies it.
+
+Implementation guidance:
+1. **Repeatable local PGO build and measurement**:
+   - Add a `just` / `bench/` recipe that builds two release `moq-relay` binaries with identical Cargo features, LTO, and codegen-units: baseline vs PGO (`RUSTFLAGS="-Cprofile-generate=..."` -> train on representative `just bench-relay` `chat`, `fanout`, and `video` workloads over `quic` -> merge with rustup `llvm-tools`'s `llvm-profdata merge` -> rebuild with `RUSTFLAGS="-Cprofile-use=... -Cllvm-args=-pgo-warn-missing-function"`).
+   - Run at least 5 alternating A/B trials under `/tmp/moq-bench.lock` on a quiet Linux host, reporting median and range for relay CPU/frame, throughput, binary size, and build time, plus error counts.
+2. **Decision gate (`>= 5%` CPU win past noise)**:
+   - **If `< 5%` or within noise**: do not complicate release workflows; record the measured table in the PR, drop the workflow edits, and delete this quest.
+   - **If `>= 5%` past noise**: wire the two-pass PGO train+build into `.github/workflows/release-binary.yml` (scoped to `CRATE == 'moq-relay'` on native Linux runners `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, skipping cross-compiled targets) and `.github/workflows/docker.yml`, ensuring `llvm-tools` comes from the pinned `rust-toolchain.toml` toolchain and verifying the resulting binary passes smoke tests (`just test`).
+
+Public API: none. Wire: none.
+
+## Hosts
+
+- linux - target `moq-relay` release/Docker builds and `bench-relay` profiling are Linux-only
+
+## Related
+
+- [Cross-stack draft-banks-quic-performance (ALPN perf) benchmark harness](/quest/0.24/quic-perf-harness.md) - complementary transport-level cross-stack benchmark
