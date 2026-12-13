@@ -17,8 +17,11 @@ Why equivalent hangs currently pass:
 Implementation guidance:
 - Run `ordered_task` and `arrival_task` under independent timeouts (`tokio::join!` with per-task `kio::clock::timeout(TIMEOUT, ...)`), pushing `"hang"` only to the specific reader that timed out.
 - Add a liveness check inside `parity::History::differing()` (checked on both `direct` and each `relayed` observation, before or alongside parity):
-  - Whenever the history finishes the track (`Step::Finish`) and leaves no blocking unresolved handler (`Step::Refuse` or `Step::Ignore`) or unreleased `Requests` handle that keeps a gap unresolved, neither `ordered` nor `arrived` may contain `"hang"` (both must terminate with `"end"`).
-  - For open histories (no `Step::Finish`) that still legitimately remain pending at the end, verify settled obligations produced progress rather than stalling empty (e.g. every `Append`/`Create` group or settled drop/skip below the newest group/drop is observed by `ordered` before timeout, respecting any explicitly documented known-divergence exemptions).
+  - Whenever the history finishes the track (`Step::Finish`) with no blocking unresolved handler (`Step::Refuse` or `Step::Ignore`) and no unreleased `Requests` handle keeping keys owed, neither `ordered` nor `arrived` may contain `"hang"` (leaving the exact terminal item, `"end"` or `"error ..."`, to the parity comparison).
+  - For open histories (no `Step::Finish`) that still legitimately remain pending at the end, check settled-prefix progress rather than requiring every produced group unconditionally:
+    - `ordered` must cover every key in the contiguous settled prefix from key 0 up to the first genuinely owed/unsettled key (for example keys still owed by an unreleased `Requests` handle, as in `out_of_order_creates_stay_owed_until_the_handle_drops`), allowing each settled key to be covered by either its `group k` or its expected gap (such as `not found` when expired or dropped, as in `expired_groups_read_as_the_source`).
+    - `arrived` must observe every produced group that has not expired before the read, regardless of owed keys below it.
+    - Respect any explicitly documented known-divergence exemptions (such as the narrow open drop-only exemption tracked under [moq-dev/moq#10214](https://github.com/moq-dev/moq/issues/10214) / [moq-dev/moq#11455](https://github.com/moq-dev/moq/pull/11455)).
 - Verify the new liveness assertions fail on a broken mutant (e.g. simulating an equivalent hang on both direct and relayed, or hanging only `arrival_task`) and pass on current `main` (respecting any active narrow exemption from PR #11455 if landed).
 
 Public API: none. Wire: none.
