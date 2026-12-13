@@ -1129,10 +1129,8 @@ names the missing ones on stderr and in a GitHub Actions job summary, failing
 only when the commit has none of them. `compare` counts the base and the working tree from one
 worktree under `~/.cache/swole`, so a path the build compiles in moves
 neither side, and selects each side's packages and targets from what that side
-has, so a package or target only one side has reads as added or removed. Both
-sides' executables share one path, so a change it reports repeats at any
-`--jobs`, though its counts match a nightly's only as above. It keeps the worktree and its build for
-the next compare; delete the directory, then `git worktree prune`, to reclaim
+has, so a package or target only one side has reads as added or removed. It
+keeps the worktree and its build for the next compare; delete the directory, then `git worktree prune`, to reclaim
 them.
 
 ### Kixel Quest
