@@ -594,7 +594,10 @@ impl Retransmits {
 		// We don't bother counting in-flight frames because those are bounded by congestion control.
 		// Callers pass at most `CidQueue::LEN` sequences, each checked against a queue the cap keeps
 		// short.
-		let new = cids.clone().filter(|&seq| !self.retire_cids.contains(&(path, seq))).count();
+		let new = cids
+			.clone()
+			.filter(|&seq| !self.retire_cids.contains(&(path, seq)))
+			.count();
 		let max = Self::MAX_PENDING_RETIRED_CIDS.saturating_mul(paths);
 		if (self.retire_cids.len() as u64).saturating_add(new as u64) > max {
 			return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(

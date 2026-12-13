@@ -9,8 +9,8 @@ use crate::{
 	TransportErrorCode,
 	coding::BufMutExt,
 	frame::{self, NewConnectionId, RetireConnectionId},
-	range_set::ArrayRangeSet,
 	path::Id as PathId,
+	range_set::ArrayRangeSet,
 };
 
 /// The path limits each test runs at: one path, and the many-path route at four
@@ -184,7 +184,9 @@ fn retirements_of_lost_new_cids_keep_them_within_the_limit() {
 			pair.client.drive(now, server);
 			// It retires the replacements, then its ACK of the PINGs declares them lost
 			let frames = (issued - (limit - 1)..issued).flat_map(retire).collect::<Vec<_>>();
-			let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frames);
+			let packet = pair
+				.client_conn_mut(client_ch)
+				.forge_packet(now, SpaceId::Data, &frames);
 			pair.server.receive_from(now, None, &packet, client);
 			for (_, ack) in pair.client.outbound.drain(..) {
 				pair.server.receive_from(now, None, &ack, client);
@@ -198,7 +200,10 @@ fn retirements_of_lost_new_cids_keep_them_within_the_limit() {
 				"{paths:?} round {round}: {} queued",
 				server.queued_new_cids()
 			);
-			assert!(server.stats().path.lost_packets > lost, "{paths:?} round {round}: a loss");
+			assert!(
+				server.stats().path.lost_packets > lost,
+				"{paths:?} round {round}: a loss"
+			);
 			lost = server.stats().path.lost_packets;
 		}
 	}
