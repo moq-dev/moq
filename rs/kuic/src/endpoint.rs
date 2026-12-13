@@ -566,15 +566,18 @@ impl Endpoint {
 
 	/// A local connection ID no path of any connection held, which `reserve` routes unless one
 	/// does, or `None` once the generator's space is nearly held, where finding a free one could
-	/// take arbitrarily long
+	/// take arbitrarily long, or once a bounded search found none free
 	fn unused_cid(
 		&mut self,
 		mut reserve: impl FnMut(&mut ConnectionIndex, ConnectionId) -> bool,
 	) -> Option<ConnectionId> {
+		// A generator that overstates its `entropy_bits` can hold far fewer CIDs than `cids_full`
+		// counts on, so the search is bounded too.
+		const MAX_CID_ATTEMPTS: usize = 64;
 		if self.cids_full() {
 			return None;
 		}
-		loop {
+		for _ in 0..MAX_CID_ATTEMPTS {
 			let cid = self.local_cid_generator.generate_cid();
 			if cid.is_empty() {
 				// Zero-length CID; nothing to track
@@ -585,6 +588,7 @@ impl Endpoint {
 				return Some(cid);
 			}
 		}
+		None
 	}
 
 	/// What this end keeps for path `path` of connection `ch`, added for a path it has none for
