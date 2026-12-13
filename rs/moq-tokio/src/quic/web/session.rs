@@ -1950,32 +1950,32 @@ mod tests {
 	/// The peer's CONNECT reset keeps its code rather than being blamed on framing.
 	#[tokio::test]
 	async fn connect_reset_keeps_the_peer_code() {
+		let reset = |code: u64| connect_stream_end(&[0x21, 0x00], move |send| send.reset(code.try_into().unwrap()));
+
+		// H3_REQUEST_CANCELLED is a clean cancel, echoed as code 0 like a FIN.
+		let (err, code) = reset(0x010c).await;
+		assert!(
+			matches!(err, Error::Closed(0, ref reason) if reason.is_empty()),
+			"{err:?}"
+		);
+		assert_eq!(code, web_transport_proto::error_to_http3(0));
+
+		// A WebTransport code decodes and is echoed.
 		let wt7 = web_transport_proto::error_to_http3(7);
-		// H3_REQUEST_CANCELLED is a clean cancel, a WebTransport code decodes, and any other
-		// HTTP/3 code passes through as is.
-		let cases: [(u64, fn(&Error) -> bool, u64); 3] = [
-			(
-				0x010c,
-				|err| matches!(err, Error::Closed(0, reason) if reason.is_empty()),
-				web_transport_proto::error_to_http3(0),
-			),
-			(
-				wt7,
-				|err| matches!(err, Error::Closed(7, reason) if reason.is_empty()),
-				wt7,
-			),
-			(
-				0x0102,
-				|err| matches!(err, Error::Http3 { code: 0x0102, reason } if reason.is_empty()),
-				0x0102,
-			),
-		];
-		for (reset, want, echoed) in cases {
-			let (err, code) =
-				connect_stream_end(&[0x21, 0x00], move |send| send.reset(reset.try_into().unwrap())).await;
-			assert!(want(&err), "reset {reset:#x}: {err:?}");
-			assert_eq!(code, echoed, "reset {reset:#x}");
-		}
+		let (err, code) = reset(wt7).await;
+		assert!(
+			matches!(err, Error::Closed(7, ref reason) if reason.is_empty()),
+			"{err:?}"
+		);
+		assert_eq!(code, wt7);
+
+		// Any other HTTP/3 code passes through as is.
+		let (err, code) = reset(0x0102).await;
+		assert!(
+			matches!(err, Error::Http3 { code: 0x0102, ref reason } if reason.is_empty()),
+			"{err:?}"
+		);
+		assert_eq!(code, 0x0102);
 	}
 
 	#[tokio::test]
