@@ -636,7 +636,9 @@ impl StreamsState {
 		let reset = send.reset(code, 0, true);
 		send.stopped = Some(Stop::Quiesce(code));
 		self.pending.remove(&mut send.slot);
-		pending.reset_stream.extend(reset.map(|reliable_size| (id, reliable_size)));
+		pending
+			.reset_stream
+			.extend(reset.map(|reliable_size| (id, reliable_size)));
 		self.waits.wake_transmit();
 	}
 
@@ -1996,12 +1998,18 @@ mod tests {
 			for index in 0..127 {
 				let id = StreamId::new(Side::Client, dir, index);
 				data(&mut server, id, 0, 1, false);
-				assert_eq!(Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir), Some(id));
+				assert_eq!(
+					Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+					Some(id)
+				);
 			}
 			for index in 127..131 {
 				let id = StreamId::new(Side::Client, dir, index);
 				data(&mut server, id, 0, 1, true);
-				assert_eq!(Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir), Some(id));
+				assert_eq!(
+					Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+					Some(id)
+				);
 				let mut stream = recv(&mut server, &mut pending, id);
 				let mut chunks = stream.test_reader();
 				assert_eq!(chunks.next(1).unwrap().unwrap().len(), 1);
@@ -2056,7 +2064,10 @@ mod tests {
 						for (&id, reader) in ids.iter().zip(&readers) {
 							data(&mut server, id, 0, 0, false);
 							server.waits.register(id, Wait::Read, reader);
-							assert_eq!(Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir), Some(id));
+							assert_eq!(
+								Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+								Some(id)
+							);
 						}
 						for packet in 0..packets {
 							for &id in &ids {
@@ -3838,7 +3849,10 @@ mod tests {
 			// The application meets the skipped streams in order, each getting its slot as it does.
 			for index in 0..3 {
 				let id = StreamId::new(Side::Client, dir, index);
-				assert_eq!(Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir), Some(id));
+				assert_eq!(
+					Streams::new(&mut server, &mut Retransmits::default(), false).accept(dir),
+					Some(id)
+				);
 				assert!(server.recv.contains_key(&id));
 				assert_eq!(server.send.contains_key(&id), dir == Dir::Bi);
 			}
@@ -6254,7 +6268,10 @@ mod tests {
 		);
 		let id = StreamId::new(Side::Client, Dir::Uni, 0);
 		data(&mut server, id, 0, 1, false);
-		assert_eq!(Streams::new(&mut server, &mut Retransmits::default(), false).accept(Dir::Uni), Some(id));
+		assert_eq!(
+			Streams::new(&mut server, &mut Retransmits::default(), false).accept(Dir::Uni),
+			Some(id)
+		);
 		let mut pending = Retransmits::default();
 		let mut stream = recv(&mut server, &mut pending, id);
 		let mut chunks = stream.test_reader();
@@ -6284,7 +6301,10 @@ mod tests {
 		for index in 0..2 {
 			let id = StreamId::new(Side::Client, Dir::Uni, index);
 			data(&mut server, id, 0, 1, true);
-			assert_eq!(Streams::new(&mut server, &mut Retransmits::default(), false).accept(Dir::Uni), Some(id));
+			assert_eq!(
+				Streams::new(&mut server, &mut Retransmits::default(), false).accept(Dir::Uni),
+				Some(id)
+			);
 			let mut stream = recv(&mut server, &mut pending, id);
 			let mut chunks = stream.test_reader();
 			assert_eq!(chunks.next(1).unwrap().unwrap().len(), 1);
