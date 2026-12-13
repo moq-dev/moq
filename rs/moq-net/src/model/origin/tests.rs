@@ -2342,6 +2342,35 @@ fn a_filing_counts_an_escaped_slash_as_part_of_its_segment() {
 	);
 }
 
+/// Filing reads only the scope's members beneath the requested path, and finds the same ones a
+/// scan of every member does, over every pair drawn from one small tree with escapes and
+/// near-sibling names that sort between a path and its children byte-wise.
+#[test]
+fn a_filing_finds_the_members_a_full_scan_does() {
+	const PATHS: [&str; 10] = ["", "a", "a/b", r"a/b\/c", "a/b/c", "a!", "a!/b", "a0", "b", "b/a"];
+	for requested in PATHS {
+		let requested = Path::new(requested).unwrap();
+		for picks in 0u32..1 << PATHS.len() {
+			let scope: Prefixes = (PATHS.iter().enumerate())
+				.filter(|(i, _)| picks & (1 << i) != 0)
+				.map(|(_, prefix)| prefix.parse().unwrap())
+				.collect();
+			let scanned: Vec<(Path, u8)> = match scope.matches(requested.as_str()) {
+				true => vec![(requested.clone(), 0)],
+				false => (scope.iter())
+					.filter_map(|prefix| Path::new(prefix.as_str()).ok())
+					.filter(|prefix| prefix.has_prefix(&requested))
+					.map(|prefix| {
+						let below = (prefix.parts().count() - requested.parts().count()) as u8;
+						(prefix, below)
+					})
+					.collect(),
+			};
+			assert_eq!(filed(&scope, &requested, |_| true), scanned, "{requested} under {scope:?}");
+		}
+	}
+}
+
 /// Claims of one tier filed at different depths that tie through every rank hash on the path
 /// a covering stream presents them at, as a request for that path does, so the stream
 /// advertises what the request resolves to, for every pair of identities.

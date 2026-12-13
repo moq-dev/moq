@@ -1148,3 +1148,43 @@ async fn ended_routes_and_claims_give_back_their_room() {
 		assert!(capacity <= DRAINED, "{table}: {capacity}");
 	}
 }
+
+/// A limit change re-files only the claims a changed prefix reaches, which leaves every
+/// claim filed where re-filing them all would: checked over seeded runs of claims and limits
+/// drawn from one small tree, so they nest, overlap, and repeat.
+#[kio::test]
+async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
+	const PATHS: [&str; 8] = ["a", "a/b", "a/b/c", "a/c", "b", "b/a", "b/a/d", "c"];
+	let mut seed: u64 = 0x5eed_f11e;
+	let mut next = move |below: usize| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed % below as u64) as usize
+	};
+	for _ in 0..32 {
+		let (subscriber, _consumer) = subscriber();
+		let mut routed = asking(&subscriber, &Permit::default());
+		for _ in 0..next(12) {
+			let start = Wire::Start {
+				suffix: PathRef::literal(Path::new(PATHS[next(PATHS.len())]).unwrap()),
+				identity: Identity::random(),
+				claim: claim(0),
+			};
+			routed.receive(start).unwrap();
+		}
+		for _ in 0..8 {
+			let permit = match next(4) {
+				0 => Permit::default(),
+				_ => Permit::limited((0..next(4)).map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap()).collect()),
+			};
+			routed.limit(&permit).unwrap();
+			let scope = permit.limiting(subscriber.origin.allowed());
+			for wire in routed.claims.values() {
+				let path = wire.path.as_ref().unwrap();
+				let filing = super::filing(&subscriber.origin, &routed.root, &scope, path);
+				assert_eq!(wire.filed, filing, "{path} under {permit:?}");
+			}
+		}
+	}
+}
