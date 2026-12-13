@@ -2940,6 +2940,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.resolve(identity, &tier, |_, _| true).map(|(origin, ..)| origin)
 	}
 
+	/// Whether [`Self::pick`] fails a request for `broadcast` because no claim of its
+	/// known tier is available, as when a newer epoch no route reaches outranks the rest,
+	/// rather than because it knows no claim of the tier.
+	pub(crate) fn blocks(&self, (path, identity): &Broadcast<I>) -> bool {
+		let tier = self.tier(path, identity, ancestors(path).rev());
+		!tier.is_empty() && self.resolve(identity, &tier, |_, _| true).is_none()
+	}
+
 	/// The filings a request for `identity` at `path` resolves against, among `filings`,
 	/// which cover it, kept in their order: of the claims the reader shows there, each
 	/// lowered to `path`, those of the best [`precedence`]. Lowered, a claim's Above counts
