@@ -102,6 +102,17 @@ impl Connecting {
 		.await
 	}
 
+	/// The connection before its handshake completes, for a server to send 0.5-RTT data
+	///
+	/// What a server writes through it goes out under its 1-RTT keys, in its first flight when
+	/// written before the driver sends that, so the client holds it once its handshake completes.
+	/// Nothing the client sends arrives sooner: its streams ride 1-RTT packets sent with its
+	/// Finished, as kuic accepts no 0-RTT. Peer certificates still arrive with handshake
+	/// completion, which [`Connection::established`] awaits.
+	pub fn into_half_rtt(mut self) -> Connection {
+		Connection(self.conn.take().expect("used after yielding Ready"))
+	}
+
 	/// The peer's UDP address
 	///
 	/// Will panic if called after `poll` has returned `Ready`.
@@ -128,13 +139,19 @@ impl Future for Connecting {
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = &mut *self;
 		let waiter = this.park.hold(cx);
-		let conn = this.conn.as_ref().expect("used after yielding Ready");
-		let mut state = conn.state.lock();
-		let connected = ready!(state.inner.poll_connected(waiter)).map_err(|err| state.lost_as(err));
-		drop(state);
+		let connected = ready!(poll_established(
+			waiter,
+			this.conn.as_ref().expect("used after yielding Ready")
+		));
 		let conn = this.conn.take().unwrap();
 		Poll::Ready(connected.map(|()| Connection(conn)))
 	}
+}
+
+fn poll_established(waiter: &kio::Waiter, conn: &ConnectionRef) -> Poll<Result<(), Error>> {
+	let mut state = conn.state.lock();
+	let connected = ready!(state.inner.poll_connected(waiter));
+	Poll::Ready(connected.map_err(|err| state.lost_as(err)))
 }
 
 /// A future that drives protocol logic for a connection
@@ -409,6 +426,13 @@ impl Connection {
 		let mut state = self.0.state.lock();
 		let datagram = ready!(state.inner.datagrams().poll_recv(waiter));
 		Poll::Ready(datagram.map_err(|err| state.lost_as(err)))
+	}
+
+	/// Ready once the handshake completes, at once for a connection a [`Connecting`] yielded, or
+	/// with the error that ended it first.
+	#[kio::wrapper]
+	pub fn poll_established(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		poll_established(waiter, &self.0)
 	}
 
 	/// The error the connection closed with, for any reason.
