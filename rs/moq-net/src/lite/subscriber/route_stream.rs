@@ -40,9 +40,20 @@ pub(in crate::lite) struct Publish {
 	pub origin: origin::Consumer,
 	pub auth: crate::auth::Link,
 	pub withdrawal: crate::session::Withdrawal,
-	/// Whether this side's SETUP declared a Node ID: it forwards, and trusts the peer
-	/// with the whole tree.
-	pub routing: bool,
+	pub start: Start,
+}
+
+/// When this side's route layer first asks the peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::lite) enum Start {
+	/// Its SETUP declared a Node ID: it forwards and trusts the peer with the whole tree,
+	/// so it waits for the grant and the peer's SETUP to say how the two route.
+	Routing,
+	/// Its SETUP carried a token: it waits for that token's grant, so it never asks for
+	/// more than the token earns.
+	Granted,
+	/// In its first flight.
+	Now,
 }
 
 /// How long the peer may leave this side's stream unread before the session closes.
@@ -225,13 +236,15 @@ impl RouteStream {
 		}
 	}
 
-	/// File the session with the route nodes. A routing session waits for the grant and the
-	/// peer's SETUP to say how; any other asks at once, reading the peer's answers once
-	/// [`Reading`] allows.
+	/// File the session with the route nodes once [`Start`] allows, reading the peer's
+	/// answers once [`Reading`] does.
 	fn poll_setup(&mut self, waiter: &kio::Waiter) -> Poll<Result<Running, Error>> {
 		let subscriber = &self.subscriber;
-		let (link_cost, routing, priced) = match self.publish.routing {
-			true => {
+		if self.publish.start == Start::Granted {
+			ready!(self.publish.auth.poll_setup_answered(waiter));
+		}
+		let (link_cost, routing, priced) = match self.publish.start {
+			Start::Routing => {
 				// Start from the grant the setup token earns, so the initial set never
 				// advertises something it would end a moment later.
 				ready!(self.publish.auth.poll_setup_answered(waiter));
@@ -242,7 +255,7 @@ impl RouteStream {
 			}
 			// No routes to exchange, so nothing waits on the peer's SETUP: the link is priced
 			// at the default until it says otherwise, before anything it sends is read.
-			false => match subscriber.poll_link_cost(waiter) {
+			Start::Granted | Start::Now => match subscriber.poll_link_cost(waiter) {
 				Poll::Ready(link_cost) => (link_cost, None, true),
 				Poll::Pending => (lite::DEFAULT_COST, None, false),
 			},
@@ -574,7 +587,7 @@ impl Publish {
 				.consume(),
 			auth: crate::auth::Link::new(false),
 			withdrawal: Default::default(),
-			routing: false,
+			start: Start::Now,
 		}
 	}
 }

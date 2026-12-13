@@ -40,12 +40,13 @@ async fn lite07_asks_in_the_first_flight() {
 	options.client_subscribe = Some(client.clone());
 	options.latency = RTT / 2;
 	let pair = connect_mock(options).await;
-	let elapsed = kio::clock::now() - start;
-	assert!(elapsed < RTT, "the handshake took {elapsed:?}");
+	// Everything runs before the sim clock moves on, and the server's SETUP lands a round
+	// trip in at the earliest.
+	kio::clock::sleep((RTT * 3 / 4).saturating_sub(kio::clock::now() - start)).await;
 	assert_eq!(
 		sent(&pair.client_transport, ANNOUNCE_REQUEST),
 		1,
-		"asked after {elapsed:?}"
+		"not asked in the first flight"
 	);
 	kio::clock::timeout(TIMEOUT, client.consume().follow("room", None).unwrap().available())
 		.await
@@ -58,7 +59,12 @@ async fn lite07_asks_in_the_first_flight() {
 /// server's SETUP is still in flight.
 #[kio::test]
 async fn ietf_subscribe_takes_one_round_trip() {
-	for version in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
+	for version in [
+		"moq-transport-18",
+		"moq-transport-20",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
 		let server = spawn_origin();
 		let route = server.route("live/cam", origin::RouteOptions::hidden()).unwrap();
 		let _track = route
