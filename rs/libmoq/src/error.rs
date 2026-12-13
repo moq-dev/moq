@@ -739,7 +739,11 @@ mod tests {
 			),
 			(
 				super::Error::Connect(std::sync::Arc::new(
-					moq_tokio::Error::NoBackend("no enabled transport can dial this URL's scheme").into(),
+					moq_tokio::Error::Undialable {
+						scheme: "ftp".into(),
+						missing: moq_tokio::client::Missing::Transport,
+					}
+					.into(),
 				)),
 				MOQ_RETRY_NEVER,
 			),
