@@ -593,12 +593,14 @@ impl Track {
 		let high = (self.high).and_then(|(restart, high)| (restart == pending.restart).then_some(high));
 		// A keyframe presents after every frame of the groups before it (its leading pictures
 		// present before it but trail it in decode order), which a short group's clock, holding
-		// no more than the depth frames, cannot tell.
+		// no more than the depth frames, cannot tell. The catalog's depth decides, since a rebind
+		// leaves no clock until the keyframe opens one.
 		let stepped = high.is_some_and(|high| pts < high)
 			&& match self.kind {
+				Kind::Video(_) if pending.frame.keyframe => self.timing.reorder.is_some(),
 				Kind::Video(_) => (self.declared)
 					.as_ref()
-					.is_some_and(|clock| pending.frame.keyframe || clock.reorders_past(to_ticks(pts))),
+					.is_some_and(|clock| clock.reorders_past(to_ticks(pts))),
 				_ => true,
 			};
 		if stepped {
@@ -5939,6 +5941,12 @@ mod tests {
 	/// order, each frame presented at `(ms, keyframe)`, clocked as [`super::Track::queue`] clocks
 	/// it: on a clock per group at the catalog `reorder` depth, or inferred when it declares none.
 	async fn video_steps(reorder: Option<usize>, frames: &[(u64, bool)]) -> u64 {
+		rebound_video_steps(reorder, &[frames]).await
+	}
+
+	/// [`video_steps`] over `legs`, each after the first read from a source the catalog rebound
+	/// the track to, which leaves it no declared clock ([`super::Export::rebind`]).
+	async fn rebound_video_steps(reorder: Option<usize>, legs: &[&[(u64, bool)]]) -> u64 {
 		use crate::catalog::hang::Wire;
 		use crate::container::{Kind as MediaKind, Producer};
 
@@ -5953,39 +5961,46 @@ mod tests {
 		)
 		.unwrap();
 		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264));
+		track.timing.reorder = reorder;
 		let arrived = kio::clock::now();
-		for &(at, keyframe) in frames {
-			let mut pending = super::Pending {
-				frame: super::Frame {
-					timestamp: ms(at),
-					decode: None,
-					duration: None,
-					payload: bytes::Bytes::new(),
-					keyframe,
-				},
-				restart: track.steps,
-				skip: track.steps,
-				cut: 0,
-				arrived,
-				read: arrived,
-			};
-			track.steps_back(&mut pending);
-			if pending.restart != track.restart {
-				track.restart = pending.restart;
+		for (leg, frames) in legs.iter().enumerate() {
+			if leg > 0 {
 				track.clock = DecodeClock::default();
-				track.declared = track.declared.take().map(super::DeclaredClock::restart);
+				track.declared = None;
 			}
-			if keyframe {
-				let prior = track.declared.take();
-				track.declared = reorder.map(|depth| super::DeclaredClock::after(prior, depth));
-			}
-			let pts = super::to_ticks(ms(at));
-			match &mut track.declared {
-				Some(clock) => {
-					clock.push(Some((pending, None)), pts, ms(at)).unwrap();
-					while clock.pop(false).unwrap().is_some() {}
+			for &(at, keyframe) in frames.iter() {
+				let mut pending = super::Pending {
+					frame: super::Frame {
+						timestamp: ms(at),
+						decode: None,
+						duration: None,
+						payload: bytes::Bytes::new(),
+						keyframe,
+					},
+					restart: track.steps,
+					skip: track.steps,
+					cut: 0,
+					arrived,
+					read: arrived,
+				};
+				track.steps_back(&mut pending);
+				if pending.restart != track.restart {
+					track.restart = pending.restart;
+					track.clock = DecodeClock::default();
+					track.declared = track.declared.take().map(super::DeclaredClock::restart);
 				}
-				None => track.clock.push((pending, None), pts, arrived, 0),
+				if keyframe {
+					let prior = track.declared.take();
+					track.declared = reorder.map(|depth| super::DeclaredClock::after(prior, depth));
+				}
+				let pts = super::to_ticks(ms(at));
+				match &mut track.declared {
+					Some(clock) => {
+						clock.push(Some((pending, None)), pts, ms(at)).unwrap();
+						while clock.pop(false).unwrap().is_some() {}
+					}
+					None => track.clock.push((pending, None), pts, arrived, 0),
+				}
 			}
 		}
 		track.steps
@@ -6038,6 +6053,13 @@ mod tests {
 		// presents after every frame before it.
 		let short = [(10_000, true), (10_040, false), (9_000, true), (9_040, false)];
 		assert_eq!(video_steps(Some(2), &short).await, 1, "a short group stepped back");
+		// A rebind leaves no clock, but the new source's first keyframe still steps back.
+		let (before, after) = (&short[..2], &short[2..]);
+		assert_eq!(
+			rebound_video_steps(Some(2), &[before, after]).await,
+			1,
+			"a rebound source stepped back"
+		);
 		// Open-GOP leading pictures present before their keyframe, after the group before.
 		let open = [
 			(10_000, true),
