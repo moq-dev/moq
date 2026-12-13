@@ -4848,7 +4848,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 		},
 		gate,
 		datagrams: None,
-		finished: Some(finished),
+		finished: Some(Box::new(finished)),
 	};
 
 	auth.handle().authorize(&crate::auth::Grant::default());
@@ -6452,7 +6452,7 @@ async fn a_narrower_limit_resets_a_subscribe_still_opening() {
 		max_age: None,
 	};
 	let establish = serve.prepare_establish(&mut serving.serving, wire, &Default::default());
-	serving.mode = ServeMode::Establish(establish);
+	serving.mode = ServeMode::Establish(Box::new(establish));
 	let gate_run = serve.gate();
 	let mut running = TrackServeRun {
 		serve,
@@ -6631,7 +6631,7 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 	let reader = serving.serving.subscribe(None);
 	serving.serving.seen_subscription(Some(Subscription::default()));
 	let establish = serve.prepare_establish(&mut serving.serving, wire, &Default::default());
-	serving.mode = ServeMode::Establish(establish);
+	serving.mode = ServeMode::Establish(Box::new(establish));
 
 	drop(reader);
 	serving.abandon_setup();
@@ -6701,7 +6701,7 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 			max_age: None,
 		};
 		let establish = serve.prepare_establish(&mut serving.serving, wire, &Default::default());
-		serving.mode = ServeMode::Establish(establish);
+		serving.mode = ServeMode::Establish(Box::new(establish));
 		let gate_run = serve.gate();
 		let mut running = TrackServeRun {
 			serve,
