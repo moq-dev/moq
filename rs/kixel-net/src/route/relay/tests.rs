@@ -1973,8 +1973,16 @@ fn an_upstream_is_shown_the_closest_unmarked_claim() {
 		matches!(shown.last(), Some((_, Change::Live(claim))) if !claim.marked && !claim.unavailable && claim.cost == 6),
 		"the upstream is shown node 4's claim: {shown:?}"
 	);
-	assert_eq!(router.pick(&broadcast), Some(node(5)), "a plain request takes the closest");
-	assert_eq!(router.pick_for(&broadcast, Some(6)), Some(node(4)), "the upstream's, what it was shown");
+	assert_eq!(
+		router.pick(&broadcast),
+		Some(node(5)),
+		"a plain request takes the closest"
+	);
+	assert_eq!(
+		router.pick_for(&broadcast, Some(6)),
+		Some(node(4)),
+		"the upstream's, what it was shown"
+	);
 	assert!(router.admits(6, node(4), &broadcast));
 
 	let ended = Msg::Claims {
