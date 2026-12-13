@@ -578,8 +578,11 @@ zero, as they are on most labels, and readers default a missing one to zero.
 They never start a session. `expired` counts a verified credential that expired
 before admission. An auth-server or embedded refusal can name a root from a
 verified credential and an optional tier; that root is the refusal's stats label,
-with an absent tier using the default. A refusal without a verified root counts
-under the empty label, never the dialed path. An embedder can also count a refusal
+with an absent tier using the default. A granted credential refused because it caps
+a bitrate the transport cannot enforce (WebSocket, or a gateway without that
+direction's limit) counts as `forbidden` under the grant's own label and tier; a
+cap added to an already-admitted session ends that session instead. A refusal
+without a verified root counts under the empty label, never the dialed path. An embedder can also count a refusal
 with `stats::Handle::refuse`, under the label and tier it resolved. Older readers
 ignore `expired`; newer readers default a missing counter to zero.
 
