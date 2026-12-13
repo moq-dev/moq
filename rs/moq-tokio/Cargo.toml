@@ -96,7 +96,6 @@ tracing-android = "0.2"
 libc = { workspace = true }
 
 [dev-dependencies]
-kuic = { workspace = true, features = ["_fuzz"] }
 anyhow = { workspace = true }
 bytes = { workspace = true }
 chrono = "0.4"
@@ -104,6 +103,7 @@ chrono = "0.4"
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
+kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
