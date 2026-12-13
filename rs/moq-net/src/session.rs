@@ -608,6 +608,10 @@ impl Session {
 	/// subscribe origin limits those rights to its scope. Attaching only a publish origin
 	/// grants none.
 	///
+	/// The read goes directly to the session under its auth grant, not through an attached
+	/// subscribe origin, so the exact paths of
+	/// [`Producer::scope_exact`](crate::origin::Producer::scope_exact) do not limit it.
+	///
 	/// Use a path that stays bound to the same publisher identity for the duration of the
 	/// read. Direct requests name only the path, including when filling a gap in the cache.
 	/// Repeat calls for a path while a handle to it is still held share that broadcast, so
