@@ -10,7 +10,6 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-	ops::Bound,
 	sync::Arc,
 	task::Poll,
 };
@@ -188,6 +187,10 @@ pub(in crate::lite) struct Routed {
 	wants: BTreeMap<Path, Option<crate::model::Snapshot>>,
 	/// The prefixes asked of the peer.
 	asked: BTreeMap<u64, Asked>,
+	/// What the session's key asks the peer for, absolute, the edit in flight included: the
+	/// node's set as [`Self::reask`] last edited it, the only one that does, so a grant change
+	/// reads it without the node's lock or a copy.
+	asking: BTreeSet<Path>,
 	/// Live requests still missing SYNCED, relative to the session like the wants.
 	unsynced: BTreeSet<Path>,
 	/// Current authorized requests without a surviving, synced answer, including unsent ones.
@@ -393,6 +396,7 @@ impl Routed {
 			allowed,
 			wants: BTreeMap::new(),
 			asked: BTreeMap::new(),
+			asking: BTreeSet::new(),
 			unsynced: BTreeSet::new(),
 			missing: BTreeSet::new(),
 			covered: permit.grant().cloned(),
@@ -459,13 +463,13 @@ impl Routed {
 		if self.routing || self.finished || self.silent {
 			return;
 		}
+		debug_assert_eq!(self.asking, self.stream.asking(), "only this edits what the key asks");
 		let wanted = asks(&self.root, &self.permit, &self.wants);
 		// asking includes the edit in flight. Intersect it with live, synced IDs so
 		// neither a retiring parent nor its pending replacement can certify a reader.
-		let asking = self.stream.asking();
 		self.missing = wanted.iter().filter_map(|path| path.strip_prefix(&self.root)).collect();
 		for asked in self.asked.values() {
-			if asked.live && asking.contains(&asked.path) && !self.unsynced.contains(&asked.relative) {
+			if asked.live && self.asking.contains(&asked.path) && !self.unsynced.contains(&asked.relative) {
 				self.missing.remove(&asked.relative);
 			}
 		}
@@ -475,15 +479,18 @@ impl Routed {
 			return;
 		}
 		let edit = relay::Edit {
-			remove: asking.difference(&wanted).cloned().collect(),
-			add: wanted.difference(&asking).cloned().collect(),
+			remove: self.asking.difference(&wanted).cloned().collect(),
+			add: wanted.difference(&self.asking).cloned().collect(),
 		};
 		let regranted = std::mem::take(&mut self.regranted);
 		if edit.remove.is_empty() && edit.add.is_empty() && !regranted {
 			return;
 		}
-		// Refused only for a set with one prefix inside another, which `asks` never builds.
-		let _ = self.stream.ask(edit);
+		// Refused only for a set with one prefix inside another, which `asks` never builds, and
+		// then the node's set stays as it was.
+		if self.stream.ask(edit).is_ok() {
+			self.asking = wanted;
+		}
 	}
 
 	/// Release each snapshot once every request covering its authorized regions has synced.
@@ -968,7 +975,8 @@ impl Routed {
 		if !permit.same_grant(&self.permit) {
 			let all = crate::Prefixes::all();
 			let before = self.permit.grant().unwrap_or(&all);
-			for prefix in crate::auth::differing(before, permit.grant().unwrap_or(&all)) {
+			let (gone, came) = crate::auth::differing(before, permit.grant().unwrap_or(&all));
+			for prefix in gone.into_iter().chain(came) {
 				if let Ok(region) = Path::new(prefix.as_str()) {
 					reask |= reaching(&self.wants, &region).next().is_some();
 				}
@@ -987,7 +995,6 @@ impl Routed {
 					narrow(&mut edit.grant);
 				}
 			}
-			let asking = self.stream.asking();
 			let mut before: HashMap<(Path, crate::Prefix), Gain> = (std::mem::take(&mut self.gained).into_iter())
 				.map(|gain| ((gain.want.clone(), gain.prefix.clone()), gain))
 				.collect();
@@ -996,7 +1003,7 @@ impl Routed {
 				let Ok(absolute) = self.root.join(&region) else {
 					continue;
 				};
-				if overlapping(&asking, &absolute) {
+				if overlapping(&self.asking, &absolute) {
 					self.regranted = true;
 					reask = true;
 				}
@@ -1267,67 +1274,17 @@ fn overlapping(set: &BTreeSet<Path>, region: &Path) -> bool {
 /// and those above a member either holds that the other lacks.
 ///
 /// Costs work in the members that differ, the members of the other scope beneath them, and the
-/// claims it returns, never in the claims both scopes cover alike: a claim beneath a member one
-/// scope lost stays where it is when the other covers it too, so the walk beneath each member
-/// skips the subtrees the other scope's members beneath it cover.
+/// claims it returns, never in the claims both scopes cover alike (see [`route::Moved::reach`]).
 fn moved(
 	by_path: &BTreeMap<Path, BTreeSet<u64>>,
 	root: &Path,
 	before: &crate::Prefixes,
 	after: &crate::Prefixes,
 ) -> BTreeSet<u64> {
-	let mut moved = BTreeSet::new();
-	let absolute = |prefix: &crate::Prefix| Path::new(prefix.as_str()).ok().and_then(|path| root.join(&path).ok());
-	for prefix in crate::auth::differing(before, after) {
-		// A prefix too long for a path holds no claim, and files none.
-		let Some(region) = absolute(prefix) else {
-			continue;
-		};
-		// Above it, a claim files at the members beneath it, which changed.
-		for head in route::heads(&region).filter(|head| *head != region.as_str()) {
-			moved.extend(by_path.get(head).into_iter().flatten());
-		}
-		// At and beneath it, a claim moves only where the other scope covers it otherwise: not
-		// where a member of the other at or above it covers it as this one did, nor within a
-		// member of the other beneath it.
-		let other = match before.iter().any(|member| member == prefix) {
-			true => after,
-			false => before,
-		};
-		if other.matches(prefix.as_str()) {
-			continue;
-		}
-		let skips: BTreeSet<Path> = beneath(other, prefix).filter_map(absolute).collect();
-		moved.extend(by_path.get(&region).into_iter().flatten());
-		let end = (!region.is_empty()).then(|| format!("{region}0"));
-		let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-		let mut from = match region.is_empty() {
-			true => Bound::Excluded(String::new()),
-			false => Bound::Included(format!("{region}/")),
-		};
-		while let Some((path, ids)) = by_path.range::<str, _>((from.as_ref().map(String::as_str), end)).next() {
-			// Past a skipped member's own path lie its siblings, then its subtree.
-			from = match route::heads(path).find(|head| skips.contains(*head)) {
-				Some(skip) if skip != path.as_str() => Bound::Included(format!("{skip}0")),
-				Some(_) => Bound::Excluded(path.to_string()),
-				None => {
-					moved.extend(ids);
-					Bound::Excluded(path.to_string())
-				}
-			};
-		}
-	}
-	moved
-}
-
-/// The members of `prefixes` strictly beneath `prefix`, which sort right after it.
-fn beneath<'a>(prefixes: &'a crate::Prefixes, prefix: &'a crate::Prefix) -> impl Iterator<Item = &'a crate::Prefix> {
-	let members = prefixes.iter().as_slice();
-	let at = members.partition_point(|member| member <= prefix);
-	members[at..].iter().take_while(move |member| {
-		let mut parts = kixel_net::path::parts(member.as_str());
-		kixel_net::path::parts(prefix.as_str()).all(|part| parts.next() == Some(part))
-	})
+	let regions = route::Moved::scopes(root, before, after);
+	(regions.iter().flat_map(|region| region.reach(by_path)))
+		.flat_map(|(_, ids)| ids.iter().copied())
+		.collect()
 }
 
 /// Whether `permit` trusts the peer with the whole tree: neither grant confines it,

@@ -713,20 +713,21 @@ impl Permit {
 	}
 }
 
-/// The members of one set that the other lacks, either way, in one walk of both.
-pub(crate) fn differing<'a>(a: &'a Prefixes, b: &'a Prefixes) -> Vec<&'a crate::Prefix> {
-	let mut differ = Vec::new();
+/// The members `a` holds that `b` lacks, and those `b` holds that `a` lacks, in one walk of
+/// both.
+pub(crate) fn differing<'a>(a: &'a Prefixes, b: &'a Prefixes) -> (Vec<&'a crate::Prefix>, Vec<&'a crate::Prefix>) {
+	let (mut only_a, mut only_b) = (Vec::new(), Vec::new());
 	let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
 	loop {
 		match (a.peek(), b.peek()) {
-			(None, None) => return differ,
+			(None, None) => return (only_a, only_b),
 			(Some(left), Some(right)) if left == right => {
 				a.next();
 				b.next();
 			}
-			(Some(left), Some(right)) if left < right => differ.extend(a.next()),
-			(Some(_), None) => differ.extend(a.next()),
-			(_, Some(_)) => differ.extend(b.next()),
+			(Some(left), Some(right)) if left < right => only_a.extend(a.next()),
+			(Some(_), None) => only_a.extend(a.next()),
+			(_, Some(_)) => only_b.extend(b.next()),
 		}
 	}
 }

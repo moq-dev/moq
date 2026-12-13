@@ -91,17 +91,26 @@ impl<V> Claims<V> {
 		Some(value)
 	}
 
-	/// The claims at or beneath any of `regions`, and with `above`, at a path above one.
-	fn reaching<'a>(&'a self, regions: impl IntoIterator<Item = &'a Path>, above: bool) -> BTreeSet<Named> {
-		let mut keys = BTreeSet::new();
-		for region in regions {
-			let heads = route::heads(region).filter(|head| above || *head == region.as_str());
-			let paths = heads.filter_map(|head| self.paths.get_key_value(head));
-			for (path, identities) in paths.chain(route::below(&self.paths, region)) {
-				keys.extend(identities.iter().map(|identity| (path.clone(), identity.clone())));
-			}
-		}
-		keys
+	/// The claims at or beneath any of `regions`.
+	fn within<'a>(&'a self, regions: impl IntoIterator<Item = &'a Path>) -> BTreeSet<Named> {
+		let paths = (regions.into_iter()).flat_map(|region| {
+			(self.paths.get_key_value(region.as_str()).into_iter()).chain(route::below(&self.paths, region))
+		});
+		Self::named(paths)
+	}
+
+	/// The claims a change at any of `regions` reaches (see [`route::Moved::reach`]).
+	fn reached(&self, regions: &[route::Moved]) -> BTreeSet<Named> {
+		Self::named(regions.iter().flat_map(|region| region.reach(&self.paths)))
+	}
+
+	/// The claims at each path `paths` yields, its identities listed once however often several
+	/// regions reach it.
+	fn named<'a>(paths: impl Iterator<Item = (&'a Path, &'a BTreeSet<Identity>)>) -> BTreeSet<Named> {
+		let paths: BTreeMap<&Path, &BTreeSet<Identity>> = paths.collect();
+		(paths.into_iter())
+			.flat_map(|(path, identities)| identities.iter().map(|identity| (path.clone(), identity.clone())))
+			.collect()
 	}
 }
 
@@ -155,9 +164,9 @@ enum Marker {
 		removed: Vec<Path>,
 		added: usize,
 		regions: Option<BTreeSet<Path>>,
-		/// The absolute regions the change confines the peer to or frees it from: only a
-		/// prefix one reaches reads otherwise.
-		changed: Vec<Path>,
+		/// Where the change confines the peer or frees it: only a prefix one reaches reads
+		/// otherwise.
+		changed: Vec<route::Moved>,
 	},
 }
 
@@ -211,6 +220,8 @@ pub(in crate::lite) struct Answer {
 	/// The peer forwards and is trusted with the whole tree: it is sent routes.
 	routing: bool,
 	mounts: BTreeMap<Source, Mount>,
+	/// The mounts beneath each prefix, by its Prefix ID.
+	mounted: BTreeMap<u64, BTreeSet<Source>>,
 	next_source: Source,
 	/// The mount read first next, so a busy one does not hold the others.
 	turn: Source,
@@ -255,9 +266,9 @@ pub(in crate::lite) struct Answer {
 	live: Claims<(u64, Claim)>,
 	/// What the permit and this handle let the peer be shown, relative to the root.
 	shown: crate::Prefixes,
-	/// The absolute regions where what the peer is shown changed since the last settle: the
-	/// claims there, and above them, are brought in line with the grant once its reads are in.
-	dirty: BTreeSet<Path>,
+	/// The claims to bring in line with the grant once its reads are in: those where what the
+	/// peer is shown changed, and those a read that went told.
+	stale: BTreeSet<Named>,
 	/// The session is leaving: nothing more is sent.
 	withdrawn: bool,
 	/// The peer was sent a route or a claim, which only this stream can end.
@@ -290,7 +301,7 @@ impl Answer {
 			epoch,
 			permit,
 			shown,
-			dirty: BTreeSet::new(),
+			stale: BTreeSet::new(),
 			reads: BTreeSet::new(),
 			regions,
 			markers: VecDeque::new(),
@@ -299,6 +310,7 @@ impl Answer {
 			main,
 			routing,
 			mounts: BTreeMap::new(),
+			mounted: BTreeMap::new(),
 			next_source: MAIN + 1,
 			turn: MAIN,
 			prefixes: BTreeMap::new(),
@@ -491,14 +503,13 @@ impl Answer {
 		}
 	}
 
-	/// Re-derive what the peer is shown from the permit, noting where it changed.
+	/// Re-derive what the peer is shown from the permit, noting the claims whose showing it can
+	/// change: only those at, above, or beneath where it changed, less what both show alike.
 	fn reshow(&mut self) {
 		let shown = self.permit.within(self.origin.allowed());
-		let root = self.origin.root();
-		let changed = (crate::auth::differing(&self.shown, &shown).into_iter())
-			.filter_map(|prefix| Path::new(prefix.as_str()).ok())
-			.filter_map(|prefix| root.join(&prefix).ok());
-		self.dirty.extend(changed);
+		let changed = route::Moved::scopes(self.origin.root(), &self.shown, &shown);
+		self.stale.extend(self.told.reached(&changed));
+		self.stale.extend(self.live.reached(&changed));
 		self.shown = shown;
 	}
 
@@ -512,23 +523,15 @@ impl Answer {
 	fn renarrow(&mut self) -> Result<(), Error> {
 		self.reshow();
 		let regions = Self::confined(&self.origin, &self.permit);
-		let root = Path::empty();
-		let all = BTreeSet::from([root]);
-		let changed: Vec<Path> = (self.regions.as_ref().unwrap_or(&all))
-			.symmetric_difference(regions.as_ref().unwrap_or(&all))
-			.cloned()
-			.collect();
+		let all = BTreeSet::from([Path::empty()]);
+		let changed = route::Moved::between(self.regions.as_ref().unwrap_or(&all), regions.as_ref().unwrap_or(&all));
 		self.regions = regions;
 		let pending = self.request.as_ref();
 		let removing: HashSet<u64> = pending
 			.iter()
 			.flat_map(|request| request.remove.iter().copied())
 			.collect();
-		let mut ids: BTreeSet<u64> = BTreeSet::new();
-		for region in &changed {
-			let above = route::heads(region).filter_map(|head| self.by_path.get(head));
-			ids.extend(above.chain(route::below(&self.by_path, region).map(|(_, id)| id)));
-		}
+		let ids = self.reached(&changed);
 		let prefixes = (ids.iter())
 			.filter(|id| !removing.contains(id))
 			.filter_map(|id| self.prefixes.get(id))
@@ -714,7 +717,9 @@ impl Answer {
 		}
 		self.main.mute();
 		self.mounts.clear();
+		self.mounted.clear();
 		// Nothing more is encoded, so what held the claims goes rather than shrinking.
+		self.stale = BTreeSet::new();
 		self.told = Claims::default();
 		self.routes = HashMap::new();
 		self.live = Claims::default();
@@ -725,6 +730,25 @@ impl Answer {
 	fn region(&self, path: &Path) -> Option<(u64, &Prefix)> {
 		let id = route::heads(path).find_map(|head| self.by_path.get(head))?;
 		Some((*id, &self.prefixes[id]))
+	}
+
+	/// The Prefix IDs of the prefixes a change at any of `changed` reaches.
+	fn reached(&self, changed: &[route::Moved]) -> BTreeSet<u64> {
+		(changed.iter().flat_map(|region| region.reach(&self.by_path)))
+			.map(|(_, id)| *id)
+			.collect()
+	}
+
+	/// Stop reading the mount `source`.
+	fn unmount(&mut self, source: Source) -> Option<Mount> {
+		let mount = self.mounts.remove(&source)?;
+		if let Some(sources) = self.mounted.get_mut(&mount.prefix) {
+			sources.remove(&source);
+			if sources.is_empty() {
+				self.mounted.remove(&mount.prefix);
+			}
+		}
+		Some(mount)
 	}
 
 	/// The node put the peer's request in effect: answer it, drop what the removed
@@ -750,17 +774,18 @@ impl Answer {
 			}
 		}
 		// Their mounts go with them.
-		if !request.remove.is_empty() {
-			let ids: BTreeSet<u64> = request.remove.iter().copied().collect();
-			self.mounts.retain(|_, mount| !ids.contains(&mount.prefix));
+		for id in &request.remove {
+			for source in self.mounted.remove(id).unwrap_or_default() {
+				self.mounts.remove(&source);
+			}
 		}
 		if !removed.is_empty() {
 			// Both ends drop every claim the removed prefixes covered.
-			for key in self.live.reaching(&removed, false) {
+			for key in self.live.within(&removed) {
 				let (announce, _) = self.live.remove(&key).expect("listed above");
 				self.encoder.end(announce);
 			}
-			for key in self.told.reaching(&removed, false) {
+			for key in self.told.within(&removed) {
 				self.told.remove(&key);
 			}
 			// A routing peer asked for the whole tree, and now for nothing.
@@ -822,6 +847,7 @@ impl Answer {
 				holds,
 			};
 			self.mounts.insert(source, mount);
+			self.mounted.entry(id).or_default().insert(source);
 		}
 		Ok(count)
 	}
@@ -836,22 +862,17 @@ impl Answer {
 		removed: Vec<Path>,
 		added: usize,
 		regions: Option<&BTreeSet<Path>>,
-		changed: &[Path],
+		changed: &[route::Moved],
 	) -> Result<(), Error> {
 		// The mounts that go below may release a prefix, whose SYNCED waits for the claims
 		// this change shows in the reads it keeps.
 		self.regranting = Some(added);
-		let mut gone: Vec<Named> = (self.told.reaching(&removed, false).into_iter())
+		let mut gone: Vec<Named> = (self.told.within(&removed).into_iter())
 			.filter(|key| self.told.get(key).is_some_and(|(source, _)| *source == MAIN))
 			.collect();
 		// Each prefix reads what the change before this one showed, so only those a region it
-		// changed reaches read otherwise: at, above, or beneath one.
-		let mut ids: BTreeSet<u64> = BTreeSet::new();
-		for region in changed {
-			let above = route::heads(region).filter_map(|head| self.by_path.get(head));
-			ids.extend(above.chain(route::below(&self.by_path, region).map(|(_, id)| id)));
-		}
-		for id in ids {
+		// changed reaches read otherwise.
+		for id in self.reached(changed) {
 			let Some(prefix) = self.prefixes.get(&id) else {
 				continue;
 			};
@@ -880,17 +901,23 @@ impl Answer {
 			if dropped.is_empty() {
 				continue;
 			}
-			let sources: Vec<Source> = (self.mounts.iter())
-				.filter(|(_, mount)| mount.prefix == id && dropped.contains(&mount.read))
-				.map(|(source, _)| *source)
+			let sources: Vec<Source> = (self.mounted.get(&id).into_iter().flatten())
+				.filter(|source| dropped.contains(&self.mounts[source].read))
+				.copied()
 				.collect();
 			for source in sources {
-				let mount = self.mounts.remove(&source).expect("listed above");
+				let mount = self.unmount(source).expect("listed above");
 				// Its initial set no longer holds the prefix back.
 				if mount.holds.synced() {
 					self.synced(writer, id, 1)?;
 				}
-				let named = self.told.reaching([mount.mount.at()], false).into_iter();
+				// It names what it presents at or beneath the deeper of the read and its mount point,
+				// presenting a claim above the read at the read.
+				let named = match route::within(&mount.read, mount.mount.at()) {
+					true => &mount.read,
+					false => mount.mount.at(),
+				};
+				let named = self.told.within([named]).into_iter();
 				gone.extend(named.filter(|key| self.told.get(key).is_some_and(|(told, _)| *told == source)));
 			}
 		}
@@ -898,7 +925,7 @@ impl Answer {
 		// once the change's reads are in.
 		for key in gone {
 			self.told.remove(&key);
-			self.dirty.insert(key.0);
+			self.stale.insert(key);
 		}
 		self.main.flush();
 		match added {
@@ -922,14 +949,9 @@ impl Answer {
 		Ok(())
 	}
 
-	/// Bring the claims the peer holds or the node told in line with the grant, where what
-	/// the peer is shown changed since the last time: at, beneath, or above such a region,
-	/// since a claim shows where the grant reaches any path it covers.
+	/// Bring the claims a grant change left stale since the last time in line with it.
 	fn resync(&mut self, writer: &mut Writer) -> Result<(), Error> {
-		let dirty = std::mem::take(&mut self.dirty);
-		let mut keys = self.told.reaching(&dirty, true);
-		keys.extend(self.live.reaching(&dirty, true));
-		for key in keys {
+		for key in std::mem::take(&mut self.stale) {
 			// No longer granted, it is lost to the peer: its publisher never ended it.
 			self.sync(writer, key, true)?;
 		}

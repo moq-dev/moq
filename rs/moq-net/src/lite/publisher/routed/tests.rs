@@ -656,6 +656,26 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
 	for (id, asked) in &sim.prefixes {
 		prop_assert!(sim.synced.contains(id), "no SYNCED for {:?} once drained", asked.path);
 	}
+	rederived(&sim.answer)
+}
+
+/// Once everything is out, the answer stands where re-deriving every prefix's reads and every
+/// claim from scratch leaves it, so a grant change that visits only what it reaches missed none.
+fn rederived(answer: &Answer) -> Result<(), TestCaseError> {
+	let mut reads = BTreeSet::new();
+	for prefix in answer.prefixes.values() {
+		let wanted = (prefix.path.as_ref())
+			.map(|path| answer.narrow(answer.regions.as_ref(), path))
+			.unwrap_or_default();
+		prop_assert_eq!(&prefix.reads, &wanted, "the reads of {:?}", prefix.path);
+		reads.extend(wanted);
+	}
+	prop_assert_eq!(&answer.reads, &reads, "what the session's key reads");
+	let keys: BTreeSet<&(Path, Identity)> = answer.told.map.keys().chain(answer.live.map.keys()).collect();
+	for key in keys {
+		let shown = answer.told.contains_key(key) && answer.shows(&key.0);
+		prop_assert_eq!(answer.live.contains_key(key), shown, "whether the peer holds {:?}", key);
+	}
 	Ok(())
 }
 
