@@ -14,7 +14,7 @@ Caused by [moq-dev/moq#10012](https://github.com/moq-dev/moq/pull/10012) (`fix(m
 
 Why it fails:
 - `Engine::acquired` (`rs/moq-mux/src/jitter.rs`) treats a second `Verdict::Growth` hold on a still-suspected track (`suspect.grew`) as fatal `Error::Lag`.
-- The `jitter.rs` unit tests use `LAGGED = 2 s`–`3 s`, so two holds span 4–6 s; `recovery_test.rs` uses `DELAY = 500 ms`, so two holds span only 1 s—shorter than the 2 s `Bottleneck` congestion bursts in `long_faults_hold_their_latency`.
+- The `jitter.rs` unit tests use `LAGGED = 2 s` to `3 s`, so two holds span 4 to 6 s; `recovery_test.rs` uses `DELAY = 500 ms`, so two holds span only 1 s, shorter than the 2 s `Bottleneck` congestion bursts in `long_faults_hold_their_latency`.
 - `run()` in `rs/moq-mux/src/container/ts/recovery_test.rs` panics on `export.next()` (`next.expect("export error")`) before `recover()` calls `Evidence::save(&run)`, discarding `export.ts`, `ledgers.txt`, and `stats.txt` on every export error.
 
 Implementation guidance:
