@@ -882,6 +882,7 @@ trait ErasedSend: Send + Sync {
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 	fn offset(&self) -> Offset;
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>>;
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>);
 	fn unsent(&self, offset: &Offset) -> u64;
 }
 
@@ -1083,6 +1084,10 @@ impl<T: poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync>
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
 		poll::SendStream::poll_acked(self, waiter, own_offset::<T>(offset)).map_err(Error::new)
+	}
+
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		poll::SendStream::observe_acks(self, own_offset::<T>(offset), report)
 	}
 
 	fn unsent(&self, offset: &Offset) -> u64 {
@@ -1345,6 +1350,10 @@ impl poll::SendStream for SendStream {
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
 		self.read(|held| held.stream.poll_acked(waiter, offset))
+	}
+
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.read(|held| held.stream.observe_acks(offset, report))
 	}
 
 	fn unsent(&self, offset: &Offset) -> u64 {

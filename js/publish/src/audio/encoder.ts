@@ -1254,13 +1254,20 @@ async function probe(effect: Effect, config: AudioEncoderConfig, resolved: Resol
 	if (!emitted)
 		return { description: Catalog.Hex.fromBytes(opusHead(rate, channels, preSkip)), shift: Duration.ZERO };
 	const declared = Catalog.Opus.preSkip(emitted);
-	// A wrong pre-skip plays every frame early or late, and nothing downstream can repair it.
-	if (Math.abs(declared - preSkip) > Catalog.Opus.DEFAULT_SAMPLE_RATE / rate) {
-		throw new Error(
-			`the opus encoder declares a pre-skip of ${declared} but delays by ${preSkip} (48 kHz samples)`,
-		);
+	if (Math.abs(declared - preSkip) <= Catalog.Opus.DEFAULT_SAMPLE_RATE / rate) {
+		return { description: Catalog.Hex.fromBytes(emitted), shift: Duration.ZERO };
 	}
-	return { description: Catalog.Hex.fromBytes(emitted), shift: Duration.ZERO };
+	// Chromium declares its lookahead at the input rate rather than 48 kHz, so rescale a pre-skip the
+	// impulse proves is in input samples, keeping the rest of the emitted OpusHead.
+	if (Math.abs(declared - Math.round(delay * rate)) <= 1) {
+		const scaled = Math.round((declared * Catalog.Opus.DEFAULT_SAMPLE_RATE) / rate);
+		if (scaled > 0xffff) throw new Error(`opus pre-skip ${scaled} does not fit in an OpusHead`);
+		const head = emitted.slice();
+		new DataView(head.buffer).setUint16(10, scaled, true);
+		return { description: Catalog.Hex.fromBytes(head), shift: Duration.ZERO };
+	}
+	// A wrong pre-skip plays every frame early or late, and nothing downstream can repair it.
+	throw new Error(`the opus encoder declares a pre-skip of ${declared} but delays by ${preSkip} (48 kHz samples)`);
 }
 
 // An RFC 7845 OpusHead for a mono or stereo stream, as an encoder that emits none would have declared.

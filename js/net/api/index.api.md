@@ -233,7 +233,7 @@ export namespace Connection {
 		readonly auth: Auth.Handle;
 		close(): Promise<void>;
 		readonly closed: Signals.GetPromise<Error | null>;
-		consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
+		consumeBroadcast?(path: Path.Valid | string): Broadcast.Consumer;
 		readonly draining: Signals.GetPromise<Connection.Goaway>;
 		readonly liveness: Signals.Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;

@@ -2256,7 +2256,7 @@ pub(crate) mod tests {
 
 	/// `moq import ts` publishes the feed's own PTS (1.4s into bbb) and anchors the catalog
 	/// clock on it, so the first frame is live on arrival.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn ts_import_anchors_the_catalog_clock_on_arrival() {
 		let (publish, consumer) = ts_stdin();
 		#[cfg_attr(
@@ -2305,7 +2305,7 @@ pub(crate) mod tests {
 
 	/// A solicitation waits for the input's tracks rather than publishing a catalog, which
 	/// would announce a stdin import before it can serve anything.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn echo_rides_the_first_catalog() {
 		let (publish, consumer) = ts_stdin();
 		let echo = hang::catalog::Echo::new(moq_net::path::Relative::new("viewers").unwrap());
@@ -3111,6 +3111,8 @@ pub(crate) mod tests {
 	/// Plain `import ts` refuses a multiplex, naming its programs and the flag that picks one.
 	#[test]
 	fn a_multiplex_is_refused_with_the_programs_and_the_flag() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let (mut publish, _) = ts_stdin();
 		#[cfg_attr(
 			not(feature = "capture"),

@@ -7096,6 +7096,10 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 		self.inner.lock().unwrap().stream.poll_acked(waiter, offset)
 	}
 
+	fn observe_acks(&self, offset: &Self::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.inner.lock().unwrap().stream.observe_acks(offset, report)
+	}
+
 	fn unsent(&self, offset: &Self::Offset) -> u64 {
 		self.inner.lock().unwrap().stream.unsent(offset)
 	}

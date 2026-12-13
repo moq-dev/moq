@@ -525,6 +525,7 @@ async fn objects_after_the_last_pcr_extrapolate_its_rate() {
 /// A catalog without the `mpegts` section has nowhere to list the track.
 #[test]
 fn a_catalog_without_the_section_is_refused() {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	assert!(

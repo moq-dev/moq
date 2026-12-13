@@ -23,6 +23,7 @@ impl Drop for Relay {
 }
 
 async fn relay() -> Relay {
+	kio::clock::host_time(); // a real relay on real sockets
 	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();
 	config.drain_timeout = Some(Duration::ZERO.into());

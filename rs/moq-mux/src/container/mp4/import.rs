@@ -1158,6 +1158,7 @@ mod tests {
 	/// More media ahead of the `moov` than the import holds is refused.
 	#[test]
 	fn media_past_the_bound_before_the_moov_is_refused() {
+		let _clock = crate::clock::mock();
 		let (mut import, _catalog, _consumer) = import();
 		// An `mdat` running to the end of the file.
 		import.decode(&[0, 0, 0, 0, b'm', b'd', b'a', b't']).unwrap();
@@ -1193,6 +1194,7 @@ mod tests {
 	/// Input that ends before a sample it lists, or before the `moov`, fails the finish.
 	#[test]
 	fn a_truncated_file_fails_its_finish() {
+		let _clock = crate::clock::mock();
 		let data = include_bytes!("test_data/faststart.mp4");
 		let (mut import, catalog, _consumer) = import();
 		import.decode(&data[..data.len() - 100]).unwrap();
@@ -1296,6 +1298,7 @@ mod tests {
 	/// A file whose every track is skipped fails with why the first one was.
 	#[test]
 	fn a_file_of_skipped_tracks_says_why() {
+		let _clock = crate::clock::mock();
 		let mut tables = stbl(1);
 		tables.stsd.codecs.push(tables.stsd.codecs[0].clone());
 		let mut data = mdat(1);
@@ -1310,6 +1313,7 @@ mod tests {
 	/// A sample stored before the one published ahead of it is refused, since the bytes went by.
 	#[test]
 	fn samples_out_of_file_order_are_refused() {
+		let _clock = crate::clock::mock();
 		let mut tables = stbl(2);
 		tables.stsc.entries[0].samples_per_chunk = 1;
 		tables.stco = Some(mp4_atom::Stco {
@@ -1798,6 +1802,7 @@ mod tests {
 	/// past their media can't queue samples without end.
 	#[test]
 	fn a_fragment_before_the_last_ones_media_is_refused() {
+		let _clock = crate::clock::mock();
 		let mut data = empty_moov(vec![opus(1)]);
 		let first = fragment(data.len() as u64, &[1], 0);
 		// The first `moof` without its `mdat`.
@@ -1901,6 +1906,7 @@ mod tests {
 	/// named the box, but a suffix too short to name one is skipped.
 	#[test]
 	fn a_metadata_header_cut_short_fails_the_finish() {
+		let _clock = crate::clock::mock();
 		let data = include_bytes!("test_data/faststart.mp4");
 		for (suffix, refused) in [
 			(&[0, 0, 0, 1, b'm', b'o', b'o', b'f', 0][..], true),
@@ -2173,6 +2179,7 @@ mod tests {
 	/// any of the sample's bytes arrive.
 	#[test]
 	fn a_fragment_sample_larger_than_a_frame_is_refused_with_its_moof() {
+		let _clock = crate::clock::mock();
 		let mut data = empty_moov(vec![opus(1)]);
 		let start = data.len();
 		let fragment = long_fragment(start as u64, 1, fmp4::MAX_HELD_BYTES as u32 + 1, 0);
@@ -2190,6 +2197,7 @@ mod tests {
 	/// A sample larger than a frame holds is refused before its bytes are held.
 	#[test]
 	fn a_sample_larger_than_a_frame_is_refused() {
+		let _clock = crate::clock::mock();
 		let mut tables = stbl(1);
 		tables.stsz.samples = mp4_atom::StszSamples::Identical {
 			count: 1,

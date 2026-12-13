@@ -148,6 +148,10 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 		self.0.poll_acked(waiter, offset)
 	}
 
+	fn observe_acks(&self, offset: &Self::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.0.observe_acks(offset, report)
+	}
+
 	fn unsent(&self, offset: &Self::Offset) -> u64 {
 		self.0.unsent(offset)
 	}

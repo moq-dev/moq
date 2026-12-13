@@ -1,6 +1,6 @@
 import { Unsupported } from "../auth.ts";
 import { type AuthWire, decodePrefixes, encodePrefixes, type WireGrant, type WireReply } from "../auth_session.ts";
-import { ProtocolViolation, SessionCode, SessionError } from "../error.ts";
+import { ProtocolViolation, peerEnded, SessionCode, SessionError } from "../error.ts";
 import type * as Path from "../path.ts";
 import { type Reader, Stream, type Writer } from "../stream.ts";
 import { decodeUtf8 } from "../util/utf8.ts";
@@ -186,6 +186,10 @@ export class LiteAuthWire implements AuthWire {
 		await stream.writer.u53(StreamId.Auth);
 		await new AuthMessage(token).encode(stream.writer, this.#version);
 		return stream;
+	}
+
+	gone(err: unknown): boolean {
+		return peerEnded(this.#quic, err);
 	}
 
 	async read(stream: Stream): Promise<WireReply | undefined> {

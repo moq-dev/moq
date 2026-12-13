@@ -192,6 +192,10 @@ impl Stream {
 		self.half.acked_len()
 	}
 
+	pub(crate) fn observe_acks(&self, offset: Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.half.observe_acks(offset, report)
+	}
+
 	/// How many leading bytes went out at least once. See [`kuic::send::Stream::sent_len`].
 	pub(crate) fn sent_len(&self) -> u64 {
 		self.half.sent_len()
@@ -268,6 +272,10 @@ impl Finished {
 	/// How many leading bytes the peer acknowledged. See [`Stream::acked_len()`].
 	pub(crate) fn acked_len(&self) -> u64 {
 		self.half.acked_len()
+	}
+
+	pub(crate) fn observe_acks(&self, offset: Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.half.observe_acks(offset, report)
 	}
 
 	/// How many leading bytes went out at least once. See [`Stream::sent_len()`].
@@ -403,6 +411,14 @@ impl Half {
 			conn: self.stream.conn.stable_id(),
 			id: self.stream.id,
 		}
+	}
+
+	fn observe_acks(&self, offset: Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.own(&offset);
+		let mut conn = self.stream.conn.state.lock();
+		conn.inner
+			.send_stream(self.stream.id)
+			.observe_acks(offset.inner, report);
 	}
 
 	/// How many leading bytes the peer acknowledged, each counted once.

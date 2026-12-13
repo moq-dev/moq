@@ -495,11 +495,10 @@ bucket's `paths` count. A changed label moves later presence and bytes; bytes
 before the change remain under the old label. Older readers ignore these fields
 and newer readers default missing fields to zero.
 
-`sent_bytes` counts sent payload once the peer acknowledged it, so payload on a
-stream reset before its acknowledgment, as when a subscriber skips stale groups,
-switches tracks, or leaves, never counts. `transmitted_bytes` counts the same
-payload once it first went out on the wire instead: what a reset discarded after
-it went out still counts, what was still queued in the transport does not, and a
+`sent_bytes` counts acknowledged payload. On native QUIC, a delayed
+acknowledgment can still add to this counter while a stream reset settles.
+Use `transmitted_bytes` to count payload when it first went out on the wire,
+including bytes that never arrive. Queued bytes do not count, and a
 retransmit counts nothing more. Between two readouts, the `wire_tx` delta minus
 the `transmitted_bytes` delta is then transport overhead alone: framing,
 acknowledgments, control, and retransmits. Take deltas, never the absolute
