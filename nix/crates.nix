@@ -129,7 +129,7 @@ let
       # As cargo does, LTO a library only when all its crate types allow it
       # (moq-gst's cdylib is also an rlib), and compile a dependency to bitcode
       # alone only when everything linking it uses LTO. A root without a crate
-      # type links only its binaries.
+      # type links only its binaries, so its own lib is bitcode alone too.
       rootTypes = generated.internal.crates.${root}.type or null;
       libLto = rootTypes != null && lib.all (t: t == "staticlib" || t == "cdylib") rootTypes;
       bitcode = (rootTypes == null || libLto) && !isRoot && !(hostKeys ? ${key crate});
