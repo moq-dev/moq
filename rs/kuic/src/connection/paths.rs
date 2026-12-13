@@ -473,7 +473,12 @@ impl<R: Route> Path<R> {
 	/// The new controllers hear nothing of the packets sent before: the old stamps go unread, a
 	/// late ACK of an earlier loss undoes no response of theirs, and the peer's CE count stays the
 	/// old controllers' until it passes every mark those packets could still bring.
-	pub(super) fn rebuild_congestion(&mut self, now: Instant, mut seed: impl FnMut() -> u64, config: &transport::Config) {
+	pub(super) fn rebuild_congestion(
+		&mut self,
+		now: Instant,
+		mut seed: impl FnMut() -> u64,
+		config: &transport::Config,
+	) {
 		// The old controller's wait ends with it, as a replaced 4-tuple's does.
 		self.observe_congestion(now, true);
 		self.data.rebuild_congestion(now, seed(), config);

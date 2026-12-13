@@ -85,10 +85,7 @@ impl Factory for Recorders {
 
 /// A pair whose ends build controllers from `congestion`, connected over one path or, with
 /// `many`, having negotiated multipath
-fn connected(
-	many: bool,
-	congestion: Arc<dyn Factory + Send + Sync>,
-) -> (Pair, ConnectionHandle, ConnectionHandle) {
+fn connected(many: bool, congestion: Arc<dyn Factory + Send + Sync>) -> (Pair, ConnectionHandle, ConnectionHandle) {
 	let mut server = server_config();
 	let mut client = client_config();
 	for transport in [&mut server.transport, &mut client.transport] {
@@ -119,7 +116,9 @@ fn flights_then_feedback(many: bool, swap: bool) -> (Arc<Mutex<Log>>, [Instant; 
 		.open(Dir::Uni, Default::default())
 		.unwrap();
 
-	pair.client_send(client_ch, s).write(&mut &[0xab; 16 * 1024][..]).unwrap();
+	pair.client_send(client_ch, s)
+		.write(&mut &[0xab; 16 * 1024][..])
+		.unwrap();
 	let first = pair.time;
 	pair.drive_client();
 	assert!(pair.server.inbound.len() > 4, "a flight of several packets");
@@ -129,7 +128,9 @@ fn flights_then_feedback(many: bool, swap: bool) -> (Arc<Mutex<Log>>, [Instant; 
 		assert!(pair.step(), "the client declares the late packet lost");
 	}
 
-	pair.client_send(client_ch, s).write(&mut &[0xcd; 16 * 1024][..]).unwrap();
+	pair.client_send(client_ch, s)
+		.write(&mut &[0xcd; 16 * 1024][..])
+		.unwrap();
 	let second = pair.time;
 	pair.drive_client();
 	assert!(pair.server.inbound.len() > 4, "a flight of several packets");
@@ -170,8 +171,14 @@ fn feedback_reaches_the_controller_that_sent() {
 		let (log, [first, second], _) = flights_then_feedback(many, false);
 		let log = log.lock().unwrap();
 		assert!(log.lost.contains(&first), "many={many}: hears the first flight's loss");
-		assert!(log.acked.contains(&second), "many={many}: hears the second flight acknowledged");
-		assert!(log.ce.contains(&second), "many={many}: hears the second flight's CE marks");
+		assert!(
+			log.acked.contains(&second),
+			"many={many}: hears the second flight acknowledged"
+		);
+		assert!(
+			log.ce.contains(&second),
+			"many={many}: hears the second flight's CE marks"
+		);
 		assert!(log.spurious > 0, "many={many}: hears the loss was spurious");
 	}
 }
@@ -224,7 +231,11 @@ fn migration_after_swap_builds_from_the_new_factory() {
 		pair.client_conn_mut(client_ch).ping();
 		pair.drive();
 		assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
-		assert_eq!(new.built(), 2, "many={many}: the new address builds from the new factory");
+		assert_eq!(
+			new.built(),
+			2,
+			"many={many}: the new address builds from the new factory"
+		);
 		let migrated = new.log(1);
 		assert!(
 			!migrated.lock().unwrap().sent.is_empty(),

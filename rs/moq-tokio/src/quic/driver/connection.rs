@@ -184,7 +184,8 @@ impl Future for ConnectionDriver {
 		// A new target waits for the next poll: probing only resends data in flight, so it has
 		// nothing to send until a write or an ACK polls anyway. A controller that never probes
 		// ignores it.
-		conn.inner.set_probe_target(this.conn.shared.probe.target().as_bps() / 8);
+		conn.inner
+			.set_probe_target(this.conn.shared.probe.target().as_bps() / 8);
 		let mut keep_going = conn.drive_transmit(waiter, cx).inspect_err(|_| {
 			// Transmit failed, so close the connection and clean state before returning the error.
 			if !conn.inner.is_closed() {

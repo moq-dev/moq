@@ -83,20 +83,13 @@ async fn request_congestion_is_per_session() {
 		while let Ok(request) = server.accept().await {
 			let counts = Arc::new(Counts::default());
 			let path = request.path().to_string();
-			let session = request
-				.with_congestion(counting(&counts))
-				.ok()
-				.await
-				.expect("accept");
+			let session = request.with_congestion(counting(&counts)).ok().await.expect("accept");
 			let _ = accepted.send((path, counts, session));
 		}
 	});
 
 	let client = client();
-	let (a, b) = tokio::join!(
-		client.clone().connect(url("/a")),
-		client.clone().connect(url("/b"))
-	);
+	let (a, b) = tokio::join!(client.clone().connect(url("/a")), client.clone().connect(url("/b")));
 	let _connections = (a.expect("dial /a"), b.expect("dial /b"));
 
 	let mut seen = Vec::new();
@@ -106,8 +99,15 @@ async fn request_congestion_is_per_session() {
 			.expect("accept timed out")
 			.expect("server stopped");
 		seen.push(path);
-		assert_eq!(counts.built.load(Ordering::Relaxed), 1, "one controller for the one path");
-		assert!(counts.sent.load(Ordering::Relaxed) > 0, "the session's own controller sent its SETUP");
+		assert_eq!(
+			counts.built.load(Ordering::Relaxed),
+			1,
+			"one controller for the one path"
+		);
+		assert!(
+			counts.sent.load(Ordering::Relaxed) > 0,
+			"the session's own controller sent its SETUP"
+		);
 		drop(session);
 	}
 	seen.sort();
