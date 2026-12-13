@@ -6404,7 +6404,50 @@ struct RouteNode {
 	/// Interests at this node or below, so finding the narrower ones a change
 	/// covers or uncovers walks only the subtrees holding one.
 	interests_below: usize,
+	/// The routes above this prefix as cursors rooted exactly here rank them, while one is.
+	rooted: Option<Box<Rooted>>,
+	/// Cursor roots at this node or below, so a route change finds the ones it ranks
+	/// beneath it walking only the subtrees holding one.
+	roots_below: usize,
 	children: HashMap<String, RouteNode>,
+}
+
+/// The live routes filed above a cursor root, in the order its root row ranks them (see
+/// [`RouteTable::best_at_root`]). That order hashes the root, not the prefix each route is filed
+/// at, so the routes cannot share their own node's ranking: each root keeps its own, updated as
+/// a route arrives, changes, or leaves, so a cursor's root row costs work in the routes ranked
+/// ahead of its winner, never in every route stacked above it.
+struct Rooted {
+	/// The absolute root.
+	root: Path,
+	/// The cursors rooted here.
+	cursors: usize,
+	/// Each live route above the root by its [`Rooted::key`], with how deep it is filed.
+	ranked: BTreeSet<(RootKey, usize)>,
+}
+
+/// How a root row ranks a route filed above the root: the most specific claim, then one that
+/// serves the root, then [`route_order`] resolving it. Lower wins.
+type RootKey = (Reverse<usize>, bool, RouteOrder);
+
+impl Rooted {
+	fn key(root: &Path, entry: &RouteEntry) -> RootKey {
+		(Reverse(entry.specificity()), !entry.serves(root), route_order(root, entry))
+	}
+
+	/// File `entry`, `depth` segments deep, if live.
+	fn insert(&mut self, depth: usize, entry: &RouteEntry) {
+		if entry.live() {
+			self.ranked.insert((Self::key(&self.root, entry), depth));
+		}
+	}
+
+	/// Undo [`Self::insert`] of `entry`, as it was filed.
+	fn remove(&mut self, depth: usize, entry: &RouteEntry) {
+		if entry.live() {
+			self.ranked.remove(&(Self::key(&self.root, entry), depth));
+		}
+	}
 }
 
 /// The routes announced at one prefix, indexed so that a route arriving, changing, or
@@ -6837,20 +6880,35 @@ impl Entries {
 	/// Whether the visible `entry` wins among its identity's routes: no route supersedes it,
 	/// and it is no standby to its showing's closest way.
 	fn wins(&self, entry: &RouteEntry, visible: &impl Fn(&RouteEntry) -> bool) -> bool {
-		let superseded = |entry: &RouteEntry| {
-			self.of(&entry.identity)
-				.any(|other| other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(other))
-		};
-		let standby = entry.node.is_some() && !entry.lane.primary;
-		!superseded(entry)
-			&& (!standby
-				|| !self.of(&entry.identity).any(|other| {
-					other.node.is_some()
-						&& other.lane.primary
-						&& other.lane.lifecycle == entry.lane.lifecycle
-						&& visible(other) && !superseded(other)
-				}))
+		let routes = self.of(&entry.identity).map(|other| (self, other));
+		wins(entry, routes, &|_: &Entries, other: &RouteEntry| visible(other))
 	}
+}
+
+/// Whether `entry` wins among `routes`, its identity's routes, each with its node, of which
+/// only those `visible` admits count: none supersedes it on its claim (see [`Epochs`]), and it
+/// is no standby to a closest way among them that nothing supersedes (see [`Closest`]).
+/// `visible` is asked last, of only the routes that would otherwise decide: it walks paths.
+fn wins<'a>(
+	entry: &RouteEntry,
+	routes: impl Iterator<Item = (&'a Entries, &'a RouteEntry)> + Clone,
+	visible: &impl Fn(&Entries, &RouteEntry) -> bool,
+) -> bool {
+	let superseded = |entry: &RouteEntry| {
+		(routes.clone()).any(|(entries, other)| {
+			other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(entries, other)
+		})
+	};
+	let standby = entry.node.is_some() && !entry.lane.primary;
+	!superseded(entry)
+		&& (!standby
+			|| !routes.clone().any(|(entries, other)| {
+				other.node.is_some()
+					&& other.lane.primary
+					&& other.lane.lifecycle == entry.lane.lifecycle
+					&& visible(entries, other)
+					&& !superseded(other)
+			}))
 }
 
 /// What [`Entries::best`] needs of one identity's visible routes.
@@ -7190,6 +7248,7 @@ struct Below {
 	watches: usize,
 	snapshots: usize,
 	interests: usize,
+	roots: usize,
 }
 
 impl Below {
@@ -7198,6 +7257,7 @@ impl Below {
 		watches: 0,
 		snapshots: 0,
 		interests: 0,
+		roots: 0,
 	};
 	const CURSOR: Self = Self {
 		cursors: 1,
@@ -7215,6 +7275,10 @@ impl Below {
 		interests: 1,
 		..Self::NONE
 	};
+	const ROOT: Self = Self {
+		roots: 1,
+		..Self::NONE
+	};
 }
 
 impl RouteNode {
@@ -7225,6 +7289,7 @@ impl RouteNode {
 			&& self.watches.is_empty()
 			&& self.snapshots.is_empty()
 			&& self.interests == 0
+			&& self.rooted.is_none()
 			&& self.children.is_empty()
 	}
 
@@ -7243,6 +7308,7 @@ impl RouteNode {
 		self.watches_below += below.watches;
 		self.snapshots_below += below.snapshots;
 		self.interests_below += below.interests;
+		self.roots_below += below.roots;
 		match parts.next() {
 			None => self,
 			Some(part) => self.children.entry(part.to_string()).or_default().reach(parts, below),
@@ -7273,6 +7339,7 @@ impl RouteNode {
 		self.watches_below -= below.watches;
 		self.snapshots_below -= below.snapshots;
 		self.interests_below -= below.interests;
+		self.roots_below -= below.roots;
 		Some(result)
 	}
 
@@ -7333,6 +7400,29 @@ impl RouteNode {
 		out.extend(&self.snapshots);
 		for child in self.children.values() {
 			child.collect_snapshots(out);
+		}
+	}
+
+	/// Collect the cursor roots strictly beneath this node, skipping subtrees with none: the
+	/// ones a route filed here ranks at. Lends the node's routes alongside, for a change to them.
+	fn collect_roots<'a>(&'a mut self, out: &mut Vec<&'a mut Rooted>) -> &'a mut Entries {
+		// Checked first, so a node with many children and no root beneath walks none of them.
+		if self.roots_below != self.rooted.as_ref().map_or(0, |rooted| rooted.cursors) {
+			Self::collect_child_roots(&mut self.children, out);
+		}
+		&mut self.entries
+	}
+
+	fn collect_child_roots<'a>(children: &'a mut HashMap<String, RouteNode>, out: &mut Vec<&'a mut Rooted>) {
+		for child in children.values_mut() {
+			if child.roots_below == 0 {
+				continue;
+			}
+			let beneath = child.roots_below != child.rooted.as_ref().map_or(0, |rooted| rooted.cursors);
+			out.extend(child.rooted.as_deref_mut());
+			if beneath {
+				Self::collect_child_roots(&mut child.children, out);
+			}
 		}
 	}
 
@@ -7464,15 +7554,15 @@ impl RouteTable {
 	/// wherever each claim of that tier is filed, so the stream advertises what a request for
 	/// `root` resolves to. One that cannot serve `root`, such as a broadcast published above it,
 	/// still shadows broader claims but ranks behind every tier-mate that can. Only
-	/// `node.is_none()` routes are walked at `root` when `own`.
+	/// `node.is_none()` routes are walked at `root` when `own`. Asked only of a root a cursor
+	/// registered with [`Self::add_root`].
 	///
 	/// The routes filed at `root` are walked in its node's ranking, which orders them as a
-	/// request for `root` does, so a peer stacking claims there costs work only in those ranked
-	/// above the winner. The routes filed above `root` are scanned whole: their order depends on
-	/// the path resolved, as [`Self::best_route`]'s does. Epochs and closest ways are judged
-	/// across both, since a claim filed at `root` but shown above it is in the same tier, and
-	/// the same claim, as one filed where it is shown. Allocates nothing unless an epoch above 0
-	/// or a standby way is in play, as [`Epochs`] and [`Closest`] do.
+	/// request for `root` does, and those filed above it in the root's own ([`Rooted`]), so a
+	/// peer stacking claims costs work only in those ranked ahead of the winner. Epochs and
+	/// closest ways are judged across both, since a claim filed at `root` but shown above it is
+	/// in the same tier, and the same claim, as one filed where it is shown: each candidate's
+	/// identity is scanned at every filing. Allocates nothing.
 	fn best_at_root<'a>(
 		&'a self,
 		root: &Path,
@@ -7480,42 +7570,54 @@ impl RouteTable {
 		visible: impl Fn(&Entries, &RouteEntry) -> bool,
 	) -> Option<&'a RouteEntry> {
 		let visible = &visible;
-		let at = self.node(root);
-		// Walked lazily rather than through [`Self::split`], which allocates: the announce sync
-		// asks this per cursor presenting a prefix as its root.
-		let ancestors = {
-			let mut parts = root.parts();
-			let mut next = Some(&self.root);
-			std::iter::from_fn(move || {
-				let node = next?;
-				next = node.children.get(parts.next()?);
-				Some(&node.entries)
-			})
-		};
-		let above =
-			(ancestors.clone()).flat_map(move |entries| (entries.iter()).filter(move |entry| visible(entries, entry)));
-		// The routes at the root of an identity also filed above it, which its epochs and
-		// closest ways are judged across. The rest at the root are judged there alone.
-		let shared = (ancestors.flat_map(|entries| entries.identities.keys()))
-			.flat_map(move |identity| at.into_iter().flat_map(move |entries| entries.of(identity)))
-			.filter(move |entry| at.is_some_and(|entries| visible(entries, entry)));
-		let candidates = above.clone().chain(shared);
-		let epochs = Epochs::of(candidates.clone());
-		let closest = Closest::of(candidates.filter(|entry| !epochs.superseded(entry)));
-		let wins = |entry: &RouteEntry| !epochs.superseded(entry) && !closest.standby(entry);
-
-		let key = |entry: &RouteEntry| {
-			(
-				Reverse(entry.specificity()),
-				!entry.serves(root),
-				route_order(root, entry),
-			)
-		};
-		let best_above = above.filter(|entry| wins(entry)).min_by_key(|entry| key(entry));
+		let at = self.root.find(root.parts());
+		let rooted = at.and_then(|node| node.rooted.as_deref());
+		debug_assert!(rooted.is_some(), "no cursor registered the root {root}");
+		let best_above = (rooted.into_iter().flat_map(|rooted| &rooted.ranked)).find_map(
+			|((_, _, (_, _, Reverse(id))), depth)| {
+				let entries = self.ancestors(root).nth(*depth)?;
+				let entry = entries.get(*id)?;
+				(visible(entries, entry) && wins(entry, self.shown(root, &entry.identity), visible)).then_some(entry)
+			},
+		);
 		// A route at the root that loses to one above, superseded or standing by, supersedes
 		// and stands for nothing the routes judged with it do not, so it ranks as if hidden.
-		let best_at = at.and_then(|entries| entries.best(own, |entry| visible(entries, entry) && wins(entry)));
-		best_above.into_iter().chain(best_at).min_by_key(|entry| key(entry))
+		let best_at = at.and_then(|node| {
+			let entries = &node.entries;
+			entries.best(own, |entry| {
+				visible(entries, entry) && wins(entry, self.shown(root, &entry.identity), visible)
+			})
+		});
+		best_above
+			.into_iter()
+			.chain(best_at)
+			.min_by_key(|entry| Rooted::key(root, entry))
+	}
+
+	/// The routes filed above `root`, shallowest first. Walked lazily rather than through
+	/// [`Self::split`], which allocates: the announce sync asks this per cursor presenting a
+	/// prefix as its root.
+	fn ancestors<'b>(&'b self, root: &Path) -> impl Iterator<Item = &'b Entries> + Clone {
+		let mut parts = root.parts();
+		let mut next = Some(&self.root);
+		std::iter::from_fn(move || {
+			let node = next?;
+			next = node.children.get(parts.next()?);
+			Some(&node.entries)
+		})
+	}
+
+	/// The routes of `identity`, each with its node, whose epochs and closest ways a root row
+	/// at `root` judges together: those filed above it, and when any is, those filed at it too.
+	/// The routes at the root of an identity filed nowhere above are judged there alone.
+	fn shown<'b>(
+		&'b self,
+		root: &Path,
+		identity: &'b Identity,
+	) -> impl Iterator<Item = (&'b Entries, &'b RouteEntry)> + Clone {
+		let filed = self.ancestors(root).any(|entries| entries.identities.contains_key(identity));
+		let at = self.node(root).filter(|_| filed);
+		(self.ancestors(root).chain(at)).flat_map(move |entries| entries.of(identity).map(move |entry| (entries, entry)))
 	}
 
 	/// Whether the live route `id` still covers `path`.
@@ -7528,13 +7630,13 @@ impl RouteTable {
 		self.root.find(prefix.parts()).map(|node| &node.entries)
 	}
 
-	/// The routes announced exactly at `prefix`, for a change in place.
-	fn node_mut(&mut self, prefix: &Path) -> Option<&mut Entries> {
+	/// The node at `prefix`, for a change in place.
+	fn node_mut(&mut self, prefix: &Path) -> Option<&mut RouteNode> {
 		let mut node = &mut self.root;
 		for part in prefix.parts() {
 			node = node.children.get_mut(part)?;
 		}
-		Some(&mut node.entries)
+		Some(node)
 	}
 
 	/// Every route in the table, for the teardown.
@@ -7546,8 +7648,15 @@ impl RouteTable {
 
 	/// Add a route at its prefix, creating the nodes down to it.
 	fn insert(&mut self, entry: RouteEntry) {
-		let node = self.root.reach(entry.prefix.parts(), Below::NONE);
-		node.entries.insert(entry);
+		let mut roots = Vec::new();
+		let entries = (self.root.reach(entry.prefix.parts(), Below::NONE)).collect_roots(&mut roots);
+		if !roots.is_empty() {
+			let depth = entry.prefix.parts().count();
+			for rooted in roots {
+				rooted.insert(depth, &entry);
+			}
+		}
+		entries.insert(entry);
 	}
 
 	/// The route `id` announced at `prefix`.
@@ -7555,16 +7664,78 @@ impl RouteTable {
 		self.node(prefix)?.get(id)
 	}
 
-	/// Change the route `id` announced at `prefix` in place.
+	/// Change the route `id` announced at `prefix` in place, re-ranking it at the cursor roots
+	/// beneath.
 	fn edit<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
-		self.node_mut(prefix)?.edit(id, f)
+		let mut roots = Vec::new();
+		let entries = self.node_mut(prefix)?.collect_roots(&mut roots);
+		if roots.is_empty() {
+			return entries.edit(id, f);
+		}
+		let depth = prefix.parts().count();
+		for rooted in &mut roots {
+			rooted.remove(depth, entries.get(id)?);
+		}
+		let result = entries.edit(id, f)?;
+		let entry = entries.get(id)?;
+		for rooted in roots {
+			rooted.insert(depth, entry);
+		}
+		Some(result)
 	}
 
 	/// Take the route `id` out of `prefix`, pruning the nodes it leaves empty.
 	fn remove(&mut self, prefix: &Path, id: u64) -> Option<RouteEntry> {
 		self.root
-			.edit(prefix.parts(), Below::NONE, |node| node.entries.remove(id))
+			.edit(prefix.parts(), Below::NONE, |node| {
+				let mut roots = Vec::new();
+				let entry = node.collect_roots(&mut roots).remove(id)?;
+				if !roots.is_empty() {
+					let depth = prefix.parts().count();
+					for rooted in roots {
+						rooted.remove(depth, &entry);
+					}
+				}
+				Some(entry)
+			})
 			.flatten()
+	}
+
+	/// Count a cursor rooted at the absolute `root`, ranking the routes above it for its root
+	/// row when it is the first there.
+	fn add_root(&mut self, root: &Path) {
+		let ranked = match self.root.find(root.parts()).is_some_and(|node| node.rooted.is_some()) {
+			true => BTreeSet::new(),
+			false => {
+				let (above, _) = self.split(root);
+				(above.iter().enumerate())
+					.flat_map(|(depth, node)| node.entries.iter().map(move |entry| (depth, entry)))
+					.filter(|(_, entry)| entry.live())
+					.map(|(depth, entry)| (Rooted::key(root, entry), depth))
+					.collect()
+			}
+		};
+		let node = self.root.reach(root.parts(), Below::ROOT);
+		let rooted = node.rooted.get_or_insert_with(|| {
+			Box::new(Rooted {
+				root: root.clone(),
+				cursors: 0,
+				ranked,
+			})
+		});
+		rooted.cursors += 1;
+	}
+
+	/// Undo one [`Self::add_root`] of `root`.
+	fn remove_root(&mut self, root: &Path) {
+		self.root.edit(root.parts(), Below::ROOT, |node| {
+			if let Some(rooted) = node.rooted.as_mut() {
+				rooted.cursors -= 1;
+				if rooted.cursors == 0 {
+					node.rooted = None;
+				}
+			}
+		});
 	}
 
 	/// Hang a cursor at one of its heads, counting it down the walk.
@@ -7757,7 +7928,7 @@ impl OriginState {
 		let Some(node) = entry.node else {
 			return false;
 		};
-		let Some(entries) = self.routes.node_mut(&entry.prefix) else {
+		let Some(entries) = self.routes.node(&entry.prefix) else {
 			return false;
 		};
 		let copies: Vec<u64> = (entries.of(&entry.identity))
@@ -7765,7 +7936,7 @@ impl OriginState {
 			.map(|other| other.id)
 			.collect();
 		for id in &copies {
-			entries.edit(*id, |other| other.retired = true);
+			self.routes.edit(&entry.prefix, *id, |other| other.retired = true);
 		}
 		!copies.is_empty()
 	}
@@ -7774,13 +7945,13 @@ impl OriginState {
 	/// began or ended: only the routes whose chain passes through it can change.
 	fn restale(&mut self, prefix: &Path, peer: Hop) {
 		let peers = self.withdrawn.get(prefix);
-		let Some(entries) = self.routes.node_mut(prefix) else {
+		let Some(entries) = self.routes.node(prefix) else {
 			return;
 		};
 		let mut changed = false;
 		for id in entries.through(&peer) {
 			let next_route = &mut self.next_route;
-			entries.edit(id, |entry| {
+			self.routes.edit(prefix, id, |entry| {
 				let stale = peers.is_some_and(|peers| entry.hops.iter().any(|hop| peers.contains(hop)));
 				if entry.stale != stale {
 					entry.stale = stale;
@@ -8031,6 +8202,11 @@ impl OriginState {
 			for head in &cursor.heads {
 				self.add_interest(shared, head);
 			}
+		}
+
+		// Before the replay, which ranks the cursor's root row from it.
+		if !cursor.lookup {
+			self.routes.add_root(&cursor.root);
 		}
 
 		// The routes a cursor can see sit on the walk down to one of its heads or
@@ -10220,6 +10396,9 @@ impl Drop for Routes {
 					if cursor.interested {
 						state.remove_interest(&self.shared, head);
 					}
+				}
+				if !cursor.lookup {
+					state.routes.remove_root(&cursor.root);
 				}
 			}
 		}

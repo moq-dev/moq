@@ -11006,21 +11006,35 @@ proptest::proptest! {
 		seeds in proptest::collection::vec((proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 1..32),
 		edits in proptest::collection::vec((proptest::prelude::any::<u8>(), proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 0..24),
 		hide in 0u64..4,
+		early in proptest::prelude::any::<bool>(),
 	) {
-		let root = Path::from_static("a/b");
+		// Nested, so a route filed at the shallower root ranks at the deeper one.
+		let roots = [Path::from_static("a/b"), Path::from_static("a/b/c")];
 		let mut table = RouteTable::default();
+		// A root registered before the routes arrive ranks each as it does; one registered after
+		// ranks them all at once.
+		if early {
+			roots.iter().for_each(|root| table.add_root(root));
+		}
 		let mut next = 0;
 		for (seed, place) in seeds {
 			table.insert(rooted_entry(next, seed, place));
 			next += 1;
 		}
+		if !early {
+			roots.iter().for_each(|root| table.add_root(root));
+		}
 		let check = |table: &RouteTable| {
-			for own in [false, true] {
+			for (root, own) in roots.iter().flat_map(|root| [(root, false), (root, true)]) {
 				let visible = |entry: &RouteEntry| entry.live() && (hide == 0 || entry.id % 4 != hide) && (!own || entry.node.is_none());
-				let indexed = table.best_at_root(&root, own, |entries, entry| {
-					visible(entry) && entry.authorizes(&root) && !(own && entries.has_legacy_transit() && entries.dominated(entry))
+				let indexed = table.best_at_root(root, own, |entries, entry| {
+					visible(entry) && entry.authorizes(root) && !(own && entries.has_legacy_transit() && entries.dominated(entry))
 				});
-				proptest::prop_assert_eq!(indexed.map(|entry| entry.id), scanned_best_at_root(table, &root, own, visible));
+				proptest::prop_assert_eq!(indexed.map(|entry| entry.id), scanned_best_at_root(table, root, own, visible));
+				// The root's index holds exactly the live routes above it.
+				let ranked = table.root.find(root.parts()).and_then(|node| node.rooted.as_ref()).map(|rooted| rooted.ranked.len());
+				let live = table.ancestors(root).flat_map(Entries::iter).filter(|entry| entry.live()).count();
+				proptest::prop_assert_eq!(ranked, Some(live));
 			}
 			Ok(())
 		};
@@ -11029,7 +11043,7 @@ proptest::proptest! {
 			let routes: Vec<(Path, u64)> = table.entries().map(|entry| (entry.prefix.clone(), entry.id)).collect();
 			match (pick % 4, routes.get(usize::from(pick) % routes.len().max(1))) {
 				(0, Some((prefix, id))) => {
-					table.node_mut(prefix).expect("the route's node").remove(*id);
+					table.remove(prefix, *id);
 				}
 				(1, Some((prefix, id))) => {
 					let prefix = prefix.clone();
