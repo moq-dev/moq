@@ -78,6 +78,7 @@ inputs = [
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
+    "test/webvtt/",
 ]
 run = 'python3 sh/js/workspace.py check --units $QUEST_UNITS'
 
@@ -134,6 +135,7 @@ inputs = [
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
+    "test/webvtt/",
 ]
 run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
 
