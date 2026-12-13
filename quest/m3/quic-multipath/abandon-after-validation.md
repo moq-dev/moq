@@ -21,9 +21,13 @@ Live state. The server abandons path 0 while its own PATH_CHALLENGE on path 1
 is still unanswered; if that challenge is lost, `path_validation_failed`
 finds it the last open path and closes with `NO_VIABLE_PATH`.
 
-Hold `abandon_expired` until this end has evidence the peer validated the
-path taking over, such as an ACK on it of a packet sent after this end's
-PATH_RESPONSE. The `kuic-failover` fuzz mode hides the case today:
+Put one check on the path taking over in `on_path_idle`, which both the idle
+timer and `abandon_expired` reach, and in `abandon_path`, which checks only
+this end's `last_live` today: it requires evidence the peer completed
+validation. An ACK of a later packet is not enough, since a lost
+PATH_RESPONSE leaves the peer validating while this end's other packets are
+acknowledged; the peer's own traffic on the path after its PATH_CHALLENGE
+went unanswered, or an ACK of the PATH_RESPONSE's packet, is. The `kuic-failover` fuzz mode hides the case today:
 `rs/kuic/src/fuzz/connection/failover.rs`'s `carried_without` abandons only when the server's state is
 Live, which a real application calling `abandon_path` cannot see; make it
 abandon from the client's view alone, and add a regression input for what
