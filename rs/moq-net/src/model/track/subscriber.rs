@@ -717,7 +717,7 @@ impl Subscriber {
 	}
 
 	/// [`Self::take`] for a single-copy resume reader, folding both this subscriber's and the
-	/// logical reader's `Delivered` in one pass when backed by a plain cursor.
+	/// logical reader's `Delivered` under one track lock when backed by a plain cursor.
 	pub(in super::super) fn take_with_logical(
 		&mut self,
 		reserved: Reserved,
@@ -863,7 +863,7 @@ impl Subscriber {
 		keep: Option<u64>,
 	) {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.forget_past_budget(delivered, terms, keep),
+			Inner::Plain(cursor) => cursor.forget_past_budget([(delivered, terms)], keep),
 			Inner::Resume(resume, _) => resume.forget_past(delivered, terms, keep),
 		}
 	}
