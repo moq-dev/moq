@@ -24,7 +24,7 @@ import { Timescale, Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { unwanted } from "./util/demand.ts";
 import { GivenUp } from "./util/given_up.ts";
-import { overrideBroadcastWire, wireOf } from "./wire.ts";
+import { type FetchOptions, overrideBroadcastWire, wireOf } from "./wire.ts";
 
 const INFO: track.Info = {
 	compression: "none",
@@ -7541,7 +7541,7 @@ test("only delivery codes are a route failing", () => {
  */
 function counted(
 	source: BroadcastProducer,
-	answer?: (key: bigint) => GroupConsumer | Promise<GroupConsumer> | undefined,
+	answer?: (key: bigint, options?: FetchOptions) => GroupConsumer | Promise<GroupConsumer> | undefined,
 ) {
 	const asked: bigint[] = [];
 	class Counted extends BroadcastConsumer {
@@ -7552,7 +7552,7 @@ function counted(
 			overrideBroadcastWire(this, {
 				fetchGroup: (name, key, options) => {
 					asked.push(key);
-					const answered = answer?.(key);
+					const answered = answer?.(key, options);
 					return answered ? Promise.resolve(answered) : original(name, key, options);
 				},
 			});
@@ -7615,6 +7615,59 @@ for (const fetched of [false, true]) {
 			b.close();
 		},
 	);
+}
+
+// Mirrors `a_fetched_group_lost_after_the_table_moved_asks_its_route_again` in
+// rs/moq-net/src/model/origin/tests.rs: the table moved while the same route still wins, which is the
+// news a withdrawn fetched group waits for. Its loss after that move asks the route again at once, and
+// one before it once the table moves.
+for (const [loss, subscribed] of [
+	["after", false],
+	["after", true],
+	["before", false],
+] as const) {
+	test(`a fetched group lost ${loss} the table moved asks its route again (${subscribed ? "subscribed" : "fetch only"})`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const first = copy(a);
+		const open = first.write(0n, 1, false);
+		// Once the group is lost, the route answers its refetch whole, as a route that found the path
+		// again does.
+		const whole = new BroadcastProducer();
+		copy(whole).write(0n, 3);
+		let lost = false;
+		const { route, asked } = counted(a, (key) =>
+			lost ? wireOf(whole.consume()).fetchGroup?.("seq", key) : undefined,
+		);
+		front.serve(route);
+		const sub = subscribed ? front.consumer.track("seq").subscribe() : undefined;
+		const group = await front.consumer.track("seq").fetchGroup(0n);
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		asked.length = 0;
+
+		if (loss === "after") {
+			front.moved();
+			await settle();
+		}
+		const read = group.readFrame();
+		lost = true;
+		hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+		if (loss === "before") {
+			// No news since the ask: the route would only refuse again.
+			expect(await isPending(read)).toBe(true);
+			expect(asked).toEqual([]);
+			front.moved();
+		}
+		expect(dec.decode((await read)?.payload)).toBe("0.1");
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
+		expect(await group.readFrame()).toBeUndefined();
+		expect(asked).toEqual([0n]);
+
+		sub?.close();
+		front.consumer.close();
+		a.close();
+		whole.close();
+	});
 }
 
 test("a fetch its route already answered continues the group past that route's abort", async () => {
@@ -8642,3 +8695,101 @@ test("Ordered.nextSkip follows front route switches including late skips", async
 	a.close();
 	b.close();
 });
+
+for (const fetched of [false, true]) {
+	test(`a preempted ${fetched ? "fetch" : "subscription"} recovers twice despite frame progress`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		let arriving = copy(a).write(0n, 1, false);
+		let index = 0;
+		const { route, asked } = counted(a, (_, options) => {
+			if (!index) return undefined;
+			expect(options).toMatchObject({ priority: 7, frameStart: index });
+			arriving = new GroupProducer(0n);
+			hooks.startGroup(arriving, index);
+			arriving.writeFrame({ payload: enc.encode(`0.${index}`), timestamp: Timestamp.unscaled(0n) });
+			return arriving.consume();
+		});
+		front.serve(route);
+		const remote = front.consumer.track("seq");
+		const sub = remote.subscribe({ ranges: [{ start: 0n, end: 0n, priority: 7 }] });
+		const group = fetched ? await remote.fetchGroup(0n, { priority: 7 }) : sub.tryRecvGroup();
+		if (!group) throw new Error("expected group 0");
+		asked.length = 0;
+		for (const code of [StreamCode.TooFarBehind, StreamCode.DeliveryTimeout, StreamCode.Evicted]) {
+			expect(dec.decode((await group.readFrame())?.payload)).toBe(`0.${index++}`);
+			hooks.abortGroup(arriving, new StreamError(code));
+		}
+		await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
+		expect(asked).toEqual([0n, 0n]);
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+}
+
+for (const fetched of [false, true]) {
+	test(`a preempted ${fetched ? "fetch" : "subscription"} survives an immediate second reset`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const arriving = copy(a).write(0n, 1, false);
+		const { route, asked } = counted(a, () => {
+			if (!recovering) return undefined;
+			const next = new GroupProducer(0n);
+			const consumer = next.consume();
+			if (asked.length === 1) hooks.abortGroup(next, new StreamError(StreamCode.TooFarBehind));
+			else {
+				for (const frame of ["0.0", "0.1"])
+					next.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+				next.finish();
+			}
+			return consumer;
+		});
+		let recovering = false;
+		front.serve(route);
+		const remote = front.consumer.track("seq");
+		const sub = remote.subscribe({ ranges: [{ start: 0n, end: 0n }] });
+		const group = fetched ? await remote.fetchGroup(0n) : defined(sub.tryRecvGroup());
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		recovering = true;
+		asked.length = 0;
+		hooks.abortGroup(arriving, new StreamError(StreamCode.TooFarBehind));
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
+		expect(await group.readFrame()).toBeUndefined();
+		expect(asked).toEqual([0n, 0n]);
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+}
+
+for (const fetched of [false, true]) {
+	test(`a routed ${fetched ? "fetch" : "subscription"} fills a legacy drop without waiting for a reset`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const source = copy(a);
+		const requests = source.producer.requests();
+		const arriving = source.write(0n, 1, false);
+		front.serve(a.consume());
+		const remote = front.consumer.track("seq");
+		const sub = remote.subscribe({ ranges: [{ start: 0n, end: 0n }] });
+		const group = fetched ? await remote.fetchGroup(0n) : defined(sub.tryRecvGroup());
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		hooks.dropTrackGroups(source.producer, 0n, 1n, { reason: "old" });
+		expect(await arriving.closed).toMatchObject({ code: StreamCode.Old });
+		const read = group.readFrame();
+		expect(await isPending(read)).toBe(true);
+		const fill = defined(await requests.requestedFill());
+		const next = defined(fill.accept(0n));
+		for (const frame of ["0.0", "0.1"])
+			next.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+		next.finish();
+		fill.close();
+		expect(dec.decode((await read)?.payload)).toBe("0.1");
+		expect(await group.readFrame()).toBeUndefined();
+		requests.close();
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+}

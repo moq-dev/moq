@@ -317,6 +317,10 @@ pub(super) struct Front {
 	/// How many times the routes were re-read ([`Event::Selected`]), the evidence a track a
 	/// route lost waits for.
 	moves: u64,
+	/// How many of those moves left the serving route winning with no takeover pending and its
+	/// claim still holding the path: the news a fetched group its route lost waits for, as it
+	/// has no copy of its own for [`Self::unstrand`] to ask again.
+	news: u64,
 	/// Routes excluded from selection: their source ended while still advertised.
 	excluded: HashSet<u64>,
 	/// The excluded routes that are claims, while the table still shows them.
@@ -361,6 +365,7 @@ impl Front {
 			upstream: None,
 			superseded: false,
 			moves: 0,
+			news: 0,
 			excluded: HashSet::new(),
 			orphans: HashSet::new(),
 			resolved: false,
@@ -429,6 +434,11 @@ impl Front {
 	/// The route an upstream request is in flight through, if any.
 	pub(super) fn asking(&self) -> Option<u64> {
 		self.upstream.map(|upstream| upstream.route)
+	}
+
+	/// How many times the table moved while the serving route still won; see the field.
+	pub(super) fn news(&self) -> u64 {
+		self.news
 	}
 
 	/// The route the attached source came through, if any.
@@ -631,6 +641,8 @@ impl Front {
 				self.upstream = None;
 				if self.claim_lost() {
 					self.refuse_stranded(actions);
+				} else {
+					self.news += 1;
 				}
 				self.unstrand(actions);
 				self.redispatch_idle(actions);

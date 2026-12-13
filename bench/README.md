@@ -59,6 +59,27 @@ Run the local relay workloads:
 nix develop --command just bench-relay
 ```
 
+Run the opt-in churn sweep or profile its 32-publisher, 128-viewer case locally.
+
+```bash
+BENCH_WORKLOAD=churn nix develop --command just bench-relay "" quic
+BENCH_WORKLOAD=churn nix develop --command just bench-relay origin/main quic
+nix develop --command just bench-profile "cpu lock heap" churn 4
+```
+
+The sweep crosses 8 and 32 publishers with 32 and 128 viewers. Each class gets
+half the viewers, assigned by seeded Zipf rank. Media broadcasts carry audio
+and video. Chat sends eight single-frame groups every 200 ms. Publishers rotate
+to fresh names on staggered schedules. Viewers leave for 200 ms and rejoin.
+Chat readers fetch missed groups within each generation and fail on an
+unrecoverable gap. The summary counts delivered `messages` and
+`groups_recovered` (including cache hits). Media keyframes supply latency.
+
+In `summary.json`, `ramp` counts confirmed loss through the sample opening the
+throughput window. `steady` counts subsequent confirmations through its end.
+Each reports groups lost, groups expected and the loss percentage. The table's
+`loss_pct` still covers the whole run.
+
 Measure small-group session cost over independent publisher and viewer counts,
 for SUBSCRIBE and FETCH:
 
@@ -128,6 +149,20 @@ swole counts each call's allocations and allocated bytes beside its time; setup
 and teardown stay outside them. All QUIC tasks run on the benchmark's
 current-thread runtime. Payload size and streams per batch vary independently.
 Every delivered payload is compared byte for byte. It runs nightly.
+
+moq-tokio's `Client` and `Server` dial and accept end to end on kio's simulator, each call
+one seeded run over simulated hosts with no sockets or host clock:
+
+```bash
+nix develop --command just bench -- -p moq-tokio --bench tokio_connect
+```
+
+`accept` sweeps concurrent handshakes from separate clients into one server;
+`happy_eyeballs` sweeps addresses per dial, every one but the last blackholed, and checks
+the race starts the last attempt on its stagger; `goaway` redirects a publisher serving
+live tracks to a second server, swept over tracks, and waits for the first to drain.
+Every session closes before the call returns, so `retained_bytes` reads what a
+closed session leaks. It runs nightly.
 
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
 streams. It then completes every fragmented header and checks its payload and FIN, so a busy
@@ -665,7 +700,7 @@ Each comparison reports the median of the paired percentage deltas, their median
 absolute deviation and range, and flags fewer than three observations or a sign
 that varies across pairs. MAD is descriptive dispersion, not a confidence
 interval; three rounds cannot establish a small improvement. Timing remains
-informational. Loss and latency are explicitly lifetime statistics; throughput
+informational. The table shows lifetime loss and latency. Steady loss, throughput
 and CPU use the same load-window boundaries. On Linux, one host sampler observes
 both the relay and the generator, then stops the generator after the measurement
 ends. CPU counters are linearly interpolated between the surrounding 500 ms
@@ -1108,8 +1143,9 @@ crypto, with pair teardown outside the count. The `endpoint_tls` rows are the
 only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
 of full 1-RTT packets on a connection warmed past its first key update.
 `just bench-kuic count` compares the full counted `endpoint`, `receive`,
-`sent_packets`, and `streams` targets, including `connection_blocked`, against
-the PR's merge-base with `main` (see [kuic](#kuic)).
+`sent_packets`, and `streams` targets, including `connection_blocked` and
+`send_write_grouped`'s window writes on a send-grouped stream, against the PR's
+merge-base with `main` (see [kuic](#kuic)).
 
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's

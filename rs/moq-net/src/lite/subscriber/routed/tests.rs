@@ -1148,3 +1148,102 @@ async fn ended_routes_and_claims_give_back_their_room() {
 		assert!(capacity <= DRAINED, "{table}: {capacity}");
 	}
 }
+
+/// A limit change re-files only the claims a changed prefix reaches, which leaves every
+/// claim filed where re-filing them all would: checked over seeded runs of claims and limits
+/// drawn from one small tree, so they nest, overlap, and repeat.
+#[kio::test]
+async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
+	const PATHS: [&str; 10] = ["a", "a/b", "a/b!", "a/b!/c", "a/b/c", "a/c", "b", "b/a", "b/a/d", "c"];
+	let mut seed: u64 = 0x5eed_f11e;
+	let mut next = move |below: usize| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed % below as u64) as usize
+	};
+	for _ in 0..128 {
+		let (subscriber, _consumer) = subscriber();
+		let mut routed = asking(&subscriber, &Permit::default());
+		for _ in 0..next(12) {
+			let start = Wire::Start {
+				suffix: PathRef::literal(Path::new(PATHS[next(PATHS.len())]).unwrap()),
+				identity: Identity::random(),
+				claim: claim(0),
+			};
+			routed.receive(start).unwrap();
+		}
+		for _ in 0..8 {
+			let permit = match next(4) {
+				0 => Permit::default(),
+				_ => Permit::limited(
+					(0..next(4))
+						.map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap())
+						.collect(),
+				),
+			};
+			routed.limit(&permit).unwrap();
+			let scope = permit.limiting(subscriber.origin.allowed());
+			for wire in routed.claims.values() {
+				let path = wire.path.as_ref().unwrap();
+				let filing = super::filing(&subscriber.origin, &routed.root, &scope, path);
+				assert_eq!(wire.filed, filing, "{path} under {permit:?}");
+			}
+		}
+	}
+}
+
+/// A claim broader than a limit prefix holding an escaped `/` is `Above` it by the
+/// prefix's segments, not by every `/` in it, so the receiver's bound still admits it.
+#[kio::test]
+async fn a_claim_filed_at_an_escaped_limit_counts_its_segments() {
+	let (subscriber, consumer) = subscriber();
+	let mut cursor = consumer.routes();
+	let mut routed = asking(&subscriber, &limited(r"a\/b/c"));
+	routed.receive(start("")).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), [r"a\/b/c"]);
+	assert_eq!(cursor.expect_next_active(r"a\/b/c").await.lane.above, 2);
+}
+
+/// A claim before the peer's first ANNOUNCE_OK answers nothing it was asked, so it closes
+/// the session as unasked, even one the limit leaves out, which never reaches the node.
+#[kio::test]
+async fn a_claim_before_the_first_answer_is_unasked() {
+	for path in ["room", "other/x"] {
+		let (subscriber, _consumer) = subscriber();
+		let mut routed = Routed::new(&subscriber, 1, &limited("room"), None, None).unwrap();
+		let err = routed.receive(start(path));
+		assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
+		assert_eq!(routed.closed(), crate::stats::RouteClose::Unasked);
+	}
+}
+
+/// A second live claim of the same path and Identity under another Announce ID breaks the
+/// rule for a peer that exchanges no routes, wherever the node files it. Once the first
+/// ends, the pair is free again.
+#[kio::test]
+async fn a_second_live_claim_of_one_broadcast_is_refused() {
+	for permit in [Permit::default(), limited("elsewhere")] {
+		let (subscriber, _consumer) = subscriber();
+		let mut routed = asking(&subscriber, &permit);
+		let identity = Identity::random();
+		let start = || Wire::Start {
+			suffix: PathRef::literal(Path::from_static("room")),
+			identity: identity.clone(),
+			claim: claim(0),
+		};
+		routed.receive(start()).unwrap();
+		// Another Identity at the same path is another broadcast.
+		routed.receive(self::start("room")).unwrap();
+		let err = routed.receive(start());
+		assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
+
+		drop(routed);
+		let (subscriber, _consumer) = self::subscriber();
+		let mut routed = asking(&subscriber, &permit);
+		routed.receive(start()).unwrap();
+		routed.receive(Wire::End { id: 0, lost: false }).unwrap();
+		routed.receive(start()).unwrap();
+	}
+}

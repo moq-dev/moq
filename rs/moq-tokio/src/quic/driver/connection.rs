@@ -18,7 +18,10 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events, mutex::Mutex, recv, runtime::Slot,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events,
+	mutex::Mutex,
+	recv,
+	runtime::{Payload, Slot},
 	send, udp_transmit,
 };
 pub use kuic::connection::{Error, Stats};
@@ -97,6 +100,17 @@ impl Connecting {
 		.await
 	}
 
+	/// The connection before its handshake completes, for a server to send 0.5-RTT data
+	///
+	/// What a server writes through it goes out under its 1-RTT keys, in its first flight when
+	/// written before the driver sends that, so the client holds it once its handshake completes.
+	/// Nothing the client sends arrives sooner: its streams ride 1-RTT packets sent with its
+	/// Finished, as kuic accepts no 0-RTT. Peer certificates still arrive with handshake
+	/// completion, which [`Connection::established`] awaits.
+	pub fn into_half_rtt(mut self) -> Connection {
+		Connection(self.conn.take().expect("used after yielding Ready"))
+	}
+
 	/// The peer's UDP address
 	///
 	/// Will panic if called after `poll` has returned `Ready`.
@@ -123,13 +137,19 @@ impl Future for Connecting {
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = &mut *self;
 		let waiter = this.park.hold(cx);
-		let conn = this.conn.as_ref().expect("used after yielding Ready");
-		let mut state = conn.state.lock();
-		let connected = ready!(state.inner.poll_connected(waiter)).map_err(|err| state.lost_as(err));
-		drop(state);
+		let connected = ready!(poll_established(
+			waiter,
+			this.conn.as_ref().expect("used after yielding Ready")
+		));
 		let conn = this.conn.take().unwrap();
 		Poll::Ready(connected.map(|()| Connection(conn)))
 	}
+}
+
+fn poll_established(waiter: &kio::Waiter, conn: &ConnectionRef) -> Poll<Result<(), Error>> {
+	let mut state = conn.state.lock();
+	let connected = ready!(state.inner.poll_connected(waiter));
+	Poll::Ready(connected.map_err(|err| state.lost_as(err)))
 }
 
 /// A future that drives protocol logic for a connection
@@ -404,6 +424,13 @@ impl Connection {
 		let mut state = self.0.state.lock();
 		let datagram = ready!(state.inner.datagrams().poll_recv(waiter));
 		Poll::Ready(datagram.map_err(|err| state.lost_as(err)))
+	}
+
+	/// Ready once the handshake completes, at once for a connection a [`Connecting`] yielded, or
+	/// with the error that ended it first.
+	#[kio::wrapper]
+	pub fn poll_established(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		poll_established(waiter, &self.0)
 	}
 
 	/// The error the connection closed with, for any reason.
@@ -730,9 +757,10 @@ pub(crate) struct State {
 	/// The endpoint's socket, sent through without keeping it open
 	slot: Arc<Slot>,
 	send_buffer: Vec<u8>,
-	/// We buffer a transmit when the underlying I/O would block, with whether it carries the
-	/// CONNECTION_CLOSE: a close that came after it leaves it an ordinary packet
-	buffered_transmit: Option<(kuic::Transmit, bool)>,
+	/// We buffer a transmit when the underlying I/O would block, with what it carries, classified
+	/// against the MTU it was built for, and whether it carries the CONNECTION_CLOSE: a close
+	/// that came after it leaves it an ordinary packet
+	buffered_transmit: Option<(kuic::Transmit, Payload, bool)>,
 }
 
 impl State {
@@ -772,7 +800,7 @@ impl State {
 
 		loop {
 			// Retry the last transmit, or get a new one.
-			let (t, closes) = match self.buffered_transmit.take() {
+			let (t, payload, closes) = match self.buffered_transmit.take() {
 				Some(buffered) => buffered,
 				None => {
 					self.send_buffer.clear();
@@ -787,8 +815,11 @@ impl State {
 								None => 1,
 								Some(s) => t.size.div_ceil(s), // round up
 							};
+							// Classified now: black-hole detection may lower the MTU before a
+							// blocked retry, which would mistake a data train for a probe.
+							let payload = Payload::of(&t, self.inner.current_mtu());
 							// This transmit carries the CONNECTION_CLOSE the loss owed.
-							(t, owed && !self.inner.owes_close())
+							(t, payload, owed && !self.inner.owes_close())
 						}
 						Poll::Pending => break,
 					}
@@ -796,9 +827,12 @@ impl State {
 			};
 
 			let len = t.size;
-			match self.slot.poll_send(&udp_transmit(&t, &self.send_buffer[..len]), cx) {
+			match self
+				.slot
+				.poll_send(&udp_transmit(&t, &self.send_buffer[..len]), payload, cx)
+			{
 				Poll::Pending => {
-					self.buffered_transmit = Some((t, closes));
+					self.buffered_transmit = Some((t, payload, closes));
 					return Ok(false);
 				}
 				// The datagram is lost, and kuic decides whether the connection survives it.
@@ -945,7 +979,7 @@ impl State {
 	fn check_lost(&mut self, waiter: &kio::Waiter) {
 		if let Poll::Ready(reason) = self.inner.poll_closed(waiter)
 			&& !self.inner.owes_close()
-			&& !self.buffered_transmit.as_ref().is_some_and(|(_, closes)| *closes)
+			&& !self.buffered_transmit.as_ref().is_some_and(|(_, _, closes)| *closes)
 		{
 			self.publish(reason);
 		}

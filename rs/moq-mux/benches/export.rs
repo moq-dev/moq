@@ -138,10 +138,9 @@ async fn export(export: Export) -> usize {
 	chunks
 }
 
-/// A runtime whose clock stands still between setup and the measured drain. A finished track's
-/// last group ages out of a live-edge export once its span passes on the clock, so a host slow
-/// enough to spend that long between the two would export nothing. Static, since each call takes
-/// its broadcast by value.
+/// A runtime whose clock stands still between setup and the measured drain, so no wall-clock
+/// deadline fires differently on a slower host. Static, since each call takes its broadcast by
+/// value.
 static PAUSED: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 	tokio::runtime::Builder::new_current_thread()
 		.enable_all()
