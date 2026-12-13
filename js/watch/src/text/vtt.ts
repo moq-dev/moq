@@ -2,13 +2,18 @@
  * The `vtt` decoder: one self-contained WebVTT segment into {@link Cue}s.
  *
  * media-captions parses the blocks, cue timings, settings and REGIONs; this maps them into the
- * shared model. Cue text is kept as plain text.
+ * shared model and tokenizes cue text into spans itself. Only the WebVTT elements `b`, `i`, `u`, `c`,
+ * `v`, `lang`, `ruby` and `rt` style text; any other tag is dropped and its text kept, as WebVTT
+ * parsing does, and inline timestamps are dropped. Unlike WebVTT parsing, a `<` with no later `>`
+ * shows as text rather than swallowing the rest of the cue. Ruby base text split by markup takes
+ * the style of its first run. Tokenizing stops once the cue holds more than `bound` keeps. STYLE
+ * blocks are ignored.
  *
  * @module
  */
 import { Duration } from "@moq/clock";
 import { type ParseError, parseText, type VTTCue, type VTTRegion } from "media-captions";
-import type { Cue, Region, Style } from "./cue.ts";
+import { type Cue, MAX_SPANS, MAX_TEXT, type Region, type Span, type Style } from "./cue.ts";
 
 /** The longest segment decoded, in UTF-16 code units; a longer one is refused before it is parsed. */
 export const MAX_LENGTH = 256 * 1024;
@@ -32,7 +37,7 @@ export async function decode(text: string, errors?: ParseError[]): Promise<Cue[]
 		const out: Cue = {
 			start: Duration.secs(cue.startTime + base),
 			end: Duration.secs(cue.endTime + base),
-			spans: [{ text: cue.text }],
+			spans: tokenize(cue.text),
 		};
 		if (cue.id) out.id = cue.id;
 		const style = toStyle(cue);
@@ -98,4 +103,145 @@ function toRegion(region: VTTRegion): Region {
 	};
 	if (region.scroll === "up") out.scroll = "up";
 	return out;
+}
+
+// The WebVTT default color classes (W3C WebVTT, "Default classes").
+const COLORS = new Set(["white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black"]);
+
+// Bounds on what one cue's markup can build, since nesting copies every open tag's classes into each span.
+const MAX_DEPTH = 32;
+const MAX_CLASSES = 16;
+
+type Tag = { name: "b" | "i" | "u" | "c" | "v" | "lang" | "ruby" | "rt"; classes: string[]; annotation: string };
+const TAGS = new Set<string>(["b", "i", "u", "c", "v", "lang", "ruby", "rt"]);
+
+// The named references WebVTT cue text uses in practice; anything else stays as written.
+const ENTITIES: Record<string, string> = {
+	amp: "&",
+	lt: "<",
+	gt: ">",
+	quot: '"',
+	apos: "'",
+	nbsp: "\u00a0",
+	lrm: "\u200e",
+	rlm: "\u200f",
+};
+
+function decodeEntities(text: string): string {
+	return text.replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z]+);/gi, (whole, ref: string) => {
+		if (ref[0] !== "#") return Object.hasOwn(ENTITIES, ref) ? ENTITIES[ref] : whole;
+		const code =
+			ref[1] === "x" || ref[1] === "X" ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1), 10);
+		return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : whole;
+	});
+}
+
+// Split cue text into styled spans, following the WebVTT cue text tokenizer for the allowlisted tags.
+function tokenize(text: string): Span[] {
+	const spans: Span[] = [];
+	const open: Tag[] = [];
+	// Start tags dropped at the depth cap, by name, so their end tags do not close an ancestor.
+	const dropped = new Map<string, number>();
+	// The ruby base text waiting for its `rt`, which lands on it as the annotation.
+	let base: Span | undefined;
+	// The text emitted so far; past MAX_SPANS spans or MAX_TEXT characters, bound drops the rest.
+	let length = 0;
+	// The open tags' merged styling, rebuilt only when a tag opens or closes.
+	let style: Omit<Span, "text"> | undefined;
+
+	const merged = (): Omit<Span, "text"> => {
+		if (style) return style;
+		const out: Omit<Span, "text"> = {};
+		const classes: string[] = [];
+		for (const tag of open) {
+			if (tag.name === "b") out.bold = true;
+			else if (tag.name === "i") out.italic = true;
+			else if (tag.name === "u") out.underline = true;
+			else if (tag.name === "v" && tag.annotation) out.voice = tag.annotation;
+			else if (tag.name === "lang" && tag.annotation) out.lang = tag.annotation;
+			for (const name of tag.classes) {
+				if (classes.length < MAX_CLASSES) classes.push(name);
+				if (COLORS.has(name)) out.color = name;
+				else if (name.startsWith("bg_") && COLORS.has(name.slice(3))) out.backgroundColor = name.slice(3);
+			}
+		}
+		if (classes.length > 0) out.classes = classes;
+		style = out;
+		return out;
+	};
+
+	const emit = (raw: string) => {
+		if (raw.length === 0) return;
+		const value = decodeEntities(raw);
+		length += value.length;
+		if (open.some((tag) => tag.name === "rt")) {
+			if (base) base.ruby = (base.ruby ?? "") + value;
+			return;
+		}
+		const { classes, ...rest } = merged();
+		const span: Span = { text: value, ...rest };
+		if (classes) span.classes = [...classes];
+		if (!open.some((tag) => tag.name === "ruby")) {
+			spans.push(span);
+		} else if (base) {
+			// Base text before its `rt` is one run, whatever markup splits it.
+			base.text += value;
+		} else {
+			base = span;
+			spans.push(span);
+		}
+	};
+
+	let at = 0;
+	while (at < text.length && spans.length <= MAX_SPANS && length <= MAX_TEXT) {
+		const lt = text.indexOf("<", at);
+		const gt = lt < 0 ? -1 : text.indexOf(">", lt);
+		if (lt < 0 || gt < 0) {
+			emit(text.slice(at));
+			break;
+		}
+		emit(text.slice(at, lt));
+		at = gt + 1;
+		const inner = text.slice(lt + 1, gt);
+
+		if (inner.startsWith("/")) {
+			const name = inner.slice(1).trim();
+			const top = open.at(-1);
+			const skipped = dropped.get(name) ?? 0;
+			if (skipped > 0) {
+				dropped.set(name, skipped - 1);
+			} else if (top?.name === name) {
+				open.pop();
+				style = undefined;
+				// The annotation ends its base; the next base text starts a new run.
+				if (name === "rt" || name === "ruby") base = undefined;
+			} else if (name === "ruby" && top?.name === "rt" && open.at(-2)?.name === "ruby") {
+				open.length -= 2;
+				style = undefined;
+				base = undefined;
+			}
+			continue;
+		}
+		// An inline timestamp: karaoke timing is not drawn, so the tag goes and its text stays.
+		if (/^[0-9]/.test(inner)) continue;
+
+		const space = inner.search(/[ \t\n\f\r]/);
+		const head = space < 0 ? inner : inner.slice(0, space);
+		const [name, ...classes] = head.split(".");
+		if (!TAGS.has(name)) continue;
+		if (open.length === MAX_DEPTH) {
+			dropped.set(name, (dropped.get(name) ?? 0) + 1);
+			continue;
+		}
+		// An `rt` annotates only inside a `ruby`.
+		if (name === "rt" && open.at(-1)?.name !== "ruby") continue;
+		const annotation = space < 0 ? "" : inner.slice(space + 1).trim();
+		open.push({
+			name: name as Tag["name"],
+			classes: classes.filter(Boolean).slice(0, MAX_CLASSES),
+			annotation: decodeEntities(annotation),
+		});
+		style = undefined;
+	}
+	return spans;
 }
