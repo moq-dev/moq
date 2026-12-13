@@ -1159,6 +1159,9 @@ let outsideSpans: (producer: Producer, start: bigint, end: bigint) => Run[];
 // The first time the held group at `key` can't place, undefined once it finished, and 0 with none
 // held. Mirrors the Rust `Slot::unplaced_from`; assigned in its static block.
 let unplacedFromAt: (producer: Producer, key: bigint) => bigint | undefined;
+// Whether a fill wrote the held group at `key`. Mirrors the Rust `Slot::filled`; assigned in its
+// static block.
+let filledAt: (producer: Producer, key: bigint) => boolean;
 
 // The group a lookup's floor is past: the held one just below it, or a whole one ending there.
 // Assigned in its static block.
@@ -2101,6 +2104,7 @@ export class Producer {
 			const entry = key === undefined ? undefined : producer.#cached.get(key);
 			return entry && !placesAt(producer, entry.group.start, time) ? entry.group : undefined;
 		};
+		filledAt = (producer, key) => producer.#cached.get(key)?.fetched === true;
 		unplacedFromAt = (producer, key) => {
 			const entry = producer.#cached.get(key);
 			return entry === undefined ? 0n : hooks.groupUnplacedFrom(entry.group);
@@ -5551,11 +5555,9 @@ export class Subscriber {
 		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
-		let moved = this.#lookUp();
-		if (this.#window.settle(latest, this.#holdings())) {
-			moved = true;
-			if (this.#window.lookups().length > 0) this.#lookUp();
-		}
+		// Settling may add a lookup. Only the lookup can place its start.
+		let moved = this.#window.settle(latest, this.#holdings());
+		if (this.#lookUp()) moved = true;
 		if (moved) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();
@@ -5605,8 +5607,22 @@ export class Subscriber {
 				start = probed(stage.probe, time);
 				if (start === undefined) continue;
 			} else {
-				const answer = stage.lookup?.answer();
-				if (answer === undefined && stage.lookup && !stage.lookup.done()) continue;
+				// An end at zero proves no group can answer, even with the publisher held.
+				const answer =
+					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
+				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
+					// A fill's group needs its own probe, even when already in the cache.
+					if (!producer || lookup.floor !== 0n) continue;
+					const keys = keysOf(producer);
+					const key = keys[keyIndex(keys, time + 1n) - 1];
+					if (key === undefined || filledAt(producer, key)) continue;
+					const live = reached(key, time, wholeAt(producer, key));
+					if (!this.#window.foundLive(time, live, this.#holdings())) continue;
+					moved = true;
+					this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+					leaveLook(stage);
+					continue;
+				}
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end
 				// whole before the time, which then lies in the pause past it: its span places the time,

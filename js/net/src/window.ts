@@ -738,8 +738,8 @@ export type Found = { kind: "group"; group: bigint } | { kind: "dropped"; floor:
  *
  * A start resolves when its range is placed, and again only when it is replaced. A live join
  * waits, reading everything, until {@link settle} names a first group. A time start the groups
- * held can't place yet waits too, reading only the groups from its time meanwhile, since whichever
- * group contains it starts at or before it.
+ * held can't place yet asks a history handler from zero and reads nothing until resolved.
+ * Without a handler it reads from its time while waiting for a group.
  */
 export class Window {
 	// What these were resolved from, by key, in key order.
@@ -1135,7 +1135,7 @@ export class Window {
 		span.floored = floored;
 		span.waiting = false;
 		const floor = unresolved(at, start, floored, holdings);
-		if (floor !== undefined) span.looking = { time: at, floor };
+		span.looking = floor !== undefined ? { time: at, floor } : undefined;
 		this.#count(key, span);
 	}
 
@@ -1317,6 +1317,14 @@ export class Window {
 		return lookups;
 	}
 
+	/** A live group supersedes a pending lookup only if no gap could hold a closer group. */
+	foundLive(time: bigint, start: bigint, holdings: Holdings): boolean {
+		return (
+			unresolved(time, start, true, holdings) === undefined &&
+			this.found(time, { kind: "group", group: start }, holdings)
+		);
+	}
+
 	/**
 	 * The lookup of time start `at` answered: its spans start where the answer says, never where the
 	 * groups held happen to. Left unanswered because no handler is left, they start where the groups
@@ -1336,15 +1344,19 @@ export class Window {
 			if (found.kind === "group") {
 				span.start = found.group;
 				span.floored = true;
+				span.waiting = false;
 			} else if (found.kind === "dropped") {
 				// A floor is one past the group held below the time, which then holds it; from 0, no
 				// group starts at or before it, so the span reads from the time on.
 				span.start = found.floor > 0n ? found.floor - 1n : at;
 				span.floored = true;
+				span.waiting = false;
 			} else {
 				const containing = holdings.containing(at, this.#budgetOf(key));
 				span.start = typeof containing === "object" ? containing.at : 0n;
 				span.floored = typeof containing === "object";
+				// Still nothing held to place it: wait on a group again, as with no handler.
+				span.waiting = containing === "unknown" && !holdings.complete();
 				if (asked !== undefined) {
 					// Nothing held at or before the time any more, maybe nothing at all: the group containing
 					// it may start anywhere below the floor asked.
@@ -1353,7 +1365,10 @@ export class Window {
 						: holdings.looksUp?.()
 							? 0n
 							: undefined;
-					if (floor !== undefined && floor < asked) span.looking = { time: at, floor };
+					if (floor !== undefined && floor < asked) {
+						span.looking = { time: at, floor };
+						span.waiting = false;
+					}
 				}
 			}
 			this.#count(key, span);
@@ -1499,8 +1514,9 @@ export class Window {
 			return;
 		}
 		if (start === "waiting") {
-			// Reads only the groups from its time until the groups held place it; see #startWaiting.
-			this.#count(key, { at, start: 0n, end, floored: false, waiting: true, budget });
+			// With a history handler the lookup alone places the start, even on an empty track.
+			const looking = at !== undefined && holdings.looksUp?.() ? { time: at, floor: 0n } : undefined;
+			this.#count(key, { at, start: 0n, end, floored: false, looking, waiting: !looking, budget });
 			return;
 		}
 		// A time start the groups held can't place reads nothing until its lookup answers.

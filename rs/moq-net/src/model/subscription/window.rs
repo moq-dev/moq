@@ -59,7 +59,7 @@ pub(in crate::model) trait Holdings {
 
 	/// Whether a [`Requests`](crate::track::Requests) handler serving the track's history
 	/// may look up a time its groups can't resolve: a time start before every group held
-	/// then waits on that lookup.
+	/// then waits on that lookup, even before the first group arrives.
 	fn looks_up(&self) -> bool {
 		false
 	}
@@ -970,9 +970,9 @@ impl Window {
 		let mut span = self.spans.remove(&key).expect("a waiting span");
 		self.uncount(key, &span);
 		(span.start, span.floored, span.waiting) = (start, floored, false);
-		if let Some(floor) = unresolved(time, start, floored, holdings).filter(|_| span.asks) {
-			span.looking = Some(Looking { time, floor });
-		}
+		span.looking = unresolved(time, start, floored, holdings)
+			.filter(|_| span.asks)
+			.map(|floor| Looking { time, floor });
 		self.count(key, span);
 	}
 
@@ -1250,6 +1250,12 @@ impl Window {
 			.filter_map(|(_, key)| self.spans[key].looking.map(|looking| (looking.time, looking.floor)))
 	}
 
+	/// A live group arrived while a lookup was out. Keep asking if an intervening gap
+	/// could still hold a closer group.
+	pub fn found_live(&mut self, time: u64, start: u64, holdings: &impl Holdings) -> bool {
+		unresolved(time, start, true, holdings).is_none() && self.found(time, Found::Group(start), holdings)
+	}
+
 	/// The lookup of time start `time` answered: its spans start where the answer says,
 	/// never where the groups held happen to. Left unanswered because no handler is left,
 	/// they start where the groups held say, as with no handler at all, unless the cache since
@@ -1270,14 +1276,16 @@ impl Window {
 			let mut span = self.spans.remove(&key).expect("a span looking up its start");
 			self.uncount(key, &span);
 			let asked = span.looking.take().map(|looking| looking.floor);
-			(span.start, span.floored) = match found {
-				Found::Group(group) => (group, true),
+			(span.start, span.floored, span.waiting) = match found {
+				Found::Group(group) => (group, true, false),
 				// A floor is one past where the groups held placed it, which then holds it; from 0,
 				// no group starts at or before it, so the span reads from the time on.
-				Found::Dropped { floor } => (floor.checked_sub(1).unwrap_or(time), true),
+				Found::Dropped { floor } => (floor.checked_sub(1).unwrap_or(time), true, false),
 				Found::Unanswered => match holdings.containing(time, self.ranges[&key].budget()) {
-					Containing::At(start) => (start, true),
-					_ => (0, false),
+					Containing::At(start) => (start, true, false),
+					// Still nothing held to place it: wait on a group again, as with no handler.
+					Containing::Unknown if !holdings.complete() => (0, false, true),
+					_ => (0, false, false),
 				},
 			};
 			if let Found::Unanswered = found {
@@ -1290,6 +1298,7 @@ impl Window {
 				span.looking = floor
 					.filter(|floor| asked.is_some_and(|asked| *floor < asked))
 					.map(|floor| Looking { time, floor });
+				span.waiting &= span.looking.is_none();
 			}
 			self.count(key, span);
 		}
@@ -1412,11 +1421,19 @@ impl Window {
 				self.pending.insert(key);
 				return;
 			}
-			// Reads only the groups from its time until the groups held place it; see
-			// [`Self::start_waiting`].
+			// With a history handler the lookup alone places the start, even on an empty track.
 			Placed::Waiting => {
-				let span = Span::new(anchor, asks, 0, end, false, budget, None);
-				self.count(key, Span { waiting: true, ..span });
+				let looking = anchor
+					.filter(|_| asks && holdings.looks_up())
+					.map(|time| Looking { time, floor: 0 });
+				let span = Span::new(anchor, asks, 0, end, false, budget, looking);
+				self.count(
+					key,
+					Span {
+						waiting: looking.is_none(),
+						..span
+					},
+				);
 				return;
 			}
 		};
@@ -1584,8 +1601,8 @@ enum Placed {
 	/// At this group, and whether it names that group rather than reaching back to the
 	/// oldest one.
 	At(u64, bool),
-	/// A time start the groups held can't place yet, so it reads only the groups from that
-	/// time.
+	/// A time start the groups held can't place yet. With a history handler it looks up
+	/// from zero and reads nothing meanwhile. Otherwise it reads from its time.
 	Waiting,
 	/// Waiting on a latest group, reading everything meanwhile.
 	Pending,
@@ -1606,9 +1623,8 @@ fn start(anchor: Option<u64>, latest: Option<u64>, budget: Duration, holdings: &
 			Containing::Unknown if latest.is_none() && !holdings.resolves() => Placed::Pending,
 			// Nothing can arrive any more, so nothing held reaches past it.
 			Containing::Unknown if holdings.complete() => Placed::At(0, false),
-			// The groups held can't place it, so wait for one that can rather than guess from the
-			// latest: a copy can see the live edge before the groups its publisher resolved the
-			// time to.
+			// Leave it to a lookup or a group. A copy can see the live edge before the
+			// groups its publisher resolved the time to.
 			Containing::Unknown => Placed::Waiting,
 		},
 	}
