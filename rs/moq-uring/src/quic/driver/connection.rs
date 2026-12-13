@@ -862,7 +862,7 @@ impl Driver {
 			Poll::Pending => return Poll::Pending,
 		};
 
-		let (transmit, closing) = {
+		let (transmit, payload, closing) = {
 			let mut conn = self.shared.conn.borrow_mut();
 			// kuic packs every full datagram at the current MTU, which
 			// discovery can raise, so a train sized for any smaller one would
@@ -890,8 +890,14 @@ impl Driver {
 			};
 			// A transmit dates a wait and a held receive window.
 			record(&self.shared.wire, &conn.stats());
+			// kuic packs a train's every datagram within the confirmed MTU and sends a probe
+			// alone, padded past it, so a lone datagram larger than that is a probe.
+			let payload = match transmit.segment_size.unwrap_or(transmit.size) > usize::from(conn.current_mtu()) {
+				true => udp::Payload::MtuProbe,
+				false => udp::Payload::Data,
+			};
 			// This transmit carries the CONNECTION_CLOSE the loss owed.
-			(transmit, owed && !conn.owes_close())
+			(transmit, payload, owed && !conn.owes_close())
 		};
 		debug_assert_eq!(transmit.size, tx.len());
 
@@ -902,6 +908,7 @@ impl Driver {
 			segment: transmit.segment_size.unwrap_or(transmit.size),
 			ecn: transmit.ecn.map(super::ecn_from_quic),
 			src_ip: transmit.local_ip,
+			payload,
 		};
 		if let Err(err) = tx.send(transmit) {
 			return Poll::Ready(Err(Error::Io(err.to_string())));

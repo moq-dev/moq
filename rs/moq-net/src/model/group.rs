@@ -3499,6 +3499,19 @@ impl Handle {
 		Ok(())
 	}
 
+	/// Give the copy up as this side's transport evicted its stream: its frames are freed, as
+	/// the pool's eviction frees them, and its readers read `Error::Stream(StreamError::Evicted)`.
+	/// A reader of the track yet to take it asks for it again; see
+	/// [`track::TrackState::evict_received`].
+	#[cfg(feature = "async")]
+	pub(crate) fn evict_received(&self) {
+		let cached =
+			(self.cache.track()).is_some_and(|track| track::TrackState::evict_received(&track, self.start, self));
+		if !cached {
+			let _ = self.close_aborted(Abort::Evicted);
+		}
+	}
+
 	/// Abort the group with the error its stream was reset with, as [`Abort::Received`]. A
 	/// reset with [`StreamError::Skip`] is the publisher's word that the group will never
 	/// exist, so the track records it skipped, as [`Producer::skip`] does.

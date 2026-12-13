@@ -415,8 +415,9 @@ impl Client {
 		Ok(())
 	}
 
-	/// Close every connection, including endpoints replaced by reconnect loops.
-	pub async fn close(self) {
+	/// Close every connection now, including endpoints replaced by reconnect loops; the
+	/// returned future waits until each has sent its close.
+	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
 		let closes: Vec<_> = {
 			let mut endpoints = self.endpoints.lock().unwrap();
 			endpoints.closed = true;
@@ -424,12 +425,12 @@ impl Client {
 				.all
 				.iter()
 				.filter_map(|endpoint| endpoint.upgrade())
-				.map(|endpoint| async move {
-					endpoint.close(driver::VarInt::from_u32(0), "client shutdown").await;
-				})
+				.map(|endpoint| endpoint.close(driver::VarInt::from_u32(0), "client shutdown"))
 				.collect()
 		};
-		futures::future::join_all(closes).await;
+		async move {
+			futures::future::join_all(closes).await;
+		}
 	}
 
 	pub async fn connect(

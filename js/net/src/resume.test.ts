@@ -7617,6 +7617,59 @@ for (const fetched of [false, true]) {
 	);
 }
 
+// Mirrors `a_fetched_group_lost_after_the_table_moved_asks_its_route_again` in
+// rs/moq-net/src/model/origin/tests.rs: the table moved while the same route still wins, which is the
+// news a withdrawn fetched group waits for. Its loss after that move asks the route again at once, and
+// one before it once the table moves.
+for (const [loss, subscribed] of [
+	["after", false],
+	["after", true],
+	["before", false],
+] as const) {
+	test(`a fetched group lost ${loss} the table moved asks its route again (${subscribed ? "subscribed" : "fetch only"})`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const first = copy(a);
+		const open = first.write(0n, 1, false);
+		// Once the group is lost, the route answers its refetch whole, as a route that found the path
+		// again does.
+		const whole = new BroadcastProducer();
+		copy(whole).write(0n, 3);
+		let lost = false;
+		const { route, asked } = counted(a, (key) =>
+			lost ? wireOf(whole.consume()).fetchGroup?.("seq", key) : undefined,
+		);
+		front.serve(route);
+		const sub = subscribed ? front.consumer.track("seq").subscribe() : undefined;
+		const group = await front.consumer.track("seq").fetchGroup(0n);
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		asked.length = 0;
+
+		if (loss === "after") {
+			front.moved();
+			await settle();
+		}
+		const read = group.readFrame();
+		lost = true;
+		hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+		if (loss === "before") {
+			// No news since the ask: the route would only refuse again.
+			expect(await isPending(read)).toBe(true);
+			expect(asked).toEqual([]);
+			front.moved();
+		}
+		expect(dec.decode((await read)?.payload)).toBe("0.1");
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
+		expect(await group.readFrame()).toBeUndefined();
+		expect(asked).toEqual([0n]);
+
+		sub?.close();
+		front.consumer.close();
+		a.close();
+		whole.close();
+	});
+}
+
 test("a fetch its route already answered continues the group past that route's abort", async () => {
 	// Mirrors `an_answered_fetch_outlives_the_serving_routes_abort` in rs/moq-net/src/model/resume/test.rs.
 	const front = new Front();

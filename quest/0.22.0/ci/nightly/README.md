@@ -714,8 +714,9 @@ New children:
   each time it did, so the cost grew faster than quadratically with retained groups.
 - `Tests (test drill-sensitivity)`: the backpressure drill misses subscriber-leaks-broadcasts (fixed by [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057)),
   bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
-- `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/0.22.0/ci/nightly/receive-windows-unresolved.md)
-  in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
+- `Nightly (Rust benchmark tests)`: an ordered reader waits on an unresolved group
+  in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit
+  (fixed by [moq-dev/moq#11489](https://github.com/moq-dev/moq/pull/11489)).
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
 - `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): moq-auth's key lookup, +14.5% (fixed by [moq-dev/moq#11054](https://github.com/moq-dev/moq/pull/11054)).
@@ -752,9 +753,10 @@ Fixed in [moq-dev/moq#10808](https://github.com/moq-dev/moq/pull/10808):
   `track::Producer`, which since [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616) stops the track.
 
 New quests:
-- `Nightly (Relay session benchmarks)`: [a lite-06 viewer's join through eight relays](/quest/0.22.0/relay-join-lite06.md),
-  +13.2%; suspect the lite-05/06 fill fixes [moq-dev/moq#10791](https://github.com/moq-dev/moq/pull/10791) and
-  [moq-dev/moq#10770](https://github.com/moq-dev/moq/pull/10770).
+- `Nightly (Relay session benchmarks)`: a lite-06 viewer's join through eight relays, +13.2% on the ARM runner.
+  [moq-dev/moq#11500](https://github.com/moq-dev/moq/pull/11500) traced it to the `Closest` correctness fix
+  [moq-dev/moq#10735](https://github.com/moq-dev/moq/pull/10735) and deleted the quest: the cost left on `main`
+  is about 1% (swole: within noise), accepted as the price of that fix.
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls's included master playlist](/quest/0.22.0/hls-include-master.md),
   all 9 `hls/include/master` cells +68.7% to +82.4%; suspect [moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737).
   That job's `parameter_sets` comparison was unavailable because its 12-05 base still carried the PPS panic that
