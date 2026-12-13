@@ -237,7 +237,9 @@ async fn unenforced_cap_refusals_keep_the_grants_label_and_tier() {
 	grant.label = Some("tenant/key".into());
 	grant.tier = Some("edge".into());
 	let unenforced = |err: auth::Error| match err {
-		auth::Error::Unenforced { label, tier, reason, .. } => {
+		auth::Error::Unenforced {
+			label, tier, reason, ..
+		} => {
 			assert_eq!(label.as_deref(), Some("tenant/key"));
 			assert_eq!(tier.as_deref(), Some("edge"));
 			assert_eq!(reason, auth::caps::UNENFORCED);
