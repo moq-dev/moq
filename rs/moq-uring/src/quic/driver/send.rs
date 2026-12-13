@@ -82,6 +82,10 @@ impl Stream {
 
 	/// [`Self::write`], as a poll.
 	pub(crate) fn poll_write_buf(&mut self, waiter: &kio::Waiter, buf: &mut impl Buf) -> Poll<Result<usize, Error>> {
+		self.poll_write(waiter, buf, false)
+	}
+
+	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &mut impl Buf, fin: bool) -> Poll<Result<usize, Error>> {
 		let id = self.0.id;
 		let shared = &self.0.shared;
 		if let Some(err) = shared.closed() {
@@ -91,7 +95,14 @@ impl Stream {
 		let mut conn = shared.conn.borrow_mut();
 		let mut stream = conn.send_stream(id);
 		let err = match ready!(stream.poll_write(waiter, buf)) {
-			Ok(written) => return Poll::Ready(Ok(written)),
+			Ok(written) => {
+				if fin && !buf.has_remaining() {
+					// No STOP_SENDING can intervene between the write and FIN.
+					let _ = stream.finish();
+					self.0.state = HalfState::Finished;
+				}
+				return Poll::Ready(Ok(written));
+			}
 			// An open stream fails only once the peer stopped it or the connection was lost.
 			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
 			Err(err) => err,
@@ -103,12 +114,28 @@ impl Stream {
 		}
 	}
 
+	/// Queue FIN under the same connection guard as the last byte.
+	pub(crate) fn poll_write_fin(&mut self, waiter: &kio::Waiter, buf: &mut impl Buf) -> Poll<Result<usize, Error>> {
+		self.poll_write(waiter, buf, true)
+	}
+
+	pub(crate) async fn finish_with(mut self, mut buf: impl Buf) -> Result<Finished, Error> {
+		loop {
+			kio::wait(|waiter| self.poll_write_fin(waiter, &mut buf)).await?;
+			if !buf.has_remaining() {
+				return Ok(self.finish());
+			}
+		}
+	}
+
 	/// Notify the peer that no more data will ever be written to this stream.
 	///
 	/// [`Finished::closed()`] waits for the peer to receive all of it, or learns that it stopped
 	/// the stream first.
 	pub fn finish(mut self) -> Finished {
-		self.0.finish();
+		if matches!(self.0.state, HalfState::Open(..)) {
+			self.0.finish();
+		}
 		Finished(self.0)
 	}
 

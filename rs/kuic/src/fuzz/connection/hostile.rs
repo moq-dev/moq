@@ -19,8 +19,7 @@ pub(in crate::fuzz) const PREFIX: &[u8] = b"kuic-hostile";
 /// The mode bit that keeps a run honest
 pub(in crate::fuzz) const HONEST: u8 = 1;
 
-/// The mode bit that has both endpoints rotate their connection IDs, which an honest run leaves
-/// off: a rotation's stale NEW_CONNECTION_IDs can fill the retired-CID queue
+/// The mode bit that has both endpoints rotate their connection IDs
 const ROTATE: u8 = 2;
 
 /// The path limits two mode bits pick from
@@ -265,7 +264,7 @@ pub(super) fn run(data: &[u8]) -> bool {
 		extensions: true,
 		multipath: true,
 		max_paths,
-		cid_lifetime: (mode & ROTATE != 0 && !honest)
+		cid_lifetime: (mode & ROTATE != 0)
 			.then(|| Duration::from_millis(LIFETIMES_MS[usize::from(mode >> 4) % LIFETIMES_MS.len()])),
 		honest,
 	});
@@ -645,14 +644,19 @@ mod tests {
 		assert!(pair.server.conn().unwrap().is_closed());
 	}
 
-	/// Random honest runs at every path limit end connected with every byte read, so the honest
-	/// mode's ops are ones correct peers survive
+	/// Random honest runs at every path limit, with and without rotating connection IDs at each
+	/// lifetime, end connected with every byte read, so the honest mode's ops are ones correct
+	/// peers survive
 	#[test]
 	fn honest_runs_deliver() {
 		let mut rng = StdRng::seed_from_u64(0);
 		for limit in 0..LIMITS.len() as u8 {
-			for _ in 0..8 {
-				let mut data = vec![HONEST | limit << 2];
+			for run_index in 0..8u8 {
+				let rotate = match run_index % 2 {
+					0 => 0,
+					_ => ROTATE | (run_index / 2 % LIFETIMES_MS.len() as u8) << 4,
+				};
+				let mut data = vec![HONEST | rotate | limit << 2];
 				data.extend((0..2048).map(|_| rng.random::<u8>()));
 				run(&data);
 			}

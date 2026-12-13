@@ -18,12 +18,16 @@ pub struct Request {
 }
 
 impl Request {
-	/// Accept a new WebTransport session from a client.
+	/// Accept a new WebTransport session from a client, on a connection whose handshake may
+	/// still be underway (see [`Connecting::into_half_rtt`](crate::quic::driver::connection::Connecting::into_half_rtt)).
 	pub async fn accept(conn: crate::quic::driver::connection::Connection) -> Result<Self, Error> {
-		// Perform the H3 handshake by sending/reciving SETTINGS frames.
-		let settings = Settings::connect(&conn).await?;
+		// Our SETTINGS go out as 0.5-RTT data, so the client holds them when its handshake
+		// completes and sends its CONNECT at once rather than a round trip later.
+		let established = async { conn.established().await.map_err(Error::from) };
+		let (settings, ()) = futures::try_join!(Settings::connect(&conn), established)?;
 
-		// Accept the CONNECT request but don't send a response yet.
+		// Accept the CONNECT request but don't send a response yet. It is read only once the
+		// handshake completes, so whoever admits it sees the client's certificates.
 		let connect = Connecting::accept(&conn).await?;
 
 		// Return the resulting request with a reference to the settings/connect streams.

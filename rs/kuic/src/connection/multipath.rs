@@ -2108,6 +2108,11 @@ impl<R: Route> Conn<R> {
 		self.spaces[SpaceId::Data].pending.retire_cids.len()
 	}
 
+	/// How many NEW_CONNECTION_ID frames are queued
+	pub(crate) fn queued_new_cids(&self) -> usize {
+		self.spaces[SpaceId::Data].pending.new_cids.len()
+	}
+
 	/// Path `id`'s packet threshold
 	pub(crate) fn reordering(&self, id: PathId) -> Option<u32> {
 		Some(self.paths.get(R::path(id)?)?.data.reordering)
@@ -2133,15 +2138,31 @@ impl<R: Route> Conn<R> {
 		R::id(R::data_path(self))
 	}
 
-	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
-	pub(crate) fn requeue_lost_new_cid(&mut self, id: PathId) {
+	/// Take back a PATH_NEW_CONNECTION_ID for `id` with `sequence` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: PathId, sequence: u64) {
 		let issued = crate::shared::IssuedCid {
 			path: id,
-			sequence: 1,
+			sequence,
 			id: crate::ConnectionId::new(&[0xab; 8]),
 			reset_token: crate::ResetToken::from([0; crate::RESET_TOKEN_SIZE]),
 		};
 		self.spaces[SpaceId::Data].pending.new_cids.push(issued);
+	}
+
+	/// The newest sequence this end issued for path `id`, 0 before it issued any
+	pub(crate) fn newest_local_cid(&self, id: PathId) -> u64 {
+		R::path(id)
+			.and_then(|path| self.cids.get(path))
+			.map_or(0, |cids| cids.local.issued().saturating_sub(1))
+	}
+
+	/// The oldest of this end's connection IDs for path `id` that expired, its Retire Prior To
+	/// having moved past it, and that the peer has yet to retire
+	#[cfg(test)]
+	pub(crate) fn expired_unretired_cid(&self, id: PathId) -> Option<u64> {
+		let local = &self.cids.get(R::path(id)?)?.local;
+		let (oldest, _) = local.active_seq();
+		(oldest < local.retire_prior_to()).then_some(oldest)
 	}
 
 	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does
