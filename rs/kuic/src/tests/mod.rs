@@ -56,6 +56,7 @@ mod rate;
 mod realtime;
 mod receive_ts;
 mod reset_stream_at;
+mod retired_cids;
 mod scream;
 mod sim;
 mod token;

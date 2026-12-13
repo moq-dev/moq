@@ -800,6 +800,7 @@ impl Conn<Many> {
 		}
 		let promoted = self.handle_datagram(path, datagram);
 		debug_assert!(promoted.is_none(), "the handshake runs on path 0");
+		self.forget_retired_new_cids();
 	}
 
 	/// Open the path `first`, the first packet of a datagram from `remote`, arrived on, if the
@@ -2106,6 +2107,11 @@ impl<R: Route> Conn<R> {
 	/// How many retirements of the peer's connection IDs are queued
 	pub(crate) fn queued_retirements(&self) -> usize {
 		self.spaces[SpaceId::Data].pending.retire_cids.len()
+	}
+
+	/// How many NEW_CONNECTION_ID frames are queued
+	pub(crate) fn queued_new_cids(&self) -> usize {
+		self.spaces[SpaceId::Data].pending.new_cids.len()
 	}
 
 	/// Path `id`'s packet threshold

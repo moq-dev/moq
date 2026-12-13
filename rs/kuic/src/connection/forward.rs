@@ -912,6 +912,11 @@ impl Connection {
 		route!(&self.inner, c => c.queued_retirements())
 	}
 
+	/// How many NEW_CONNECTION_ID frames are queued
+	pub(crate) fn queued_new_cids(&self) -> usize {
+		route!(&self.inner, c => c.queued_new_cids())
+	}
+
 	/// Path `id`'s packet threshold
 	pub(crate) fn reordering(&self, id: crate::path::Id) -> Option<u32> {
 		route!(&self.inner, c => c.reordering(id))
