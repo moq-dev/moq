@@ -253,8 +253,8 @@ async fn info_refresh_overwrites_on_s3() {
 	record(&memory, Config::default()).await;
 	let expected = objects(&memory).await;
 
-	// Held clock and no interval: every object rewrites `.info` first.
-	let refresh = Config::default().with_info_refresh(Duration::ZERO);
+	// Held clock: `.info` is created, then rewritten by the resumed run, whose ages are unknown.
+	let refresh = Config::default().with_info_refresh(Duration::from_nanos(1));
 	for (limited, config) in [(false, refresh.clone()), (true, refresh.with_exclusive(true))] {
 		let server = Server::new(limited).await;
 		record(&server.store, config).await;

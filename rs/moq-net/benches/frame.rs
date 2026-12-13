@@ -16,7 +16,7 @@
 //! should cost nothing that grows with the readers, so a case's allocations per call
 //! should hold steady along the readers axis.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench frame`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench frame`.
 
 use std::fmt;
 

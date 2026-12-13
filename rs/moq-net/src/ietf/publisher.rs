@@ -7096,6 +7096,10 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 		self.inner.lock().unwrap().stream.poll_acked(waiter, offset)
 	}
 
+	fn observe_acks(&self, offset: &Self::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.inner.lock().unwrap().stream.observe_acks(offset, report)
+	}
+
 	fn unsent(&self, offset: &Self::Offset) -> u64 {
 		self.inner.lock().unwrap().stream.unsent(offset)
 	}
@@ -7110,6 +7114,16 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 		let inner = self.get_mut();
 		inner.follow(waiter);
 		inner.stream.poll_write_buf(waiter, buf)
+	}
+
+	fn poll_write_buf_fin<B: bytes::Buf>(
+		&mut self,
+		waiter: &kio::Waiter,
+		buf: &mut B,
+	) -> Poll<Result<usize, Self::Error>> {
+		let inner = self.get_mut();
+		inner.follow(waiter);
+		inner.stream.poll_write_buf_fin(waiter, buf)
 	}
 
 	fn set_priority(&mut self, order: i64) {
@@ -7462,10 +7476,18 @@ impl FetchGroupWrite {
 					}
 				}
 				FetchGroupState::Partial { frame, chunk } => {
-					let Poll::Ready(flushed) = stream.poll_flush(waiter) else {
-						return poll_parked(&mut self.group, waiter);
-					};
-					flushed?;
+					if chunk.is_none()
+						&& !stream.is_flushed()
+						&& let Poll::Ready(Some(bytes)) = frame.poll_read_chunk(waiter)?
+					{
+						*chunk = Some(bytes);
+					}
+					if chunk.is_none() {
+						let Poll::Ready(flushed) = stream.poll_flush(waiter) else {
+							return poll_parked(&mut self.group, waiter);
+						};
+						flushed?;
+					}
 					if let Some(bytes) = chunk {
 						let Poll::Ready(written) = stream.poll_write_all(waiter, bytes) else {
 							return poll_parked(&mut self.group, waiter);
@@ -7508,9 +7530,11 @@ impl FetchPayloadWrite {
 	) -> Poll<Result<(), Error>> {
 		stream.buffer_varint(self.payload.len() as u64)?;
 		stream.frame(self.payload.len() as u64);
-		wait!(Size => stream.poll_flush(waiter))?;
-		// Nothing to write for an empty payload, so it returns at once.
-		Poll::Ready(wait!(Payload => stream.poll_write_all(waiter, &mut self.payload)))
+		Poll::Ready(wait!(Payload => if self.payload.is_empty() {
+			stream.poll_flush(waiter)
+		} else {
+			stream.poll_write_all(waiter, &mut self.payload)
+		}))
 	}
 }
 
@@ -7833,14 +7857,25 @@ impl GroupServe {
 		self
 	}
 
+	/// One past the last Object ID `group` holds, once a stream wrote every frame. A stream
+	/// deriving moq-timestamp IDs passes its own `ids`, which stay exact once the copy shed the
+	/// frames it read, where the copy's own edge could only estimate them.
+	fn end_id(group: &group::Consumer, ids: Option<&TimedIds>) -> u64 {
+		match ids {
+			Some(ids) => ids.next_min(),
+			None => group_last_id(group).map_or(0, |last| last.saturating_add(1)),
+		}
+	}
+
 	/// The END_OF_GROUP status this stream ends with, once every frame is written: the one a
-	/// moq-transport publisher sent, or for our own group, one past its last frame once it
+	/// moq-transport publisher sent, or for our own group, `id` (see [`Self::end_id`]) once it
 	/// finished whole, unless the track's END_OF_TRACK marks the same place.
 	fn end_object(
 		group: &group::Consumer,
 		terminal: Option<&Terminal>,
 		key: u64,
 		relayed: bool,
+		id: u64,
 	) -> Option<Arc<crate::model::object::Fields>> {
 		if relayed && let Some(end) = group.end_object() {
 			return Some(status_fields(end));
@@ -7848,7 +7883,6 @@ impl GroupServe {
 		if relayed || (group.end().is_none() && group.end_object().is_none()) {
 			return None;
 		}
-		let id = group_last_id(group).map_or(0, |last| last.saturating_add(1));
 		let marked = terminal
 			.and_then(|terminal| terminal.end.get())
 			.is_some_and(|end| end.group == key && end.frame == id);
@@ -8027,18 +8061,37 @@ impl GroupServe {
 					let res = 'serve: {
 						loop {
 							ready!(self.budget.poll_yield(waiter));
-							match writer.poll_flush(waiter) {
-								Poll::Ready(Ok(())) => {}
-								Poll::Ready(Err(err)) => break 'serve Err(err),
-								// Parking on the transport is the one stall the group cursor cannot
-								// see, and the only place a served group applies the drift budget:
-								// flow control must not pin a stream that has gone stale, or one
-								// whose unread rest the cache evicted.
-								Poll::Pending => {
-									if let Some(err) = poll_given_up(&mut self.group, waiter) {
-										break 'serve Err(err);
+							// Take an available first chunk before flushing its header. When the
+							// payload stalls, the header must still reach the peer.
+							if chunk.is_none()
+								&& let Some((pending, emit)) = frame
+							{
+								match pending.poll_read_chunk(waiter) {
+									Poll::Ready(Ok(Some(next))) => {
+										if !*emit {
+											continue;
+										}
+										*chunk = Some(next.into());
 									}
-									return Poll::Pending;
+									Poll::Ready(Ok(None)) => *frame = None,
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Pending => {}
+								}
+							}
+							if chunk.is_none() {
+								match writer.poll_flush(waiter) {
+									Poll::Ready(Ok(())) => {}
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									// Parking on the transport is the one stall the group cursor cannot
+									// see, and the only place a served group applies the drift budget:
+									// flow control must not pin a stream that has gone stale, or one
+									// whose unread rest the cache evicted.
+									Poll::Pending => {
+										if let Some(err) = poll_given_up(&mut self.group, waiter) {
+											break 'serve Err(err);
+										}
+										return Poll::Pending;
+									}
 								}
 							}
 							if let Some(pending) = chunk {
@@ -8060,17 +8113,8 @@ impl GroupServe {
 										return Poll::Pending;
 									}
 								}
-							} else if let Some((pending, emit)) = frame {
-								match pending.poll_read_chunk(waiter) {
-									Poll::Ready(Ok(Some(next))) => {
-										if *emit {
-											*chunk = Some(next.into());
-										}
-									}
-									Poll::Ready(Ok(None)) => *frame = None,
-									Poll::Ready(Err(err)) => break 'serve Err(err),
-									Poll::Pending => return Poll::Pending,
-								}
+							} else if frame.is_some() {
+								return Poll::Pending;
 							} else if self.slice.until.is_some_and(|until| self.next_min_id >= until) {
 								// Every subsequent Object ID is strictly >= next_min_id >= until,
 								// so the slice cap is satisfied without waiting for another frame.
@@ -8184,6 +8228,10 @@ impl GroupServe {
 												self.terminal.as_deref(),
 												self.msg.group_id,
 												self.relayed,
+												Self::end_id(
+													&self.group,
+													(self.timed && !self.relayed).then_some(&self.ids),
+												),
 											) && end.id >= self.slice.skip && self
 											.slice
 											.until
@@ -8215,8 +8263,10 @@ impl GroupServe {
 										// Not after an END_OF_GROUP already took that Object ID: a
 										// track finished while it waited to flush ends on its own
 										// stream instead.
-										let end_oid =
-											group_last_id(&self.group).map_or(0, |last| last.saturating_add(1));
+										let end_oid = Self::end_id(
+											&self.group,
+											(self.timed && !self.relayed).then_some(&self.ids),
+										);
 										if !self.marked
 											&& !self.ended && let Some(end) =
 											self.terminal.as_ref().and_then(|terminal| terminal.end.get())

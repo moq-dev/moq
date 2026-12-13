@@ -22,7 +22,7 @@ use std::fmt;
 use crate::Path;
 
 pub use node::Node;
-pub use prefix::{ancestors, heads, within, within_any, within_set};
+pub use prefix::{ancestors, below, heads, within, within_any, within_set};
 pub use relay::{NodeName, Router};
 
 /// Per-session routing metrics observer supplied to [`node::Stream::with_stats`].
@@ -55,7 +55,7 @@ pub trait Item: Clone + Eq + fmt::Debug {
 }
 
 /// Opaque attributes that cover nothing broader than their own path.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 macro_rules! opaque {
 	($($ty:ty),*) => {$(
 		impl Item for $ty {
@@ -74,7 +74,7 @@ macro_rules! opaque {
 	)*};
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 opaque!((), u8, u32, u64);
 
 /// A relay's routing identity.

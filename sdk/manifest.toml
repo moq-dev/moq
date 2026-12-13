@@ -1,0 +1,45 @@
+[c]
+check = "c-check"
+fix = "c-fix"
+doc-samples = "c-doc-samples"
+stage = "c-package"
+package = "c-package"
+
+[cpp]
+check = "cpp-check"
+fix = "cpp-fix"
+bench = "cpp-bench"
+doc-samples = "cpp-check"
+stage = "cpp-package"
+package = "cpp-package"
+
+[go]
+check = "go-check"
+fix = "go-fix"
+bench = "go-bench"
+doc-samples = "go-check"
+stage = "go-package-ffi"
+package = "go-package-wrapper"
+
+[kt]
+check = "kt-check"
+fix = "kt-fix"
+bench = "kt-bench"
+doc-samples = "kt-check"
+stage = "kt-package"
+package = "kt-package"
+
+[py]
+check = "py-check"
+bench = "py-bench"
+doc-samples = "py-samples"
+stage = "py-package"
+package = "py-package"
+
+[swift]
+check = "swift-check"
+fix = "swift-fix"
+bench = "swift-bench"
+doc-samples = "swift-check"
+stage = "swift-package-ffi"
+package = "swift-package"

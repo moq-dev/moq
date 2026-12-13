@@ -24,22 +24,33 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
+
+import legacy_fuzz
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
 # Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
+# Each is an exact ratio, so a count at exactly a bound compares inside it, which a float can miss.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
-ROW_BOUND = 0.01
-# A `*_negotiated` row counts a connection that negotiated multipath, on its own budget rather than
-# ROW_BOUND: it may cost at most this much more than the one-path row of its workload at the head,
-# the row named without `_negotiated`. The maintainer set 8% per packet and 8% per handshake at a
-# path limit of one (moq-dev/moq#11208, 2026-12-09); the path lifecycle proposes the figure for a
-# limit of four.
-NEGOTIATED_BOUND = 0.08
+ROW_BOUND = Fraction(1, 100)
+# A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, a
+# `*_negotiated4` row at four, and a `*_negotiated4_backup` row at four with a second path open as
+# an idle backup, on its own budget rather than ROW_BOUND: it may cost at most this much more than
+# the one-path row of its workload at the head, the row named without the suffix. The maintainer set
+# 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208, 2026-12-09), 8% per
+# packet at either limit (moq-dev/moq#11206), and 8% per packet with the backup open
+# (moq-dev/moq#11395, 2026-12-12).
+NEGOTIATED_BOUND = Fraction(8, 100)
+# The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
+# for each path ID either end may open: set by the maintainer on moq-dev/moq#11240 (2026-12-10) from
+# the path lifecycle's +30.8%, to tighten once the reset-token key keeps its HMAC midstates.
+NEGOTIATED_FOUR_HANDSHAKE_BOUND = Fraction(35, 100)
 NEGOTIATED = "_negotiated"
+NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?:_backup)?(?=\\[|$)")
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
 # then held to ROW_BOUND.
@@ -111,7 +122,8 @@ def change(base, head):
 
 
 def pct(value):
-    return f"{value * 100:+.2f}%"
+    # A float only for printing: a Fraction formats with `.2f` from Python 3.12 alone
+    return f"{float(value) * 100:+.2f}%"
 
 
 # ---- Inputs -----------------------------------------------------------------------------------
@@ -282,11 +294,20 @@ def target(name):
 
 
 def one_path(name):
-    """The one-path row a `*_negotiated` row pairs with, or None for any other row:
-    `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with `...::plaintext`, and
-    `receive.rs::receive_lease_counted_negotiated[read/...]` with `...::receive_lease_counted[read/...]`."""
-    paired = re.sub(f"{NEGOTIATED}(?=\\[|$)", "", name, count=1)
+    """The one-path row a `*_negotiated`, `*_negotiated4`, or `*_negotiated4_backup` row pairs with, or
+    None for any other row: `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with
+    `...::plaintext`, and `receive.rs::receive_lease_counted_negotiated4_backup[read/...]` with
+    `...::receive_lease_counted[read/...]`."""
+    paired = NEGOTIATED_SUFFIX.sub("", name, count=1)
     return None if paired == name else paired
+
+
+def negotiated_bound(name):
+    """The budget a negotiated row is held to against its one-path row: the handshake's at a limit
+    of four paths, or the one every other negotiated row shares."""
+    four = NEGOTIATED_SUFFIX.search(name).group(1) == "4"
+    handshake = local(name).startswith("endpoint.rs::endpoint_handshake::")
+    return NEGOTIATED_FOUR_HANDSHAKE_BOUND if four and handshake else NEGOTIATED_BOUND
 
 
 def rows(report, touched):
@@ -320,7 +341,7 @@ def rows(report, touched):
         if row.paired is None or row.paired.head is None:
             raise Refused(f"{row_id(row.name)} has no one-path row {row_id(paired)} at the head to pair with")
         # Compared as a difference, so exactly the budget is inside it.
-        row.miss = row.head - row.paired.head > NEGOTIATED_BOUND * row.paired.head
+        row.miss = row.head - row.paired.head > negotiated_bound(row.name) * row.paired.head
     return result
 
 
@@ -346,25 +367,30 @@ def callgrind(binaries, bench, scratch):
             stdout=subprocess.DEVNULL,
             cwd=ROOT,
         )
-        text = subprocess.run(
-            [
-                "nix",
-                "shell",
-                "--inputs-from",
-                ROOT,
-                "swole#valgrind",
-                "--command",
-                "callgrind_annotate",
-                "--inclusive=no",
-                "--threshold=100",
-                str(out),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=ROOT,
-        ).stdout
-        profile[side] = functions(text)
+        profile[side] = {}
+        # swole's harness dumps a part per row (`out.1`, `out.2`, ...), leaving `out` the empty
+        # remainder, and callgrind_annotate reads only its first file, so each part is summed.
+        for part in [out, *scratch.glob(f"{out.name}.*")]:
+            text = subprocess.run(
+                [
+                    "nix",
+                    "shell",
+                    "--inputs-from",
+                    ROOT,
+                    "swole#valgrind",
+                    "--command",
+                    "callgrind_annotate",
+                    "--inclusive=no",
+                    "--threshold=100",
+                    str(part),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            ).stdout
+            for name, ir in functions(text).items():
+                profile[side][name] = profile[side].get(name, 0) + ir
     names = set(profile["base"]) | set(profile["head"])
     deltas = [(profile["head"].get(n, 0) - profile["base"].get(n, 0), n) for n in names]
     return sorted((d for d in deltas if d[0]), key=lambda d: -abs(d[0]))[:15]
@@ -383,6 +409,13 @@ def functions(annotate):
 # ---- Code size --------------------------------------------------------------------------------
 
 
+def fuzz_feature(tree):
+    """The name of kuic's fuzz-hook feature in a tree: `fuzz` before its rename to `_fuzz`. Delete once
+    no compared base predates the rename."""
+    manifest = (tree / "rs" / PACKAGE / "Cargo.toml").read_text()
+    return "_fuzz" if legacy_fuzz.declares(manifest, "_fuzz") else "fuzz"
+
+
 def build(tree, side, env):
     """Build the counted bench targets natively, in a target directory of this side's own."""
     # Under the head's target directory, so the base's build outlives the scratch worktree it built from.
@@ -399,7 +432,7 @@ def build(tree, side, env):
         "-p",
         PACKAGE,
         "--features",
-        f"{PACKAGE}/fuzz",
+        f"{PACKAGE}/{fuzz_feature(tree)}",
         "--no-run",
         "--message-format=json-render-diagnostics",
         "--target-dir",
@@ -682,7 +715,8 @@ def timing(sides, env, scratch):
     targets = sorted({target(name) for name in TIMING_ROWS})
     command = ["nix", "run", "--inputs-from", ROOT, "swole", "--", "bench", sides.counted]
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
-    command += ["--features", f"{PACKAGE}/fuzz", *(arg for name in targets for arg in ("--bench", name))]
+    command += ["--features", legacy_fuzz.features(sides.counted, f"{PACKAGE}/_fuzz")]
+    command += [arg for name in targets for arg in ("--bench", name)]
     # swole leases its own core and times both sides in pairs; the head is this checkout.
     run(command, stdout=sys.stderr, env=env)
     return timed(json.loads(report.read_text()))
@@ -827,7 +861,7 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             ratio = pct(change(r.paired.head, r.head))
             lines.append(
                 f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} | "
-                f"≤ {pct(NEGOTIATED_BOUND)} | {'**miss**' if r.miss else 'ok'} |"
+                f"≤ {pct(negotiated_bound(r.name))} | {'**miss**' if r.miss else 'ok'} |"
             )
     if sizes:
         lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]

@@ -656,6 +656,26 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
 	for (id, asked) in &sim.prefixes {
 		prop_assert!(sim.synced.contains(id), "no SYNCED for {:?} once drained", asked.path);
 	}
+	rederived(&sim.answer)
+}
+
+/// Once everything is out, the answer stands where re-deriving every prefix's reads and every
+/// claim from scratch leaves it, so a grant change that visits only what it reaches missed none.
+fn rederived(answer: &Answer) -> Result<(), TestCaseError> {
+	let mut reads = BTreeSet::new();
+	for prefix in answer.prefixes.values() {
+		let wanted = (prefix.path.as_ref())
+			.map(|path| answer.narrow(answer.regions.as_ref(), path))
+			.unwrap_or_default();
+		prop_assert_eq!(&prefix.reads, &wanted, "the reads of {:?}", prefix.path);
+		reads.extend(wanted);
+	}
+	prop_assert_eq!(&answer.reads, &reads, "what the session's key reads");
+	let keys: BTreeSet<&(Path, Identity)> = answer.told.map.keys().chain(answer.live.map.keys()).collect();
+	for key in keys {
+		let shown = answer.told.contains_key(key) && answer.shows(&key.0);
+		prop_assert_eq!(answer.live.contains_key(key), shown, "whether the peer holds {:?}", key);
+	}
 	Ok(())
 }
 
@@ -965,7 +985,7 @@ fn withdrawn_claims_give_back_their_room() {
 	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
 	sent(&mut answer, &mut writer, &mut peer);
 	burst(&origin, &mut answer, &mut writer, &mut peer);
-	assert!(answer.live.capacity() <= DRAINED, "{}", answer.live.capacity());
+	assert!(answer.live.map.capacity() <= DRAINED, "{}", answer.live.map.capacity());
 }
 
 /// The same for a routing peer, sent the claims under the node's route.
@@ -992,4 +1012,32 @@ fn withdrawn_routed_claims_give_back_their_room() {
 	let sent: Vec<usize> = answer.routes.values().map(|sent| sent.claims.capacity()).collect();
 	assert!(!sent.is_empty(), "the node's own route stays");
 	assert!(sent.iter().all(|capacity| *capacity <= DRAINED), "{sent:?}");
+}
+
+/// However much churn the node queued for a peer that reads nothing, the peer edits one
+/// request at a time: a second ANNOUNCE_REQUEST before the first's ANNOUNCE_OK is sent is
+/// refused, and once it is sent the next is taken.
+#[test]
+fn a_backed_up_peer_still_edits_one_request_at_a_time() {
+	let origin = Hop::new(1).unwrap().produce();
+	let auth = crate::auth::Link::new(false);
+	auth.handle().authorize(&grant(0));
+	let mut answer = Answer::alone_on(origin.consume(), auth);
+	answer.request(false, Vec::new(), vec![(path("a"), false)]).unwrap();
+	let _kept = origin.announce("a/kept", origin::RouteInfo::new()).unwrap();
+	for i in 0..500 {
+		let churn = origin.announce(format!("a/{i}"), origin::RouteInfo::new()).unwrap();
+		origin.route_node();
+		drop(churn);
+		origin.route_node();
+	}
+	assert!(
+		answer.request(false, Vec::new(), vec![(path("b"), false)]).is_err(),
+		"a second edit before the first is answered"
+	);
+	let (mut writer, mut peer) = stream();
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	// The churn started and went while unsent, so none of it reaches the peer.
+	assert_eq!(events(&mut peer, &msgs), ["SYNCED 0", "a/kept"], "{msgs:?}");
+	answer.request(false, Vec::new(), vec![(path("b"), false)]).unwrap();
 }

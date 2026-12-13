@@ -22,7 +22,7 @@ Classify each quest by **release compatibility** first (per
 1. **`0`**: release blockers, red release-check suites, `kuic` landing-count
    regressions, and urgent fixes that cannot wait for their milestone, breaking
    or not.
-2. **`0.22.0`** (patch-safe fixes, development velocity, and release ports: no
+2. **`0.22.0`** (patch-safe fixes, development velocity, prioritized core verification, and release ports: no
    public API break and no wire change):
    - Bug fixes and regressions in shipped code (such as `ts-import-bugs`,
      `ts-export-bugs`, PSI cache eviction, keep-alive jitter, and shipped crash
@@ -31,6 +31,12 @@ Classify each quest by **release compatibility** first (per
      `test-flakes-N`, local dev-loops, test pruning, and test-harness
      guardrails; also move `quest/0.22.x/test-flakes-6/` into `0.22.0` once
      [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges).
+   - Prioritized core verification wave (decided 2026-12-12): `formal-invariants/`,
+     `send-credit-machine`, `drill-sensitivity-coverage`, `sim-assertions`,
+     `sim-adversarial-sweep`, `sim-metamorphic-cache`, `cluster-fault-schedules`,
+     `relay-soak`, `audio-bufferbloat-av`, `watch-av-replay-gate`, `js-verify-bfs`,
+     and `tsan-ffi-media-relay` (including test/sim-only additive macros in `kio`
+     with zero API break).
    - Post-`0.22.0` release wrap-up, recurring on-demand cut, and `release`
      backport ports.
 3. **`0.22.x`** (patch-safe additive: no public API break and no wire change):
@@ -39,25 +45,25 @@ Classify each quest by **release compatibility** first (per
      `hls-archive-vod`, `archive-dvr`, `payload-send-counter`, RTMP forward,
      archive finish/handoff, `quic-multipath`, `quic-path-return`,
      `route-health`, `tls-any-client-cert`, `qos`, `stats`,
-     `session-outcome-records`, `one-port`, `uring-demux`, `rate-websocket`,
+     `session-outcome-records`, `session-handover`, `tracks-limit`,
+     `one-port`, `uring-demux`, `rate-websocket`,
      `rtc-pacing`, `srt-rate-handle`, `route-wakes`, `cache-routing`,
      `gpu-health`, LL-HLS, CMAF-to-fMP4 remux, ML-DSA JWT,
      `quic-address-discovery`, `relay-one-socket`, Linux/ALSA capture,
      `capture-cursor`, `capture-portal-session`, `hang-thumbnail`,
      `quic-deadline`, `quic-multipath-redundancy`, unpublished `moq-e2ee`
      format).
-   - Active correctness, formal verification (`formal-invariants`, `kla`,
-     Kani/TSan), fuzzing, simulation (`sim-adversarial-sweep`,
-     `cluster-fault-schedules`, `kuic-cc-sim`), UX quality (`video-quality`,
-     `video-frame-drops`), agent guardrails, `cut-gate/`, recurring audits, and
-     relay/transport performance work.
+   - Remaining verification, hardening, and quality work outside the prioritized
+     `0.22.0` core verification wave (`kla-non-core`, `kuic-cc-sim`, `ts-verify`,
+     gateway/JS parser fuzzing, `video-quality`, `video-frame-drops`), agent
+     guardrails, recurring audits, and relay/transport performance work.
 4. **`0.23`** (all breaking changes: API, CLI, config, env-var, binding, and
    wire):
    - Breaking API changes (`ffi-exporter`, `c/`, `embedder-slots` breaking
      children `cid-generator` and `external-sockets`, `error-matches`,
      `moq-tokio-bin-split`, `kio-drop-model`, and breaking fixes or removals).
    - Wire-changing and combined API+wire work (`kixel-net` for `kixel-01-wip`
-     and `moq-lite-08-wip`, `unbounded-groups`, `session-handover`, and any
+     and `moq-lite-08-wip`, `unbounded-groups`, `ts-descriptor-in-place`, and any
      catalog or container format break).
 5. **`0.24`** (next cycle and low-priority work nobody waits on yet):
    - Benchmarks, speculative optimizations, tooling, and lower-priority

@@ -90,12 +90,16 @@ public:
 			// Recursive: resume() calls this on the completing thread while that
 			// thread still holds the mutex inside the continuation.
 			std::lock_guard<std::recursive_mutex> guard(state_->mutex);
+			// Taken either way, so the state never outlives its awaiter holding the call's
+			// cancel handle. Dropped once the guard unlocks.
+			continuation = std::move(state_->continuation);
 			if (state_->resuming && state_->resume_on == std::this_thread::get_id()) {
+				// Resumed on this thread, which is still inside the continuation: the call has
+				// completed, so there is nothing left to cancel or stop resuming.
 				return;
 			}
 			state_->destroying = true;
 			state_->handle = nullptr;
-			continuation = std::move(state_->continuation);
 		}
 	}
 

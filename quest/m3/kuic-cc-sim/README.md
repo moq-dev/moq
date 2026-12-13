@@ -4,7 +4,7 @@
 
 `kuic`'s BBR3 congestion controller is benchmarked head-to-head against `moq-noq-proto` and `quinn-proto` (plus vanilla BBR3 ablations) on deterministic, zero-random-loss bufferbloat simulations covering bulk transfers, app-limited live media (`ProbeRTT` skip), and simulcast rendition recovery (probing). Any verified `kuic`/`kongest` congestion-control bugs uncovered are fixed, reproducible metrics are committed in `bench/cc-sim/README.md`, and fast `kuic`-internal A/B guards run in Nightly `just rs quic-sim`.
 
-Non-goals: public API or wire format changes, gating the `0.22.0` cut, vendoring Cloudflare `quiche` / BoringSSL, running the deferred `m5` realtime GCC/SCReAM bake-off, or adding random-packet-loss benchmarks.
+Non-goals: public API or wire format changes, gating the `0.22.0` cut, vendoring Cloudflare `quiche` / BoringSSL, running the `0.24` realtime GCC/SCReAM bake-off, or adding random-packet-loss benchmarks.
 
 ## Plan
 
@@ -17,6 +17,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Probe up to a target bitrate](/quest/m3/probe/README.md) - native probing design and remaining end-to-end browser/relay follow-ups
-- [kuic has every quinn fix it needs](/quest/m3/vendor-sync/quinn.md) - recurring upstream `quinn`, `quinn#2481`, Linux BBRv3, and QUICHE BBR3 sync
-- [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](/quest/m3/formal-invariants/quic-and-congestion.md) - formal arithmetic and state invariants for `kuic` and `kongest`
-- [Realtime uplink congestion control](/quest/m5/quic-realtime.md) - deferred teleoperation delay-based uplink bake-off (out of scope here)
+- [Vendored code has every upstream fix it needs](/quest/0.22.x/vendor-sync/README.md) - its quinn run is the recurring upstream `quinn`, `quinn#2481`, Linux BBRv3, and QUICHE BBR3 sync
+- [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](/quest/0.22.0/formal-invariants/quic-and-congestion.md) - formal arithmetic and state invariants for `kuic` and `kongest`
+- [Realtime uplink congestion control](/quest/0.24/quic-realtime.md) - deferred teleoperation delay-based uplink bake-off (out of scope here)

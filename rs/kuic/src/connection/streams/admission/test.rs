@@ -1,0 +1,544 @@
+//! Admission under a saturated connection: higher-priority writers still get credit, and freed
+//! credit reaches waiting writers in rank order without stranding behind one that never uses it.
+
+use std::task::Poll;
+
+use crate::{
+	Dir, Side, StreamId, VarInt,
+	connection::{
+		spaces::Retransmits,
+		streams::{Streams, admission::Blocked, send, state::StreamsState},
+		waits::Counter,
+	},
+	frame::{StreamMeta, StreamMetaVec},
+	transport_parameters::TransportParameters,
+};
+
+/// The window the saturated limit allows, whose sixteenth is the headroom base.
+const WINDOW: u64 = 16_000;
+const BASE: u64 = WINDOW / 16;
+const PLENTY: u64 = 1 << 40;
+
+/// Which limit the video stream saturates.
+#[derive(Debug, Clone, Copy)]
+enum Limit {
+	SendWindow,
+	MaxData,
+}
+
+const LIMITS: [Limit; 2] = [Limit::SendWindow, Limit::MaxData];
+
+struct Conn {
+	state: StreamsState,
+	pending: Retransmits,
+	limit: Limit,
+}
+
+impl Conn {
+	fn new(limit: Limit) -> Self {
+		let send_window = match limit {
+			Limit::SendWindow => WINDOW,
+			Limit::MaxData => PLENTY,
+		};
+		let mut state = StreamsState::new(
+			Side::Server,
+			0u32.into(),
+			0u32.into(),
+			send_window,
+			VarInt::MAX,
+			VarInt::MAX,
+		);
+		state.set_params(&TransportParameters {
+			initial_max_streams_uni: 64u32.into(),
+			initial_max_data: VarInt::from_u64(match limit {
+				Limit::SendWindow => PLENTY,
+				Limit::MaxData => WINDOW,
+			})
+			.unwrap(),
+			initial_max_stream_data_uni: VarInt::from_u64(PLENTY).unwrap(),
+			..TransportParameters::default()
+		});
+		Self {
+			state,
+			pending: Retransmits::default(),
+			limit,
+		}
+	}
+
+	fn group(&mut self, priority: i64) -> send::Group {
+		send::Groups { state: &mut self.state }.open(priority)
+	}
+
+	fn open(&mut self, group: Option<&send::Group>, priority: i64) -> StreamId {
+		Streams::new(&mut self.state, &mut self.pending, false)
+			.open(Dir::Uni, send::Options { group, priority })
+			.unwrap()
+	}
+
+	fn send(&mut self, id: StreamId) -> send::Stream<'_> {
+		send::Stream {
+			id,
+			state: &mut self.state,
+			pending: &mut self.pending,
+			closed: false,
+		}
+	}
+
+	/// Poll a write of `bytes`, returning how many were taken, or zero once it waits on `waiter`.
+	fn poll(&mut self, id: StreamId, waiter: &kio::Waiter, bytes: u64) -> u64 {
+		match self.send(id).poll_write(waiter, &mut &vec![0; bytes as usize][..]) {
+			Poll::Ready(written) => written.unwrap() as u64,
+			Poll::Pending => 0,
+		}
+	}
+
+	/// Write until the stream blocks, returning how much it took.
+	fn fill(&mut self, id: StreamId, waiter: &kio::Waiter) -> u64 {
+		let mut total = 0;
+		loop {
+			match self.poll(id, waiter, 2 * WINDOW) {
+				0 => return total,
+				written => total += written,
+			}
+		}
+	}
+
+	/// Send every queued byte, returning the STREAM frames sent.
+	fn send_all(&mut self) -> Vec<StreamMeta> {
+		let mut sent = Vec::new();
+		loop {
+			let mut frames = StreamMetaVec::new();
+			self.state.write_frames(&mut Vec::new(), 0..1200, true, &mut frames);
+			if frames.is_empty() {
+				return sent;
+			}
+			sent.extend(frames);
+		}
+	}
+
+	/// Acknowledge `frames` in one ACK frame.
+	fn ack(&mut self, frames: Vec<StreamMeta>) {
+		for frame in frames {
+			self.state.received_ack_of(frame);
+		}
+		self.state.end_ack_batch();
+	}
+
+	/// Free `bytes` of the saturated limit in one credit event.
+	fn free(&mut self, bytes: u64) {
+		match self.limit {
+			Limit::MaxData => {
+				let max = self.state.max_data + bytes;
+				self.state.received_max_data(VarInt::from_u64(max).unwrap());
+			}
+			// One credit event, as an ACK freeing that much of the window is
+			Limit::SendWindow => self.state.set_send_window(self.state.send_window + bytes),
+		}
+	}
+}
+
+/// The streams of a session carrying control, audio, and video, with video saturating `limit`.
+struct Session {
+	conn: Conn,
+	control: StreamId,
+	audio: StreamId,
+	video: StreamId,
+	_groups: [send::Group; 2],
+}
+
+impl Session {
+	fn new(limit: Limit) -> Self {
+		let mut conn = Conn::new(limit);
+		let audio_group = conn.group(1);
+		let video_group = conn.group(0);
+		let control = conn.open(None, 0);
+		let audio = conn.open(Some(&audio_group), 0);
+		let video = conn.open(Some(&video_group), 0);
+		Self {
+			conn,
+			control,
+			audio,
+			video,
+			_groups: [audio_group, video_group],
+		}
+	}
+}
+
+/// Audio and control write at once under a video stream that took all the send window would
+/// give it, and each tier keeps its own headroom: video leaves one and a half bases, audio one.
+#[test]
+fn higher_priority_writes_under_a_saturated_send_window() {
+	let mut s = Session::new(Limit::SendWindow);
+	let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+
+	let taken = s.conn.fill(s.video, &video);
+	assert_eq!(taken, WINDOW - BASE * 3 / 2, "video leaves the tiers above it room");
+	assert_eq!(s.conn.poll(s.video, &video, 1), 0, "video waits");
+
+	assert_eq!(s.conn.fill(s.audio, &audio), BASE / 2, "audio writes at once");
+	assert_eq!(s.conn.fill(s.control, &control), BASE, "control writes at once");
+	assert_eq!(s.conn.state.write_limit(), 0, "every byte is taken");
+
+	// Credit freed while only video waits is granted to it short of the headroom too.
+	drop((audio, control));
+	let audio = Counter::new();
+	s.conn.free(2 * BASE);
+	assert_eq!(video.wakes(), 1);
+	assert!(
+		s.conn.poll(s.audio, &audio, 2 * WINDOW) > 0,
+		"audio still writes at once"
+	);
+}
+
+/// The peer's credit keeps no headroom: a receiver may return credit only once a whole unit
+/// arrived, so a grouped writer under an idle higher tier may take the whole window.
+#[test]
+fn peer_credit_keeps_no_headroom() {
+	let mut s = Session::new(Limit::MaxData);
+	let video = Counter::new();
+	assert_eq!(s.conn.fill(s.video, &video), WINDOW);
+}
+
+/// Freed credit goes to the highest waiting writer, which alone is woken and holds it against a
+/// lower writer that polls first.
+#[test]
+fn freed_credit_wakes_the_highest_waiter_only() {
+	for limit in LIMITS {
+		let mut s = Session::new(limit);
+		let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+		s.conn.fill(s.video, &video);
+		s.conn.fill(s.audio, &audio);
+		s.conn.fill(s.control, &control);
+		// Video asks again, so it waits behind audio and control
+		assert_eq!(s.conn.poll(s.video, &video, 2 * WINDOW), 0);
+
+		s.conn.free(BASE);
+		assert_eq!(
+			(control.wakes(), audio.wakes(), video.wakes()),
+			(1, 0, 0),
+			"{limit:?}: only control wakes"
+		);
+		assert!(s.conn.state.admission.holds_grant(s.control));
+		assert_eq!(
+			s.conn.poll(s.video, &video, 1),
+			0,
+			"{limit:?}: video cannot take control's grant"
+		);
+		assert!(
+			s.conn.poll(s.control, &control, 2 * WINDOW) >= BASE,
+			"{limit:?}: control takes its grant"
+		);
+	}
+}
+
+/// A woken writer that takes less than its grant passes the rest down the line.
+#[test]
+fn unused_grant_passes_to_the_next_waiter() {
+	for limit in LIMITS {
+		let mut s = Session::new(limit);
+		let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+		s.conn.fill(s.video, &video);
+		s.conn.fill(s.audio, &audio);
+		s.conn.fill(s.control, &control);
+
+		s.conn.free(4 * BASE);
+		assert_eq!((control.wakes(), audio.wakes()), (1, 0), "{limit:?}");
+		// Control wanted plenty when it blocked, but has only a little to write now.
+		assert_eq!(s.conn.poll(s.control, &control, 10), 10);
+		assert_eq!(audio.wakes(), 1, "{limit:?}: audio gets what control left");
+		assert!(s.conn.poll(s.audio, &audio, 2 * WINDOW) > 0, "{limit:?}");
+	}
+}
+
+/// A top writer that gave up waiting, or whose stream ended, never strands the credit: a lower
+/// blocked writer still progresses.
+#[test]
+fn idle_or_ended_top_writer_passes_credit() {
+	#[derive(Debug, Clone, Copy)]
+	enum Idle {
+		/// Its waiter dropped before the credit came
+		Dropped,
+		/// Woken, it never polls, through the credit events that revoke its grant
+		Unpolled,
+		/// Woken, its stream is reset
+		Reset,
+		/// Woken, its stream is finished
+		Finished,
+	}
+	for limit in LIMITS {
+		for idle in [Idle::Dropped, Idle::Unpolled, Idle::Reset, Idle::Finished] {
+			let mut s = Session::new(limit);
+			let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+			s.conn.fill(s.video, &video);
+			s.conn.fill(s.control, &control);
+			s.conn.fill(s.audio, &audio);
+			assert_eq!(s.conn.poll(s.video, &video, 2 * WINDOW), 0);
+
+			match idle {
+				Idle::Dropped => {
+					drop(control);
+					drop(audio);
+					s.conn.free(BASE * 3);
+				}
+				Idle::Unpolled => {
+					s.conn.free(BASE * 3);
+					assert_eq!(
+						video.wakes(),
+						0,
+						"{limit:?}: the grants above video cover the freed credit"
+					);
+					// Video's own poll cannot take the grants either
+					assert_eq!(s.conn.poll(s.video, &video, 1), 0);
+					// Control's grant lapses after two more events, then audio's, which inherits it
+					for _ in 0..4 {
+						s.conn.free(1);
+					}
+				}
+				Idle::Reset | Idle::Finished => {
+					s.conn.free(BASE * 3);
+					assert_eq!(video.wakes(), 0, "{limit:?}");
+					for id in [s.control, s.audio] {
+						let mut stream = s.conn.send(id);
+						match idle {
+							Idle::Reset => stream.reset(0u32.into()).unwrap(),
+							_ => stream.finish().unwrap(),
+						}
+					}
+				}
+			}
+			assert_eq!(video.wakes(), 1, "{limit:?} {idle:?}: video is woken");
+			assert!(
+				s.conn.poll(s.video, &video, 2 * WINDOW) > 0,
+				"{limit:?} {idle:?}: video writes"
+			);
+		}
+	}
+}
+
+/// One ACK acknowledging many STREAM frames is one credit event: the writer its first frame
+/// woke keeps its grant, and is topped up from the frames after it before anyone below.
+#[test]
+fn one_ack_of_many_frames_keeps_priority() {
+	let mut s = Session::new(Limit::SendWindow);
+	let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+	s.conn.fill(s.video, &video);
+	s.conn.fill(s.audio, &audio);
+	s.conn.fill(s.control, &control);
+	let frames = s.conn.send_all();
+	assert!(frames.len() > 3, "the window went out in many frames");
+	// Every writer asks again: control for a little, audio and video for plenty
+	assert_eq!(s.conn.poll(s.video, &video, 2 * WINDOW), 0);
+	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), 0);
+	assert_eq!(s.conn.poll(s.control, &control, 3 * BASE), 0);
+
+	s.conn.ack(frames);
+	assert_eq!((control.wakes(), audio.wakes(), video.wakes()), (1, 1, 0));
+	// Audio leaves one base free and video, left only that, gets nothing; control, keeping no
+	// headroom, takes that base on top of its grant
+	assert_eq!(
+		s.conn.poll(s.video, &video, 1),
+		0,
+		"video cannot take the grants above it"
+	);
+	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), 4 * BASE);
+	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), WINDOW - 4 * BASE);
+}
+
+/// A grant an ACK hands out outlives the next ACK, as the driver may handle both before the
+/// writer runs, and lapses only at the one after.
+#[test]
+fn a_grant_outlives_the_next_ack() {
+	let mut s = Session::new(Limit::SendWindow);
+	let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
+	s.conn.fill(s.video, &video);
+	s.conn.fill(s.audio, &audio);
+	s.conn.fill(s.control, &control);
+	let mut frames = s.conn.send_all();
+	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), 0);
+	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), 0);
+	let rest = frames.split_off(frames.len() / 2);
+
+	s.conn.ack(frames);
+	assert_eq!((control.wakes(), audio.wakes()), (1, 0));
+	s.conn.ack(rest);
+	assert!(
+		s.conn.state.admission.holds_grant(s.control),
+		"the next ACK keeps control's grant"
+	);
+	assert_eq!(audio.wakes(), 0, "control, still short, takes that ACK's credit too");
+	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), WINDOW);
+}
+
+/// A waiting writer moves in line when its stream priority changes.
+#[test]
+fn stream_priority_moves_a_waiting_writer() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let (a, b) = (conn.open(None, 0), conn.open(None, 0));
+		let (wa, wb) = (Counter::new(), Counter::new());
+		conn.fill(a, &wa);
+		assert_eq!(conn.poll(a, &wa, 1), 0);
+		assert_eq!(conn.poll(b, &wb, 1), 0);
+		conn.send(b).set_priority(1).unwrap();
+		conn.free(1);
+		assert_eq!((wa.wakes(), wb.wakes()), (0, 1), "{limit:?}: b now outranks a");
+	}
+}
+
+/// A waiting writer moves in line when its group's priority changes, or it leaves its group.
+#[test]
+fn group_changes_move_waiting_writers() {
+	#[derive(Debug, Clone, Copy)]
+	enum Change {
+		GroupPriority,
+		Ungroup,
+	}
+	for limit in LIMITS {
+		for change in [Change::GroupPriority, Change::Ungroup] {
+			let mut s = Session::new(limit);
+			let (video, audio) = (Counter::new(), Counter::new());
+			s.conn.fill(s.video, &video);
+			s.conn.fill(s.audio, &audio);
+			// Video waits before audio, which outranks it
+			assert_eq!(s.conn.poll(s.video, &video, 2 * WINDOW), 0);
+			assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), 0);
+			match change {
+				Change::GroupPriority => send::Groups {
+					state: &mut s.conn.state,
+				}
+				.set_priority(&s._groups[1], 2),
+				Change::Ungroup => s.conn.send(s.video).set_group(None).unwrap(),
+			}
+			s.conn.free(1);
+			assert_eq!(
+				(video.wakes(), audio.wakes()),
+				(1, 0),
+				"{limit:?} {change:?}: video now goes first"
+			);
+		}
+	}
+}
+
+/// Among equal ranks the writer that waited longest goes first.
+#[test]
+fn equal_ranks_go_oldest_first() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let (a, b) = (conn.open(None, 0), conn.open(None, 0));
+		let (wa, wb) = (Counter::new(), Counter::new());
+		conn.fill(a, &wa);
+		assert_eq!(conn.poll(b, &wb, 1), 0);
+		assert_eq!(conn.poll(a, &wa, 1), 0);
+		conn.free(1);
+		assert_eq!((wa.wakes(), wb.wakes()), (0, 1), "{limit:?}: b waited first");
+	}
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+	/// A writer polls to write this many bytes
+	Poll(usize, u64),
+	/// A writer stops polling, dropping its waiter
+	Forget(usize),
+	/// Credit frees up
+	Free(u64),
+	/// A writer's stream moves to this priority
+	Reprioritize(usize, i64),
+	/// The video group moves to this priority
+	Regroup(i64),
+}
+
+fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+	use proptest::prelude::*;
+	prop_oneof![
+		4 => (0..4usize, 1..3 * BASE).prop_map(|(writer, bytes)| Op::Poll(writer, bytes)),
+		1 => (0..4usize).prop_map(Op::Forget),
+		2 => (1..2 * BASE).prop_map(Op::Free),
+		1 => (0..4usize, -2..3i64).prop_map(|(writer, priority)| Op::Reprioritize(writer, priority)),
+		1 => (-1..3i64).prop_map(Op::Regroup),
+	]
+}
+
+proptest::proptest! {
+	/// Under any interleaving of polls, abandoned waits, and freed credit: grants stay within the
+	/// room, a wake always carries a grant, and credit nobody holds is only left over when the
+	/// first writer in line may not take it.
+	#[test]
+	fn grants_never_strand_credit(limit in proptest::sample::select(LIMITS.to_vec()), ops in proptest::collection::vec(op(), 1..200)) {
+		let mut s = Session::new(limit);
+		// Control, audio, and two video streams at different priorities in the video group
+		let video_group = &s._groups[1];
+		let lower = s.conn.open(Some(video_group), -1);
+		let ids = [s.control, s.audio, s.video, lower];
+		let mut waiters: Vec<Counter> = ids.iter().map(|_| Counter::new()).collect();
+		for op in ops {
+			let before: Vec<usize> = waiters.iter().map(Counter::wakes).collect();
+			match op {
+				Op::Poll(i, bytes) => {
+					s.conn.poll(ids[i], &waiters[i], bytes);
+				}
+				Op::Forget(i) => waiters[i] = Counter::new(),
+				Op::Free(bytes) => s.conn.free(bytes),
+				Op::Reprioritize(i, priority) => s.conn.send(ids[i]).set_priority(priority).unwrap(),
+				Op::Regroup(priority) => send::Groups { state: &mut s.conn.state }.set_priority(&s._groups[1], priority),
+			}
+			let state = &mut s.conn.state;
+			let room = state.write_limit();
+			proptest::prop_assert!(state.admission.granted() <= room);
+			let idle = state.admission.is_empty() && state.admission.granted() == 0;
+			proptest::prop_assert_eq!(state.admission.is_idle(), idle);
+			let rank = |id| state.send[&id].as_ref().map(|stream| (stream.rank(&state.pending), stream.blocked));
+			for (i, waiter) in waiters.iter().enumerate() {
+				if waiter.wakes() > before[i] {
+					proptest::prop_assert!(state.admission.holds_grant(ids[i]), "woke {i} without a grant");
+					// No writer still in line for credit outranks one just granted it
+					let (granted, _) = rank(ids[i]).unwrap();
+					for &other in &ids {
+						if let Some((other_rank, Blocked::Waiting)) = rank(other) {
+							proptest::prop_assert!(other_rank <= granted, "{other} outranks granted {}", ids[i]);
+						}
+					}
+				}
+			}
+			let free = room - state.admission.granted();
+			if let Some((top, _)) = state.admission.top().filter(|_| free > 0) {
+				let base = state.headroom_base();
+				let headroom = top.headroom(base, |p, cap| state.pending.levels_above(p, cap));
+				let window = state.send_window - state.buffered_data - state.admission.granted();
+				proptest::prop_assert!(window <= headroom, "credit stranded behind {top:?}");
+			}
+		}
+	}
+}
+
+/// A poll without a waiter keeps the place in line of a writer whose earlier poll's waiter
+/// still waits, and a writer that only ever polled without one is counted but never woken.
+#[test]
+fn polls_without_a_waiter_keep_a_live_waiters_place() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let (a, b) = (conn.open(None, 0), conn.open(None, 0));
+		let waiter = Counter::new();
+		conn.fill(a, &waiter);
+		assert_eq!(conn.poll(b, &kio::Waiter::noop(), 1), 0);
+		assert_eq!(conn.poll(a, &kio::Waiter::noop(), 1), 0);
+		assert_eq!(conn.state.admission.len(), 2, "{limit:?}: both count as blocked");
+		conn.free(1);
+		assert_eq!(waiter.wakes(), 1, "{limit:?}: a keeps its place");
+	}
+}
+
+/// A writer that blocked without a waiter stops counting as blocked once it writes again.
+#[test]
+fn a_blocked_writer_that_writes_stops_counting() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let id = conn.open(None, 0);
+		let noop = kio::Waiter::noop();
+		conn.fill(id, &noop);
+		assert_eq!(conn.state.admission.len(), 1, "{limit:?}");
+		conn.free(1);
+		assert_eq!(conn.poll(id, &noop, 1), 1, "{limit:?}");
+		assert_eq!(conn.state.admission.len(), 0, "{limit:?}: no writer waits");
+	}
+}

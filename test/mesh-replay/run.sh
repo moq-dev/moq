@@ -111,14 +111,10 @@ for mesh in "${MESHES[@]}"; do
     n=$(python3 "$DIR/replay.py" ports "$mesh")
     ((n > needed)) && needed=$n
 done
-reserved=()
-for ((i = 0; i < needed; i++)); do
-    harness_port "mesh-$i"
-    reserved+=("$HARNESS_PORT")
-done
+harness_ports mesh "$needed"
 ports=$(
     IFS=,
-    echo "${reserved[*]}"
+    echo "${HARNESS_BATCH[*]}"
 )
 
 status=0

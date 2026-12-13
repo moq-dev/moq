@@ -27,7 +27,7 @@ assert.deepEqual(Object.keys(queue.on), ["merge_group"], "a skipped job here wou
 assert.deepEqual(queue.on.merge_group, { types: ["checks_requested"] });
 assert.equal(queue.concurrency, undefined, "a cancelled group would report Merge queue / CI cancelled");
 assert.deepEqual(queue.permissions, { contents: "read" });
-assert.deepEqual(Object.keys(queue.jobs), ["build"]);
+assert.deepEqual(Object.keys(queue.jobs), ["build", "nvidia"]);
 assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
@@ -37,6 +37,31 @@ assert.equal(
 assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
 assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
+
+const nvidia = await workflow("queue-nvidia");
+assert.equal(queue.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
+assert.equal(queue.jobs.nvidia.needs, "build");
+assert.equal(queue.jobs.nvidia.if, "github.event.merge_group.base_ref == 'refs/heads/main'");
+assert.equal(
+	queue.jobs.nvidia.with.affected,
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	"${{ needs.build.outputs.nvidia != 'false' }}",
+);
+assert.deepEqual(Object.keys(nvidia.on), ["workflow_call"]);
+assert.deepEqual(nvidia.on.workflow_call.inputs.affected, {
+	description: "The group's diff can affect the NVIDIA tests.",
+	type: "boolean",
+	required: true,
+});
+assert.deepEqual(nvidia.permissions, { contents: "read" });
+assert.equal(
+	nvidia.jobs.nvidia.if,
+	"inputs.affected && github.repository == 'moq-dev/moq' && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')",
+);
+assert.deepEqual(nvidia.jobs.nvidia["runs-on"], ["self-hosted", "public-nvidia", "nixos"]);
+assert.equal(nvidia.jobs.nvidia.steps[0].with["persist-credentials"], false);
+assert.equal(nvidia.jobs.nvidia.steps.at(-1).run, "exec nix develop --command just rs nvidia");
+assert.ok(!JSON.stringify(nvidia).includes("secrets."));
 
 // queue-pr.yml reports `Merge queue / CI` skipped on main PRs, and on a dispatched
 // open main PR head, with nothing but `checks: write` and `pull-requests: read`.
@@ -51,13 +76,18 @@ assert.deepEqual(queuePr.permissions, { contents: "read" });
 // A job's context is its name; queue.yml's call reports the build as `<caller> / <job>`.
 const build = await workflow("queue-build");
 const context = `${queue.jobs.build.name} / ${build.jobs.build.name}`;
-assert.deepEqual(Object.keys(queuePr.jobs), ["merge-queue"]);
+const nvidiaContext = `${queue.jobs.nvidia.name} / ${nvidia.jobs.nvidia.name}`;
+assert.deepEqual(Object.keys(queuePr.jobs), ["merge-queue", "nvidia"]);
 const reportJob = queuePr.jobs["merge-queue"];
 assert.equal(reportJob.name, context);
 assert.equal(reportJob.if, "github.event_name == 'workflow_dispatch'", "it must skip on a pull request");
 assert.deepEqual(reportJob.permissions, { checks: "write", "pull-requests": "read" });
 assert.equal(reportJob.steps.length, 1, "the report checks nothing out and runs no code from a PR");
 assert.equal(reportJob.steps[0].env.CONTEXT, context);
+assert.equal(reportJob.steps[0].env.NVIDIA_CONTEXT, nvidiaContext);
+assert.equal(queuePr.jobs.nvidia.name, nvidiaContext);
+assert.equal(queuePr.jobs.nvidia.if, "github.event_name == 'merge_group'");
+assert.equal(queuePr.jobs.nvidia.permissions, undefined);
 // A dispatch posts its context only on an open main or release PR's head, never on a merge group's commit.
 const dispatchStub = mkdtempSync(join(tmpdir(), "moq-queue-dispatch-"));
 try {
@@ -88,13 +118,14 @@ try {
 				REPO: "o/r",
 				SHA: sha,
 				CONTEXT: context,
+				NVIDIA_CONTEXT: nvidiaContext,
 			},
 		});
 		assert.equal(run.exitCode === 0, posts, `at ${sha} exit`);
 		const posted = readFileSync(args, "utf8").split("\n");
-		assert.equal(posted.includes("repos/o/r/check-runs"), posts, `at ${sha} posts`);
+		assert.equal(posted.filter((arg) => arg === "repos/o/r/check-runs").length, posts ? 2 : 0, `at ${sha} posts`);
 		if (posts) {
-			for (const arg of [`name=${context}`, `head_sha=${sha}`, "conclusion=skipped"])
+			for (const arg of [`name=${context}`, `name=${nvidiaContext}`, `head_sha=${sha}`, "conclusion=skipped"])
 				assert.ok(posted.includes(arg), `posts ${arg}`);
 		}
 	}
@@ -137,21 +168,28 @@ const gates = [build.jobs.build.steps, nightly.jobs.gate.steps]
 	.filter((step: { run?: string }) => /\bjust (ci|gate|api-diff)\b(?!-)/.test(step.run ?? ""));
 assert.equal(gates.length, 4);
 for (const step of gates) assert.match(step.run, /^exec nix develop --command just (ci|gate|api-diff)\b/m, step.name);
-// A main group checks its diff; a release group runs every module and refuses
-// any break of the published API, unless it is a cut outside the additive phase.
+// A main group checks its diff and, while the cycle is additive, refuses a break
+// of a published API its diff can change; a release group runs every module and
+// refuses any break, unless it is a cut outside the additive phase.
 const release = "github.event.merge_group.base_ref == 'refs/heads/release'";
 const step = (name: string) => build.jobs.build.steps.find((s: { name?: string }) => s.name === name);
 assert.equal(step("Check").if, release.replace("==", "!="));
 assert.match(step("Check").run, /just ci "\$BASE"$/m);
+assert.match(step("NVIDIA test scope").run, /just rs nvidia-affected "\$BASE"/);
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(build.jobs.build.outputs.nvidia, "${{ steps.nvidia.outputs.affected }}");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(build.on.workflow_call.outputs.nvidia.value, "${{ jobs.build.outputs.nvidia }}");
 assert.equal(step("Gate").if, release);
 assert.match(step("Gate").run, /just gate$/m);
-assert.equal(step("API diff").if, release);
+assert.equal(step("API diff").if, undefined);
 assert.match(step("API diff").run, /^args=\(--deny\)$/m);
 assert.match(step("API diff").run, /^exec nix develop --command just api-diff "\$\{args\[@\]\}"$/m);
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-assert.equal(step("API diff").env.API_DIFF_BASE, "${{ github.event.merge_group.base_sha }}");
-// Run the step in a scratch repository: only a merge whose second parent is on
-// main, outside the additive phase, drops --deny.
+assert.equal(step("API diff").env.REF, "${{ github.event.merge_group.base_ref }}");
+// Run the step in a scratch repository: on release, only a merge whose second
+// parent is on main, outside the additive phase, drops --deny; on main, only the
+// additive phase runs it, scoped to the group's diff.
 const apiRepo = mkdtempSync(join(tmpdir(), "moq-queue-api-diff-"));
 try {
 	const git = (...args: string[]) => {
@@ -190,26 +228,53 @@ try {
 	Bun.spawnSync(["mkdir", bin]);
 	// `nix develop --command <cmd...>` runs the command; `just` prints its arguments.
 	writeFileSync(join(bin, "nix"), '#!/usr/bin/env bash\nshift 2\nexec "$@"\n', { mode: 0o755 });
-	writeFileSync(join(bin, "just"), '#!/usr/bin/env bash\necho "$*"\n', { mode: 0o755 });
-	const diff = (merge: () => void) => {
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion, not a template.
+	writeFileSync(join(bin, "just"), '#!/usr/bin/env bash\necho "$*${API_DIFF_BASE:+ base=$API_DIFF_BASE}"\n', {
+		mode: 0o755,
+	});
+	const output = join(apiRepo, ".output");
+	const diff = (merge: () => void, ref = "refs/heads/release") => {
 		git("checkout", "-q", "--detach", base);
 		merge();
+		writeFileSync(output, "");
 		const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step("API diff").run], {
 			cwd: apiRepo,
-			env: { PATH: `${bin}:${process.env.PATH}` },
+			env: { PATH: `${bin}:${process.env.PATH}`, REF: ref, BASE: base, GITHUB_OUTPUT: output },
 		});
 		assert.equal(run.exitCode, 0, run.stderr.toString());
-		return run.stdout.toString().trim();
+		const ran = readFileSync(output, "utf8") === "ran=1\n";
+		const printed = run.stdout.toString().trim().replace(` base=${base}`, " base=BASE");
+		assert.equal(ran, printed !== "", "the step reports whether it ran, which keeps the report");
+		return printed;
 	};
 	const merge = (head: string) => () => git("merge", "-q", "--no-ff", "-m", "merge", head);
-	assert.equal(diff(merge(mainBreaking)), "api-diff", "a cut in the breaking phase only reports");
+	assert.equal(diff(merge(mainBreaking)), "api-diff base=BASE", "a cut in the breaking phase only reports");
 	git("update-ref", "refs/remotes/origin/main", mainAdditive);
-	assert.equal(diff(merge(mainAdditive)), "api-diff --deny", "a cut in the additive phase denies");
-	assert.equal(diff(merge(backport)), "api-diff --deny", "a backport denies");
+	assert.equal(diff(merge(mainAdditive)), "api-diff --deny base=BASE", "a cut in the additive phase denies");
+	assert.equal(diff(merge(backport)), "api-diff --deny base=BASE", "a backport denies");
 	assert.equal(
 		diff(() => git("cherry-pick", mainBreaking)),
-		"api-diff --deny",
+		"api-diff --deny base=BASE",
 		"a single-parent group, even of main's change, denies",
+	);
+	// A main group diffs against the published releases, so it leaves the JS baseline on `release`.
+	const onMain = (phase: string) => () => {
+		writeFileSync(join(apiRepo, "version.json"), JSON.stringify({ phase }));
+		git("commit", "-q", "-am", phase);
+	};
+	assert.equal(
+		diff(onMain("additive"), "refs/heads/main"),
+		`api-diff --deny --changed=${base}`,
+		"an additive main group denies a break its diff can make",
+	);
+	assert.equal(diff(onMain("breaking"), "refs/heads/main"), "", "a breaking main group skips the diff");
+	assert.equal(
+		diff(() => {
+			git("rm", "-q", "version.json");
+			git("commit", "-q", "-m", "none");
+		}),
+		"api-diff --deny base=BASE",
+		"a release group before the first shared cut has no version.json and denies",
 	);
 } finally {
 	rmSync(apiRepo, { recursive: true, force: true });
@@ -275,8 +340,6 @@ for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "featur
 for (const job of ["release-swift-lib", "release-shared-ffi", "release-js"]) {
 	assert.ok(nightly.jobs[job], `nightly must dry-run ${job}`);
 }
-
-assert.deepEqual((await workflow("obs")).on.push.branches, ["release"]);
 
 // Release FFI only runs nightly and on tags, so it builds every platform.
 const targets = JSON.parse(sharedFfi.jobs.native.with.targets);

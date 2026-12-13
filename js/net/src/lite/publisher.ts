@@ -2207,7 +2207,9 @@ export class Publisher {
 		// Lite-07: a group goes out at the top of the live ranges still wanting it, falling as it ages
 		// past the ones above, so its stream ranks by its own policy. The ranges covering it are read
 		// again each time it is ranked, so an update that adds a range over it, or re-adds its span
-		// under a new Range ID, moves it, as the Rust `Steer::inflight` does.
+		// under a new Range ID, moves it, as the Rust `Steer::inflight` does. So does a range placed
+		// meanwhile: a live join waiting on its upstream's answer covers every group up to its end.
+		const placements = hooks.placements(track);
 		const rankingOf = (group: group.Consumer): Ranking | undefined => {
 			if (!hasRanges(this.version)) return undefined;
 			const expiry = hooks.groupExpiry(group);
@@ -2222,7 +2224,7 @@ export class Publisher {
 						aged = lasts;
 					}
 				},
-				changed: expiry?.changed ?? [],
+				changed: [...(expiry?.changed ?? []), placements],
 			};
 		};
 

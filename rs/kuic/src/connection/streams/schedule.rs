@@ -21,6 +21,7 @@
 use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, BTreeSet, btree_map},
+	ops::Bound,
 };
 
 use slab::Slab;
@@ -192,6 +193,15 @@ pub(super) struct Schedule<K, D> {
 	streams: usize,
 	/// Datagrams [`Self::defer_datagram`] took out of line until [`Self::restore`].
 	deferred: Vec<(Option<usize>, Key, Item<K, D>)>,
+	/// How many groups some stream names at each priority, counted only once admission first
+	/// asks, as a connection short of send credit does, so the rest never pay for it.
+	#[expect(
+		clippy::box_collection,
+		reason = "a connection that never asks holds one pointer, inside its layout budget"
+	)]
+	member_levels: Option<Box<BTreeMap<i64, usize>>>,
+	/// Streams that name a group.
+	grouped: u32,
 }
 
 impl<K: Copy, D> Schedule<K, D> {
@@ -207,6 +217,8 @@ impl<K: Copy, D> Schedule<K, D> {
 			frames: BTreeMap::new(),
 			streams: 0,
 			deferred: Vec::new(),
+			member_levels: None,
+			grouped: 0,
 		}
 	}
 
@@ -261,12 +273,51 @@ impl<K: Copy, D> Schedule<K, D> {
 		self.groups[group].priority
 	}
 
+	/// Whether any stream belongs to a send group.
+	#[inline]
+	pub(super) fn any_grouped(&self) -> bool {
+		self.grouped > 0
+	}
+
+	/// The priority of the group a stream belongs to, or `None` while ungrouped.
+	pub(super) fn slot_priority(&self, slot: &Slot) -> Option<i64> {
+		slot.group.map(|group| self.groups[group].priority)
+	}
+
+	/// How many distinct priorities above `priority` have a group some stream names, up to `cap`.
+	pub(super) fn levels_above(&mut self, priority: i64, cap: usize) -> usize {
+		let groups = &self.groups;
+		let count = || {
+			let mut levels = BTreeMap::new();
+			for (_, group) in groups.iter().filter(|(_, g)| g.members > 0) {
+				*levels.entry(group.priority).or_default() += 1;
+			}
+			levels
+		};
+		let levels = self.member_levels.get_or_insert_with(|| Box::new(count()));
+		debug_assert_eq!(**levels, count(), "member levels drifted from the groups");
+		let above = (Bound::Excluded(priority), Bound::Unbounded);
+		levels.range(above).take(cap).count()
+	}
+
+	/// Count a group at `priority` gaining its first member, or with `joined` false losing its last.
+	#[inline]
+	fn count_level(&mut self, priority: i64, joined: bool) {
+		if let Some(levels) = &mut self.member_levels {
+			count_level(levels, priority, joined);
+		}
+	}
+
 	/// Move a group to another priority level, keeping its credit.
 	pub(super) fn set_group_priority(&mut self, group: usize, priority: i64) {
 		if self.groups[group].priority == priority {
 			return;
 		}
 
+		if self.groups[group].members > 0 {
+			self.count_level(self.groups[group].priority, false);
+			self.count_level(priority, true);
+		}
 		self.unindex(Some(group));
 		let ringed = self.groups[group].ring.is_some();
 		if ringed {
@@ -295,6 +346,10 @@ impl<K: Copy, D> Schedule<K, D> {
 		slot.group = group;
 		if let Some(group) = group {
 			self.groups[group].members += 1;
+			if self.groups[group].members == 1 {
+				self.count_level(self.groups[group].priority, true);
+			}
+			self.grouped += 1;
 		}
 		if queued {
 			self.push(id, slot, priority);
@@ -620,6 +675,10 @@ impl<K: Copy, D> Schedule<K, D> {
 	fn release(&mut self, slot: &mut Slot) {
 		if let Some(group) = slot.group.take() {
 			self.groups[group].members -= 1;
+			if self.groups[group].members == 0 {
+				self.count_level(self.groups[group].priority, false);
+			}
+			self.grouped -= 1;
 			self.free_group(group);
 		}
 	}
@@ -679,6 +738,21 @@ impl<K: Copy, D> Schedule<K, D> {
 	/// The round-robin neighbors of a ringed group.
 	fn link(&mut self, group: usize) -> &mut Ring {
 		self.groups[group].ring.as_mut().expect("group is ringed")
+	}
+}
+
+/// [`Schedule::count_level`] once admission asked for the levels, off the usual path.
+#[cold]
+#[inline(never)]
+fn count_level(levels: &mut BTreeMap<i64, usize>, priority: i64, joined: bool) {
+	let level = levels.entry(priority).or_default();
+	if joined {
+		*level += 1;
+		return;
+	}
+	*level -= 1;
+	if *level == 0 {
+		levels.remove(&priority);
 	}
 }
 

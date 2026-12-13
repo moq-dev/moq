@@ -133,7 +133,14 @@ mod endpoint_handshake {
 	/// many-path route as they complete
 	#[bench(items = HANDSHAKES)]
 	fn plaintext_negotiated() -> [Pair; HANDSHAKES] {
-		std::array::from_fn(|_| Pair::new(Setup::negotiated()))
+		std::array::from_fn(|_| Pair::new(Setup::negotiated(1)))
+	}
+
+	/// [`plaintext_negotiated`] at a limit of four paths, which issues a connection ID for each
+	/// path ID either end may open
+	#[bench(items = HANDSHAKES)]
+	fn plaintext_negotiated4() -> [Pair; HANDSHAKES] {
+		std::array::from_fn(|_| Pair::new(Setup::negotiated(4)))
 	}
 }
 

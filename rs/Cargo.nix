@@ -440,6 +440,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "xtask" = rec {
+      packageId = "xtask";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "xtask";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
   };
 
   # A derivation that joins the outputs of all workspace members together.
@@ -1550,7 +1560,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "serde";
@@ -1656,7 +1666,7 @@ rec {
         dependencies = [
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "serde";
@@ -3346,7 +3356,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "shlex";
@@ -3383,7 +3393,7 @@ rec {
           "runtime"
         ];
       };
-      "bit-set" = rec {
+      "bit-set 0.10.0" = rec {
         crateName = "bit-set";
         version = "0.10.0";
         edition = "2021";
@@ -3395,7 +3405,7 @@ rec {
         dependencies = [
           {
             name = "bit-vec";
-            packageId = "bit-vec";
+            packageId = "bit-vec 0.9.1";
             usesDefaultFeatures = false;
           }
         ];
@@ -3425,7 +3435,60 @@ rec {
           "std" = [ "bit-vec/std" ];
         };
       };
-      "bit-vec" = rec {
+      "bit-set 0.11.1" = rec {
+        crateName = "bit-set";
+        version = "0.11.1";
+        edition = "2021";
+        sha256 = "0739d91jr6k2rbmbcsh26sx6srd40rcl7wkv9yj597r2wia77n2n";
+        libName = "bit_set";
+        authors = [
+          "Alexis Beingessner <a.beingessner@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "bit-vec";
+            packageId = "bit-vec 0.10.2";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "borsh" = [
+            "dep:borsh"
+            "bit-vec/borsh"
+          ];
+          "default" = [ "std" ];
+          "miniserde" = [
+            "dep:miniserde"
+            "bit-vec/miniserde"
+          ];
+          "serde" = [
+            "dep:serde"
+            "bit-vec/serde"
+          ];
+          "std" = [ "bit-vec/std" ];
+        };
+      };
+      "bit-vec 0.10.2" = rec {
+        crateName = "bit-vec";
+        version = "0.10.2";
+        edition = "2021";
+        sha256 = "1842f2ls7gd8lg12y9af6lswp3w716rxcp549kbi3r1bwzqkll3j";
+        libName = "bit_vec";
+        authors = [
+          "Alexis Beingessner <a.beingessner@gmail.com>"
+        ];
+        features = {
+          "borsh" = [ "dep:borsh" ];
+          "default" = [ "std" ];
+          "miniserde" = [ "dep:miniserde" ];
+          "serde" = [ "dep:serde" ];
+          "std" = [
+            "serde?/std"
+            "borsh?/std"
+          ];
+        };
+      };
+      "bit-vec 0.9.1" = rec {
         crateName = "bit-vec";
         version = "0.9.1";
         edition = "2021";
@@ -4405,9 +4468,9 @@ rec {
       };
       "cc" = rec {
         crateName = "cc";
-        version = "1.12.0";
+        version = "1.13.0";
         edition = "2021";
-        sha256 = "0rldgzb9pvp7gl1kvjm7cc8716qpr51dk7lswixlcb8bk3r5rr4m";
+        sha256 = "0kizvkpv2p1pcafxycf7p0lxgvjgbgyzlglghjg0vzg8k8lybd2k";
         dependencies = [
           {
             name = "find-msvc-tools";
@@ -15469,7 +15532,7 @@ rec {
       };
       "kio-macros" = rec {
         crateName = "kio-macros";
-        version = "0.1.0";
+        version = "0.7.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -15575,19 +15638,19 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [
+            "async"
+            "kio/sim"
+          ];
           "async" = [
             "kio/async"
             "kio/runtime"
           ];
-          "fuzz" = [
-            "async"
-            "kio/sim"
-          ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "default"
-          "fuzz"
           "test-support"
         ];
       };
@@ -15680,9 +15743,9 @@ rec {
       };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
-        version = "0.1.7";
+        version = "0.1.8";
         edition = "2024";
-        sha256 = "1yzqcryyva7m3q7hmxkk8njjl1mc9ilcmyq71crc6vsg0gsrpj5q";
+        sha256 = "108j0y6y6q4yiqqcfcb4drfdi2s2qd6yaab937f3cl3d58wpwasz";
         libName = "kodecs_opus";
         dependencies = [
           {
@@ -16023,10 +16086,6 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "indexmap";
-            packageId = "indexmap 2.14.2";
-          }
-          {
             name = "kio";
             packageId = "kio";
           }
@@ -16059,7 +16118,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "rustls";
@@ -16079,12 +16138,6 @@ rec {
             name = "tinyvec";
             packageId = "tinyvec";
             features = [ "alloc" ];
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            optional = true;
-            features = [ "rt" ];
           }
           {
             name = "tracing";
@@ -16115,7 +16168,6 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
-              "manual"
               "runtime"
               "sim"
             ];
@@ -16163,11 +16215,6 @@ rec {
             packageId = "swole";
           }
           {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "rt" ];
-          }
-          {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
             usesDefaultFeatures = false;
@@ -16185,20 +16232,18 @@ rec {
           }
         ];
         features = {
-          "fuzz" = [
+          "_fuzz" = [
             "dep:arbitrary"
-            "dep:tokio"
-            "kio/manual"
             "sim"
             "_quiesce"
           ];
           "lab" = [ "kongest/lab" ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "_multipath"
           "_quiesce"
           "default"
-          "fuzz"
           "lab"
           "sim"
         ];
@@ -16302,7 +16347,7 @@ rec {
         ];
         features = {
         };
-        resolvedDefaultFeatures = [ "fuzz" ];
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "lazy_static" = rec {
         crateName = "lazy_static";
@@ -17201,9 +17246,9 @@ rec {
       };
       "mdns-sd" = rec {
         crateName = "mdns-sd";
-        version = "0.22.0";
+        version = "0.22.1";
         edition = "2018";
-        sha256 = "0k3n82k7zmrrbjbwk2y4q6l8wjp5w5wmygiccklvafwsb35pxbws";
+        sha256 = "1l83cchlbvlydn5ikj1i6rkym892zc9mh39p06c5bh7c0pzvr3yf";
         libName = "mdns_sd";
         authors = [
           "Han Xu <keepsimple@gmail.com>"
@@ -17265,9 +17310,9 @@ rec {
       };
       "memchr" = rec {
         crateName = "memchr";
-        version = "2.8.3";
+        version = "2.8.4";
         edition = "2021";
-        sha256 = "161xa63ipfanf8v3nb82xd5hqgydv55nzw59wyngqbz6alfaz2yg";
+        sha256 = "0dpbhrfz8165pbmsc9rfiqdi5ck5i26hzh2y1d9b2z513ydxfrj5";
         authors = [
           "Andrew Gallant <jamslam@gmail.com>"
           "bluss"
@@ -17698,7 +17743,7 @@ rec {
         ];
         features = {
         };
-        resolvedDefaultFeatures = [ "fuzz" ];
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "moq-audio" = rec {
         crateName = "moq-audio";
@@ -18280,10 +18325,10 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "client"
           "default"
-          "fuzz"
           "serve"
           "test-support"
         ];
@@ -18939,10 +18984,42 @@ rec {
         ];
         dependencies = [
           {
+            name = "hex";
+            packageId = "hex";
+            optional = true;
+          }
+          {
+            name = "jni";
+            packageId = "jni";
+            optional = true;
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            optional = true;
+          }
+          {
+            name = "notify";
+            packageId = "notify";
+            optional = true;
+          }
+          {
+            name = "rcgen";
+            packageId = "rcgen";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "rind";
             packageId = "rind";
             optional = true;
             usesDefaultFeatures = false;
+          }
+          {
+            name = "rind-rcgen";
+            packageId = "rind-rcgen";
+            optional = true;
           }
           {
             name = "rind-rustls";
@@ -18956,8 +19033,101 @@ rec {
             usesDefaultFeatures = false;
             features = [ "std" ];
           }
+          {
+            name = "rustls-platform-verifier";
+            packageId = "rustls-platform-verifier";
+            optional = true;
+          }
+          {
+            name = "rustls-webpki";
+            packageId = "rustls-webpki";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            optional = true;
+            features = [ "derive" ];
+          }
+          {
+            name = "serde_with";
+            packageId = "serde_with";
+            optional = true;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+            optional = true;
+          }
+          {
+            name = "time";
+            packageId = "time";
+            optional = true;
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
+            optional = true;
+          }
+          {
+            name = "usage-rs";
+            packageId = "usage-rs";
+            optional = true;
+            features = [ "config" ];
+          }
+          {
+            name = "webpki-roots";
+            packageId = "webpki-roots";
+            optional = true;
+            target = { target, features }: ("android" == target."os" or null);
+          }
+          {
+            name = "x509-parser";
+            packageId = "x509-parser";
+            optional = true;
+          }
         ];
         devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [
+              "async"
+              "runtime"
+            ];
+          }
+          {
+            name = "pem";
+            packageId = "pem";
+          }
+          {
+            name = "rcgen";
+            packageId = "rcgen";
+            usesDefaultFeatures = false;
+            features = [ "pem" ];
+          }
+          {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
+            name = "test-env";
+            packageId = "test-env";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "macros"
+              "rt"
+            ];
+          }
+          {
+            name = "toml";
+            packageId = "toml 1.2.3+spec-1.1.0";
+          }
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
@@ -18970,10 +19140,35 @@ rec {
             "dep:rind-rustls"
             "dep:rustls"
           ];
+          "tls" = [
+            "provider"
+            "rustls/tls12"
+            "dep:hex"
+            "dep:jni"
+            "dep:kio"
+            "dep:rcgen"
+            "dep:rind-rcgen"
+            "dep:rustls-platform-verifier"
+            "dep:rustls-webpki"
+            "dep:serde"
+            "dep:serde_with"
+            "dep:thiserror"
+            "dep:time"
+            "dep:tracing"
+            "dep:usage-rs"
+            "dep:webpki-roots"
+            "dep:x509-parser"
+          ];
+          "watch" = [
+            "tls"
+            "dep:notify"
+          ];
         };
         resolvedDefaultFeatures = [
           "cpu"
           "provider"
+          "tls"
+          "watch"
         ];
       };
       "moq-e2ee" = rec {
@@ -19492,7 +19687,10 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "fuzz" ];
+            features = [
+              "_fuzz"
+              "test-support"
+            ];
           }
           {
             name = "moq-tokio";
@@ -19861,7 +20059,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "scuffle-av1";
@@ -19942,7 +20140,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "fuzz" ];
+            features = [ "test-support" ];
           }
           {
             name = "objc2-av-foundation";
@@ -19986,9 +20184,9 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "async"
           "default"
-          "fuzz"
         ];
       };
       "moq-net" = rec {
@@ -20143,24 +20341,24 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [
+            "async"
+            "kio/sim"
+            "kixel-net/_fuzz"
+          ];
           "async" = [
             "dep:futures"
             "kio/async"
             "kio/runtime"
             "kixel-net/async"
           ];
-          "fuzz" = [
-            "async"
-            "kio/sim"
-            "kixel-net/fuzz"
-          ];
           "test-support" = [ "kixel-net/test-support" ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "_relay"
           "async"
           "default"
-          "fuzz"
           "test-support"
         ];
       };
@@ -20196,7 +20394,7 @@ rec {
             packageId = "moq-net";
             features = [
               "_relay"
-              "fuzz"
+              "_fuzz"
               "test-support"
             ];
           }
@@ -20518,7 +20716,7 @@ rec {
             packageId = "moq-net";
             features = [
               "_relay"
-              "fuzz"
+              "_fuzz"
               "test-support"
             ];
           }
@@ -21006,6 +21204,10 @@ rec {
             packageId = "tracing-subscriber";
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -21085,7 +21287,7 @@ rec {
             packageId = "moq-net";
             features = [
               "async"
-              "fuzz"
+              "_fuzz"
             ];
           }
           {
@@ -21114,7 +21316,7 @@ rec {
         ];
         features = {
           "async" = [ "kio/async" ];
-          "bench" = [ "moq-net/fuzz" ];
+          "bench" = [ "moq-net/_fuzz" ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -21168,11 +21370,6 @@ rec {
             packageId = "humantime-serde";
           }
           {
-            name = "jni";
-            packageId = "jni";
-            target = { target, features }: ("android" == target."os" or null);
-          }
-          {
             name = "kio";
             packageId = "kio";
             features = [
@@ -21208,17 +21405,15 @@ rec {
             name = "moq-crypto";
             packageId = "moq-crypto";
             usesDefaultFeatures = false;
-            features = [ "provider" ];
+            features = [
+              "provider"
+              "tls"
+            ];
           }
           {
             name = "moq-net";
             packageId = "moq-net";
             features = [ "async" ];
-          }
-          {
-            name = "notify";
-            packageId = "notify";
-            optional = true;
           }
           {
             name = "qmux";
@@ -21228,11 +21423,6 @@ rec {
           {
             name = "rand";
             packageId = "rand 0.10.4";
-          }
-          {
-            name = "rcgen";
-            packageId = "rcgen";
-            usesDefaultFeatures = false;
           }
           {
             name = "reqwest";
@@ -21245,12 +21435,8 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "rind-rcgen";
-            packageId = "rind-rcgen";
-          }
-          {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "rustls";
@@ -21260,16 +21446,6 @@ rec {
               "std"
               "tls12"
             ];
-          }
-          {
-            name = "rustls-platform-verifier";
-            packageId = "rustls-platform-verifier";
-          }
-          {
-            name = "rustls-webpki";
-            packageId = "rustls-webpki";
-            usesDefaultFeatures = false;
-            features = [ "std" ];
           }
           {
             name = "serde";
@@ -21299,10 +21475,6 @@ rec {
               "profiling"
               "unprefixed_malloc_on_supported_platforms"
             ];
-          }
-          {
-            name = "time";
-            packageId = "time";
           }
           {
             name = "tokio";
@@ -21352,15 +21524,6 @@ rec {
             name = "web-transport-proto";
             packageId = "web-transport-proto 0.7.0";
           }
-          {
-            name = "webpki-roots";
-            packageId = "webpki-roots";
-            target = { target, features }: ("android" == target."os" or null);
-          }
-          {
-            name = "x509-parser";
-            packageId = "x509-parser";
-          }
         ];
         devDependencies = [
           {
@@ -21390,6 +21553,7 @@ rec {
           {
             name = "moq-shaper";
             packageId = "moq-shaper";
+            features = [ "test" ];
           }
           {
             name = "moq-tokio";
@@ -21439,10 +21603,6 @@ rec {
             packageId = "tempfile";
           }
           {
-            name = "test-env";
-            packageId = "test-env";
-          }
-          {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
@@ -21483,7 +21643,7 @@ rec {
             "moq-net/test-support"
           ];
           "toml" = [ "dep:toml" ];
-          "watch" = [ "dep:notify" ];
+          "watch" = [ "moq-crypto/watch" ];
         };
         resolvedDefaultFeatures = [
           "_relay"
@@ -21726,7 +21886,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -21786,7 +21946,7 @@ rec {
             name = "kuic-sock";
             packageId = "kuic-sock";
             target = { target, features }: ("linux" == target."os" or null);
-            features = [ "fuzz" ];
+            features = [ "_fuzz" ];
           }
           {
             name = "libc";
@@ -21895,9 +22055,9 @@ rec {
           }
         ];
         features = {
+          "_fuzz" = [ "kuic-sock/_fuzz" ];
           "_manual" = [ "kio/manual" ];
           "default" = [ "quic" ];
-          "fuzz" = [ "kuic-sock/fuzz" ];
           "quic" = [
             "dep:kongest"
             "dep:moq-crypto"
@@ -21906,10 +22066,10 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_fuzz"
           "_manual"
           "_probe"
           "default"
-          "fuzz"
           "quic"
         ];
       };
@@ -22065,7 +22225,7 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 31.0.1";
             optional = true;
             target = { target, features }: ("linux" == target."os" or null);
             features = [
@@ -22642,7 +22802,7 @@ rec {
         ];
 
       };
-      "naga" = rec {
+      "naga 30.0.2" = rec {
         crateName = "naga";
         version = "30.0.2";
         edition = "2021";
@@ -22658,7 +22818,7 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set";
+            packageId = "bit-set 0.10.0";
             usesDefaultFeatures = false;
           }
           {
@@ -22705,7 +22865,7 @@ rec {
           }
           {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
             name = "num-traits";
@@ -22808,7 +22968,165 @@ rec {
           "wgsl-out"
         ];
       };
-      "naga-types" = rec {
+      "naga 31.0.1" = rec {
+        crateName = "naga";
+        version = "31.0.1";
+        edition = "2021";
+        sha256 = "027mnwkhy6wiy5k3r21xqay19l0v6nny37829wfr0l6dlqb9mfhp";
+        dependencies = [
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "bit-set";
+            packageId = "bit-set 0.11.1";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "cfg-if";
+            packageId = "cfg-if";
+          }
+          {
+            name = "codespan-reporting";
+            packageId = "codespan-reporting";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "half";
+            packageId = "half";
+            usesDefaultFeatures = false;
+            features = [ "num-traits" ];
+          }
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [
+              "default-hasher"
+              "inline-more"
+            ];
+          }
+          {
+            name = "indexmap";
+            packageId = "indexmap 2.14.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "libm";
+            packageId = "libm";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "log";
+            packageId = "log";
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types 31.0.1";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "once_cell";
+            packageId = "once_cell";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "race"
+            ];
+          }
+          {
+            name = "rustc-hash";
+            packageId = "rustc-hash 1.1.0";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "spirv";
+            packageId = "spirv";
+            optional = true;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "unicode-ident";
+            packageId = "unicode-ident";
+            optional = true;
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "cfg_aliases";
+            packageId = "cfg_aliases";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [
+              "default-hasher"
+              "inline-more"
+              "serde"
+            ];
+          }
+          {
+            name = "spirv";
+            packageId = "spirv";
+          }
+        ];
+        features = {
+          "arbitrary" = [
+            "dep:arbitrary"
+            "bitflags/arbitrary"
+            "half/arbitrary"
+            "half/std"
+            "naga-types/arbitrary"
+          ];
+          "deserialize" = [
+            "dep:serde"
+            "bitflags/serde"
+            "half/serde"
+            "hashbrown/serde"
+            "naga-types/deserialize"
+          ];
+          "glsl-in" = [ "dep:pp-rs" ];
+          "serialize" = [
+            "dep:serde"
+            "bitflags/serde"
+            "half/serde"
+            "hashbrown/serde"
+            "naga-types/serialize"
+          ];
+          "spv-in" = [
+            "dep:petgraph"
+            "petgraph/graphmap"
+            "dep:spirv"
+          ];
+          "spv-out" = [ "dep:spirv" ];
+          "stderr" = [ "codespan-reporting/std" ];
+          "termcolor" = [ "codespan-reporting/termcolor" ];
+          "wgsl-in" = [ "dep:unicode-ident" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "spv-out"
+          "wgsl-in"
+        ];
+      };
+      "naga-types 30.0.2" = rec {
         crateName = "naga-types";
         version = "30.0.2";
         edition = "2021";
@@ -22859,6 +23177,58 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [ "std" ];
+      };
+      "naga-types 31.0.1" = rec {
+        crateName = "naga-types";
+        version = "31.0.1";
+        edition = "2021";
+        sha256 = "1hqcm2pwvq6n430xjfrchmzax99n66b1w6mdl244m7hav4lcha14";
+        libName = "naga_types";
+        dependencies = [
+          {
+            name = "bytemuck";
+            packageId = "bytemuck";
+            features = [
+              "extern_crate_alloc"
+              "min_const_generics"
+              "derive"
+            ];
+          }
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+            features = [
+              "default-hasher"
+              "inline-more"
+            ];
+          }
+          {
+            name = "indexmap";
+            packageId = "indexmap 2.14.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "rustc-hash";
+            packageId = "rustc-hash 1.1.0";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "arbitrary" = [
+            "dep:arbitrary"
+            "std"
+            "indexmap/arbitrary"
+          ];
+          "deserialize" = [
+            "dep:serde"
+            "indexmap/serde"
+          ];
+          "serialize" = [
+            "dep:serde"
+            "indexmap/serde"
+          ];
+        };
       };
       "nasm-rs" = rec {
         crateName = "nasm-rs";
@@ -41114,12 +41484,12 @@ rec {
           }
         ];
         features = {
-          "fuzz" = [
+          "_fuzz" = [
             "kio/sim"
             "tokio/io-util"
           ];
         };
-        resolvedDefaultFeatures = [ "fuzz" ];
+        resolvedDefaultFeatures = [ "_fuzz" ];
       };
       "quick-xml 0.41.0" = rec {
         crateName = "quick-xml";
@@ -41748,9 +42118,9 @@ rec {
       };
       "rcgen" = rec {
         crateName = "rcgen";
-        version = "0.14.10";
+        version = "0.14.12";
         edition = "2021";
-        sha256 = "1n4aig4zp79qidnxhsfm9rhq4jv9f5zgwa3airc19q8dgmdf0x47";
+        sha256 = "0kkjivdbygj54jj5h79q3nfq3v0k5ar2z9lqyx19paaglb148g2q";
         dependencies = [
           {
             name = "pem";
@@ -44162,11 +44532,11 @@ rec {
           "default" = [ "std" ];
         };
       };
-      "rustc-hash 2.1.3" = rec {
+      "rustc-hash 2.1.4" = rec {
         crateName = "rustc-hash";
-        version = "2.1.3";
+        version = "2.1.4";
         edition = "2021";
-        sha256 = "0bbla578m87qmf3yr55q49l97gxn7z0ha1dwqlnvwwc58ad7y7kb";
+        sha256 = "0dlkln5c9gdqciq2m6201gh5wl0x66yviv700ykldralapghshna";
         libName = "rustc_hash";
         authors = [
           "The Rust Project Developers"
@@ -45065,9 +45435,9 @@ rec {
       };
       "rustls-pki-types" = rec {
         crateName = "rustls-pki-types";
-        version = "1.15.1";
+        version = "1.16.0";
         edition = "2021";
-        sha256 = "15hakk4pcvr5278cazgw9qf2r7gdg09rg5pivbyd3dbyih12aj9g";
+        sha256 = "1yv38vs71zaxmmx8cx0w8gm0sgi5yn96bzqw3z3dh1kvvvvkabqh";
         libName = "rustls_pki_types";
         dependencies = [
           {
@@ -46294,7 +46664,7 @@ rec {
           }
           {
             name = "rustc-hash";
-            packageId = "rustc-hash 2.1.3";
+            packageId = "rustc-hash 2.1.4";
           }
           {
             name = "slab";
@@ -48676,8 +49046,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "e231929f3e1ebf64e76d79ff19837999b02a17ae";
-          sha256 = "1q6cbk29y2lvij50bxij6lifw6q7hpi28bly9vsrkd05xff49kq5";
+          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
+          sha256 = "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84";
         };
         dependencies = [
           {
@@ -48698,8 +49068,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "e231929f3e1ebf64e76d79ff19837999b02a17ae";
-          sha256 = "1q6cbk29y2lvij50bxij6lifw6q7hpi28bly9vsrkd05xff49kq5";
+          rev = "c294c0a1bde83c320ef33e396527c098105ee4ee";
+          sha256 = "1ks77bcsbaw60c0vlp5zi8hj3sw1wyryspvbylshln56fbpq2s84";
         };
         procMacro = true;
         libName = "swole_macros";
@@ -49037,9 +49407,9 @@ rec {
       };
       "sync_wrapper" = rec {
         crateName = "sync_wrapper";
-        version = "1.0.2";
+        version = "1.0.3";
         edition = "2021";
-        sha256 = "0qvjyasd6w18mjg5xlaq5jgy84jsjfsvmnn12c13gypxbv75dwhb";
+        sha256 = "1fxfym3nxfiywj6kfihg67m2pa8sbjgb8qnija1rnccrk2gybqiq";
         authors = [
           "Actyx AG <developer@actyx.io>"
         ];
@@ -56039,7 +56409,7 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
             optional = true;
             features = [ "termcolor" ];
           }
@@ -56290,9 +56660,9 @@ rec {
       };
       "wgpu-core" = rec {
         crateName = "wgpu-core";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "050z285mdj2qxbj5gmsbac9ng6ff7ipxbzf20fi0l9xnx7y1ih0l";
+        sha256 = "06igqs7814jm479g5paq4fzvid9a9cl8bdch031hiwlrxsi1srmd";
         libName = "wgpu_core";
         authors = [
           "gfx-rs developers"
@@ -56305,12 +56675,12 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set";
+            packageId = "bit-set 0.10.0";
             usesDefaultFeatures = false;
           }
           {
             name = "bit-vec";
-            packageId = "bit-vec";
+            packageId = "bit-vec 0.9.1";
             usesDefaultFeatures = false;
           }
           {
@@ -56349,11 +56719,11 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
           }
           {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
             name = "once_cell";
@@ -56515,9 +56885,9 @@ rec {
       };
       "wgpu-core-deps-apple" = rec {
         crateName = "wgpu-core-deps-apple";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0s3brp68wfhaa3rrv181zvkd88gyi4xw7hpcn409vls0k8qks7q6";
+        sha256 = "05nzakbhzypl00bsmzgfxmc8qhmpyvd00wsjxzlzyfg0mqj2ygvx";
         libName = "wgpu_core_deps_apple";
         authors = [
           "gfx-rs developers"
@@ -56544,9 +56914,9 @@ rec {
       };
       "wgpu-core-deps-emscripten" = rec {
         crateName = "wgpu-core-deps-emscripten";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "11hb3wdljc4fnh88yz44x4mgq21zdb51hpyk5n84llmz9b7qd2yr";
+        sha256 = "1l856p539k0i54x2ky394lgsq4smcwz2kpwn9zffjni1pn9z1k2m";
         libName = "wgpu_core_deps_emscripten";
         authors = [
           "gfx-rs developers"
@@ -56565,9 +56935,9 @@ rec {
       };
       "wgpu-core-deps-windows-linux-android" = rec {
         crateName = "wgpu-core-deps-windows-linux-android";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0kq0nrzik2kqv70kyzl3y70b5akc1ps73fz4kk5q3n7nsmgid1km";
+        sha256 = "1p1bbx0w9gxd23ih16jnxb7yq0agds749i6c9r2msb1nla7v0c8k";
         libName = "wgpu_core_deps_windows_linux_android";
         authors = [
           "gfx-rs developers"
@@ -56603,9 +56973,9 @@ rec {
       };
       "wgpu-hal" = rec {
         crateName = "wgpu-hal";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0n1gspk030pdnl9my57yzqcf8b9k5rws12v26z12ny8sarcgpdxn";
+        sha256 = "1zqki18jldyziliiidgs0n44kyla0bhrvc7xm90y2n1n8pz54x55";
         libName = "wgpu_hal";
         authors = [
           "gfx-rs developers"
@@ -56631,7 +57001,7 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set";
+            packageId = "bit-set 0.10.0";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: (target."windows" or false);
@@ -56748,11 +57118,11 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
           }
           {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
             name = "ndk-sys";
@@ -57016,7 +57386,7 @@ rec {
         devDependencies = [
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
             features = [
               "wgsl-in"
               "termcolor"
@@ -57142,9 +57512,9 @@ rec {
       };
       "wgpu-naga-bridge" = rec {
         crateName = "wgpu-naga-bridge";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "10f0ap8d4sg2is02li66crjkz0la8d0mhnlwzlmsddvv25rjxxnj";
+        sha256 = "17w66nvvhx7vp4lz8r97mpxjvwv4xjwd4b4ymi0cvmxad2njx9j4";
         libName = "wgpu_naga_bridge";
         authors = [
           "gfx-rs developers"
@@ -57152,7 +57522,7 @@ rec {
         dependencies = [
           {
             name = "naga";
-            packageId = "naga";
+            packageId = "naga 30.0.2";
           }
           {
             name = "wgpu-types";
@@ -57164,9 +57534,9 @@ rec {
       };
       "wgpu-types" = rec {
         crateName = "wgpu-types";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "11lj4r0178s6b808vxyxxdf8ys24kl2qnl56g31b9gfvzgqxdnlr";
+        sha256 = "1rjrhq2nf2bskj8aajxg6kq2cwdjmwrkypn2p2gvfnhgsl5yxxm9";
         libName = "wgpu_types";
         authors = [
           "gfx-rs developers"
@@ -57198,7 +57568,7 @@ rec {
           }
           {
             name = "naga-types";
-            packageId = "naga-types";
+            packageId = "naga-types 30.0.2";
           }
           {
             name = "raw-window-handle";
@@ -61467,16 +61837,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -61794,6 +62154,37 @@ rec {
             name = "getrandom";
             packageId = "getrandom 0.4.3";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "std"
               "sys_rng"
@@ -61988,42 +62379,6 @@ rec {
               "net"
               "os-ext"
             ];
-          }
-          {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "hlsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "hlsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "std" ];
           }
           {
             name = "nom";
@@ -62357,6 +62712,11 @@ rec {
               "std"
               "tls12"
             ];
+          }
+          {
+            name = "rustls-pki-types";
+            packageId = "rustls-pki-types";
+            features = [ "std" ];
           }
           {
             name = "semver";
@@ -62964,16 +63324,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -63315,6 +63665,37 @@ rec {
             name = "getrandom";
             packageId = "getrandom 0.4.3";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "std"
+              "sys_rng"
+            ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "std"
               "sys_rng"
@@ -63511,42 +63892,6 @@ rec {
             ];
           }
           {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "hlsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga";
-            packageId = "naga";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "glsl-out"
-              "hlsl-out"
-              "spv-out"
-              "wgsl-in"
-            ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
             name = "nom";
             packageId = "nom 7.1.3";
             rename = "nom-15128469a54ed75a";
@@ -63738,11 +64083,6 @@ rec {
           {
             name = "proc-macro2";
             packageId = "proc-macro2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
           }
           {
@@ -63883,6 +64223,11 @@ rec {
               "std"
               "tls12"
             ];
+          }
+          {
+            name = "rustls-pki-types";
+            packageId = "rustls-pki-types";
+            features = [ "std" ];
           }
           {
             name = "semver";
@@ -65208,6 +65553,61 @@ rec {
         ];
 
       };
+      "xtask" = rec {
+        crateName = "xtask";
+        version = "0.0.0";
+        edition = "2024";
+        crateBin = [
+          {
+            name = "xtask";
+            path = "src/main.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ./xtask;
+        };
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "clap";
+            packageId = "clap";
+            features = [ "derive" ];
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
+            name = "toml";
+            packageId = "toml 1.2.3+spec-1.1.0";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+
+      };
       "xxhash-rust" = rec {
         crateName = "xxhash-rust";
         version = "0.8.21";
@@ -65236,7 +65636,7 @@ rec {
         dependencies = [
           {
             name = "bit-vec";
-            packageId = "bit-vec";
+            packageId = "bit-vec 0.9.1";
             optional = true;
             usesDefaultFeatures = false;
           }

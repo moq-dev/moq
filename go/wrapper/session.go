@@ -412,6 +412,16 @@ func (s *Session) Consume() *OriginConsumer {
 	return &OriginConsumer{inner: s.inner.Consume()}
 }
 
+// ConsumeBroadcast consumes a named broadcast directly over this session without
+// waiting for prior announcements or discovery.
+func (s *Session) ConsumeBroadcast(path string) (*BroadcastConsumer, error) {
+	inner, err := s.inner.ConsumeBroadcast(path)
+	if err != nil {
+		return nil, err
+	}
+	return &BroadcastConsumer{inner: inner}, nil
+}
+
 // Shutdown requests a draining close now; wait for its result with Closed.
 // After Cancel there is nothing to drain, and Closed returns the cancel's error
 // (ErrClosed for code 0, a clean close).

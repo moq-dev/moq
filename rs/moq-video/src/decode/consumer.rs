@@ -21,6 +21,7 @@ pub use moq_mux::container::Delay;
 /// The decoded counterpart of [`moq_mux::container::Read`], and the same shape
 /// `moq_audio::decode::Read` has, so a player handles loss and ends alike for
 /// every media type.
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Read {
 	/// A decoded picture.
@@ -254,7 +255,7 @@ impl Consumer {
 	}
 
 	/// The options this consumer was built with, with any [`set_max_delay`](Self::set_max_delay)
-	/// applied.
+	/// and [`set_priority`](Self::set_priority) applied.
 	pub fn options(&self) -> &Options {
 		&self.options
 	}
@@ -294,6 +295,7 @@ impl Consumer {
 	///
 	/// A read in flight is unaffected; an ended track ignores it.
 	pub fn set_priority(&mut self, priority: i8) {
+		self.options.priority = priority;
 		let Some(control) = &self.control else {
 			return;
 		};
@@ -631,7 +633,7 @@ mod tests {
 	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder, Publisher as EncodePublisher};
 	use moq_mux::container::Container as _;
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn reads_cmaf_container_declared_by_catalog() {
 		let mut source_broadcast = moq_net::broadcast::Info::new().produce();
@@ -903,6 +905,7 @@ mod tests {
 
 		consumer.set_priority(10);
 		assert_eq!(published.subscription().map(|sub| sub.ranges[0].priority), Some(10));
+		assert_eq!(consumer.options().priority, 10);
 
 		// Park a read on the empty track, so the reader is held by the read in flight.
 		{

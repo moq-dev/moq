@@ -39,7 +39,7 @@ Follow `rs/moq-net/verify/README.md`. Replay accounting paths in `lite/publisher
 
 ### SubscribeAccounting.tla
 
-Sync commit: `dd515b60a62c9367cd14f875e7b4128dfee861a1`. Run `git log dd515b60a6.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `a584b6176bdef5733558df3571958f64585d200f`. Run `git log a584b6176b.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -96,4 +96,4 @@ TLC broke a rule when the code lacked any of these:
 
 SubscribeAccounting.tla also leaves out probe ranges (`Kind::Probe`), relay head fetches (`fetches_from`, a free choice here), `shed_edge` (stood in by `Evict`), the ledger's `MAX_RUNS` cap, `Steer` and preempt choice, SUBSCRIBE_END (`drop_unserved`), the Subscribe Stream's FIN and cancellation, session close, versions before lite-07, relays forwarding drops, datagrams, copy readers (`poll_drop`), FETCH, `FrameIngest::try_drain_end`, `Open::Duplicate`, and lite-05/06 keying (`Rekey`).
 
-SubscribeDedup.tla also leaves out time starts, lags, placed joins, probes, retunes, readers judging staleness on their own clock, `settles`' extra conditions, `max_age_bound`, fills riding the subscription (`FillAsk::merge`), relay chains, the Subscribe Stream's FIN, and readers rejoining: each reader joins at most once, so a recovery's refusal never clears for it as `forget_answered` clears it for a later request.
+SubscribeDedup.tla also leaves out time starts, lags, placed joins (and with them the groups in flight a placement re-ranks, which SendCredit.tla's `Age` covers), probes, retunes, readers judging staleness on their own clock, `settles`' extra conditions, `max_age_bound`, fills riding the subscription (`FillAsk::merge`), relay chains, the Subscribe Stream's FIN, and readers rejoining: each reader joins at most once, so a recovery's refusal never clears for it as `forget_answered` clears it for a later request.

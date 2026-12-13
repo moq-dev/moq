@@ -27,17 +27,20 @@ order, digits before letters), so finished version directories retire with
   work, not a blocker: the fix lands on `main` and deletes its `0` quest, and
   the port quest goes in the active fixes and velocity milestone (`0.22.0`), so it never
   blocks the backport it describes.
-- [0.22.0](/quest/0.22.0/README.md) (patch-safe fixes, velocity, and release
-  ports): bug fixes and regressions in shipped code, development velocity (CI
-  cost and latency, local dev-loops, test pruning, signal-only flake tracking
-  such as `interop-green` and `test-flakes-N`, and test-harness guardrails like
-  `deny-host-wall`), post-`0.22.0` release wrap-up and recurring on-demand cuts,
-  and `release` backport ports with no public API break and no wire change.
+- [0.22.0](/quest/0.22.0/README.md) (patch-safe fixes, velocity, core
+  verification, and release ports): bug fixes and regressions in shipped code,
+  development velocity (CI cost and latency, local dev-loops, test pruning,
+  signal-only flake tracking such as `interop-green` and `test-flakes-N`, and
+  test-harness guardrails like `deny-host-wall`), the prioritized core
+  verification wave (`formal-invariants`, sim sweeps/oracles, drills, soak,
+  playback replay gate, JS BFS, TSan), post-`0.22.0` release wrap-up and
+  recurring on-demand cuts, and `release` backport ports with no public API
+  break and no wire change.
 - [0.22.x](/quest/0.22.x/README.md) (patch-safe additive): additive features,
-  scale, telemetry, peripherals, and hardening with no public API break and no
-  wire change, covering active correctness, formal verification, fuzzing,
-  simulation, UX quality, agent guardrails, `cut-gate/`, recurring audits, and
-  relay/transport performance.
+  scale, telemetry, peripherals, and remaining hardening, parser fuzzing,
+  secondary verification waves, video quality, agent guardrails, recurring
+  audits, and relay/transport performance with no public API break and no wire
+  change.
 - [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
   changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
   catalog/container format breaks including `kixel-01-wip` and
@@ -46,8 +49,8 @@ order, digits before letters), so finished version directories retire with
   defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
   sets `version.json` `phase = "breaking"`, and removes the phase item
   under `## Waiting` and `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
-  ports, the recurring on-demand `release/cut.md`, `cut-gate/`, and signal-only
-  flakes until `0.23` publishes).
+  ports, the recurring on-demand `release/cut.md`, `audit-perf.md`,
+  `vendor-sync/`, and signal-only flakes until `0.23` publishes).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet
   (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
@@ -69,15 +72,15 @@ from the post-publication `0.22.0` cut PR
 legacy re-split). Place every new quest directly in the versioned milestones
 above. Every quest is clamped by both release compatibility (per
 [Releases](/RELEASE.md#releases)) and `Required` prerequisites (no quest may
-require a quest in a later milestone). See
-[release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)
-(and `/quest/0.24/cycle-cut.md` once created) for the canonical ending
-cycle-cut rollover rules.
+require a quest in a later milestone). The
+[cycle cut](/quest/0.24/cycle-cut.md) holds the standing breaking-cut procedure
+and the canonical versioned-milestone rollover rules, and the
+[on-demand cut](/quest/0.22.0/release/cut.md) holds the additive patch cut's.
 
 Test flakes are planned without asking (decided 2026-11-05, maintainer), and
 where one goes depends on what found it. A flake a release check or a Nightly
 batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
+another member [release checks](/quest/0.22.0/ci/release-checks.md) lists) is filed
 in `0`, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic in
@@ -87,9 +90,29 @@ merges), or of a fresh one carrying the last epic's rules from git history when
 none is open (the last,
 [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md),
 closed 2026-12-05 with no children left), except that an Interop flake goes to
-[interop green](/quest/m3/interop-green/README.md). Skills that plan follow-ups
+[interop green](/quest/0.22.0/interop-green/README.md). Skills that plan follow-ups
 plan a reported flake without asking whether or where; the planning PR's review
 is the check.
+
+**Recurring audits** (`audit-*.md`, `## Role` `advice`): each quest's Goal
+says what it checks and its Plan holds repo-specific baselines, exclusions, and
+check-first notes. The run fixes mechanical or already-decided findings in its
+own PR, plus what let each class of finding in (a gate check, test, simpler
+design, or an `AGENTS.md` rule proposed under `## Waiting`). Work needing its
+own PR becomes follow-up quests (cross-repo work becomes issues), and each
+decision the PR's own changes need goes under PR `## Waiting` with a
+recommendation. The same PR plans the next run: it deletes the finished quest with `quest rm`
+and creates a fresh next-run quest (or epic, for `vendor-sync/`) in the
+next-cycle holding milestone (currently `0.24/`) with `## Required` on its
+`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md`), keeping
+Goal, Role, and any standing procedures or settled decisions in Plan alongside
+updated baselines, exclusions, and check-first notes (dropping only one-off run
+findings and results), and setting `## Scheduled` one week out where
+applicable. Never move a finished recurring audit or `vendor-sync/` with
+`quest mv`: `quest mv` rewrites `cycle-cut.md`'s `## Required` into the holding
+milestone and forms a `quest check` cycle. Until 2026-12-11 `quest audit <name>`
+shipped these prompts; `quest` v0.39.6 removed it
+([kixel-ai/quest#1825](https://github.com/kixel-ai/quest/pull/1825)).
 
 Settled backlog rules (2026-12-02 to 2026-12-10; older pre-`0.22.0` milestone
 history lives in git):

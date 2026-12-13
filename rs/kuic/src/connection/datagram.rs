@@ -7,7 +7,7 @@ use thiserror::Error as ThisError;
 use tracing::{debug, trace};
 
 use super::{Error as ConnectionError, StreamsState, paths::PathData, send, spaces::PacketSpace};
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 use crate::frame::FrameStruct;
 use crate::{
 	MAX_CID_SIZE,
@@ -126,7 +126,7 @@ impl Datagrams<'_> {
 	///
 	/// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
 	/// guaranteed not to cause queued datagrams to be dropped.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub fn send_buffer_space(&self) -> usize {
 		self.config
 			.datagram

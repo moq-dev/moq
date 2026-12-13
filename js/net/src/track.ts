@@ -20,15 +20,7 @@ import {
 	Subscriptions,
 } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
-import {
-	ProtocolViolation,
-	Skipped,
-	StreamCode,
-	StreamError,
-	TimestampMismatch,
-	TooFarBehind,
-	toStreamCode,
-} from "./error.ts";
+import { ProtocolViolation, Skipped, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
@@ -55,6 +47,7 @@ import {
 	insertDrops,
 	insertRun,
 	type Land,
+	LegacyDrop,
 	NO_MAX_DELAY,
 	type Opening,
 	type Recv,
@@ -63,6 +56,8 @@ import {
 	removeRun,
 	runGaps,
 	runsFrom,
+	type SkipRunCursor,
+	type SkipsSeenState,
 	type StagedTrack,
 	sameHole,
 	settles,
@@ -123,6 +118,58 @@ export type Item =
 	 * as a join's backlog skipped as stale.
 	 */
 	| { kind: "gap"; start: bigint; end: bigint; error: Error; landed?: Instant; group?: never };
+
+/** A run of group keys `[start, end)` the publisher declared skipped. */
+export interface Skip {
+	/** The first skipped group key (inclusive). */
+	start: bigint;
+	/** One past the last skipped group key (exclusive). */
+	end: bigint;
+}
+
+// What an ordered skip read found: a skip run, or idle/done.
+type SkipRecv = ({ kind: "skip" } & Skip) | { kind: "idle" } | { kind: "done" };
+
+// Shared queue and bounded reported-run set for {@link Ordered.nextSkip}, decoupled from
+// `#reported`/`#floor` so late skips overriding earlier gaps are still reported.
+class SkipQueue {
+	queued: Run[] = [];
+	reported = new Runs<Run>(() => true);
+
+	queue(start: bigint, end: bigint, spanStart: bigint, spanEnd: bigint, placed: Run[]): void {
+		const from = max(start, spanStart);
+		const to = min(end, spanEnd);
+		if (from >= to) return;
+		for (const part of intersect(placed, from, to)) {
+			for (const fresh of runGaps(this.reported.overlapping(part.start, part.end), part.start, part.end)) {
+				insertRun(this.queued, fresh.start, fresh.end);
+			}
+		}
+	}
+
+	pop(): Run | undefined {
+		const run = this.queued.shift();
+		if (!run) return undefined;
+		this.reported.set(run.start, run.end, { start: run.start, end: run.end });
+		if (this.reported.size > MAX_RUNS) {
+			this.reported.clear(this.reported.all.slice(0, this.reported.size - MAX_RUNS));
+		}
+		return run;
+	}
+}
+
+// Opt-in skip-run cursor for a plain subscriber. Mirrors the Rust `SkipSource::Plain`.
+class PlainSkipCursor extends SkipQueue {
+	seen = 0;
+	scanned?: { start: bigint; end?: bigint; revision: number; final?: bigint };
+}
+
+// Opt-in skip-run cursor for a front/resumed subscriber. Mirrors the Rust `SkipSource::Resume`.
+class ResumeSkipCursor extends SkipQueue implements SkipRunCursor {
+	routeSeen = 0;
+	frontView?: string;
+	copies = new WeakMap<Subscriber, SkipsSeenState>();
+}
 
 // What an ordered read found: an item, or the same idle, end, and error as a group read.
 type ItemRecv = Item | { kind: "idle" } | { kind: "done" } | { kind: "error"; error: Error };
@@ -1037,6 +1084,11 @@ interface CheckedStart {
 	first: Timestamp;
 }
 
+// Only an untyped legacy drop leaves the reason for a lost delivery unknown.
+function legacyDrop(hole: Hole | undefined): boolean {
+	return hole?.reason === "old" && hole.maxAge === undefined;
+}
+
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
 let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
@@ -1113,6 +1165,9 @@ let outsideSpans: (producer: Producer, start: bigint, end: bigint) => Run[];
 // The first time the held group at `key` can't place, undefined once it finished, and 0 with none
 // held. Mirrors the Rust `Slot::unplaced_from`; assigned in its static block.
 let unplacedFromAt: (producer: Producer, key: bigint) => bigint | undefined;
+// Whether a fill wrote the held group at `key`. Mirrors the Rust `Slot::filled`; assigned in its
+// static block.
+let filledAt: (producer: Producer, key: bigint) => boolean;
 
 // The group a lookup's floor is past: the held one just below it, or a whole one ending there.
 // Assigned in its static block.
@@ -1334,6 +1389,8 @@ let ordered_: {
 	nextGroup(subscriber: Subscriber): Promise<GroupConsumer | undefined>;
 	nextItem(subscriber: Subscriber): Promise<Item | undefined>;
 	tryItem(subscriber: Subscriber): ItemRecv;
+	nextSkip(subscriber: Subscriber): Promise<Skip | undefined>;
+	trySkip(subscriber: Subscriber): Skip | undefined;
 	readFrame(subscriber: Subscriber): Promise<({ group: bigint; frame: number } & Frame) | undefined>;
 };
 
@@ -2053,6 +2110,7 @@ export class Producer {
 			const entry = key === undefined ? undefined : producer.#cached.get(key);
 			return entry && !placesAt(producer, entry.group.start, time) ? entry.group : undefined;
 		};
+		filledAt = (producer, key) => producer.#cached.get(key)?.fetched === true;
 		unplacedFromAt = (producer, key) => {
 			const entry = producer.#cached.get(key);
 			return entry === undefined ? 0n : hooks.groupUnplacedFrom(entry.group);
@@ -2442,7 +2500,7 @@ export class Producer {
 		// the readers it covers, so a fill asked by any other is still owed.
 		if (hole.maxAge === undefined) this.#fills.dropped(start, end);
 		for (const run of runs) this.#setDrops(run.start, run.end, hole);
-		for (const group of arriving) hooks.abortGroup(group, holeError(hole));
+		for (const group of arriving) hooks.abortGroup(group, legacyDrop(hole) ? new LegacyDrop() : holeError(hole));
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
 		// run out while it is held, as in Rust: arriving it would open a gap below it, dated now,
 		// which folds before a group still landing there arrives.
@@ -2993,7 +3051,7 @@ export class Producer {
 		// the mirrors below would otherwise report a clean finish to a reader that had
 		// drained it. The usual case, an already-closed group aging out, keeps its own
 		// terminal state.
-		const lost = new TooFarBehind();
+		const lost = new StreamError(StreamCode.Evicted, { message: "group reclaimed by the cache" });
 		EVICTED.add(lost);
 		if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, lost);
 		const mirrors = [...entry.mirrors.values()].filter((mirror) => hooks.evictGroup(mirror, lost, entry.group));
@@ -4312,7 +4370,7 @@ export class Subscriber {
 	#cursor = new Signal<{ start: bigint; end?: bigint }>({ start: 0n });
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
-	#fetch = false;
+	#fetch?: "fetch" | "recovery";
 	// Whether a lite-07 publisher reads only named groups for its peer, a fetch, undefined until it
 	// says: see `hooks.fetches`.
 	#wireFetch?: boolean;
@@ -4352,6 +4410,8 @@ export class Subscriber {
 	#wired = false;
 	// What an ordered read owes before its next group; unset before its first read. See #tryItem.
 	#items?: Items;
+	// Opt-in skip-run cursor for {@link Ordered.nextSkip}; unset until first polled.
+	#skipCursor?: PlainSkipCursor | ResumeSkipCursor;
 	// The group the frame-level helpers are currently draining, acquired through the
 	// key cursor so frame reads and {@link Ordered.nextGroup} share one floor.
 	#frameGroup?: GroupConsumer;
@@ -5501,9 +5561,10 @@ export class Subscriber {
 		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
-		const looked = this.#lookUp();
-		const placed = this.#window.settle(latest, this.#holdings());
-		if (placed || looked) this.#moved();
+		// Settling may add a lookup. Only the lookup can place its start.
+		let moved = this.#window.settle(latest, this.#holdings());
+		if (this.#lookUp()) moved = true;
+		if (moved) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();
 		return this.#refusal;
@@ -5552,8 +5613,22 @@ export class Subscriber {
 				start = probed(stage.probe, time);
 				if (start === undefined) continue;
 			} else {
-				const answer = stage.lookup?.answer();
-				if (answer === undefined && stage.lookup && !stage.lookup.done()) continue;
+				// An end at zero proves no group can answer, even with the publisher held.
+				const answer =
+					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
+				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
+					// A fill's group needs its own probe, even when already in the cache.
+					if (!producer || lookup.floor !== 0n) continue;
+					const keys = keysOf(producer);
+					const key = keys[keyIndex(keys, time + 1n) - 1];
+					if (key === undefined || filledAt(producer, key)) continue;
+					const live = reached(key, time, wholeAt(producer, key));
+					if (!this.#window.foundLive(time, live, this.#holdings())) continue;
+					moved = true;
+					this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+					leaveLook(stage);
+					continue;
+				}
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end
 				// whole before the time, which then lies in the pause past it: its span places the time,
@@ -6540,6 +6615,21 @@ export class Subscriber {
 				.overlapping(start, end)
 				.filter((run) => run.reason === "skip")
 				.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+		hooks.skipsSince = (subscriber, seen, below) => {
+			if (subscriber.#resume) return subscriber.#resume.skipsSince(seen, below);
+			const drops = subscriber.#state.drops;
+			const changed = seen.revision === 0 ? [{ start: 0n, end: below }] : drops.since(seen.revision);
+			seen.revision = drops.revision;
+			const out: Run[] = [];
+			for (const span of changed) {
+				const to = min(span.end, below);
+				if (span.start >= to) continue;
+				for (const run of drops.overlapping(span.start, to)) {
+					if (run.reason === "skip") insertRun(out, max(run.start, span.start), min(run.end, to));
+				}
+			}
+			return out;
+		};
 		hooks.tryDrop = (subscriber) => subscriber.#tryDrop();
 		hooks.fillRuns = (subscriber) =>
 			subscriber.#asked.length +
@@ -6637,6 +6727,7 @@ export class Subscriber {
 			subscriber.#settle();
 			return subscriber.#window.covering(key);
 		};
+		hooks.placements = (subscriber) => subscriber.#resume?.placements ?? subscriber.#state.startChanged;
 		hooks.editSubscriber = (subscriber, edit) => subscriber.#edit(edit);
 		hooks.restateSubscriber = (subscriber, subscription) => subscriber.#update(subscription, false);
 		hooks.stampSubscriber = (subscriber, since) => subscriber.#stamp(since);
@@ -6795,9 +6886,10 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
 		};
-		hooks.givenUp = (subscriber, key) => {
+		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
-			const drop = drops.at(key);
+			const held = drops.at(key);
+			const drop = lost && legacyDrop(held) ? undefined : held;
 			const own =
 				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
@@ -6907,8 +6999,8 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key) => subscriber.#askFetch(key);
-		hooks.asFetch = (subscriber) => {
-			subscriber.#fetch = true;
+		hooks.asFetch = (subscriber, recovering) => {
+			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;
 			// Its group resolves by start now; see `#holdings`.
 			subscriber.#resolve();
@@ -6922,6 +7014,8 @@ export class Subscriber {
 			nextGroup: (subscriber) => subscriber.#nextGroup(),
 			nextItem: (subscriber) => subscriber.#nextItem(),
 			tryItem: (subscriber) => subscriber.#tryItem(),
+			nextSkip: (subscriber) => subscriber.#nextSkip(),
+			trySkip: (subscriber) => subscriber.#tryNextSkip(),
 			readFrame: (subscriber) => subscriber.#readFrame(),
 		};
 	}
@@ -7514,6 +7608,12 @@ export class Subscriber {
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
 		// touches.
 		const { drops, refused } = this.#state;
+		// A recovery asks for just this key. Its own fill decides it, even if
+		// the subscription that lost the delivery still reports OLD to siblings.
+		if (this.#fetch === "recovery" && legacyDrop(drops.at(start))) {
+			const own = dropAt(refused.peek(), start);
+			return own && this.#report(start, start + 1n, own);
+		}
 		const refusals = refused.peek();
 		const refusalFeed = refusals.length > 0 ? this.#refusalFeed() : undefined;
 		const refusalEnd = refusalFeed && this.#state.end.peek();
@@ -7846,6 +7946,66 @@ export class Subscriber {
 			const item = await this.#nextItem();
 			if (!item || item.kind === "group") return item?.group;
 		}
+	}
+
+	// Opt-in skip-run channel for {@link Ordered.nextSkip}. Mirrors the Rust `Ordered::poll_next_skip`.
+	async #nextSkip(): Promise<Skip | undefined> {
+		for (;;) {
+			const recv = this.#trySkipRecv();
+			if (recv.kind === "skip") return { start: recv.start, end: recv.end };
+			if (recv.kind === "done") return undefined;
+			await this.#wait();
+		}
+	}
+
+	#tryNextSkip(): Skip | undefined {
+		const recv = this.#trySkipRecv();
+		return recv.kind === "skip" ? { start: recv.start, end: recv.end } : undefined;
+	}
+
+	#trySkipRecv(): SkipRecv {
+		if (this.#resume) {
+			if (!(this.#skipCursor instanceof ResumeSkipCursor)) this.#skipCursor = new ResumeSkipCursor();
+			return this.#resume.trySkipRun(this.#skipCursor);
+		}
+		if (!(this.#skipCursor instanceof PlainSkipCursor)) this.#skipCursor = new PlainSkipCursor();
+		const skips = this.#skipCursor;
+		this.#settle();
+		const { start, end } = this.#cursor.peek();
+		const final = this.#finalKey();
+		const spanEnd = end === undefined ? (final ?? UNBOUNDED) : final === undefined ? end : min(end, final);
+		const drops = this.#state.drops;
+		const full =
+			!skips.scanned ||
+			skips.scanned.start !== start ||
+			skips.scanned.end !== end ||
+			skips.scanned.revision !== this.#revision ||
+			skips.scanned.final !== final;
+		const placed = this.#placedIn(start, spanEnd);
+		if (full) {
+			skips.queued = [];
+			if (start < spanEnd) {
+				for (const run of drops.overlapping(start, spanEnd)) {
+					if (run.reason === "skip") skips.queue(run.start, run.end, start, spanEnd, placed);
+				}
+			}
+			skips.scanned = { start, end, revision: this.#revision, final };
+			skips.seen = drops.revision;
+		} else if (drops.revision !== skips.seen) {
+			for (const changed of drops.since(skips.seen)) {
+				const from = max(changed.start, start);
+				const to = min(changed.end, spanEnd);
+				if (from >= to) continue;
+				for (const run of drops.overlapping(from, to)) {
+					if (run.reason === "skip") skips.queue(run.start, run.end, start, spanEnd, placed);
+				}
+			}
+			skips.seen = drops.revision;
+		}
+		const next = skips.pop();
+		if (next) return { kind: "skip", start: next.start, end: next.end };
+		if (this.#state.closed.peek() !== undefined) return { kind: "done" };
+		return { kind: "idle" };
 	}
 
 	// The first group the track's declared end excludes whole, undefined while it is open ended.
@@ -8819,6 +8979,32 @@ export class Ordered {
 			default:
 				return undefined;
 		}
+	}
+
+	/**
+	 * The next run of group keys `[start, end)` the publisher declared skipped, within this
+	 * subscription's placed ranges. Mirrors the Rust `Ordered::next_skip`.
+	 *
+	 * Opt-in: readers that never call this keep no skip cursor. Unlike {@link nextItem}, this
+	 * channel is independent of the key-ordered cursor, so a late skip (one replacing an earlier
+	 * drop or aged-out gap below a group already handed out) is still reported here and may lie
+	 * below keys already returned, overriding the earlier gap. Each skipped key is normally
+	 * yielded once; under memory pressure a coalesced run may overlap an earlier one, so callers
+	 * should union returned runs idempotently.
+	 *
+	 * Resolves to `undefined` once the track has closed and every recorded skip has been drained.
+	 */
+	nextSkip(): Promise<Skip | undefined> {
+		return ordered_.nextSkip(this.#subscriber);
+	}
+
+	/**
+	 * Take the next declared skip run as {@link nextSkip} would, without waiting: `undefined` when
+	 * none is ready right now, which is not by itself the end of the track. Mirrors the Rust
+	 * `Ordered::poll_next_skip`.
+	 */
+	tryNextSkip(): Skip | undefined {
+		return ordered_.trySkip(this.#subscriber);
 	}
 
 	/**

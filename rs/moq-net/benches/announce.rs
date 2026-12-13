@@ -15,7 +15,7 @@
 //! The hop chains travel only on lite-06; lite-07 names each claim's route instead, so
 //! its streams carry none.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench announce`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench announce`.
 
 use std::fmt;
 

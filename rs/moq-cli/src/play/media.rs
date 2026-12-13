@@ -39,6 +39,8 @@ pub(super) struct Media<O: Output> {
 	pub(super) output: O,
 	/// The window's orientation, `None` while square or without a window.
 	pub(super) viewport: tokio::sync::watch::Receiver<Option<Orientation>>,
+	/// Cancelled before the origin closes, ending the wait for the broadcast.
+	pub(super) stop: tokio_util::sync::CancellationToken,
 }
 
 impl<O: Output> Media<O> {
@@ -51,11 +53,12 @@ impl<O: Output> Media<O> {
 		output.send(event);
 	}
 
-	/// Follow the path for as long as the origin lasts: each identity that comes
-	/// online replaces what is playing, and going offline lets what is playing
-	/// finish while waiting for the next one.
+	/// Follow the path until `stop` is cancelled: each identity that comes online replaces
+	/// what is playing, and going offline lets what is playing finish while waiting for the
+	/// next one.
 	async fn play(mut self) -> anyhow::Result<()> {
-		let mut follow = self.origin.follow(&self.broadcast, None)?;
+		let path = moq_net::Path::new(&self.broadcast)?;
+		let mut follow = crate::follow::Follower::new(&self.origin, path, self.stop.clone().cancelled_owned())?;
 		// The device belongs to the player, so replacing a broadcast never waits
 		// for it to close and reopen. Each sink adapts its own rate and layout.
 		let device = tokio::sync::OnceCell::new();
@@ -63,15 +66,9 @@ impl<O: Output> Media<O> {
 
 		loop {
 			tokio::select! {
-				event = follow.available() => {
-					let broadcast = match event {
-						Ok(Some(broadcast)) => broadcast,
-						Ok(None) => {
-							tracing::info!(broadcast = %self.broadcast, "offline, waiting for it to return");
-							continue;
-						}
-						Err(moq_net::Error::Closed) => return Ok(()),
-						Err(err) => return Err(err).context("failed to follow the broadcast"),
+				event = follow.next() => {
+					let Some(broadcast) = event else {
+						return Ok(());
 					};
 					tracing::info!(
 						broadcast = %self.broadcast,
@@ -1863,6 +1860,7 @@ mod tests {
 			drained: Default::default(),
 			output,
 			viewport: tokio::sync::watch::channel(None).1,
+			stop: Default::default(),
 		}
 	}
 
@@ -2352,21 +2350,28 @@ mod tests {
 		);
 	}
 
-	/// A selected handler's explicit refusal is terminal, rather than an offline gap that a
-	/// later announcement might fix. Waiting forever hides a wrong path or denied request.
+	/// A handler refusing the path before its publisher starts, as a dynamic claim does, is
+	/// waited out: the publisher starting afterwards plays.
 	#[tokio::test(start_paused = true)]
-	async fn a_refused_broadcast_ends_the_player() {
+	async fn a_refused_broadcast_plays_once_published() {
+		const SAMPLE: f32 = 0.25;
 		let origin = moq_tokio::origin::spawn();
 		let handler = origin.claim("", moq_net::origin::RouteOptions::default()).unwrap();
 		let recorder = Recorder::default();
 		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
 		let request = handler.requested().await.unwrap();
 		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-		kio::clock::timeout(Duration::from_secs(1), player)
-			.await
-			.expect("a refusal held the player")
-			.unwrap();
-		assert!(recorder.events().iter().any(|event| matches!(event, Event::Failed(_))));
+		// Idle until the player took the refusal and waits for a route change.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!player.is_finished(), "a refusal ended the player");
+
+		let (_broadcast, _catalog, mut audio) = publish(&origin);
+		write(&mut audio, 10, SAMPLE).await;
+		settle(player, &recorder).await;
+		assert!(
+			played(&recorder, SAMPLE).0 > Duration::ZERO,
+			"the publisher never played"
+		);
 	}
 
 	/// A restart that overlaps the old route still replaces it: it is a new identity, and

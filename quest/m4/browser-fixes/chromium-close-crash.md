@@ -14,7 +14,7 @@ The reproduction, a 100-line aioquic server and a 30-line page with no MoQ,
 is attached to the issue; run it on the unpatched and patched builds.
 kuic works around the crash by quiescing every stream before it sends the
 capsule, which costs a round trip (or a grace period) on every close;
-[Send a WebTransport close's capsule without waiting](/quest/m5/chromium-close-quiesce.md)
+[Send a WebTransport close's capsule without waiting](/quest/parked/chromium-close-quiesce.md)
 deletes that machinery once a fix reaches Chrome stable. Check the issue's
 status before starting: if Chromium already landed a fix, delete this quest
 instead.

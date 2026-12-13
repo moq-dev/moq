@@ -5,7 +5,7 @@
 //! check is judged by the track's record of arrivals, so a cost that grows with the groups
 //! cached or the tracks held shows up as a slope over either axis.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench tail`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench tail`.
 
 use std::{fmt, task::Poll, time::Duration};
 

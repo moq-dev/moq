@@ -150,4 +150,4 @@ Decided 2026-10-31 (maintainer), in
 
 ## Related
 
-- [WebSocket rate caps](/quest/m3/rate-websocket.md) - its IO wrapper sits under the protocol, on the socket the driver now owns
+- [WebSocket rate caps](/quest/0.22.x/rate-websocket.md) - its IO wrapper sits under the protocol, on the socket the driver now owns

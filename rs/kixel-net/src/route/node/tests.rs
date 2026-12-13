@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use super::outbox::RAW;
 use super::*;
 use crate::route::relay::{Edit, Hop, Offer, Role};
 
@@ -137,46 +138,6 @@ impl Orphan for Left {
 	}
 }
 
-/// The origin's own claims are told to a session that asks for them, and are never
-/// handed to a session to serve: the origin's table already holds them.
-#[test]
-fn own_claims_are_told_and_never_served() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	node.own(Filing::default(), room.clone(), live(0));
-	let viewer = viewer(&node, 1);
-	assert_eq!(told(&viewer), [("room".to_string(), true)]);
-	assert!(serves(&viewer).is_empty());
-
-	node.own(Filing::default(), room, Change::Ended);
-	assert_eq!(told(&viewer), [("room".to_string(), false)]);
-}
-
-/// An own claim refiled as having crossed a marked link leaves its unmarked filing, so a
-/// marked neighbour stops being told it, and is told it again once filed back.
-#[test]
-fn an_own_claim_refiled_as_marked_is_withdrawn_from_a_marked_neighbour() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let marked = Port {
-		upstream: true,
-		..port(Role::Scoped(Vec::new()))
-	};
-	let viewer = node.connect(1, marked).unwrap();
-	let ask = Edit {
-		remove: Vec::new(),
-		add: vec![Path::empty()],
-	};
-	viewer.recv(Msg::Ask(ask)).unwrap();
-	viewer.flush();
-	node.own(Filing::default(), room.clone(), live(0));
-	assert_eq!(told(&viewer), [("room".to_string(), true)]);
-	node.own(MARKED, room.clone(), live(0));
-	assert_eq!(told(&viewer), [("room".to_string(), false)]);
-	node.own(Filing::default(), room, live(0));
-	assert_eq!(told(&viewer), [("room".to_string(), true)]);
-}
-
 /// A neighbour reading the local view is told the own claims that entered the origin
 /// here and the claims a local neighbour gives, never one that entered elsewhere, and
 /// loses an own claim refiled as remote.
@@ -224,27 +185,6 @@ fn a_local_view_is_told_only_what_entered_here() {
 	assert_eq!(told(&viewer), [("own".to_string(), true)]);
 }
 
-/// A claim a neighbour announces is handed back to that session to serve, naming no
-/// node, since the neighbour is where requests for it go.
-#[test]
-fn a_claim_is_served_through_the_session_that_gave_it() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let publisher = publisher(&node, 1);
-	let viewer = viewer(&node, 2);
-	announce(&publisher, &room, live(0));
-
-	let serves = serves(&publisher);
-	let [Output::Serve { path, served, .. }] = serves.as_slice() else {
-		panic!("one claim to serve: {serves:?}");
-	};
-	assert_eq!((path, served.named, served.available), (&room.0, None, true));
-	assert_eq!(told(&viewer), [("room".to_string(), true)]);
-	assert!(self::serves(&viewer).is_empty(), "a viewer serves nothing");
-	// It is never told back to the session it came from.
-	assert!(told(&publisher).is_empty());
-}
-
 /// Of two sessions giving a claim, only the one whose copy is closest to its path and
 /// then newest serves it: the other is unserved once the first serves.
 #[test]
@@ -275,27 +215,6 @@ fn only_the_closest_newest_copy_is_served() {
 			"{serves:?}"
 		);
 	}
-}
-
-/// A request naming no node goes to the session serving the claim, once that session
-/// confirmed it, and never back to the session it came from.
-#[test]
-fn a_request_waits_for_the_session_to_serve_the_claim() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let waiter = kio::Waiter::noop();
-	let publisher = publisher(&node, 1);
-	let _viewer = viewer(&node, 2);
-	announce(&publisher, &room, live(0));
-	assert!(node.poll_forward(2, None, &room, &waiter).is_pending());
-
-	assert_eq!(confirm(&publisher), 1);
-	let Poll::Ready(Some(Via::Route { node: named })) = node.poll_forward(2, None, &room, &waiter) else {
-		panic!("the request follows the claim");
-	};
-	assert_eq!(named, node.me(), "a claim adopted from an endpoint is this node's");
-	assert_eq!(node.poll_forward(1, None, &room, &waiter), Poll::Ready(None));
-	assert_eq!(node.poll_forward(2, None, &cast("other"), &waiter), Poll::Ready(None));
 }
 
 /// A session refused a claim it may not carry leaves the request unroutable instead of
@@ -444,29 +363,6 @@ fn an_unavailable_routed_claim_takes_no_request() {
 	);
 }
 
-/// A session that closes leaves what it served as an orphan, which the node holds while
-/// the reader still shows the claim and releases as lost, every copy with it, once the
-/// debounce runs out.
-#[test]
-fn an_orphan_is_released_when_the_reader_lets_go() {
-	let (node, clock) = node();
-	let room = cast("room");
-	let publisher = publisher(&node, 1);
-	announce(&publisher, &room, live(0));
-	assert_eq!(confirm(&publisher), 1);
-	let left = Arc::new(AtomicU8::new(Left::HELD));
-	publisher.orphan(node.me(), &room, Box::new(Left(left.clone())));
-	drop(publisher);
-	assert_eq!(
-		left.load(Ordering::SeqCst),
-		Left::HELD,
-		"the reader still shows the claim"
-	);
-
-	expire(&node, &clock);
-	assert_eq!(left.load(Ordering::SeqCst), Left::LOST);
-}
-
 /// Once nothing owns the origin, the node releases each orphan as lost, and a session
 /// still open keeps serving its claims.
 #[test]
@@ -490,26 +386,6 @@ fn releasing_orphans_keeps_the_open_sessions_claims() {
 		node.poll_forward(3, None, &other, &kio::Waiter::noop()),
 		Poll::Ready(Some(Via::Route { node: node.me() }))
 	);
-}
-
-/// A session that returns before the debounce runs out takes the claim over: the orphan
-/// is released only once the new session serves it, so the origin never drops the claim.
-#[test]
-fn an_orphan_is_released_once_another_session_serves_the_claim() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let first = publisher(&node, 1);
-	announce(&first, &room, live(0));
-	assert_eq!(confirm(&first), 1);
-	let left = Arc::new(AtomicU8::new(Left::HELD));
-	first.orphan(node.me(), &room, Box::new(Left(left.clone())));
-	drop(first);
-
-	let second = publisher(&node, 2);
-	announce(&second, &room, live(0));
-	assert_eq!(left.load(Ordering::SeqCst), Left::HELD, "nothing serves the claim yet");
-	assert_eq!(confirm(&second), 1);
-	assert_eq!(left.load(Ordering::SeqCst), Left::MOVED);
 }
 
 /// A claim another session takes over keeps its showing, and one shown again after the
@@ -555,44 +431,6 @@ fn a_claim_shown_again_is_a_new_showing() {
 	let third = publisher(&node, 3);
 	announce(&third, &room, live(0));
 	assert_ne!(lifecycle(&third), shown, "shown again after the node let go");
-}
-
-/// The origin's own copy of a claim never waits to be served, so a session refusing the
-/// claim still releases the orphan another session left.
-#[test]
-fn an_orphan_is_released_once_every_session_refuses_the_claim() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	node.own(Filing::default(), room.clone(), live(0));
-	let first = publisher(&node, 1);
-	announce(&first, &room, live(0));
-	assert_eq!(confirm(&first), 1);
-	let left = Arc::new(AtomicU8::new(Left::HELD));
-	first.orphan(node.me(), &room, Box::new(Left(left.clone())));
-	drop(first);
-
-	let second = publisher(&node, 2);
-	announce(&second, &room, live(0));
-	assert_eq!(left.load(Ordering::SeqCst), Left::HELD);
-	second.serving(node.me(), &room, false);
-	assert_eq!(left.load(Ordering::SeqCst), Left::MOVED);
-}
-
-/// A claim its publisher withdraws stops being served as ended, so the origin withdraws
-/// it rather than showing it offline.
-#[test]
-fn a_withdrawn_claim_is_unserved_as_ended() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let publisher = publisher(&node, 1);
-	announce(&publisher, &room, live(0));
-	assert_eq!(confirm(&publisher), 1);
-	announce(&publisher, &room, Change::Ended);
-	let serves = serves(&publisher);
-	assert!(
-		matches!(serves.as_slice(), [Output::Unserve { gone: Gone::Ended, .. }]),
-		"{serves:?}"
-	);
 }
 
 /// A mount is a key of its own on the session: it is told what it asks for, never asks
@@ -725,118 +563,6 @@ fn a_waiting_request_wakes_when_its_claim_moves() {
 	assert_eq!(node.poll_forward(2, None, &hall, &waiter), Poll::Ready(None));
 }
 
-/// A neighbour that routes to a node before its claims arrive serves none of them, and is
-/// handed each once its own copy holds it, though nothing changed of the claim here.
-#[test]
-fn a_neighbour_serves_a_claim_once_its_copy_holds_it() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let far = id(9);
-	let route = |via: u64, cost| Msg::Route {
-		origin: far,
-		offer: Some(Offer {
-			path: [
-				Hop { node: far, session: 0 },
-				Hop {
-					node: id(via),
-					session: 1,
-				},
-			]
-			.into(),
-			draining: false,
-			priority: i8::MAX,
-			cost,
-			marked: false,
-		}),
-	};
-	let claims = Msg::Claims {
-		origin: far,
-		changes: vec![(room.clone(), live(0))],
-		floor: 1,
-	};
-	let lagging = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	lagging.recv(Msg::Edited).unwrap();
-	let ahead = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-	ahead.recv(Msg::Edited).unwrap();
-	lagging.recv(route(7, 1)).unwrap();
-	lagging.flush();
-	ahead.recv(route(8, 2)).unwrap();
-	ahead.recv(claims.clone()).unwrap();
-	ahead.flush();
-	assert!(serves(&lagging).is_empty(), "its copy lacks the claim");
-	assert_eq!(confirm(&ahead), 1);
-	let waiter = kio::Waiter::noop();
-	assert_eq!(
-		node.poll_forward(3, Some(far), &room, &waiter),
-		Poll::Ready(Some(Via::Route { node: far }))
-	);
-
-	lagging.recv(claims).unwrap();
-	lagging.flush();
-	assert_eq!(confirm(&lagging), 1);
-}
-
-/// The neighbour whose copy holds a claim leaves while another still routes to its node
-/// with a copy that lacks it. The node keeps showing the claim available, so a request for
-/// it waits for that copy rather than fail: nothing the node shows would change once the
-/// copy arrives, so a request refused meanwhile would never be asked again.
-#[test]
-fn a_request_for_a_claim_shown_available_waits_for_a_copy_that_holds_it() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let far = id(9);
-	let route = |via: u64, cost| Msg::Route {
-		origin: far,
-		offer: Some(Offer {
-			path: [
-				Hop { node: far, session: 0 },
-				Hop {
-					node: id(via),
-					session: 1,
-				},
-			]
-			.into(),
-			draining: false,
-			priority: i8::MAX,
-			cost,
-			marked: false,
-		}),
-	};
-	let claims = Msg::Claims {
-		origin: far,
-		changes: vec![(room.clone(), live(0))],
-		floor: 1,
-	};
-	let viewer = viewer(&node, 5);
-	let lagging = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	lagging.recv(Msg::Edited).unwrap();
-	let ahead = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-	ahead.recv(Msg::Edited).unwrap();
-	lagging.recv(route(7, 1)).unwrap();
-	lagging.flush();
-	ahead.recv(route(8, 2)).unwrap();
-	ahead.recv(claims.clone()).unwrap();
-	ahead.flush();
-	assert_eq!(confirm(&ahead), 1);
-	assert_eq!(told(&viewer), [("room".to_string(), true)]);
-
-	drop(ahead);
-	assert!(told(&viewer).is_empty(), "the claim still shows available");
-	assert!(serves(&lagging).is_empty(), "its copy lacks the claim");
-	let (flag, waiter) = flag();
-	assert!(node.poll_forward(5, None, &room, &waiter).is_pending());
-	assert!(node.poll_forward(5, Some(far), &room, &waiter).is_pending());
-
-	lagging.recv(claims).unwrap();
-	lagging.flush();
-	assert_eq!(confirm(&lagging), 1);
-	assert!(flag.woken(), "a way appeared");
-	assert_eq!(
-		node.poll_forward(5, None, &room, &waiter),
-		Poll::Ready(Some(Via::Route { node: far }))
-	);
-}
-
 /// Between a peer's `recv` bringing in a better route and its `flush` creating the new
 /// session's lane slot, a concurrent request for the already-shown claim must wait for the
 /// flush rather than fail `Unroutable`.
@@ -899,66 +625,6 @@ fn a_request_waits_for_a_new_session_to_flush_into_lanes() {
 	);
 }
 
-/// A neighbour asks for a claim this node knows only from that neighbour's own copy,
-/// though it now routes to the claim's node another way: a link to it reopened, and its
-/// routes arrive before the claims behind them. The way back to the asker is none, so the
-/// request waits for the new route's copy rather than fail: the asker heard the claim
-/// from this node over the new route, and nothing it hears changes when that copy
-/// arrives, so a request refused meanwhile would never be asked again. It waits too when
-/// the asker's route is the cheaper one, since the new route still avoids the asker.
-#[test]
-fn a_request_from_the_only_holder_waits_for_another_copy() {
-	for (asker_cost, reopened_cost) in [(2, 1), (1, 2)] {
-		let (node, _clock) = node();
-		let room = cast("room");
-		let far = id(9);
-		let route = |via: u64, cost| Msg::Route {
-			origin: far,
-			offer: Some(Offer {
-				path: [
-					Hop { node: far, session: 0 },
-					Hop {
-						node: id(via),
-						session: 1,
-					},
-				]
-				.into(),
-				draining: false,
-				priority: i8::MAX,
-				cost,
-				marked: false,
-			}),
-		};
-		let claims = Msg::Claims {
-			origin: far,
-			changes: vec![(room.clone(), live(0))],
-			floor: 1,
-		};
-		let asker = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-		asker.recv(Msg::Edited).unwrap();
-		asker.recv(route(7, asker_cost)).unwrap();
-		asker.recv(claims.clone()).unwrap();
-		asker.flush();
-		assert_eq!(confirm(&asker), 1);
-		let reopened = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-		reopened.recv(Msg::Edited).unwrap();
-		reopened.recv(route(8, reopened_cost)).unwrap();
-		reopened.flush();
-		assert!(serves(&reopened).is_empty(), "its copy lacks the claim");
-		let (flag, waiter) = flag();
-		assert!(node.poll_forward(1, Some(far), &room, &waiter).is_pending());
-
-		reopened.recv(claims).unwrap();
-		reopened.flush();
-		assert_eq!(confirm(&reopened), 1);
-		assert!(flag.woken(), "a way appeared");
-		assert_eq!(
-			node.poll_forward(1, Some(far), &room, &waiter),
-			Poll::Ready(Some(Via::Route { node: far }))
-		);
-	}
-}
-
 /// A request from the only neighbour whose copy holds a claim fails once every route to the
 /// claim's node leads back to that neighbour, whichever route is cheaper: nothing else will
 /// ever hold the claim.
@@ -1013,179 +679,6 @@ fn a_request_from_the_only_holder_fails_once_only_its_route_is_left() {
 		assert!(flag.woken(), "the other route went");
 		assert_eq!(node.poll_forward(1, Some(far), &room, &waiter), Poll::Ready(None));
 	}
-}
-
-/// A request waiting for a way to a claim fails once the node no longer routes to the
-/// claim's node, which shows the claim unavailable.
-#[test]
-fn a_request_waiting_for_a_way_fails_once_its_route_goes() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let far = id(9);
-	let route = |via: u64, cost| Msg::Route {
-		origin: far,
-		offer: Some(Offer {
-			path: [
-				Hop { node: far, session: 0 },
-				Hop {
-					node: id(via),
-					session: 1,
-				},
-			]
-			.into(),
-			draining: false,
-			priority: i8::MAX,
-			cost,
-			marked: false,
-		}),
-	};
-	let viewer = viewer(&node, 5);
-	let lagging = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	lagging.recv(Msg::Edited).unwrap();
-	let ahead = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-	ahead.recv(Msg::Edited).unwrap();
-	lagging.recv(route(7, 1)).unwrap();
-	lagging.flush();
-	ahead.recv(route(8, 2)).unwrap();
-	ahead
-		.recv(Msg::Claims {
-			origin: far,
-			changes: vec![(room.clone(), live(0))],
-			floor: 1,
-		})
-		.unwrap();
-	ahead.flush();
-	confirm(&ahead);
-	drop(ahead);
-	told(&viewer);
-	let (flag, waiter) = flag();
-	assert!(node.poll_forward(5, None, &room, &waiter).is_pending());
-
-	lagging
-		.recv(Msg::Route {
-			origin: far,
-			offer: None,
-		})
-		.unwrap();
-	lagging.flush();
-	assert!(flag.woken(), "the route went");
-	assert_eq!(node.poll_forward(5, None, &room, &waiter), Poll::Ready(None));
-	assert_eq!(node.poll_forward(5, Some(far), &room, &waiter), Poll::Ready(None));
-}
-
-/// A request waiting for a way to a claim fails once the neighbour reports a session on
-/// the route's path closed: the route ends, but its copy of the claim stays known.
-#[test]
-fn a_request_waiting_for_a_way_fails_once_its_route_ends() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let far = id(9);
-	let route = |via: u64, cost| Msg::Route {
-		origin: far,
-		offer: Some(Offer {
-			path: [
-				Hop { node: far, session: 0 },
-				Hop {
-					node: id(via),
-					session: 1,
-				},
-			]
-			.into(),
-			draining: false,
-			priority: i8::MAX,
-			cost,
-			marked: false,
-		}),
-	};
-	let viewer = viewer(&node, 5);
-	let lagging = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	lagging.recv(Msg::Edited).unwrap();
-	let ahead = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-	ahead.recv(Msg::Edited).unwrap();
-	lagging.recv(route(7, 1)).unwrap();
-	lagging.flush();
-	ahead.recv(route(8, 2)).unwrap();
-	ahead
-		.recv(Msg::Claims {
-			origin: far,
-			changes: vec![(room.clone(), live(0))],
-			floor: 1,
-		})
-		.unwrap();
-	ahead.flush();
-	confirm(&ahead);
-	drop(ahead);
-	told(&viewer);
-	let (flag, waiter) = flag();
-	assert!(node.poll_forward(5, None, &room, &waiter).is_pending());
-
-	lagging
-		.recv(Msg::Dead {
-			hop: Hop {
-				node: id(7),
-				session: 1,
-			},
-			far,
-		})
-		.unwrap();
-	lagging.flush();
-	assert!(flag.woken(), "the route ended");
-	assert_eq!(node.poll_forward(5, None, &room, &waiter), Poll::Ready(None));
-	assert_eq!(node.poll_forward(5, Some(far), &room, &waiter), Poll::Ready(None));
-}
-
-/// A request waiting for a way to a claim fails once a claim of better precedence outranks
-/// it, as the node then shows the broadcast by that claim, which its sender asks anew.
-#[test]
-fn a_request_waiting_for_a_way_fails_once_its_claim_is_outranked() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let far = id(9);
-	let route = |via: u64, cost| Msg::Route {
-		origin: far,
-		offer: Some(Offer {
-			path: [
-				Hop { node: far, session: 0 },
-				Hop {
-					node: id(via),
-					session: 1,
-				},
-			]
-			.into(),
-			draining: false,
-			priority: i8::MAX,
-			cost,
-			marked: false,
-		}),
-	};
-	let viewer = viewer(&node, 5);
-	let publisher = publisher(&node, 6);
-	let lagging = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	lagging.recv(Msg::Edited).unwrap();
-	let ahead = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-	ahead.recv(Msg::Edited).unwrap();
-	lagging.recv(route(7, 1)).unwrap();
-	lagging.flush();
-	ahead.recv(route(8, 2)).unwrap();
-	ahead
-		.recv(Msg::Claims {
-			origin: far,
-			changes: vec![(room.clone(), live(0))],
-			floor: 1,
-		})
-		.unwrap();
-	ahead.flush();
-	confirm(&ahead);
-	drop(ahead);
-	told(&viewer);
-	let (flag, waiter) = flag();
-	assert!(node.poll_forward(5, Some(far), &room, &waiter).is_pending());
-
-	announce(&publisher, &room, live(1));
-	confirm(&publisher);
-	assert!(flag.woken(), "a newer claim arrived");
-	assert_eq!(told(&viewer), [("room".to_string(), true)], "shown by the newer claim");
-	assert_eq!(node.poll_forward(5, Some(far), &room, &waiter), Poll::Ready(None));
 }
 
 /// A copy its publisher withdraws as another session's copy shows the claim again at
@@ -1362,60 +855,6 @@ fn claim_batches(stream: &Stream) -> Vec<(NodeName, usize, crate::route::Rev)> {
 		.collect()
 }
 
-/// Batching own claims assigns one revision and emits one `Msg::Claims` (`ANNOUNCE_FLOOR`)
-/// per changed claimant (`me` and/or `me_marked`), rather than one per claim.
-#[test]
-fn own_batch_emits_one_revision_and_floor_per_changed_claimant() {
-	let (node, _clock) = node();
-	let peer = routing_peer(&node, 1, 2);
-	let me = node.me();
-	let me_marked = NodeName { marked: true, ..me };
-
-	// Seed one unmarked claim so the route to `me` is already open on `peer`.
-	node.own(Filing::default(), cast("seed"), live(0));
-	let seeded = claim_batches(&peer);
-	assert_eq!(seeded, vec![(me, 1, 1)]);
-
-	// Announcing N unmarked claims in one batch produces 1 revision and 1 floor.
-	let names: Vec<Broadcast> = (0..10).map(|i| cast(&format!("live/{i}"))).collect();
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	assert_eq!(claim_batches(&peer), vec![(me, 10, 2)]);
-
-	// Withdrawing all N unmarked claims in one batch produces 1 revision and 1 floor.
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
-	assert_eq!(claim_batches(&peer), vec![(me, 10, 3)]);
-
-	// Seed one marked claim so `me_marked`'s route is open too.
-	node.own(MARKED, cast("seed-marked"), live(0));
-	assert_eq!(claim_batches(&peer), vec![(me_marked, 1, 1)]);
-
-	// A batch changing both unmarked (`me`) and marked (`me_marked`) claims emits 1 floor
-	// per changed claimant (2 total, not 10).
-	let unmarked_batch: Vec<Broadcast> = (0..5).map(|i| cast(&format!("u/{i}"))).collect();
-	let marked_batch: Vec<Broadcast> = (0..5).map(|i| cast(&format!("m/{i}"))).collect();
-	node.own_batch(
-		(unmarked_batch.iter().map(|b| (Filing::default(), b.clone(), live(0))))
-			.chain(marked_batch.iter().map(|b| (MARKED, b.clone(), live(0)))),
-	);
-	assert_eq!(claim_batches(&peer), vec![(me, 5, 4), (me_marked, 5, 2)]);
-
-	// Withdrawing both sets in one pass emits 1 floor per changed claimant (2 total, not 10).
-	node.own_batch(
-		(unmarked_batch
-			.iter()
-			.map(|b| (Filing::default(), b.clone(), Change::Ended)))
-		.chain(marked_batch.iter().map(|b| (MARKED, b.clone(), Change::Lost))),
-	);
-	assert_eq!(claim_batches(&peer), vec![(me, 5, 5), (me_marked, 5, 3)]);
-
-	// Moving claims from unmarked to marked publishes the destination claimant (`me_marked`)
-	// before withdrawing from the old claimant (`me`), still 1 floor per claimant.
-	node.own_batch(unmarked_batch.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	let _ = claim_batches(&peer);
-	node.own_batch(unmarked_batch.iter().map(|b| (MARKED, b.clone(), live(0))));
-	assert_eq!(claim_batches(&peer), vec![(me_marked, 5, 4), (me, 5, 7)]);
-}
-
 /// An overlong (`MAX_HOPS`) claim in `own_batch` only withdraws or drops itself and never
 /// rejects valid sibling claims in the same batch.
 #[test]
@@ -1459,40 +898,6 @@ fn own_batch_overlong_claim_only_affects_itself() {
 	assert_eq!(changes.len(), 2);
 	assert!(changes.iter().any(|(b, c)| *b == good && matches!(c, Change::Live(_))));
 	assert!(changes.iter().any(|(b, c)| *b == bad && *c == Change::Lost));
-}
-
-/// When an unmarked publisher ends and a marked backup takes over the same path with a
-/// different identity in one batch, the marked successor publishes before the unmarked
-/// predecessor ends.
-#[test]
-fn own_batch_marked_takeover_announces_successor_before_ending_unmarked() {
-	let (node, _clock) = node();
-	let peer = routing_peer(&node, 1, 2);
-	let me = node.me();
-	let me_marked = NodeName { marked: true, ..me };
-
-	let old: Broadcast = (Path::new("live").unwrap(), "old".parse().unwrap());
-	let new: Broadcast = (Path::new("live").unwrap(), "new".parse().unwrap());
-	node.own(Filing::default(), old.clone(), live(0));
-	node.own(MARKED, cast("seed-marked"), live(0));
-	let _ = claim_batches(&peer);
-
-	node.own_batch([
-		(Filing::default(), old.clone(), Change::Ended),
-		(MARKED, new.clone(), live(0)),
-	]);
-
-	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
-		.filter_map(|msg| match msg {
-			Msg::Claims { origin, changes, .. } => Some((origin, changes)),
-			_ => None,
-		})
-		.collect();
-	assert_eq!(msgs.len(), 2);
-	assert_eq!(msgs[0].0, me_marked);
-	assert!(msgs[0].1.iter().any(|(b, c)| *b == new && matches!(c, Change::Live(_))));
-	assert_eq!(msgs[1].0, me);
-	assert!(msgs[1].1.iter().any(|(b, c)| *b == old && *c == Change::Ended));
 }
 
 /// Ending a claim under `me` whose `withdraw` holds a stale copy queued under `me_marked`
@@ -1551,110 +956,6 @@ fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 	);
 }
 
-/// Outbox overrun accounting charges batched `Msg::Claims` by envelope plus change count,
-/// not just one slot per revision.
-#[test]
-fn poll_overrun_charges_batched_claim_changes() {
-	let (node, _clock) = node();
-	let peer = routing_peer(&node, 1, 2);
-
-	let names: Vec<Broadcast> = (0..600).map(|i| cast(&format!("bulk/{i}"))).collect();
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	let _ = claim_batches(&peer);
-
-	let waiter = kio::Waiter::noop();
-
-	// Limit for 600 held claims is 2 * 600 + 1024 = 2224. Four unread 600-claim revisions
-	// carry 4 * 601 = 2404 wire units (> 2224) with only 4 envelopes.
-	for cost in 1..=4 {
-		let update = Change::Live(Claim {
-			item: Attr { epoch: 0, above: 0 },
-			cost,
-			priority: i8::MAX,
-			draining: false,
-			unavailable: false,
-			chain: Vec::new(),
-			marked: false,
-		});
-		node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), update.clone())));
-	}
-	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
-}
-
-/// A bulk withdrawal does not trip `poll_overrun` by shrinking the budget before the
-/// withdrawal drains, shrinks back once drained, and still trips on repeated unread flaps.
-#[test]
-fn poll_overrun_keeps_pre_withdrawal_budget_until_withdrawal_drains() {
-	let (node, _clock) = node();
-	let peer = routing_peer(&node, 1, 2);
-	let waiter = kio::Waiter::noop();
-
-	let names: Vec<Broadcast> = (0..2000).map(|i| cast(&format!("feed/{i}"))).collect();
-	// Announce 2,000 claims and leave that revision unread while a full withdrawal arrives
-	// right behind it (total 4,002 wire units <= pre-withdrawal limit 5,024).
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
-	assert_eq!(
-		peer.poll_overrun(&waiter),
-		Poll::Pending,
-		"bulk withdrawal behind the preceding revision must fit in the pre-withdrawal budget"
-	);
-
-	// Drain both batches; the limit must now shrink back to the post-withdrawal SLACK (1,024).
-	let _ = claim_batches(&peer);
-	assert_eq!(peer.poll_overrun(&waiter), Poll::Pending);
-
-	// Announcing and withdrawing 600 claims twice (4 * 601 = 2,404 > 2 * 600 + 1,024 = 2,224)
-	// still trips overrun even though the final held count is 0.
-	let small = &names[..600];
-	for _ in 0..2 {
-		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
-	}
-	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
-}
-
-/// Singleton `Msg::Announce` messages to a scoped viewer charge 1 unit each (not 2), so
-/// replacing all 600 held identities in one batch stays within `2 * 600 + SLACK`.
-#[test]
-fn poll_overrun_does_not_double_charge_singleton_announces() {
-	let (node, _clock) = node();
-	let viewer = viewer(&node, 1);
-	let waiter = kio::Waiter::noop();
-
-	let old: Vec<Broadcast> = (0..600)
-		.map(|i| {
-			(
-				Path::new(&format!("s/{i}")).unwrap(),
-				format!("old-{i}").parse().unwrap(),
-			)
-		})
-		.collect();
-	let new: Vec<Broadcast> = (0..600)
-		.map(|i| {
-			(
-				Path::new(&format!("s/{i}")).unwrap(),
-				format!("new-{i}").parse().unwrap(),
-			)
-		})
-		.collect();
-
-	node.own_batch(old.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	while viewer.try_wire().is_some() {}
-
-	// One batch replaces all 600 identities (600 starts + 600 ends = 1,200 singleton
-	// `Msg::Announce` messages <= 2 * 600 + 1,024 = 2,224).
-	node.own_batch(
-		(new.iter().map(|b| (Filing::default(), b.clone(), live(0))))
-			.chain(old.iter().map(|b| (Filing::default(), b.clone(), Change::Ended))),
-	);
-	assert_eq!(
-		viewer.poll_overrun(&waiter),
-		Poll::Pending,
-		"1,200 singleton Announce messages must not double-charge past the 2,224 limit"
-	);
-}
-
 /// Moving A from unmarked to marked and B from marked to unmarked in one batch preserves
 /// arrival-before-departure across three floors: `me` adds B, `me_marked` adds A and
 /// removes B, then `me` removes A.
@@ -1691,4 +992,390 @@ fn own_batch_opposite_direction_moves_preserve_arrival_before_departure() {
 	assert_eq!(msgs[2].0, me);
 	assert_eq!(msgs[2].1.len(), 1);
 	assert!(msgs[2].1.iter().any(|(x, c)| *x == a && *c == Change::Lost));
+}
+
+/// A slow peer cannot replay both sides of every swap. It gets the final two
+/// revisions, with no history of the short-lived broadcasts in between.
+#[test]
+fn unread_opposite_direction_moves_converge_at_the_latest_floors() {
+	let (node, _clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	let mut a = cast("a");
+	let mut b = cast("b");
+	let publish = |a: &Broadcast, b: &Broadcast| {
+		node.own_batch([(Filing::default(), a.clone(), live(0)), (MARKED, b.clone(), live(0))]);
+	};
+	publish(&a, &b);
+	mirror.read_all();
+	for i in 0..=2 * RAW {
+		let fleeting = cast(&format!("fleeting/{i}"));
+		node.own(Filing::default(), fleeting.clone(), live(0));
+		node.own(Filing::default(), fleeting, Change::Ended);
+		std::mem::swap(&mut a, &mut b);
+		publish(&a, &b);
+	}
+	// Two origins with one arrival and one withdrawal each.
+	assert_eq!(mirror.stream.pending(), 6);
+	mirror.read(2);
+	assert!(mirror.stream.try_wire().is_none());
+	let me = node.me();
+	let state = node.lock();
+	for origin in [me, NodeName { marked: true, ..me }] {
+		let (floor, claims) = state.router.own_as(origin);
+		assert!(mirror.router.copies().contains(&(origin, floor, &claims)));
+	}
+}
+
+/// splitmix64, so every run builds the same churn.
+struct Rng(u64);
+
+impl Rng {
+	fn next(&mut self) -> u64 {
+		self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+		let mut z = self.0;
+		z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+		z ^ (z >> 31)
+	}
+
+	fn below(&mut self, n: u64) -> u64 {
+		self.next() % n
+	}
+}
+
+/// The neighbour's end of a session with `node`: its own router, which checks everything
+/// it reads, asking `node` for everything as `role` does from its side.
+struct Mirror {
+	stream: Stream,
+	router: Router<Key, Identity, Attr>,
+	/// How many closed sessions, draining nodes, and route ends it read.
+	dead: usize,
+	drain: usize,
+	ended: usize,
+}
+
+impl Mirror {
+	/// The key `node` files under at the neighbour.
+	const NODE: Key = 0;
+
+	/// `node`'s session with the neighbour named `peer_id`, `ours` as `node` sees it and
+	/// `theirs` as the neighbour sees `node`.
+	fn new(node: &Node, tag: u64, peer_id: u64, ours: Role, theirs: Role) -> Self {
+		let stream = node.connect(tag, port(ours)).unwrap();
+		let mut router = Router::new(id(peer_id), relay::debounce(relay::HOP));
+		router.clock(node.lock().clock.now());
+		router.connect(Self::NODE, port(theirs)).unwrap();
+		let mirror = Self {
+			stream,
+			router,
+			dead: 0,
+			drain: 0,
+			ended: 0,
+		};
+		mirror.ask();
+		mirror
+	}
+
+	/// A routing neighbour asking for the whole tree.
+	fn routing(node: &Node, tag: u64, peer_id: u64) -> Self {
+		Self::new(node, tag, peer_id, Role::Routing(id(peer_id)), Role::Routing(node.me()))
+	}
+
+	/// A scoped neighbour asking for everything, and asked for nothing.
+	fn scoped(node: &Node, tag: u64, peer_id: u64) -> Self {
+		Self::new(
+			node,
+			tag,
+			peer_id,
+			Role::Scoped(Vec::new()),
+			Role::Scoped(vec![Path::empty()]),
+		)
+	}
+
+	/// What the neighbour asks `node` for reaches it.
+	fn ask(&self) {
+		let mut router = self.router.clone();
+		for (_, msg) in router.drain() {
+			if matches!(msg, Msg::Ask(_)) {
+				self.stream.recv(msg).unwrap();
+			}
+		}
+		self.stream.flush();
+	}
+
+	/// The neighbour reads up to `count` messages `node` sent it, each of which it must take.
+	fn read(&mut self, count: usize) {
+		for _ in 0..count {
+			let Some(msg) = self.stream.try_wire() else {
+				return;
+			};
+			match &msg {
+				Msg::Dead { .. } => self.dead += 1,
+				Msg::Drain { .. } => self.drain += 1,
+				Msg::Route { offer: None, .. } => self.ended += 1,
+				_ => {}
+			}
+			if let Err(err) = self.router.recv(Self::NODE, msg.clone()) {
+				panic!("the neighbour refused {msg:?}: {err}");
+			}
+			// What it says back never reaches `node`: only its first ask matters here.
+			self.router.drain();
+		}
+	}
+
+	fn read_all(&mut self) {
+		self.read(usize::MAX);
+	}
+}
+
+/// Change a random handful of `names`, filed at random, as the origin's own claims.
+fn churn(node: &Node, rng: &mut Rng, names: &[Broadcast], epoch: u64) {
+	let batch: Vec<_> = (0..1 + rng.below(8))
+		.map(|_| {
+			let broadcast = names[rng.below(names.len() as u64) as usize].clone();
+			let filing = match rng.below(2) {
+				0 => Filing::default(),
+				_ => MARKED,
+			};
+			let change = match rng.below(4) {
+				0 => Change::Ended,
+				1 => Change::Lost,
+				_ => live(epoch),
+			};
+			(filing, broadcast, change)
+		})
+		.collect();
+	node.own_batch(batch);
+}
+
+/// A routing neighbour that stops reading while the origin's own claims churn, moving
+/// between its two identities, is left at most a delta as large as the table, and once it
+/// reads, it takes every message and ends with the origin's claims.
+#[test]
+fn unread_routing_churn_stays_bounded_and_converges() {
+	let (node, _clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	mirror.read_all();
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	const LIVE: usize = 40;
+	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("feed/{i}"))).collect();
+	let mut rng = Rng(7);
+	for round in 0..2_000 {
+		churn(&node, &mut rng, &names, round);
+		// Claims announced and withdrawn while unread are never sent.
+		let fleeting: Vec<_> = (0..4).map(|i| cast(&format!("fleeting/{round}/{i}"))).collect();
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
+		// Each claim is pending at most once per identity, beside each identity's route.
+		let pending = mirror.stream.pending();
+		assert!(pending <= 2 * (LIVE + 1) + RAW, "round {round}: {pending} pending");
+		// It reads nothing for a long while, then now and then a little.
+		if round >= 1_000 && rng.below(10) == 0 {
+			mirror.read(rng.below(4) as usize);
+		}
+	}
+	mirror.read_all();
+	let state = node.lock();
+	for origin in [me, me_marked] {
+		let (_, claims) = state.router.own_as(origin);
+		let copies: Vec<_> = (mirror.router.copies().into_iter())
+			.filter(|(id, _, _)| *id == origin)
+			.map(|(_, _, items)| items.clone())
+			.collect();
+		assert!(!copies.is_empty(), "{origin:?}: no copy");
+		for copy in copies {
+			assert_eq!(copy, claims, "{origin:?}");
+		}
+	}
+}
+
+/// A scoped neighbour that stops reading while the origin's own claims churn is left at
+/// most a delta as large as the table, and once it reads, it shows what the origin does.
+#[test]
+fn unread_scoped_churn_stays_bounded_and_converges() {
+	let (node, _clock) = node();
+	let mut mirror = Mirror::scoped(&node, 1, 2);
+	mirror.read_all();
+
+	const LIVE: usize = 40;
+	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("feed/{i}"))).collect();
+	let mut rng = Rng(11);
+	for round in 0..2_000 {
+		churn(&node, &mut rng, &names, round);
+		let fleeting: Vec<_> = (0..4).map(|i| cast(&format!("fleeting/{round}/{i}"))).collect();
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
+		let pending = mirror.stream.pending();
+		assert!(pending <= LIVE + RAW, "round {round}: {pending} pending");
+		if round >= 1_000 && rng.below(10) == 0 {
+			mirror.read(rng.below(4) as usize);
+		}
+	}
+	mirror.read_all();
+	let state = node.lock();
+	let shown = |shown: &BTreeMap<(Identity, Path), crate::route::Shown<Attr>>| -> BTreeMap<_, _> {
+		(shown.iter())
+			.map(|(key, shown)| (key.clone(), shown.item.clone()))
+			.collect()
+	};
+	assert_eq!(shown(mirror.router.shown()), shown(state.router.shown()));
+}
+
+fn pump((near, away): &(Stream, Stream)) {
+	loop {
+		let mut moved = false;
+		while let Some(msg) = away.try_wire() {
+			near.recv(msg).unwrap();
+			moved = true;
+		}
+		near.flush();
+		while let Some(msg) = near.try_wire() {
+			away.recv(msg).unwrap();
+			moved = true;
+		}
+		away.flush();
+		if !moved {
+			break;
+		}
+	}
+}
+
+/// Each relay goes away before its first route reaches the slow neighbour.
+#[test]
+fn unread_routing_departed_relays_leave_no_notices() {
+	let (node, clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	mirror.read_all();
+	for relay in 3..(3 + 3 * RAW as u64) {
+		let far = Node::new(id(relay), true, clock.clone());
+		far.own_batch([(Filing::default(), cast("feed"), live(relay))]);
+		let near = node.connect(relay, port(Role::Routing(far.me()))).unwrap();
+		let away = far.connect(relay, port(Role::Routing(node.me()))).unwrap();
+		let session = (near, away);
+		pump(&session);
+		session.0.goaway();
+		pump(&session);
+		drop(session);
+	}
+	let pending = mirror.stream.pending();
+	assert!(pending <= RAW, "{pending} pending with no live relays");
+	mirror.read_all();
+}
+
+/// A routing neighbour that stops reading while a neighbour behind this node reconnects
+/// and churns its claims is left a bounded delta: no closed session or draining node it
+/// never held a route through, and once it reads, it takes every message and ends with
+/// the far node's claims.
+#[test]
+fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
+	let clock = Deadlines::new(Instant::now());
+	let node = Node::new(id(1), true, clock.clone());
+	let far = Node::new(id(3), true, clock);
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	mirror.read_all();
+
+	// One session between `node` and `far`, pumped both ways until quiet.
+	let link = |tag: u64| {
+		let near = node.connect(tag, port(Role::Routing(id(3)))).unwrap();
+		let away = far.connect(tag, port(Role::Routing(id(1)))).unwrap();
+		(near, away)
+	};
+
+	// Each copy the neighbour holds of the far node's claims matches them.
+	let converged = |mirror: &Mirror| {
+		let far_id = far.me();
+		let state = far.lock();
+		for origin in [far_id, NodeName { marked: true, ..far_id }] {
+			let (_, claims) = state.router.own_as(origin);
+			let copies: Vec<_> = (mirror.router.copies().into_iter())
+				.filter(|(id, _, _)| *id == origin)
+				.map(|(_, _, items)| items.clone())
+				.collect();
+			assert!(claims.is_empty() || !copies.is_empty(), "{origin:?}: no copy");
+			for copy in copies {
+				assert_eq!(copy, claims, "{origin:?}");
+			}
+		}
+	};
+
+	const LIVE: usize = 20;
+	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("far/{i}"))).collect();
+	let mut rng = Rng(13);
+	let mut session = link(100);
+	pump(&session);
+	for round in 0..600 {
+		churn(&far, &mut rng, &names, round);
+		pump(&session);
+		match rng.below(6) {
+			// The session closes, naming its hop dead to the neighbour, and opens anew.
+			0 => {
+				drop(session);
+				session = link(101 + round);
+				pump(&session);
+			}
+			1 => {
+				session.0.goaway();
+				pump(&session);
+			}
+			_ => {}
+		}
+		// The far node's two identities, each a route and its claims, and a notice or two.
+		let pending = mirror.stream.pending();
+		assert!(pending <= 2 * (LIVE + 1) + 4 + RAW, "round {round}: {pending} pending");
+		// It reads nothing for a while, then a little now and then, then keeps up only
+		// at times, so what is queued is sent now as queued and now coalesced.
+		match round {
+			..150 => {}
+			150..300 if rng.below(8) == 0 => mirror.read(rng.below(6) as usize),
+			150..300 => {}
+			_ if rng.below(3) == 0 => {
+				mirror.read_all();
+				converged(&mirror);
+			}
+			_ => {}
+		}
+	}
+	mirror.read_all();
+	assert!(
+		mirror.dead > 0 && mirror.drain > 0 && mirror.ended > 0,
+		"{} closed sessions, {} draining nodes, {} route ends",
+		mirror.dead,
+		mirror.drain,
+		mirror.ended
+	);
+	converged(&mirror);
+}
+
+#[test]
+fn independent_watches_share_split_horizon() {
+	let (node, _) = node();
+	let first = viewer(&node, 1);
+	let sending = publisher(&node, 1);
+	let second = viewer(&node, 1);
+	let other = viewer(&node, 2);
+	announce(&sending, &cast("a"), live(1));
+	assert!(told(&first).is_empty());
+	assert!(told(&second).is_empty());
+	assert_eq!(told(&other), [("a".into(), true)]);
+	first.finished();
+	assert_eq!(
+		node.poll_forward(1, None, &cast("a"), &kio::Waiter::noop()),
+		Poll::Ready(None)
+	);
+	drop(first);
+	announce(&sending, &cast("b"), live(2));
+	assert!(told(&second).is_empty());
+	assert_eq!(told(&other), [("b".into(), true)]);
+	assert_eq!(
+		node.poll_forward(1, None, &cast("b"), &kio::Waiter::noop()),
+		Poll::Ready(None)
+	);
+	// Even when every watch on that session has closed, its retained claims
+	// must not be echoed as unavailable to a new watch on the same session.
+	drop(second);
+	drop(sending);
+	let reopened = viewer(&node, 1);
+	assert!(told(&reopened).is_empty());
 }

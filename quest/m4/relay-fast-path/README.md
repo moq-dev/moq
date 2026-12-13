@@ -10,7 +10,7 @@ Non-goals: wire changes to `moq-lite-07-wip` (frozen for `0.22.0`); rotating tra
 
 Baseline (2026-11-28, from [release-perf.md](/.github/release-perf.md), [relay-cpu-bisect.md](/.github/relay-cpu-bisect.md), and the former `kio-channel-contention` and `relay-allocs` baselines, deleted 2026-12-07 as superseded here):
 
-| Layer | Current (`chat` / `fanout`, 8 tokio workers) | Target after this epic | Target after [AF_XDP QUIC](/quest/m5/quic-af-xdp.md) |
+| Layer | Current (`chat` / `fanout`, 8 tokio workers) | Target after this epic | Target after [AF_XDP QUIC](/quest/parked/quic-af-xdp.md) |
 | --- | ---: | ---: | ---: |
 | Origin (`moq_net::model`, locks, probes, `resume`) | 88.5k to 102.4k (47%) | ~0.5k to 1.5k | ~0.5k to 1.5k |
 | Session (`lite`, `kio`, `boxed.rs`, `GroupServe`, allocs) | 49.5k to 66.1k (26 to 30%) | ~1.5k to 3k | ~1.5k to 3k |
@@ -30,9 +30,9 @@ Execution order:
 2. [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) lands the lock-free fanout ring and live-edge fast path with `kla` verification of deopt/promotion invariants.
 3. [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) lands pre-encoded wire group buffers, concrete `UringQuic`/`TokioQuic`/`qmux` egress, and one-shot complete-group push.
 4. [Slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md) collapses the QUIC, crypto, and `io_uring` driver layer (independent of steps 2 and 3).
-5. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench-relay` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [m4/perf](/quest/m4/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks [AF_XDP QUIC](/quest/m5/quic-af-xdp.md).
+5. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench-relay` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [m4/perf](/quest/m4/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks [AF_XDP QUIC](/quest/parked/quic-af-xdp.md).
 
 ## Related
 
 - [Perf questline](/quest/m4/perf/README.md) - incremental relay perf quests, some of which fold into or retire after this epic's spike
-- [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace drops below ~10k instr/frame
+- [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/parked/quic-af-xdp.md) - kernel-bypass follow-on once userspace drops below ~10k instr/frame

@@ -44,6 +44,15 @@ impl StreamWaits {
 		}
 	}
 
+	fn get(&self, wait: Wait) -> &WaiterList {
+		match wait {
+			Wait::Read => &self.read,
+			Wait::Write => &self.write,
+			Wait::End => &self.end,
+			Wait::Acked => &self.acked,
+		}
+	}
+
 	fn is_empty(&self) -> bool {
 		self.read.is_empty() && self.write.is_empty() && self.end.is_empty() && self.acked.is_empty()
 	}
@@ -98,6 +107,11 @@ impl Waits {
 			return;
 		}
 		waiter.register(self.streams.entry(id).or_default().list(wait));
+	}
+
+	/// Whether a live waiter waits for `wait` on stream `id`
+	pub(crate) fn is_waiting(&self, id: StreamId, wait: Wait) -> bool {
+		self.streams.get(&id).is_some_and(|waits| !waits.get(wait).is_empty())
 	}
 
 	/// Wake the waiters for `wait` on stream `id`
@@ -245,6 +259,12 @@ impl Waits {
 				Poll::Pending
 			}
 		}
+	}
+
+	/// Wake who waits for the connection's loss, as a connection moving routes does for whoever
+	/// waited for a path event there
+	pub(crate) fn wake_closed(&mut self) {
+		self.closed.wake();
 	}
 
 	/// Why the connection was lost, if it was

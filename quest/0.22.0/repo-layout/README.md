@@ -23,4 +23,3 @@ Public API: none. Wire: none.
 
 - [Move root pyproject.toml and uv.lock into sdk/py/](/quest/0.24/py-manifest-into-sdk.md) - follow-up after `ffi-exporter` drops maturin
 - [Move remaining infra/ workers and bucket configs to moq-dev/moq.dev](/quest/0.24/extract-infra-to-moq-dev.md) - moves `infra/` once `retire-infra-nix` lands
-- [Extract OBS plugin into moq-dev/obs](/quest/0.24/extract-obs.md) - moves `obs/` once `cpp-release` publishes `moq-cpp` archives

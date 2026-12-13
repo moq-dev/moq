@@ -13,6 +13,7 @@ infrastructure.
 | `infra/corpus` | `corpus.moq.dev` | `corpus-moq-dev`, `corpus-private-moq-dev` | Video-quality corpus |
 | `infra/go`  | `go.moq.dev`    | `go-moq-dev`    | Go module proxy for `moq.dev/moq-ffi`   |
 | `infra/maven` | `maven.moq.dev` | `maven-moq-dev` (B2) | Maven repository for `dev.moq` Kotlin |
+|             | `git.moq.dev`   | `pages-moq-dev` (B2) | Nightly report history behind the GitHub Pages site |
 
 Each worker is a standalone bun package with a `wrangler.jsonc` and a
 small TypeScript handler. The apt, rpm, and go workers proxy GETs out of the R2
@@ -43,12 +44,11 @@ the DNS record on first deploy.
 
 moq.sh also deploys from CI (`.github/workflows/moq-sh.yml`): on a push to
 `release` that touches `infra/moq-sh/`, and after every `moq-cli` release.
-Its `CLOUDFLARE_API_TOKEN` secret has the account-wide Workers Editor role,
-which can update an existing worker but not create one or change its route.
-So the first deploy, and any change to the custom domain, runs by hand under a
-maintainer's `wrangler login`. Whether Editor alone passes wrangler's
-custom-domain check on every deploy is unproven until the first `release`
-run; [the deploy quest](../quest/m3/release/moq-sh-deploy.md) tracks it.
+Its `CLOUDFLARE_API_TOKEN` secret holds account Workers Scripts Write and
+Account Settings Read, plus Workers Routes Write on the `moq.sh` zone, which
+`wrangler deploy` needs to check the custom domain on every deploy. That can
+update the existing worker but not create one, so a new worker's first deploy
+runs by hand under a maintainer's `wrangler login`.
 
 ## Write credentials
 
@@ -67,7 +67,7 @@ names the Environment, and a branch that is not on the list fails to start it.
 | `npm` | `release` | Nothing; npm's trusted publisher names it |
 | `pypi` | `main`, `release`, `moq-ffi-v*` | Nothing; PyPI's trusted publisher names it |
 | `pub.dev` | `moq-dart-v*`, `moq-ffi-v*` | Nothing; pub.dev's automated publishing names it |
-| `github-pages` | `main` | Nothing |
+| `github-pages` | `main` | The Pages bucket's write key ([below](#the-pages-report-bucket)) |
 
 `workflow_run`, schedule, and default dispatch jobs run as `main`, so no job
 that names `publish` runs that way: a tag's own run calls its publishers as
@@ -191,7 +191,7 @@ and every other run reads, including a dispatch on any branch and every
 store and needs no key.
 
 Nothing here reads the old `mbx-moq-dev` bucket or the `MBX_B2_*` secrets;
-[retire-infra-nix](../quest/m3/ci/retire-infra-nix.md) deletes them.
+[retire-infra-nix](../quest/0.22.0/ci/retire-infra-nix.md) deletes them.
 
 ## Rotating the signing key
 
@@ -267,14 +267,19 @@ refresh, and counts the CI bucket's 14 days from the newest; both buckets
 delete a superseded or expired version a day later.
 
 The Worker logs a read B2 answers with a 5xx or 429, or never answers, and
-treats it as a miss: the other bucket can still serve the path, and otherwise
-the 404 is non-cacheable so Nix builds from source. A 401 or 403, a rejected
-key, fails the request; the account sets no storage or download cap (Caps &
-Alerts), which would otherwise also answer 403. Any other refusal, such as a
-key too long, is a plain miss. A body that fails after it starts streaming
-resumes with a ranged read guarded by the first response's etag (a few times,
-then the stream errors), since a reset connection makes Nix disable the whole
-cache for a minute.
+treats it as inconclusive: the other bucket can still serve the path, and
+otherwise the answer is a non-cacheable 503 with `Retry-After`, since Nix
+caches a 404 narinfo as missing for an hour whatever `Cache-Control` says.
+Nix retries the 503 and, with `fallback = true` (which `flake.nix` sets),
+builds from source. A 401 or 403 fails the request only when its S3 code is
+`SignatureDoesNotMatch` or `InvalidAccessKeyId`, a rejected key; B2 answers a
+reached cap (Caps & Alerts) with `AccessDenied`, so any other refusal is
+inconclusive too. Any other answer, such as a key too long, is a plain 404. A
+body that fails after it starts streaming resumes with a ranged read whose
+answer must carry the first response's ETag and continue at the bytes already
+sent (a few times, then the stream errors), since a reset connection makes Nix
+disable the whole cache for a minute. The check replaces `If-Match`, which
+Cloudflare doesn't forward on a Worker's subrequests, failing its signature.
 
 Nix only trusts paths signed by the key in `flake.nix`, so the signing key is
 the trust boundary, not the bucket keys. It lives in the `cache-write`
@@ -434,6 +439,42 @@ All of this runs once and is done, except where marked.
    Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
    permissions on moq.dev. (Done 2026-11-29.)
 
+## The Pages report bucket
+
+moq's GitHub Pages site (`git.moq.dev`, served by GitHub) is assembled on each
+deploy from the public `pages-moq-dev` bucket in Backblaze B2's `us-east-005`
+region: `bench/history.json` holds the nightly benchmark history, and
+`site/<directory>/` each report writer's latest render
+(`sh/gh/pages-bucket.sh`, `sh/gh/pages-publish.sh`). Anyone can read it at
+`https://f005.backblazeb2.com/file/pages-moq-dev/<path>`. B2 keeps an
+overwritten or deleted file's old version for 30 days, so a bad night's write
+is recoverable.
+
+All of this ran once (2026-12-12) and is done:
+
+1. **Create the bucket**, Public, with one lifecycle rule deleting a hidden
+   version 30 days after it is superseded:
+
+   ```bash
+   nix run nixpkgs#backblaze-b2 -- bucket create \
+     --lifecycle-rule '{"fileNamePrefix":"","daysFromHidingToDeleting":30,"daysFromUploadingToHiding":null}' \
+     pages-moq-dev allPublic
+   ```
+
+2. **Create its write key** `pages-write` with `listBuckets`, `listFiles`,
+   `readFiles`, `writeFiles`, and `deleteFiles` on `pages-moq-dev` alone (a
+   writer's sync removes files its report no longer writes), from a key holding
+   `writeKeys`, and put it straight into the `github-pages` Environment, which
+   only `main` deploys from, with no other copy:
+
+   ```bash
+   gh secret set PAGES_B2_ACCESS_KEY_ID --env github-pages --repo moq-dev/moq
+   gh secret set PAGES_B2_SECRET_ACCESS_KEY --env github-pages --repo moq-dev/moq
+   ```
+
+   To rotate it, create a new key, replace both secrets, rerun a Pages writer,
+   then delete the old key.
+
 ## Bootstrapping the Go module proxy
 
 `go.moq.dev` serves `moq.dev/moq-ffi` in the GOPROXY protocol out of the
@@ -444,10 +485,7 @@ A 404 is final: nothing falls back past this proxy.
 
 `release-go-ffi.yml` publishes each `moq-ffi-v*` tag with `just go publish-ffi`
 from the `publish` Environment, reusing its `R2_ACCESS_KEY_ID` and
-`R2_SECRET_ACCESS_KEY`. Until the cutover below, it reads moq.dev's go-import
-tag (`just go ffi-origin`) and keeps publishing to the moq-dev/moq-go-ffi git
-mirror. Tags are cut from `release`, so the cutover waits until `release`
-carries the go.moq.dev publisher (`just go ffi-origin`). sum.golang.org pins
+`R2_SECRET_ACCESS_KEY`. The current `mod` tag selects the proxy. sum.golang.org pins
 the first hash it sees for each version, so the upload never replaces an
 object: a rerun skips identical files and fails on different ones.
 
@@ -507,14 +545,9 @@ release in flight between steps 3 and 5.
    answer a cached 404 for such a tag for a while after an earlier lookup;
    rerun `verify` later if it does.
 
-6. **Archive the mirror** once a `moq-ffi` release has published through
-   go.moq.dev (its `Publish to Go module mirror` job runs `Publish to
-   go.moq.dev`). Archiving keeps every tag readable for anyone who imported
-   the old `github.com/moq-dev/moq-go-ffi` path:
-
-   ```bash
-   gh repo archive moq-dev/moq-go-ffi --yes
-   ```
+6. **Mirror archived.** After [v0.22.3 published through go.moq.dev](https://github.com/moq-dev/moq/actions/runs/48706713441/job/149760862970),
+   the maintainer approved archiving [the mirror](https://github.com/moq-dev/moq-go-ffi).
+   Existing tags remain readable for users of `github.com/moq-dev/moq-go-ffi`.
 
 ## Bootstrapping the video corpus
 

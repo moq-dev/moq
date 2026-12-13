@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies for the wire codecs and
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the wire codecs and
 //! sessions and their seeds, plus the hooks the benches and `moq-net-tests` reach private
 //! state through.
 //!
@@ -19,11 +19,14 @@ mod session;
 pub use ingest::ingest;
 pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
-pub use session::{session_ietf, session_lite};
+pub use session::{session_ietf, session_lite, session_lite_advancing, session_then_idle};
 
-/// Lite-07 claims and request edits for the claims bench.
-#[cfg(feature = "fuzz")]
-pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
+/// A session combining many tokens' grants, for the claims bench.
+#[cfg(feature = "_fuzz")]
+pub use crate::auth::TokenBench;
+/// Lite-07 claims, request edits, and grant changes for the claims bench.
+#[cfg(feature = "_fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, GrantBench, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 
@@ -585,11 +588,6 @@ impl AnnounceWriter {
 	}
 }
 
-/// Free a finished group's cached frames, as the pool's eviction does.
-pub fn evict(group: group::Finished) {
-	let _ = group.handle().abort(crate::Error::Stream(crate::StreamError::Evicted));
-}
-
 /// Mark `track` as a copy received from a remote publisher, as a subscriber session does, for
 /// the tail bench.
 pub fn received(track: &track::Producer) {
@@ -1145,6 +1143,21 @@ pub fn session_meter(registry: &crate::stats::Registry, tier: crate::stats::Tier
 		.tier(tier)
 		.session(crate::stats::SessionInfo::new(Path::new(label).expect("label fits")));
 	Meter(session.egress(Path::new(path).expect("path fits")).meter())
+}
+
+/// Build a session-local payload meter narrowed to the track `name`, as a session's egress
+/// lookup of a track hands out.
+pub fn track_meter(
+	registry: &crate::stats::Registry,
+	tier: crate::stats::Tier,
+	label: &str,
+	path: &str,
+	name: &str,
+) -> Meter {
+	let session = registry
+		.tier(tier)
+		.session(crate::stats::SessionInfo::new(Path::new(label).expect("label fits")));
+	Meter(session.egress(Path::new(path).expect("path fits")).track(name).meter())
 }
 
 /// Build the original per-path-only payload meter as the benchmark baseline.

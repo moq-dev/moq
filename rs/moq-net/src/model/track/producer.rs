@@ -19,7 +19,7 @@ impl Writer<'_> {
 	/// Whether a renewal retired the handler this writes for.
 	pub(super) fn retired(&self, state: &TrackState) -> bool {
 		self.1
-			.is_some_and(|generation| state.fills.read().generation() != generation)
+			.is_some_and(|generation| state.cache_state().fills.read().generation() != generation)
 	}
 
 	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes:
@@ -163,7 +163,13 @@ impl Writer<'_> {
 						return Err(Error::Duplicate);
 					}
 					let arriving = holding.clone();
-					state.copies.holds.entry(info.start).or_default().push(arriving.clone());
+					state
+						.cache_state_mut()
+						.copies
+						.holds
+						.entry(info.start)
+						.or_default()
+						.push(arriving.clone());
 					let hold = Hold {
 						arriving,
 						track: self.0.downgrade(),
@@ -201,7 +207,7 @@ impl Writer<'_> {
 		};
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle(), state::Placement::Publish);
-		Ok(Some((Received::Group(group), adopted)))
+		Ok(Some((Received::Group(group.publish()), adopted)))
 	}
 
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
@@ -228,7 +234,13 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return;
 		};
-		writers.retain(|group| !state.lookup.get(&group.start).is_some_and(Slot::finished_whole));
+		writers.retain(|group| {
+			!state
+				.cache_state()
+				.lookup
+				.get(&group.start)
+				.is_some_and(Slot::finished_whole)
+		});
 		state.account_dropped(groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
@@ -236,7 +248,7 @@ impl Writer<'_> {
 		deferred.wake();
 		// Ended with the track guard released.
 		for group in writers {
-			group.abort_dropped(Error::Stream(StreamError::Cancel));
+			group.abort_unfinished(group::Abort::Received(Error::Stream(StreamError::Cancel)));
 		}
 	}
 
@@ -308,7 +320,7 @@ impl Writer<'_> {
 		let mut left = RangeSet::new();
 		left.insert(groups.clone());
 		let mut open = Vec::new();
-		for (&key, slot) in state.lookup.range(groups) {
+		for (&key, slot) in state.cache_state().lookup.range(groups) {
 			if !slot.visible {
 				continue;
 			}
@@ -341,9 +353,13 @@ impl Writer<'_> {
 	/// Settle the readers of each group still arriving that `hole` ended, with the track guard
 	/// released.
 	pub(super) fn abort_open(open: Vec<group::Handle>, hole: &Hole) {
-		let error = Error::Stream(hole.error());
+		let abort = if *hole == Hole::superseded() {
+			group::Abort::LegacyDrop
+		} else {
+			group::Abort::Received(Error::Stream(hole.error()))
+		};
 		for group in open {
-			group.abort_dropped(error.clone());
+			group.abort_unfinished(abort.clone());
 		}
 	}
 }
@@ -375,6 +391,7 @@ pub struct Producer {
 	pub(super) broadcast: Arc<broadcast::Info>,
 	pub(super) state: kio::Producer<TrackState>,
 	pub(super) prev_subscription: Option<Subscription>,
+	pub(super) seen_demand: Option<(u64, Option<Duration>)>,
 	// Shared with every clone and every `Requests`: its `Drop` is the teardown.
 	pub(super) alive: Arc<Alive>,
 }
@@ -419,6 +436,7 @@ impl Producer {
 			state,
 			broadcast,
 			prev_subscription: None,
+			seen_demand: None,
 			alive,
 		}
 	}
@@ -476,7 +494,7 @@ impl Producer {
 
 	/// Create group `group` with no frame yet, as a received GROUP header opens it: for tests
 	/// that write its frames themselves.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn create_empty(&self, group: group::Info) -> Result<group::Producer> {
 		self.writer().create_unopened(group)
 	}
@@ -561,7 +579,7 @@ impl Producer {
 		if start == u64::MAX {
 			return Err(coding::BoundsExceeded.into());
 		}
-		if state.max_key.is_some_and(|max| start <= max) {
+		if state.cache_state().max_key.is_some_and(|max| start <= max) {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		if let Some(fin) = state.final_key()
@@ -573,7 +591,7 @@ impl Producer {
 			return Err(Error::Skipped);
 		}
 		// Below the head an append settled: the producer said it will not go back.
-		if state.production.appended.is_some_and(|head| start < head) {
+		if state.cache_state().production.appended.is_some_and(|head| start < head) {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 
@@ -585,7 +603,7 @@ impl Producer {
 		drop(state);
 		deferred.wake();
 
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	#[cfg(all(test, feature = "async"))]
@@ -595,7 +613,7 @@ impl Producer {
 
 	/// [`Self::append_empty`] one past every group this track holds, or at 0 on an empty
 	/// track: for tests that count groups rather than time them.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn append_next(&self) -> Result<group::Producer> {
 		let state = self.modify()?;
 		let start = state.next_key();
@@ -668,7 +686,8 @@ impl Producer {
 	/// already exists, or a group [`Requests::drop_groups`] gave up, is
 	/// [`Error::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
 	/// is forgotten instead. Consumers only see end-of-stream
-	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish at the live
+	/// once the live edge reaches the end's group, where a [`Requests::drop_groups`] above the
+	/// newest group moves the edge as a produced group would. Use [`Self::finish`] to finish at the live
 	/// edge, or past it when [`Requests::drop_groups`] gave up a higher group.
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
@@ -681,7 +700,7 @@ impl Producer {
 	pub fn finish_at(&mut self, end: Position) -> Result<()> {
 		let mut state = self.modify()?;
 		// A received copy's readers wait out a grace for groups still in flight below its end.
-		let tail = match state.upstream.anchors.received() {
+		let tail = match state.cache_ref().is_some_and(|c| c.upstream.anchors.received()) {
 			true => TailState::Pending(state.cache.pool().now_wall()),
 			false => TailState::Local,
 		};
@@ -760,10 +779,10 @@ impl Producer {
 
 	pub(super) fn received_from(&self, moq_transport: bool) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.moq_transport = moq_transport;
-			if state.upstream.anchors == Anchors::Local {
-				state.upstream.anchors = Anchors::Refused;
-				state.upstream.placing += 1;
+			state.cache_state_mut().upstream.moq_transport = moq_transport;
+			if state.cache_state().upstream.anchors == Anchors::Local {
+				state.cache_state_mut().upstream.anchors = Anchors::Refused;
+				state.cache_state_mut().upstream.placing += 1;
 			}
 		}
 	}
@@ -774,8 +793,8 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn anchored(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.anchors = Anchors::Wire;
-			state.upstream.placing += 1;
+			state.cache_state_mut().upstream.anchors = Anchors::Wire;
+			state.cache_state_mut().upstream.placing += 1;
 		}
 	}
 
@@ -784,8 +803,8 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn answers_joins(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.answers_joins = true;
-			state.upstream.placing += 1;
+			state.cache_state_mut().upstream.answers_joins = true;
+			state.cache_state_mut().upstream.placing += 1;
 		}
 	}
 
@@ -795,8 +814,8 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn proven(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.proven = true;
-			state.production.arrivals.prove();
+			state.cache_state_mut().upstream.proven = true;
+			state.cache_state_mut().production.arrivals.prove();
 		}
 	}
 
@@ -806,7 +825,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn await_edge(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.edge = EdgeSource::Answer { answered: false };
+			state.cache_state_mut().upstream.edge = EdgeSource::Answer { answered: false };
 		}
 	}
 
@@ -815,7 +834,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn edge_from_groups(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.edge = EdgeSource::FirstGroup { shown: false };
+			state.cache_state_mut().upstream.edge = EdgeSource::FirstGroup { shown: false };
 		}
 	}
 
@@ -824,9 +843,9 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn answer_edge(&self) {
 		if let Ok(mut state) = self.modify()
-			&& state.upstream.edge == (EdgeSource::Answer { answered: false })
+			&& state.cache_state().upstream.edge == (EdgeSource::Answer { answered: false })
 		{
-			state.upstream.edge = EdgeSource::Answer { answered: true };
+			state.cache_state_mut().upstream.edge = EdgeSource::Answer { answered: true };
 		}
 	}
 
@@ -835,7 +854,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn fills_from_start(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.fills_from_start = true;
+			state.cache_state_mut().upstream.fills_from_start = true;
 		}
 	}
 
@@ -856,10 +875,10 @@ impl Producer {
 			held.past |= start.is_none_or(|start| start > time);
 		}
 		if let Ok(mut state) = self.modify()
-			&& state.upstream.time_starts != merged
+			&& state.cache_state().upstream.time_starts != merged
 		{
-			state.upstream.time_starts = merged;
-			state.upstream.placing += 1;
+			state.cache_state_mut().upstream.time_starts = merged;
+			state.cache_state_mut().upstream.placing += 1;
 		}
 	}
 
@@ -874,7 +893,7 @@ impl Producer {
 		wakes.wake();
 		// Recorded first, so a reader woken here finds it.
 		if let Ok(mut state) = self.modify() {
-			state.upstream.placing += 1;
+			state.cache_state_mut().upstream.placing += 1;
 		}
 	}
 
@@ -898,11 +917,12 @@ impl Producer {
 			return tick;
 		};
 		state
+			.cache_state_mut()
 			.upstream
 			.join_answers
 			.insert((min, end), JoinAnswer { start, budget, tick });
 		// A reader's join waiting on the upstream's answer places now.
-		state.upstream.placing += 1;
+		state.cache_state_mut().upstream.placing += 1;
 		tick
 	}
 
@@ -910,12 +930,23 @@ impl Producer {
 	/// reader waits on them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn retain_joins(&self, keep: impl Fn(Option<Duration>, Option<u64>) -> bool) {
-		let stale = |state: &TrackState| state.upstream.join_answers.keys().any(|&(min, end)| !keep(min, end));
+		let stale = |state: &TrackState| {
+			state
+				.cache_state()
+				.upstream
+				.join_answers
+				.keys()
+				.any(|&(min, end)| !keep(min, end))
+		};
 		if !stale(&self.state.read()) {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.upstream.join_answers.retain(|&(min, end), _| keep(min, end));
+			state
+				.cache_state_mut()
+				.upstream
+				.join_answers
+				.retain(|&(min, end), _| keep(min, end));
 		}
 	}
 
@@ -924,14 +955,14 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn starts_at_keys(&self) {
 		if let Ok(mut state) = self.modify() {
-			state.upstream.starts_at_keys = true;
-			state.upstream.placing += 1;
+			state.cache_state_mut().upstream.starts_at_keys = true;
+			state.cache_state_mut().upstream.placing += 1;
 		}
 	}
 
 	/// Record that the publisher has no copy of `groups`, at any start; the public form is
 	/// [`Requests::drop_groups`].
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn drop_groups(&self, groups: ops::Range<u64>) {
 		self.give_up(groups, Hole::Drop);
 	}
@@ -993,7 +1024,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn fills_owe(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		// Unlocked from the track before the fills, as their other readers do.
-		let fills = self.state.read().fills.clone();
+		let fills = self.state.read().cache_state().fills.clone();
 		fills.read().owing(groups)
 	}
 
@@ -1069,12 +1100,12 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn set_fed(&self, fed: Fed) {
 		// Unchanged wakes nobody: every write wakes the readers.
-		if self.state.read().upstream.fed == fed {
+		if self.state.read().cache_state().upstream.fed == fed {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.upstream.fed = fed;
-			state.upstream.fed_revision += 1;
+			state.cache_state_mut().upstream.fed = fed;
+			state.cache_state_mut().upstream.fed_revision += 1;
 		}
 	}
 
@@ -1098,7 +1129,7 @@ impl Producer {
 	pub(crate) fn owed_groups(&self, span: ops::Range<u64>) -> Vec<group::Handle> {
 		let groups: Vec<_> = {
 			let state = self.state.read();
-			(state.lookup.range(span))
+			(state.cache_state().lookup.range(span))
 				.filter(|(_, slot)| slot.serves_end())
 				.map(|(_, slot)| slot.serving().clone())
 				.collect()
@@ -1115,7 +1146,12 @@ impl Producer {
 	/// kept however far the cache has moved past it: every group below it is history there.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reported_group(&self) -> Option<u64> {
-		self.state.read().upstream.object_edge.map(|((group, _), _)| group)
+		self.state
+			.read()
+			.cache_state()
+			.upstream
+			.object_edge
+			.map(|((group, _), _)| group)
 	}
 
 	/// The live feed's route answered that it reaches `group`: a live join measures from it,
@@ -1126,13 +1162,13 @@ impl Producer {
 		if let Feed::Live {
 			first: Some(_),
 			edge: Some(edge),
-		} = self.state.read().upstream.feed
+		} = self.state.read().cache_state().upstream.feed
 			&& edge >= group
 		{
 			return;
 		}
 		if let Ok(mut state) = self.modify()
-			&& let Feed::Live { first, edge } = &mut state.upstream.feed
+			&& let Feed::Live { first, edge } = &mut state.cache_state_mut().upstream.feed
 		{
 			*edge = (*edge).max(Some(group));
 			first.get_or_insert(group);
@@ -1146,6 +1182,7 @@ impl Producer {
 		if self
 			.state
 			.read()
+			.cache_state()
 			.upstream
 			.judging
 			.is_some_and(|judging| judging <= budget)
@@ -1153,7 +1190,13 @@ impl Producer {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.upstream.judging = Some(state.upstream.judging.map_or(budget, |judging| judging.min(budget)));
+			state.cache_state_mut().upstream.judging = Some(
+				state
+					.cache_state()
+					.upstream
+					.judging
+					.map_or(budget, |judging| judging.min(budget)),
+			);
 		}
 	}
 
@@ -1173,7 +1216,7 @@ impl Producer {
 			let edge = state.object_edge().max(Some((group, object)));
 			state.cache.advance_largest(Position::group(group));
 			let mark = state.cache.largest().unwrap_or(Position::group(group));
-			state.upstream.object_edge = edge.map(|edge| (edge, mark));
+			state.cache_state_mut().upstream.object_edge = edge.map(|edge| (edge, mark));
 		}
 	}
 
@@ -1188,7 +1231,7 @@ impl Producer {
 	/// Whether readers may take from the cache; see [`Self::set_idle`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn is_live(&self) -> bool {
-		self.state.read().upstream.feed.is_live()
+		self.state.read().cache_state().upstream.feed.is_live()
 	}
 
 	/// While idle, the newest group cached when the track went idle: a route asked from
@@ -1196,7 +1239,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn idle_newest(&self) -> Option<u64> {
 		let state = self.state.read();
-		match state.upstream.feed {
+		match state.cache_state().upstream.feed {
 			Feed::Idle { newest, .. } => newest,
 			_ => None,
 		}
@@ -1236,7 +1279,7 @@ impl Producer {
 	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn forget_lost(&self) {
 		let mut state = self.modify().unwrap();
-		while state.eviction.lost.forget_oldest() {}
+		while state.cache_state_mut().eviction.lost.forget_oldest() {}
 		state.bill_lost();
 	}
 
@@ -1339,7 +1382,7 @@ impl Producer {
 
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn latest_key(&self) -> Option<u64> {
-		self.state.read().max_key
+		self.state.read().cache_state().max_key
 	}
 
 	/// The track's largest location: its newest group at the newest frame (0 while empty), `None` before any.
@@ -1362,6 +1405,7 @@ impl Producer {
 			// A group starting wakes no reader parked on the track, so wait on each one past
 			// it that has yet to start.
 			let started = state
+				.cache_state()
 				.lookup
 				.range(next..)
 				.filter(|(_, slot)| slot.is_live())
@@ -1455,6 +1499,13 @@ impl Producer {
 		snapshot_subscription(&subs, bound)
 	}
 
+	/// The aggregate delivery policy across live subscribers without materializing their ranges.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn policy(&self) -> Option<crate::model::subscription::Policy> {
+		let subs = self.state.read().subscriptions.clone();
+		subs.lock().policy()
+	}
+
 	/// Arm `waiter` for the next change to the subscribers' demand, without reading it: a
 	/// caller that follows each subscriber's own edits needs the wake, not the aggregate,
 	/// whose ranges cost every subscriber's to build.
@@ -1481,7 +1532,7 @@ impl Producer {
 		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
 		drop(state);
 
-		poll_combined_changed(&subs, bound, &mut self.prev_subscription, waiter).map(Ok)
+		poll_combined_changed(&subs, bound, &mut self.prev_subscription, &mut self.seen_demand, waiter).map(Ok)
 	}
 
 	/// Count `seen` as the aggregate already acted on, so
@@ -1491,6 +1542,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn seen_subscription(&mut self, seen: Option<Subscription>) {
 		self.prev_subscription = seen;
+		self.seen_demand = None;
 	}
 
 	/// How long a subscriber session's tail waits for a late group: `budget`, bounded by how
@@ -1617,9 +1669,28 @@ pub struct Requests {
 	pub(super) fills: kio::Shared<FillState>,
 	// The handler generation it serves, which a renewal retires (see `FillState::retire`).
 	pub(super) generation: u64,
+	// Whether it serves fills from a frame past a group's first; see [`Self::partial_groups`].
+	pub(super) partial: bool,
 }
 
 impl Requests {
+	/// Declare that this handle serves a fill from any frame: a [`FillGroups`] whose
+	/// [`frame_start`](FillGroups::frame_start) is past a group's first frame is answered with
+	/// that group's frames from there, as a store or a relay asking for part of a group does.
+	///
+	/// While such a handle lives, the track's cache treats the frames every reader of a live
+	/// group took as a flight away rather than gone: under pool pressure it sheds them before
+	/// colder groups, keeping a warm head from frame 0 for joiners. Without one, as for a writer
+	/// that only creates groups from their first frame, the cache keeps live groups whole while
+	/// they fit, so a late reader never waits on a flight nobody serves.
+	pub fn partial_groups(mut self) -> Self {
+		if !self.partial {
+			self.partial = true;
+			self.fills.lock().partial_handler(self.generation);
+		}
+		self
+	}
+
 	/// The writer for an accepted request: before [`Request::accept`] mints its producer, a
 	/// fill may have installed provisional info, which is no publisher's to write under.
 	pub(super) fn writer(&self) -> Result<Writer<'_>> {
@@ -1631,7 +1702,7 @@ impl Requests {
 	}
 
 	pub(super) fn new(name: Arc<str>, state: kio::Producer<TrackState>) -> Self {
-		let fills = state.read().fills.clone();
+		let fills = state.read().cache_state().fills.clone();
 		let (first, generation) = {
 			let mut fills = fills.lock();
 			let first = !fills.has_handlers();
@@ -1645,6 +1716,7 @@ impl Requests {
 			state,
 			fills,
 			generation,
+			partial: false,
 		}
 	}
 
@@ -1738,6 +1810,10 @@ impl Requests {
 	/// re-creates a group it dropped breaks that for its own broadcast alone. Unlike a group, a
 	/// drop needs no track info, so it lands before the request is accepted too.
 	///
+	/// On the publisher's own track, a drop above its newest group moves the live edge as a
+	/// produced group would: an end declared just past it settles, and readers ask fills for the
+	/// keys below, as history rather than as owed to the live feed.
+	///
 	/// Once the track declared its end, naming any group at or past it is [`Error::Closed`], and
 	/// nothing is recorded: no group exists there to give up. A handle a renewal retired records
 	/// nothing either, with [`Error::Dropped`].
@@ -1758,12 +1834,13 @@ impl Requests {
 impl Clone for Requests {
 	fn clone(&self) -> Self {
 		// Count each live handle (mirrors `broadcast::Requests`).
-		self.fills.lock().join_handler(self.generation);
+		self.fills.lock().join_handler(self.generation, self.partial);
 		Self {
 			name: self.name.clone(),
 			state: self.state.clone(),
 			fills: self.fills.clone(),
 			generation: self.generation,
+			partial: self.partial,
 		}
 	}
 }
@@ -1784,7 +1861,7 @@ impl Drop for Requests {
 		// both locks to drop.
 		let _hold = kio::hold();
 		let Ok(mut state) = TrackState::modify(&self.state) else {
-			self.fills.lock().remove_handler(self.generation);
+			self.fills.lock().remove_handler(self.generation, self.partial);
 			return;
 		};
 		let mut fills = self.fills.lock();
@@ -1793,7 +1870,7 @@ impl Drop for Requests {
 		if fills.generation() != self.generation {
 			return;
 		}
-		fills.remove_handler(self.generation);
+		fills.remove_handler(self.generation, self.partial);
 		let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
 		drop(fills);
 		if !skipped {
@@ -1980,7 +2057,7 @@ impl Drop for Alive {
 		state.handoff = resume;
 		// The outgoing producer's handlers go with it: one still waiting would otherwise take a
 		// fill meant for the next producer, from a source that already stopped.
-		let generation = state.fills.lock().retire();
+		let generation = state.cache_mut().map_or(0, |c| c.fills.lock().retire());
 		let cache = state.cache.clone();
 		drop(state);
 		// As a first handler appearing does (`Requests::new`): reads parked on their drift budget
@@ -2067,9 +2144,10 @@ pub(super) fn poll_combined_changed(
 	subs: &SubscriptionsLock,
 	bound: Option<Duration>,
 	prev: &mut Option<Subscription>,
+	seen: &mut Option<(u64, Option<Duration>)>,
 	waiter: &kio::Waiter,
 ) -> Poll<Option<Subscription>> {
-	subs.lock().poll_changed(bound, prev, waiter)
+	subs.lock().poll_changed(bound, prev, seen, waiter)
 }
 
 /// Arm `waiter` for the next change to the counted aggregate, reading none of it.
@@ -2125,7 +2203,7 @@ pub(super) fn clamp_combined(combined: Option<Subscription>, bound: Option<Durat
 }
 
 /// A front's logical track served from one route's copy, for benches.
-#[cfg(any(feature = "fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) struct Routed {
 	/// The logical track readers subscribe to.
 	pub logical: Producer,
@@ -2139,7 +2217,7 @@ pub(crate) struct Routed {
 	pub(super) routes: super::super::resume::Producer,
 }
 
-#[cfg(any(feature = "fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 impl Routed {
 	/// A logical track named `name`, and a copy of it serving it, both with `info`.
 	pub(crate) fn new(name: &str, info: Info) -> Self {
@@ -2163,7 +2241,7 @@ impl Routed {
 /// A session at its live-edge budget, for benches: `quiet` edges that moved first, each
 /// holding one frame nobody read, and one edge written a frame at a time, which a reader
 /// takes as it lands. Each write past the budget reclaims.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct EdgesBench {
 	pub(super) _quiet: Vec<(Producer, group::Producer)>,
 	pub(super) written: Producer,
@@ -2173,7 +2251,7 @@ pub(crate) struct EdgesBench {
 	pub(super) frames: usize,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl EdgesBench {
 	/// Frames the written edge takes before it moves to a new group.
 	pub(super) const GROUP: usize = 1024;
@@ -2716,7 +2794,7 @@ impl ArrivalRead<'_> {
 	/// Gaps that can expire held fetches, including the gap before the first arrival.
 	// Only the session's held-fetch deadline index needs all live gaps.
 	pub(crate) fn folds(&self) -> impl Iterator<Item = (ops::Range<u64>, crate::clock::Instant)> + '_ {
-		self.state.production.arrivals.folds(self.grace)
+		self.state.cache_state().production.arrivals.folds(self.grace)
 	}
 
 	/// Judge one live group and register only for its own arrival or terminal bound: the
@@ -2746,7 +2824,7 @@ impl ArrivalRead<'_> {
 			}
 		};
 		let closed = self.state.is_closed();
-		let start = state.upstream.start.key().unwrap_or(0);
+		let start = state.cache_state().upstream.start.key().unwrap_or(0);
 		let fin = state.final_key().unwrap_or(u64::MAX);
 		for hole in miss::holes(state, groups) {
 			if closed {
@@ -2755,19 +2833,20 @@ impl ArrivalRead<'_> {
 			}
 			give_up(hole.start..hole.end.min(start));
 			give_up(hole.start.max(fin)..hole.end);
-			for (dropped, _) in state.drops.map.overlapping(&hole) {
+			for (dropped, _) in state.cache_state().drops.map.overlapping(&hole) {
 				give_up(dropped.start.max(hole.start)..dropped.end.min(hole.end));
 			}
 			// Every group of a gap folds at once: its grace runs from the run above it.
 			let folded = |gap: u64| {
 				state
+					.cache_state()
 					.production
 					.arrivals
 					.folds_at(gap, self.grace)
 					.is_some_and(|at| at <= now)
 			};
 			let mut from = hole.start;
-			for arrived in state.production.arrivals.accounted(hole.clone()) {
+			for arrived in state.cache_state().production.arrivals.accounted(hole.clone()) {
 				if from < arrived.start && folded(from) {
 					give_up(from..arrived.start);
 				}

@@ -256,7 +256,7 @@ impl Search<'_> {
 		out.extend(sim.timers().into_iter().map(Step::Fire));
 		if world.changes < self.bounds.changes {
 			for &claim in self.bounds.claims {
-				match sim.claims(self.publisher).iter().any(|(path, _)| *path == p(claim)) {
+				match sim.claims(self.publisher).keys().any(|(path, _)| *path == p(claim)) {
 					true => out.push(Step::Withdraw(claim)),
 					false => out.push(Step::Announce(claim, world.next)),
 				}
@@ -415,7 +415,7 @@ impl Search<'_> {
 		let claims = sim.claims(self.publisher);
 		for node in 0..self.relays {
 			let router = sim.router(node).expect("a relay");
-			for (claim, id) in claims {
+			for (claim, id) in claims.keys() {
 				let shown = router.shown().get(&(*id, claim.clone()));
 				match carried.contains(&node) {
 					true if shown.is_none_or(|shown| !shown.available) => {
@@ -428,7 +428,7 @@ impl Search<'_> {
 				}
 			}
 			for (id, claim) in router.shown().keys() {
-				if !carried.contains(&node) || !claims.contains(&(claim.clone(), *id)) {
+				if !carried.contains(&node) || !claims.contains_key(&(claim.clone(), *id)) {
 					return Err(format!("node {node} still shows {claim} of {id}"));
 				}
 			}

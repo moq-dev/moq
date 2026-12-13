@@ -188,11 +188,13 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
+tracks = 1000                        # Simultaneous tracks its listings hold.
 announce_bytes = "256KiB"            # Bytes of path its moq-lite-07 announcements name.
 live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
+tracks = 100000
 announce_bytes = "16MiB"
 live_edges = "none"                  # No bound (the default).
 
@@ -233,6 +235,11 @@ removed `requests` limit is refused at startup. Size peer limits
 for the combined traffic they carry, and use session peak counters to check
 announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
+`tracks` bounds the tracks a session's track listings hold across every broadcast
+listed, apart from `announces`; a listing past it fails alone and the session
+stays. Listed tracks once counted against `announces`, so a relay that raised
+`announces` for a client listing many tracks should raise `tracks` with it.
+`tracks` has no session peak counter yet.
 Zero admits no entries of that kind, not unlimited entries.
 
 `announce_bytes` bounds the paths a session's moq-lite-07 announcements name in all.
@@ -384,12 +391,13 @@ replacement is up and it carries no subscription or fetch.
 [cache]
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
-duration = "30s"                     # Set the cache idle window and cap every track's max age.
+duration = "30s"                     # Set the cache idle window.
 pins = "1%"                          # Let in-process consumers pin this much past pressure (the default).
 ```
 
-With no settings, the relay targets 10% of system memory free (the cgroup limit
-when set). It checks again each time the cache grows by a quarter of the headroom
+With no settings, the relay targets 10% of system memory free (the tightest cgroup
+`memory.max` or `memory.high`, such as systemd's `MemoryMax=` or `MemoryHigh=`, when
+set on its cgroup or an ancestor). It checks again each time the cache grows by a quarter of the headroom
 (between 1 MiB and 64 MiB) and, on Linux with memory pressure stall information
 (PSI, unprivileged since kernel 6.5), whenever memory pressure stalls the relay's
 cgroup or the host. Where it can't watch its own cgroup's pressure (another OS, or a
@@ -416,21 +424,36 @@ stay cached for up to twice that window after its last read or write (60s by
 default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
 A track's retention is that window, or its max age when shorter.
 Idle expiry spares the latest group of a live track and groups reserved for
-waiting readers within the byte budget. Setting `duration` also caps how long
-a superseded group stays fresh. When it is unset, each track keeps its own max
-age. The latest group of every track is kept past `capacity`: whole once it finished, so a new
+waiting readers within the byte budget. Tracks keep their advertised max age.
+If eviction interrupts a reader mid-group, the relay can fetch the remaining
+frames from upstream. The latest group of every track is kept past `capacity`:
+whole once it finished, so a new
 viewer always gets it, a catalog included. While it is still arriving, it and any
-group still being read shed their oldest frames instead. When the latest groups
+group still being read shed their oldest frames instead. A group the relay can replay
+mid-group (an uncompressed one arriving over moq-lite-07 or later, or published here by a
+handler that serves a group from any frame, as moq-archive does) sheds what every reader
+took first, even before older groups, then what only its fastest reader took. It keeps
+about its first megabyte of frames longest, so a new viewer starts from frame 0 at once
+while a flight fetches the rest, unless its first frame alone passes 2 MB, which leaves
+that viewer waiting on a flight from frame 0. That head goes first on tracks where a new
+viewer would ask for a fresh group anyway. Frames a reader
+has yet to take within its pacing window always stay. A group arriving over
+moq-transport, moq-lite-05, or moq-lite-06, or published by any other writer, cannot be
+replayed mid-group, so it stays whole while older groups are evicted first. When the latest groups
 alone exceed the target, every older group goes but no viewer is ended for them,
 and a viewer that falls behind skips what it missed, since nothing else fits. A
 group refetched for a viewer that missed it is kept until that viewer reads it,
 one per viewer, while those fit the capacity. Whatever the capacity, a group holds at most its
-newest 32 MB. A reader that reaches a shed frame, such as a late joiner of a long
+newest 32 MB. A group it can replay that grew past that, once every reader has left,
+keeps only its head and its newest megabyte, as it does under memory pressure at any
+size. A reader that reaches a shed frame, such as a late joiner of a long
 group, replays it through a flight: a separate copy fetched from the upstream hop
 from that frame, paced by its fastest reader and held to its own 32 MB. Readers
-within 16 MB of a flight's fastest reader share it, and a reader leaves its
-flight for the live copy once that copy holds its frame within 16 MB of the live
-reader, which stops the flight. Each hop serves a flight from its own flights in
+asking a few frames apart before the flight starts share it, as do readers within
+16 MB of a flight's fastest reader, and a reader leaves its flight for the live copy
+once that copy holds its frame within 16 MB of the live reader, which stops the
+flight. A group published on this relay leaves riders more room, since its writer runs
+only 2 MB ahead. Each hop serves a flight from its own flights in
 turn, up to the publisher, which replays only if it serves past groups. A
 moq-transport hop replays finished groups and waits for older groups still
 arriving to finish. Every supported draft refuses an explicit whole-group FETCH

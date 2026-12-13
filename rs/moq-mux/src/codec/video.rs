@@ -452,6 +452,7 @@ mod tests {
 
 	#[test]
 	fn decoder_changes_mint_fresh_names_but_size_and_estimates_stay_in_place() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
 		let raw = broadcast

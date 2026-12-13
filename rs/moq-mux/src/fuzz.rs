@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies for the media parsers an
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the media parsers an
 //! untrusted publisher reaches (LOC frames included) and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
@@ -90,6 +90,7 @@ fn chunked(data: &[u8], selector: u8) -> std::slice::Chunks<'_, u8> {
 }
 
 fn broadcast() -> (moq_net::broadcast::Producer, crate::catalog::Producer) {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default())
 		.expect("a fresh broadcast takes a catalog");

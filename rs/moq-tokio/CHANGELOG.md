@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Connecting::drain` and `Connecting::hold`, so a connection still on its first dial drains as `Connection::drain` does: a session published before the drain gets a GOAWAY, and a dial still running stops.
 - `server::Request::link`, the session's `server::Link`.
 - `server::Request::without_publisher` and `without_subscriber` clear an origin the server config set, as `moq_net::server::Handshake` does.
 
@@ -16,8 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
 
+- `Connection::peer_identity`, the server certificate chain the live session's TLS dial (QUIC, WebTransport, `tls://`, or `wss://`) verified against `tls::Connect`'s trust, tracing `lineage()` to the custom root it verified against. `None` off TLS, with `insecure`, and for an `http://` dial that pinned a fingerprint fetched over plaintext. `tls::Connect::peer` builds the same identity for a dialer outside MoQ.
+
 ### Changed
 
+- `Client::close` closes every QUIC endpoint when called, and the returned future only waits for the closes to go out, so the client's close stands over the cancel of a session dropped just before it.
 - `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's, each call starts a reload watcher that can fail with `Error::Watch`, and client roots always disable session resumption.
 - A listener with no loaded certificate logs a handshake its resolver declines at debug instead of warning.
 

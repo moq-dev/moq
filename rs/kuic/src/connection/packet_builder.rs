@@ -2,7 +2,7 @@ use bytes::Bytes;
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
-use super::{Conn, Route, SentFrames, spaces::SentPacket};
+use super::{Conn, Route, SentFrames, paths::PathState, spaces::SentPacket};
 use crate::{
 	ConnectionId, Instant, TransportError, TransportErrorCode, congestion,
 	connection::ConnectionSide,
@@ -182,7 +182,11 @@ impl<P: Copy> PacketBuilder<P> {
 		// The datagram might already have a larger minimum size than the caller is requesting, if
 		// e.g. we're coalescing packets and have populated more than `min_size` bytes with packets
 		// already.
-		self.min_size = Ord::max(self.min_size, self.datagram_start + (min_size as usize) - self.tag_len);
+		// A size below the tag asks for no padding at all, rather than wrapping around
+		self.min_size = Ord::max(
+			self.min_size,
+			self.datagram_start + usize::from(min_size).saturating_sub(self.tag_len),
+		);
 	}
 
 	pub(super) fn finish_and_track<R: Route<Path = P>>(
@@ -242,6 +246,7 @@ impl<P: Copy> PacketBuilder<P> {
 				p.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
 				if space_id == SpaceId::Data {
 					p.heard_since_sent = false;
+					p.route.on_sent(now);
 				}
 				if conn.permit_idle_reset {
 					conn.reset_idle_timeout(now, space_id);
@@ -249,7 +254,10 @@ impl<P: Copy> PacketBuilder<P> {
 				conn.permit_idle_reset = false;
 			}
 			conn.set_loss_detection_timer(now, path);
-			conn.bandwidth_probe.on_transmit(size);
+			// The probe paces only the data path, which alone resends data to probe
+			if R::id(path) == R::id(R::data_path(conn)) {
+				conn.bandwidth_probe.on_transmit(size);
+			}
 			if sent.bandwidth_probe {
 				let stats = &mut conn.paths[path].stats;
 				stats.sent_bandwidth_probes += 1;

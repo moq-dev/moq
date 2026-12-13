@@ -93,7 +93,8 @@ pub struct Catalog<E: CatalogExt = ()> {
 /// `serde_json::Map<String, serde_json::Value>`, which keeps them verbatim.
 ///
 /// An extension MUST NOT name a member after one MSF defines (`version`, `generatedAt`,
-/// `isComplete`, `tracks`, `initDataList`); the wire JSON would carry a duplicate key.
+/// `isComplete`, `tracks`, `initDataList`): serializing such a catalog fails rather than
+/// write a duplicate key.
 pub trait CatalogExt: Serialize + serde::de::DeserializeOwned + Default + Clone + Send + Unpin + 'static {}
 
 // Blanket, so a caller writes no impl: naming the trait is only about readable bounds.
@@ -266,24 +267,91 @@ impl<E: CatalogExt> FromStr for Catalog<E> {
 				"MSF catalog exceeds {MAX_CATALOG_BYTES} serialized bytes"
 			)));
 		}
+		// A repeated member would otherwise silently resolve to its last copy.
+		serde_json::from_str::<Unique>(s)?;
 		serde_json::from_str(s)
+	}
+}
+
+/// Walks a JSON document refusing any object that repeats a member name.
+struct Unique;
+
+impl<'de> Deserialize<'de> for Unique {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Visitor;
+
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = Unique;
+
+			fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				f.write_str("any JSON value")
+			}
+
+			fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_unit<E>(self) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+				while seq.next_element::<Unique>()?.is_some() {}
+				Ok(Unique)
+			}
+
+			fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+				let mut names = std::collections::HashSet::new();
+				while let Some(name) = map.next_key::<String>()? {
+					if names.contains(&name) {
+						return Err(serde::de::Error::custom(format!("duplicate member `{name}`")));
+					}
+					map.next_value::<Unique>()?;
+					names.insert(name);
+				}
+				Ok(Unique)
+			}
+		}
+
+		deserializer.deserialize_any(Visitor)
 	}
 }
 
 /// The newest MSF draft string this crate emits.
 const CURRENT_VERSION: &str = "draft-01";
 
-/// The extension's first member that collides with one MSF defines, if any.
+/// Write the extension's members flat, refusing one named after a member MSF defines.
 ///
-/// Serializes the extension to inspect its member names, so it is only called under
-/// `debug_assertions`.
-#[cfg(debug_assertions)]
-fn colliding_member<E: CatalogExt>(ext: &E) -> Option<String> {
-	match serde_json::to_value(ext) {
-		Ok(serde_json::Value::Object(members)) => members.into_iter().map(|(name, _)| name).find(|n| reserved_root(n)),
-		// Not an object (the `()` no-extension case) or unserializable: nothing to collide.
-		_ => None,
+/// serde writes the duplicate key without complaint and a reader keeps whichever came last, so
+/// this is the only place a colliding extension is caught. Inspected as a `Value` but written
+/// from `ext` itself, which keeps its member order.
+fn serialize_ext<E: Serialize, S: serde::Serializer>(ext: &E, serializer: S) -> Result<S::Ok, S::Error> {
+	use serde::ser::Error;
+
+	if let serde_json::Value::Object(members) = serde_json::to_value(ext).map_err(S::Error::custom)?
+		&& let Some(name) = members.keys().find(|name| reserved_root(name))
+	{
+		return Err(S::Error::custom(format!(
+			"MSF catalog extension member {name:?} collides with a reserved root member"
+		)));
 	}
+	ext.serialize(serializer)
 }
 
 /// Whether `name` is a root member MSF itself defines, which an extension MUST NOT reuse.
@@ -302,16 +370,6 @@ pub fn reserved_root(name: &str) -> bool {
 impl<E: CatalogExt> Serialize for Catalog<E> {
 	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		use std::collections::HashMap;
-
-		// An extension member named after one MSF defines emits a duplicate JSON key, which serde
-		// writes without complaint and a reader resolves by keeping the last. A typed extension
-		// fixes its member names at compile time, so this is a bug in the extension rather than
-		// something a peer can trigger: check it where it costs nothing to ship. A `cfg` block
-		// rather than `debug_assert!`, whose arguments a release build still compiles.
-		#[cfg(debug_assertions)]
-		if let Some(name) = colliding_member(&self.ext) {
-			panic!("MSF catalog extension member {name:?} collides with a reserved root member");
-		}
 
 		// Hoist inline init payloads into a shared, deduplicated initDataList and
 		// point each track at its entry via initRef. That's the draft-01 wire
@@ -466,7 +524,7 @@ struct Wire<E> {
 	init_data_list: Option<Vec<InitData>>,
 
 	/// The extension's own root members, written flat alongside the ones above.
-	#[serde(flatten)]
+	#[serde(flatten, serialize_with = "serialize_ext")]
 	ext: E,
 }
 
@@ -729,6 +787,21 @@ mod test {
 		let error = serde_json::from_value::<Catalog<()>>(value).expect_err("Value parser must reject catalog");
 		assert_eq!(error.classify(), serde_json::error::Category::Data);
 		assert!(error.to_string().contains(expected), "unexpected Value error: {error}");
+	}
+
+	#[test]
+	fn a_repeated_member_is_refused() {
+		for json in [
+			r#"{"version":"draft-01","version":"draft-01","tracks":[]}"#,
+			r#"{"version":"draft-01","tracks":[{"name":"v","packaging":"loc","name":"w"}]}"#,
+			r#"{"version":"draft-01","tracks":[],"x":{"a":[{"b":1,"b":2}]}}"#,
+		] {
+			let error = Catalog::<()>::from_str(json).expect_err(json);
+			assert_eq!(error.classify(), serde_json::error::Category::Data, "{json}");
+			assert!(error.to_string().contains("duplicate member"), "{json}: {error}");
+		}
+		Catalog::<()>::from_str(r#"{"version":"draft-01","tracks":[{"name":"v","packaging":"loc"}],"x":{"a":1}}"#)
+			.unwrap();
 	}
 
 	#[test]
@@ -1519,17 +1592,25 @@ mod test {
 		assert_eq!(parsed.tracks.len(), 1);
 	}
 
-	/// A typed extension whose member name collides with one MSF defines trips the debug
-	/// assertion: nothing else catches it, since serde writes the duplicate key happily.
+	/// A typed or runtime extension whose member name collides with one MSF defines fails to
+	/// serialize in every build: serde would otherwise write the duplicate key happily.
 	#[test]
-	#[should_panic(expected = "collides with a reserved root member")]
-	fn colliding_typed_extension_trips_the_debug_assertion() {
+	fn colliding_extension_fails_to_serialize() {
 		#[derive(Serialize, Deserialize, Clone, Default)]
 		struct BadExt {
 			tracks: Vec<String>,
 		}
 
-		let _ = Catalog::with_ext(Vec::new(), BadExt::default()).to_json();
+		let err = Catalog::with_ext(Vec::new(), BadExt::default()).to_json().unwrap_err();
+		assert!(
+			err.to_string().contains("collides with a reserved root member"),
+			"{err}"
+		);
+
+		let mut map = serde_json::Map::new();
+		map.insert("generatedAt".into(), serde_json::json!(1));
+		let err = Catalog::with_ext(Vec::new(), map).to_json().unwrap_err();
+		assert!(err.to_string().contains("\"generatedAt\""), "{err}");
 	}
 
 	/// Root members the extension does not model are dropped, exactly as the hang catalog

@@ -299,6 +299,8 @@ fn benchmark(axis: &str) {
 
 /// Whether this kernel runs moq-uring, skipping loudly where it does not.
 fn uring_supported() -> bool {
+	// The benchmark measures real sockets on the host clock.
+	kio::clock::host_time();
 	match moq_uring::Worker::new(moq_uring::Config::default()) {
 		Ok(_) => true,
 		Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {

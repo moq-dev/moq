@@ -16,7 +16,7 @@ source "$DRAIN_DIR/../lib/harness.sh"
 
 # Captured before the parse below consumes it, so the rerun command carries every
 # flag and every environment override this run was actually given.
-RERUN="$(harness_env DRAIN_TIMEOUT DRAIN_PROFILE RELAY_BIN)just test drain$(harness_argv "$@")"
+RERUN="$(harness_env DRAIN_TIMEOUT DRAIN_PROFILE RELAY_BIN DRAIN_FROM_BIN)just test drain$(harness_argv "$@")"
 
 TIMEOUT="${DRAIN_TIMEOUT:-60}"
 PROFILE="${DRAIN_PROFILE:-debug}"
@@ -54,21 +54,23 @@ for tool in cargo bun curl; do
 done
 
 # ── build ───────────────────────────────────────────────────────────────────
-echo "building moq-relay ($PROFILE)..."
-flag=()
-[[ "$PROFILE" == "debug" ]] || flag=(--profile "$PROFILE")
-(cd "$WORKSPACE" && cargo build --locked ${flag[@]+"${flag[@]}"} -p moq-relay)
-TARGET_BASE="${CARGO_TARGET_DIR:-$WORKSPACE/target}"
-[[ -n "$RELAY" ]] || RELAY="$TARGET_BASE/$PROFILE/moq-relay"
+if [[ -z "$RELAY" ]]; then
+    echo "building moq-relay ($PROFILE)..."
+    flag=()
+    [[ "$PROFILE" == "debug" ]] || flag=(--profile "$PROFILE")
+    (cd "$WORKSPACE" && cargo build --locked ${flag[@]+"${flag[@]}"} -p moq-relay)
+    TARGET_BASE="${CARGO_TARGET_DIR:-$WORKSPACE/target}"
+    RELAY="$TARGET_BASE/$PROFILE/moq-relay"
+fi
 
 uv run --no-project python "$WORKSPACE/sh/js/install.py" frozen
 
 # ── relays ──────────────────────────────────────────────────────────────────
-# Start one relay on a reserved port: `start <name> [extra relay args...]`.
+# Start one relay on a reserved port: `start <name> <binary> [extra relay args...]`.
 # Sets PID and PORT for the caller.
 start() {
-    local name="$1"
-    shift
+    local name="$1" binary="$2"
+    shift 2
     harness_port "$name"
     PORT="$HARNESS_PORT"
     local url="http://127.0.0.1:$PORT"
@@ -79,7 +81,7 @@ start() {
     fi
 
     echo "starting relay $name on 127.0.0.1:$PORT..."
-    harness_spawn "relay-$name" "$HARNESS_RUN/relay-$name.log" "$RELAY" "$DRAIN_DIR/relay.toml" \
+    harness_spawn "relay-$name" "$HARNESS_RUN/relay-$name.log" "$binary" "$DRAIN_DIR/relay.toml" \
         --listen "127.0.0.1:$PORT" --web-http-listen "127.0.0.1:$PORT" "$@"
     PID="$HARNESS_PID"
     if ! harness_ready "$url/certificate.sha256" 30 "$PID"; then
@@ -92,9 +94,9 @@ start() {
 
 # B survives and holds the publisher; A drains and serves the track by pulling it
 # from B, the way a sibling in a fleet does.
-start b
+start b "$RELAY"
 B_PORT="$PORT"
-start a --cluster-connect "http://127.0.0.1:$B_PORT/"
+start a "${DRAIN_FROM_BIN:-$RELAY}" --cluster-connect "http://127.0.0.1:$B_PORT/"
 A_PORT="$PORT"
 A_PID="$PID"
 
@@ -138,4 +140,8 @@ if [[ $status -ne 0 ]]; then
     done
 fi
 
+# Include the negotiated protocols in the parent compatibility run as well.
+if [[ -n "${DRAIN_FROM_BIN:-}" ]]; then
+    grep -h 'negotiated' "$HARNESS_RUN"/relay-{a,b}.log || true
+fi
 exit $status

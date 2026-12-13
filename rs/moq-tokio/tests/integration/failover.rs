@@ -165,9 +165,10 @@ async fn failover(version: Version) {
 		);
 
 		// The primary's viewer leaves, so its relay stops reading: its connection no longer
-		// holds the encoder back, though it is still up.
+		// holds the encoder back, though it is still up. The primary's estimate keeps moving a
+		// little, so the rate is compared with its current one, not the reading above.
 		drop(viewers.remove(0));
-		let raised = settle(&mut rate, |rate| rate > low).await;
+		let raised = settle(&mut rate, |rate| Some(rate) > primary_estimate.peek()).await;
 		assert_eq!(
 			Some(raised),
 			backup_estimate.peek(),
@@ -176,7 +177,7 @@ async fn failover(version: Version) {
 
 		// A viewer returns, and the primary sets the rate again.
 		viewers.insert(0, subscribe(&relays[0].1).await);
-		settle(&mut rate, |rate| rate <= low).await;
+		settle(&mut rate, |rate| Some(rate) <= primary_estimate.peek()).await;
 
 		// Then the primary is lost for good: its path fills and never drains, so its session
 		// times out and its relay's subscription ends with it. The encoder is handed the

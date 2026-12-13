@@ -555,6 +555,22 @@ test("a join over the refresh ratio wants the group after the newest", async () 
 	}
 });
 
+// A frame still arriving weighs what it wrote so far against frame 0.
+test("a streamed frame counts toward the refresh ratio as it arrives", () => {
+	const producer = new TrackProducer("test", { refresh: { ratio: 1 } });
+	const group = hooks.appendNext(producer);
+	group.writeFrame({ payload: enc.encode("key"), timestamp: Timestamp.unscaled(group.start) });
+	const frame = group.createFrame({ size: 4, timestamp: Timestamp.unscaled(group.start) });
+	frame.write(new Uint8Array(2));
+	const early = producer.subscribe();
+	expect(asked(producer)).toBeUndefined();
+	early.close();
+	frame.write(new Uint8Array(2));
+	const late = producer.subscribe();
+	expect(asked(producer)).toBe(1n);
+	late.close();
+});
+
 test("joins coalesce until the group lands", () => {
 	const producer = new TrackProducer("test", { refresh: { ratio: 1 } });
 	refreshGroup(producer, 4);
@@ -2765,7 +2781,7 @@ test("retention eviction surfaces as a gap for a handed-out group", async () => 
 	clock.set(10_000 + CACHE_WINDOW_MS + 200);
 	hooks.appendNext(producer);
 
-	await expect(group.readFrame()).rejects.toThrow(TooFarBehind);
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
 });
 
 test("idle expiry reclaims an ended track's held mirror", async () => {
@@ -2786,7 +2802,7 @@ test("idle expiry reclaims an ended track's held mirror", async () => {
 	clock.set(10_000 + CACHE_WINDOW_MS + 200);
 	producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
 
-	await expect(group.readFrame()).rejects.toBeInstanceOf(TooFarBehind);
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
 });
 
 test("an idle live edge ages out once a newer group arrives", async () => {
@@ -2812,7 +2828,7 @@ test("an idle live edge ages out once a newer group arrives", async () => {
 		() => "clean end",
 		(err: unknown) => err,
 	);
-	expect(await Promise.race([read, settle().then(() => "still parked")])).toBeInstanceOf(TooFarBehind);
+	expect(await Promise.race([read, settle().then(() => "still parked")])).toMatchObject({ code: StreamCode.Evicted });
 });
 
 test("an abandoned open group ages out with no further write", async () => {
@@ -2832,7 +2848,7 @@ test("an abandoned open group ages out with no further write", async () => {
 		expect(await group.readFrame().then(frameText)).toBe("first");
 		const read = group.readFrame().catch((err: unknown) => err);
 		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
-		expect(await read).toBeInstanceOf(TooFarBehind);
+		expect(await read).toMatchObject({ code: StreamCode.Evicted });
 	} finally {
 		producer.finish();
 		producer.close();
@@ -2852,7 +2868,7 @@ test("publisher maxAge does not change the idle cache deadline", async () => {
 			await clock.advanceTo(10_000 + CACHE_WINDOW_MS - 1);
 			expect(idle.closed.peek()).toBeUndefined();
 			await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
-			expect(idle.closed.peek()).toBeInstanceOf(TooFarBehind);
+			expect(idle.closed.peek()).toMatchObject({ code: StreamCode.Evicted });
 		} finally {
 			producer.finish();
 			producer.close();
@@ -4080,7 +4096,7 @@ test("closed settles once the cache evicts the last open group below the end", a
 
 	await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
 	await settle();
-	expect(open.closed.peek()).toBeInstanceOf(TooFarBehind);
+	expect(open.closed.peek()).toMatchObject({ code: StreamCode.Evicted });
 	expect(producer.closed.peek()).toBeNull();
 });
 

@@ -399,6 +399,13 @@ export function holeOf(error: Error): Hole {
 	}
 }
 
+/** An untyped drop ended an arriving group. Bare readers see OLD, routed readers can fill. */
+export class LegacyDrop extends StreamError {
+	constructor() {
+		super(StreamCode.Old);
+	}
+}
+
 /** The error a reader waiting on a key given up as `hole` ends with: a key never produced is simply not found. */
 export function holeError(hole: Hole): Error {
 	switch (hole.reason) {
@@ -637,6 +644,22 @@ export interface Within {
 	changed: readonly Getter<unknown>[];
 }
 
+/** Revision cursor for incremental skip reading across plain and nested front copies. */
+export interface SkipsSeenState {
+	revision: number;
+	copies?: WeakMap<Subscriber, SkipsSeenState>;
+}
+
+/** Shared opt-in skip-run cursor passed from `Subscriber` into `ResumeSource.trySkipRun`. */
+export interface SkipRunCursor {
+	routeSeen: number;
+	frontView?: string;
+	copies: WeakMap<Subscriber, SkipsSeenState>;
+	queued: Run[];
+	queue(start: bigint, end: bigint, spanStart: bigint, spanEnd: bigint, placed: Run[]): void;
+	pop(): Run | undefined;
+}
+
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
@@ -794,6 +817,15 @@ export interface ResumeSource {
 		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
 	): (Recv & { kind: "drop" }) | undefined;
 	/**
+	 * Read newly declared skip runs from the logical track and its active copies for
+	 * `Ordered.nextSkip`, returning `"done"` once no more skips can arrive.
+	 */
+	trySkipRun(
+		cursor: SkipRunCursor,
+	): { kind: "skip"; start: bigint; end: bigint } | { kind: "idle" } | { kind: "done" };
+	/** The skips added since `seen` below `below`, updating `seen`. */
+	skipsSince(seen: SkipsSeenState, below: bigint): Run[];
+	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
 	 * that may still deliver keeps it open. Mirrors the Rust `Reader::exhausted`.
@@ -865,6 +897,8 @@ export interface ResumeSource {
 	window(): Window;
 	/** The reader's ranges covering group `key`, by index, with their budgets; see `hooks.servingCovering`. */
 	covering(key: bigint): [bigint, number][];
+	/** Changes whenever a copy may place one of the reader's ranges; see `hooks.placements`. */
+	readonly placements: Getter<unknown>;
 	/** Whether a time start the serving copy still waits to place holds back a gap; see `hooks.gapHeld`. */
 	gapHeld(at: bigint, end: bigint): boolean;
 	/** Whether a route's copy serves the reader now. */
@@ -1417,6 +1451,12 @@ interface Hooks {
 	 */
 	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
 	/**
+	 * Changes whenever {@link servingCovering} may report other ranges for a group, such as once a
+	 * live join waiting on its upstream's answer is placed. Mirrors the Rust
+	 * `Subscriber::placements`; assigned by `track.ts`.
+	 */
+	placements: (subscriber: Subscriber) => Getter<unknown>;
+	/**
 	 * Where a live join placed at `placed` starts under `budget` milliseconds. A publisher
 	 * passes an unlimited budget so only the serving copy's own bound limits the history it
 	 * reports. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
@@ -1515,6 +1555,11 @@ interface Hooks {
 	 * `track::Consumer::skipped_in`.
 	 */
 	skippedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/**
+	 * The declared skip runs below `below` that changed since `seen`, advancing `seen`.
+	 * Mirrors the Rust `track::Consumer::skips_since`.
+	 */
+	skipsSince: (subscriber: Subscriber, seen: SkipsSeenState, below: bigint) => Run[];
 	/** How many runs of handed-out groups a subscriber remembers: one per gap, plus the floor. Tests only. */
 	deliveredRuns: (subscriber: Subscriber) => number;
 	/** How many runs a subscriber's record of what it reported holds. Tests only. */
@@ -1614,7 +1659,7 @@ interface Hooks {
 	 */
 	trackAborted: (subscriber: Subscriber) => Error | undefined;
 	/** The error the subscriber's track gave `key` up with, if it did, and what changes it. */
-	givenUp: (subscriber: Subscriber, key: bigint) => { error?: Error; changed: Getter<unknown>[] };
+	givenUp: (subscriber: Subscriber, key: bigint, lost?: boolean) => { error?: Error; changed: Getter<unknown>[] };
 	/**
 	 * An upstream subscription feeding this copy asks a live join under `budget` milliseconds, before
 	 * it reaches the wire: that upstream may judge a group too old under it from then on. Mirrors
@@ -1659,7 +1704,7 @@ interface Hooks {
 	/** Wake once a subscriber's group cursor may read differently, including when the track declares its end; assigned by `track.ts`. */
 	groupChanged: (subscriber: Subscriber, fn: () => void) => Dispose;
 	/** Read one group for a fetch, bounded by the publisher's max age alone. */
-	asFetch: (subscriber: Subscriber) => void;
+	asFetch: (subscriber: Subscriber, recovering?: boolean) => void;
 	/** Whether a reader beyond one-shot fetches subscribes to this copy. */
 	subscribing: (producer: Producer) => Getter<boolean>;
 	/** The aggregate across every reader, one-shot fetches included: what the wire asks for. */
@@ -1889,6 +1934,11 @@ interface Hooks {
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */
 	unlisted: (target: BroadcastConsumer) => boolean;
+	/**
+	 * End a broadcast consumed from a session for good, whichever handles still hold it: the
+	 * session's end, where {@link BroadcastConsumer.close} only releases one handle.
+	 */
+	endBroadcast: (target: BroadcastConsumer) => void;
 }
 
 /** Filled in by each owning module as it loads. */
@@ -1971,6 +2021,26 @@ export function* coveringPrefixes(path: Path.Valid): Generator<Path.Valid> {
 		// Drop the last segment and the `/` before it, if any.
 		end = Math.max(end - segments[i - 1].length - 1, 0);
 	}
+}
+
+/** Index a fixed set of scopes for claims at, above or below each one. */
+export function overlapping<T extends object>(scopes: ReadonlyMap<Path.Valid, T>) {
+	const below = new Map<Path.Valid, T[]>();
+	for (const [path, value] of scopes) {
+		for (const prefix of coveringPrefixes(path)) {
+			if (prefix === path) continue;
+			const nested = below.get(prefix);
+			if (nested) nested.push(value);
+			else below.set(prefix, [value]);
+		}
+	}
+	return function* (path: Path.Valid) {
+		for (const prefix of coveringPrefixes(path)) {
+			const value = scopes.get(prefix);
+			if (value) yield value;
+		}
+		yield* below.get(path) ?? [];
+	};
 }
 
 /**

@@ -1553,26 +1553,31 @@ impl Strip {
 	///
 	/// # Errors
 	///
-	/// If `pan` is off center while this source has a channel open on a bus
-	/// that is not stereo, which cannot pan.
-	///
-	/// # Panics
-	///
-	/// If `pan` is outside `-1.0..=1.0`.
+	/// [`Error::Unsupported`] if `pan` is outside `-1.0..=1.0` (including NaN), or
+	/// off center while this source has a channel open on a bus that is not
+	/// stereo, which cannot pan.
 	pub fn set_pan(&self, pan: f32) -> Result<(), Error> {
-		assert!((-1.0..=1.0).contains(&pan), "invalid pan {pan}");
-		self.shared
-			.pan
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |packed| {
-				let held = packed & !(CENTERED - 1);
-				(held == 0 || pan == 0.0).then_some(held | u64::from(pan.to_bits()))
-			})
-			.map_err(|_| {
-				Error::Unsupported(format!(
+		if !(-1.0..=1.0).contains(&pan) {
+			return Err(Error::Unsupported(format!("pan {pan} is outside -1.0..=1.0")));
+		}
+		let mut packed = self.shared.pan.load(Ordering::Relaxed);
+		loop {
+			let held = packed & !(CENTERED - 1);
+			if held != 0 && pan != 0.0 {
+				return Err(Error::Unsupported(format!(
 					"cannot pan to {pan} with a channel open on a bus that is not stereo"
-				))
-			})?;
-		Ok(())
+				)));
+			}
+			match self.shared.pan.compare_exchange_weak(
+				packed,
+				held | u64::from(pan.to_bits()),
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			) {
+				Ok(_) => return Ok(()),
+				Err(actual) => packed = actual,
+			}
+		}
 	}
 
 	/// This source's pan, from `-1.0` hard left to `1.0` hard right.
@@ -1612,16 +1617,23 @@ impl Strip {
 	/// Hold this strip at center while a channel is open on a `layout` bus,
 	/// which cannot pan, or refuse if it is already panned.
 	fn hold_center(&self, layout: Layout) -> Result<(), Error> {
-		self.shared
-			.pan
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |packed| {
-				(f32::from_bits(packed as u32) == 0.0).then_some(packed + CENTERED)
-			})
-			.map_err(|packed| {
-				let pan = f32::from_bits(packed as u32);
-				Error::Unsupported(format!("a {layout:?} bus cannot pan, and the strip is at {pan}"))
-			})?;
-		Ok(())
+		let mut packed = self.shared.pan.load(Ordering::Relaxed);
+		loop {
+			let pan = f32::from_bits(packed as u32);
+			if pan != 0.0 {
+				return Err(Error::Unsupported(format!(
+					"a {layout:?} bus cannot pan, and the strip is at {pan}"
+				)));
+			}
+			match self
+				.shared
+				.pan
+				.compare_exchange_weak(packed, packed + CENTERED, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				Ok(_) => return Ok(()),
+				Err(actual) => packed = actual,
+			}
+		}
 	}
 
 	/// Release a [`hold_center`](Self::hold_center) as its channel closes.
@@ -2221,6 +2233,17 @@ mod tests {
 				assert!((frame[1] - right).abs() < 1e-4, "{pan}: {frame:?}");
 			}
 		}
+	}
+
+	/// A pan outside the range is refused rather than panicking, and leaves the source where it was.
+	#[test]
+	fn pan_out_of_range_is_refused() {
+		let strip = Strip::default();
+		strip.set_pan(0.5).unwrap();
+		for pan in [-1.5, 1.01, f32::NAN, f32::INFINITY] {
+			assert!(matches!(strip.set_pan(pan), Err(Error::Unsupported(_))), "{pan}");
+		}
+		assert_eq!(strip.pan(), 0.5);
 	}
 
 	/// A pan move ramps the position across one block, so a mono source sweeps

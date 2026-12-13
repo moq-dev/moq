@@ -1260,13 +1260,14 @@ export class Decoder {
 	#onRead(read: Container.Read, ordered: Moq.Track.Ordered): boolean {
 		// Decoded audio stops a pre-skip short of a declared end when the publisher left its codec's
 		// lookahead unflushed, so the ring takes the end that early.
-		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay);
-		if (!this.#terminal.update(read, ordered)) return false;
-		if (read.kind === "frame") {
+		const reset = this.#terminal.update(read, ordered);
+		// A new utterance starts before its own end is declared, which can open its group.
+		if (reset && read.kind !== "gap") {
 			this.#ring.peek()?.next();
 			this.#handover.declared(undefined);
 		}
-		return true;
+		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay);
+		return reset;
 	}
 
 	/** Stop and release everything this holds. */

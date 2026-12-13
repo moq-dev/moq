@@ -189,7 +189,7 @@ impl Disk for std::fs::File {
 }
 
 /// A file in memory, which the tests and the `mp4_repair` fuzz target finish.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl Disk for Vec<u8> {
 	fn set_len(&mut self, len: u64) -> std::io::Result<()> {
 		self.resize(len as usize, 0);
@@ -1322,7 +1322,7 @@ fn sample_table(stsd: &mp4_atom::Stsd, track: &Written, timeline: &Timeline) -> 
 
 #[cfg(test)]
 mod tests {
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn received_metadata_is_bounded() {
 		use crate::container::fmp4::metadata::tests::{attacks, measure};
 		use mp4_atom::Encode;

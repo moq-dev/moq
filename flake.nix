@@ -265,6 +265,8 @@
         # CDN/deployment dependencies
         infraDeps = with pkgs; [
           opentofu
+          # The Pages publishers' bucket (sh/gh/pages-bucket.sh) and their tests.
+          rclone
         ];
 
         # IETF Internet-Draft tooling (drafts/justfile). kramdown-rfc renders
@@ -443,82 +445,14 @@
           doCheck = false;
         };
 
-        # C and C++ and OBS use the same formatting and build tools.
+        # C and C++ share the formatter; `just c check` dry-runs a Ninja superbuild.
         cppDeps =
           with pkgs;
           [
             uniffi-bindgen-cpp
             clang-tools
-            gersemi
           ]
           ++ lib.optionals (!stdenv.hostPlatform.isDarwin) [ ninja ];
-
-        # The libobs headers, unpacked from the same OBS release
-        # cpp/obs/buildspec.json downloads. Headers only: nothing here links, so
-        # it works on Darwin even though obs-studio itself does not build there,
-        # and it costs ~2 MB of store instead of the multi-hundred-MB obs-deps
-        # bundle. `just obs compile` type-checks the plugin against it.
-        #
-        # Keep `version` equal to buildspec.json's obs-studio version; `just obs
-        # check` fails when the two drift, and when either drifts a minor
-        # release from the nixpkgs obs-studio below.
-        obs-headers = pkgs.stdenvNoCC.mkDerivation rec {
-          pname = "libobs-headers";
-          version = "32.2.2";
-
-          src = pkgs.fetchzip {
-            url = "https://github.com/obsproject/obs-studio/archive/refs/tags/${version}.tar.gz";
-            hash = "sha256-miLe4MhiVhLlPvwzDjL31BwdcjVhgWvmcSzH9pgZV6U=";
-          };
-
-          dontBuild = true;
-
-          # The layout matches a real OBS install (everything flat under
-          # include/obs, frontend API included), so a plugin's include paths are
-          # the same here as against the system package on Linux.
-          installPhase = ''
-            runHook preInstall
-            (cd libobs && find . \( -name '*.h' -o -name '*.hpp' \) -exec install -Dm444 {} $out/include/obs/{} \;)
-            install -Dm444 frontend/api/obs-frontend-api.h $out/include/obs/obs-frontend-api.h
-            # obs.h includes obsconfig.h, which the OBS build generates. Only the
-            # two version macros have to hold a value; everything else it
-            # configures is internal to libobs, so leave the #cmakedefines unset.
-            sed -e 's/^#cmakedefine.*$//' -e 's/@OBS_RELEASE_CANDIDATE@/0/' -e 's/@OBS_BETA@/0/' \
-              libobs/obsconfig.h.in > $out/include/obs/obsconfig.h
-            runHook postInstall
-          '';
-        };
-
-        # Dependencies for the OBS plugin (`just obs build`, `just obs compile`,
-        # `just obs check`). ffmpeg + cmake come from rustDeps.
-        #
-        # Only the *build* is Linux-only: nixpkgs' obs-studio lists no Darwin
-        # platform, so macOS and Windows link libobs/Qt6 from the OBS buildspec
-        # bundle instead (see cpp/obs/buildspec.json and doc/bin/obs.md).
-        # Type-checking needs headers rather than libraries, and those are
-        # cross-platform -- obs-headers above, plus qt6.qtbase, which does build
-        # on Darwin. So `just obs compile` and the lints run everywhere while
-        # `just obs build` stays native. On Linux it links nixpkgs' obs-studio,
-        # which only the `.#obs` shell below carries.
-        obsDeps = with pkgs; [
-          obs-headers
-          # libobs' public headers include <simde/x86/sse2.h> as of OBS 32,
-          # which used to be vendored under libobs/util/ and so travelled with
-          # obs-headers. obs-deps ships it beside libobs for the macOS and
-          # Windows builds, and nixpkgs' obs-studio propagates it for the
-          # Linux one; listed here so the header-only path has it on Darwin
-          # too. Same 0.8.2 that obs-deps carries.
-          simde
-          qt6.qtbase
-        ];
-
-        # The obs-studio `just obs ci` links against on Linux, which is a third
-        # version alongside buildspec.json and obs-headers and the only one this
-        # repo doesn't choose. Read the string on every platform, Darwin
-        # included, so `just obs check` compares it everywhere rather than only
-        # where the package builds. It moves when flake.lock does, so the guard
-        # fails on the nixpkgs bump that opens the gap.
-        obs-linked-version = pkgs.obs-studio.version;
 
         # Apply our overlay to get the package definitions
         overlayPkgs = pkgs.extend self.overlays.default;
@@ -532,8 +466,8 @@
             packages ? [ ],
             rust ? false,
             browser ? false,
-            obs ? false,
             full ? false,
+            env ? { },
           }:
           pkgs.mkShell {
             packages = baseDeps ++ [ quest-cli ] ++ packages;
@@ -592,13 +526,14 @@
                   # Without it, stdenv links every binary with an RPATH to
                   # `<checkout>/outputs/out/lib`, which never exists, so the same
                   # code built in two checkouts differs by its path and counts
-                  # different instructions (quest/m3/repeatable-instruction-counts.md).
+                  # different instructions (quest/0.22.0/repeatable-instruction-counts.md).
                   NIX_NO_SELF_RPATH = "1";
 
                   # Local launchers need the exact build without evaluating the flake again.
                   # QUEST_* belongs to quest itself.
                   DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
                 }
+                // env
                 // pkgs.lib.optionalAttrs full {
                   # What sh/dispatch.sh checks before a scoped `just check` or `just
                   # fix`. IN_NIX_SHELL would also pass inside another project's shell,
@@ -623,12 +558,6 @@
                     pkgs.ffmpeg
                     pkgs.libpulseaudio
                   ];
-                }
-                // pkgs.lib.optionalAttrs obs {
-                  # The pinned headers let `just obs compile` type-check on every platform.
-                  OBS_INCLUDE_DIR = "${obs-headers}/include/obs";
-                  # `just obs check` compares this version without a nested flake evaluation.
-                  OBS_LINKED_VERSION = obs-linked-version;
                 };
                 moq = builtins.filter (pkgs.lib.hasPrefix "MOQ_") (builtins.attrNames vars);
               in
@@ -697,6 +626,54 @@
         legacyPackages = {
           inherit (pkgs) gst_all_1;
 
+          # `nix develop .#android -c just rs android` cross-compiles and lints the
+          # Android backends locally, as android.yml does on its runner's NDK. Its
+          # own nixpkgs instance accepts the Android SDK license and the NDK's
+          # unfree terms, so no other output evaluates with them. Here rather than
+          # in devShells so cache-warm never publishes the NDK to nix.moq.dev and
+          # `nix flake check` never evaluates it. x86_64 Linux only: Google ships
+          # the NDK's host toolchain for no other Linux host.
+          android = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+            let
+              androidPkgs = import nixpkgs {
+                inherit system;
+                config = {
+                  android_sdk.accept_license = true;
+                  # androidenv evaluates platform-tools alongside the NDK.
+                  allowUnfreePredicate =
+                    pkg:
+                    builtins.elem (pkgs.lib.getName pkg) [
+                      "android-sdk-ndk"
+                      "android-sdk-platform-tools"
+                      "ndk"
+                      "platform-tools"
+                    ];
+                };
+              };
+              # The NDK android.yml's ubuntu-24.04 runner exported as
+              # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
+              ndkVersion = "27.3.13750724";
+              ndk =
+                (androidPkgs.androidenv.composeAndroidPackages {
+                  includeNDK = true;
+                  inherit ndkVersion;
+                  platformVersions = [ ];
+                  buildToolsVersions = [ ];
+                }).ndk-bundle;
+            in
+            mkDevShell {
+              rust = true;
+              packages = [
+                (rust-stable.override {
+                  extensions = [ "clippy" ];
+                  targets = [ "aarch64-linux-android" ];
+                })
+                pkgs.cargo-ndk
+              ];
+              env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
+            }
+          );
+
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.
           moxygen = pkgs.callPackage ./nix/moxygen.nix { };
@@ -763,15 +740,6 @@
               "x86_64-pc-windows-msvc"
             ];
           };
-
-          # `nix develop .#obs`: the default shell plus obs-studio, which linking
-          # the plugin on Linux needs (`just obs build`, `just obs ci`). Kept out
-          # of the default shell because it pulls in ~3 GB (CEF, mostly) that
-          # every other CI job would download. Under legacyPackages rather than
-          # devShells so `nix flake check` doesn't build it on every Rust PR.
-          obs = self.devShells.${system}.default.overrideAttrs (old: {
-            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.obs-studio ];
-          });
         };
 
         devShells = {
@@ -794,7 +762,6 @@
             full = true;
             rust = true;
             browser = true;
-            obs = true;
             packages =
               rustDeps
               ++ gstreamerDeps
@@ -804,10 +771,11 @@
               ++ infraDeps
               ++ packagingDeps
               ++ lintDeps
-              ++ obsDeps
-              # Installer tests use dash; bench-profile uses perf and jeprof.
+              # Installer tests use dash.
               ++ [ pkgs.dash ]
+              # bench/run.sh uses setsid and taskset for builds, perf and jeprof for profiling.
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.util-linux
                 pkgs.perf
                 pkgs.jemalloc
               ];

@@ -55,7 +55,7 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${cargo_home%/}=/
 # Only single-threaded targets without I/O, since a count holds what other threads ran beside a
 # call, which swole counts five times over, and none of a syscall's kernel work. Some still read
 # the wall clock, so their counts move with the host's load
-# (quest/m3/repeatable-instruction-counts.md). Nightly still times them all. A self-timed
+# (quest/0.22.0/repeatable-instruction-counts.md). Nightly still times them all. A self-timed
 # benchmark's count covers its whole call, such as kuic's client side beside the server
 # work its timing keeps.
 targets=(
@@ -71,8 +71,8 @@ targets=(
     "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
     "kuic endpoint" "kuic receive" "kuic receive_bursts" "kuic sent_packets" "kuic streams" "kuic wire"
 )
-# The features a package's targets need.
-declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["kuic"]=fuzz)
+# The feature a package's targets need.
+declare -A features=(["moq-json"]=bench ["moq-net"]=_fuzz ["kuic"]=_fuzz)
 
 # The targets the `--benchmarks` file names, and the package `--package` names, when given.
 # swole knows no `--package`, so it is taken out of the arguments passed on.
@@ -121,10 +121,10 @@ for package in $(printf '%s\n' "${packages[@]}" | sort -u); do
     cargo+=(-p "$package")
     [[ -n ${features[$package]:-} ]] && features_list+=("$package/${features[$package]}")
 done
-((${#features_list[@]})) && cargo+=(--features "$(
+features_arg=$(
     IFS=,
     echo "${features_list[*]}"
-)")
+)
 for target in $(printf '%s\n' "${benches[@]}" | sort -u); do
     cargo+=(--bench "$target")
 done
@@ -136,6 +136,8 @@ if [[ $command == compare ]]; then
         exit 2
     fi
     shift
-    exec "${bench[@]}" sim "$base" "$@" -- "${cargo[@]}"
+    # A base before the rename to `_fuzz` names the feature `fuzz` (see bench/legacy_fuzz.py).
+    features_arg=$(python3 "$(dirname "${BASH_SOURCE[0]}")/../../bench/legacy_fuzz.py" "$base" "$features_arg")
+    exec "${bench[@]}" sim "$base" "$@" -- "${cargo[@]}" --features "$features_arg"
 fi
-exec "${bench[@]}" sim "$@" -- "${cargo[@]}"
+exec "${bench[@]}" sim "$@" -- "${cargo[@]}" --features "$features_arg"

@@ -147,13 +147,15 @@ async fn a_newer_group_resets_an_unfinished_older_one() {
 	}
 }
 
-/// A group whose stream a newer one reset to make room is given up on its subscription, on
-/// lite-07, whose copy can be fetched by key: its reader ends with TOO_FAR_BEHIND after the frames that arrived, and a
-/// FETCH returns it whole once it finishes. So does one on a lite-07 relay link, where the
-/// `ietf` extension changes nothing for a moq-lite track.
+/// A newer group takes the only credit. The ordered reader recovers the missing suffix.
 #[kio::test]
 async fn a_reset_group_is_fetched_whole() {
-	for (version, ietf) in [("moq-lite-07", false), ("moq-lite-07", true)] {
+	for (version, ietf) in [
+		("moq-lite-07", false),
+		("moq-lite-07", true),
+		("moq-lite-06", false),
+		("moq-lite-05", false),
+	] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -186,11 +188,11 @@ async fn a_reset_group_is_fetched_whole() {
 			.ordered(track::Order::Descending)
 			.with_max(Duration::from_secs(30));
 		let remote = remote.track("0").unwrap();
-		let mut subscriber = remote.subscribe(prefs).await.unwrap();
+		let mut subscriber = remote.subscribe(prefs).await.unwrap().ordered();
 
 		// Unfinished, so its stream holds the only credit until the newer group resets it.
 		let mut older = track.append_next(b"a".as_slice()).unwrap();
-		let mut reset = kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
+		let mut reset = kio::clock::timeout(Duration::from_secs(5), subscriber.next_group())
 			.await
 			.unwrap_or_else(|_| panic!("{version} ietf: {ietf}: the older group arrives"))
 			.unwrap()
@@ -204,43 +206,28 @@ async fn a_reset_group_is_fetched_whole() {
 
 		let newer = track.append_next(b"new".as_slice()).unwrap();
 		newer.finish().unwrap();
-		let group = kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
+		let group = kio::clock::timeout(Duration::from_secs(5), subscriber.next_group())
 			.await
 			.expect("the newer group takes the older one's credit")
 			.unwrap()
 			.unwrap();
 		assert_eq!(group.start, 1);
 
-		let end = kio::clock::timeout(Duration::from_secs(5), reset.read_frame())
-			.await
-			.expect("the reset group ends");
-		let err = end
-			.err()
-			.unwrap_or_else(|| panic!("{version} ietf: {ietf}: the reset group ends cleanly"));
-		assert_eq!(
-			moq_net::StreamError::from(&err),
-			moq_net::StreamError::TooFarBehind,
-			"{version} ietf: {ietf}"
-		);
-
-		// Written after the reset: no stream carries them, but a FETCH does.
 		older
 			.write_frame(Frame::new(older.at_start(), b"b".as_slice()))
 			.unwrap();
 		older.finish().unwrap();
-		let mut fetched = kio::clock::timeout(Duration::from_secs(5), remote.fetch_group(0, None))
+		let frame = kio::clock::timeout(Duration::from_secs(5), reset.read_frame())
 			.await
-			.expect("the fetch is answered")
-			.unwrap_or_else(|err| panic!("{version} ietf: {ietf}: {err}"));
-		let mut frames = Vec::new();
-		while let Some(frame) = kio::clock::timeout(Duration::from_secs(5), fetched.read_frame())
+			.unwrap_or_else(|_| panic!("{version} ietf: {ietf}: missing suffix"))
+			.unwrap_or_else(|err| panic!("{version} {ietf} {err:?}"))
+			.unwrap();
+		assert_eq!(frame.payload, b"b".as_slice(), "{version} ietf: {ietf}");
+		let end = kio::clock::timeout(Duration::from_secs(5), reset.read_frame())
 			.await
-			.expect("the fetched group arrives")
-			.unwrap()
-		{
-			frames.push(frame.payload);
-		}
-		assert_eq!(frames, [b"a".as_slice(), b"b".as_slice()], "{version} ietf: {ietf}");
+			.unwrap_or_else(|_| panic!("{version} ietf: {ietf}: missing recovered end"))
+			.unwrap();
+		assert!(end.is_none());
 	}
 }
 
@@ -686,5 +673,27 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 			}
 		}
 		drop(held);
+	}
+}
+
+/// A direct request queued behind the stream limit sees the session end.
+#[kio::test]
+async fn direct_consume_closing_before_credit() {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
+		let mut options = MockConnectOptions::new(version.parse().unwrap());
+		options.transport.max_concurrent_bi_streams = Some(0);
+		let pair = connect_mock(options).await;
+		let direct = pair.client.consume_broadcast("live").unwrap();
+		let mut waiting = std::pin::pin!(direct.track("video").unwrap().subscribe(None));
+		assert!(futures::poll!(waiting.as_mut()).is_pending());
+		kio::clock::sim::yield_now().await;
+		pair.client
+			.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
+		let err = waiting.await.err().unwrap();
+		assert_eq!(
+			moq_net::SessionError::from(&err),
+			moq_net::SessionError::Cancel,
+			"{version}: {err:?}"
+		);
 	}
 }

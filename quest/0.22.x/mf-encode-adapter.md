@@ -22,7 +22,7 @@ fails at setup, as it does today.
 Decided 2026-10-26 (maintainer): it changes no public API, so it does not
 need to land before the cut, and it needs a
 Windows machine with two GPUs to prove: an ignored hardware test plus an
-entry in [Hardware validation](/quest/m5/video-hardware.md) if CI cannot run
+entry in [Hardware validation](/quest/parked/video-hardware.md) if CI cannot run
 it.
 
 Public API: none. Wire: none.

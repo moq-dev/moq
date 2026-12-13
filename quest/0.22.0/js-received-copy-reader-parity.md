@@ -6,7 +6,7 @@ In `@moq/net`, a plain ordered reader of a received copy (`copy.subscribe(budget
 
 ## Plan
 
-Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m3 (rejected: close and wait for [rs2ts-js](/quest/m5/rs2ts-js.md), as for the sibling js-front-drop-with-next-group, since landed in [moq-dev/moq#10496](https://github.com/moq-dev/moq/pull/10496)).
+Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m3 (rejected: close and wait for [rs2ts-js](/quest/parked/rs2ts-js.md), as for the sibling js-front-drop-with-next-group, since landed in [moq-dev/moq#10496](https://github.com/moq-dev/moq/pull/10496)).
 
 The divergence table is in [#10497](https://github.com/moq-dev/moq/issues/10497). There are two separate gaps:
 - **Time start placement on a received copy.** Rust places a time start at the group below it as soon as the copy holds that group. JS waits for a group above, and never places it when nothing is below.

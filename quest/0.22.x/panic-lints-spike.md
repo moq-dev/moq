@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 ## Related
 
 - Kani proves the varint codecs and length arithmetic for every input (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864)) - formal panic-freedom proofs for `moq-net` varints and peer length arithmetic
-- [Audit code hygiene](/quest/m3/audit-code.md) - recurring lint and suppression audit
+- [Audit code hygiene](/quest/0.22.x/audit-code.md) - recurring lint and suppression audit

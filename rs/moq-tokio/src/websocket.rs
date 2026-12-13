@@ -404,7 +404,7 @@ pub(crate) async fn race_handle(
 	addr: crate::connect::Addr,
 	alpns: &[&str],
 	session: &qmux::Config,
-) -> Option<Result<qmux::Session>> {
+) -> Option<Result<crate::client::Reached<qmux::Session>>> {
 	if !config.resolve().enabled {
 		return None;
 	}
@@ -447,7 +447,7 @@ pub(crate) async fn connect(
 	addr: crate::connect::Addr,
 	alpns: &[&str],
 	session: &qmux::Config,
-) -> Result<qmux::Session> {
+) -> Result<crate::client::Reached<qmux::Session>> {
 	let mut url = addr.url().clone();
 	let resolved = config.resolve();
 	if !resolved.enabled {
@@ -519,6 +519,7 @@ pub(crate) async fn connect(
 				.await
 				.map(crate::spawn_qmux)
 				.map_err(Error::connect)?
+				.into()
 		}
 	};
 
@@ -534,7 +535,7 @@ async fn connect_tls_override(
 	stats: Option<qmux::SharedSocketStats>,
 	alpns: &[&str],
 	session: &qmux::Config,
-) -> Result<qmux::Session> {
+) -> Result<crate::client::Reached<qmux::Session>> {
 	let mut request = url
 		.as_str()
 		.into_client_request()
@@ -554,12 +555,18 @@ async fn connect_tls_override(
 		.await
 		.map_err(|err| Error::WebSocketConnect(crate::error::message(err)))?;
 	let negotiated = upgrade(&mut stream, &request).await?;
+	let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
 
 	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.clone());
 	if let Some(stats) = stats {
 		upgraded = upgraded.with_socket_stats(stats);
 	}
-	upgraded.connect().await.map(crate::spawn_qmux).map_err(Error::connect)
+	let session = upgraded
+		.connect()
+		.await
+		.map(crate::spawn_qmux)
+		.map_err(Error::connect)?;
+	Ok(crate::client::Reached { session, chain })
 }
 
 /// The most response header bytes [`upgrade`] reads before giving up on the server.
@@ -668,6 +675,15 @@ fn qmux_versions_for(alpn: &str) -> &'static [qmux::Version] {
 }
 
 impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::Disabled | Self::MissingHostname | Self::UnsupportedScheme(_) => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+
 	pub(crate) fn connect_error(&self) -> Option<crate::ConnectError> {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
@@ -1031,7 +1047,7 @@ mod tests {
 	}
 
 	/// Dial `wss://{url_host}` on loopback, optionally pinned to fixed addresses, and
-	/// check the TLS name and HTTP `Host` the server sees.
+	/// check the TLS name and HTTP `Host` the server sees, and the server chain the dial verified.
 	///
 	/// Stays on the wall clock. A paused clock auto-advances while the real dial
 	/// waits, so a timer on this path can fire before loopback delivers.
@@ -1060,7 +1076,7 @@ mod tests {
 			.unwrap();
 
 		let mut roots = rustls::RootCertStore::empty();
-		roots.add(cert).unwrap();
+		roots.add(cert.clone()).unwrap();
 		let client_tls = rustls::ClientConfig::builder_with_provider(provider)
 			.with_safe_default_protocol_versions()
 			.unwrap()
@@ -1125,7 +1141,7 @@ mod tests {
 			url.into()
 		};
 		let expected_host = format!("{url_host}:{}", addr.port());
-		let session = connect(
+		let reached = connect(
 			&config,
 			&client_tls,
 			tls_name,
@@ -1135,7 +1151,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		drop(session);
+		assert_eq!(reached.chain, Some(vec![cert]), "the verified server chain");
+		drop(reached);
 		let (server_name, host, _session) = accepted.await.unwrap();
 		assert_eq!(server_name.as_deref(), expected_sni);
 		assert_eq!(host.as_deref(), Some(expected_host.as_str()));

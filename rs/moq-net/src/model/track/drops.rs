@@ -40,6 +40,39 @@ impl Drops {
 	/// Update `groups` to `hole` (or remove it when `None`), keeping the coalesced key sets,
 	/// change index, expiry schedule, revision counters, and pool bill aligned.
 	pub(super) fn change(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, pool: &cache::Pool) {
+		let entries = |drops: &Self| drops.map.len() as u64 * RUN_OVERHEAD + drops.born.len() as u64 * BORN_OVERHEAD;
+		let before = entries(self);
+		// Fast path: appending a new disjoint run past the highest existing drop touches no prior
+		// run, skipping three overlapping scans on `map`.
+		let at_tail = hole.is_some()
+			&& self
+				.map
+				.last_range_value()
+				.is_none_or(|(last, _)| groups.start > last.end);
+		if at_tail {
+			let hole = hole.expect("checked above");
+			if hole.stale_budget().is_none() {
+				self.gone.insert(groups.clone());
+			}
+			self.map.insert(groups.clone(), hole);
+			self.keys.insert(groups.clone());
+			let max_ticks = pool.expiry_ticks();
+			if max_ticks != u64::MAX {
+				let quarter = (max_ticks / 4).max(1);
+				let now = pool.now();
+				let expires = (now / quarter)
+					.saturating_add(1)
+					.saturating_mul(quarter)
+					.saturating_add(max_ticks);
+				self.born.insert(groups.clone(), expires);
+				self.oldest = Some(self.oldest.map_or(expires, |oldest| oldest.min(expires)));
+			}
+			self.changes.insert(groups);
+			let after = entries(self);
+			self.bill.add(after - before);
+			self.revision += 1;
+			return;
+		}
 		if hole.as_ref().is_none_or(|hole| hole.stale_budget().is_none())
 			&& self
 				.map
@@ -57,8 +90,6 @@ impl Drops {
 		}
 		// Whole-map lengths: a coalesced run can span many expiry entries, which a count over
 		// the affected span would scan on every change.
-		let entries = |drops: &Self| drops.map.len() as u64 * RUN_OVERHEAD + drops.born.len() as u64 * BORN_OVERHEAD;
-		let before = entries(self);
 		match hole {
 			Some(hole) => {
 				match hole.stale_budget() {

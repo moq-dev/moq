@@ -134,6 +134,17 @@ pub enum Error {
 	Failover(Vec<crate::failover::Attempt<Error>>),
 }
 
+impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::MissingHostname | Self::MissingPort => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+}
+
 impl crate::failover::Aggregate for Error {
 	fn aggregate(failures: Vec<crate::failover::Attempt<Self>>) -> Self {
 		Self::Failover(failures)
@@ -503,8 +514,14 @@ mod tests {
 		provider.install_default().unwrap();
 
 		let client = crate::connect::Config::default().init(Default::default()).unwrap();
-		assert!(!client.reaches(&"moqt://localhost:1/".parse().unwrap()));
-		assert!(client.reaches(&"tls://localhost:1/".parse().unwrap()));
+		assert!(matches!(
+			client.dialable(&"moqt://localhost:1/".parse().unwrap()),
+			Err(crate::Error::Undialable {
+				missing: crate::client::Missing::Quic,
+				..
+			})
+		));
+		assert!(client.dialable(&"tls://localhost:1/".parse().unwrap()).is_ok());
 		// WebSocket is its only HTTP transport, so a session on it probes no QUIC.
 		assert!(!client.on_fallback(&"https://localhost:1/".parse().unwrap(), crate::Transport::WebSocket));
 
@@ -551,12 +568,8 @@ mod tests {
 			.unwrap();
 		client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
 		let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
-		let fingerprint = crate::tls::PeerIdentity::from_chain(vec![client_cert.der().clone()])
-			.fingerprint()
-			.unwrap();
-		let ca_fingerprint = crate::tls::PeerIdentity::from_chain(vec![ca_cert.der().clone()])
-			.fingerprint()
-			.unwrap();
+		let fingerprint = hex::encode(crate::crypto::sha256(client_cert.der()));
+		let ca_fingerprint = hex::encode(crate::crypto::sha256(ca_cert.der()));
 		let ca = write("ca.pem", ca_cert.pem());
 		let cert = (
 			write("client.pem", client_cert.pem()),

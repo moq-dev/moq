@@ -140,14 +140,14 @@ module() {
 # maturin bundles rs/moq-ffi into the moq-ffi wheel, and the other bindings
 # generate from it, built by the `cargo build-ffi` alias in .cargo/config.toml.
 # Each binding's check also compiles its doc samples. Python, Kotlin, and Swift
-# render through the rs/uniffi-bindgen generator fork. kt, swift, go, cpp, and
-# obs_compile each build moq-ffi's cdylib with the same features and profile
+# render through the rs/uniffi-bindgen generator fork. kt, swift, go, and cpp
+# each build moq-ffi's cdylib with the same features and profile
 # before reading target/debug/libmoq_ffi.so. Cargo runs one build at a time per
 # target directory and leaves a fresh output untouched, so the first of those
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
 # another reads it. py takes target/ffi-testing for its testing,openh264
 # build, and carla runs its tools outside py's venv.
-module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
+module py '^(sdk/|py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
     tools='uv' compiles=check
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
 # moq-cli builds the Rust interop clients as examples from outside its
@@ -172,18 +172,12 @@ module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
 module cargo_nix '((^|/)(Cargo\.(toml|lock)|build\.rs)$|^rs/.*/src/(lib\.rs|main\.rs|bin/)|^rs/(Cargo\.nix|crate-hashes\.json)$|^sh/rs/cargo-nix\.sh$|^flake\.lock$)' \
     tools='nix nixfmt cargo' fix
 # The C package links libmoq's native-libs lists, and the C++ package's FFI
-# pin. Both packages format with sh/clang-format.sh and OBS's style file.
-module c '^(\.cargo/config\.toml$|c/|sh/c/|sh/clang-format\.sh$|cpp/obs/\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
+# pin. Both packages format with sh/clang-format.sh and root .clang-format.
+module c '^(sdk/|\.cargo/config\.toml$|c/|sh/c/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
     tools='cargo cmake cc c++ pkg-config uniffi-bindgen-cpp clang-format' compiles=check fix
 # The package links libmoq's native-libs lists, and compiles its doc samples.
-# It shares a lane with obs_compile because both build cpp/moq/build.
-module cpp '^(\.cargo/config\.toml$|cpp/moq/|cpp/justfile$|sh/cpp/|sh/clang-format\.sh$|cpp/obs/\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
+module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
     tools='cargo cmake c++ uniffi-bindgen-cpp clang-format' compiles=check lane=cpp fix
-# The plugin and its tests call through the bindings generated from cpp/moq
-# and moq-ffi and link through libmoq's native-libs lists, and flake.nix owns
-# the libobs headers it compiles against.
-module obs_compile '^(\.cargo/config\.toml$|cpp/obs/|cpp/moq/|sh/obs/|rs/moq-ffi/|rs/libmoq/native-libs/|flake\.nix$)' \
-    tools='cargo cmake pkg-config uniffi-bindgen-cpp' compiles=check lane=cpp
 # Dependency setup uses sh/js/install.py (locked) across every entry point,
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
 # Biome lints every file type below; it also reads Markdown, but with its
@@ -219,7 +213,7 @@ module audio_quality '^(js/(hang|watch|net|signals|clock)/|test/audio-quality/|t
 # needs the corpus and minutes of CPU, so it runs nightly.
 module video_quality '^test/video-quality/' \
     tools='python3'
-module kt '^(\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/kt/|doc/lib/samples\.sh$)' \
+module kt '^(sdk/|\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/kt/|doc/lib/samples\.sh$)' \
     tools='cargo gradle java ktfmt' compiles=check fix
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
 # and its own modules and test helpers; those still gate the full flake.
@@ -231,15 +225,15 @@ module bench '^bench/' \
 # The CARLA demo's simulator worker and launchers. Its player is a JS
 # package, so that module covers it. Both Python demos type-check against the
 # in-tree moq wrapper, so its changes run them too.
-module carla '^(demo/carla/(sim/|justfile$)|py/moq-rs/)' \
+module carla '^(demo/carla/sim/|demo/justfile$|py/moq-rs/)' \
     tools='uv'
 # The self-hosted Voice AI demo worker and launchers.
-module voice '^(demo/voice/|py/moq-rs/)' \
+module voice '^(demo/justfile$|demo/voice/|py/moq-rs/)' \
     tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
 # API changes compile it while other rs/ changes skip it.
-module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|rs/)' \
+module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$|rs/)' \
     tools='cargo jq' compiles='check fix' lane=rust fix memo
 # Reads the bridge's manifest and the root workspace's, so it needs cargo and
 # runs only after setup. Dev-dependencies of the crates it reaches never build
@@ -261,15 +255,15 @@ carla_bridge_scope() {
         echo "error: found no rs/ crates under the CARLA bridge" >&2
         exit 1
     }
-    echo "^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|(${crates%|})/)"
+    echo "^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$|(${crates%|})/)"
 }
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
 # flake.nix), Nightly's arm Gate included, so flake.lock selects it: the x86_64
 # queue then checks a formatter bump.
-module swift '^(\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
+module swift '^(sdk/|\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
-module go '^(\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
+module go '^(sdk/|\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
     tools='cargo go uniffi-bindgen-go' compiles=check fix
 module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'
@@ -279,7 +273,7 @@ module markdown '\.(md|markdown)$' \
 # Workflow lints and repository-wide policy, such as every opt-in test having a
 # caller, so they gate every diff.
 module gh '' \
-    tools='actionlint zizmor bun python3 uv cargo jq'
+    tools='actionlint zizmor bun python3 uv cargo jq' compiles=check
 # `just gh test`, the repository tooling tests, follow what they run and read,
 # including the selectors under sh/, the release-plz configuration, the nfpm
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
@@ -288,8 +282,8 @@ module gh '' \
 # picks for it; Nightly's full gate runs them all whatever changed. Locally,
 # a run of every test is quest.toml's tooling task, and a diff's own picks,
 # which depend on the diff rather than on files a task can name, are a memo.
-module tooling '^(quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo flake=swole
+module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' compiles=check memo flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -302,10 +296,6 @@ module moq_sh '^infra/moq-sh/' \
 # as does a bump of the flake-pinned validator.
 module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
     tools='quest' flake=quest
-# `obs check` compares the OBS pinned in buildspec.json, flake.nix, nixpkgs,
-# and @moq/obs, and nixpkgs moves on a flake.lock bump alone.
-module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
-    tools='clang-format cmake gersemi jq' fix
 # Ruff lints and formats every Python file under the nearest pyproject.toml.
 module python '(\.pyi?|(^|/)pyproject\.toml)$' \
     tools='ruff' fix
@@ -579,7 +569,6 @@ step() {
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
-        check:obs_compile) run just obs compile ;;
         check:flake)
             # Full build logs name a failing check; Nix otherwise keeps only
             # the last 25 lines.

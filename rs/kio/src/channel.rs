@@ -110,7 +110,7 @@ impl<T> Channel<T> {
 			version: AtomicU64::new(0),
 			value_tag: AtomicU64::new(0),
 			waiters: Mutex::default(),
-			site: order::Site::caller(),
+			site: order::Site::caller(std::any::type_name::<T>()),
 		}
 	}
 
@@ -120,7 +120,7 @@ impl<T> Channel<T> {
 	/// other handle sharing this state, or into a double panic (and an abort) from a
 	/// `Drop` that locks it.
 	pub fn read(&self) -> Ref<'_, T> {
-		let held = order::acquire::<T>(&self.site);
+		let held = order::acquire(&self.site);
 		Ref {
 			value: self.value.lock().unwrap_or_else(PoisonError::into_inner),
 			channel: self,

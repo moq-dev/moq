@@ -64,9 +64,22 @@ Set `Import::passphrase` or `Export::passphrase` to encrypt a connection with
 AES, keyed from a 10 to 79 byte passphrase. It is chosen per connection, so an
 accept loop can pick it from the stream id before the handshake completes. A
 caller with the wrong passphrase, or with none, is refused during the handshake,
-and so is an encrypted caller accepted without one, each with libsrt's reason;
-the listener keeps serving everyone else. `Client` encrypts its call with the
-same fields.
+and so is an encrypted caller accepted without one, each with libsrt's reason
+and a typed `Error::Refused`; the listener keeps serving everyone else. `Client`
+encrypts its call with the same fields.
+
+`accept` runs the handshake and the session in one future. To admit, meter, or
+log only sessions whose handshake succeeded, split it:
+
+```rust
+match publish.handshake(passphrase.as_ref()).await {
+    // Connected: no media has been read yet.
+    Ok(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
+    // Wrong or missing passphrase: no session started.
+    Err(moq_srt::Error::Refused(refused)) => tracing::info!(%refused, "SRT caller refused"),
+    Err(err) => return Err(err),
+}
+```
 
 ## CLI
 

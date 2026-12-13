@@ -40,18 +40,24 @@ use crate::{
 mod util;
 use util::*;
 
+mod ack_frequency;
 mod acked;
+mod admission;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;
 mod multipath;
+mod path_lifecycle;
+mod path_schedules;
 mod probe;
 mod provider;
 mod quiesce;
 mod rate;
 mod realtime;
+mod rebinding;
 mod receive_ts;
 mod reset_stream_at;
+mod retired_cids;
 mod scream;
 mod sim;
 mod token;
@@ -412,7 +418,7 @@ fn close_before_a_client_certificate_leaves_ends() {
 		let mut transmits = Vec::new();
 		let mut buf = Vec::new();
 		while transmits.len() <= 2
-			&& let Some(transmit) = client.transmit(now, 1, &mut buf)
+			&& let Some((transmit, _)) = client.transmit(now, 1, &mut buf)
 		{
 			let datagram = Bytes::copy_from_slice(&buf[..transmit.size]);
 			transmits.push((transmit, datagram));
@@ -1488,6 +1494,71 @@ fn alpn_success() {
 	let server = pair.server_conn_mut(server_ch).handshake_data().unwrap();
 	assert_eq!(server.alpn.as_deref(), Some(&b"bar"[..]));
 	assert_eq!(server.server_name.as_deref(), Some("localhost"));
+}
+
+/// A server that asks for a second ClientHello (HelloRetryRequest) knows the name from the first,
+/// but its handshake data waits for the protocol, which only the second one settles.
+#[test]
+fn alpn_after_hello_retry() {
+	let _guard = subscribe();
+	const ALPN: &[u8] = b"foo";
+
+	// The client's key share is X25519, which the server lacks, so it asks for P-256 instead.
+	let mut acceptor = default_provider();
+	acceptor.kx_groups = vec![rind_rustls::kx_group::SECP256R1];
+	let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(acceptor))
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(
+			vec![CERTIFIED_KEY.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+	server_tls.alpn_protocols = vec![ALPN.into()];
+
+	let mut dialer = default_provider();
+	dialer.kx_groups = vec![rind_rustls::kx_group::X25519, rind_rustls::kx_group::SECP256R1];
+	let dialer = Arc::new(dialer);
+	let mut roots = RootCertStore::empty();
+	roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+	let mut client_tls = rustls::ClientConfig::builder_with_provider(dialer.clone())
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_root_certificates(roots)
+		.with_no_client_auth();
+	client_tls.alpn_protocols = vec![ALPN.into()];
+
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server::Config::new(Arc::new(server_tls))),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let client = Endpoint::new(
+		endpoint::Config {
+			provider: Some(dialer),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(client, server);
+	let client_ch = pair.begin_connect(client::Config::new(Arc::new(client_tls)));
+
+	let mut ready = false;
+	while pair.step() {
+		for conn in pair.server.connections.values_mut() {
+			if !ready && has_handshake_data(conn) {
+				assert_eq!(conn.handshake_data().unwrap().alpn.as_deref(), Some(ALPN));
+				ready = true;
+			}
+		}
+	}
+	assert!(ready);
+	assert_established(pair.client_conn_mut(client_ch));
 }
 
 #[test]
@@ -3084,6 +3155,38 @@ fn finish_stream_flow_control_reordered() {
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
 }
 
+/// A server writing as soon as it accepts, before the client's Finished, sends that 0.5-RTT data
+/// in its first flight: the client reads it the moment its own handshake completes, having sent
+/// the server nothing more.
+#[test]
+fn server_half_rtt_data() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	// The server takes the client's Initial but transmits nothing yet.
+	pair.server.receive_only(pair.time, pair.client.addr);
+	let server_ch = pair.server.assert_accept();
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+
+	const MSG: &[u8] = b"settings";
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &MSG[..]).unwrap();
+	pair.drive_server();
+
+	// The client handles the server's first flight; its Finished stays with it.
+	pair.client.drive(pair.time, pair.server.addr);
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+	assert_matches!(pair.client_streams(client_ch).accept(Dir::Uni), Some(stream) if stream == s);
+	let mut recv = pair.client_recv(client_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == MSG);
+}
+
 #[test]
 fn handshake_1rtt_handling() {
 	let _guard = subscribe();
@@ -4483,7 +4586,7 @@ fn a_close_drops_a_pending_path_challenge() {
 	let challenges = conn.stats().frame_tx.path_challenge;
 	conn.close(arrival, 7u32.into(), String::new());
 	let mut buf = Vec::new();
-	let close = conn.transmit(arrival, 1, &mut buf).expect("the close goes out");
+	let (close, _) = conn.transmit(arrival, 1, &mut buf).expect("the close goes out");
 	assert_eq!(close.remote, moved, "the challenge to the previous path went out");
 	assert_eq!(conn.stats().frame_tx.path_challenge, challenges);
 	buf.clear();
@@ -5156,7 +5259,7 @@ fn reordering_pair() -> (Pair, ConnectionHandle) {
 	// A PING arrives a millisecond or two late, inside the time threshold of 9/8 RTT, which with
 	// no delay would bottom out at a millisecond
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
+	let (client_ch, _) = pair.connect_without_ack_frequency(client_config_with_deterministic_pns());
 	pair.drive();
 	(pair, client_ch)
 }
@@ -5717,7 +5820,7 @@ fn immediate_ack_triggers_ack() {
 fn out_of_order_ack_eliciting_packet_triggers_ack() {
 	let _guard = subscribe();
 	let mut pair = Pair::default_with_deterministic_pns();
-	let (client_ch, server_ch) = pair.connect_with(client_config_with_deterministic_pns());
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config_with_deterministic_pns());
 	pair.drive();
 
 	let default_mtu = pair.mtu;
@@ -6264,7 +6367,7 @@ fn stream_gso() {
 fn datagram_gso() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config());
 
 	// Sending ack-eliciting packet from server let client send ACK, which prevents
 	// sending bundled ACK for a while.
@@ -6416,7 +6519,7 @@ fn min_mtu_limits_application_loss_probes() {
 	let stream = client.streams().open(Dir::Uni, Default::default()).unwrap();
 	client.send_stream(stream).write(&mut &[42; 3000][..]).unwrap();
 	let mut buf = Vec::new();
-	let transmit = client.transmit(now, 1, &mut buf).unwrap();
+	let (transmit, _) = client.transmit(now, 1, &mut buf).unwrap();
 	assert_eq!(transmit.size, usize::from(MIN_MTU));
 	assert_eq!(buf.len(), usize::from(MIN_MTU));
 	pair.drive();
@@ -6989,7 +7092,7 @@ fn application_close_in_initial_is_rejected() {
 
 	// Grab the client's Initial packet so we can learn the connection IDs and version it chose.
 	let mut buf = Vec::new();
-	let transmit = conn
+	let (transmit, _) = conn
 		.transmit(now, 1, &mut buf)
 		.expect("client should send an Initial packet");
 	let initial = &buf[..transmit.size];
@@ -7333,7 +7436,7 @@ fn send_quantum_bounds_the_gso_batch() {
 
 	let now = pair.time;
 	let mut buf = Vec::new();
-	let transmit = pair
+	let (transmit, _) = pair
 		.client_conn_mut(client_ch)
 		.transmit(now, MAX_DATAGRAMS, &mut buf)
 		.expect("a stream write must produce a transmit");
@@ -7615,6 +7718,8 @@ fn congestion_callbacks_resolve_each_packet_once() {
 fn recorded_pair(factory: PacketRecorderFactory) -> (Pair, ConnectionHandle, PacketLog) {
 	let factory = Arc::new(factory);
 	let transport = transport::Config {
+		// The callback ordering tests need several distinct ACKs from a single flight.
+		ack_frequency: Some(Default::default()),
 		congestion: factory.clone(),
 		..transport::Config::default()
 	};
@@ -8027,7 +8132,9 @@ fn check_acks_go_alone(factory: PacketRecorderFactory) {
 	let _guard = subscribe();
 	let mut config = client_config();
 	config.transport.congestion = Arc::new(factory);
-	let mut pair = Pair::default();
+	let mut server = server_config();
+	server.transport.ack_frequency = Some(Default::default());
+	let mut pair = Pair::new(Default::default(), server);
 	let (client_ch, server_ch) = pair.connect_with(config);
 	// Refill a pacer the handshake drained, as `check_blocked_backlog_is_not_app_limited` does.
 	pair.time = pair.time.saturating_add(Duration::from_millis(100));

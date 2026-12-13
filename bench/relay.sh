@@ -107,15 +107,17 @@ relay_config() {
 # A connect can succeed against somebody else's listener while our child is alive.
 # Check both sockets on the actual relay PID before treating that probe as readiness.
 relay_owns_port() {
-    local pid=$1 port=$2
-    lsof -nP -a -p "$pid" -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 &&
-        lsof -nP -a -p "$pid" -iUDP:"$port" >/dev/null 2>&1 &&
-        case $TRANSPORT in
-            wss | tcp | tls) lsof -nP -a -p "$pid" -iTCP:"$((port + 2))" -sTCP:LISTEN >/dev/null 2>&1 ;;
-        esac
+    "${BENCH_XTASK:-$ROOT/sh/xtask}" harness owns "$1" "$2" "$TRANSPORT"
 }
 
 start_relay() {
+    # Keep teardown independent of Cargo output eviction for the entire run.
+    local helper
+    if [[ ! -x "$RUN/xtask" ]]; then
+        helper=${BENCH_XTASK:-$("$ROOT/sh/xtask")} || return
+        ln -L "$helper" "$RUN/xtask" 2>/dev/null || cp -L "$helper" "$RUN/xtask" || return
+    fi
+    BENCH_XTASK="$RUN/xtask"
     local relay=$1
     local directory=$2
     local runtime=${3:-}
@@ -156,7 +158,7 @@ start_relay() {
         if [[ ${INSTRUCTION_AFFINITY:-false} == true ]]; then
             affinity=(taskset -c "$BENCH_RELAY_CPUS")
         fi
-        env "${environment[@]}" "${affinity[@]}" "$relay" "$config" >"$log" 2>&1 &
+        "$BENCH_XTASK" harness spawn -- env "${environment[@]}" "${affinity[@]}" "$relay" "$config" >"$log" 2>&1 &
         RELAY_PID=$!
 
         for _ in {1..100}; do
@@ -179,7 +181,7 @@ start_relay() {
         done
 
         if [[ -n $RELAY_PID ]]; then
-            kill "$RELAY_PID" 2>/dev/null || true
+            "$BENCH_XTASK" harness stop "$RELAY_PID" 2>/dev/null || true
             wait "$RELAY_PID" 2>/dev/null || true
             RELAY_PID=
         fi
@@ -198,7 +200,7 @@ stop_relay() {
 
     local status=0
     local signaled=false
-    if kill -0 "$RELAY_PID" 2>/dev/null && kill "$RELAY_PID" 2>/dev/null; then
+    if kill -0 "$RELAY_PID" 2>/dev/null && "$BENCH_XTASK" harness stop "$RELAY_PID" 2>/dev/null; then
         signaled=true
     fi
     wait "$RELAY_PID" 2>/dev/null || status=$?
@@ -217,8 +219,11 @@ summarize_load() {
     local output=$2
     local workload=$3
 
-    # Loss is lifetime: the groups the ordered reads skipped or lost, over those they reached.
+    # Split confirmed loss at the throughput boundary, keeping lifetime loss for comparison.
     jq -s --arg workload "$workload" --arg transport "$TRANSPORT" '
+		def loss($lost; $expected):
+			{groups_lost: $lost, groups_expected: $expected,
+			 loss_pct: (if $expected == 0 then 0 else $lost * 100 / $expected end)};
 		if length < 2 then error("load benchmark produced fewer than two samples") else . end
 		| .[-1] as $last
 		| ($last.timestamp_ms - 5000) as $floor
@@ -239,6 +244,10 @@ summarize_load() {
 			throughput_window_start_ms: $first.timestamp_ms,
 			throughput_window_end_ms: $last.timestamp_ms,
 			latency_scope: "cumulative lifetime",
+			groups_recovered: ($last.groups_recovered // 0),
+			messages: ($last.messages // 0),
+			ramp: loss($first.groups_lost; $first.groups_expected),
+			steady: loss($last.groups_lost - $first.groups_lost; $last.groups_expected - $first.groups_expected),
 			loss_scope: "cumulative lifetime",
 			send_mbps: (($last.bytes_sent - $first.bytes_sent) * 8 / $seconds / 1000000),
 			recv_mbps: (($last.bytes_recv - $first.bytes_recv) * 8 / $seconds / 1000000),
@@ -276,6 +285,11 @@ run_workload() {
     local summary=$directory/summary.json
     local config=$ROOT/bench/workloads/$workload.toml
 
+    if [[ $workload =~ ^churn-([0-9]+)-([0-9]+)$ ]]; then
+        local publishers=${BASH_REMATCH[1]} subscribers=${BASH_REMATCH[2]}
+        config=$ROOT/bench/workloads/churn.toml
+        overrides+=(--publishers "$publishers" --connections "$((publishers + subscribers))")
+    fi
     if [[ ! -f $config ]]; then
         printf 'unknown relay workload: %s\n' "$workload" >&2
         return 1

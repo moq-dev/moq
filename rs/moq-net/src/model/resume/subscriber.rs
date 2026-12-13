@@ -165,6 +165,22 @@ impl Subscriber {
 		self.reader().take(candidate)
 	}
 
+	/// [`Self::take`] for an unordered read, folding `logical_delivered` under the same track
+	/// lock as the serving copy's record when only one copy is active.
+	pub(in super::super) fn take_unordered(
+		&mut self,
+		candidate: Candidate,
+		logical_delivered: &mut Delivered,
+	) -> Result<group::Consumer> {
+		self.disarm();
+		let (group, folded) = self.reader().take_unordered(candidate, logical_delivered)?;
+		if !folded {
+			logical_delivered.insert(group.start);
+			self.forget_past_budget(logical_delivered);
+		}
+		Ok(group)
+	}
+
 	/// The keys that landed on any copy since the last call, below `below`; see
 	/// [`track::Subscriber::note_late`].
 	pub(in super::super) fn late(&mut self, below: u64) -> Vec<u64> {
@@ -228,15 +244,9 @@ impl Subscriber {
 	/// Forget the gaps in `delivered` below each group past the reader's budget, as
 	/// [`Self::forget_past`] does; see [`track::Subscriber::forget_past_budget`].
 	pub(in super::super) fn forget_past_budget(&self, delivered: &mut Delivered) {
-		let terms = {
-			let mut reader = self.reader();
-			let budget = reader.budget();
-			track::FoldTerms {
-				budget,
-				ranges: reader.window().groups().cloned(),
-			}
-		};
-		self.forget_past(delivered, terms, None);
+		let mut reader = self.reader();
+		let budget = reader.budget();
+		Self::forget_past_locked(&mut reader, delivered, budget, None);
 	}
 
 	/// Forget the gaps in `delivered` below each group past the budget of `terms`, an outer
@@ -244,8 +254,38 @@ impl Subscriber {
 	/// past a group a replaced copy the reader still reads, or would under a wider budget, holds
 	/// unread: as one cursor keeps what it owes, since a late group there may be fresh by its
 	/// own successor on that copy. Nor past `keep`, an outer reader's own such group.
-	pub(in super::super) fn forget_past(&self, delivered: &mut Delivered, terms: track::FoldTerms, keep: Option<u64>) {
+	pub(in super::super) fn forget_past(
+		&self,
+		delivered: &mut Delivered,
+		terms: track::FoldTerms<'_>,
+		keep: Option<u64>,
+	) {
 		let mut reader = self.reader();
+		let Some(newest) = (reader.copies.iter()).rposition(|copy| matches!(copy.sub, Sub::Ready(_))) else {
+			return;
+		};
+		let mut kept = keep;
+		for index in 0..newest {
+			if (reader.reads(&reader.copies[index], Duration::MAX, delivered, &kio::Waiter::noop())).is_none() {
+				continue;
+			}
+			if let Sub::Ready(sub) = &mut reader.copies[index].sub
+				&& let Some(owed) = sub.lowest_owed(delivered.floor(), delivered)
+			{
+				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
+			}
+		}
+		if let Sub::Ready(newest) = &reader.copies[newest].sub {
+			newest.forget_past_budget(delivered, terms, kept);
+		}
+	}
+
+	fn forget_past_locked(
+		reader: &mut Reader,
+		delivered: &mut Delivered,
+		budget: crate::model::subscription::Budget,
+		keep: Option<u64>,
+	) {
 		let Some(newest) = (reader.copies.iter()).rposition(|copy| matches!(copy.sub, Sub::Ready(_))) else {
 			return;
 		};
@@ -265,6 +305,10 @@ impl Subscriber {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
 			}
 		}
+		let terms = track::FoldTerms {
+			budget,
+			ranges: reader.window.groups(),
+		};
 		if let Sub::Ready(newest) = &reader.copies[newest].sub {
 			newest.forget_past_budget(delivered, terms, kept);
 		}
@@ -325,13 +369,6 @@ impl Subscriber {
 	/// The lowest group the reader's ranges name; see [`track::Subscriber::floor`].
 	pub(in super::super) fn floor(&self) -> Option<u64> {
 		self.reader().window().start()
-	}
-
-	/// The groups the reader's ranges hold, once nothing in them is left to place.
-	pub(in super::super) fn ranges(&self) -> Option<Cover> {
-		let mut reader = self.reader();
-		let window = reader.window();
-		window.is_settled().then(|| window.groups().cloned()).flatten()
 	}
 
 	/// Whether the serving copy places ranges as its publisher would; see
@@ -405,14 +442,24 @@ impl Subscriber {
 		})
 	}
 
-	/// The reader's ranges covering group `key`; see [`track::Subscriber::covering`].
+	/// Settle the reader once for the entire batch, using the original join bounds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(in super::super) fn covering(&self, key: u64) -> Vec<(u64, std::time::Duration)> {
+	pub(in super::super) fn coverage(
+		&self,
+		ids: impl Iterator<Item = u64>,
+		visit: impl FnMut(u64, Option<std::ops::RangeInclusive<u64>>, bool),
+	) -> u64 {
 		let mut reader = self.reader();
 		reader.window();
 		let reader = &*reader;
-		// Placed where its copies resolved them, each stale as the reader asked.
-		reader.window.covering(key, |id| reader.mirrored.ranges.get(&id))
+		reader.window.coverage(ids, |id| reader.mirrored.ranges.get(&id), visit);
+		reader.window.revision()
+	}
+
+	/// The reader's window's revision once settled; see [`track::Subscriber::placements`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(in super::super) fn placements(&self) -> u64 {
+		self.reader().window().revision()
 	}
 
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,
@@ -578,6 +625,22 @@ impl Subscriber {
 		self.reader().poll_skip(record, waiter)
 	}
 
+	/// Poll the opt-in skip-run cursor for [`track::Ordered::poll_next_skip`].
+	pub(in super::super) fn poll_next_skip(
+		&mut self,
+		skips: &mut track::SkipCursor,
+		logical_closed: bool,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<std::ops::Range<u64>>> {
+		self.reader().poll_next_skip(skips, logical_closed, waiter)
+	}
+
+	/// Drive time-anchor lookups and register placement wakeups through this front; see
+	/// [`Reader::poll_place_anchors`].
+	pub(in super::super) fn poll_place_anchors(&mut self, waiter: &kio::Waiter) {
+		self.reader().poll_place_anchors(waiter);
+	}
+
 	/// The first drop of `run` that settles the reader and no copy may still deliver; see
 	/// [`track::Subscriber::next_settled_drop`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -603,16 +666,41 @@ impl Subscriber {
 	}
 }
 
-impl super::super::record::SkipLookup for Subscriber {
+impl super::super::record::SkipLookup for Reader {
 	fn with_skips(&self, f: &mut dyn FnMut(super::super::record::SkipEnd<'_>)) {
-		let reader = self.reader();
-		if let Some(copy) = reader.copies.last() {
+		if let Some(copy) = self.copies.last() {
 			copy.track.with_skips(f);
 		}
 	}
 }
 
 impl Subscriber {
+	/// Settle `record` under a single lock of the resume reader, borrowing its settled
+	/// range cover without cloning.
+	pub(in super::super) fn settle_record(
+		&self,
+		handed: Option<u64>,
+		held: Option<u64>,
+		record: &mut super::super::record::Record,
+		account: impl FnOnce() -> Arc<super::super::cache::Track>,
+	) {
+		let mut guard = self.reader();
+		let _ = guard.window();
+		let from = guard.window.start().map_or(0, |start| start.max(guard.groups.0));
+		let ranges = guard
+			.window
+			.is_settled()
+			.then(|| guard.window.groups().map(std::borrow::Cow::Borrowed))
+			.flatten();
+		let standing = super::super::record::Standing {
+			from,
+			handed,
+			held,
+			ranges,
+		};
+		let skips: Option<&dyn super::super::record::SkipLookup> = Some(&*guard);
+		record.settle_with(account, &mut (), standing, skips);
+	}
 	/// Assign the local read floor and exclusive cap; see [`track::Subscriber::with_range`].
 	/// `delivered` says which groups a lowered floor newly owes.
 	pub(in super::super) fn set_range(&mut self, start: u64, end: Option<u64>, delivered: &Delivered) {

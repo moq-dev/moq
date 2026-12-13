@@ -259,8 +259,8 @@ outside analysis of the XL protocol quest against `main` at `d713dad54`):
 
 - ✅ The protocol splits into three pieces that land one after another,
   each [L]: [the many-path route](https://github.com/moq-dev/moq/pull/11208),
-  then [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
-  then [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md)
+  then [the path lifecycle](https://github.com/moq-dev/moq/pull/11240),
+  then failover and the public API, split on 2026-12-12 (below)
   (rejected: two pieces, the second about 4.1k lines; one XL piece of about
   5.9k lines; four or five pieces, since opening and abandoning a path
   share every invariant and splitting them forces throwaway stubs).
@@ -289,14 +289,30 @@ with `#[non_exhaustive]` as one breaking change, so it and paths on Linux
 (whose kuic-sock `Transmit` needs the same) land in the cycle's breaking
 phase; and the stale rule above.
 
+Decided 2026-12-12 (maintainer, on
+[moq-dev/moq#11395](https://github.com/moq-dev/moq/pull/11395)): failover
+and the public API land as two PRs, failover in the additive phase with
+kuic's public API unchanged, and [the path API](/quest/m3/quic-multipath/path-api.md)
+once the breaking phase opens, in the shapes settled on 2026-12-09
+(rejected: one PR held for the breaking phase). Failover ranks a path that
+answers first, then a live one, then available over backup, keeping the
+current path within the best tier and picking a new one by smoothed RTT
+(rejected: strict RTT order, keeping the incumbent only on exact ties);
+keeps no path ID spare, so `open_path` returns `Limit` with every slot held
+(rejected: reserving a slot); and holds its new row with two paths open,
+one an idle backup, to the same 8% per-packet budget against its one-path
+row (rejected: measure first).
+
 The remaining children, in merge order (their `Required` links say what
-waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208):
-[the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
-[failover and the public API](/quest/m3/quic-multipath/failover-and-api.md),
+waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208),
+[the path lifecycle](https://github.com/moq-dev/moq/pull/11240), and
+[failover](https://github.com/moq-dev/moq/pull/11395):
+[the path API](/quest/m3/quic-multipath/path-api.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
-[striping](/quest/m3/quic-multipath/stripe.md). The path lifecycle lands in
-either phase; failover and paths on Linux land in the cycle's breaking
-phase.
+[striping](/quest/m3/quic-multipath/stripe.md), with
+[the interop case](/quest/m3/quic-multipath/interop.md) once paths on Linux
+lands. The path lifecycle and failover land in either phase; the path API
+and paths on Linux land in the cycle's breaking phase.
 
 The epic's own work, once they land: a `doc/` guide to bonded contribution
 that says what it needs on both ends, when a backup path carries traffic,
@@ -304,7 +320,7 @@ and how to read per-path stats.
 
 ## Related
 
-- [QUIC address discovery](/quest/m3/quic-address-discovery.md) - reports an observed address per path
-- [A relay dials from its listening socket](/quest/m3/relay-one-socket.md) - extra paths leave from the one socket too
-- [A path that's back is used within an RTT](/quest/m3/quic-path-return.md) - the single-path half of surviving an outage
+- [QUIC address discovery](/quest/0.22.x/quic-address-discovery.md) - reports an observed address per path
+- [A relay dials from its listening socket](/quest/0.22.x/relay-one-socket.md) - extra paths leave from the one socket too
+- [A path that's back is used within an RTT](/quest/0.22.x/quic-path-return.md) - the single-path half of surviving an outage
 - [kuic's client migrates to a server's preferred address](/quest/m4/quic-preferred-address.md) - where extra paths go when a relay advertises one

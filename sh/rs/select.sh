@@ -3,7 +3,7 @@
 # plus their dependents. `platform` is the Windows and macOS compile on those
 # hosts, and `cross` lints for both from any host.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by. A
@@ -11,7 +11,7 @@
 # CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -200,6 +200,15 @@ wants() {
     [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${names// /$'\n'}"
 }
 
+if [[ "$action" == nvidia ]]; then
+    if wants '(moq-video|moq-transcode)' || grep -qxE '(flake\.(lock|nix)|nix/.*|sh/rs/nvidia\.sh|\.github/actions/rust-cache/.*|\.github/workflows/queue(-nvidia|-build)?\.yml)' "$list"; then
+        echo true
+    else
+        echo false
+    fi
+    exit 0
+fi
+
 # True when the diff directly seeded a crate whose whole name matches the
 # pattern (or selected ALL).
 seeded() {
@@ -245,7 +254,7 @@ required_features() {
 # or nothing when no selected crate defines a bench or example. Naming targets
 # explicitly avoids `--benches`'s implicit `lib --test` compile on every crate.
 # Features are bare names, which Cargo enables on each selected package that has
-# them, since a qualified `moq-uring/fuzz` is refused under `--package` on macOS.
+# them, since a qualified `moq-uring/_fuzz` is refused under `--package` on macOS.
 lint_target_args() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -357,7 +366,7 @@ case "$action" in
         # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
         # `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
-            KUIC_TEST_MAX_PATHS=1 just rs test --no-tests=pass "${flags[@]}" -E 'package(=kuic) & kind(lib)' || fail=1
+            KUIC_TEST_MAX_PATHS=4 just rs test --no-tests=pass "${flags[@]}" -E 'package(=kuic) & kind(lib)' || fail=1
         fi
         exit "$fail"
         ;;
@@ -411,7 +420,7 @@ case "$action" in
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
-            KUIC_TEST_MAX_PATHS=1 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
+            KUIC_TEST_MAX_PATHS=4 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
         fi
         ;;
     platform | cross)

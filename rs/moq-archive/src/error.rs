@@ -84,6 +84,11 @@ pub enum Error {
 	/// The source broadcast or one of its tracks failed.
 	#[error("source: {0}")]
 	Source(String),
+
+	/// [`producer::Config::info_refresh`](crate::producer::Config::info_refresh) is zero, which
+	/// would rewrite without pause.
+	#[error("info refresh interval is zero")]
+	InfoRefresh,
 }
 
 impl From<object_store::Error> for Error {

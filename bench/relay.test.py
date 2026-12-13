@@ -30,12 +30,12 @@ class Loss(unittest.TestCase):
                     bytes_recv=t,
                     frames_sent=t,
                     frames_recv=t,
-                    groups_expected=100,
+                    groups_expected=t // 60,
                     groups_lost=lost,
                     latency_p50_ms=1,
                     latency_p99_ms=2,
                 )
-                for t, lost in [(1000, 2), (6000, 3)]
+                for t, lost in [(600, 1), (1200, 2), (6000, 3)]
             ]
             stats.write_text("".join(json.dumps(row) + "\n" for row in rows))
             result = subprocess.run(
@@ -54,6 +54,8 @@ class Loss(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(summary.read_text())
             self.assertEqual(report["loss_pct"], 3)
+            self.assertEqual(report["ramp"], dict(groups_lost=2, groups_expected=20, loss_pct=10))
+            self.assertEqual(report["steady"], dict(groups_lost=1, groups_expected=80, loss_pct=1.25))
 
 
 class Lifecycle(unittest.TestCase):
@@ -176,10 +178,14 @@ def bind_tcp_and_udp_on_one_port(sockets):
 
 @unittest.skipUnless(sys.platform == "linux", "relay process metrics require Linux")
 class PortOwnership(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.xtask = os.environ.get("BENCH_XTASK") or subprocess.check_output([ROOT / "sh/xtask"], text=True).strip()
+
     def run_shell(self, script, directory, relay, **env):
         process = subprocess.Popen(
             ["bash", "-c", script, "test", str(ROOT), str(directory), str(relay)],
-            env=dict(os.environ, **env),
+            env=dict(os.environ, BENCH_XTASK=self.xtask, **env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

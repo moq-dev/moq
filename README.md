@@ -60,7 +60,7 @@ Pick your use case to jump straight to the docs, tools, and source folders:
 | **Conferencing & rooms** | WebRTC, SFUs | [`@moq/room`](js/room), [`@moq/publish`](js/publish), [`@moq/watch`](js/watch), [`moq-webrtc`](rs/moq-webrtc), [`moq-relay`](rs/moq-relay) | [vs WebRTC](https://doc.moq.dev/concept/use-case/conferencing) |
 | **Voice & video AI** | WebRTC, WebSockets | [Python `moq-rs`](py/moq-rs), [`@moq/watch`](js/watch), [`@moq/publish`](js/publish), [`@moq/json`](js/json) | [MoQ for AI](https://doc.moq.dev/concept/use-case/ai) |
 | **Live streaming & distribution** | HLS, DASH | [`moq-relay`](rs/moq-relay), [`@moq/watch`](js/watch), [`moq-hls`](rs/moq-hls), [`moq-transcode`](rs/moq-transcode), [`moq-archive`](rs/moq-archive) | [vs HLS/DASH](https://doc.moq.dev/concept/use-case/distribution) |
-| **Contribution & ingest** | RTMP, SRT, RTSP, WHIP | [OBS plugin](cpp/obs), [GStreamer](rs/moq-gst), [`moq-cli`](rs/moq-cli), [`moq-rtmp`](rs/moq-rtmp), [`moq-srt`](rs/moq-srt), [`moq-rtsp`](rs/moq-rtsp) | [vs RTMP/SRT](https://doc.moq.dev/concept/use-case/contribution) |
+| **Contribution & ingest** | RTMP, SRT, RTSP, WHIP | [OBS (`moq-dev/obs`)](https://github.com/moq-dev/obs), [GStreamer](rs/moq-gst), [`moq-cli`](rs/moq-cli), [`moq-rtmp`](rs/moq-rtmp), [`moq-srt`](rs/moq-srt), [`moq-rtsp`](rs/moq-rtsp) | [vs RTMP/SRT](https://doc.moq.dev/concept/use-case/contribution) |
 | **Robotics & teleoperation** | WebRTC, raw RTP | [`moq-net`](rs/moq-net), [`moq-video`](rs/moq-video), [`moq-audio`](rs/moq-audio), [`moq-json`](rs/moq-json), [C++](cpp/moq), [Python](py/moq-rs) | [Concepts](https://doc.moq.dev/concept/) |
 | **Interactive & real-time data** | WebSockets, DataChannels | [`moq-net`](rs/moq-net), [`@moq/net`](js/net), [`moq-json`](rs/moq-json), [`@moq/json`](js/json) | [moq-lite](https://doc.moq.dev/concept/moq-lite) |
 
@@ -72,7 +72,7 @@ Ready-to-run binaries and plugins ([docs](https://doc.moq.dev/bin/)):
 
 - **[`moq-relay`](rs/moq-relay)** ([docs](https://doc.moq.dev/bin/relay/)): scalable relay server with RAM caching, JWT auth, multi-region clustering, HTTP/metrics, and zero-downtime upgrades.
 - **[`moq-cli`](rs/moq-cli)** (`moq`, [docs](https://doc.moq.dev/bin/cli)): all-in-one CLI media router to pipe FFmpeg, capture cameras and screens natively, play in a window, transcode ABR ladders on demand, record to S3/MP4, and [inspect relays](https://doc.moq.dev/bin/inspect). Capture, windowed playback, and transcoding are off by default: build with the `capture`, `play`, and `transcode` Cargo features (see [`rs/moq-cli/Cargo.toml`](rs/moq-cli/Cargo.toml)).
-- **Plugins & studio**: [OBS Studio plugin](cpp/obs) ([docs](https://doc.moq.dev/bin/obs)), [GStreamer plugin](rs/moq-gst) ([docs](https://doc.moq.dev/bin/gstreamer)), and [moq-studio](https://github.com/moq-dev/studio) (native GPU streaming studio).
+- **Plugins & studio**: [OBS Studio plugin & ingest router](https://github.com/moq-dev/obs) ([docs](https://doc.moq.dev/bin/obs)), [GStreamer plugin](rs/moq-gst) ([docs](https://doc.moq.dev/bin/gstreamer)), and [moq-studio](https://github.com/moq-dev/studio) (native GPU streaming studio).
 - **Drop-in gateways**: bridge legacy stacks via `moq import` / `moq export` or embed the Rust crates directly: [WebRTC (WHIP/WHEP)](rs/moq-webrtc) ([docs](https://doc.moq.dev/bin/webrtc)), [HLS/DASH](rs/moq-hls) ([docs](https://doc.moq.dev/bin/hls)), [RTMP/E-RTMP](rs/moq-rtmp) ([docs](https://doc.moq.dev/bin/rtmp)), [SRT](rs/moq-srt) ([docs](https://doc.moq.dev/bin/srt)), [RTSP](rs/moq-rtsp), and [MPEG-TS](rs/moq-mux) ([docs](https://doc.moq.dev/bin/ts)).
 
 ### Libraries & Bindings
@@ -176,5 +176,3 @@ Licensed under either:
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
 - MIT license ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
-
-**Exception:** the OBS plugin under [`cpp/obs/`](cpp/obs) is licensed under **GPL-2.0-or-later** (see [`cpp/obs/LICENSE`](cpp/obs/LICENSE)), because it links OBS Studio's `libobs`, which is GPL-2.0. This is a separately-distributable work; per GPLv2 its presence in this repository is mere aggregation and does not affect the MIT/Apache licensing of the rest of the project. `libmoq` and the other moq crates remain MIT/Apache.

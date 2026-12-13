@@ -2065,6 +2065,7 @@ mod tests {
 	use super::*;
 
 	fn importer() -> Import {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		Import::new(broadcast, catalog.reserve())
@@ -2101,6 +2102,7 @@ mod tests {
 
 	/// An import of `count` copies of the test file's audio track, returning their ids.
 	fn initialized_tracks(passthrough: bool, count: u32) -> (Import, Vec<u32>, moq_net::cache::Pool) {
+		let _clock = crate::clock::mock();
 		use mp4_atom::Decode;
 		let mut info = moq_net::broadcast::Info::new();
 		info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024 * 1024));
