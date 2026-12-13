@@ -329,6 +329,10 @@ impl Holdings for TrackState {
 		self.cache_state().lookup.range(from..).next().map(|(&key, _)| key)
 	}
 
+	fn places(&self, time: u64) -> bool {
+		(self.cache_state().lookup.range(..=time).next_back()).is_none_or(|(_, slot)| slot.places(time))
+	}
+
 	fn complete(&self) -> bool {
 		// A finished lite-07 copy still served takes what it can't place from its upstream,
 		// which its session asks (see [`Subscriber::asks`]).

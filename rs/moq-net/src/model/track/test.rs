@@ -18329,17 +18329,14 @@ fn a_time_start_on_an_empty_track_asks_its_handler() {
 }
 
 /// A live group placing an empty track's time start before its lookup answers places it as
-/// with no handler, and the lookup is no longer wanted; one left unanswered as its handler
-/// goes waits on a group again.
+/// with no handler, and the lookup is no longer wanted.
 #[test]
 #[cfg(feature = "async")]
 fn a_live_group_places_an_empty_tracks_time_start_first() {
-	let range = || replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]);
 	let waiter = kio::Waiter::noop();
-
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(range());
+	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]));
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
 	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
 		panic!("the time start asks for its group");
@@ -18347,19 +18344,37 @@ fn a_live_group_places_an_empty_tracks_time_start_first() {
 	write_group(&producer, 4);
 	assert_eq!(drain_groups(&mut subscriber), [4]);
 	assert_eq!(start.wanted(), None, "the live group answered it");
+}
 
+/// A handler answering an empty track's time start with a group below the time, still open,
+/// places the start only once that group's frames or End say where it ends: one ending whole
+/// before the time starts the reader at its End, never at the group.
+#[test]
+#[cfg(feature = "async")]
+fn an_open_group_answering_an_empty_tracks_time_start_waits_for_its_end() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(range());
+	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(1700))]));
+	let start = |subscriber: &mut Subscriber| subscriber.resolved_range(0).map(|resolved| resolved.start);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	drop(dynamic);
-	write_group(&producer, 4);
-	write_group(&producer, 3);
+	let waiter = kio::Waiter::noop();
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the time start asks for its group");
+	};
+	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
+		.unwrap();
+	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "its end is unknown");
+	assert_eq!(start(&mut subscriber), None);
+	group.finish_at(1400).unwrap();
+	drop(fill);
 	assert_eq!(
 		drain_groups(&mut subscriber),
-		[4],
-		"placed by the first group to arrive"
+		Vec::<u64>::new(),
+		"the time lies past it"
 	);
+	assert_eq!(start(&mut subscriber), Some(1400));
 }
 
 /// A handler that can tell which group holds a time, as from an index, answers a time

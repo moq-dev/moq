@@ -546,12 +546,12 @@ describe("Window", () => {
 	});
 
 	test("a time start before any group looks up while it waits", () => {
-		for (const answered of [false, true]) {
+		for (const abandoned of [false, true]) {
 			const held = new Keys([]);
 			held.looks = true;
 			const window = new Window([range(time(500n))], undefined, held);
 			expect(window.lookups()).toEqual([{ time: 500n, floor: 0n }]);
-			if (!answered) {
+			if (abandoned) {
 				expect(window.found(500n, { kind: "unanswered" }, held)).toBe(true);
 				expect(window.lookups()).toHaveLength(0);
 			}

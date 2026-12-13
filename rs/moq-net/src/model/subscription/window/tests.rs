@@ -897,20 +897,20 @@ fn a_time_start_is_not_looked_up_without_a_history() {
 /// group again, as with no handler.
 #[test]
 fn a_time_start_before_any_group_looks_up_while_it_waits() {
-	for answered in [false, true] {
+	for abandoned in [false, true] {
 		let mut keys = Keys {
 			looks_up: true,
 			..Keys::default()
 		};
 		let mut window = Window::new(&[range(time(500), None)], None, &keys);
 		assert_eq!(window.lookups().collect::<Vec<_>>(), [(500, 0)]);
-		if !answered {
+		if abandoned {
 			assert!(window.found(500, Found::Unanswered, &keys));
 			assert_eq!(window.lookups().count(), 0);
 		}
 		keys.held.insert(400);
 		assert!(window.settle(Some(400), &keys));
-		assert_eq!(window.lookups().count(), 0, "answered: {answered}");
+		assert_eq!(window.lookups().count(), 0, "abandoned: {abandoned}");
 		keys.held.insert(300);
 		window.settle(Some(400), &keys);
 		assert_eq!(
@@ -920,7 +920,7 @@ fn a_time_start_before_any_group_looks_up_while_it_waits() {
 				end: None,
 				floored: true
 			})],
-			"answered: {answered}"
+			"abandoned: {abandoned}"
 		);
 	}
 }

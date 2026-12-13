@@ -5416,6 +5416,10 @@ export class Subscriber {
 				return { runs, mark };
 			},
 			nextStart: (from) => keys[keyIndex(keys, from)],
+			places: (time) => {
+				const index = keyIndex(keys, time + 1n);
+				return index === 0 || placesAt(producer, keys[index - 1], time);
+			},
 			// Only once the producer is gone: a group held below a reached end may still start.
 			complete: () => state.closed.peek() !== undefined,
 			// A received copy's handler is its session, which fetches by group alone.
@@ -5559,11 +5563,10 @@ export class Subscriber {
 		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
-		let moved = this.#lookUp();
-		if (this.#window.settle(latest, this.#holdings())) {
-			moved = true;
-			if (this.#window.lookups().length > 0) this.#lookUp();
-		}
+		// Settle first, as the Rust `Cursor` syncs before it looks up: a group already held places a
+		// time start ahead of a lookup's answer, and a lookup it superseded is withdrawn.
+		let moved = this.#window.settle(latest, this.#holdings());
+		if (this.#lookUp()) moved = true;
 		if (moved) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();

@@ -609,6 +609,12 @@ export interface Holdings {
 	containing(time: bigint, budget: number): Containing;
 	/** The lowest group held starting at or after `from`. */
 	nextStart(from: bigint): bigint | undefined;
+	/**
+	 * Whether the group held containing `time` proves it: one still open short of the time may yet
+	 * end before it, as a lookup's probe waits to see. Absent for always. Mirrors the Rust
+	 * `Holdings::places`.
+	 */
+	places?(time: bigint): boolean;
 	/** Whether nothing more can arrive here, so a time start nothing contains reaches back to the oldest group rather than wait. */
 	complete(): boolean;
 	/**
@@ -1110,9 +1116,14 @@ export class Window {
 		for (const entry of tried) {
 			// Every key waiting on one time waits under the widest budget among their ranges.
 			const containing = holdings.containing(entry.time, this.#widestOf(entry.keys));
+			// A group its lookup accepted may still be open: the lookup's probe places it.
+			const probing = [...entry.keys].some((key) => this.#spans.get(key)?.looking);
 			let start: bigint;
 			let floored: boolean;
-			if (typeof containing === "object") [start, floored] = [containing.at, true];
+			if (typeof containing === "object" && probing && holdings.places?.(entry.time) === false) {
+				this.#waiting.put(entry);
+				continue;
+			} else if (typeof containing === "object") [start, floored] = [containing.at, true];
 			// The group holding it is older than any held, or nothing can arrive.
 			else if (containing === "before" || complete) [start, floored] = [0n, false];
 			else {
