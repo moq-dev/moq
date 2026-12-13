@@ -8,7 +8,7 @@ Non-goals:
 
 - Counting in the merge queue. A count is not worth holding a landing, but it is worth holding a deploy.
 - Hardware counters or wall-clock timing per landing. Byte-identical binaries differ by up to about 9% in cycles per instruction, from where the binary's pages land ([moq-dev/moq#10021 comment](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)). Nightly's paired timing stays weekly signal.
-- Benches swole cannot count exactly (threaded, I/O). Triage bisects those locally with `swole bisect`.
+- Benches swole cannot count exactly (threaded, I/O). Triage bisects those locally with `git bisect run` over `swole bench`.
 - A rise at a release's own commit that a later landing in the same batch range offsets. A batch compares only its range's ends, so once a batch has counted past a cut's commit, a row that rose there and fell back by the batch's head passes, and the cut ships the rise. This is the per-range promise applied to releases (decided 2026-12-06, [comment](https://github.com/moq-dev/moq/pull/10288#issuecomment-7464781668)).
 
 ## Plan
@@ -36,6 +36,8 @@ Decided 2026-12-06 (maintainer, on [moq-dev/moq#10272](https://github.com/moq-de
 
 Decided 2026-12-06 (maintainer, revisiting a review finding on [moq-dev/moq#10272](https://github.com/moq-dev/moq/pull/10272) it had accepted): ✅ a moq-owned m0 gate in the [release checks](/quest/m3/ci/release-checks.md) holds every release while `main`'s `quest/m0/` holds a quest, since kixel-ai/quest dropped its `quest check --release` on 2026-12-04 and a red batch moves the checkpoint past its range once its m0 quest is filed (rejected: accepting that a release count rerun after that batch passes on an empty range while the regression's quest is open).
 
+Decided 2026-12-12 (maintainer, `/quest-run`, [moq-dev/moq#11433](https://github.com/moq-dev/moq/issues/11433)): ✅ bisect regressions to their culprit landing using swole's `git bisect run` recipe (`kixel-ai/swole` `docs/agent-workflow.md`) over `swole sim --benchmarks <regressed> --allow-missing`, exiting 125 on unmeasurable steps, since [kixel-ai/swole#317](https://github.com/kixel-ai/swole/pull/317) deleted `swole bisect` (rejected: restoring `swole bisect`, depending on Kixel Quest's bisector, dropping culprit naming).
+
 Why, from the evaluation done the same day:
 
 - **swole's exact counts settled every real question:**
@@ -43,7 +45,7 @@ Why, from the evaluation done the same day:
   - The counts corrected Nightly's wall clock: +11% was really +2.3% ([moq-dev/moq#9747](https://github.com/moq-dev/moq/pull/9747)), and +27% was really +1.5% ([moq-dev/moq#9272](https://github.com/moq-dev/moq/pull/9272)).
   - Agent triage settled 16 real regressions from 10-27 to 12-01 (9 fixed, 7 accepted), typically filed a day after landing and settled within about 2 days. Its first suspect was sometimes wrong.
 - **The automated loop never produced anything acted on.** Kixel Quest's filer and bisector opened 51 bot PRs and none merged. Every regression it filed came from CodSpeed, none from swole, and all 64 bisect branches failed, because each step dispatched a whole Nightly or Instructions run. It was retired in [kixel-ai/kixel.quest#312](https://github.com/kixel-ai/kixel.quest/pull/312) on 2026-11-30. Since then nothing reads the nightly counts.
-- **Counting in one run fixes that.** Counting both ends of a range in one run, from one swole worktree, needs no stored series and no matching fingerprints across runs. `swole bisect` then halves the range locally, counting only the regressed benchmark at each step.
+- **Counting in one run fixes that.** Counting both ends of a range in one run, from one swole worktree, needs no stored series and no matching fingerprints across runs. `git bisect run` then halves the range locally over `swole sim --benchmarks <regressed> --allow-missing`, counting only the regressed benchmark at each step.
 
 This README's own work, after the children:
 
