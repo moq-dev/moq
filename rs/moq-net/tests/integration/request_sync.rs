@@ -142,7 +142,6 @@ async fn a_local_broadcast_waits_only_for_a_fresh_session_to_sync() {
 		route.announce().unwrap();
 		let _link = link(version, &far, &near, false).await;
 
-		let start = kio::clock::Instant::now();
 		let request = near.consume().request("live", None);
 		// Covers what the request does, so it shares the session's ask rather than add one.
 		let mut routes = near
