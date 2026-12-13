@@ -3115,8 +3115,11 @@ impl Producer {
 			inflated,
 			end: 0,
 		};
-		if !owned && state.content.is_some() {
-			state.canonicalize(state.next_index - 1, &mut entry)?;
+		if !owned
+			&& state.content.is_some()
+			&& let Err(err) = state.canonicalize(state.next_index - 1, &mut entry)
+		{
+			return Err(self.abort_conflict(state, (), err));
 		}
 		// The slot was reserved and charged by `charge_partial` above.
 		state.push(entry);
@@ -3169,7 +3172,7 @@ impl Producer {
 	/// error if the group was already aborted.
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
 		if let Err(err) = self.check_end(end) {
-			let _ = self.handle.close_aborted(err.clone());
+			let _ = self.handle.abort(err.clone());
 			return Err(err);
 		}
 		self.end(Some(end))
@@ -3253,8 +3256,8 @@ impl Producer {
 		}
 	}
 
-	/// Fail the group with a whole frame that another copy of it holds differently, and tell
-	/// the track once `track`, the lock frame 0's check reads it under, is released. A
+	/// Fail the group with a frame that another copy of it holds differently, and tell the
+	/// track once `track`, any track lock frame 0's check reads it under, is released. A
 	/// compressed group already took the frame into its history, which no reader gets.
 	fn abort_conflict<T>(&self, state: kio::Mut<'_, GroupState>, track: T, err: Error) -> Error {
 		self.handle.commit_abort(state, err.clone());

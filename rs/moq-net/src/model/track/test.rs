@@ -2069,6 +2069,26 @@ async fn a_dropped_frame_writer_reclaims_its_group_at_once() {
 	);
 }
 
+/// An end below the group's latest frame fails the group, and the track reclaims the slot at
+/// once, as [`group::Producer::abort`] does.
+#[test]
+fn a_refused_end_reclaims_its_group_at_once() {
+	let producer = Producer::new(Arc::new(broadcast::Info::default()), "test", Info::timed());
+	let mut group = producer.create_empty(group::Info { start: 10 }).unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(30).unwrap(), b"x".as_slice()))
+		.unwrap();
+	assert!(producer.state.read().cache_state().lookup.contains_key(&10));
+	assert!(matches!(
+		group.finish_at(20),
+		Err(Error::Stream(StreamError::TimestampMismatch))
+	));
+	assert!(
+		!producer.state.read().cache_state().lookup.contains_key(&10),
+		"reclaimed at once"
+	);
+}
+
 /// A copy failed by a frame another copy holds differently tells the track at once, as an
 /// abort does, once the track lock frame 0's check read under is released.
 #[kio::test]
