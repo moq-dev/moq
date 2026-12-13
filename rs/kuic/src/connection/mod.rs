@@ -2226,6 +2226,26 @@ impl<R: Route> Conn<R> {
 		});
 	}
 
+	pub fn set_congestion(&mut self, now: Instant, factory: Arc<dyn congestion::Factory + Send + Sync>) {
+		// Paths opened or migrated to later build from the config too.
+		Arc::make_mut(&mut self.config).congestion = factory;
+		let config = &self.config;
+		let rng = &mut self.rng;
+		let ack_frequency = &self.ack_frequency;
+		let target = self.bandwidth_probe.target();
+		self.paths.for_each_mut(|p| {
+			p.rebuild_congestion(now, || rng.random(), config);
+			ack_frequency.sync_controller(&mut p.data);
+			bandwidth_probe::report_target(&mut *p.data.congestion, target);
+			if let Some((_, prev)) = p.prev.as_deref_mut() {
+				ack_frequency.sync_controller(prev);
+				bandwidth_probe::report_target(&mut *prev.congestion, target);
+			}
+		});
+		// The new window and pacer may allow what the old ones held back.
+		self.streams.waits.wake_transmit();
+	}
+
 	#[cfg(test)]
 	pub(crate) fn path_changed(&mut self, now: Instant) {
 		let path = R::data_path(self);

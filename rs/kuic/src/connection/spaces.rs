@@ -127,6 +127,8 @@ pub(crate) struct NumberSpace {
 	pub(super) ecn_feedback: frame::EcnCounts,
 	/// The highest CE count reported by an ACK of a packet sent marked on an earlier path. Such a
 	/// packet's mark is counted by then, so only CE marks up to this count may be that path's.
+	/// Swapping the controller raises it by every mark the packets sent before could still bring
+	/// (`Path::rebuild_congestion`), so the old controller's marks never reach the new one.
 	pub(super) ecn_prior_ce: u64,
 
 	/// The time the most recently sent retransmittable packet was sent.
