@@ -1,16 +1,18 @@
-# [M] A trunk catches up inside its delay after an outage
+# [L] An outage's losses don't hold a trunk below its rate
 
 ## Goal
 
-After a link outage in either direction, an MPEG-TS trunk catches up inside
-its `moq export ts --delay`, graded on the relay matrix of
-[moq-dev/moq#8559](https://github.com/moq-dev/moq/issues/8559) (`--delay`
-2 s, 5.75 s, and 11.71 s), and the outage doesn't leave smoothed RTT inflated.
-Today a 5 s outage leaves the relay unheard for about 2 s after the link
-returns, on its backed-off probe timer, so what it produces after the return
-misses a 2 s delay. A two-way outage raises smoothed RTT from 105 ms to between
-0.74 and 0.99 s. The consumer is MPEG-TS trunks, which compete with SRT on
-outage loss.
+Once a link outage in either direction ends and a probe finds the path, the
+congestion controller's response to the outage's losses doesn't hold an
+MPEG-TS trunk below its multiplex's rate, so what it produces after the return
+reaches the subscriber inside a 2 s `moq export ts --delay` behind a short
+queue too. Graded on the relay matrix of
+[moq-dev/moq#8559](https://github.com/moq-dev/moq/issues/8559) by
+`just rs quic-sim`'s `tests::outage::measure`: a trunk catches up inside a
+delay when everything produced from the link's return on reaches the
+subscriber within it. Today it misses two of its 18 cells, both short-queued
+(`cake`-like) at 2 s: relay→subscriber, and both ways. The consumer is
+MPEG-TS trunks, which compete with SRT on outage loss.
 
 ## Plan
 
@@ -33,15 +35,42 @@ the RTT fix (rejected: cap at 2^1 to meet the old "within about one RTT"
 wording, which the import agent wrote rather than the maintainer; cap at 2^2
 without regrading; RTT fix only).
 
-[moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562) carries the
-RTT fix, a Data-space backoff cap, and `rs/kuic/src/tests/outage.rs`, which
-grades the matrix in simulation: a trunk catches up inside a delay when
-everything produced from the return on reaches the subscriber within it. No
-cap meets every cell. Short-queued, the 2 s cell fails one-way toward the
-subscriber and both ways at every cap, because the congestion controller's
-response to the outage's losses holds the rate under the multiplex's for 1 to
-2.5 s after the path is found. The PR's `## Waiting` holds that decision and
-the cap's cost on a peer that keeps talking without acknowledging.
+Decided 2026-12-13 (maintainer,
+[moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562#issuecomment-7676607926)):
+✅ land the Data-space PTO backoff cap (2^2, with a bare PING past it) and the
+RTT fix in #11562, and rewrite this quest to what remains: an outage's losses
+holding a trunk below its rate (rejected: fix the congestion response in
+#11562 too; delete this quest and accept the short-queued 2 s misses).
+
+Measured on [moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562)
+(`tests::outage::measure`, seeds 0–2: 20 Mb/s, 100 ms RTT, a 9.95 Mb/s
+multiplex served newest group first, a 5 s outage, short-queued and
+bufferbloated). The probe now finds the path 0.07–0.43 s after the return, and
+every bufferbloated cell and every 5.75 s and 11.71 s cell passes. What misses
+2 s short-queued is the rate after the path is found (traced on seed 0 at
+3534c12e1d, while probes past the cap still carried data):
+
+- **Relay→subscriber** (0.00–0.94 s of post-return video misses 2 s): the
+  relay declares persistent congestion (RFC 9002 §7.6), and `kongest::bbr3`'s
+  `on_loss` collapses the window to `min_pipe_cwnd`, 4 packets (5.8 KB at
+  0.8 s). It regrows to 293 KB by 1.7 s, and the restart then loses packets in
+  the 15 ms queue. Video produced 30 ms after the return arrived 2.13 s after
+  it.
+- **Both ways** (1.21–1.23 s misses 2 s): no collapse, but BBR's window holds
+  at 42–45 KB, its bandwidth estimate drops from 2.50 to 1.75 MB/s, and it
+  delivers about 3 Mb/s for 2.5 s, until its next bandwidth probe raises the
+  window at 2.9 s.
+
+The same seeds before #11562 (uncapped backoff, no RTT fix) met 9 of 18 cells,
+the relay going unheard for 1.89–2.37 s after the return.
+
+The fix belongs in `kongest`'s loss response after a blackout (persistent
+congestion's collapse, and BBR's short-term loss bounds `bw_shortterm` and
+`inflight_shortterm`), not the probe timer. Grade it on the two missing cells
+without losing any of the other 16, keep `tests::outage`'s gate tests green,
+and check `just bench-cc`'s scorecard for the controller every connection
+runs. A departure from an RFC 9002 or BBR draft requirement is the
+maintainer's call.
 
 Public API: none. Wire: none.
 

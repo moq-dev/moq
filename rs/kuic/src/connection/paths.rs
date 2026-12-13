@@ -282,7 +282,8 @@ pub(super) struct Path<R: Route> {
 	pub(super) app_limited: bool,
 	/// Outgoing spin bit state
 	pub(super) spin: bool,
-	/// A PING-only probe is owed that skips the congestion window and pacer
+	/// A PING-only probe is owed that skips the congestion window and pacer, for a keep-alive or
+	/// a probe timeout at the Data space's backoff cap
 	pub(super) keep_alive_probe: bool,
 	/// The time we send next bundled ACK
 	///
@@ -293,7 +294,7 @@ pub(super) struct Path<R: Route> {
 	/// Since when its congestion controller has held back data ready to send, and how
 	pub(super) congestion_wait: Option<(Instant, CongestionLimit)>,
 	/// The packet numbers of the latest [`MAX_TRACKED_PROBES`](super::MAX_TRACKED_PROBES)
-	/// keep-alive probes, oldest first; the next one forgets the oldest, so a peer that never
+	/// bare PING probes, oldest first; the next one forgets the oldest, so a peer that never
 	/// acknowledges leaves no more than that many in the sent history
 	pub(super) keep_alive_probes_sent: VecDeque<u64>,
 	pub(super) stats: PathStats,

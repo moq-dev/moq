@@ -425,6 +425,16 @@ fn unacknowledging_peer_keeps_probes_within_the_window() {
 	assert!(excess <= bound, "{excess} bytes past the window, past {bound}");
 }
 
+/// Past its backoff cap a probe timeout sends a bare PING, of which only the latest 32 stay
+/// tracked, so a peer that keeps talking without acknowledging stops growing what is in flight
+#[test]
+fn capped_probe_timeouts_stop_growing_the_sent_history() {
+	let _guard = subscribe();
+	let early = unacknowledged_excess(false, 14);
+	let late = unacknowledged_excess(false, 28);
+	assert!(late <= early, "{late} bytes past the window after 28 s, {early} after 14 s");
+}
+
 /// A short header, PING, IMMEDIATE_ACK, padding for header protection and the AEAD tag
 const PROBE_SIZE: u64 = 64;
 

@@ -2640,8 +2640,17 @@ impl<R: Route> Conn<R> {
 				true => 1,
 				false => 2,
 			};
-		let numbers = &mut self.paths[path].spaces[space];
-		numbers.loss_probes = numbers.loss_probes.saturating_add(count);
+		let p = &mut self.paths[path];
+		// At its cap the timeout no longer backs off, so data-bearing probes to a peer that keeps
+		// talking without acknowledging would grow the sent history without bound. A bare PING finds
+		// a path that came back as fast, and only the latest `MAX_TRACKED_PROBES` stay tracked.
+		match space == SpaceId::Data && p.pto_count >= MAX_DATA_BACKOFF_EXPONENT {
+			true => p.keep_alive_probe = true,
+			false => {
+				let numbers = &mut p.spaces[space];
+				numbers.loss_probes = numbers.loss_probes.saturating_add(count);
+			}
+		}
 		if space != SpaceId::Data {
 			// The whole unacknowledged handshake flight goes in the probe, both spaces coalesced
 			// (RFC 9002 §6.2.4), rather than the fired space's oldest packet padded out: a server
@@ -3139,14 +3148,14 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	/// Send the PING probe [`Self::probe`] queued, ahead of anything the congestion window
-	/// or pacer holds back
+	/// Send the PING probe [`Self::probe`] or a probe timeout at its backoff cap queued, ahead of
+	/// anything the congestion window or pacer holds back
 	///
-	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
-	/// can fall past the idle timeout, so the probe skips both, as a PTO's probe skips the window;
-	/// the send rate cap, a local policy rather than the path's, still holds it. It carries
-	/// a PING and, when negotiated, IMMEDIATE_ACK. Without stream data it adds only a few dozen
-	/// bytes per probe interval until the idle timeout closes the connection. Probes stay tracked
+	/// A dead path leaves the window full of packets nothing acknowledges, and the handshake's
+	/// backed-off PTO can fall past the idle timeout, so the probe skips both, as a PTO's probe
+	/// skips the window; the send rate cap, a local policy rather than the path's, still holds it.
+	/// It carries a PING and, when negotiated, IMMEDIATE_ACK. Without stream data it adds only a
+	/// few dozen bytes per probe until the idle timeout closes the connection. Probes stay tracked
 	/// so an outage's losses count toward persistent congestion, but only the latest
 	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
 	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
@@ -6473,7 +6482,8 @@ const MAX_BACKOFF_EXPONENT: u32 = 16;
 /// RFC 9002 §6.2.1 doubles it without bound, but nothing arrives during an outage, so only a
 /// probe finds a path that came back: unbounded, a 5 s outage leaves the path unused for about
 /// 2 s after its return, which costs a trunk under a short playout delay. Persistent congestion
-/// still collapses the window, and the idle timeout still closes a path that stays dead.
+/// still collapses the window, and the idle timeout still closes a path that stays dead. A probe
+/// timeout at the cap sends a keep-alive's bare PING rather than data.
 const MAX_DATA_BACKOFF_EXPONENT: u32 = 2;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
@@ -6541,9 +6551,9 @@ const MIN_ACKS_ALONE_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 16 + 1 + 8 + 8 + 8 + 
 /// An unvalidated path's datagram may be this small, as one answering a migrated peer's PING.
 const MIN_SHORT_PACKET_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 32;
 
-/// The most keep-alive probes kept in the sent history: every probe of an outage up to `hard`
-/// unless `soft` is under a sixteenth of it, and under 1.5 KB past the congestion
-/// window from a peer that keeps talking without acknowledging
+/// The most bare PING probes, keep-alive or past the PTO backoff cap, kept in the sent history:
+/// every probe of an outage up to `hard` unless `soft` is under a sixteenth of it, and under
+/// 1.5 KB past the congestion window from a peer that keeps talking without acknowledging
 const MAX_TRACKED_PROBES: usize = 32;
 
 /// The most a keep-alive probe takes, which the send rate cap must allow before it goes: a short
