@@ -76,6 +76,8 @@ pub(crate) async fn run(
 			output,
 			// No window, so the catalog's ranking decides.
 			viewport: tokio::sync::watch::channel(None).1,
+			// Aborted before the network tasks stop, so the origin outlives it.
+			stop: Default::default(),
 		}
 		.run(),
 	);

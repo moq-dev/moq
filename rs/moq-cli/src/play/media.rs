@@ -39,6 +39,8 @@ pub(super) struct Media<O: Output> {
 	pub(super) output: O,
 	/// The window's orientation, `None` while square or without a window.
 	pub(super) viewport: tokio::sync::watch::Receiver<Option<Orientation>>,
+	/// Cancelled before the origin closes, ending the wait for the broadcast.
+	pub(super) stop: tokio_util::sync::CancellationToken,
 }
 
 impl<O: Output> Media<O> {
@@ -51,12 +53,12 @@ impl<O: Output> Media<O> {
 		output.send(event);
 	}
 
-	/// Follow the path until the player aborts this task, which it does before closing the
-	/// origin: each identity that comes online replaces what is playing, and going offline
-	/// lets what is playing finish while waiting for the next one.
+	/// Follow the path until `stop` is cancelled: each identity that comes online replaces
+	/// what is playing, and going offline lets what is playing finish while waiting for the
+	/// next one.
 	async fn play(mut self) -> anyhow::Result<()> {
 		let path = moq_net::Path::new(&self.broadcast)?;
-		let mut follow = crate::follow::Follower::new(&self.origin, path, std::future::pending())?;
+		let mut follow = crate::follow::Follower::new(&self.origin, path, self.stop.clone().cancelled_owned())?;
 		// The device belongs to the player, so replacing a broadcast never waits
 		// for it to close and reopen. Each sink adapts its own rate and layout.
 		let device = tokio::sync::OnceCell::new();
@@ -1858,6 +1860,7 @@ mod tests {
 			drained: Default::default(),
 			output,
 			viewport: tokio::sync::watch::channel(None).1,
+			stop: Default::default(),
 		}
 	}
 

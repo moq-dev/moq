@@ -62,3 +62,66 @@ async fn stopping_ends_the_wait() {
 		.unwrap();
 	assert!(first.is_none() && second.is_none());
 }
+
+/// Over a session, a relay's claim covering the path is handed out as a broadcast whose catalog
+/// it refuses before the publisher starts: the source waits for the publisher taking over.
+#[tokio::test(start_paused = true)]
+async fn a_relayed_refusal_waits_for_the_publisher() {
+	let mut config = moq_net::transport::memory::Config::default();
+	config.protocol = Some("moq-lite-06".into());
+	let (client, server) = moq_net::transport::memory::pair(config);
+	let relay = moq_tokio::origin::spawn();
+	let claim = relay.claim("demo", moq_net::origin::RouteOptions::default()).unwrap();
+	let published = relay.consume();
+	let accepting = tokio::spawn(async move {
+		let (session, driver) = moq_net::Server::new()
+			.with_publisher(published)
+			.accept(moq_net::clock::Instant::now(), server)
+			.await
+			.unwrap();
+		tokio::spawn(moq_net::clock::run(driver));
+		session
+	});
+	let local = moq_tokio::origin::spawn();
+	let (_session, driver) = moq_net::Client::new()
+		.with_subscriber(local.clone())
+		.connect(moq_net::clock::Instant::now(), client)
+		.await
+		.unwrap();
+	tokio::spawn(moq_net::clock::run(driver));
+	let _relayed = accepting.await.unwrap();
+
+	let consumer = local.consume();
+	let format = moq_mux::catalog::CatalogFormat::Hang;
+	let serving = tokio::spawn(async move {
+		super::serving(
+			&consumer,
+			moq_net::Path::from_static("demo"),
+			format,
+			std::future::pending(),
+		)
+		.await
+	});
+	let request = kio::clock::timeout(Duration::from_secs(10), claim.requested())
+		.await
+		.expect("the catalog reaches the claim")
+		.unwrap();
+	request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+	// Idle until the refusal reached the follower and it waits for the next identity.
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(!serving.is_finished(), "a refusal ended the wait");
+
+	let route = relay.route("demo", moq_net::origin::RouteOptions::default()).unwrap();
+	let _catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+	route.announce().unwrap();
+	let source = kio::clock::timeout(Duration::from_secs(10), serving)
+		.await
+		.expect("the publisher is served")
+		.unwrap()
+		.unwrap()
+		.expect("the wait was not stopped");
+	kio::clock::timeout(Duration::from_secs(10), source.catalog::<()>(format))
+		.await
+		.expect("the catalog answers")
+		.expect("the publisher serves its catalog");
+}

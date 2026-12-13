@@ -184,14 +184,13 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		output_path,
 		config,
 	};
-	// Biased so the session's error wins over the follower it stops.
-	tokio::select! {
-		biased;
-		res = session.closed() => Ok(res?),
-		res = following.run(async {
+	// The follower stops once the session closes, whose error is the verdict.
+	following
+		.run(async {
 			let _ = session.closed().await;
-		}) => res,
-	}
+		})
+		.await?;
+	Ok(session.closed().await?)
 }
 
 /// Each source identity owns a fresh derivative, so its timestamps and track names never

@@ -323,8 +323,12 @@ pub async fn export(
 		};
 		// Wait for a covering route rather than asking on the spot: a recording started beside
 		// its publisher, or over a session that discovers only watched paths, sees no route yet.
-		let mut follow = crate::follow::Follower::new(&scoped, moq_net::Path::new(&name)?, stop.cancelled_owned())?;
-		if follow.next().await.is_none() {
+		let path = moq_net::Path::new(&name)?;
+		let format = moq_mux::catalog::CatalogFormat::Hang;
+		if crate::follow::serving(&scoped, path, format, stop.cancelled_owned())
+			.await?
+			.is_none()
+		{
 			return Ok(());
 		}
 		let broadcaster = server

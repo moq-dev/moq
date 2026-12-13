@@ -160,11 +160,10 @@ pub async fn connect_export(
 	let (connect, key) = parse_url(&url)?;
 	// Wait for the broadcast to be served before dialing; the FLV export resolves any
 	// referenced sibling broadcast through the same origin.
-	let mut follow = crate::follow::Follower::new(&origin, name.clone(), stop.cancelled_owned())?;
-	let Some(broadcast) = follow.next().await else {
+	let format = moq_mux::catalog::CatalogFormat::default();
+	let Some(source) = crate::follow::serving(&origin, name.clone(), format, stop.cancelled_owned()).await? else {
 		return Ok(());
 	};
-	let source = moq_mux::Source::new(origin, broadcast);
 
 	// The stream key is the ingest credential, so log the URL without it instead.
 	tracing::info!(url = %connect.url, %name, "RTMP client pushing");

@@ -397,12 +397,11 @@ async fn follow_report(
 	mut line: impl FnMut(hang::health::Observer, serde_json::Value) -> anyhow::Result<Option<String>>,
 ) -> anyhow::Result<()> {
 	let mut stdout = tokio::io::stdout();
-	let mut follow = crate::follow::Follower::new(&origin, moq_net::Path::new(&path)?, stop.cancelled_owned())?;
-	let Some(broadcast) = follow.next().await else {
+	let served = moq_net::Path::new(&path)?;
+	let Some(source) = crate::follow::serving(&origin, served, CatalogFormat::Hang, stop.cancelled_owned()).await?
+	else {
 		return Ok(());
 	};
-	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
-	let source = moq_mux::Source::new(origin, broadcast);
 	let mut catalog = Some(source.catalog::<()>(CatalogFormat::Hang).await?);
 	// The catalog's answer settled the source, so the stats track and the observer read the
 	// identity that supplied it.

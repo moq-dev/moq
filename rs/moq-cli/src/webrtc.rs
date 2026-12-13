@@ -129,12 +129,11 @@ pub async fn connect_export(
 ) -> anyhow::Result<()> {
 	// Wait for the broadcast to be served before dialing; the egress resolves any referenced
 	// sibling broadcast through the same origin.
-	let mut follow = crate::follow::Follower::new(&origin, moq_net::Path::new(&name)?, stop.cancelled_owned())?;
-	let Some(broadcast) = follow.next().await else {
+	let path = moq_net::Path::new(&name)?;
+	let format = moq_mux::catalog::CatalogFormat::Hang;
+	let Some(source) = crate::follow::serving(&origin, path, format, stop.cancelled_owned()).await? else {
 		return Ok(());
 	};
-	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
-	let source = moq_mux::Source::new(origin, broadcast);
 
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHIP client pushing");
 	notify_ready();

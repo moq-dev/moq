@@ -301,9 +301,11 @@ struct Shutdown {
 /// other stages.
 #[derive(Default)]
 struct Recordings {
-	/// Cancelled once the process stops, telling every recording to finish its file and every
-	/// follower to stop waiting for its broadcast.
+	/// Cancelled to tell every recording to finish its file.
 	finish: CancellationToken,
+	/// Cancelled before the MoQ side detaches, after any drain, telling every follower to stop
+	/// waiting for its broadcast: the origin closing next fails each wait at once.
+	detach: CancellationToken,
 	tasks: JoinSet<anyhow::Result<()>>,
 }
 
@@ -657,9 +659,8 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	})
 	.await;
 
-	// Even on a setup error, and before detaching closes the origin, which a waiting follower
-	// cannot tell from a refusal.
-	recordings.finish.cancel();
+	// Even on a setup error.
+	recordings.detach.cancel();
 	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
 	result
 }
@@ -976,7 +977,7 @@ fn spawn_export(
 	}
 
 	if let Some(container) = export.sink.container() {
-		let stop = recordings.finish.clone();
+		let stop = recordings.detach.clone();
 		let (tasks, finish) = match container.output {
 			Some(_) => (&mut recordings.tasks, recordings.finish.clone()),
 			None => (tasks, CancellationToken::new()),
@@ -1005,7 +1006,7 @@ fn spawn_export(
 		});
 		tasks.spawn(async move { run_container(consumer, name, args, echo, finish, stop).await });
 	} else {
-		let stop = recordings.finish.clone();
+		let stop = recordings.detach.clone();
 		match export.sink {
 			ExportSink::Hls(args) => {
 				let name = require_broadcast(name, "export hls")?;
@@ -1067,7 +1068,7 @@ fn spawn_export(
 /// Subscribe to `name` from the Origin and write it to stdout or record it, publishing feedback
 /// beside it where the catalog solicits it when `echo` is set. A recording returns once
 /// `finish` is cancelled, after finishing its file. Waits for the broadcast to be served until
-/// `stop` is cancelled.
+/// either is cancelled.
 async fn run_container(
 	consumer: moq_net::origin::Consumer,
 	name: String,
@@ -1080,14 +1081,19 @@ async fn run_container(
 
 	// Wait for the broadcast to be served; the export resolves any sibling broadcast a
 	// rendition's `broadcast` field references (e.g. "./source") through the same origin.
-	let mut follow = follow::Follower::new(&consumer, moq_net::Path::new(&name)?, stop.cancelled_owned())?;
-	// A recording's `finish` is `stop`, so it ends a wait that recorded nothing.
-	let Some(broadcast) = follow.next().await else {
+	let path = moq_net::Path::new(&name)?;
+	let finished = finish.clone();
+	let stop = async move {
+		tokio::select! {
+			() = stop.cancelled() => {}
+			() = finished.cancelled() => {}
+		}
+	};
+	let Some(source) = follow::serving(&consumer, path, catalog, stop).await? else {
 		return Ok(());
 	};
 
-	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
-	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, broadcast), catalog, args).with_finish(finish);
+	let subscribe = Subscribe::new(source, catalog, args).with_finish(finish);
 	let Some(echo) = echo else {
 		return subscribe.run().await;
 	};
