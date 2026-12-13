@@ -2049,3 +2049,64 @@ fn a_claim_too_long_to_export_yields_to_the_next() {
 		assert_eq!(router.pick_for(&broadcast, Some(6)), Some(picked), "len={len}");
 	}
 }
+
+/// Every claim lost at once, a scoped upstream waits out the debounce shown the claim it
+/// may be told, unavailable, rather than told at once it went: the marked claim the
+/// debounce prefers is skipped for it.
+#[test]
+fn an_upstream_waits_out_the_debounce_on_the_claim_it_was_shown() {
+	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+	open(&mut router, 2, Role::Routing(node(2)));
+	router
+		.connect(
+			6,
+			Port {
+				upstream: true,
+				..port(Role::Scoped(vec![p(ROOT)]))
+			},
+		)
+		.unwrap();
+	router.recv(6, Msg::Edited).unwrap();
+	let ask = Edit {
+		remove: Vec::new(),
+		add: vec![p(ROOT)],
+	};
+	router.edit(6, ask).unwrap();
+
+	let broadcast = (p("live"), 7);
+	// Node 4's claim, cheap, crossed a marked link on its way; node 5's, dearer, did not.
+	for (origin, cost, marked) in [(4, 1, true), (5, 5, false)] {
+		router.recv(2, route(origin, 2, cost)).unwrap();
+		let Change::Live(claimed) = claim(run(1), 0) else {
+			unreachable!()
+		};
+		let claims = Msg::Claims {
+			origin: node(origin),
+			changes: vec![(broadcast.clone(), Change::Live(Claim { marked, ..claimed }))],
+			floor: 1,
+		};
+		router.recv(2, claims).unwrap();
+	}
+	let told = |out: &[(usize, Msg<u64, Run>)]| {
+		(out.iter())
+			.filter(|(to, _)| *to == 6)
+			.filter_map(|(_, msg)| match msg {
+				Msg::Announce { changes } => Some(changes.clone()),
+				_ => None,
+			})
+			.flatten()
+			.collect::<Vec<_>>()
+	};
+	let shown = told(&router.drain());
+	assert!(
+		matches!(shown.last(), Some((_, Change::Live(claim))) if !claim.marked && !claim.unavailable),
+		"{shown:?}"
+	);
+
+	router.disconnect(2);
+	let shown = told(&router.drain());
+	assert!(
+		matches!(shown.last(), Some((_, Change::Live(claim))) if !claim.marked && claim.unavailable),
+		"shown node 5's claim unavailable: {shown:?}"
+	);
+}

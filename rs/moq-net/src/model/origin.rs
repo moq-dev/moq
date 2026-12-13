@@ -1107,7 +1107,9 @@ fn lite06_hops_before(hops: &Hops, claimant: u64) -> usize {
 /// TEMPORARY MIGRATION (lite-06 -> lite-07): whether a scoped upstream is told the claim
 /// of exported way `entry`. `Router::stands` tells it the closest claim it may be told,
 /// whichever claimant's: one no marked link reached, whose chain fits the hop limit once
-/// this relay stamps it. `hops` names the claimant past the chain, so it never undercounts.
+/// this relay stamps it. `hops` names the claimant past the chain and this always counts
+/// the stamp, so it overcounts on purpose: at the boundary it may keep a redundant minted
+/// claim, never suppress a route wrongly.
 fn upstream_visible(entry: &RouteEntry) -> bool {
 	!entry.marked && entry.link != Link::Upstream && entry.hops.len() + 1 < kixel_net::route::MAX_HOPS
 }

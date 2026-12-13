@@ -979,8 +979,8 @@ pub struct Router<N, I, A> {
 	waiting: BTreeMap<Broadcast<I>, Instant>,
 	/// When the reader began showing each claim unavailable, which the debounce runs from.
 	since: BTreeMap<Broadcast<I>, Instant>,
-	/// What each waiting claim showed.
-	gone: BTreeMap<Path, BTreeMap<I, Gone<N, A>>>,
+	/// What each waiting claim showed, in the order neighbours are told it.
+	gone: BTreeMap<Path, BTreeMap<I, Vec<Gone<N, A>>>>,
 	/// The claims lost in this input, with their claimants, until `refresh` keeps what
 	/// a waiting claim showed.
 	dropped: BTreeMap<Broadcast<I>, Vec<Gone<N, A>>>,
@@ -3344,14 +3344,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						} else {
 							self.since.insert(broadcast.clone(), since);
 							let item = was.item.clone();
-							// The claim it showed: of those just lost, one with its item, by
-							// precedence and claimant as an unreachable one is shown.
-							let gone = (self.dropped.get(broadcast).into_iter().flatten())
-								.min_by_key(|gone| {
-									(gone.claim.item != item, precedence(&gone.claim.item), gone.claimant)
-								})
-								.cloned();
-							if let Some(gone) = gone {
+							// The claims it showed: those just lost, the ones with its item
+							// first, then by precedence and claimant as an unreachable one is
+							// shown. Each neighbour is told the first it may be told.
+							let mut gone: Vec<_> =
+								(self.dropped.get(broadcast).into_iter().flatten()).cloned().collect();
+							gone.sort_by_key(|gone| {
+								(gone.claim.item != item, precedence(&gone.claim.item), gone.claimant)
+							});
+							if !gone.is_empty() {
 								(self.gone.entry(path.clone()).or_default()).insert(identity.clone(), gone);
 							}
 							self.waiting.insert(broadcast.clone(), at);
@@ -3539,11 +3540,18 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 							..claim.clone()
 						},
 					),
-					// Lost, and waiting out the debounce: what it showed, to every asker alike.
+					// Lost, and waiting out the debounce: the first of what it showed that
+					// `peer` may be told, as `tellable` admits a claim still held.
 					None => {
-						let (from, gone) =
-							(tier.iter()).find_map(|(from, _)| Some((from, self.gone.get(from)?.get(identity)?)))?;
-						if gone.source.is_some_and(same) || hidden(gone.source) {
+						let (from, gone) = (tier.iter()).find_map(|(from, _)| {
+							let gone = self.gone.get(from)?.get(identity)?.iter().find(|gone| {
+								!hidden(gone.source)
+									&& !(port.upstream && gone.claim.marked)
+									&& gone.claim.fits(self.me.relay, self.forwards)
+							})?;
+							Some((from, gone))
+						})?;
+						if gone.source.is_some_and(same) {
 							return None;
 						}
 						(from, gone.claim.clone())
