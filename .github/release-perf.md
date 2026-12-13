@@ -1,5 +1,67 @@
 # Release performance comparison
 
+## lite-07 bounded reads (2026-12-13)
+
+Decided 2026-12-13 (maintainer, on
+[moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571#issuecomment-7679452616)):
+a lite-07 read of one held group is accepted at its current cost, about 1.0M
+instructions per group on the relay backend against lite-06 FETCH's 455k to
+643k. Rejected: specializing the shared cursor for one exact position, and
+redesigning it.
+
+- **Protocol cost, accepted.** lite-07 has no FETCH: it asks for a held group
+  with a `SUBSCRIBE` bounded to it, so each hop opens a bidi stream for the
+  request and a uni stream for the group, four on a cold relay miss. lite-06's
+  FETCH carried the group inline on its one bidi stream. No cursor work removes
+  that floor, and lite-06 FETCH no longer exists to pair against.
+- **Amortized by spans.** `session_delivery_fetch_range` and
+  `session_delivery_fetch_frames` read one group per request, the shape lite-07
+  doesn't amortize. `session_delivery_fetch_span` reads the same bursts through
+  one bounded subscription each: at 16 groups a group costs 195k to 375k, below
+  lite-06 FETCH's per-group cost.
+- **Accidental cost, deferred.** The shared setup and lock-pass wins found
+  while measuring (coalescing `TrackRun::poll_track`'s passes, registering drop
+  and miss state lazily, and counting admission once at setup) belong to
+  [the track-lock quest](/quest/0.22.x/relay-track-lock.md), since every
+  subscription pays them.
+
+Swole sim instructions per group read (round total over viewers times burst),
+relay backend at `06312c8703`, lite-07. The lite-06 column is
+[moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571)'s historical
+sweep on
+[35e6841f4f](https://github.com/moq-dev/moq/commit/35e6841f4fdd52d025490d7e8a2d0af40609c7f2).
+
+| Shape (publishers / viewers / burst or frames) | `fetch_range` | `fetch_span` | lite-06 FETCH |
+| --- | ---: | ---: | ---: |
+| 1 / 1 / burst 2 | 1,005,716 | 703,299 | |
+| 1 / 1 / burst 16 | 1,026,737 | 355,456 | |
+| 1 / 16 / burst 2 | 575,546 | 396,472 | |
+| 1 / 16 / burst 16 | 547,951 | 195,581 | |
+| 16 / 1 / burst 2 | 1,008,574 | 703,048 | |
+| 16 / 1 / burst 16 | 1,028,068 | 354,430 | |
+| 16 / 16 / burst 2 | 1,108,020 | 801,145 | 642,866 |
+| 16 / 16 / burst 16 | 1,115,044 | 374,500 | |
+
+| `fetch_frames` (publishers / viewers / frames) | lite-07 | lite-06 FETCH |
+| --- | ---: | ---: |
+| 1 / 1 / 4 | 1,007,113 | 454,553 |
+| 1 / 1 / 256 | 7,199,447 | |
+| 1 / 16 / 4 | 611,495 | |
+| 1 / 16 / 256 | 3,808,019 | |
+| 4 / 1 / 4 | 1,007,700 | |
+| 4 / 1 / 256 | 7,197,012 | |
+| 4 / 16 / 4 | 718,338 | |
+| 4 / 16 / 256 | 4,498,699 | |
+
+Rerun on an x86_64 Linux host (swole's simulator fingerprints only x86_64):
+
+```sh
+mkdir -p .tmp
+run_swole() { quest gate nix develop --command nix run --inputs-from . swole -- "$@" -- -p moq-relay --features test-support --bench session; }
+run_swole list | grep 'fetch_.*lite-07' >.tmp/rows
+run_swole sim --benchmarks .tmp/rows --report .tmp/sweep.json
+```
+
 ## Chat startup loss (2026-11-27)
 
 The groups `main` lost while `chat`'s 2,000 viewers joined were two things:
