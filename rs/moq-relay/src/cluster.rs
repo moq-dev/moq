@@ -2664,6 +2664,19 @@ impl Cluster {
 		let client = self
 			.peer_client(!shared, None)
 			.context("cluster peers configured but the dial template is unusable")?;
+		// A static peer no transport carries would only be redialed forever; refuse it here.
+		// Named by key, never by URL, so an inline `?jwt=` stays out of the error.
+		let own = node.as_deref().map(PeerKey::canonicalize);
+		let undialable = self.shared.config.connect.iter().find_map(|peer| {
+			let target = DialTarget::from_peer(peer).ok()?;
+			let err = client.dialable(&target.url).err()?;
+			(own.as_ref() != Some(&target.key)).then_some((target.key, err))
+		});
+		if let Some((key, err)) = undialable {
+			// Closed, not dropped, so a corrected start can bind a fixed `[connect]` port again.
+			client.close().await;
+			return Err(anyhow::Error::new(err).context(format!("--cluster-connect peer {key} can't be dialed")));
+		}
 		self.shared_mut().dial = shared.then(|| Arc::new(client));
 
 		// After everything fallible, so a failed start leaves no credential behind.
@@ -2994,7 +3007,7 @@ impl Cluster {
 			};
 			dial.disconnected();
 
-			// An attempt ends in an error, its own reconnects having given up, or drained.
+			// An attempt ends in an error, its own reconnects having given up, or drained or undialable.
 			let err = match result {
 				Ok(()) => return Ok(()),
 				Err(err) => err,
@@ -3061,6 +3074,18 @@ impl Cluster {
 				(client, Some(held))
 			}
 		};
+
+		// Startup refuses such a static peer. One from `api.url` or the LAN arrives later and
+		// would fail every redial alike, so it is logged once and left undialed.
+		let dialable = addrs
+			.as_slice()
+			.iter()
+			.map(|addr| client.dialable(addr.url()))
+			.reduce(Result::or);
+		if let Some(Err(err)) = dialable {
+			tracing::warn!(%err, "cluster peer can't be dialed; skipping it");
+			return Ok(());
+		}
 
 		let Dialed {
 			import,
@@ -5489,6 +5514,56 @@ mod tests {
 		};
 		let started = new_cluster(config).unwrap().start().await.expect("start");
 		assert!(started.standalone());
+	}
+
+	/// A static peer no transport of the dial template carries fails startup, naming the
+	/// peer and its scheme, rather than being redialed forever.
+	#[tokio::test]
+	async fn an_undialable_static_peer_fails_startup() {
+		moq_tokio::crypto::install_default();
+		for (peer, websocket) in [
+			("ftp://peer.example/", None),
+			("iroh://peer.example/", None),
+			("wss://peer.example/", Some(false)),
+		] {
+			let config = Config {
+				connect: vec![Peer::new("https://ok.example/"), Peer::new(peer)],
+				..Default::default()
+			};
+			let mut connect = moq_tokio::connect::Config::default();
+			connect.websocket.enabled = websocket;
+			let cluster = new_cluster(config)
+				.expect("cluster")
+				.with_connect(connect, Default::default());
+			let Err(err) = cluster.start().await else {
+				panic!("{peer} started");
+			};
+			let err = format!("{err:#}");
+			let scheme = peer.split("://").next().unwrap();
+			assert!(err.contains("peer.example"), "{peer}: {err}");
+			assert!(err.contains(&format!("{scheme}://")), "{peer}: {err}");
+		}
+	}
+
+	/// A peer from `api.url` or the LAN that no transport carries is skipped after one
+	/// attempt rather than redialed forever.
+	#[tokio::test(start_paused = true)]
+	async fn an_undialable_late_peer_is_not_redialed() {
+		moq_tokio::crypto::install_default();
+		let cluster = new_cluster(Config::default())
+			.expect("cluster")
+			.with_connect(Default::default(), Default::default());
+		let target = DialTarget::parse("ftp://peer.example/").unwrap();
+		let own = tokio::sync::watch::Sender::new(None);
+		let credential = Credential::new(&target, own.subscribe(), &no_token());
+		let dial = cluster.shared.nodes.dial(&target.key);
+		kio::clock::timeout(
+			Duration::from_secs(3600),
+			cluster.clone().run_remote(&target, credential, &dial),
+		)
+		.await
+		.expect("an undialable peer is still being redialed")
+		.expect("skipped");
 	}
 
 	/// A start that fails binds no dial socket, so a corrected start on the same
