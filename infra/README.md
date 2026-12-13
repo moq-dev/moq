@@ -45,9 +45,9 @@ moq.sh also deploys from CI (`.github/workflows/moq-sh.yml`): on a push to
 `release` that touches `infra/moq-sh/`, and after every `moq-cli` release.
 Its `CLOUDFLARE_API_TOKEN` secret holds account Workers Scripts Write and
 Account Settings Read, plus Workers Routes Write on the `moq.sh` zone, which
-`wrangler deploy` needs because it checks the `moq.sh` custom domain on every
-deploy. If a deploy is rejected, the error names the missing permission group:
-add it to the token, then rerun with `gh workflow run moq-sh.yml --ref release`.
+`wrangler deploy` needs to check the custom domain on every deploy. That can
+update the existing worker but not create one, so a new worker's first deploy
+runs by hand under a maintainer's `wrangler login`.
 
 ## Write credentials
 
@@ -266,14 +266,19 @@ refresh, and counts the CI bucket's 14 days from the newest; both buckets
 delete a superseded or expired version a day later.
 
 The Worker logs a read B2 answers with a 5xx or 429, or never answers, and
-treats it as a miss: the other bucket can still serve the path, and otherwise
-the 404 is non-cacheable so Nix builds from source. A 401 or 403, a rejected
-key, fails the request; the account sets no storage or download cap (Caps &
-Alerts), which would otherwise also answer 403. Any other refusal, such as a
-key too long, is a plain miss. A body that fails after it starts streaming
-resumes with a ranged read guarded by the first response's etag (a few times,
-then the stream errors), since a reset connection makes Nix disable the whole
-cache for a minute.
+treats it as inconclusive: the other bucket can still serve the path, and
+otherwise the answer is a non-cacheable 503 with `Retry-After`, since Nix
+caches a 404 narinfo as missing for an hour whatever `Cache-Control` says.
+Nix retries the 503 and, with `fallback = true` (which `flake.nix` sets),
+builds from source. A 401 or 403 fails the request only when its S3 code is
+`SignatureDoesNotMatch` or `InvalidAccessKeyId`, a rejected key; B2 answers a
+reached cap (Caps & Alerts) with `AccessDenied`, so any other refusal is
+inconclusive too. Any other answer, such as a key too long, is a plain 404. A
+body that fails after it starts streaming resumes with a ranged read whose
+answer must carry the first response's ETag and continue at the bytes already
+sent (a few times, then the stream errors), since a reset connection makes Nix
+disable the whole cache for a minute. The check replaces `If-Match`, which
+Cloudflare doesn't forward on a Worker's subrequests, failing its signature.
 
 Nix only trusts paths signed by the key in `flake.nix`, so the signing key is
 the trust boundary, not the bucket keys. It lives in the `cache-write`

@@ -10,4 +10,4 @@ export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLO
 # - link traffic with a shared broadcast tree or independent trees for tracks
 # - warmth's path joins, asking, advertising, and ranked readers over fixed shapes, 400 churned meshes per arm on three kinds of mesh, and growth over cores, edges per core, drones, and up to 4096 broadcasts.
 # The tables are the output, so a passing test prints them too, each as it finishes.
-just rs test --profile=sweep -p kixel-net --release --run-ignored only --success-output immediate -E 'test(/^route::tests::(anycast|multicast|multicast_cost|warmth)::benchmark_/)'
+just rs test --profile=sweep -p kixel-net --release --lib --run-ignored only --success-output immediate -E 'test(/^route::tests::(anycast|multicast|multicast_cost|warmth)::benchmark_/)'

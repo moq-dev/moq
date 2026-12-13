@@ -16,7 +16,9 @@ failed` and `resume failed` at those timestamps: a resume cap hit means R2
 itself kept failing, which the B2 move
 ([moq-dev/moq#9625](https://github.com/moq-dev/moq/pull/9625)) changed, and no hop in between remains to fix. That
 move replaced `bucket.get` with a signed `fetch`, carrying the resume over as
-a `Range` request guarded by `If-Match` on the first response's etag; on B2,
+a `Range` request whose answer must carry the first response's ETag and
+continue at the bytes already sent ([moq-dev/moq#11471](https://github.com/moq-dev/moq/pull/11471)
+dropped the `If-Match` guard, whose signature Cloudflare's subrequests broke); on B2,
 a cap hit means reads kept failing on the Worker-to-B2 path, from transport errors as well as B2 responses; the logged error shows which.
 
 Decided 2026-11-25 (maintainer, /quest-run): ✅ an agent deploys `main`'s
