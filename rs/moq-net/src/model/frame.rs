@@ -1438,12 +1438,23 @@ impl Producer {
 		self.done = true;
 	}
 
-	/// Abort the frame and its group with `err`, for a session tearing down a frame whose
-	/// stream failed here rather than at the peer.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	/// Abort the frame and its group with `err`.
+	#[cfg(test)]
 	pub(crate) fn abort_with(mut self, err: Error) {
 		let group = self.group.as_mut().expect("frame owns its group");
 		let _ = group.handle().abort(err);
+		self.done = true;
+	}
+
+	/// Give the frame and its group up as the transport evicted its stream here mid-frame:
+	/// lost to the cache, as [`crate::group::Handle::evict_received`] says.
+	#[cfg(feature = "async")]
+	pub(crate) fn evict(mut self) {
+		self.group
+			.as_mut()
+			.expect("frame owns its group")
+			.handle()
+			.evict_received();
 		self.done = true;
 	}
 

@@ -4759,7 +4759,8 @@ impl TrackState {
 		else {
 			return false;
 		};
-		let served = slot.copies().any(|held| !held.is_copy(copy) && !held.is_aborted());
+		// As `Slot::serving` judges: a back-cut copy holds only part of the group.
+		let served = (slot.copies()).any(|held| !held.is_copy(copy) && !held.is_aborted() && !held.back_cut());
 		match served {
 			// Another copy still serves the key, so nothing is lost.
 			true => {
