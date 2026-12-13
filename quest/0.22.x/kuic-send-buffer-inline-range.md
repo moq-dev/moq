@@ -15,7 +15,7 @@ Decided 2026-12-13 (maintainer, `/quest-plan` from MsQuic and `quicst` research)
 
 Current waste verified in tree:
 - `SendBuffer::ack` (`rs/kuic/src/connection/send_buffer.rs:75-112`) unconditionally inserts into `self.acks` (`RangeSet(BTreeMap<u64, u64>)`) and immediately calls `self.acks.pop_min()` when `range.start == base_offset`. Every active stream allocates a `BTreeMap` leaf node on its very first in-order ACK and holds it until drop, even with zero reordering.
-- `RangeSet` (`rs/kuic/src/range_set/btree_range_set.rs`) is used in only four places (`SendBuffer.acks`, `SendBuffer.retransmits`, `Observations.ranges`, `StreamsState.skipped`) — all almost always empty or holding 1–4 ranges, yet each allocates a `BTreeMap` node on first insert.
+- `RangeSet` (`rs/kuic/src/range_set/btree_range_set.rs`) is used in only four places (`SendBuffer.acks`, `SendBuffer.retransmits`, `Observations.ranges`, `StreamsState.skipped`), all almost always empty or holding 1-4 ranges, yet each allocates a `BTreeMap` node on first insert.
 
 Implementation guidance:
 1. **In-order prefix fast path (`rs/kuic/src/connection/send_buffer.rs`)**: In `SendBuffer::ack`, when `range.start == base_offset` and `self.acks.is_empty()` (or after advancing `base_offset` directly by `range.end - range.start` and then draining any now-contiguous `self.acks` prefix), advance `unacked_segments` directly without inserting `range` into `self.acks`. Also skip `self.retransmits.remove(...)` when `self.retransmits.is_empty()`.

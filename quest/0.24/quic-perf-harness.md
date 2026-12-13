@@ -10,7 +10,7 @@ Non-goals: Nightly CI integration, benchmarking `mondain/quicst`, Docker-contain
 
 Decided 2026-12-13 (maintainer, `/quest-plan` from MsQuic and `quicst` research): ✅ build a local on-demand `just bench-quic-perf` running `kuic` on both `moq-uring` and `moq-tokio` against pinned Nix/source builds of `msquic` (`secnetperf`) and `picoquic` (rejected: adding `quicst` as a third external pin; using Docker `quic-interop-runner` images whose container netns overhead skews loopback numbers).
 
-Why: today every `moq` QUIC benchmark compares `kuic` only against earlier commits of `kuic`. Speaking ALPN `perf` lets one unmodified client drive every server (and vice versa) across `kuic` (`moq-uring` + `moq-tokio`), `msquic`, and `picoquic` on equal footing — avoiding toy non-GSO harnesses and surfacing cross-stack transport cliffs (such as 64-segment GSO bursts overflowing `picoquic`'s default 212 KiB socket receive buffer).
+Why: today `bench/cc-sim` (`just bench-cc`) compares virtual-clock congestion control across Rust stacks (`kuic`, `moq-noq-proto`, `quinn-proto`), while real-socket QUIC benchmarks only compare `kuic` against earlier commits of `kuic`. Speaking ALPN `perf` lets one unmodified client drive every server (and vice versa) across `kuic` (`moq-uring` + `moq-tokio`), `msquic`, and `picoquic` on equal footing, avoiding toy non-GSO harnesses and surfacing real-socket cross-stack cliffs (such as 64-segment GSO bursts overflowing `picoquic`'s default 212 KiB socket receive buffer).
 
 Implementation guidance:
 1. **ALPN `perf` binary (`rs/moq-bench` or a non-published workspace bin)**:

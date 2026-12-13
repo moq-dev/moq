@@ -10,7 +10,7 @@ Non-goals: PGO on PRs or the merge queue, `moq-cli` or FFI libraries, Windows/ma
 
 Decided 2026-12-13 (maintainer, `/quest-plan` from MsQuic research): ✅ measure PGO on `moq-relay` (trained on `bench-relay` workloads) and wire it into Linux release builds in `release-binary.yml` and `docker.yml` only if it clears a `>= 5%` CPU win (rejected: also PGO-ing `moq-cli`; local-only measurement without release workflow integration).
 
-Why: MsQuic ships PGO-optimized builds trained on throughput/RPS/HPS workloads (`docs/PGO.md`), commonly recovering 10–20% CPU on branch-heavy QUIC/TLS/routing state machines with zero source complexity. Because release workflows only run on release tags (never PRs or merge queue), a two-pass release build has zero impact on developer velocity if the win justifies it.
+Why: MsQuic ships PGO-optimized builds trained on throughput/RPS/HPS workloads (`docs/PGO.md`), commonly recovering 10–20% CPU on branch-heavy QUIC/TLS/routing state machines with zero source complexity. Neither PRs nor the merge queue run `release-binary.yml` or `docker.yml`, though `.github/workflows/nightly.yml` (`release-moq-relay` and `release-docker`) exercises both nightly, so nightly build time and runner cost must be weighed alongside the CPU win.
 
 Implementation guidance:
 1. **Repeatable local PGO build and measurement**:
@@ -18,7 +18,7 @@ Implementation guidance:
    - Run at least 5 alternating A/B trials under `/tmp/moq-bench.lock` on a quiet Linux host, reporting median and range for relay CPU/frame, throughput, binary size, and build time, plus error counts.
 2. **Decision gate (`>= 5%` CPU win past noise)**:
    - **If `< 5%` or within noise**: do not complicate release workflows; record the measured table in the PR, drop the workflow edits, and delete this quest.
-   - **If `>= 5%` past noise**: wire the two-pass PGO train+build into `.github/workflows/release-binary.yml` (scoped to `CRATE == 'moq-relay'` on native Linux runners `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, skipping cross-compiled targets) and `.github/workflows/docker.yml`, ensuring `llvm-tools` comes from the pinned `rust-toolchain.toml` toolchain and verifying the resulting binary passes smoke tests (`just test`).
+   - **If `>= 5%` past noise**: wire the two-pass PGO train+build into `.github/workflows/release-binary.yml` (scoped to `CRATE == 'moq-relay'` on native Linux runners `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, skipping cross-compiled targets) and `.github/workflows/docker.yml`, factoring in nightly dry-run cost from `.github/workflows/nightly.yml` (`release-moq-relay` and `release-docker`), ensuring `llvm-tools` comes from the pinned `rust-toolchain.toml` toolchain, and verifying the resulting binary passes smoke tests (`just test`).
 
 Public API: none. Wire: none.
 
