@@ -33,7 +33,7 @@ use crate::quic::driver::{
 	events,
 	forward::Forward,
 	mutex::Mutex,
-	runtime::{Slot, wrap_udp_socket},
+	runtime::{Payload, Slot, wrap_udp_socket},
 	udp_transmit,
 	work_limiter::WorkLimiter,
 };
@@ -785,7 +785,11 @@ fn respond(transmit: kuic::Transmit, response_buffer: &[u8], slot: &Slot) {
 	// it doesn't access the data pointer at all.
 	let waker = unsafe { Waker::from_raw(NOOP) };
 	let mut cx = Context::from_waker(&waker);
-	_ = slot.poll_send(&udp_transmit(&transmit, &response_buffer[..transmit.size]), &mut cx);
+	_ = slot.poll_send(
+		&udp_transmit(&transmit, &response_buffer[..transmit.size]),
+		Payload::Data,
+		&mut cx,
+	);
 }
 
 #[inline]

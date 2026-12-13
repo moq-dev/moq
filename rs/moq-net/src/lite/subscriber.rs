@@ -60,6 +60,8 @@ pub(super) struct SubscriberConfig {
 	/// Bytes of path the peer's lite-07 claims may name at once
 	/// (`session::Limits::announce_bytes`).
 	pub announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	pub tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub viewers: bandwidth::Viewers,
 }
@@ -172,6 +174,8 @@ pub(super) struct Shared {
 	pub(super) announces: crate::session::Slots,
 	/// Bytes of path the peer's lite-07 claims may name at once.
 	announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub(super) viewers: bandwidth::Viewers,
 	/// The identities minted for the paths the peer advertises without one, shared by the
@@ -767,6 +771,7 @@ impl Subscriber {
 			auth: config.auth,
 			announces: config.announces,
 			announce_bytes: config.announce_bytes,
+			tracks: config.tracks,
 			viewers: config.viewers,
 			minted: Default::default(),
 		});
@@ -2969,7 +2974,7 @@ struct TracksRecv {
 	open: crate::transport::open::Open,
 	session: Transport,
 	stream: Option<Stream<Transport, Version>>,
-	/// What the peer lists, by kind then name, each holding an `announces` slot: discovery
+	/// What the peer lists, by kind then name, each holding a `tracks` slot: discovery
 	/// state the peer makes us hold.
 	listed: TracksListed,
 	synced: bool,
@@ -3072,7 +3077,7 @@ impl TracksRecv {
 					if listed.contains_key(&name) {
 						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
-					let slot = source.subscriber.announces.acquire()?;
+					let slot = source.subscriber.tracks.acquire()?;
 					match info {
 						lite::Listed::Track(info) => source.lister.add(name.clone(), crate::track::Info::from(info))?,
 						lite::Listed::Datagrams(info) => source.lister.add(name.clone(), datagram::Info::from(info))?,
