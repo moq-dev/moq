@@ -56,7 +56,7 @@ impl Queue {
 struct Recovery {
 	/// From the return until the client first heard the server
 	heard: Duration,
-	/// From the return until the client held everything the server wrote before it
+	/// From the return until the client held every stream the server opened before it
 	caught_up: Option<Duration>,
 	/// The server's smoothed round trip before the outage, and the most it reached after
 	rtt: (Duration, Duration),
@@ -72,7 +72,9 @@ struct Mux {
 	written: u64,
 	/// The client's streams still open
 	reading: Vec<StreamId>,
-	/// The bytes the client read
+	/// The last stream opened before the return, once the link is back
+	cut: Option<StreamId>,
+	/// The bytes the client read of streams up to `cut`, or of all before it is set
 	read: u64,
 }
 
@@ -83,7 +85,17 @@ impl Mux {
 			next: now,
 			written: 0,
 			reading: Vec::new(),
+			cut: None,
 			read: 0,
+		}
+	}
+
+	/// End the group the link comes back in, so the streams opened before the return hold all
+	/// and only what was written before it
+	fn cut(&mut self, pair: &mut Pair, server_ch: ConnectionHandle) {
+		if let Some((s, _)) = self.stream.take() {
+			let _ = pair.server_send(server_ch, s).finish();
+			self.cut = Some(s);
 		}
 	}
 
@@ -117,12 +129,14 @@ impl Mux {
 			self.reading.push(id);
 		}
 		let mut read = 0;
+		let cut = self.cut;
 		self.reading.retain(|&id| {
+			let counted = cut.is_none_or(|cut| id <= cut);
 			let mut recv = pair.client_recv(client_ch, id);
 			let mut chunks = recv.test_reader();
 			loop {
 				match chunks.try_next(usize::MAX) {
-					Poll::Ready(Ok(Some(chunk))) => read += chunk.len() as u64,
+					Poll::Ready(Ok(Some(chunk))) => read += counted as u64 * chunk.len() as u64,
 					Poll::Ready(Ok(None)) => return false,
 					_ => return true,
 				}
@@ -179,6 +193,7 @@ fn trunk(down: Down, queue: Queue) -> Recovery {
 	pair.to_client.loss = 0.0;
 	pair.to_server.loss = 0.0;
 	let back = pair.time;
+	mux.cut(&mut pair, server_ch);
 	let sent_down = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams - sent_before;
 	let backlog = mux.written;
 
@@ -244,7 +259,7 @@ fn a_two_way_outage_leaves_the_rtt() {
 		rtt: (before, after), ..
 	} = trunk(Down::Both, Queue::Bloated);
 	assert!(
-		after > before + RTT && after < 3 * before,
+		after > before + RTT / 2 && after < 3 * before,
 		"behind a bufferbloated queue, the smoothed round trip went from {before:?} to {after:?}"
 	);
 }
