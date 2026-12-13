@@ -3316,8 +3316,11 @@ impl Cursor {
 						continue;
 					}
 					if !ready!(polled)? {
-						// The feed ended, but a fill still owes a group. Its answer wakes us.
+						// The feed ended, but a fill still owes a group. Its answer wakes us, as
+						// does a group landing first: a publisher's writer may still create one
+						// below the end, which answers no fill.
 						if self.awaits_fill() {
+							let _ = self.poll(waiter, |_| Poll::<Result<()>>::Pending);
 							return Poll::Pending;
 						}
 						// Nothing reads the kept-out keys now: a read polled again asks anew.
