@@ -211,6 +211,17 @@ enum BbrState {
     ProbeRtt,
 }
 
+/// Whether an application-limited sender may fill the current ProbeBW_UP with redundant data
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ProbeFill {
+    /// Not this one: `bw_probe_wait` has not passed since the last one it filled
+    Closed,
+    /// It may, and has not yet
+    Open,
+    /// It has ([`Controller::on_probe_filled`])
+    Filled,
+}
+
 /// Experimental! Use at your own risk.
 ///
 /// Aims for reduced buffer bloat and improved performance over high bandwidth-delay product
@@ -469,10 +480,10 @@ pub(crate) struct Bbr3 {
     /// equivalent to BBR.bw_probe_wait: random wait time before entering probing state again
     bw_probe_wait: Duration,
     /// Whether an application-limited sender may fill the current ProbeBW_UP: the first to run
-    /// `bw_probe_wait` after the last one it filled
-    bw_probe_fill: bool,
-    /// When `bw_probe_fill` was last set
-    bw_probe_fill_stamp: Option<Instant>,
+    /// `bw_probe_wait` after the last one it filled, or the first after a productive one
+    bw_probe_fill: ProbeFill,
+    /// When `bw_probe_fill` last opened, and BBR.bw then, until a productive probe clears it
+    bw_probe_fill_stamp: Option<(Instant, f64)>,
     /// equivalent to BBR.bw_probe_up_rounds: number of rounds that have been executed in probe up
     /// state
     bw_probe_up_rounds: u32,
@@ -564,6 +575,9 @@ pub(crate) struct Bbr3 {
     bw_delay: f64,
     /// C.delivered when the delay bound last acted, which it does once per round trip.
     delay_round_delivered: u64,
+    /// C.delivered when a filled ProbeBW_UP last reached its plateau: a packet sent before it and
+    /// acknowledged since carried that probe's duplicates.
+    filled_probe_delivered: u64,
     /// The RTT-based lossless capacity-drop detector, enabled by [`Config::kbr`], until the peer's
     /// receive timestamps hand `bw_delay` to the delay bound.
     rtt_step_down: Option<RttStepDown>,
@@ -729,7 +743,7 @@ impl Bbr3 {
             ack_rs: None,
             rounds_since_bw_probe: 0,
             bw_probe_wait: Duration::ZERO,
-            bw_probe_fill: false,
+            bw_probe_fill: ProbeFill::Closed,
             bw_probe_fill_stamp: None,
             bw_probe_up_rounds: 0,
             bw_probe_up_acked: 0,
@@ -764,6 +778,7 @@ impl Bbr3 {
             delay: config.delay_bound.then(delay::Detector::default),
             bw_delay: f64::INFINITY,
             delay_round_delivered: 0,
+            filled_probe_delivered: 0,
             rtt_step_down: config.rtt_step_down.then(RttStepDown::default),
             #[cfg(feature = "_ablation")]
             ablation: config.ablation.clone(),
@@ -1149,6 +1164,9 @@ impl Bbr3 {
             }
             BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down(newly_acked) => {
                 self.prev_probe_too_high = false;
+                if self.bw_probe_fill == ProbeFill::Filled {
+                    self.filled_probe_delivered = self.delivered;
+                }
                 self.start_probe_bw_down(now);
             }
             BbrState::ProbeBw(ProbeBwSubstate::Up) => self.maybe_fill_probe_bw_up(now),
@@ -1165,10 +1183,30 @@ impl Bbr3 {
     fn maybe_fill_probe_bw_up(&mut self, now: Instant) {
         let due = self
             .bw_probe_fill_stamp
-            .is_none_or(|stamp| now > stamp.checked_add(self.bw_probe_wait).unwrap_or(stamp));
-        if !self.bw_probe_fill && due {
-            self.bw_probe_fill = true;
-            self.bw_probe_fill_stamp = Some(now);
+            .is_none_or(|(stamp, _)| now > stamp.checked_add(self.bw_probe_wait).unwrap_or(stamp));
+        if self.bw_probe_fill == ProbeFill::Closed && due {
+            self.bw_probe_fill = ProbeFill::Open;
+            self.bw_probe_fill_stamp = Some((now, self.bw));
+        }
+    }
+
+    /// Lets the next ProbeBW_UP fill at once, rather than after `bw_probe_wait`, if this filled
+    /// one raised BBR.bw by [`FULL_BW_GROWTH`]
+    ///
+    /// The wait spares a sender the path holds below its target from refilling a ceiling it
+    /// just found. A climbing probe has not found it: the flat-round check ends one whose rounds
+    /// each grew by less than [`FULL_BW_GROWTH`], as a 1.25x probe's rounds do while capacity
+    /// returns, and waiting seconds after each of those steps would hold the sender below it.
+    fn end_filled_probe(&mut self) {
+        let bw = [self.max_bw, self.bw_shortterm, self.bw_delay]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up)
+            && self.bw_probe_fill == ProbeFill::Filled
+            && let Some((_, from)) = self.bw_probe_fill_stamp
+            && bw >= FULL_BW_GROWTH * from
+        {
+            self.bw_probe_fill_stamp = None;
         }
     }
 
@@ -1228,7 +1266,7 @@ impl Bbr3 {
         if self.has_elapsed_in_phase(self.bw_probe_wait, now)
             || self.is_reno_coexistence_probe_time()
         {
-            self.bw_probe_fill = false;
+            self.bw_probe_fill = ProbeFill::Closed;
             self.start_probe_bw_refill();
             return true;
         }
@@ -1909,6 +1947,7 @@ impl Bbr3 {
 
     /// equivalent to BBRStartProbeBW_DOWN <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     fn start_probe_bw_down(&mut self, now: Instant) {
+        self.end_filled_probe();
         self.reset_congestion_signals();
         self.probe_up_acked_per_inc = u64::MAX;
         self.pick_probe_wait();
@@ -1978,7 +2017,7 @@ impl Bbr3 {
     fn probe_inflight(&self) -> Option<u64> {
         let probing = match self.state {
             BbrState::Startup => self.app_limited_rounds >= MAX_FULL_BW_COUNT,
-            BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill,
+            BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill != ProbeFill::Closed,
             _ => false,
         };
         if !probing || self.min_rtt == Duration::from_secs(u64::MAX) {
@@ -2012,6 +2051,10 @@ impl Bbr3 {
     /// delivery rate measures it. Stop probing and drain in ProbeBW_DOWN. Outside a probe,
     /// growth means the path slowed, so drain faster without discounting the cruising rate.
     ///
+    /// An application-limited sample bounds nothing, as it never lowers BBR.max_bw: the trend
+    /// spans more than the round its signal lands in, so the queue it reports may be gone, as a
+    /// filled probe's or a keyframe's is, and the sample then measured the application instead.
+    ///
     /// Startup, Drain, and ProbeRTT are BBR3's own: Startup ends on its plateau or on loss, and
     /// Drain and ProbeRTT already send below the estimate.
     ///
@@ -2032,7 +2075,9 @@ impl Bbr3 {
         let BbrState::ProbeBw(phase) = self.state else {
             return;
         };
-        self.bw_delay = self.bw_delay.min(delivery_rate);
+        if !rs.is_app_limited {
+            self.bw_delay = self.bw_delay.min(delivery_rate);
+        }
         self.start_probe_bw_down(now);
         if phase != ProbeBwSubstate::Up {
             self.pacing_gain = DELAY_BETA;
@@ -2041,16 +2086,23 @@ impl Bbr3 {
     }
 
     /// Raises `bw_delay` to what Startup and ProbeBW_UP deliver without the queue growing: a
-    /// probe the path carries lifts it a probe gain per round, as it lifts BBR.max_bw.
+    /// probe the path carries lifts it a probe gain per round, as it lifts BBR.max_bw, including
+    /// by an application-limited sample above it.
+    ///
+    /// A filled probe that reached its plateau lifts it by its last duplicates too, acknowledged
+    /// after it ends: they carry its fastest samples, and the application-limited sender has no
+    /// others. A probe that queue growth or loss ended keeps them out, as they may predate a
+    /// drop.
     fn raise_bw_delay(&mut self) {
         let Some(rs) = self.rs else {
             return;
         };
-        let probing = matches!(
-            self.state,
-            BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Up)
-        );
-        if probing && !rs.is_app_limited && rs.delivery_rate > self.bw_delay {
+        let probing = match self.state {
+            BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Up) => true,
+            BbrState::ProbeBw(_) => rs.prior_delivered < self.filled_probe_delivered,
+            BbrState::Drain | BbrState::ProbeRtt => false,
+        };
+        if probing && rs.delivery_rate > self.bw_delay {
             self.bw_delay = rs.delivery_rate;
             self.bound_bw_for_model();
         }
@@ -2217,7 +2269,15 @@ impl Controller for Bbr3 {
     /// data filled. ProbeBW_UP leaves duplicates non-application-limited: its exit needs their
     /// plateau. As in [`Controller::on_app_limited`], a full window marks nothing; ProbeRTT's
     /// skip is left to the transport's own report.
+    ///
+    /// Records that ProbeBW_UP was filled, which [`Self::raise_bw_delay`] and the next fill's
+    /// wait read once it ends.
     fn on_probe_filled(&mut self, in_flight: u64, delivery: &mut Delivery) {
+        if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up)
+            && self.bw_probe_fill == ProbeFill::Open
+        {
+            self.bw_probe_fill = ProbeFill::Filled;
+        }
         if self.state == BbrState::Startup && in_flight < self.cwnd {
             delivery.mark_app_limited(in_flight);
         }
@@ -7569,7 +7629,7 @@ mod test {
         assert_eq!(sim.bbr.probe_inflight(), None, "ProbeBW_DOWN");
         let wait = Duration::from_secs(2);
         let up = |sim: &mut Sim, at_ms: u64| {
-            sim.bbr.bw_probe_fill = false;
+            sim.bbr.bw_probe_fill = ProbeFill::Closed;
             sim.bbr.start_probe_bw_up();
             sim.bbr.bw_probe_wait = wait;
             let at = sim.at(at_ms * MS);
@@ -7746,7 +7806,7 @@ mod test {
         // The bandwidth probe fills over the aged estimate, not over the stale maximum, and so
         // does its offload floor: at the maximum's pacing rate, a 12 KB quantum would fill past both.
         sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Up);
-        sim.bbr.bw_probe_fill = true;
+        sim.bbr.bw_probe_fill = ProbeFill::Open;
         let floor = sim.bbr.offload_budget_at(sim.bbr.smss, 1_200_000.0);
         for rtt_ms in [10, 1] {
             sim.bbr.min_rtt = Duration::from_millis(rtt_ms);
