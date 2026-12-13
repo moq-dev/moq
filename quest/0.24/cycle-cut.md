@@ -38,8 +38,9 @@ before executing it.
   [migration audit](https://github.com/moq-dev/moq/blob/1e1b1a12c5ca1d97c0ea5a16705f66e541cd3ca0/quest/m3/release/migrate-audit.md).
   Rescope `api-review.md` as a lightweight delta pass over only public APIs
   added or changed during `<v>` after `<v>/audit-api.md`'s audited head commit
-  (recorded in `<v+1>/audit-api.md`'s Plan), since `<v>/audit-api.md` already
-  audited `<prev>.x`'s additive changes at the start of `<v>`; rescope the
+  (recorded in `<v+1>/audit-api.md`'s Plan), or everything since the last
+  breaking cut when `<v+1>/audit-api.md` records no audited head, since
+  `<v>/audit-api.md` already audited `<prev>.x`'s additive changes; rescope the
   other three Goals to what changed since the last breaking cut. Give each no
   `## Required`, and add each to this quest's `## Required`.
 - Confirm `main`'s `quest/0/` holds no quest before queueing.
@@ -103,12 +104,12 @@ one (`0.25`):
      [Recurring audits](/quest/README.md) when finished: `quest rm` plus a
      fresh next-run quest in `<v+2>/` gated on `/quest/<v+2>/cycle-cut.md`,
      never `quest mv`.
-   - Breaking API and wire work stays in `<v+1>`, including breaking-phase
-     recurring quests (`audit-api.md`, updating its baseline to the published
-     `<v>.0` cut commit, and `remove-deprecated-apis.md`) and `c-retire.md`
-     (keeping its `c-publish.md` `Required` as `quest mv` rewrites it, or
-     omitting it once `c-publish.md` has finished, and dropping the finished
-     cut's `Required`).
+   - Breaking API and wire work stays in `<v+1>`, dropping the finished cut's
+     `Required` from every quest staying here: breaking-phase recurring quests
+     (`audit-api.md`, updating its baseline to the published `<v>.0` cut
+     commit, and `remove-deprecated-apis.md`) and `c-retire.md` (keeping its
+     `c-publish.md` `Required` as `quest mv` rewrites it, or omitting it once
+     `c-publish.md` has finished).
    - Low-priority work nobody waits on yet -> `<v+2>`.
 3. Move every quest still open in `<prev>.0` and `<prev>.x` (such as
    `test-flakes-N`, `interop-green`, velocity work, still-relevant fixes or
