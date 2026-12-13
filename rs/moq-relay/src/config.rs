@@ -322,15 +322,20 @@ impl Config {
 	) -> anyhow::Result<()> {
 		let mut deprecated = self.deprecated();
 		// A file means a TOML round trip, which resets `#[serde(skip)]` fields, so the
-		// TLS settings an embedder sets programmatically are carried across it.
+		// settings an embedder sets programmatically are carried across it.
 		let programmatic = Programmatic::of(self);
+		let mut parsed = self.clone();
+		// A custom controller has no TOML form, so serializing it would fail the merge.
+		if programmatic.congestion_control.is_some() {
+			parsed.quic.congestion_control = None;
+		}
 		let (merged, resolved) = moq_tokio::cli::Merge {
 			registry: crate::settings(),
 			cli,
 			env,
 			file,
 		}
-		.apply(self.clone())
+		.apply(parsed)
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
 		deprecated.extend(merged.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
@@ -363,13 +368,21 @@ impl Config {
 	}
 }
 
-/// The TLS settings only an embedder can set, which no file or flag spells.
+/// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
 	identity: Option<moq_tokio::tls::Identity>,
 	connect_identity: Option<moq_tokio::tls::Identity>,
 	require: bool,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	listen_implementation: Option<String>,
+	connect_implementation: Option<String>,
+	healthy: Option<moq_tokio::cli::Duration>,
+	/// Only a [`CongestionControl::Custom`] one: a named controller has a TOML spelling,
+	/// so the file or flags may replace it.
+	congestion_control: Option<moq_tokio::quic::CongestionControl>,
+	#[cfg(feature = "test-support")]
+	decline_solicit: (bool, bool),
 }
 
 impl Programmatic {
@@ -381,6 +394,16 @@ impl Programmatic {
 			require: tls.require,
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
+			listen_implementation: config.listen.implementation.clone(),
+			connect_implementation: config.connect.implementation.clone(),
+			healthy: config.connect.backoff.healthy,
+			congestion_control: config
+				.quic
+				.congestion_control
+				.clone()
+				.filter(|cc| matches!(cc, moq_tokio::quic::CongestionControl::Custom(_))),
+			#[cfg(feature = "test-support")]
+			decline_solicit: (config.listen.decline_solicit, config.connect.decline_solicit),
 		}
 	}
 
@@ -391,6 +414,17 @@ impl Programmatic {
 		tls.resolver = self.resolver;
 		config.web.https.resolver = self.https_resolver;
 		config.connect.tls.identity = self.connect_identity;
+		config.listen.implementation = self.listen_implementation;
+		config.connect.implementation = self.connect_implementation;
+		config.connect.backoff.healthy = self.healthy;
+		// A controller the file or flags named wins over the embedder's custom one.
+		if config.quic.congestion_control.is_none() {
+			config.quic.congestion_control = self.congestion_control;
+		}
+		#[cfg(feature = "test-support")]
+		{
+			(config.listen.decline_solicit, config.connect.decline_solicit) = self.decline_solicit;
+		}
 	}
 }
 
@@ -1528,6 +1562,59 @@ max_streams = 64
 		assert_eq!(
 			connect.map(|identity| identity.fingerprint()),
 			Some(outbound.fingerprint())
+		);
+	}
+
+	/// Merging a file keeps every other setting an embedder set in code, including a custom
+	/// congestion controller (which has no TOML form), unless the file names its own.
+	#[test]
+	fn merging_a_file_keeps_programmatic_settings() {
+		if !test_env::Env::without(&["MOQ_QUIC_CONGESTION_CONTROL"]).isolate() {
+			return;
+		}
+		let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
+		let custom: Arc<dyn kongest::Factory + Send + Sync> = Arc::new(kongest::Unlimited);
+		let mut config = parsed.config;
+		config.listen.implementation = Some("listener/1".into());
+		config.connect.implementation = Some("dialer/2".into());
+		config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
+		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(custom.clone()));
+		#[cfg(feature = "test-support")]
+		{
+			config.listen.decline_solicit = true;
+			config.connect.decline_solicit = true;
+		}
+
+		let merge = |config: &mut Config, body: &str| {
+			let file = toml::from_str::<toml::Value>(body).unwrap();
+			let source = moq_tokio::cli::FileSource {
+				path: std::path::Path::new("relay.toml"),
+				value: &file,
+			};
+			config.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
+		};
+
+		let mut kept = config.clone();
+		merge(&mut kept, "[cluster]\nmax_hops = 7\n").unwrap();
+		assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
+		assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
+		assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
+		assert_eq!(
+			kept.connect.backoff.healthy,
+			Some(std::time::Duration::from_secs(7).into())
+		);
+		assert!(matches!(
+			&kept.quic.congestion_control,
+			Some(moq_tokio::quic::CongestionControl::Custom(kept)) if Arc::ptr_eq(kept, &custom)
+		));
+		#[cfg(feature = "test-support")]
+		assert!(kept.listen.decline_solicit && kept.connect.decline_solicit);
+
+		// A controller the file names replaces the custom one.
+		merge(&mut config, "[quic]\ncongestion_control = \"cubic\"\n").unwrap();
+		assert_eq!(
+			config.quic.congestion_control,
+			Some(moq_tokio::quic::CongestionControl::Cubic)
 		);
 	}
 
