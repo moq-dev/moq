@@ -2197,3 +2197,47 @@ async fn a_single_pruned_object_drops_its_pruned_skip_records() {
 	assert!(indexes["t"].lock().unwrap().skips.within(0..3).next().is_none());
 	fetch_verdicts(&broadcast, "t", &[(1, NotFound)]).await;
 }
+
+/// A finished replay whose newest stored group is dropped, its head pruned or its first frame
+/// off its key, still settles: arrival readers see the end, and fills serve the history below.
+#[tokio::test(start_paused = true)]
+async fn a_finished_replay_settles_past_a_dropped_newest_group() {
+	let archive = Archive::new();
+	for track in ["finished", "unfinished", "offkey"] {
+		archive.track(track, 0, true).await;
+		archive.object(track, 0, vec![frames(true, 0, 0..1)]).await;
+	}
+	archive.object("finished", 2, vec![frames(true, 2, 2..3)]).await;
+	archive.end("finished", End::Finish(At { group: 4, frame: 0 })).await;
+	archive.object("unfinished", 2, vec![frames(true, 2, 2..3)]).await;
+	let mut offkey = frames(true, 2, 0..1);
+	offkey.frames[0].timestamp = Some(3);
+	archive.object("offkey", 0, vec![offkey]).await;
+	archive.end("offkey", End::Finish(At { group: 3, frame: 0 })).await;
+	archive.complete().await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	for (track, end) in [
+		("finished", Position::group(4)),
+		("unfinished", Position::group(3)),
+		("offkey", Position::group(3)),
+	] {
+		let consumer = broadcast.consume().track(track).unwrap();
+		let subscription = Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+		let mut subscriber = consumer.subscribe(subscription).await.unwrap();
+		let mut arrived = Vec::new();
+		while let Some(group) = timeout(Duration::from_secs(10), subscriber.recv_group())
+			.await
+			.unwrap_or_else(|_| panic!("{track}: the arrivals end"))
+			.unwrap()
+		{
+			arrived.push(group.start);
+		}
+		assert_eq!(arrived, [0], "{track}: the history is filled");
+		let mut reader = subscribe(&broadcast, track).await;
+		assert_eq!(next(&mut reader).await, Some((0, expected(true, 0, 0..1))), "{track}");
+		assert!(next(&mut reader).await.is_none(), "{track}");
+		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
+		assert_eq!(fetch(&broadcast, track, 0).await.unwrap(), expected(true, 0, 0..1), "{track}");
+	}
+}

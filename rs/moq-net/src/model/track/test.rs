@@ -11516,6 +11516,40 @@ fn a_local_drop_and_end_never_cross() {
 	requests.drop_groups(1..2).unwrap();
 }
 
+/// A publisher whose only group so far is one it gave up, as a replay whose newest stored group
+/// was pruned, still reaches the end it declared just past it: the keys below are history a
+/// fill answers, and an arrival reader ends once it has.
+#[test]
+#[cfg(feature = "async")]
+fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
+	let producer = track_producer("test", None);
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(replay().with_range(0..));
+	dynamic.drop_groups(2..3).unwrap();
+	producer.clone().finish_at(Position::group(3)).unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_recv_group(&waiter).is_pending(), "the history is owed");
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the history below the drop is asked of a fill");
+	};
+	assert_eq!((fill.start().group, fill.end()), (0, 2));
+	let mut group = fill.accept(0, None).unwrap().expect("a fresh group");
+	group
+		.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+		.unwrap();
+	group.finish().unwrap();
+	fill.drop_groups(1..2);
+	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
+		panic!("the filled group is read");
+	};
+	assert_eq!(group.start, 0);
+	assert!(
+		matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))),
+		"the reader ends"
+	);
+	assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))), "the track settles");
+}
+
 /// [`Producer::finish`] ends past the publisher's own highest drop above its newest group,
 /// skipping the keys up to it the publisher never produced, so readers end while its
 /// `Requests` handle is still held. A fill's miss there moves nothing.

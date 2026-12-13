@@ -1018,7 +1018,11 @@ impl Misses {
 			.iter()
 			.next_back()
 			.map(|(run, _)| run.end - 1);
-		let Some(newest) = state.cache_state().newest_produced.max(bound).max(unknown).max(dropped) else {
+		// A group its own publisher gave up above its newest bounds the history owed, as a
+		// produced one would.
+		let abandoned = state.own_dropped_end(state.next_key()).map(|end| end - 1);
+		let Some(newest) = (state.cache_state().newest_produced.max(bound).max(unknown).max(dropped)).max(abandoned)
+		else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still

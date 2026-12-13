@@ -3976,7 +3976,7 @@ impl TrackState {
 			return self.set_end(Position::group(0));
 		}
 		let next = self.next_key();
-		let end = self.own_dropped_end(next).map_or(next, |end| end.max(next));
+		let end = self.settled_edge();
 		self.set_end(Position::group(end))?;
 		if next >= end {
 			return Ok(());
@@ -3996,6 +3996,15 @@ impl TrackState {
 			self.skip_groups(run);
 		}
 		Ok(())
+	}
+
+	/// One past the newest group this track's own publisher produced or gave up with
+	/// [`Requests::drop_groups`]. A drop above its newest group moves its edge as a produced
+	/// group would, so the keys below are history a fill may still answer, not owed to the
+	/// live feed: a replay whose newest stored group was pruned ends just past it.
+	pub(super) fn settled_edge(&self) -> u64 {
+		let next = self.next_key();
+		self.own_dropped_end(next).map_or(next, |end| end.max(next))
 	}
 
 	/// One past the highest group at or past `from` this track's own publisher gave up with
@@ -4164,8 +4173,9 @@ impl TrackState {
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up
 	/// (skipped or dropped), or a received copy's tail decides it instead: what it still
 	/// misses up to `fin` is waited for only while the subscription owes it.
+	///
 	pub(super) fn reaches(&self, fin: u64) -> bool {
-		let edge = self.next_key();
+		let edge = self.settled_edge();
 		edge >= fin
 			|| self.outcome.end().is_some_and(|end| end.tail.is_received())
 			|| self.cache_state().drops.map.gaps(&(edge..fin)).next().is_none()
