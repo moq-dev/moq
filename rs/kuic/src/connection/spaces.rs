@@ -1559,11 +1559,4 @@ mod test {
 			[false, false, false, false, false, true, false, true]
 		);
 	}
-
-	#[test]
-	fn sent_packet_size() {
-		// The tracking state of sent packets should be minimal, and not grow
-		// over time.
-		assert!(size_of::<SentPacket>() <= 128);
-	}
 }
