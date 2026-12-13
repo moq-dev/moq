@@ -3300,3 +3300,49 @@ fn connection_wakes_wait_until_unlock() {
 	drop(guard);
 	assert_eq!(counter.wakes(), 1);
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn dropping_after_the_final_write_delivers_data_and_fin_together() {
+	use moq_net::transport::poll::SendStream as _;
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		let client = crate::quic::web::Session::raw(link.conn.clone());
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		let before = link.conn.stats().frame_tx.stream;
+		let mut data = &b"last"[..];
+		assert!(matches!(
+			send.poll_write_buf_fin(&kio::Waiter::noop(), &mut data),
+			Poll::Ready(Ok(4))
+		));
+		// No yield to the driver or the peer before drop.
+		drop(send);
+		let mut recv = link.peer.accept_uni().await.unwrap();
+		let mut lease = recv.lease(4).await.unwrap();
+		assert!(lease.is_fin());
+		assert_eq!(lease.copy_to_bytes(4), &b"last"[..]);
+		lease.release();
+		assert_eq!(link.conn.stats().frame_tx.stream - before, 1);
+	});
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn close_capsule_and_fin_share_a_stream_frame() {
+	use crate::quic::web;
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		// Drain the fixture's warmup stream before HTTP/3 accepts its control stream.
+		let mut warmup = link.conn.accept_uni().await.unwrap();
+		assert!(warmup.read_chunk(1).await.unwrap().is_none());
+		let (client, server) = tokio::try_join!(
+			web::Session::connect(link.conn.clone(), url::Url::parse("https://localhost/").unwrap()),
+			async { web::Request::accept(link.peer.clone()).await?.ok().await },
+		)
+		.unwrap();
+		let before = link.peer.stats().frame_tx.stream;
+		server.close(2, "unauthorized");
+		assert!(matches!(client.closed().await, web::Error::Closed(2, reason) if reason == "unauthorized"));
+		assert_eq!(link.peer.stats().frame_tx.stream - before, 1);
+	});
+}

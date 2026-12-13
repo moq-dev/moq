@@ -1411,25 +1411,6 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn dropping_after_the_final_write_delivers_data_and_fin_together() {
-		use moq_net::transport::poll::SendStream as _;
-		let (client, server, _endpoints) = pair().await;
-		let (client, server) = sessions(false, client, server).await;
-		let mut send = client.open_uni(Default::default()).await.unwrap();
-		let before = client.conn.stats().frame_tx.stream;
-		let mut data = &b"last"[..];
-		assert!(matches!(
-			send.poll_write_buf_fin(&Waiter::noop(), &mut data),
-			Poll::Ready(Ok(4))
-		));
-		// No yield to the driver or the peer before drop.
-		drop(send);
-		let mut recv = server.accept_uni().await.unwrap();
-		assert_eq!(recv.read_to_end(4).await.unwrap(), b"last");
-		assert_eq!(client.conn.stats().frame_tx.stream - before, 1);
-	}
-
 	/// Both a WebTransport session over `client`/`server`, or both raw QUIC.
 	async fn sessions(
 		framed: bool,
