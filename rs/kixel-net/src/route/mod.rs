@@ -55,7 +55,7 @@ pub trait Item: Clone + Eq + fmt::Debug {
 }
 
 /// Opaque attributes that cover nothing broader than their own path.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 macro_rules! opaque {
 	($($ty:ty),*) => {$(
 		impl Item for $ty {
@@ -74,7 +74,7 @@ macro_rules! opaque {
 	)*};
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 opaque!((), u8, u32, u64);
 
 /// A relay's routing identity.

@@ -8,7 +8,7 @@
 //!
 //! [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
 #![cfg_attr(
-	not(any(test, feature = "fuzz")),
+	not(any(test, feature = "_fuzz")),
 	allow(dead_code, reason = "crate-private until the public path API lands")
 )]
 
@@ -80,7 +80,7 @@ pub(crate) struct Open {
 impl Open {
 	/// An available path from `local` to `remote`
 	#[cfg_attr(
-		not(any(test, feature = "fuzz")),
+		not(any(test, feature = "_fuzz")),
 		allow(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	pub(crate) fn new(local: Local, remote: SocketAddr) -> Self {

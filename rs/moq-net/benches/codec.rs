@@ -1,7 +1,7 @@
 //! The wire codec on its own: a fixed mix of moq-lite and moq-transport messages, and raw
 //! varints in each wire form. Every message and frame header pays this cost.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench codec`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench codec`.
 
 mod codec_messages {
 	use std::fmt;
