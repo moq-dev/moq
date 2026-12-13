@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
+import type { Manual } from "@moq/clock/test";
 import { Session as Qmux } from "@moq/qmux";
 import { Signal } from "@moq/signals";
 import type * as Announce from "./announced.ts";
@@ -3077,45 +3078,121 @@ function qmuxPair(
 	return { client, server };
 }
 
+// Shorter than lite-07 waits on credit that may still return.
+const WAITING = Duration.millis(1_000);
+// Longer than lite-07 waits on credit that stopped returning.
+const STALLED = Duration.millis(60_000);
+
+// A lite-07 viewer of tracks "0" onward over qmux, whose publisher grants `grant` bidirectional
+// streams. Mirrors the Rust `Lite07` fixture.
+async function lite07(grant: number, tracks: number) {
+	const pair = qmuxPair(Lite.ALPN_07, grant, "qmux-01", grant);
+	await Promise.all([pair.client.ready, pair.server.ready]);
+	const origin = new OriginProducer();
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client }),
+		accept(pair.server, url, { publish: origin.consume() }),
+	]);
+	const broadcast = publish(origin, Path.from("live"));
+	const producers = Array.from({ length: tracks }, (_, i) =>
+		defined(broadcast.createTrack(String(i), { timescale: Timescale.MILLI, maxAge: null })),
+	);
+	const remote = wireOf(client).consume(Path.from("live"));
+	const readers: ReturnType<ReturnType<typeof remote.track>["subscribe"]>[] = [];
+	return {
+		producers,
+		// Write a group to each track.
+		append() {
+			for (const producer of producers) producer.writeFrame(textFrame("hello"));
+		},
+		// Subscribe to track `i`, held until the fixture closes.
+		subscribe(i: number) {
+			const reader = remote.track(String(i)).subscribe();
+			readers.push(reader);
+			return reader;
+		},
+		[Symbol.dispose]() {
+			for (const reader of readers) reader.close();
+			remote.close();
+			broadcast.close();
+			client.abort();
+			server.abort();
+		},
+	};
+}
+
+// Whether `group`, a subscription's first, arrived or failed for stream credit within `within`.
+async function outcome(group: Promise<unknown>, clock: Manual, within = STALLED): Promise<"served" | "refused"> {
+	expect(await settlesWithin(group, clock, within)).toBe(true);
+	return group.then(
+		() => "served",
+		(err: unknown) => {
+			if (err instanceof StreamCredit) return "refused";
+			throw err;
+		},
+	);
+}
+
+// AUTH holds one of the peer's bidirectional streams and each subscription another, and a TRACK one
+// more until its SUBSCRIBE answers, so subscriptions past `grant - 2` fail. Each reads its first
+// group before the next asks, so its TRACK has retired. Mirrors the Rust
+// `lite07_subscription_grant_boundary`.
 test(
 	"integration: lite-07 subscription grant boundary",
 	async () => {
 		using clock = manual();
 		const grant = process.env.MOQ_FULL_STREAM_GRANT ? 10_000 : 4;
-		const pair = qmuxPair(Lite.ALPN_07, grant, "qmux-01", grant);
-		await Promise.all([pair.client.ready, pair.server.ready]);
-		const origin = new OriginProducer();
-		const [client, server] = await Promise.all([
-			connect(url, { transport: pair.client }),
-			accept(pair.server, url, { publish: origin.consume() }),
-		]);
-		const broadcast = publish(origin, Path.from("live"));
-		const remote = wireOf(client).consume(Path.from("live"));
-		const held = [];
-		try {
-			for (let i = 0; i < grant; i++) {
-				const producer = defined(
-					broadcast.createTrack(String(i), { timescale: Timescale.MILLI, maxAge: null }),
-				);
-				producer.writeFrame(textFrame("hello"));
-				const reader = remote.track(String(i)).subscribe();
-				held.push(reader);
-				const group = reader.recvGroup();
-				expect(await settlesWithin(group, clock)).toBe(true);
-				// AUTH and the temporary TRACK leave room for grant - 2 subscriptions.
-				if (i < grant - 2) expect(await group).toBeDefined();
-				else expect(await group.catch((err: unknown) => err)).toBeInstanceOf(StreamCredit);
-			}
-		} finally {
-			for (const reader of held) reader.close();
-			remote.close();
-			broadcast.close();
-			client.abort();
-			server.abort();
+		using lite = await lite07(grant, grant);
+		lite.append();
+		for (let i = 0; i < grant; i++) {
+			const result = await outcome(lite.subscribe(i).recvGroup(), clock);
+			expect(result).toBe(i < grant - 2 ? "served" : "refused");
 		}
 	},
 	process.env.MOQ_FULL_STREAM_GRANT ? { timeout: 3_600_000 } : {},
 );
+
+// A burst of lite-07 subscriptions takes returning credit in waves as each TRACK retires: as many as
+// the grant holds succeed, and only the rest fail. Mirrors the Rust `a_lite07_burst_fills_the_grant`.
+test.each([6, 8])("integration: a lite-07 burst of %i fills a grant of 8", async (burst) => {
+	using clock = manual();
+	const grant = 8;
+	using lite = await lite07(grant, burst);
+	lite.append();
+	const settled = Promise.allSettled(Array.from({ length: burst }, (_, i) => lite.subscribe(i).recvGroup()));
+	expect(await settlesWithin(settled, clock, STALLED)).toBe(true);
+	const results = await settled;
+	for (const result of results) if (result.status === "rejected") expect(result.reason).toBeInstanceOf(StreamCredit);
+	expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(grant - 2);
+});
+
+// A subscription taking the place of one just closed waits for its credit to return rather than
+// failing. Mirrors the Rust `an_abandoned_setup_returns_credit_with_the_publisher_still_live`.
+test("integration: a lite-07 subscription swapped in at the grant waits for returning credit", async () => {
+	using clock = manual();
+	using lite = await lite07(4, 3);
+	lite.append();
+	const first = lite.subscribe(0);
+	expect(await outcome(first.recvGroup(), clock, Duration.ZERO)).toBe("served");
+	expect(await outcome(lite.subscribe(1).recvGroup(), clock, Duration.ZERO)).toBe("served");
+	first.close();
+	expect(await outcome(lite.subscribe(2).recvGroup(), clock, WAITING)).toBe("served");
+});
+
+// A lite-07 subscription waiting on credit that stopped returning fails: a live join on an empty
+// track holds its TRACK open for the first group. That group retires the TRACK, whose credit serves
+// a later subscription. Mirrors the Rust `a_lite07_subscription_fails_once_credit_stops_returning`.
+test("integration: a lite-07 subscription fails once credit stops returning", async () => {
+	using clock = manual();
+	// AUTH, the first subscription's SUBSCRIBE and TRACK, and the second's TRACK.
+	using lite = await lite07(4, 3);
+	const first = lite.subscribe(0).recvGroup();
+	await clock.advance(WAITING);
+	expect(await outcome(lite.subscribe(1).recvGroup(), clock)).toBe("refused");
+	lite.append();
+	expect(await outcome(first, clock, Duration.ZERO)).toBe("served");
+	expect(await outcome(lite.subscribe(2).recvGroup(), clock, WAITING)).toBe("served");
+});
 
 // On lite-07 a group whose stream a newer one reset to make room ends: its reader ends with
 // TOO_FAR_BEHIND, and a reader that wants the rest fetches it whole. The reset still delivers the

@@ -303,10 +303,16 @@ export class RefusedRedirect extends Error {
 	}
 }
 
-/** Subscription setup could not open both streams within the peer's current grant. */
+/**
+ * A lite-07 subscription could not open its streams: the peer stopped returning bidirectional
+ * stream credit, which its open subscriptions hold. Other versions wait. Mirrors the Rust
+ * `Error::StreamCredit`.
+ *
+ * @public
+ */
 export class StreamCredit extends Error {
-	constructor(cause: DOMException) {
-		super("insufficient bidirectional stream credit", { cause });
+	constructor() {
+		super("insufficient bidirectional stream credit");
 		this.name = "StreamCredit";
 	}
 }

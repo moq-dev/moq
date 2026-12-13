@@ -1883,16 +1883,13 @@ export class Subscriber {
 			return { stream, entry };
 		}
 
-		// TRACK holds demand until SUBSCRIBE answers. On lite-07, neither open can
-		// wait for credit held by subscriptions that may never end.
-		const info = this.#trackInfo(
-			msg.broadcast,
-			msg,
-			msg.track,
-			state.cancel.signal,
-			deadline,
-			keepsSubscribeOpen(this.version),
-		).then((answered) => {
+		// Fitted first, so the TRACK and SUBSCRIBE join the line for credit together: a TRACK, held
+		// until its SUBSCRIBE answers, that takes the last stream leaves that SUBSCRIBE first in line
+		// for the next, ahead of another setup's TRACK. The answered TRACK is held at once, so a
+		// cancellation while the SUBSCRIBE still opens closes it rather than waiting on an open that
+		// may never finish.
+		const fitted = await this.#fitted(this.#withRanges(msg, asked.ranges, asked.placed));
+		const info = this.#trackInfo(msg.broadcast, msg, msg.track, state.cancel.signal, deadline).then((answered) => {
 			state.track = answered.stream;
 			// Cancelled as it was answered: the caller may already have left.
 			if (state.cancel.signal.aborted) answered.stream.close();
@@ -1905,9 +1902,7 @@ export class Subscriber {
 				settle = resolve;
 			}),
 		);
-		const sending = this.#fitted(this.#withRanges(msg, asked.ranges, asked.placed)).then((msg) =>
-			this.#sendSubscribe(state, msg, deadline),
-		);
+		const sending = this.#sendSubscribe(state, fitted, deadline);
 		try {
 			// Either failing fails the subscription: a reset TRACK rejects the request, so the
 			// origin can try another route, and the caller resets the SUBSCRIBE.
@@ -2096,10 +2091,11 @@ export class Subscriber {
 	async #sendSubscribe(state: SubscribeSetup, msg: Subscribe, deadline: Deadline): Promise<Stream> {
 		// Giving up leaves the line, so the next open takes the stream this one was waiting for.
 		const signal = state.cancel.signal;
+		// A lite-07 TRACK stays open until this answers, so it may hold the credit this waits for.
 		const opening = Stream.tryOpen(this.#quic, {
 			version: this.version,
 			signal,
-			setup: keepsSubscribeOpen(this.version),
+			stall: keepsSubscribeOpen(this.version),
 		}).then((opened) => {
 			if (!opened) throw signal.reason;
 			return opened;
@@ -2122,10 +2118,9 @@ export class Subscriber {
 		track: string,
 		signal: AbortSignal | undefined,
 		deadline: Deadline,
-		setup = false,
 	): Promise<{ info: TrackInfo; stream: Stream }> {
 		return this.#exchange(
-			{ version: this.version, setup },
+			{ version: this.version },
 			async (stream) => {
 				await stream.writer.u53(StreamId.Track);
 				await new TrackMessage(broadcast, track, identity).encode(stream.writer, this.version);
@@ -2141,7 +2136,7 @@ export class Subscriber {
 	// fails. Subscriber.close() or `signal` also resets it while `run` is pending, so a peer that
 	// never answers cannot hold it open, and a stream that opens after either is reset at once.
 	async #exchange<T>(
-		options: OpenOptions & { setup?: boolean },
+		options: OpenOptions,
 		run: (stream: Stream) => Promise<T>,
 		signal: AbortSignal | undefined,
 		deadline: Deadline,

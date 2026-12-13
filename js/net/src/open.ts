@@ -26,9 +26,21 @@ import { StreamCredit } from "./error.ts";
  * unidirectional open that has waited about one round trip resets the lowest one below it to
  * make room, at most one reset in flight per waiting open, since each frees credit only once
  * the peer's MAX_STREAMS arrives.
+ *
+ * Each line counts the streams the transport admits, so an open that must not wait on credit
+ * the peer never returns can tell a slow return from none: see {@link STALL}.
  */
 
 const live = Symbol("live");
+
+/**
+ * How long an open that watches for a stall waits while its line admits nothing before it
+ * takes the peer's credit as held for good, failing with {@link StreamCredit}. Credit returns
+ * about a round trip after a stream ends, and a burst of setups gets it back in waves as their
+ * temporary streams retire, so this spans many round trips. Checked as it elapses, so an open
+ * gives up between one and two of it after the line's last admission. Mirrors the Rust `STALL`.
+ */
+const STALL = Duration.millis(5_000);
 
 /** A send order, or a way to read it while it can still move. */
 export type Rank = number | (() => number);
@@ -66,6 +78,8 @@ class Line<T> {
 	#spare: Admitted<T>[] = [];
 	/** Creates still waiting on the transport, never more than the opens waiting. */
 	#creating = 0;
+	/** Streams the transport admitted: the peer's credit returning. */
+	#admitted = 0;
 	readonly #room?: Room;
 	/**
 	 * Streams reset to make room whose credit has yet to reach an open, never more than the
@@ -81,11 +95,12 @@ class Line<T> {
 
 	/**
 	 * Wait for a stream at `rank`, read again whenever a stream is handed out, or undefined once
-	 * `cancel` settles or aborts first.
+	 * `cancel` settles or aborts first. With `stall`, fail with {@link StreamCredit} once the
+	 * line admits nothing for {@link STALL} while it waits.
 	 */
 	open(rank: Rank): Promise<T>;
-	open(rank: Rank, cancel: Promise<unknown> | AbortSignal): Promise<T | undefined>;
-	async open(rank: Rank, cancel?: Promise<unknown> | AbortSignal): Promise<T | undefined> {
+	open(rank: Rank, cancel: Promise<unknown> | AbortSignal, stall?: boolean): Promise<T | undefined>;
+	async open(rank: Rank, cancel?: Promise<unknown> | AbortSignal, stall = false): Promise<T | undefined> {
 		const current = typeof rank === "number" ? () => rank : rank;
 		// A caller already cancelled takes nothing, not even a stream that is free now. A signal
 		// says so at once, so the open keeps its place in call order. A fresh settled promise,
@@ -103,6 +118,7 @@ class Line<T> {
 			waiting = { rank: current, resolve, reject, left: new AbortController(), impatient: false };
 		});
 		this.#waiting.push(waiting);
+		if (stall) void this.#stall(waiting);
 		if (this.#room) {
 			// An open ranked above an impatient one takes its place among those a reset is owed to.
 			this.#makeRoom(this.#room);
@@ -158,6 +174,22 @@ class Line<T> {
 		return left;
 	}
 
+	/** Fail `waiting` once it waits {@link STALL} while the line admits nothing. */
+	async #stall(waiting: Waiting<T>) {
+		let seen = this.#admitted;
+		try {
+			for (;;) {
+				await sleep(STALL, { signal: waiting.left.signal, ref: false });
+				if (this.#admitted === seen) break;
+				seen = this.#admitted;
+			}
+		} catch {
+			// Left the line first.
+			return;
+		}
+		if (this.#leave(waiting)) waiting.reject(new StreamCredit());
+	}
+
 	/** Make room once `waiting` has waited about a round trip without a stream. */
 	async #impatient(room: Room, waiting: Waiting<T>) {
 		try {
@@ -197,6 +229,7 @@ class Line<T> {
 
 	/** Hand an admitted stream to the highest ranked open in line, or keep it for the next. */
 	#admit(admitted: Admitted<T>) {
+		this.#admitted++;
 		let best = -1;
 		let order = 0;
 		for (let i = 0; i < this.#waiting.length; i++) {
@@ -283,8 +316,6 @@ export class OpenStreams {
 interface Lines {
 	uni: Line<SendStream>;
 	bi: Line<WebTransportBidirectionalStream>;
-	/** A refusal must never reach an unrelated open willing to wait for credit. */
-	setup: Line<WebTransportBidirectionalStream>;
 	streams: OpenStreams;
 	/** The peer's PROBE estimates, whose RTT stands in for a transport that reports none. */
 	probe?: Getter<Probe>;
@@ -306,9 +337,6 @@ export function lines(quic: WebTransport): Lines {
 	const sampled = (rtt?: Duration) => (rtt?.isZero() ? undefined : rtt);
 	const patience = async () =>
 		sampled((await transportStats(quic)).rtt) ?? sampled(session.probe?.peek().rtt) ?? Duration.millis(100);
-	const rankBi = (stream: WebTransportBidirectionalStream, sendOrder: number) => {
-		(stream.writable as SendStream).sendOrder = sendOrder;
-	};
 	const session: Lines = {
 		uni: new Line(
 			(sendOrder) => quic.createUnidirectionalStream(options(sendOrder)) as Promise<SendStream>,
@@ -317,19 +345,12 @@ export function lines(quic: WebTransport): Lines {
 			},
 			{ streams, patience },
 		),
-		bi: new Line((sendOrder) => quic.createBidirectionalStream(options(sendOrder)), rankBi),
-		setup: new Line(async (sendOrder) => {
-			const immediate = { ...options(sendOrder), waitUntilAvailable: false };
-			try {
-				return await quic.createBidirectionalStream(immediate);
-			} catch (err) {
-				// WebTransport specifies QuotaExceededError. QMux reports NetworkError.
-				if (err instanceof DOMException && (err.name === "QuotaExceededError" || err.name === "NetworkError")) {
-					throw new StreamCredit(err);
-				}
-				throw err;
-			}
-		}, rankBi),
+		bi: new Line(
+			(sendOrder) => quic.createBidirectionalStream(options(sendOrder)),
+			(stream, sendOrder) => {
+				(stream.writable as SendStream).sendOrder = sendOrder;
+			},
+		),
 		streams,
 	};
 	sessions.set(quic, session);

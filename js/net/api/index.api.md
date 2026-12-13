@@ -389,7 +389,7 @@ export namespace Errors {
 		readonly code: StreamCode;
 	}
 	export class StreamCredit extends Error {
-		constructor(cause: DOMException);
+		constructor();
 	}
 	export interface StreamOptions {
 		cause?: unknown;
