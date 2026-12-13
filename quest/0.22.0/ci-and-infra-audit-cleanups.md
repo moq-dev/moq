@@ -1,4 +1,4 @@
-# [M] Clean up temporary CI workflows, B2 worker errors, Nix pins, bench builds, and infra docs
+# [M] Clean up temporary CI workflows, B2 worker errors, Nix pins, bench builds
 
 ## Goal
 

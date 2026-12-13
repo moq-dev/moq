@@ -46,7 +46,8 @@ moq.sh also deploys from CI (`.github/workflows/moq-sh.yml`): on a push to
 Its `CLOUDFLARE_API_TOKEN` secret holds account Workers Scripts Write and
 Account Settings Read, plus Workers Routes Write on the `moq.sh` zone, which
 `wrangler deploy` needs because it checks the `moq.sh` custom domain on every
-deploy. If a deploy is rejected, the error names the missing permission group.
+deploy. If a deploy is rejected, the error names the missing permission group:
+add it to the token, then rerun with `gh workflow run moq-sh.yml --ref release`.
 
 ## Write credentials
 
