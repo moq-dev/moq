@@ -59,6 +59,19 @@ Implementation guidance:
 
 Public API: none (behind `test-support` only). Wire: none.
 
+Keep git-sourced `swole` in dev-dependencies. Report network totals even
+on clean paths, and record percentiles once per complete benchmark call
+because `swole::Counter` adds values. On failure print the selected
+`KIO_SIM_SEED` for replay. Exercise raw packets starting with `0x80` on the
+same network as QUIC so a global QUIC observer would fail the test.
+
+## Waiting
+
+- Maintainer: Should this harness support plaintext QUIC directly? The driver can connect without reading ALPN, but the relay requires ALPN and kuic plaintext supplies no handshake data.
+  - Keep plaintext for direct driver benchmarks and TLS for relay scenarios (Recommended) - isolates cipher cost without changing relay negotiation. The viewer-cost quest already covers relay null crypto.
+  - Defer all plaintext support to the viewer-cost quest - reduces this harness to TLS and raw UDP, dropping the planned direct plaintext option.
+  - Include plaintext relay sessions here - requires implementing simulated handshake metadata and integrating it with the relay backend.
+
 ## Related
 
 - [A simulated viewer costs as little as its real session does](/quest/m4/scale-sim/viewer-cost.md) - optimizes simulator overhead for audience-scale runs on the same simulated network stack
