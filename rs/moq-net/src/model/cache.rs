@@ -1459,10 +1459,11 @@ pub(super) struct Track {
 	// so a reader looking for one skips that lock until there is one to read.
 	declared: AtomicBool,
 
-	// How many of the track's groups failed: an abort never takes the track lock, yet a failed
-	// group hands the clock of the groups below it to a later one, which a ranked read's
-	// stale verdicts rest on.
-	failed: AtomicU64,
+	// How many of the track's groups failed or started unstamped on a timed track. Neither takes
+	// the track's write lock, yet a failed successor hands the clock of the group below it to a
+	// later one, and an unstamped one bounds its reach no more, which a ranked read's stale
+	// verdicts rest on.
+	loosened: AtomicU64,
 
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
@@ -1675,7 +1676,7 @@ impl Track {
 			frames,
 			edges,
 			moves: AtomicU64::new(0),
-			failed: AtomicU64::new(0),
+			loosened: AtomicU64::new(0),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1872,15 +1873,15 @@ impl Track {
 		self.moves.load(Ordering::Relaxed) == moves
 	}
 
-	/// Count a group of this track failing. Release pairs with [`Self::failed`]: a reader that
-	/// sees the count sees the abort.
-	pub(super) fn group_failed(&self) {
-		self.failed.fetch_add(1, Ordering::Release);
+	/// Count a group of this track failing, or starting unstamped on a timed track. Release
+	/// pairs with [`Self::loosened`]: a reader that sees the count sees the change.
+	pub(super) fn group_loosened(&self) {
+		self.loosened.fetch_add(1, Ordering::Release);
 	}
 
-	/// How many of this track's groups failed so far.
-	pub(super) fn failed(&self) -> u64 {
-		self.failed.load(Ordering::Acquire)
+	/// How many of this track's groups failed or started unstamped so far.
+	pub(super) fn loosened(&self) -> u64 {
+		self.loosened.load(Ordering::Acquire)
 	}
 
 	/// The track's reads parked on their drift budget.

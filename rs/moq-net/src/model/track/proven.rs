@@ -1,5 +1,6 @@
 //! What a ranked read already proved stale, so the next read passes over it.
 
+use std::collections::BTreeMap;
 use std::ops;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use super::cursor::{PresentationEdge, Servable};
 #[derive(Default)]
 pub(super) struct Proven {
 	/// What each budget a range judged under proved.
-	judged: Vec<Judged>,
+	judged: BTreeMap<Duration, Judged>,
 	/// What the runs were judged against, `None` before the first read.
 	basis: Option<Basis>,
 	/// The newest group found stale since the runs were last cleared.
@@ -30,8 +31,8 @@ pub(super) struct Proven {
 }
 
 /// The runs proven stale under one budget.
+#[derive(Default)]
 struct Judged {
-	budget: Duration,
 	runs: RangeInclusiveSet<u64>,
 	/// Whether a range judged under the budget in the read under way.
 	used: bool,
@@ -40,8 +41,9 @@ struct Judged {
 /// What a stale verdict rests on beyond the clock: a group's successors, the edge, and which
 /// groups a read takes.
 pub(super) struct Basis {
-	/// How many of the track's groups failed: a failed successor hands its clock to a later one.
-	pub(super) failed: u64,
+	/// [`crate::model::cache::Track::loosened`]: a successor failing hands the clock of the
+	/// group below it to a later one, and one starting unstamped bounds its reach no more.
+	pub(super) loosened: u64,
 	/// [`super::TrackState::reshaped`]: a group landing below the newest restarts the clock
 	/// of the groups under it, and a fetched head makes an unread group of one that was not.
 	pub(super) reshaped: u64,
@@ -64,7 +66,7 @@ impl Basis {
 	/// Whether every verdict judged against `self` still holds against `now`, given whether
 	/// the newest group proven stale was `bounded` by a successor.
 	fn holds(&self, now: &Self, bounded: bool) -> bool {
-		self.failed == now.failed
+		self.loosened == now.loosened
 			&& self.reshaped == now.reshaped
 			&& (bounded || self.landed == now.landed)
 			&& same(&self.servable, &now.servable)
@@ -103,7 +105,7 @@ impl Proven {
 		{
 			self.clear();
 		}
-		for judged in &mut self.judged {
+		for judged in self.judged.values_mut() {
 			judged.used = false;
 		}
 		self.basis = Some(basis);
@@ -111,18 +113,7 @@ impl Proven {
 
 	/// The runs proven stale under `budget`.
 	pub(super) fn under(&mut self, budget: Duration) -> &mut RangeInclusiveSet<u64> {
-		let at = match self.judged.iter().position(|judged| judged.budget == budget) {
-			Some(at) => at,
-			None => {
-				self.judged.push(Judged {
-					budget,
-					runs: RangeInclusiveSet::new(),
-					used: false,
-				});
-				self.judged.len() - 1
-			}
-		};
-		let judged = &mut self.judged[at];
+		let judged = self.judged.entry(budget).or_default();
 		judged.used = true;
 		&mut judged.runs
 	}
@@ -131,7 +122,7 @@ impl Proven {
 	/// budgets its ranges judged under, and settle what the next read checks of the landings,
 	/// `successor` saying whether the group at a key has one.
 	pub(super) fn settle(&mut self, stale: Option<u64>, successor: impl FnOnce(u64) -> bool) {
-		self.judged.retain(|judged| judged.used && !judged.runs.is_empty());
+		self.judged.retain(|_, judged| judged.used && !judged.runs.is_empty());
 		self.newest = match self.judged.is_empty() {
 			true => None,
 			false => self.newest.max(stale),
@@ -141,7 +132,7 @@ impl Proven {
 
 	/// Judge `keys` again: a group there is unread anew.
 	pub(super) fn forget(&mut self, keys: ops::RangeInclusive<u64>) {
-		for judged in &mut self.judged {
+		for judged in self.judged.values_mut() {
 			judged.runs.remove(keys.clone());
 		}
 	}

@@ -118,3 +118,76 @@ async fn a_failed_successor_freshens_the_stale_group_below_it() {
 	);
 	assert_eq!(ranked(&mut subscriber), Some(1));
 }
+
+/// Write group `key` with one frame at `ms`.
+fn write_at(producer: &Producer, key: u64, ms: u64) {
+	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), &b"x"[..]))
+		.unwrap();
+	group.finish().unwrap();
+}
+
+/// A frameless group finishing empty inside a stretch the live join found stale becomes the
+/// successor of the group below it, which then presents without bound and is live again.
+#[kio::test]
+async fn an_empty_successor_freshens_the_stale_group_below_it() {
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = live_over_history(&producer);
+	for key in 0..3 {
+		write_at(&producer, key, key);
+	}
+	let open = producer.create_empty(group::Info { start: 3 }).unwrap();
+	write_at(&producer, 4, 1000);
+	write_at(&producer, 5, 2000);
+	assert_eq!(ranked(&mut subscriber), Some(5));
+	assert_eq!(ranked(&mut subscriber), Some(4));
+	assert_eq!(
+		ranked(&mut subscriber),
+		Some(0),
+		"group 2 reaches only to group 4, a second behind the edge"
+	);
+
+	open.finish().unwrap();
+	assert_eq!(
+		ranked(&mut subscriber),
+		Some(2),
+		"its empty successor bounds it no more, so it is live again"
+	);
+	assert_eq!(ranked(&mut subscriber), Some(1));
+}
+
+/// The spans a ranked read scans past what it proved stale are exactly the keys outside it, in
+/// the run's order, for every stale set and run over a few keys.
+#[test]
+fn gaps_are_the_keys_outside_the_stale_runs_in_order() {
+	const KEYS: u64 = 7;
+	for mask in 0u32..1 << KEYS {
+		let mut stale = rangemap::RangeInclusiveSet::new();
+		for key in (0..KEYS).filter(|key| mask & (1 << key) != 0) {
+			stale.insert(key..=key);
+		}
+		for start in 0..KEYS {
+			for end in start..KEYS {
+				let run = start..=end;
+				let outside: Vec<u64> = run.clone().filter(|key| !stale.contains(key)).collect();
+				let up: Vec<_> = cursor::gaps(&run, true, stale.overlapping(&run)).collect();
+				let down: Vec<_> = cursor::gaps(&run, false, stale.overlapping(&run).rev()).collect();
+				assert!(up.iter().all(|gap| !gap.is_empty()) && down.iter().all(|gap| !gap.is_empty()));
+				assert_eq!(
+					up.iter().cloned().flatten().collect::<Vec<_>>(),
+					outside,
+					"{mask:b} {run:?}"
+				);
+				let mut newest: Vec<u64> = outside.clone();
+				newest.reverse();
+				assert_eq!(
+					down.iter().flat_map(|gap| gap.clone().rev()).collect::<Vec<_>>(),
+					newest,
+					"{mask:b} {run:?}"
+				);
+				assert_eq!(up.len(), down.len(), "each gap is one span either way");
+			}
+		}
+	}
+}

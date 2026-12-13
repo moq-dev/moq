@@ -1723,6 +1723,8 @@ impl Cursor {
 	/// reads resolve against the new ranges.
 	pub(super) fn window_moved(&mut self) {
 		self.record.delivered.reopen(self.filter.window.held());
+		// What a retired range proved would otherwise outlive it under a budget another shares.
+		self.filter.proven.clear();
 		self.filter.revision += 1;
 		self.update_servable();
 	}
@@ -2124,7 +2126,7 @@ impl Cursor {
 		let owed = state.serves_bounded(&self.filter.window);
 		let mut proven = std::mem::take(&mut self.filter.proven);
 		proven.rebase(Basis {
-			failed: self.cache.failed(),
+			loosened: self.cache.loosened(),
 			reshaped: state.reshaped(),
 			landed: state.cache_state().next_arrival,
 			servable: drift.edge.servable.clone(),
@@ -2147,8 +2149,10 @@ impl Cursor {
 			self.first_fresh(&state, owed, run, ascending, proven.under(budget), judge)
 		});
 		proven.settle(stale.get(), |key| state.arrival(key, &drift.edge.servable).is_some());
-		// Every verdict passed over must still stand: judged afresh, the pick is the same.
-		#[cfg(debug_assertions)]
+		// Every verdict passed over must still stand: judged afresh, the pick is the same. Only on
+		// the unit tests' frozen or simulated clock: on a live one a group can age, or a writer
+		// abort or start one, between the two scans.
+		#[cfg(test)]
 		{
 			let afresh = self.rank_unread(&state, drift, |_, run, ascending, wants| {
 				self.first_unread(&state, owed, run, ascending, wants)
@@ -2194,7 +2198,9 @@ impl Cursor {
 		best
 	}
 
-	/// [`Self::first_unread`], passing over the runs of `stale` and adding what it passes to them.
+	/// [`Self::first_unread`], passing over the runs of `stale` and adding to them what it
+	/// passes, up to the furthest key it or they found stale: a group landing past that later
+	/// falls outside them rather than splitting one, and a scan finding nothing stale adds nothing.
 	#[cfg(feature = "async")]
 	fn first_fresh(
 		&self,
@@ -2205,16 +2211,21 @@ impl Cursor {
 		stale: &mut RangeInclusiveSet<u64>,
 		wants: impl Fn(u64) -> bool,
 	) -> Option<(u64, Taken)> {
-		let first = |gap: ops::RangeInclusive<u64>| self.first_unread(state, owed, gap, ascending, &wants);
-		let found = match stale.overlaps(&run) {
-			false => first(run.clone()),
-			true => {
-				let mut gaps: Vec<_> = stale.gaps(&run).collect();
-				if !ascending {
-					gaps.reverse();
-				}
-				gaps.into_iter().find_map(first)
+		let refused = Cell::new(None);
+		let wants = |key: u64| {
+			let wanted = wants(key);
+			if !wanted {
+				refused.set(refused.get().max(Some(key)));
 			}
+			wanted
+		};
+		let first = |gap: ops::RangeInclusive<u64>| self.first_unread(state, owed, gap, ascending, wants);
+		let found = match ascending {
+			true => gaps(&run, true, stale.overlapping(&run)).find_map(first),
+			false => gaps(&run, false, stale.overlapping(&run).rev()).find_map(first),
+		};
+		let Some(furthest) = refused.get().max(stale.last().map(|last| *last.end())) else {
+			return found;
 		};
 		// Everything before what it found, in the run's order, holds nothing the range wants.
 		let passed = match found {
@@ -2224,7 +2235,10 @@ impl Cursor {
 				false => key.checked_add(1).map(|above| above..=*run.end()),
 			},
 		};
-		if let Some(passed) = passed.filter(|passed| !passed.is_empty()) {
+		if let Some(passed) = passed
+			.map(|passed| *passed.start()..=(*passed.end()).min(furthest))
+			.filter(|passed| !passed.is_empty())
+		{
 			stale.insert(passed);
 		}
 		found
@@ -2243,73 +2257,57 @@ impl Cursor {
 		ascending: bool,
 		wants: impl Fn(u64) -> bool,
 	) -> Option<(u64, Taken)> {
-		let owed_keys = owed
-			.then(|| {
-				let runs = self.filter.owed.overlapping(&run);
-				let clip =
-					|owed: &ops::RangeInclusive<u64>| (*owed.start()).max(*run.start())..=(*owed.end()).min(*run.end());
-				let keys: Box<dyn Iterator<Item = u64>> = match ascending {
-					true => Box::new(runs.flat_map(move |owed| {
-						state
-							.cache_state()
-							.lookup
-							.range(clip(owed))
-							.filter(|(_, slot)| slot.is_walked())
-							.map(|(key, _)| *key)
-					})),
-					false => Box::new(runs.rev().flat_map(move |owed| {
-						(state.cache_state().lookup.range(clip(owed)).rev())
-							.filter(|(_, slot)| slot.is_walked())
-							.map(|(key, _)| *key)
-					})),
-				};
-				keys
-			})
-			.into_iter()
-			.flatten()
-			.map(|key| (key, Taken::Owed));
-		let filled = (self.misses.as_ref())
-			.map(|misses| misses.filled_in(run.clone()))
-			.into_iter()
-			.flatten();
-		let filled: Box<dyn Iterator<Item = u64> + '_> = match ascending {
-			true => Box::new(filled),
-			false => Box::new(filled.rev()),
+		// Each source boxed once, in the run's order, an absent one as an empty iterator, which
+		// allocates nothing.
+		type Source<'a> = Box<dyn Iterator<Item = (u64, Taken)> + 'a>;
+		let clip = |owed: &ops::RangeInclusive<u64>| (*owed.start()).max(*run.start())..=(*owed.end()).min(*run.end());
+		let walked = |(key, slot): (&u64, &Slot)| slot.is_walked().then_some((*key, Taken::Owed));
+		let owed_keys: Source<'_> = match (owed, ascending) {
+			(false, _) => Box::new(std::iter::empty()),
+			(true, true) => Box::new(
+				(self.filter.owed.overlapping(&run))
+					.flat_map(move |owed| state.cache_state().lookup.range(clip(owed)).filter_map(walked)),
+			),
+			(true, false) => Box::new(
+				(self.filter.owed.overlapping(&run).rev())
+					.flat_map(move |owed| state.cache_state().lookup.range(clip(owed)).rev().filter_map(walked)),
+			),
 		};
-		let filled = (filled.filter(|key| {
-			state
-				.cache_state()
-				.lookup
-				.get(key)
-				.is_some_and(|slot| slot.serves_end())
-		}))
-		.map(|key| (key, Taken::Filled));
-		let heads = (self.heads.as_ref())
-			.map(|heads| heads.filled.range(run.clone()).map(|(key, _)| *key))
-			.into_iter()
-			.flatten();
-		let heads: Box<dyn Iterator<Item = u64> + '_> = match ascending {
-			true => Box::new(heads),
-			false => Box::new(heads.rev()),
+		// An answered group evicted or aborted since is passed over.
+		let serves = |key: u64| {
+			let slot = state.cache_state().lookup.get(&key);
+			slot.is_some_and(|slot| slot.serves_end())
+				.then_some((key, Taken::Filled))
 		};
-		let heads = heads.map(|key| (key, Taken::Head));
-		// Each source's first that `wants` takes, then the first of those in the run's order.
-		// Newest first too, one stale is no proof the older are: groups arriving out of order age
-		// by their own successors.
-		let first = |mut source: Box<dyn Iterator<Item = (u64, Taken)> + '_>| -> Option<(u64, Taken)> {
-			source.find(|(key, _)| wants(*key))
+		let filled: Source<'_> = match (self.misses.as_ref(), ascending) {
+			(None, _) => Box::new(std::iter::empty()),
+			(Some(misses), true) => Box::new(misses.filled_in(run.clone()).filter_map(serves)),
+			(Some(misses), false) => Box::new(misses.filled_in(run.clone()).rev().filter_map(serves)),
 		};
-		[
-			first(Box::new(owed_keys)),
-			first(Box::new(filled)),
-			first(Box::new(heads)),
-		]
-		.into_iter()
-		.flatten()
-		.reduce(|first, next| match ascending == (next.0 < first.0) {
-			true => next,
-			false => first,
-		})
+		let head = |(key, _): (&u64, _)| (*key, Taken::Head);
+		let heads: Source<'_> = match (self.heads.as_ref(), ascending) {
+			(None, _) => Box::new(std::iter::empty()),
+			(Some(heads), true) => Box::new(heads.filled.range(run.clone()).map(head)),
+			(Some(heads), false) => Box::new(heads.filled.range(run.clone()).rev().map(head)),
+		};
+		// The first of all three in the run's order that `wants` takes, merged so that every key
+		// before it, from whichever source, is one `wants` refused. Newest first too, one stale is
+		// no proof the older are: groups arriving out of order age by their own successors.
+		let mut sources = [owed_keys.peekable(), filled.peekable(), heads.peekable()];
+		loop {
+			let mut next: Option<(usize, u64)> = None;
+			for (at, source) in sources.iter_mut().enumerate() {
+				if let Some(&(key, _)) = source.peek()
+					&& next.is_none_or(|(_, first)| ascending == (key < first))
+				{
+					next = Some((at, key));
+				}
+			}
+			let (key, taken) = sources.get_mut(next?.0)?.next()?;
+			if wants(key) {
+				return Some((key, taken));
+			}
+		}
 	}
 
 	/// The lowest group at or above `from` this arrival read holds unread: owed and cached,
@@ -3969,4 +3967,37 @@ impl Cursor {
 			}
 		}
 	}
+}
+
+/// The spans of `run` outside the runs of a set, given as `covered`, the set's runs overlapping
+/// it in the run's order, ascending or not, which is the order they come out in.
+#[cfg(feature = "async")]
+pub(super) fn gaps<'a>(
+	run: &ops::RangeInclusive<u64>,
+	ascending: bool,
+	mut covered: impl Iterator<Item = &'a ops::RangeInclusive<u64>>,
+) -> impl Iterator<Item = ops::RangeInclusive<u64>> {
+	let (start, end) = (*run.start(), *run.end());
+	// The next key in the run's order to pass, `None` once past its end.
+	let mut next = Some(if ascending { start } else { end });
+	std::iter::from_fn(move || {
+		loop {
+			let at = next?;
+			let Some(covered) = covered.next() else {
+				next = None;
+				return Some(if ascending { at..=end } else { start..=at });
+			};
+			let gap = match ascending {
+				true => covered.start().checked_sub(1).map(|below| at..=below),
+				false => covered.end().checked_add(1).map(|above| above..=at),
+			};
+			next = match ascending {
+				true => covered.end().checked_add(1).filter(|key| *key <= end),
+				false => covered.start().checked_sub(1).filter(|key| *key >= start),
+			};
+			if let Some(gap) = gap.filter(|gap| !gap.is_empty()) {
+				return Some(gap);
+			}
+		}
+	})
 }

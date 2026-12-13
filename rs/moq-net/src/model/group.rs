@@ -4005,7 +4005,7 @@ impl Handle {
 		// The group lock admits one abort, so this is the only store.
 		self.alive.fall.store(fall as u8, Ordering::Release);
 		if fall == Fall::Abandoned {
-			self.cache.group_failed();
+			self.cache.group_loosened();
 		}
 		guard.release(salvage);
 		guard.close();
@@ -4196,6 +4196,10 @@ impl Handle {
 
 	/// Wake the reads that passed over this group while it was frameless.
 	fn reveal_under(&self, track: &kio::Producer<track::TrackState>, state: kio::Ref<'_, track::TrackState>) {
+		// Started without a time, it bounds the reach of the group below it no more.
+		if self.track.timescale.is_some() && self.timestamp().is_none() {
+			self.cache.group_loosened();
+		}
 		let answers = state.reveal(self);
 		drop(state);
 		if answers && let Ok(mut state) = track.write() {
