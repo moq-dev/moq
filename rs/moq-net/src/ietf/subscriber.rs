@@ -684,10 +684,12 @@ impl RangeWriter {
 			Ok(()) => Self::close_group(&mut self.current),
 			Err(err) => {
 				if let Some((_, Some(producer))) = self.current.take() {
-					let _ = match evicted {
-						true => producer.abort_local(err.clone()),
-						false => producer.abort(err.clone()),
-					};
+					match evicted {
+						true => producer.evict(),
+						false => {
+							let _ = producer.abort(err.clone());
+						}
+					}
 				}
 				Err(err)
 			}
@@ -1183,9 +1185,10 @@ pub(super) struct Subscriber {
 	draining: crate::goaway::Draining,
 	// Our grant: a subscription it stops covering is cancelled.
 	auth: crate::auth::Link,
-	// Namespaces the peer may have announced at once (`session::Limits::announces`), and
-	// tracks it lists to us.
+	// Namespaces the peer may have announced at once (`session::Limits::announces`).
 	pub(super) announces: crate::session::Slots,
+	// Tracks SUBSCRIBE_TRACKS lists to us at once (`session::Limits::tracks`).
+	pub(super) tracks: crate::session::Slots,
 	// What SUBSCRIBE_TRACKS lists of the peer's tracks.
 	listings: Lock<tracks::Listings>,
 }
@@ -1298,6 +1301,7 @@ impl Subscriber {
 			draining,
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			tracks: Default::default(),
 			listings: Default::default(),
 			validity: Default::default(),
 		}
@@ -6553,10 +6557,12 @@ impl RecvGroup {
 			// The peer reset the stream, the transport failed, or the track went away.
 			Err(err) => {
 				tracing::debug!(%err, group = %producer.key, "group error");
-				let _ = match stream.evicted() {
-					true => producer.abort_local(err),
-					false => producer.abort(err),
-				};
+				match stream.evicted() {
+					true => producer.evict(),
+					false => {
+						let _ = producer.abort(err);
+					}
+				}
 				Ok(())
 			}
 			Ok(Ended::Group) => {
@@ -7166,10 +7172,12 @@ impl RunFill {
 				if let Some((_, _, producer)) = self.head.take() {
 					// The transport evicting the stream here is this side's cache policy, not the
 					// peer's reset.
-					let _ = match stream.evicted() {
-						true => producer.abort_local(err.clone()),
-						false => producer.abort(err.clone()),
-					};
+					match stream.evicted() {
+						true => producer.evict(),
+						false => {
+							let _ = producer.abort(err.clone());
+						}
+					}
 				}
 				Err(err)
 			}
@@ -8463,7 +8471,7 @@ impl FetchPayloadRecv {
 		if let Err(err) = read {
 			// The peer's reset unless the transport evicted the stream here.
 			match stream.evicted() {
-				true => frame.abort_with(err.clone()),
+				true => frame.evict(),
 				false => frame.abort_received(err.clone()),
 			}
 			return Poll::Ready(Err(err));
@@ -8884,7 +8892,7 @@ impl GroupIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => frame.abort_with(err.clone()),
+								true => frame.evict(),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));

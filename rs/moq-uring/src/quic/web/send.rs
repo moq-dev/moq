@@ -407,6 +407,17 @@ impl moq_net::transport::poll::SendStream for Stream {
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
 		Self::poll_write_buf(self, waiter, buf)
 	}
+	fn poll_write_buf_fin<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
+		std::task::ready!(self.poll_header(waiter))?;
+		let written = match std::task::ready!(self.open()?.poll_write_fin(waiter, buf)) {
+			Ok(n) => n,
+			Err(e) => return poll_error(&self.close, waiter, e).map(Err),
+		};
+		if !buf.has_remaining() {
+			self.finish_mut()?;
+		}
+		Poll::Ready(Ok(written))
+	}
 	fn set_priority(&mut self, priority: i64) {
 		Self::set_priority(self, priority);
 	}

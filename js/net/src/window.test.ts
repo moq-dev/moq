@@ -545,6 +545,27 @@ describe("Window", () => {
 		expect(window.resolved()[0]?.start).toBe(4000n);
 	});
 
+	test("a time start before any group looks up while it waits", () => {
+		for (const abandoned of [false, true]) {
+			const held = new Keys([]);
+			held.looks = true;
+			const window = new Window([range(time(500n))], undefined, held);
+			expect(window.lookups()).toEqual([{ time: 500n, floor: 0n }]);
+			if (abandoned) {
+				expect(window.found(500n, { kind: "unanswered" }, held)).toBe(true);
+				expect(window.lookups()).toHaveLength(0);
+			}
+			// The first group arriving places it, and a lower one arriving later does not.
+			held.held.add(400n);
+			expect(window.settle(400n, held)).toBe(abandoned);
+			if (!abandoned) expect(window.foundLive(500n, 400n, held)).toBe(true);
+			expect(window.lookups()).toHaveLength(0);
+			held.held.add(300n);
+			window.settle(400n, held);
+			expect(window.resolved()).toEqual([{ start: 400n, end: undefined, floored: true }]);
+		}
+	});
+
 	test("a skipped gap needs no lookup", () => {
 		const held = new Keys([0n, 33n, 66n]);
 		held.looks = true;
