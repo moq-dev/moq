@@ -1925,10 +1925,12 @@ impl GroupRecv {
 			}
 			Err(err) => {
 				tracing::debug!(%err, group = %group.key, "group error");
-				let _ = match self.reader.evicted() {
-					true => group.abort_local(err.clone()),
-					false => group.abort(err.clone()),
-				};
+				match self.reader.evicted() {
+					true => group.evict(),
+					false => {
+						let _ = group.abort(err.clone());
+					}
+				}
 				Err(err)
 			}
 		};
@@ -2310,7 +2312,7 @@ impl FrameIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => frame.abort_with(err.clone()),
+								true => frame.evict(),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
