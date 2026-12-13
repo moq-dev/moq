@@ -479,7 +479,7 @@ impl TrackState {
 
 	/// Evict cached group `key` to pay the pool's debt. A group the live feed delivered, or
 	/// one a fill holds for its reader, is lost to the cache, so a reader yet to take it asks
-	/// again while a fill could hold it; an expired one is stale for every reader instead.
+	/// again while a fill could hold it.
 	pub(super) fn evict_for_debt(&mut self, key: u64) {
 		let slot = self.cache_state().lookup.get(&key).expect("a cached group");
 		let (size, fed) = (slot.cache_size(), slot.visible);
@@ -1559,10 +1559,11 @@ impl TrackState {
 	/// The local freshness bound, or `None` when unknown or unlimited: the publisher's max
 	/// age under the local ceiling, how long a reader may wait for a late group, without
 	/// changing the publisher's metadata.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn max_age_bound(&self) -> Option<Duration> {
 		let published = self.info.as_ref()?.max_age;
 		match published {
-			Some(age) => Some(self.demand_bound().map_or(age, |ceiling| age.min(ceiling))),
+			Some(age) => Some(self.broadcast.cache_duration.map_or(age, |ceiling| age.min(ceiling))),
 			None => self.demand_bound(),
 		}
 	}
@@ -1575,9 +1576,11 @@ impl TrackState {
 		clamp_max_delay(budget, self.stale_naming_bound())
 	}
 
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn stale_naming_bound(&self) -> Option<Duration> {
 		let published = self.info.as_ref()?.max_age;
-		self.demand_bound()
+		self.broadcast
+			.cache_duration
 			.filter(|&ceiling| published.is_none_or(|age| ceiling < age))
 	}
 

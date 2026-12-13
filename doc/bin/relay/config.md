@@ -417,8 +417,10 @@ stay cached for up to twice that window after its last read or write (60s by
 default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
 A track's retention is that window, or its max age when shorter.
 Idle expiry spares the latest group of a live track and groups reserved for
-waiting readers within the byte budget. Tracks keep their advertised max age. If a reader
-still needs an evicted group, the relay can fetch it again from upstream. The latest group of every track is kept past `capacity`: whole once it finished, so a new
+waiting readers within the byte budget. Tracks keep their advertised max age.
+If eviction interrupts a reader mid-group, the relay can fetch the remaining
+frames from upstream. The latest group of every track is kept past `capacity`:
+whole once it finished, so a new
 viewer always gets it, a catalog included. While it is still arriving, it and any
 group still being read shed their oldest frames instead. A group the relay can replay
 mid-group (an uncompressed one arriving over moq-lite-07 or later, or published here by a
