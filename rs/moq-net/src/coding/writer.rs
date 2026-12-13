@@ -142,24 +142,49 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// A failed stream never takes another byte, so a write error drops the buffer too.
 	pub fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		while self.flushed < self.buffer.len() {
+		if self.buffer.is_empty() {
+			return Poll::Ready(Ok(()));
+		}
+		self.poll_buffer(waiter, false)
+	}
+
+	/// Flush the last buffered message and queue FIN with its last byte.
+	pub(crate) fn poll_flush_and_finish(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		self.poll_buffer(waiter, true)
+	}
+
+	fn poll_buffer(&mut self, waiter: &kio::Waiter, fin: bool) -> Poll<Result<(), Error>> {
+		loop {
 			let stream = self.stream.as_mut().unwrap();
-			match ready!(stream.poll_write(waiter, &self.buffer[self.flushed..])) {
-				Ok(n) => {
-					self.flushed += n;
-					self.written += n as u64;
-					self.ask();
-				}
-				Err(err) => {
-					self.buffer.clear();
-					self.flushed = 0;
-					return Poll::Ready(Err(self.version.transport_error(err)));
-				}
+			let mut rest = &self.buffer[self.flushed..];
+			let n = if fin {
+				ready!(stream.poll_write_buf_fin(waiter, &mut rest))
+			} else {
+				ready!(stream.poll_write(waiter, rest))
+			};
+			self.advance_buffer(n)?;
+			if self.buffer.is_empty() {
+				return Poll::Ready(Ok(()));
 			}
 		}
-		self.buffer.clear();
-		self.flushed = 0;
-		Poll::Ready(Ok(()))
+	}
+
+	/// Account for the entire write, returning only bytes past the buffered prefix.
+	fn advance_buffer(&mut self, result: Result<usize, S::Error>) -> Result<usize, Error> {
+		let n = result.map_err(|err| {
+			self.buffer.clear();
+			self.flushed = 0;
+			self.version.transport_error(err)
+		})?;
+		let prefix = n.min(self.buffer.len() - self.flushed);
+		self.flushed += prefix;
+		if self.flushed == self.buffer.len() {
+			self.buffer.clear();
+			self.flushed = 0;
+		}
+		self.written += n as u64;
+		self.ask();
+		Ok(n - prefix)
 	}
 
 	/// Encode the given message to the stream.
@@ -191,7 +216,14 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Poll a write of `buf`, flushing any buffered message bytes first so the
 	/// stream never reorders around the buffer.
 	pub fn poll_write<Buf: bytes::Buf>(&mut self, waiter: &kio::Waiter, buf: &mut Buf) -> Poll<Result<usize, Error>> {
-		ready!(self.poll_flush(waiter))?;
+		while !self.buffer.is_empty() {
+			let mut chained = bytes::Buf::chain(&self.buffer[self.flushed..], &mut *buf);
+			let result = ready!(self.stream.as_mut().unwrap().poll_write_buf(waiter, &mut chained));
+			let payload = self.advance_buffer(result)?;
+			if payload > 0 || (self.buffer.is_empty() && !buf.has_remaining()) {
+				return Poll::Ready(Ok(payload));
+			}
+		}
 		let written = ready!(self.stream.as_mut().unwrap().poll_write_buf(waiter, buf))
 			.map_err(|err| self.version.transport_error(err))?;
 		self.written += written as u64;

@@ -1647,17 +1647,24 @@ impl Subscriber {
 		}
 	}
 
-	/// The ranges covering group `key`, by key, each with how long it keeps the group worth
-	/// delivering once superseded: a range not yet placed may cover any group up to its end.
+	/// Each requested range's groups and whether it still awaits placement, in one window.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn covering(&mut self, key: u64) -> Vec<(u64, Duration)> {
+	pub(crate) fn coverage(
+		&mut self,
+		ids: impl Iterator<Item = u64>,
+		visit: impl FnMut(u64, Option<std::ops::RangeInclusive<u64>>, bool),
+	) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
 				let window = &cursor.filter.window;
-				window.covering(key, |id| window.range(id))
+				window.coverage(ids, |id| window.range(id), visit)
 			}
-			Inner::Resume(resume, _) => resume.covering(key),
+			Inner::Resume(resume, _) => {
+				#[cfg(test)]
+				COVERAGE_SYNCS.set(COVERAGE_SYNCS.get() + 1);
+				resume.coverage(ids, visit)
+			}
 		}
 	}
 
@@ -3062,5 +3069,14 @@ pub(super) fn skips(state: &TrackState, groups: &ops::Range<u64>, found: &mut Ra
 	match found.gaps(groups).next() {
 		None => Poll::Ready(()),
 		Some(_) => Poll::Pending,
+	}
+}
+
+#[cfg(test)]
+thread_local! { static COVERAGE_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(all(test, feature = "async"))]
+impl Subscriber {
+	pub(crate) fn take_coverage_syncs() -> usize {
+		COVERAGE_SYNCS.replace(0)
 	}
 }

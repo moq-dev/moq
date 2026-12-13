@@ -97,6 +97,11 @@ const WRITE_BOOST: u64 = 1;
 const READ_BOOST: u64 = 2;
 const ACCESS_SHIFT: u32 = 2;
 
+/// Finished deflate encoders a pool keeps for its next compressed groups, about 3 MiB at
+/// [`flate::ENCODER_HEAP`] each: enough for the groups a few busy tracks finish and start at
+/// once to reuse one another's, while a track idle between groups holds none.
+const SPARE_ENCODERS: usize = 8;
+
 /// Milliseconds per tick of the coarse clock behind access timestamps.
 ///
 /// Coarse ticks keep the count-weighted timestamp sum far from u64 overflow: the
@@ -131,8 +136,9 @@ impl Config {
 
 	/// Set the wall-clock LRU window. `None` disables idle reclamation.
 	///
-	/// A cached group idle past this window is eligible for reclamation, which
-	/// surfaces to remaining readers as `Error::Stream(StreamError::Old)`. The
+	/// A cached group idle past this window is eligible for reclamation. Readers
+	/// can recover unread frames through a fill handler. Without one they see
+	/// `Error::Stream(StreamError::Evicted)`. The
 	/// latest group of a live track and groups reserved for pending fills within
 	/// the byte budget are exempt. Track [`max_age`](crate::track::Info::max_age)
 	/// separately decides what readers skip.
@@ -211,7 +217,7 @@ struct Inner {
 	// u64::MAX means unbounded.
 	capacity: AtomicU64,
 	// The part of `used` no eviction can reclaim while its track lives: each track's live
-	// edge (see [`Footprint`]) and spare encoder, the floors of sessions with a live-edge budget,
+	// edge (see [`Footprint`]), the spare encoders, the floors of sessions with a live-edge budget,
 	// and consumer pins. Signed: a footprint that flips while one of its bytes is mid-update
 	// pins it an instant early or late, which may dip this below zero.
 	pinned: AtomicI64,
@@ -257,6 +263,9 @@ struct Inner {
 	// heads sit outside every track's eviction order, so the pool reclaims them itself:
 	// first under capacity pressure, and once its idle window passes.
 	held: Mutex<Vec<Weak<group::Handoff>>>,
+	// Finished encoders, interchangeable once reset, up to [`SPARE_ENCODERS`], each billed
+	// to `used` and `pinned` until a group takes it or the pool drops.
+	encoders: Mutex<Vec<flate::Encoder>>,
 }
 
 /// The pool-wide index of wall-clock deadlines that [`Pool::poll`] fires.
@@ -322,6 +331,7 @@ impl Pool {
 				wall_micros: AtomicU64::new(0),
 				wall: kio::Lock::default(),
 				held: Mutex::default(),
+				encoders: Mutex::default(),
 			})),
 		}
 	}
@@ -345,7 +355,7 @@ impl Pool {
 	}
 
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
-	/// track's newest group and spare encoder, floors while they are protected, and
+	/// track's newest group, the spare encoders, floors while they are protected, and
 	/// consumer [`Pin`]s.
 	pub fn pinned(&self) -> u64 {
 		match self.floors_fit() {
@@ -1490,10 +1500,6 @@ pub(super) struct Track {
 	// Changed only under that list's lock.
 	listed: Mutex<Option<EdgeKey>>,
 
-	// One finished local group's encoder, kept until another group needs it or the
-	// account drops. Raw codec only: an Extra here would keep this account alive.
-	encoder: Mutex<Option<flate::Encoder>>,
-
 	// What this track's readers' records and tail ledgers bill, and the eviction debt the
 	// track could not pay itself, which those readers pay; see [`Reader`].
 	readers: Readers,
@@ -1692,7 +1698,6 @@ impl Track {
 			wakes: Default::default(),
 			largest: Default::default(),
 			declared: AtomicBool::new(false),
-			encoder: Mutex::default(),
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 			refly: Arc::default(),
@@ -2142,16 +2147,6 @@ impl Drop for Track {
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
 				.remove(&self.id);
-		}
-		if self
-			.encoder
-			.get_mut()
-			.unwrap_or_else(PoisonError::into_inner)
-			.take()
-			.is_some()
-		{
-			self.pool.sub(flate::ENCODER_HEAP);
-			self.pool.count(Class::Pinned, flate::ENCODER_HEAP, false);
 		}
 		if self.swept {
 			self.pool.unregister(self.id);
@@ -3029,10 +3024,16 @@ impl Extra {
 		}
 	}
 
-	/// Take this track's spare encoder with its charge, or bill a new one.
+	/// Take one of the pool's spare encoders with its charge, or bill a new one.
 	pub(super) fn take_encoder(&self) -> flate::Encoder {
 		if let Some(track) = &self.track {
-			let encoder = track.encoder.lock().unwrap_or_else(PoisonError::into_inner).take();
+			let encoder = track
+				.pool
+				.inner
+				.encoders
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.pop();
 			if let Some(mut encoder) = encoder {
 				// Moving existing heap is not a write and must not accrue eviction debt.
 				self.bytes.fetch_add(flate::ENCODER_HEAP, Ordering::Relaxed);
@@ -3047,17 +3048,18 @@ impl Extra {
 		flate::Encoder::new()
 	}
 
-	/// Park a finished encoder and its charge, dropping it if the track has a spare.
+	/// Park a finished encoder and its charge in the pool, dropping it if the pool holds
+	/// [`SPARE_ENCODERS`] already.
 	pub(super) fn park_encoder(&self, encoder: flate::Encoder) {
 		if let Some(track) = &self.track {
-			let mut spare = track.encoder.lock().unwrap_or_else(PoisonError::into_inner);
-			if spare.is_none() {
+			let mut spares = track.pool.inner.encoders.lock().unwrap_or_else(PoisonError::into_inner);
+			if spares.len() < SPARE_ENCODERS {
 				self.bytes.fetch_sub(flate::ENCODER_HEAP, Ordering::Relaxed);
 				self.state.fetch_sub(flate::ENCODER_HEAP, Ordering::Relaxed);
 				self.footprint_fixed(track, flate::ENCODER_HEAP, false);
-				// Only the track's end frees a spare.
+				// Eviction never frees a spare; only a group taking it or the pool's drop does.
 				track.pool.count(Class::Pinned, flate::ENCODER_HEAP, true);
-				*spare = Some(encoder);
+				spares.push(encoder);
 				return;
 			}
 		}

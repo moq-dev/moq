@@ -60,6 +60,8 @@ pub(super) struct SubscriberConfig {
 	/// Bytes of path the peer's lite-07 claims may name at once
 	/// (`session::Limits::announce_bytes`).
 	pub announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	pub tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub viewers: bandwidth::Viewers,
 }
@@ -172,6 +174,8 @@ pub(super) struct Shared {
 	pub(super) announces: crate::session::Slots,
 	/// Bytes of path the peer's lite-07 claims may name at once.
 	announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub(super) viewers: bandwidth::Viewers,
 	/// The identities minted for the paths the peer advertises without one, shared by the
@@ -767,6 +771,7 @@ impl Subscriber {
 			auth: config.auth,
 			announces: config.announces,
 			announce_bytes: config.announce_bytes,
+			tracks: config.tracks,
 			viewers: config.viewers,
 			minted: Default::default(),
 		});
@@ -1925,10 +1930,12 @@ impl GroupRecv {
 			}
 			Err(err) => {
 				tracing::debug!(%err, group = %group.key, "group error");
-				let _ = match self.reader.evicted() {
-					true => group.abort_local(err.clone()),
-					false => group.abort(err.clone()),
-				};
+				match self.reader.evicted() {
+					true => group.evict(),
+					false => {
+						let _ = group.abort(err.clone());
+					}
+				}
 				Err(err)
 			}
 		};
@@ -2310,7 +2317,7 @@ impl FrameIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => frame.abort_with(err.clone()),
+								true => frame.evict(),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
@@ -2967,7 +2974,7 @@ struct TracksRecv {
 	open: crate::transport::open::Open,
 	session: Transport,
 	stream: Option<Stream<Transport, Version>>,
-	/// What the peer lists, by kind then name, each holding an `announces` slot: discovery
+	/// What the peer lists, by kind then name, each holding a `tracks` slot: discovery
 	/// state the peer makes us hold.
 	listed: TracksListed,
 	synced: bool,
@@ -3070,7 +3077,7 @@ impl TracksRecv {
 					if listed.contains_key(&name) {
 						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
-					let slot = source.subscriber.announces.acquire()?;
+					let slot = source.subscriber.tracks.acquire()?;
 					match info {
 						lite::Listed::Track(info) => source.lister.add(name.clone(), crate::track::Info::from(info))?,
 						lite::Listed::Datagrams(info) => source.lister.add(name.clone(), datagram::Info::from(info))?,

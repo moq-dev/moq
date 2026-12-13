@@ -102,6 +102,7 @@ impl Sender {
 	fn open(&mut self, group: Option<&send::Group>, priority: i64, bytes: usize) -> StreamId {
 		let id = Streams {
 			state: &mut self.state,
+			pending: &mut self.pending,
 			closed: false,
 		}
 		.open(Dir::Uni, send::Options { group, priority })

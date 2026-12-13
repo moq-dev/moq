@@ -42,6 +42,9 @@ pub struct Info {
 
 	/// Local ceiling on each track's max age: how long a superseded group stays fresh here.
 	/// `None` imposes no ceiling.
+	#[deprecated(
+		note = "Still caps track max_age until removal. Leave unset so publishers and subscribers determine freshness."
+	)]
 	pub cache_duration: Option<std::time::Duration>,
 
 	/// The path this broadcast is named by, which relative references in a catalog it
@@ -76,6 +79,7 @@ pub struct Info {
 }
 
 impl Default for Info {
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn default() -> Self {
 		Self {
 			pool: cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY)),

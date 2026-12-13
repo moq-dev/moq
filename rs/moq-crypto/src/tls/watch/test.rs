@@ -197,11 +197,82 @@ fn kubernetes_rotation_reloads_and_log_writes_do_not() {
 	);
 }
 
+// A configured symlink whose target lives in another directory: a write in place
+// to the target must raise an event, and repointing the link must move that watch
+// to the new target's directory. Each step ends on a marker written into the
+// configured directory, so the watch's single ordered queue has delivered
+// everything before it.
+#[cfg(target_os = "linux")]
+#[test]
+fn watches_follow_symlink_targets_into_other_directories() {
+	use std::os::unix::fs::symlink;
+	use std::sync::mpsc;
+
+	let root = tempfile::TempDir::new().unwrap();
+	let path = |name: &str| root.path().join(name);
+	for dir in ["conf", "v1", "v2"] {
+		std::fs::create_dir(path(dir)).unwrap();
+	}
+	std::fs::write(path("v1/cert.pem"), "v1").unwrap();
+	std::fs::write(path("v2/cert.pem"), "v2").unwrap();
+	symlink(path("v1/cert.pem"), path("conf/cert.pem")).unwrap();
+
+	let (tx, rx) = mpsc::channel();
+	let mut watches = match Watches::new(&[path("conf/cert.pem")], tx) {
+		Ok(watches) => watches,
+		Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
+			eprintln!("skipping watches_follow_symlink_targets_into_other_directories: {err}");
+			return;
+		}
+		Err(err) => panic!("failed to watch: {err}"),
+	};
+
+	// Every directory that reported a finished write, up to the marker's.
+	let written = || {
+		std::fs::write(path("conf/marker"), "").unwrap();
+		let mut dirs = Vec::new();
+		loop {
+			let event = rx.recv().expect("watcher dropped").unwrap();
+			if event.kind
+				!= notify::EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write))
+			{
+				continue;
+			}
+			for p in event.paths {
+				if p.file_name() == Some("marker".as_ref()) {
+					return dirs;
+				}
+				let dir = p.parent().unwrap().file_name().unwrap().to_str().unwrap().to_owned();
+				dirs.push(dir);
+			}
+		}
+	};
+
+	std::fs::write(path("v1/cert.pem"), "v1 rewritten").unwrap();
+	assert_eq!(written(), ["v1"], "a write to the target went unseen");
+
+	// Repoint the link the way an atomic swap does.
+	symlink(path("v2/cert.pem"), path("conf/cert.tmp")).unwrap();
+	std::fs::rename(path("conf/cert.tmp"), path("conf/cert.pem")).unwrap();
+	watches.sync().unwrap();
+
+	std::fs::write(path("v1/cert.pem"), "v1 stale").unwrap();
+	std::fs::write(path("v2/cert.pem"), "v2 rewritten").unwrap();
+	assert_eq!(written(), ["v2"], "the watch did not move to the new target");
+
+	// A rotation that moves the target aside before writing its replacement leaves
+	// the link dangling for a moment; the target's directory must stay watched.
+	std::fs::rename(path("v2/cert.pem"), path("v2/cert.bak")).unwrap();
+	watches.sync().unwrap();
+	std::fs::write(path("v2/cert.pem"), "v3").unwrap();
+	assert_eq!(written(), ["v2"], "the dangling target's directory was dropped");
+}
+
 /// A worker whose every call reports its start, then blocks until released.
 fn blocking_worker() -> (Worker, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
 	let (started, starts) = std::sync::mpsc::channel();
 	let (release, released) = std::sync::mpsc::channel();
-	let worker = Worker::spawn(move || {
+	let worker = Worker::spawn(Default::default(), move || {
 		started.send(()).unwrap();
 		// A dropped sender releases too, so a failing test never strands the thread.
 		let _ = released.recv();

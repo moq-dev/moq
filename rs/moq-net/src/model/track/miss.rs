@@ -1,7 +1,8 @@
 //! A reader's misses: the keys it reads that the cache doesn't hold and the live feed
 //! will never deliver, asked of the track's fills until each arrives or is given up.
 //!
-//! Nothing above the newest group the feed produced is a miss, since it arrives live, so a
+//! While the feed runs, groups above its newest production still arrive live. Once it ends,
+//! history reaches through the largest group reported even if the feed never asked for it. A
 //! fill is bounded by construction. Below it, a hole is a miss once the feed is past it:
 //! under where the feed starts, or accounted for by the arrival ledger without being cached
 //! (evicted, or a gap the feed skipped). A hole the ledger still waits for is deferred and
@@ -36,7 +37,7 @@ use super::super::delivered::Delivered;
 use super::super::subscription::{Budget, Cover};
 pub(super) use super::fill::Asking;
 use super::fill::{Ask, FillState, Join};
-use super::{Drift, Hole, Order, Position, TrackState};
+use super::{Drift, Error, Hole, Order, Position, TrackState};
 
 /// What a probe judges against: the span read, the feed's newest group, where the feed
 /// and readers start, and the drops revision.
@@ -55,6 +56,8 @@ pub(super) struct Bound {
 /// The misses of one cursor, judged as what it reads or the feed moves.
 #[derive(Default)]
 pub(super) struct Misses {
+	/// A failed route left a hole unanswered. Drain held groups, then fail this reader.
+	pub(super) failure: Option<Error>,
 	/// What the last probe judged against. A probe that sees the same skips judging.
 	at: Option<JudgedAt>,
 	ledger_revision: u64,
@@ -841,7 +844,7 @@ impl Misses {
 					// answered, so a group lost to the cache since is its verdict too.
 					Err(_) => {
 						for run in self.settle(&state, groups, given_up).iter() {
-							self.give_up(run.clone(), given_up);
+							self.settle_refusal(&state, run.clone(), given_up);
 						}
 					}
 				}
@@ -1092,11 +1095,16 @@ impl Misses {
 			.iter()
 			.next_back()
 			.map(|(run, _)| run.end - 1);
+		// A bounded feed can settle without delivering the largest group it reported.
+		// Until then the group may still arrive live.
+		let mut newest = state.cache_state().newest_produced;
+		if state.is_complete() {
+			newest = newest.max(state.cache.largest().map(|position| position.group));
+		}
 		// A group its own publisher gave up above its newest bounds the history owed, as a
 		// produced one would.
 		let abandoned = state.own_dropped_end(state.next_key()).map(|end| end - 1);
-		let Some(newest) = (state.cache_state().newest_produced.max(bound).max(unknown).max(dropped)).max(abandoned)
-		else {
+		let Some(newest) = newest.max(bound).max(unknown).max(dropped).max(abandoned) else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still
@@ -1488,7 +1496,7 @@ impl Misses {
 							let gone = refused.start.max(run.start)..refused.end.min(run.end);
 							self.refused.remove(gone.clone());
 							asks.remove(gone.clone());
-							self.give_up(gone, given_up);
+							self.settle_refusal(state, gone, given_up);
 						}
 					}
 					for (run, folds) in awaited {
@@ -2054,9 +2062,10 @@ impl Misses {
 			for groups in unfillable {
 				self.unwant(groups.clone());
 				// No fill can bring back a group lost to the cache either.
-				let lost = self.settle(&state.read(), groups, given_up);
+				let state = state.read();
+				let lost = self.settle(&state, groups, given_up);
 				for run in lost.iter() {
-					self.give_up(run.clone(), given_up);
+					self.settle_refusal(&state, run.clone(), given_up);
 				}
 			}
 			self.hold(joins);
@@ -2196,6 +2205,20 @@ impl Misses {
 		left
 	}
 
+	/// A refusal becomes a drop only if the feed can vouch for the missing groups.
+	fn settle_refusal(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) {
+		if let Some(err) = state.outcome.aborted().filter(|err| err.retryable())
+			&& state.cache_state().upstream.anchors.received()
+			// A settled feed may have sparse keys. Only a fill already joined when
+			// the route failed can still owe a reader history below that end.
+			&& (state.outcome.cut_off().is_some() || self.holders.overlaps(&groups))
+		{
+			self.failure = Some(err.clone());
+		} else {
+			self.give_up(groups, given_up);
+		}
+	}
+
 	/// Take in a fill's refusal of `groups`: final where the feed gave up on them too,
 	/// otherwise held until it does, since the live feed may still deliver them.
 	/// Returns what the feed delivered and the pool evicted before this reader took it, for
@@ -2211,7 +2234,7 @@ impl Misses {
 			let unfed = state.unfed(hole, now, self.fetch);
 			for run in unfed.never.iter() {
 				left.remove(run.clone());
-				self.give_up(run.clone(), given_up);
+				self.settle_refusal(state, run.clone(), given_up);
 			}
 			for run in unfed.lost.iter() {
 				left.remove(run.clone());
@@ -2904,6 +2927,45 @@ impl super::super::record::Beside for Misses {
 		.into_iter()
 		.flatten()
 		.min()
+	}
+
+	fn next_open(&self, key: u64) -> Option<u64> {
+		let span = key..u64::MAX;
+		let deferred = match self.deferred.runs.range(..=key).next_back() {
+			Some((_, (end, _))) if *end > key => Some(key),
+			_ => self.deferred.runs.range(key..).next().map(|(start, _)| *start),
+		};
+		[
+			self.stale.overlapping(&span).next().map(|(run, _)| run.start.max(key)),
+			self.refused.overlapping(&span).next().map(|run| run.start.max(key)),
+			self.holders
+				.overlapping(&span)
+				.next()
+				.map(|(run, _)| run.start.max(key)),
+			self.unasked.overlapping(&span).next().map(|run| run.start.max(key)),
+			self.filled.range(key..).next().copied(),
+			deferred,
+		]
+		.into_iter()
+		.flatten()
+		.min()
+	}
+
+	fn open_end(&self, key: u64) -> Option<u64> {
+		let deferred = (self.deferred.runs.range(..=key).next_back())
+			.map(|(_, (end, _))| *end)
+			.filter(|end| *end > key);
+		[
+			self.stale.get_key_value(&key).map(|(run, _)| run.end),
+			self.refused.get(&key).map(|run| run.end),
+			self.holders.get_key_value(&key).map(|(run, _)| run.end),
+			self.unasked.get(&key).map(|run| run.end),
+			self.filled.contains(&key).then(|| key.saturating_add(1)),
+			deferred,
+		]
+		.into_iter()
+		.flatten()
+		.max()
 	}
 
 	fn forget(&mut self, folded: ops::Range<u64>) {

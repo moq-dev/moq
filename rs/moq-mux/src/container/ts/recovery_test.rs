@@ -2001,7 +2001,9 @@ async fn long_faults_hold_their_latency() {
 	})
 	.await;
 	assert!(run.stats.release.gaps >= 20, "every fault skipped: {:?}", run.stats);
-	let lags = lags(&run);
+	// The first group spaces its leading pictures by its own frames, before any cadence is
+	// known, so they leave earlier than any group's after: start at the second.
+	let lags = &lags(&run)[12..];
 	let (least, most) = (lags.iter().min().unwrap(), lags.iter().max().unwrap());
 	assert!(
 		*most - *least <= MARGIN,

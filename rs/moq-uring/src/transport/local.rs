@@ -164,6 +164,10 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 		self.0.poll_write_buf(waiter, buf)
 	}
 
+	fn poll_write_buf_fin<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
+		self.0.poll_write_buf_fin(waiter, buf)
+	}
+
 	fn set_priority(&mut self, priority: i64) {
 		self.0.set_priority(priority)
 	}

@@ -9,7 +9,9 @@
 //!
 //! `publisher_update` feeds a lite-07 subscription of `ranges` one-group ranges a stream of
 //! SUBSCRIBE_UPDATEs, each retiring the `edited` oldest ranges and adding as many, then serving
-//! until parked; `steer` moves only the priority, and `routed_edit` edits on a relay's front,
+//! until parked; `steer` moves only the priority, `inflight_retune` retunes one range's priority
+//! with groups streaming (as `inflight_edit1` edits), `overlap_retune` makes every range cover
+//! every streaming group, and `routed_edit1` edits on a relay's front,
 //! which mirrors each update into its route's copy. A cost that grows with the live ranges
 //! rather than the edit shows up as a slope over `ranges`.
 //!
@@ -80,6 +82,47 @@ mod publisher_update {
 	#[bench(args = LIVE, setup = UpdateBench::new, items = |_: u64| 1)]
 	fn steer(run: &mut UpdateBench) {
 		run.steer()
+	}
+
+	#[derive(Clone, Copy)]
+	struct Streaming {
+		ranges: u64,
+		groups: u64,
+	}
+
+	impl std::fmt::Display for Streaming {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			write!(f, "ranges={}/groups={}", self.ranges, self.groups)
+		}
+	}
+
+	fn streaming() -> Vec<Streaming> {
+		LIVE.into_iter()
+			.flat_map(|ranges| [1, 32.min(ranges)].map(|groups| Streaming { ranges, groups }))
+			.collect()
+	}
+
+	fn disjoint(case: Streaming) -> UpdateBench {
+		UpdateBench::inflight(case.ranges, case.groups, false)
+	}
+
+	fn overlap(case: Streaming) -> UpdateBench {
+		UpdateBench::inflight(case.ranges, case.groups, true)
+	}
+
+	#[bench(args = streaming(), setup = overlap, items = |_: Streaming| 1)]
+	fn overlap_retune(run: &mut UpdateBench) {
+		run.retune()
+	}
+
+	#[bench(args = streaming(), setup = disjoint, items = |_: Streaming| 1)]
+	fn inflight_edit1(run: &mut UpdateBench) {
+		run.edit(1)
+	}
+
+	#[bench(args = streaming(), setup = disjoint, items = |_: Streaming| 1)]
+	fn inflight_retune(run: &mut UpdateBench) {
+		run.retune()
 	}
 
 	// The same on a relay's front, which mirrors each update into its route's copy.

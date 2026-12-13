@@ -8,8 +8,8 @@ not load-bearing, with `session_reconnect_storm`'s `retained_bytes/item` and
 `alloc_count/item` and `session_high_streams`' per-update allocations reported
 before and after.
 
-Non-goals: wire changes; compressed-track encoder heap (owned by
-[flate-spare-encoder-heap](/quest/0.22.x/flate-spare-encoder-heap.md)).
+Non-goals: wire changes; compressed-track encoder heap (cut by
+https://github.com/moq-dev/moq/pull/11568).
 
 ## Plan
 
