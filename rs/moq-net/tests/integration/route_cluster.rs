@@ -1131,7 +1131,14 @@ async fn a_blocked_tier_refuses_a_reader_naming_no_node() {
 	let mut watch = Watch::new(&x, "src").await;
 	let shown = watch.seen();
 	assert!(
-		matches!(shown.as_slice(), [Seen { kind: Kind::Start, available: true, .. }]),
+		matches!(
+			shown.as_slice(),
+			[Seen {
+				kind: Kind::Start,
+				available: true,
+				..
+			}]
+		),
 		"{shown:?}"
 	);
 
@@ -1145,7 +1152,14 @@ async fn a_blocked_tier_refuses_a_reader_naming_no_node() {
 	land().await;
 	let shown = watch.seen();
 	assert!(
-		matches!(shown.as_slice(), [Seen { kind: Kind::Update, available: false, .. }]),
+		matches!(
+			shown.as_slice(),
+			[Seen {
+				kind: Kind::Update,
+				available: false,
+				..
+			}]
+		),
 		"epoch 2 is held unavailable: {shown:?}"
 	);
 
@@ -1159,8 +1173,14 @@ async fn a_blocked_tier_refuses_a_reader_naming_no_node() {
 
 	quiesce().await;
 	let broadcast = (d.consume().request("src/a/c", identity.clone()).await).unwrap();
-	let subscribed = kio::clock::timeout(Duration::from_secs(5), broadcast.track("video").unwrap().subscribe(None));
-	subscribed.await.expect("hung").expect("epoch 1 serves once epoch 2 is gone");
+	let subscribed = kio::clock::timeout(
+		Duration::from_secs(5),
+		broadcast.track("video").unwrap().subscribe(None),
+	);
+	subscribed
+		.await
+		.expect("hung")
+		.expect("epoch 1 serves once epoch 2 is gone");
 	assert_eq!(asked.try_recv().ok().as_deref(), Some("src/a/c"));
 	drop((links, reader, adopted));
 }
