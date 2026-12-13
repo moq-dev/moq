@@ -59,6 +59,27 @@ Run the local relay workloads:
 nix develop --command just bench-relay
 ```
 
+Run the opt-in churn sweep or profile its 32-publisher, 128-viewer case locally.
+
+```bash
+BENCH_WORKLOAD=churn nix develop --command just bench-relay "" quic
+BENCH_WORKLOAD=churn nix develop --command just bench-relay origin/main quic
+nix develop --command just bench-profile "cpu lock heap" churn 4
+```
+
+The sweep crosses 8 and 32 publishers with 32 and 128 viewers. Each class gets
+half the viewers, assigned by seeded Zipf rank. Media broadcasts carry audio
+and video. Chat sends eight single-frame groups every 200 ms. Publishers rotate
+to fresh names on staggered schedules. Viewers leave for 200 ms and rejoin.
+Chat readers fetch missed groups within each generation and fail on an
+unrecoverable gap. The summary counts delivered `messages` and
+`groups_recovered` (including cache hits). Media keyframes supply latency.
+
+In `summary.json`, `ramp` counts confirmed loss through the sample opening the
+throughput window. `steady` counts subsequent confirmations through its end.
+Each reports groups lost, groups expected and the loss percentage. The table's
+`loss_pct` still covers the whole run.
+
 Measure small-group session cost over independent publisher and viewer counts,
 for SUBSCRIBE and FETCH:
 
@@ -665,7 +686,7 @@ Each comparison reports the median of the paired percentage deltas, their median
 absolute deviation and range, and flags fewer than three observations or a sign
 that varies across pairs. MAD is descriptive dispersion, not a confidence
 interval; three rounds cannot establish a small improvement. Timing remains
-informational. Loss and latency are explicitly lifetime statistics; throughput
+informational. The table shows lifetime loss and latency. Steady loss, throughput
 and CPU use the same load-window boundaries. On Linux, one host sampler observes
 both the relay and the generator, then stops the generator after the measurement
 ends. CPU counters are linearly interpolated between the surrounding 500 ms
@@ -948,12 +969,12 @@ flagged as tonight's result. A series missing from its source's newest run was
 retired and leaves the table. Re-runs of the same commit collapse to the latest
 point.
 
-The Nightly workflow keeps history on one `gh-pages` branch, where
-`github-action-benchmark` appends each night's points to `bench/{costs,rates}/data.js`
-with its alerts, comments, and charts unused. The publisher runs only on `main`,
-serializes history writes, renders the table from that history even when every
-source failed, and deploys the branch explicitly by the uploaded artifact's ID, so
-re-running its job in place deploys that attempt's upload.
+The Nightly workflow keeps history in the public `pages-moq-dev` Backblaze B2
+bucket (`sh/gh/pages-bucket.sh`) as `bench/history.json`: each recorded commit
+once, by ID, and each series' values across the commits it spans. The publisher
+runs only on `main`, serializes history writes, renders the table from that
+history even when every source failed, and deploys the site explicitly by the
+uploaded artifact's ID, so re-running its job in place deploys that attempt's upload.
 
 The table includes these measurements:
 
@@ -997,9 +1018,11 @@ table.
 Render the table from the published history:
 
 ```bash
-git fetch origin gh-pages
-git worktree add .tmp/pages origin/gh-pages
-nix develop --command just gh benchmark-report index .tmp/pages
+mkdir -p .tmp/pages
+bucket=https://f005.backblazeb2.com/file/pages-moq-dev
+curl -fsSo .tmp/pages/history.json "$bucket/bench/history.json"
+curl -fsSo .tmp/pages/paired.json "$bucket/site/bench/paired.json"
+nix develop --command just gh benchmark-report index .tmp/pages/history.json .tmp/pages/bench --paired .tmp/pages/paired.json
 ```
 
 Then open `.tmp/pages/bench/index.html`. Without `--commit`, the newest
@@ -1026,9 +1049,9 @@ and `outcome.json` containing `{ "status": "success" }`. Names must be unique
 within a source; dimensions belong in the name. Supported units are `ns`, `us`,
 `µs`, `ms`, `s`, `ms/MB`, `x`, `bytes`, `B`, `MiB`, `packets`, `messages`, `streams`,
 `instructions`, `MB/s`, `MiB/s`, `B/s`, `ops/s`, `frames/s`, `frames`, and `vmaf`. Optional `range` and `extra` fields retain uncertainty
-and context. Validate and split sources into cost and throughput histories with
+and context. Validate and combine sources into one night's `report.json` with
 `just gh benchmark-report prepare INPUT_DIRECTORY OUTPUT_DIRECTORY`; extending
-the table requires no new renderer or data branch. A source's `paired.json`, as
+the table requires no new renderer or history file. A source's `paired.json`, as
 `just gh benchmark-report rust` writes for a paired run, joins the paired comparison.
 
 ### Paired comparison

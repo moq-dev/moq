@@ -27,6 +27,31 @@ test("an older offered version puts the credential in the URL too", () => {
 	expect(extra(dial, ["a b"])).toEqual([]);
 });
 
+test("a configured credential replaces a lone empty jwt", () => {
+	for (const [url, expected] of [
+		["https://relay.example.com/room?jwt=", "https://relay.example.com/room?jwt=a"],
+		["https://relay.example.com/room?x=1&jwt=&y=2", "https://relay.example.com/room?x=1&y=2&jwt=a"],
+		// Duplicates stay, so the service still refuses them.
+		["https://relay.example.com/room?jwt=&jwt=", "https://relay.example.com/room?jwt=&jwt=&jwt=a"],
+	] as const) {
+		const dial = credential(new URL(url), ["a"], URL_CARRIED);
+		expect(dial.url.href).toBe(expected);
+		expect(dial.setup).toBe("a");
+	}
+	// A non-empty one anywhere is the URL's own credential, as Rust reads it.
+	expect(credential(new URL("https://relay.example.com/room?jwt=&jwt=peer"), ["a"], URL_CARRIED).connection).toBe(
+		"peer",
+	);
+	// The WebSocket fallback's own empty jwt gives way to the primary's credential too.
+	const ws = fallback(
+		new URL("https://relay.example.com/room?jwt=p"),
+		new URL("wss://ws.example.com/room?jwt="),
+		[],
+		SETUP,
+	);
+	expect(ws.url.href).toBe("wss://ws.example.com/room?jwt=p");
+});
+
 test("a URL credential sends every other token on AUTH", () => {
 	const url = new URL("https://relay.example.com/room?jwt=peer");
 	const dial = credential(url, ["a", "peer"], URL_CARRIED);

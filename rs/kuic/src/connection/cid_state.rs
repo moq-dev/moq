@@ -278,6 +278,11 @@ impl CidState {
 		Ok(replace)
 	}
 
+	/// Whether the peer has yet to retire the connection ID numbered `sequence`
+	pub(crate) fn is_active(&self, sequence: u64) -> bool {
+		self.active_seq.contains(&sequence)
+	}
+
 	/// How many connection IDs it issued, which is the sequence number of the next
 	pub(crate) fn issued(&self) -> u64 {
 		self.issued

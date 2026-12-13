@@ -40,7 +40,7 @@ impl Watch {
 	/// Arm a trigger on this process's own cgroup and one on the host, keeping each that
 	/// arms, and start watching them. `None` when neither arms: no PSI, or not permitted.
 	pub(super) fn start() -> io::Result<Option<Self>> {
-		let cgroup = own_cgroup().map(|cgroup| cgroup.join("memory.pressure"));
+		let cgroup = super::cgroup::own().map(|cgroup| cgroup.join("memory.pressure"));
 		let candidates = cgroup
 			.map(|path| (path, true))
 			.into_iter()
@@ -150,15 +150,6 @@ fn wait(files: Vec<File>, hangup: UnixStream, mut fired: mpsc::Sender<io::Result
 			let _ = fired.try_send(Ok(()));
 		}
 	}
-}
-
-/// This process's cgroup v2 directory. Inside a private cgroup namespace the process
-/// reports the root, and `/sys/fs/cgroup` is the container's own cgroup; on a host's
-/// root it is the host's, which only repeats [`HOST`].
-fn own_cgroup() -> Option<PathBuf> {
-	let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-	let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
-	Some(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
 }
 
 /// Open `path` and arm [`TRIGGER`] on it; the trigger lives as long as the file.

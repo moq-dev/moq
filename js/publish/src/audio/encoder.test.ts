@@ -2078,6 +2078,42 @@ test.each([
 	}
 });
 
+// Chromium writes its lookahead into OpusHead at the input rate rather than RFC 7845's 48 kHz, so at
+// 24 kHz it declares 156 where the impulse probe measures 312. The probe proves which units the
+// encoder used and the catalog carries the 48 kHz value; a pre-skip matching neither still fails.
+test.each(
+	Catalog.Opus.SAMPLE_RATES.flatMap((rate) => {
+		// 6.5 ms of lookahead, a whole number of samples at every Opus rate.
+		const delay = (rate * 13) / 2000;
+		const scaled = (delay * Catalog.Opus.DEFAULT_SAMPLE_RATE) / rate;
+		return [
+			[rate, delay, scaled],
+			[rate, scaled, scaled],
+			[rate, delay + 2, undefined],
+			// Off by more than the one input sample a 48 kHz pre-skip can round to.
+			[rate, scaled + Catalog.Opus.DEFAULT_SAMPLE_RATE / rate + 1, undefined],
+		];
+	}),
+)("at %p Hz an emitted OpusHead declaring %p is advertised as %p", async (rate, declared, expected) => {
+	using _webcodecs = installFakeWebCodecs();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	FakeAudioEncoder.DELAY = (rate * 13) / 2000;
+	FakeAudioEncoder.description = () => opusHead(declared);
+	const capture = fakeCapture(new Feed());
+	capture.out.format.set({ sampleRate: rate, channelCount: 1 });
+	const encoder = new Encoder("audio", { capture: capture as never });
+	try {
+		await settle(20);
+		expect(encoder.settled.peek()).toBe(true);
+		const description = encoder.out.catalog.peek()?.description;
+		expect(description).toBe(expected === undefined ? undefined : Buffer.from(opusHead(expected)).toString("hex"));
+		expect(error.mock.calls.length > 0).toBe(expected === undefined);
+	} finally {
+		encoder.close();
+		error.mockRestore();
+	}
+});
+
 // A disable stops taking capture, but the audio retained before it stays reachable: a subscriber
 // arriving while disabled still gets it encoded, and otherwise it expires on its own.
 test.each([false, true])("audio retained before a disable is encoded on demand (expired: %p)", async (expire) => {

@@ -9996,7 +9996,7 @@ async fn stalled_publisher_open_group_is_reclaimed() {
 	// is simulated, so the wait costs nothing.
 	let reclaimed = kio::clock::timeout(Duration::from_secs(60), reading.read_frame()).await;
 	assert!(
-		matches!(reclaimed, Ok(Err(Error::Stream(crate::StreamError::Old)))),
+		matches!(reclaimed, Ok(Err(Error::Stream(crate::StreamError::Evicted)))),
 		"the sweep must reclaim an idle open group and surface the gap, got {reclaimed:?}"
 	);
 }
@@ -10628,12 +10628,12 @@ async fn own_cursor_dominance_counts_only_the_exported_way() {
 	));
 }
 
-/// Only the closest claimant's exported way dominates a peer-learned lite-06 transit route:
-/// a scoped upstream is told only that claimant's claim (`Router::stands`), so another
-/// claimant's unmarked way never reaches it, and suppressing the minted claim would hide
-/// the path from it.
+/// Every claimant's unmarked exported way dominates a peer-learned lite-06 transit route:
+/// a scoped upstream is told the closest claim it may be told (`Router::stands`), so a
+/// non-closest claimant's unmarked way reaches it while the closest is marked. A way
+/// whose chain an upstream could not take once stamped twice never does.
 #[kio::test]
-async fn own_cursor_dominance_counts_only_the_closest_claimant_for_peer_routes() {
+async fn own_cursor_dominance_counts_every_claimants_unmarked_way_for_peer_routes() {
 	let producer = origin(99).produce();
 	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
 	let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
@@ -10652,32 +10652,30 @@ async fn own_cursor_dominance_counts_only_the_closest_claimant_for_peer_routes()
 	own.expect_next_active("room").await;
 
 	let claim = Identity::random();
-	let way = |relay: u64, primary: bool, exported: bool, marked: bool, cost: u64| {
+	let way = |relay: u64, primary: bool, exported: bool, marked: bool, chain: &[u64]| {
 		RouteInfo::new()
 			.with_identity(claim.clone(), 0)
 			.with_node(Some(node_id(relay)))
+			.with_hops(hops(chain))
 			.with_lane(Lane {
 				primary,
 				exported,
 				..Lane::default()
 			})
 			.with_marked(marked)
-			.with_cost(cost)
+			.with_cost(2)
 	};
+	let long: Vec<u64> = (100..100 + crate::route::MAX_HOPS as u64 - 2).collect();
 	// Relay 2's claim is the closest, over a marked way. Relay 3's exported way is marked
-	// too, with an unmarked standby behind it.
-	let closest = lite07.announce("room", way(2, true, true, true, 1)).unwrap();
-	let best = lite07.announce("room", way(3, false, true, true, 2)).unwrap();
-	let _standby = lite07.announce("room", way(3, false, false, false, 3)).unwrap();
+	// too, with an unmarked standby behind it; relay 4's is unmarked, but too long to export.
+	let _closest = lite07.announce("room", way(2, true, true, true, &[2])).unwrap();
+	let best = lite07.announce("room", way(3, false, true, true, &[3])).unwrap();
+	let _standby = lite07.announce("room", way(3, false, false, false, &[3])).unwrap();
+	let _long = lite07.announce("room", way(4, false, true, false, &long)).unwrap();
 	own.assert_next_wait();
 
-	// Relay 3's exported way loses its mark, but a scoped upstream still hears only relay
-	// 2's claim, so the minted claim stays.
-	best.update(way(3, false, true, false, 2)).unwrap();
-	own.assert_next_wait();
-
-	// Relay 2's way loses its mark, so the upstream hears the closest claim.
-	closest.update(way(2, true, true, false, 1)).unwrap();
+	// Relay 3's exported way loses its mark, so a scoped upstream hears relay 3's claim.
+	best.update(way(3, false, true, false, &[3])).unwrap();
 	assert!(matches!(
 		own.expect_next().await,
 		RouteEvent {
@@ -11047,4 +11045,168 @@ proptest::proptest! {
 			check(&table)?;
 		}
 	}
+}
+
+/// A fetched group with no subscription on its track resets `Unroutable` after the table moved
+/// while the same route still wins: that move is the news it waits for, so it asks the route
+/// again at once, and one reset before a move asks once the table moves. Its track has no
+/// subscription whose own loss would re-splice the copy.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetched_group_lost_after_the_table_moved_asks_its_route_again() {
+	for after in [true, false] {
+		let producer = origin(1).produce();
+		let server = producer
+			.forward(
+				"room",
+				RouteInfo::new().with_identity(identity(), 0).with_hops(hops(&[10])),
+			)
+			.unwrap();
+		let pending = producer.consume().request("room/alice", None);
+		let upstream = broadcast::Info::new().produce();
+		let old = upstream.create_track("video", crate::track::Info::timed()).unwrap();
+		let fills = old.requests();
+		queued(&server).await.serve(&upstream);
+		let resolved = pending.await.expect("resolves");
+		let video = resolved.track("video").unwrap();
+		let mut open = old.append_next().unwrap();
+		open.write_frame(Frame::new(open.key_time(), b"a".as_ref())).unwrap();
+		let mut fetched = video.fetch_group(0, None).await.unwrap();
+		assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
+
+		// A worse route for the path: the table moves, and the same route still wins.
+		let mut worse = None;
+		let mut move_table = || {
+			worse = Some(
+				producer
+					.forward(
+						"room",
+						RouteInfo::new()
+							.with_identity(identity(), 0)
+							.with_hops(hops(&[10]))
+							.with_cost(5),
+					)
+					.unwrap(),
+			);
+		};
+		if after {
+			move_table();
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+		}
+		open.handle()
+			.abort(Error::Stream(crate::StreamError::Unroutable))
+			.unwrap();
+		// A pending read drives the group's recovery, polled again as its waker fires.
+		let mut read = std::pin::pin!(fetched.read_frame());
+		assert!((&mut read).now_or_never().is_none());
+		if !after {
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			assert!((&mut read).now_or_never().is_none(), "no news since the ask");
+			assert!(fills.requested_fill_group().now_or_never().is_none(), "nothing asked");
+			move_table();
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			assert!((&mut read).now_or_never().is_none());
+		}
+		let request = kio::clock::timeout(Duration::from_secs(1), fills.requested_fill_group())
+			.await
+			.unwrap_or_else(|_| panic!("after={after}: the fetch asked its route again"))
+			.expect("request");
+		assert_eq!((request.key(), request.frame_start()), (0, 1));
+		// The table moves again while that ask is in flight, which then withdraws too: the
+		// move came after the ask, so it asks once more.
+		let _worst = producer
+			.forward(
+				"room",
+				RouteInfo::new()
+					.with_identity(identity(), 0)
+					.with_hops(hops(&[10]))
+					.with_cost(6),
+			)
+			.unwrap();
+		for _ in 0..10 {
+			kio::clock::sim::yield_now().await;
+		}
+		assert!((&mut read).now_or_never().is_none());
+		request.reject(Error::Stream(crate::StreamError::Unroutable));
+		for _ in 0..10 {
+			kio::clock::sim::yield_now().await;
+		}
+		assert!((&mut read).now_or_never().is_none());
+		let request = fills
+			.requested_fill_group()
+			.now_or_never()
+			.unwrap_or_else(|| panic!("after={after}: asked again on news during the ask"))
+			.expect("request");
+		let mut rest = request.accept(None).unwrap().expect("a fresh group");
+		rest.write_frame(Frame::new(rest.key_time(), b"b".as_ref())).unwrap();
+		rest.finish().unwrap();
+		assert_eq!(&read.await.unwrap().unwrap().payload[..], b"b");
+		drop((worse, server));
+	}
+}
+
+/// A fetch its route refuses as `Unroutable` after the table moved while the same route still
+/// wins asks that route again at once, as a fetched group it withdrew does; its track has no
+/// subscription whose loss would re-splice the copy.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetch_refused_after_the_table_moved_asks_its_route_again() {
+	let producer = origin(1).produce();
+	let server = producer
+		.forward(
+			"room",
+			RouteInfo::new().with_identity(identity(), 0).with_hops(hops(&[10])),
+		)
+		.unwrap();
+	let pending = producer.consume().request("room/alice", None);
+	let upstream = broadcast::Info::new().produce();
+	let old = upstream.create_track("video", crate::track::Info::timed()).unwrap();
+	let fills = old.requests();
+	queued(&server).await.serve(&upstream);
+	let resolved = pending.await.expect("resolves");
+	let mut fetching = std::pin::pin!(resolved.track("video").unwrap().fetch_group(0, None));
+	for _ in 0..10 {
+		assert!((&mut fetching).now_or_never().is_none());
+		kio::clock::sim::yield_now().await;
+	}
+	let first = fills
+		.requested_fill_group()
+		.now_or_never()
+		.expect("the fetch asked the route")
+		.expect("request");
+
+	// A worse route for the path: the table moves, and the same route still wins.
+	let _worse = producer
+		.forward(
+			"room",
+			RouteInfo::new()
+				.with_identity(identity(), 0)
+				.with_hops(hops(&[10]))
+				.with_cost(5),
+		)
+		.unwrap();
+	for _ in 0..10 {
+		kio::clock::sim::yield_now().await;
+	}
+	first.reject(Error::Stream(crate::StreamError::Unroutable));
+	for _ in 0..10 {
+		kio::clock::sim::yield_now().await;
+	}
+	assert!((&mut fetching).now_or_never().is_none());
+	let again = fills
+		.requested_fill_group()
+		.now_or_never()
+		.expect("the fetch asked its route again")
+		.expect("request");
+	let mut group = again.accept(None).unwrap().expect("a fresh group");
+	group.write_frame(Frame::new(group.key_time(), b"a".as_ref())).unwrap();
+	group.finish().unwrap();
+	let mut fetched = fetching.await.unwrap();
+	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
 }

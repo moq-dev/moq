@@ -482,6 +482,7 @@ impl Connection {
 		Streams {
 			closed: self.is_closed(),
 			state: &mut self.streams,
+			pending: &mut self.pending,
 		}
 	}
 
@@ -1013,6 +1014,7 @@ impl Connection {
 		if self.is_closed() {
 			return;
 		}
+		self.streams.observations = None;
 		self.streams.waits.lose(error.clone());
 		self.end = End::Closing { error, frame };
 	}

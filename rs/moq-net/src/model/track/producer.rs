@@ -682,7 +682,8 @@ impl Producer {
 	/// already exists, or a group [`Requests::drop_groups`] gave up, is
 	/// [`Error::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
 	/// is forgotten instead. Consumers only see end-of-stream
-	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish at the live
+	/// once the live edge reaches the end's group, where a [`Requests::drop_groups`] above the
+	/// newest group moves the edge as a produced group would. Use [`Self::finish`] to finish at the live
 	/// edge, or past it when [`Requests::drop_groups`] gave up a higher group.
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
@@ -1804,6 +1805,10 @@ impl Requests {
 	/// broadcast, track, and group start always name the same content, so a publisher that
 	/// re-creates a group it dropped breaks that for its own broadcast alone. Unlike a group, a
 	/// drop needs no track info, so it lands before the request is accepted too.
+	///
+	/// On the publisher's own track, a drop above its newest group moves the live edge as a
+	/// produced group would: an end declared just past it settles, and readers ask fills for the
+	/// keys below, as history rather than as owed to the live feed.
 	///
 	/// Once the track declared its end, naming any group at or past it is [`Error::Closed`], and
 	/// nothing is recorded: no group exists there to give up. A handle a renewal retired records

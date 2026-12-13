@@ -265,6 +265,8 @@
         # CDN/deployment dependencies
         infraDeps = with pkgs; [
           opentofu
+          # The Pages publishers' bucket (sh/gh/pages-bucket.sh) and their tests.
+          rclone
         ];
 
         # IETF Internet-Draft tooling (drafts/justfile). kramdown-rfc renders

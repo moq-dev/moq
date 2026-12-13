@@ -136,6 +136,15 @@ pub enum Error {
 	#[error("connect timed out after {0:?}")]
 	ConnectTimeout(std::time::Duration),
 
+	/// The client can never dial this URL's scheme; see [`Client::dialable`](crate::Client::dialable).
+	#[error("can't dial {scheme}://: {missing}")]
+	Undialable {
+		/// The URL's scheme.
+		scheme: String,
+		/// What the client lacks to dial it.
+		missing: crate::client::Missing,
+	},
+
 	/// A client certificate is configured, but the URL's scheme can't present it to a
 	/// server authenticated by a trusted root. The payload is the scheme.
 	#[error("{0}:// can't present the client certificate; dial https://, wss://, moqt://, moql://, or tls:// instead")]
@@ -459,6 +468,13 @@ mod tests {
 			(Error::RefusedRedirect("bad url".into()), Retry::Never),
 			(Error::NoBackend("none"), Retry::Never),
 			(Error::ClientCertScheme("ws".into()), Retry::Never),
+			(
+				Error::Undialable {
+					scheme: "ftp".into(),
+					missing: crate::client::Missing::Transport,
+				},
+				Retry::Never,
+			),
 			(Error::Panic, Retry::Never),
 			(Error::MoqNet(moq_net::Error::Closed), Retry::Same),
 			(Error::MoqNet(moq_net::SessionError::Unauthorized.into()), Retry::Same),

@@ -320,14 +320,19 @@ fn cid_string(cid: &TUID) -> String {
 	const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
 	#[cfg(not(target_os = "windows"))]
 	const ORDER: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-	ORDER.iter().map(|&index| format!("{:02X}", cid[index] as u8)).collect()
+	ORDER
+		.iter()
+		.map(|&index| format!("{:02X}", cid[index].to_ne_bytes()[0]))
+		.collect()
 }
 
+// `to_ne_bytes` reinterprets `c_char` as a byte whether it is `i8` (x86_64)
+// or `u8` (aarch64), where an `as u8` cast trips `clippy::unnecessary_cast`.
 fn c_string(chars: &[c_char]) -> String {
 	let bytes: Vec<u8> = chars
 		.iter()
 		.take_while(|&&char| char != 0)
-		.map(|&char| char as u8)
+		.map(|&char| char.to_ne_bytes()[0])
 		.collect();
 	String::from_utf8_lossy(&bytes).into_owned()
 }

@@ -495,11 +495,10 @@ bucket's `paths` count. A changed label moves later presence and bytes; bytes
 before the change remain under the old label. Older readers ignore these fields
 and newer readers default missing fields to zero.
 
-`sent_bytes` counts sent payload once the peer acknowledged it, so payload on a
-stream reset before its acknowledgment, as when a subscriber skips stale groups,
-switches tracks, or leaves, never counts. `transmitted_bytes` counts the same
-payload once it first went out on the wire instead: what a reset discarded after
-it went out still counts, what was still queued in the transport does not, and a
+`sent_bytes` counts acknowledged payload. On native QUIC, a delayed
+acknowledgment can still add to this counter while a stream reset settles.
+Use `transmitted_bytes` to count payload when it first went out on the wire,
+including bytes that never arrive. Queued bytes do not count, and a
 retransmit counts nothing more. Between two readouts, the `wire_tx` delta minus
 the `transmitted_bytes` delta is then transport overhead alone: framing,
 acknowledgments, control, and retransmits. Take deltas, never the absolute
@@ -579,8 +578,12 @@ zero, as they are on most labels, and readers default a missing one to zero.
 They never start a session. `expired` counts a verified credential that expired
 before admission. An auth-server or embedded refusal can name a root from a
 verified credential and an optional tier; that root is the refusal's stats label,
-with an absent tier using the default. A refusal without a verified root counts
-under the empty label, never the dialed path. An embedder can also count a refusal
+with an absent tier using the default. A session granted a bitrate cap its transport
+cannot enforce, such as on WebSocket, counts as `forbidden` under the grant's own
+label and tier; a gateway embedder gets the same label and tier on
+`auth::Error::Unenforced` to count itself. A cap added to an already-admitted
+session ends that session instead. A refusal
+without a verified root counts under the empty label, never the dialed path. An embedder can also count a refusal
 with `stats::Handle::refuse`, under the label and tier it resolved. Older readers
 ignore `expired`; newer readers default a missing counter to zero.
 

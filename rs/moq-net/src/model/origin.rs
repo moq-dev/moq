@@ -128,6 +128,9 @@ pub struct Config {
 	/// reclamation of idle content is separate: [`Self::pool`]'s
 	/// [`expiry`](cache::Pool::expiry) window. `None` (the default) imposes no ceiling,
 	/// leaving each track's own window in force.
+	#[deprecated(
+		note = "Still caps track max_age until removal. Leave unset so publishers and subscribers determine freshness."
+	)]
 	pub cache_duration: Option<Duration>,
 
 	/// Whether a moq-lite-07 session on this origin carries its peer's traffic to other
@@ -236,6 +239,7 @@ use lite06_churn::{DEFAULT_UPDATE_HOLD, RETRACT_QUARANTINE};
 
 impl Default for Config {
 	/// A node minted per origin, with no byte target and the default idle expiry.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn default() -> Self {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 		Self {
@@ -1104,6 +1108,17 @@ fn lite06_hops_before(hops: &Hops, claimant: u64) -> usize {
 		.count()
 }
 
+/// TEMPORARY MIGRATION (lite-06 -> lite-07): whether a scoped upstream is told the claim
+/// of exported way `entry`. `Router::stands` tells it the closest claim it may be told,
+/// whichever claimant's: one no marked link reached, whose chain fits the hop limit once
+/// this relay stamps it. It also reserves the hop a forwarding upstream stamps as it takes
+/// the claim (`takes`), and `hops` names the claimant past the chain, so it overcounts on
+/// purpose: at the boundary it may keep a redundant minted claim, never suppress a route
+/// the upstream cannot take.
+fn upstream_visible(entry: &RouteEntry) -> bool {
+	!entry.marked && entry.link != Link::Upstream && entry.hops.len() + 2 < kixel_net::route::MAX_HOPS
+}
+
 /// TEMPORARY MIGRATION (lite-06 -> lite-07), delete once no pre-lite-07 relay joins
 /// a mesh: reference specification of whether a live lite-07 route `other` at the same
 /// prefix strictly dominates a learned pre-lite-07 transit route `entry`
@@ -1129,9 +1144,7 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	}
 	// An unmarked peer route reaches upstream peers, so only a lite-07 route visible to
 	// upstream readers may suppress it (matching `Horizon::admits` with `upstream: true`).
-	// A scoped upstream is told only the closest claimant's claim (`Router::stands`), so
-	// only that claimant's way may.
-	if entry.link != Link::Upstream && (!other.lane.primary || other.marked || other.link == Link::Upstream) {
+	if entry.link != Link::Upstream && !upstream_visible(other) {
 		return false;
 	}
 
@@ -1902,6 +1915,7 @@ pub(crate) struct DirectParams {
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl DirectParams {
 	/// Create a standalone source broadcast with this session's cache, budget, and stats.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(&self, path: &Path) -> broadcast::Producer {
 		let ingress = self.stats.ingress(path);
 		broadcast::Info {
@@ -2639,6 +2653,7 @@ impl Producer {
 	///
 	/// Poll the driver with caller-supplied time for the origin to make progress.
 	/// `moq_tokio::origin::spawn` wraps this for tokio callers.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn new(config: Config) -> (Self, Driver) {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
@@ -2763,6 +2778,7 @@ impl Producer {
 
 	/// This origin's construction config, less its Node ID: an origin built from it is a
 	/// new node.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn config(&self) -> Config {
 		let shared = self.shared.lock();
 		Config {
@@ -2881,6 +2897,7 @@ impl Producer {
 
 	/// An exact route at the absolute `full` path, answering `request` on its first
 	/// announce when it is a job's.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn exact(&self, full: Path, options: RouteOptions, request: Option<Request>) -> Result<Route, Error> {
 		publish_path(&full)?;
 		if !self.scope.permits(&full) || !self.scope.publishes(&full) {
@@ -2967,6 +2984,7 @@ impl Producer {
 	/// the request's result channel, so the table never needs to resolve it.
 	/// The source takes new tracks only while `validity` holds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(
 		&self,
 		path: Path,
@@ -5701,7 +5719,15 @@ impl kio::Task for FrontServe {
 				// Every transition, for telling how a front ended a track in a run that failed.
 				let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| format!("{event:?}"));
 				let selected = matches!(event, Event::Selected { .. });
+				let news = self.front.news();
 				let actions = self.front.step(event);
+				// The table moved while the serving route still wins: news for every fetched group
+				// waiting on a route that lost it.
+				if self.front.news() != news {
+					for io in self.tracks.values() {
+						io.routes.news();
+					}
+				}
 				if let Some(event) = traced {
 					tracing::debug!(path = %self.path, %event, ?actions, "front step");
 				}
@@ -6473,9 +6499,7 @@ impl DominatorSummary {
 			},
 		};
 		Some(Self {
-			// A scoped upstream is told only the closest claimant's claim (`Router::stands`),
-			// so only that way may suppress a peer-learned route.
-			upstream_visible: entry.lane.primary && !entry.marked && entry.link != Link::Upstream,
+			upstream_visible: upstream_visible(entry),
 			above: entry.lane.above,
 			kind,
 		})
@@ -6485,9 +6509,9 @@ impl DominatorSummary {
 /// TEMPORARY MIGRATION (lite-06 -> lite-07): per-prefix index of eligible lite-07 dominators.
 #[derive(Default)]
 struct Dominators {
-	/// `[1]` = the closest claimant's unmarked non-upstream exported way (dominates both peer
-	/// and upstream legacy routes); `[0]` = every other exported way, including a non-closest
-	/// claimant's unmarked one (dominates `Link::Upstream` legacy routes only).
+	/// `[1]` = every claimant's exported way a scoped upstream is told ([`upstream_visible`];
+	/// dominates both peer and upstream legacy routes); `[0]` = every other exported way
+	/// (dominates `Link::Upstream` legacy routes only).
 	buckets: [DominatorBucket; 2],
 	count: usize,
 }
@@ -9566,6 +9590,7 @@ impl Consumer {
 	/// The routes as they stand now, without discovery or retry: what a session answers a
 	/// peer's request with. Refused with [`StreamError::Unroutable`] unless the winning route serves
 	/// `identity`: a peer asking for one stream must not be handed another.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn lookup(&self, path: Path, identity: Option<&Identity>) -> kio::Pending<Lookup> {
 		// The path as this handle names it, absolute: what its scope authorizes and
 		// what its egress is counted under, so a read through a mount bills where
