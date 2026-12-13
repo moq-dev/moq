@@ -69,7 +69,7 @@ mostly be upgraded in any order, apart from these:
   on crates.io. Nothing changes on the wire.
 
 - **Sockets move to `kuic-sock`.** The `moq-sock` crate is renamed
-  `kuic-sock`, on its own `0.1` version line beside `kuic`: replace
+  `kuic-sock`, sharing `kuic`'s `0.1` minor: replace
   `moq_sock::` with `kuic_sock::`. Its last release stays on crates.io.
   Nothing changes on the wire.
 
