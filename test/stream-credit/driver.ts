@@ -52,12 +52,13 @@ if (
 	process.exit(2);
 }
 
-// High and mid fit together under the browsers' ~100-stream cap with room for recovery.
+// Split 30 protected tracks between high and mid. Credit for retiring streams arrives
+// asynchronously, so the next high batch needs room while the previous one drains.
 // Low alone exceeds the cap, so it fills the remaining streams before high starts.
 const TIERS = [
-	{ name: "high", priority: 2, count: 30, budget: 500, every: true },
-	{ name: "mid", priority: 1, count: 40, budget: 500, every: true },
-	{ name: "low", priority: 0, count: 230, budget: 0, every: false },
+	{ name: "high", priority: 2, count: 10, budget: 500, every: true },
+	{ name: "mid", priority: 1, count: 20, budget: 500, every: true },
+	{ name: "low", priority: 0, count: 270, budget: 0, every: false },
 ] as const;
 type Tier = (typeof TIERS)[number];
 

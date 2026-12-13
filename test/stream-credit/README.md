@@ -48,12 +48,13 @@ The driver plays every other part:
 
   | Tier | Priority | Tracks | Delay budget |
   | --- | --- | --- | --- |
-  | high | 2 | 30 | 500 ms |
-  | mid | 1 | 40 | 500 ms |
-  | low | 0 | 230 | live edge |
+  | high | 2 | 10 | 500 ms |
+  | mid | 1 | 20 | 500 ms |
+  | low | 0 | 270 | live edge |
 
-High and mid fit together below the cap. Low alone exceeds it, so the staggered
-high groups still compete for credit. The one-stream integration tests force
+High and mid share 30 tracks to leave room for retiring streams while the browser
+returns credit. Low alone exceeds the cap, so the staggered high groups still
+compete for credit. The one-stream integration tests force
 preemption on a stable route and check recovery directly.
 
 A cell passes when:
