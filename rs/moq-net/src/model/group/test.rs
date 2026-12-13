@@ -2680,7 +2680,11 @@ fn reused_encoders_start_independent_group_streams() {
 	drop(reader);
 	assert_eq!(pool.used(), flate::ENCODER_HEAP, "the spare survives a sibling's abort");
 	drop(account);
-	assert_eq!(pool.used(), 0);
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the pool, not the track, owns the spare"
+	);
 }
 
 /// A compressed group stores DEFLATE slices, hands plain readers the frames as written
@@ -2767,7 +2771,11 @@ fn compressed_group_stores_slices_and_inflates_once() {
 
 	drop((first, second, raw));
 	drop(group);
-	assert_eq!(pool.used(), 0, "the inflated copy is released with the group");
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the inflated copy is released with the group, leaving only the pool's spare encoder"
+	);
 }
 
 /// A compressed successor adopts a failed compressed copy's slices with their inflated
@@ -3517,7 +3525,7 @@ fn inflater_release_guard_charge_follows_its_last_job() {
 	assert_eq!(
 		pool.used(),
 		Flate::RELEASE_HEAP + flate::ENCODER_HEAP,
-		"the job owns its guard, and the account owns its spare"
+		"the job owns its guard, and the pool owns the spare"
 	);
 	assert!(matches!(job.get(0), Err(Error::Stream(StreamError::Evicted))));
 	drop(job);
@@ -3527,5 +3535,9 @@ fn inflater_release_guard_charge_follows_its_last_job() {
 		"clones share one intrinsic charge"
 	);
 	drop(retained);
-	assert_eq!(pool.used(), 0, "the final guard also releases its account's spare");
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the final guard releases its charge, and the spare stays pooled for the next group"
+	);
 }
