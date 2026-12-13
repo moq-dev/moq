@@ -6,8 +6,8 @@
 //! connection setup and dropping the remaining state outside the measurement. The
 //! reprioritize case moves streams that stay queued, never sending them. The group churn case
 //! moves and cancels send groups, one per subscription, while the rest have data queued. The
-//! grouped write case writes as the write size case does, on streams in send groups, so writes
-//! pass the grouped admission checks and, through a full send window, wait in its ordered line.
+//! grouped write case writes as the write size case's window case does, on a stream in a send
+//! group, so writes pass the grouped admission checks and wait in its ordered line.
 
 use std::{
 	fmt,
@@ -210,20 +210,11 @@ const LOSE_EVERY: u64 = 16;
 /// Opens `streams` streams across `priorities` levels, writes `writes` writes of `size` bytes to
 /// each, and drives until the server has read them all.
 fn send(pair: &mut Pair, streams: usize, priorities: usize, writes: usize, size: usize) {
-	send_in(pair, &[], streams, priorities, writes, size);
-}
-
-/// [`send`] with each stream in the next of `groups` in turn, or ungrouped when there are none.
-fn send_in(pair: &mut Pair, groups: &[send::Group], streams: usize, priorities: usize, writes: usize, size: usize) {
 	let data = payload(size);
 	let target = pair.server.received.finished + streams as u64;
 	let conn = pair.client();
 	for index in 0..streams {
-		let options = send::Options {
-			group: (!groups.is_empty()).then(|| &groups[index % groups.len()]),
-			priority: 0,
-		};
-		let id = conn.streams().open_now(Dir::Uni, options);
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		let mut stream = conn.send_stream(id);
 		// `as _` follows the priority type, which a scheduler rewrite widens.
 		stream.set_priority((index % priorities) as _).unwrap();
@@ -458,6 +449,10 @@ impl Wake for Flag {
 
 /// [`send_windowed`] on a stream in `group`, whose writer waits in admission's line whenever the
 /// window is full and writes again only once a grant wakes it.
+///
+/// A no-op waiter takes no place in line, so this writer's waiter raises a flag. `send_windowed`
+/// keeps its no-op waiter: a real one would put its ungrouped writer in the line too, moving the
+/// `send_write_size` window rows by up to 2% against their history.
 fn send_windowed_in(pair: &mut Pair, group: &send::Group, total: usize, size: usize) {
 	let data = payload(size);
 	let target = pair.server.received.finished + 1;
@@ -467,7 +462,6 @@ fn send_windowed_in(pair: &mut Pair, group: &send::Group, total: usize, size: us
 	};
 	let id = pair.client().streams().open_now(Dir::Uni, options);
 	let woken = Arc::new(Flag::default());
-	// A no-op waiter takes no place in line, so this one wakes a flag.
 	let waiter = kio::Waiter::new(Waker::from(woken.clone()));
 	let mut written = 0;
 	while written < total {
@@ -582,11 +576,11 @@ fn send_write_size((case, pair): &mut (WriteSize, Pair)) {
 	}
 }
 
-/// Group priorities in a `send_write_grouped` case that spreads its streams: more than
+/// Group priorities in a `send_write_grouped` case that spreads its groups: more than
 /// admission's eight headroom tiers, so the lowest group's headroom depth hits its cap.
 const GROUP_LEVELS: usize = 16;
 
-/// A `send_write_size` case on streams in send groups at `priorities` distinct priorities.
+/// A `send_write_size` window case on a stream in the lowest of `priorities` send groups.
 #[derive(Clone, Copy)]
 struct GroupedWrite {
 	write: WriteSize,
@@ -605,21 +599,15 @@ fn grouped_writes() -> Vec<GroupedWrite> {
 		window: 64 << 10,
 		holes: false,
 	};
-	[
-		(Writer::Streams(1), 1),
-		(Writer::Streams(64), 1),
-		(Writer::Streams(64), GROUP_LEVELS),
-		(window, 1),
-		(window, GROUP_LEVELS),
-	]
-	.into_iter()
-	.flat_map(|(writer, priorities)| {
-		WRITE_SIZES.map(|size| GroupedWrite {
-			write: WriteSize { writer, size },
-			priorities,
+	[1, GROUP_LEVELS]
+		.into_iter()
+		.flat_map(|priorities| {
+			WRITE_SIZES.map(|size| GroupedWrite {
+				write: WriteSize { writer: window, size },
+				priorities,
+			})
 		})
-	})
-	.collect()
+		.collect()
 }
 
 /// A pair with a send group at each of a case's priorities, lowest first.
@@ -635,34 +623,28 @@ fn grouped_pair(case: GroupedWrite) -> Grouped {
 	let groups: Vec<_> = (0..case.priorities)
 		.map(|priority| conn.send_groups().open(priority as i64))
 		.collect();
-	if let Writer::Window { .. } = case.write.writer {
-		// The window's writer takes the lowest group. An open stream that is never written makes
-		// each group above it a member level, which its headroom keeps room for.
-		for group in &groups[1..] {
-			let options = send::Options {
-				group: Some(group),
-				priority: 0,
-			};
-			conn.streams().open_now(Dir::Uni, options);
-		}
+	// The writer takes the lowest group. An open stream that is never written makes each group
+	// above it a member level, which its headroom keeps room for.
+	for group in &groups[1..] {
+		let options = send::Options {
+			group: Some(group),
+			priority: 0,
+		};
+		conn.streams().open_now(Dir::Uni, options);
 	}
 	Grouped { case, pair, groups }
 }
 
-/// `send_write_size` on streams in send groups, at one priority and at more than admission
-/// counts headroom tiers for, so writes take the grouped admission path moq's media streams do.
+/// `send_write_size`'s 64 KiB window case on a stream in a send group, so writes take the grouped
+/// admission path moq's media streams do.
 ///
-/// The `streams` cases spread their streams over the groups in turn, on a send window too large
-/// for headroom to reach. The `window` cases write through a full send window from the lowest
-/// group, below idle members of every other, so each write keeps headroom free above it, and a
-/// writer the window blocks waits in admission's ordered line until a grant wakes it.
+/// The writer is in the lowest group, below an idle member of every other, at one priority and at
+/// more than admission counts headroom tiers for. The full window makes each write keep headroom
+/// free above it, and a writer the window blocks waits in admission's ordered line until a grant
+/// wakes it. A window too large for headroom to reach would only measure the ungrouped fast path.
 #[bench(args = grouped_writes(), setup = grouped_pair, bytes = |case: GroupedWrite| case.write.bytes())]
 fn send_write_grouped(state: &mut Grouped) {
-	let WriteSize { writer, size } = state.case.write;
-	match writer {
-		Writer::Streams(streams) => send_in(&mut state.pair, &state.groups, streams, 1, WRITE_BYTES / size, size),
-		Writer::Window { .. } => send_windowed_in(&mut state.pair, &state.groups[0], WINDOW_TOTAL, size),
-	}
+	send_windowed_in(&mut state.pair, &state.groups[0], WINDOW_TOTAL, state.case.write.size);
 }
 
 /// Streams written before `send_write_counted` counts, so it measures a warmed connection.

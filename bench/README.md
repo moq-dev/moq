@@ -1130,7 +1130,7 @@ only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
 of full 1-RTT packets on a connection warmed past its first key update.
 `just bench-kuic count` compares the full counted `endpoint`, `receive`,
 `sent_packets`, and `streams` targets, including `connection_blocked` and
-`send_write_grouped`'s writes on send-grouped streams, against the PR's
+`send_write_grouped`'s window writes on a send-grouped stream, against the PR's
 merge-base with `main` (see [kuic](#kuic)).
 
 Each count's measure names the environment it ran in, such as `instructions
