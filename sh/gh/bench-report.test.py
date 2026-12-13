@@ -490,6 +490,23 @@ class ReportTest(unittest.TestCase):
         if comparison is not None:
             (source / "paired.json").write_text(json.dumps(comparison))
 
+    def test_imported_sizes_keep_the_measured_commit(self):
+        commit = "a" * 40
+        self.source("bench-size", [{"name": "size/cli", "unit": "bytes", "value": 42}])
+        self.source("bench-js", [{"name": "js/x", "unit": "ns", "value": 1}])
+        (self.root / "bench-size/origin.json").write_text(
+            json.dumps({"commit": commit, "timestamp": "2026-10-01T08:00:00Z"})
+        )
+        reports = self.root / "reports"
+        report.prepare(self.root, reports)
+        self.history([])
+        history = self.root / "history.json"
+        report.record(history, reports / "report.json", "c2", "2026-10-02T08:00:00Z")
+        self.assertEqual(report.load(history)["series"]["bench-size/size/cli"]["points"], {commit: 42})
+        samples = json.loads(report.nightly_metrics(self.root))["samples"]
+        self.assertEqual(samples[1]["commit"], commit)
+        self.assertNotIn("size/cli", samples[0]["metrics"])
+
     def test_nightly_metrics_name_each_row_once_and_add_the_paired_base(self):
         base = "b" * 40
         self.source(

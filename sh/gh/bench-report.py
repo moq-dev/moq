@@ -351,14 +351,24 @@ def completed(directory):
         entries = checked(json.loads(report.read_text()))
         print(f"{source.name}: {len(entries)} measured entries")
         paired = source / "paired.json"
-        yield source.name, entries, json.loads(paired.read_text()) if paired.exists() else None
+        origin = source / "origin.json"
+        yield (
+            source.name,
+            entries,
+            json.loads(paired.read_text()) if paired.exists() else None,
+            json.loads(origin.read_text()) if origin.exists() else None,
+        )
 
 
 def prepare(directory, output):
     """Validate every completed source into one night's report.json and its paired comparisons."""
-    entries, comparisons = [], {}
-    for source, measured, comparison in completed(directory):
-        entries += [{**entry, "name": f"{source}/{entry['name']}"} for entry in measured]
+    entries, comparisons, imported = [], {}, []
+    for source, measured, comparison, origin in completed(directory):
+        rows = [{**entry, "name": f"{source}/{entry['name']}"} for entry in measured]
+        if origin:
+            imported.append({**origin, "entries": rows})
+        else:
+            entries += rows
         if comparison is not None:
             comparisons[source] = comparison
     if entries:
@@ -367,6 +377,7 @@ def prepare(directory, output):
         # The table still rebuilds from stored history and marks every source stale.
         print("no completed benchmark reports; no history point")
     output.mkdir(parents=True, exist_ok=True)
+    (output / "imported.json").write_text(json.dumps(imported) + "\n")
     # Tonight's paired comparisons replace the published ones, even when none finished.
     (output / "paired.json").write_text(json.dumps({"sources": comparisons}, indent=2) + "\n")
     (output / "report.json").write_text(json.dumps(entries, indent=2) + "\n")
@@ -426,8 +437,11 @@ def kixel(head, bases):
 def nightly_metrics(directory):
     """Kixel Quest's metrics of each successful source, with each paired comparison's base; None when none succeeded."""
     head, bases = [], {}
-    for _, entries, comparison in completed(directory):
-        head += entries
+    for _, entries, comparison, origin in completed(directory):
+        if origin and origin["commit"] != os.getenv("GITHUB_SHA"):
+            bases.setdefault(origin["commit"], []).extend(entries)
+        else:
+            head += entries
         if comparison is not None:
             measured = [case for case in comparison["cases"] if case["base_ns"] is not None]
             bases.setdefault(comparison["base"], []).extend(
@@ -506,6 +520,17 @@ def store(stored, commit, timestamp, date, entries):
 def record(path, report, commit, timestamp, date=None):
     """Append a night's prepared report.json to the history at its commit."""
     stored = load(path)
+    imported = report.with_name("imported.json")
+    if imported.exists():
+        for source in json.loads(imported.read_text()):
+            stamp = datetime.fromisoformat(source["timestamp"])
+            store(
+                stored,
+                source["commit"],
+                source["timestamp"],
+                round(stamp.timestamp() * 1000),
+                checked(source["entries"]),
+            )
     entries = json.loads(report.read_text())
     if entries:
         store(stored, commit, timestamp, round(time.time() * 1000) if date is None else date, checked(entries))
@@ -664,7 +689,7 @@ def paired_section(path):
         return ""
     sources = json.loads(path.read_text())["sources"]
     if not sources:
-        return '<h2>Paired comparison</h2><p class="muted">No paired comparison finished on the latest nightly.</p>'
+        return '<h2>Paired comparison</h2><p class="muted">No paired comparison finished on the latest weekly run.</p>'
     cases, notes = [], []
     for source, comparison in sorted(sources.items()):
         commit, base = comparison["commit"], comparison["base"]
@@ -676,10 +701,10 @@ def paired_section(path):
     threshold = comparison["threshold_pct"]
     parts = [
         f"""<h2>Paired comparison</h2>
-<p>Each source built the previous nightly's commit beside this one and timed both on one runner with swole,
+<p>Each source built the previous benchmark's commit beside this one and timed both on one runner with swole,
 in alternating pairs of samples. A change is the median of the pairs' ratios with its 95% interval, and fails
-the nightly when the whole interval is more than {threshold}% slower. A label whose pair failed lists its head's
-times alone, as unpaired, and fails the nightly too. {"; ".join(notes)}</p>"""
+the weekly run when the whole interval is more than {threshold}% slower. A label whose pair failed lists its head's
+times alone, as unpaired, and fails the weekly run too. {"; ".join(notes)}</p>"""
     ]
     for verdicts, label, flagged in PAIRED_SECTIONS:
         rows = [case for case in cases if case["verdict"] in verdicts]
@@ -689,7 +714,7 @@ times alone, as unpaired, and fails the nightly too. {"; ".join(notes)}</p>"""
                 f"<details{attributes}><summary>{label} ({len(rows)})</summary>"
                 f"{paired_table(rows) if rows else ''}</details>"
             )
-    return "\n".join(parts) + "\n<h2>Nightly trend</h2>\n"
+    return "\n".join(parts) + "\n<h2>Weekly trend</h2>\n"
 
 
 def regressions(path, commit=None, now=None, paired_path=None):
@@ -744,8 +769,8 @@ tr:nth-child(even){{background:#f6f6f6}}
 td{{font-variant-numeric:tabular-nums}}polyline{{fill:none;stroke:#555}}.worse{{background:#fcc}}
 .better{{background:#cec}}.muted{{color:#888;font-weight:400}}input{{font:inherit;width:100%;padding:.3rem}}
 </style>
-<h1>MoQ nightly benchmarks</h1>
-<p>Nightly <a href="https://github.com/moq-dev/moq/commit/{commit}">{commit[:9]}</a>, {len(flagged)} flagged
+<h1>MoQ weekly benchmarks</h1>
+<p>Weekly <a href="https://github.com/moq-dev/moq/commit/{commit}">{commit[:9]}</a>, {len(flagged)} flagged
 of {sum(map(len, sections.values())) + len(flagged)} series. Each series compares its newest point with the median
 of its previous {BASELINE}. Red is worse and green is better by more than 10% and 3 times that window's median
 absolute deviation. Grey rows lack history or come from a source that did not finish tonight.
@@ -794,13 +819,13 @@ def root(site):
     (site / "index.html").write_text(
         """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>MoQ nightly reports</title>
+<title>MoQ weekly reports</title>
 <style>body{font:18px system-ui;max-width:48rem;margin:4rem auto;padding:0 1rem;line-height:1.6}a{color:#066fbb}</style>
-<h1>MoQ nightly reports</h1>
+<h1>MoQ weekly reports</h1>
 <ul>"""
         + "".join(reports)
         + """</ul>
-<p><a href="https://github.com/moq-dev/moq/actions/workflows/nightly.yml">Nightly runs</a></p>
+<p><a href="https://github.com/moq-dev/moq/actions/workflows/weekly.yml">Weekly runs</a></p>
 </html>
 """
     )

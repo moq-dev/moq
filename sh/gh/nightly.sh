@@ -21,7 +21,7 @@ case "$1" in
 esac
 
 # BENCH_BASE pairs every Rust benchmark with its build at that revision, timed on the same
-# machine; `previous-nightly` is the commit of the latest other scheduled Nightly on main.
+# machine; `previous-nightly` is the commit of the last scheduled run of this group on main.
 base=
 if [[ -n ${BENCH_BASE:-} ]]; then
     if [[ $report != rust ]]; then
