@@ -792,7 +792,10 @@ impl<B: Backend> Room<B> {
 			"a viewer can't watch or follow more broadcasts than exist"
 		);
 		assert!(!shape.paced || shape.burst == 1, "a paced round writes one frame");
-		assert!(shape.fetch.is_none() || !shape.paced, "fetch rounds read finished groups");
+		assert!(
+			shape.fetch.is_none() || !shape.paced,
+			"fetch rounds read finished groups"
+		);
 		let mut cluster = Cluster::<B>::new(version, shape, true).await;
 
 		let mut viewers = Vec::new();
@@ -972,7 +975,11 @@ impl<B: Backend> Room<B> {
 		let mut bytes = 0;
 		// A fetching viewer asks for each group independently; a subscription reads them
 		// round-robin, so no subscription's backlog waits on another's being read.
-		let passes = if self.shape.fetch.is_some() { 1 } else { self.shape.burst };
+		let passes = if self.shape.fetch.is_some() {
+			1
+		} else {
+			self.shape.burst
+		};
 		let burst = self.shape.burst as u64;
 		let fetch = self.shape.fetch;
 		for _ in 0..passes {
