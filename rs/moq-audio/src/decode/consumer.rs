@@ -706,6 +706,12 @@ impl Consumer {
 					let Some(Step::End { group, end }) = self.steps.pop_front() else {
 						unreachable!("the front step is an end");
 					};
+					// A later group opening with its own end comes from a fresh encoder too,
+					// before any of its packets begin.
+					if self.end.is_some() && group != self.end_group {
+						self.restart()?;
+						self.fresh_encoder();
+					}
 					self.boundary = Some(Duration::try_from(end)?);
 					self.end = Some(end);
 					self.end_group = group;
