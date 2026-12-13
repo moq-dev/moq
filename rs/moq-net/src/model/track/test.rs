@@ -21776,6 +21776,7 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 			];
 			for &(capacity, max_delay) in configs {
 				let (producer, pool) = pooled_producer(capacity);
+				let dynamic = producer.requests();
 				if received {
 					producer.received();
 				}
@@ -22074,6 +22075,52 @@ fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
 		assert!(
 			drops.contains(&(1, 10)) && drops.contains(&(11, 20)),
 			"front reader unreported skips must survive pool debt: {drops:?}"
+		);
+	}
+}
+
+/// A pool shrink that evicts a delivered group and sheds the drop runs above it to pay the
+/// debt must not lose a skip its drop-reporting reader has yet to report: the reader never
+/// asks for the shed keys again, so its peer would never learn of the skip.
+#[test]
+#[cfg(feature = "async")]
+#[ignore = "moq-dev/moq#10891: shedding drop runs loses unreported skips; fix awaits a design decision"]
+fn a_pool_shrink_keeps_the_unreported_skip_after_an_evicted_group() {
+	for received in [true, false] {
+		// Opened under a capacity, so the shrink below evicts at once rather than on hand-out.
+		let pool = cache::Pool::unbounded();
+		pool.resize(1 << 20);
+		let producer = track_producer_pooled("test", pool.clone());
+		if received {
+			producer.received();
+		}
+		let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
+			start: Start::Time(0),
+			end: None,
+			..Default::default()
+		}]));
+		// Mark as drop-reporting (as TrackRun does before receiving groups).
+		assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
+
+		let mut g0 = producer.create_empty(group::Info { start: 0 }).unwrap();
+		g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
+			.unwrap();
+		g0.finish_at(10).unwrap();
+		producer.skip_groups(1..10);
+		assert_eq!(drain_groups(&mut sub), [0]);
+
+		let mut g1 = producer.create_empty(group::Info { start: 10 }).unwrap();
+		g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
+			.unwrap();
+		g1.finish_at(20).unwrap();
+		producer.skip_groups(11..20);
+
+		pool.resize(1);
+		assert_eq!(drain_groups(&mut sub), [10]);
+		let drops = drained_drops(&mut sub);
+		assert!(
+			drops.contains(&(1, 10)) && drops.contains(&(11, 20)),
+			"received={received}: an unreported skip must survive the shrink: {drops:?}"
 		);
 	}
 }
@@ -28475,3 +28522,4 @@ fn an_arrival_read_takes_a_group_created_below_a_finished_end() {
 	assert_eq!(arrival.assert_group().start, 0, "lands at once");
 	arrival.assert_no_group();
 }
+

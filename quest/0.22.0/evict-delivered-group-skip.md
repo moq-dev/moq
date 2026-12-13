@@ -10,11 +10,10 @@ Non-goals: changing eviction order or cache capacity budgets.
 
 Imported 2026-12-06 from [moq-dev/moq#10891](https://github.com/moq-dev/moq/issues/10891) (exposed by [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871)).
 
-Verified on `main`: `rs/moq-net/src/model/track.rs:2112-2130` (`evict_group`), `2642-2729` (`pins_drops`, `shed_drops`, `forget_drops`), and `4674-4694` (`pay_debt`). When a delivered group `key` is evicted (`evict_for_debt(0)`), removing `key` from `lookup` and re-skipping `1..10` interacts with `drops` / `DropCursor` / `shed_drops` so the reader never receives the `(1, 10)` skip before receiving group `10` and `(11, 20)`.
+Re-verified 2026-12-13: the issue's direct `evict_for_debt(0)` repro passes on `main` (and on `main` before #10871 merged); evicting the group alone re-skips nothing lost. The loss comes from paying debt through `pay_debt` → `shed_drops` → `forget_drops` (`rs/moq-net/src/model/track/state.rs`): with the track opened under a capacity, a shrink evicts group 0 and sheds the `1..10` skip run (no longer pinned once group 0 left on a local track; never pinned on a received copy) before the drop-reporting reader folded it into its `record.pending`. The reader's `DropCursor::next` (`cursor.rs`) then finds nothing, asks no fill, and hands out group `10` without ever reporting `(1, 10)`; under a tighter pool `(11, 20)` is shed at once too. Regression: `a_pool_shrink_keeps_the_unreported_skip_after_an_evicted_group` (ignored until the fix lands).
 
 Steps:
-- Add the exact regression test from `#10891` (`evicting_a_delivered_group_loses_the_skip_after_it`) to `rs/moq-net` and trace why `(1, 10)` disappears from `poll_drop`.
-- Fix the root cause so unreported skips remain visible to active readers regardless of adjacent delivered-group eviction or debt shedding.
+- Fix per the PR's settled design so unreported skips stay visible to active drop-reporting readers regardless of debt shedding, and un-ignore the regression.
 - Verify with `verify-subscribe` (or `kla` subscribe model checks) and check `js/net` for the same eviction/skip interaction.
 
 Public API: none. Wire: none.
