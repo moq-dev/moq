@@ -6551,8 +6551,8 @@ const MIN_ACKS_ALONE_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 16 + 1 + 8 + 8 + 8 + 
 const MIN_SHORT_PACKET_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 32;
 
 /// The most bare PING probes, keep-alive or past the PTO backoff cap, kept in the sent history:
-/// every probe of an outage up to `hard` unless `soft` is under a sixteenth of it, and under
-/// 1.5 KB past the congestion window from a peer that keeps talking without acknowledging
+/// only the latest 32 of a path's, however many an outage sends, so about 1.5 KB past the
+/// congestion window from a peer that keeps talking without acknowledging
 const MAX_TRACKED_PROBES: usize = 32;
 
 /// The most a keep-alive probe takes, which the send rate cap must allow before it goes: a short

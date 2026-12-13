@@ -45,24 +45,27 @@ holding a trunk below its rate (rejected: fix the congestion response in
 Measured on [moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562)
 (`tests::outage::measure`, seeds 0–2: 20 Mb/s, 100 ms RTT, a 9.95 Mb/s
 multiplex served newest group first, a 5 s outage, short-queued and
-bufferbloated). The probe now finds the path 0.07–0.43 s after the return, and
-every bufferbloated cell and every 5.75 s and 11.71 s cell passes. What misses
-2 s short-queued is the rate after the path is found (traced on seed 0 at
-3534c12e1d, while probes past the cap still carried data):
+bufferbloated, both ends on moq-tokio's default transport: KBR, no MTU
+discovery, 4 MiB windows). Every direction the outage took down carries a
+datagram again 0.05–0.46 s after the return, and every bufferbloated cell and
+every 5.75 s and 11.71 s cell passes. What misses 2 s short-queued is the rate
+after the path is found (traced on seed 0 at 3534c12e1d under kuic's default
+BBR3, while probes past the cap still carried data; KBR is BBR3 with an RTT
+step-down, and these traces weren't repeated under it):
 
-- **Relay→subscriber** (0.00–0.94 s of post-return video misses 2 s): the
+- **Relay→subscriber** (0.00–0.77 s of post-return video misses 2 s): the
   relay declares persistent congestion (RFC 9002 §7.6), and `kongest::bbr3`'s
   `on_loss` collapses the window to `min_pipe_cwnd`, 4 packets (5.8 KB at
   0.8 s). It regrows to 293 KB by 1.7 s, and the restart then loses packets in
   the 15 ms queue. Video produced 30 ms after the return arrived 2.13 s after
   it.
-- **Both ways** (1.21–1.23 s misses 2 s): no collapse, but BBR's window holds
+- **Both ways** (1.01–1.06 s misses 2 s): no collapse, but BBR's window holds
   at 42–45 KB, its bandwidth estimate drops from 2.50 to 1.75 MB/s, and it
   delivers about 3 Mb/s for 2.5 s, until its next bandwidth probe raises the
   window at 2.9 s.
 
-The same seeds before #11562 (uncapped backoff, no RTT fix) met 9 of 18 cells,
-the relay going unheard for 1.89–2.37 s after the return.
+The same transport with the backoff uncapped met 9 of 18 cells, the downed
+directions carrying nothing for 1.93–2.43 s after the return.
 
 The fix belongs in `kongest`'s loss response after a blackout (persistent
 congestion's collapse, and BBR's short-term loss bounds `bw_shortterm` and

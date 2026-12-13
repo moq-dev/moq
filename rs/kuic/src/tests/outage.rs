@@ -2,11 +2,13 @@
 //! 20 Mb/s, 100 ms path, one stream per group with the newest first, as a relay serves a delayed
 //! export, and loses one or both directions for 5 s. It is graded on the playout delays of the
 //! relay matrix in moq-dev/moq#8559 (`moq export ts --delay`): the trunk catches up inside a
-//! delay when everything produced from the link's return on reaches the client within it.
+//! delay when everything produced from the link's return on reaches the client within it. Both
+//! ends run moq-tokio's default transport, as a relay and its subscriber do.
 
 use std::collections::HashMap;
 
 use super::*;
+use crate::congestion::bbr3;
 use crate::sim::{Bottleneck, Link};
 
 /// The path's round trip
@@ -23,6 +25,10 @@ const GROUP: Duration = Duration::from_secs(1);
 const OUTAGE: Duration = Duration::from_secs(5);
 /// moq-tokio's idle timeout, from which the keep-alive interval derives
 const IDLE: Duration = Duration::from_secs(10);
+/// moq-tokio's connection, stream, and send windows, 4 MiB each
+const WINDOW: u64 = 4 << 20;
+/// moq-tokio's stream limit
+const MAX_STREAMS: u64 = 10_000;
 /// The relay matrix's `moq export ts --delay`s
 const DELAYS: [Duration; 3] = [
 	Duration::from_millis(2_000),
@@ -68,7 +74,7 @@ impl Queue {
 #[derive(Debug)]
 #[expect(dead_code, reason = "printed by `measure`")]
 struct Recovery {
-	/// From the return until the client first heard the server
+	/// From the return until every direction the outage took down first carried a datagram
 	heard: Duration,
 	/// From the return until the client read everything produced before it
 	caught_up: Option<Duration>,
@@ -266,12 +272,24 @@ fn run(pair: &mut Pair, chs: (ConnectionHandle, ConnectionHandle), mux: &mut Mux
 	}
 }
 
+/// moq-tokio's default transport, which kuic's own defaults differ from in congestion control,
+/// MTU discovery, and windows
+fn relay_transport(transport: &mut transport::Config) {
+	transport.idle_timeout = Some(IDLE);
+	transport.mtu_discovery = false;
+	transport.congestion = Arc::new(bbr3::Config::kbr());
+	transport.limits.max_streams = NonZeroU64::new(MAX_STREAMS);
+	transport.limits.receive_window = NonZeroU64::new(WINDOW);
+	transport.limits.stream_receive_window = NonZeroU64::new(WINDOW);
+	transport.limits.send_window = NonZeroU64::new(WINDOW);
+}
+
 /// Run the trunk through an outage of `down` behind `queue`, watching for `after` past the return
 fn trunk(down: Down, queue: Queue, after: Duration) -> Recovery {
 	let mut server = server_config();
-	server.transport.idle_timeout = Some(IDLE);
+	relay_transport(&mut server.transport);
 	let mut client = client_config();
-	client.transport.idle_timeout = Some(IDLE);
+	relay_transport(&mut client.transport);
 	let mut pair = Pair::new(Default::default(), server);
 	pair.latency = RTT / 2;
 	pair.to_client = queue.link();
@@ -301,14 +319,27 @@ fn trunk(down: Down, queue: Queue, after: Duration) -> Recovery {
 	let back = pair.time;
 	let sent_down = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams - sent_before;
 
-	let heard_before = pair.client_conn_mut(client_ch).stats().udp_rx.datagrams;
+	// A direction still up carried datagrams throughout, so only a downed one says the path is back
+	let (to_client, to_server) = match down {
+		Down::ToClient => (true, false),
+		Down::ToServer => (false, true),
+		Down::Both => (true, true),
+	};
+	let received = |pair: &mut Pair| {
+		(
+			pair.client_conn_mut(client_ch).stats().udp_rx.datagrams,
+			pair.server_conn_mut(server_ch).stats().udp_rx.datagrams,
+		)
+	};
+	let (client_before, server_before) = received(&mut pair);
 	let mut heard = None;
 	let mut rtt_after = Duration::ZERO;
 	let end = back.saturating_add(after);
 	while pair.time < end {
 		let step = pair.time.saturating_add(Duration::from_millis(1));
 		run(&mut pair, chs, &mut mux, step);
-		if heard.is_none() && pair.client_conn_mut(client_ch).stats().udp_rx.datagrams > heard_before {
+		let (client_rx, server_rx) = received(&mut pair);
+		if heard.is_none() && (!to_client || client_rx > client_before) && (!to_server || server_rx > server_before) {
 			heard = Some(pair.time - back);
 		}
 		rtt_after = rtt_after.max(pair.server_conn_mut(server_ch).rtt());
@@ -332,7 +363,7 @@ fn trunk(down: Down, queue: Queue, after: Duration) -> Recovery {
 		after: mux.missed(back..end.checked_sub(delay).unwrap_or(back), delay),
 	});
 	Recovery {
-		heard: heard.expect("the client never heard the server again"),
+		heard: heard.expect("a direction the outage took down never carried a datagram again"),
 		caught_up,
 		late,
 		missed,
