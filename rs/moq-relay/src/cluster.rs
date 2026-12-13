@@ -5553,7 +5553,7 @@ mod tests {
 		let own = tokio::sync::watch::Sender::new(None);
 		let credential = Credential::new(&target, own.subscribe(), &no_token());
 		let dial = cluster.shared.nodes.dial(&target.key);
-		tokio::time::timeout(
+		kio::clock::timeout(
 			Duration::from_secs(3600),
 			cluster.clone().run_remote(&target, credential, &dial),
 		)
