@@ -372,6 +372,9 @@ pub struct Lease {
 	pacer: Option<Pacer>,
 	/// The caps the connection holds.
 	caps: Caps,
+	/// Whether a gateway's connection lease asked its session to reconnect, after
+	/// which nothing is left to end it but the drain.
+	drained: bool,
 }
 
 struct Source {
@@ -424,6 +427,7 @@ impl Lease {
 			stats: Default::default(),
 			pacer,
 			caps,
+			drained: false,
 		})
 	}
 
@@ -501,7 +505,8 @@ impl Lease {
 	/// The exception is the connection lease, or the last credential left, revoked with
 	/// [`lease::Reason::Reconnect`]: it ends the lease at once, with that reason, while
 	/// attachments are still live, and [`supervise`](crate::supervise) drains the session
-	/// rather than closing it.
+	/// rather than closing it. Polled again during that drain, it watches only the other
+	/// credentials, so their revocations and expiries still apply; with none, it never resolves.
 	pub async fn ended(&mut self) -> lease::Reason {
 		self.outcome().await.reason()
 	}
@@ -512,9 +517,16 @@ impl Lease {
 		if let Some(refresh) = &mut self.refresh {
 			return refresh.ended().await;
 		}
-		// A gateway's only credential is the connection lease.
+		// A gateway's only credential is the connection lease, which keeps its grant for
+		// the drain once it asks for a reconnect.
+		if self.drained {
+			return std::future::pending().await;
+		}
 		match self.gateway_ended().await {
-			lease::Reason::Reconnect => Ended::Drain,
+			lease::Reason::Reconnect => {
+				self.drained = true;
+				Ended::Drain
+			}
 			reason => Ended::Close(reason),
 		}
 	}
@@ -645,8 +657,8 @@ impl Lease {
 pub(crate) enum Ended {
 	/// The connection lease, or the session's last credential, was revoked with
 	/// [`lease::Reason::Reconnect`]: the session drains as a shutdown would, keeping
-	/// every grant until it leaves or the drain deadline closes it. Any other in-band
-	/// credential revoked with it is only withdrawn, like any other revocation.
+	/// that credential's grant until it leaves or the drain deadline closes it. Every
+	/// other in-band credential stays enforced, withdrawn when it ends.
 	Drain,
 	/// The lease ended for this reason and the session closes with it.
 	Close(lease::Reason),

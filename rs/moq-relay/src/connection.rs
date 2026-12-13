@@ -511,6 +511,8 @@ impl Lifecycle {
 /// once the decider heard it (bounded by the auth client's request timeout). Either
 /// way, a relay shutdown drains the session with a GOAWAY instead of cutting it off,
 /// and its drain waits for this to return, past its deadline if the cleanup needs it.
+/// While either drain runs, the lease stays enforced: other credentials still narrow,
+/// expire, or close the session, and in-band AUTH requests keep being verified.
 ///
 /// The session handle is `Send + Sync` whatever transport carries it, so this
 /// runs on the shared runtime even for sessions a pinned QUIC worker drives.
@@ -529,12 +531,6 @@ pub fn supervise(
 	async move {
 		let reported = lease.reported();
 		let result = loop {
-			let nudged = async {
-				match &registration {
-					Some(registration) => registration.nudged().await,
-					None => std::future::pending().await,
-				}
-			};
 			tokio::select! {
 				// A close withdraws every in-band credential in the same step, so the lease
 				// can end with it; the close is the cause, not a revocation.
@@ -546,11 +542,12 @@ pub fn supervise(
 				ended = lease.outcome() => {
 					let why = match ended {
 						auth::Ended::Drain => {
-							// The session keeps its grant until the peer leaves or the deadline
-							// closes it, as a shutdown drain does, even past the grant's expiry.
+							// The session keeps the reconnecting credential's grant until the peer
+							// leaves or the deadline closes it, as a shutdown drain does, even past
+							// the grant's expiry.
 							tracing::info!("lease asks the session to reconnect; draining session");
-							serving.reconnect(&session).await;
-							moq_auth::lease::Reason::Reconnect
+							let drain = serving.reconnect(&session);
+							draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect).await
 						}
 						auth::Ended::Close(why) => {
 							tracing::info!(%why, "lease ended, closing session");
@@ -566,11 +563,12 @@ pub fn supervise(
 					// Empty URI: "reconnect to me" (the relay is restarting). The session's
 					// machine runs on its own, so the GOAWAY still reaches the wire while
 					// we wait here, and the drain deadline closes it if the peer stays.
-					serving.drain(&session).await;
-					lease.close(moq_auth::lease::Reason::Shutdown, session_bytes(&session));
+					let drain = serving.drain(&session);
+					let why = draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown).await;
+					lease.close(why, session_bytes(&session));
 					break Ok(());
 				}
-				() = nudged => lease.revalidate(),
+				() = nudged(&registration) => lease.revalidate(),
 			}
 		};
 		// Abort requests are executed by the driver, so observe the transport close first.
@@ -582,6 +580,46 @@ pub fn supervise(
 		// Keep `serving` and the registration until the end report finishes.
 		reported.await;
 		result
+	}
+}
+
+/// Run `drain` while the lease stays enforced: a credential that ends mid-drain is
+/// withdrawn at once, in-band AUTH keeps attaching, and a lease that stops covering the
+/// session closes it before the deadline. Returns the reason the session ended with,
+/// `drained` when the drain ran its course.
+async fn draining(
+	session: &moq_net::Session,
+	lease: &mut auth::Lease,
+	registration: &Option<crate::session::Registration>,
+	drain: impl std::future::Future<Output = ()>,
+	drained: moq_auth::lease::Reason,
+) -> moq_auth::lease::Reason {
+	tokio::pin!(drain);
+	loop {
+		tokio::select! {
+			// The drain ends first once the session closes, so the withdrawals a close
+			// causes are never mistaken for a revocation.
+			biased;
+			() = &mut drain => return drained,
+			ended = lease.outcome() => match ended {
+				// Already draining: the credential asking keeps its grant until the drain ends.
+				auth::Ended::Drain => {}
+				auth::Ended::Close(why) => {
+					tracing::info!(%why, "lease ended while draining, closing session");
+					session.abort(crate::auth::error(&why));
+					return why;
+				}
+			},
+			() = nudged(registration) => lease.revalidate(),
+		}
+	}
+}
+
+/// Resolves when a push on the internal listener asks the session to re-check its lease.
+async fn nudged(registration: &Option<crate::session::Registration>) {
+	match registration {
+		Some(registration) => registration.nudged().await,
+		None => std::future::pending().await,
 	}
 }
 

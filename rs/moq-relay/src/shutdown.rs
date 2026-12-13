@@ -434,21 +434,24 @@ impl Observer {
 			tracing::warn!(%err, "failed to drain session");
 		}
 
+		let mut aborted = false;
 		loop {
 			tokio::select! {
 				biased;
 				_ = session.closed() => return,
-				() = kio::clock::sleep_until(deadline) => break,
-				// A shutdown starting mid-drain waits on this session too. Its deadline
-				// is never earlier than this one, which was set before it started.
+				() = kio::clock::sleep_until(deadline), if !aborted => {
+					tracing::debug!("peer did not leave before the drain deadline; closing");
+					session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+					aborted = true;
+				}
+				// A shutdown starting mid-drain waits on this session too, even once the
+				// deadline closed it and it is still closing, and counts it forced. Its
+				// deadline is never earlier than this one, which was set before it started.
 				() = started.started(), if draining.is_none() && matches!(counted, Counted::OnceStarted) => {
 					draining = Some(self.draining(deadline));
 				}
 			}
 		}
-		tracing::debug!("peer did not leave before the drain deadline; closing");
-		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
-		session.closed().await;
 	}
 
 	/// Drain a cluster link this relay dialed as [`drain`](Self::drain) does an
