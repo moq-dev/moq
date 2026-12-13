@@ -11553,6 +11553,36 @@ fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
 	);
 }
 
+/// An end settled past the publisher's own drop of its only group leaves the largest open while
+/// fills may still raise it with the history below, then ends once they have.
+#[test]
+#[cfg(feature = "async")]
+fn the_largest_stays_open_below_a_dropped_newest_group() {
+	let producer = track_producer("test", None);
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(replay().with_range(0..));
+	dynamic.drop_groups(2..3).unwrap();
+	producer.clone().finish_at(Position::group(3)).unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_recv_group(&waiter).is_pending(), "the history is owed");
+	let mut largest = producer.consume();
+	assert!(
+		largest.poll_largest(&waiter).is_pending(),
+		"a fill may still raise the largest"
+	);
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the history below the drop is asked of a fill");
+	};
+	let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
+	group
+		.write_frame(Frame::new(crate::Timestamp::unscaled(1), &b"x"[..]))
+		.unwrap();
+	group.finish().unwrap();
+	fill.drop_groups(0..1);
+	assert_eq!(largest.poll_largest(&waiter), Poll::Ready(Some(Position::group(1))));
+	assert_eq!(largest.poll_largest(&waiter), Poll::Ready(None));
+}
+
 /// [`Producer::finish`] ends past the publisher's own highest drop above its newest group,
 /// skipping the keys up to it the publisher never produced, so readers end while its
 /// `Requests` handle is still held. A fill's miss there moves nothing.
