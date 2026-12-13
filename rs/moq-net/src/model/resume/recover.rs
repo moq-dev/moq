@@ -549,6 +549,7 @@ impl Recover {
 				}
 				self.fetch = Some((generation, self.ask(generation, serving, index)));
 			}
+			let charged = self.charged(generation);
 			let Some((_, fetch)) = &mut self.fetch else {
 				unreachable!("asked above")
 			};
@@ -586,7 +587,7 @@ impl Recover {
 						let lost = pending.lost_answer();
 						let accepted = lost.is_some();
 						let err = lost.unwrap_or(err);
-						if delivery_loss(&err) && self.charged(generation) == 1 && accepted {
+						if delivery_loss(&err) && charged == 1 && accepted {
 							self.fetch = None;
 							continue;
 						}

@@ -6,8 +6,8 @@
  *     bun driver.ts --port 4480 --version moq-lite-07 --engine chromium --out DIR --relay-log FILE [--timeout 60]
  *
  * Each track keeps one group open at a time, the way a live video track keeps its GOP open, so
- * the relay wants 300 streams to the tab at once. Tiers of subscriber priority decide who gets
- * them. Exits 0 when the top two tiers received every group whole, every subscription ended cleanly
+ * the relay wants 300 streams to the tab at once. Subscriber priority decides who gets them.
+ * Exits 0 when the two protected tiers received every group whole, every subscription ended cleanly
  * soon after the publisher finished, and the low tier lost frames.
  *
  * @module
@@ -55,8 +55,10 @@ if (
 // Split 30 protected tracks between high and mid. Credit for retiring streams arrives
 // asynchronously, so the next high batch needs room while the previous one drains.
 // Low alone exceeds the cap, so it fills the remaining streams before high starts.
+// High and mid share a priority: high resetting mid would leave a lite-06 reader, which has no
+// stable route to fetch from, a group it cannot recover. High still differs by its late start.
 const TIERS = [
-	{ name: "high", priority: 2, count: 10, budget: 500, every: true },
+	{ name: "high", priority: 1, count: 10, budget: 500, every: true },
 	{ name: "mid", priority: 1, count: 20, budget: 500, every: true },
 	{ name: "low", priority: 0, count: 270, budget: 0, every: false },
 ] as const;
@@ -155,7 +157,7 @@ try {
 	const reading = page.evaluate(() => window.report());
 	// Left pending if the drain times out, and rejected once the browser closes.
 	reading.catch(() => {});
-	// Every track keeps one group open: the previous one finishes as the next one starts. The top
+	// Every track keeps one group open: the previous one finishes as the next one starts. The high
 	// tier starts its groups half an interval after the rest, while their streams hold every
 	// credit, so the relay must reset a lower group to make room rather than hand out credit in
 	// priority order as all the groups start at once.
@@ -247,7 +249,7 @@ function judge(report: Report) {
 			if (group.frames.some((frame, i) => frame !== expected[i]))
 				fail(`group ${group.sequence} read ${JSON.stringify(group.frames)}`);
 			frames.set(tier, (frames.get(tier) ?? 0) + group.frames.length);
-			// The top two tiers ask for every group, so none may stop early.
+			// The protected tiers ask for every group, so none may stop early.
 			if (tier.every && (group.error || group.frames.length !== expected.length))
 				fail(`group ${group.sequence} stopped after ${group.frames.length} frames: ${group.error}`);
 		}
@@ -270,7 +272,7 @@ function judge(report: Report) {
 	// More live groups than the cap must cost something, and it must fall on the lowest priority.
 	const [high, mid, low] = share;
 	if (!(low < 1)) failures.push("the low tier read every frame: the browser's stream cap never bound");
-	if (!(high >= mid && mid > low)) failures.push(`frames read did not follow priority: ${share.join(", ")}`);
+	if (!(high > low && mid > low)) failures.push(`frames read did not follow priority: ${share.join(", ")}`);
 	// The relay's own account, independent of what the tab reported: the tab's session is a
 	// WebTransport one negotiated on this version.
 	const lines = stripVTControlCharacters(readFileSync(relayLog, "utf8")).split("\n");

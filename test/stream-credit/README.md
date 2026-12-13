@@ -44,17 +44,19 @@ The driver plays every other part:
   gave, so the relay must reset a lower group's stream to make room.
 - **The reader** is a page built from `src/` with Vite, in Playwright's
   Chromium or Firefox. It dials the relay over WebTransport only and subscribes
-  to every track in three tiers of subscriber priority. The page never retries a group itself.
+  to every track in three tiers. The page never retries a group itself.
 
   | Tier | Priority | Tracks | Delay budget |
   | --- | --- | --- | --- |
-  | high | 2 | 10 | 500 ms |
+  | high | 1 | 10 | 500 ms |
   | mid | 1 | 20 | 500 ms |
   | low | 0 | 270 | live edge |
 
 High and mid share 30 tracks to leave room for retiring streams while the browser
 returns credit. Low alone exceeds the cap, so the staggered high groups still
-compete for credit. The one-stream integration tests force
+compete for credit. High and mid share a priority so that high never resets
+mid: a lite-06 reader has no stable route to fetch a lost group from, so it
+could not recover one. The one-stream integration tests force
 preemption on a stable route and check recovery directly.
 
 A cell passes when:
@@ -64,10 +66,10 @@ A cell passes when:
   (the relay drains the last groups in under a second on loopback). A
   lite-07 reader waits for every group the relay owes it, so ending shows
   each group it missed was named in a drop;
-- the tiers read frames in priority order, and the low tier lost some, so the
-  cap bound even if no reset reached the page.
+- high and mid each read a larger share of frames than low, and the low tier
+  lost some, so the cap bound even if no reset reached the page.
 
-With every tier at one priority, the high tier misses groups past its budget,
+With low at the same priority too, the high tier misses groups past its budget,
 so the run fails.
 
 Both browsers mishandle a reset that lands just after its stream's data,
