@@ -891,6 +891,7 @@ mod tests {
 	}
 
 	fn video_track() -> (moq_net::broadcast::Producer, super::super::Producer, VideoTrack) {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -962,6 +963,7 @@ mod tests {
 
 	#[test]
 	fn audio_identity_edits_are_refused_without_changing_the_catalog() {
+		let _clock = crate::clock::mock();
 		let original = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		let mut changed = Vec::new();
 		let mut codec = original.clone();
@@ -1179,6 +1181,7 @@ mod tests {
 
 	#[test]
 	fn published_text_jitter_never_decreases() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -1204,6 +1207,7 @@ mod tests {
 
 	#[test]
 	fn importer_returns_rejected_jitter() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -1454,6 +1458,7 @@ mod tests {
 	/// that hand-wrote one through the guard still gets to keep it.
 	#[test]
 	fn an_existing_entry_owns_its_name() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		catalog.edit().unwrap().video.insert("v", config(None, None)).unwrap();
@@ -1532,6 +1537,7 @@ mod tests {
 		}
 
 		fn produce() -> (moq_net::broadcast::Producer, crate::catalog::Producer<TelemetryExt>) {
+			let _clock = crate::clock::mock();
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let config = crate::catalog::Config::default().with_catalog(Catalog::<TelemetryExt>::default());
 			let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();

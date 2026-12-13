@@ -12,7 +12,7 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { acceptBudget, Reader, Stream, UnexpectedEnd, Writer } from "../stream.ts";
 import { wireOf } from "../wire.ts";
 import type * as Liveness from "./liveness.ts";
-import type { Session } from "./session.ts";
+import type { Opened } from "./session.ts";
 
 /** A supported version: the ALPN that negotiates it, and its moq-lite or moq-transport version. */
 type Version = { alpn: string; lite: Lite.Version } | { alpn: string; ietf: Ietf.IetfVersion };
@@ -84,7 +84,7 @@ export async function pinned(
 	quic: WebTransport,
 	protocol: string | undefined,
 	wiring: SessionProps,
-): Promise<Session | undefined> {
+): Promise<Opened | undefined> {
 	if (protocol === undefined || protocol === Lite.ALPN) return undefined;
 	const version = PINNED.get(protocol);
 	if (!version) throw new Error(`unsupported WebTransport protocol: ${protocol}`);

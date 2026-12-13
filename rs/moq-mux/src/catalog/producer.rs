@@ -2125,7 +2125,7 @@ mod test {
 	/// before any media is useful, and they're small enough that sitting above media can't starve
 	/// it. Regression: the MSF track was minted with no `Info` at all, so one broadcast advertised
 	/// its hang catalog at 100 and the same catalog in MSF at 0.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn non_media_tracks_rank_above_media() {
 		use hang::catalog::PRIORITY;
 
@@ -2290,6 +2290,7 @@ mod test {
 
 	#[test]
 	fn media_tracks_take_the_catalogs_max_age() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 
 		// Unset, a catalog mints hang's media max age, sized so a segmented egress can serve a
@@ -2337,6 +2338,7 @@ mod test {
 
 	#[test]
 	fn publishes_one_compressed_catalog_track() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2374,6 +2376,7 @@ mod test {
 	/// next edit doesn't publish the torn half either.
 	#[test]
 	fn a_panicking_edit_is_discarded() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		catalog
@@ -2405,6 +2408,7 @@ mod test {
 	/// A guard a cleanup `Drop` opens while a panic unwinds holds a whole edit, so it publishes.
 	#[test]
 	fn an_edit_opened_while_unwinding_publishes() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		catalog
@@ -2436,6 +2440,7 @@ mod test {
 
 	#[test]
 	fn mutate_composes_independent_owners() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut plain = Consumer::new(catalog.tracks().hang_track.consume());
@@ -2481,6 +2486,7 @@ mod test {
 	/// first: there is no window between reading a timestamp and taking the lock.
 	#[test]
 	fn an_untimed_edit_never_rewinds_past_a_stamped_one() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut plain: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -2519,6 +2525,7 @@ mod test {
 
 	#[test]
 	fn modify_refuses_a_finished_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2540,6 +2547,7 @@ mod test {
 	/// importers' clones still live, so readers end instead of waiting on a stale catalog.
 	#[test]
 	fn a_dropped_failed_edit_drops_every_catalog_track() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2628,6 +2636,7 @@ mod test {
 	/// track, unread, ended cleanly.
 	#[test]
 	fn a_reader_opened_after_an_unread_failure_sees_it() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2643,6 +2652,7 @@ mod test {
 	/// lands at once, so a caller waiting on its acknowledgement doesn't stall.
 	#[test]
 	fn an_open_guard_lets_other_wakes_through() {
+		let _clock = crate::clock::mock();
 		struct Flag(std::sync::atomic::AtomicBool);
 		impl std::task::Wake for Flag {
 			fn wake(self: Arc<Self>) {
@@ -2679,6 +2689,7 @@ mod test {
 	/// reader woken inline can reach the catalog through a clone.
 	#[test]
 	fn a_failed_edit_wakes_readers_after_unlocking() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2700,6 +2711,7 @@ mod test {
 	/// The same for a buffered initial publish that fails when its last reservation resolves.
 	#[test]
 	fn a_failed_initial_publish_wakes_readers_after_unlocking() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2725,6 +2737,7 @@ mod test {
 	/// A reader opened through a clone while a guard is held needs no lock, and sees the edit.
 	#[test]
 	fn a_reader_opens_while_a_guard_is_held() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let copy = catalog.clone();
@@ -2753,6 +2766,7 @@ mod test {
 	/// catalog it rendered is the one the retry renders: the refused edit was Hang-only metadata.
 	#[test]
 	fn a_retried_commit_publishes_the_msf_catalog_the_failure_skipped() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2784,6 +2798,7 @@ mod test {
 
 	#[test]
 	fn a_failed_commit_leaves_the_catalog_open() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2813,6 +2828,7 @@ mod test {
 	/// refuses to publish one.
 	#[test]
 	fn a_cross_kind_duplicate_id_is_refused() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2841,6 +2857,7 @@ mod test {
 
 	#[test]
 	fn commit_publishes_once() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2891,6 +2908,7 @@ mod test {
 	/// name stays free for a container it can write.
 	#[test]
 	fn a_decode_only_container_publishes_no_rendition() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
@@ -3099,6 +3117,7 @@ mod test {
 	/// A hinted track declares its hint, not what it measured, once a window has closed.
 	#[test]
 	fn a_hint_declares_the_join_interval() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let net = broadcast
@@ -3137,7 +3156,7 @@ mod test {
 
 	/// Without a hint, the interval is measured over a second or a group, whichever is longer,
 	/// then declared and never changed.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_unhinted_track_declares_its_measured_interval() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
@@ -3167,6 +3186,7 @@ mod test {
 	/// publication is still HLS-renderable.
 	#[test]
 	fn a_short_track_declares_its_interval_when_it_finishes() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let video = video0(&mut broadcast, &catalog, &[0, 500]);
@@ -3181,6 +3201,7 @@ mod test {
 	/// A text track groups only when it has something to say, so it never holds the interval back.
 	#[test]
 	fn a_text_track_does_not_join_the_interval() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let net = broadcast
@@ -3235,6 +3256,7 @@ mod test {
 	/// A publisher that declares `sync.interval` itself keeps it.
 	#[test]
 	fn a_seeded_interval_stands() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut seeded = Catalog::<()>::default();
 		seeded.sync.interval = Some(std::time::Duration::from_secs(6));
@@ -3248,6 +3270,7 @@ mod test {
 
 	#[test]
 	fn clock_is_advertised_under_media() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
 
@@ -3257,6 +3280,7 @@ mod test {
 
 	#[test]
 	fn sibling_broadcasts_share_a_clock_and_capture_time() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let captured = kio::clock::now();
@@ -3456,6 +3480,7 @@ mod test {
 	/// verbatim; its clones share that, while another timebase offsets onto the placed clock.
 	#[test]
 	fn the_first_input_places_the_clock() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3495,6 +3520,7 @@ mod test {
 	/// Taking the clock fixes it, so a copy handed to a capture never goes stale.
 	#[test]
 	fn taking_the_clock_fixes_it() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let clock = catalog.clock();
@@ -3514,6 +3540,7 @@ mod test {
 	/// copied. A stream at PTS zero would otherwise step it back ten seconds.
 	#[test]
 	fn the_first_publish_fixes_the_clock() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		catalog
@@ -3543,6 +3570,7 @@ mod test {
 	/// or one already fixed alike, so two importers of one stream publish identical timestamps.
 	#[test]
 	fn a_placed_input_lands_where_it_says() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let wall = kio::clock::Wall::now() - Duration::from_secs(2);
@@ -3579,6 +3607,7 @@ mod test {
 	/// the placed clock.
 	#[test]
 	fn a_placement_alone_publishes_nothing() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let wall = kio::clock::Wall::now() - Duration::from_secs(2);
@@ -3603,20 +3632,20 @@ mod test {
 		assert_eq!(wire(&catalog).sync.clock, catalog.clock().wall());
 	}
 
-	/// Fake this thread's host now a day past the moq epoch, returning a `sync.clock` an hour
-	/// before it in `scale` units.
+	/// Step the simulated host wall clock to a day past the moq epoch, returning a `sync.clock` an
+	/// hour before it in `scale` units.
 	fn an_hour_ago(scale: moq_net::Timescale) -> hang::catalog::Clock {
 		use std::time::Duration;
 
 		let now = Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
+		kio::clock::sim::step_wall(moq_net::clock::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 3600).unwrap();
 		hang::catalog::Clock::new(zero.convert(scale).unwrap()).unwrap()
 	}
 
 	/// A derivative writes its input's mapping through `modify()` before anything fixes the clock,
 	/// and the producer's clock re-bases on it: what it stamps lands under the input's mapping.
-	#[tokio::test(start_paused = true)]
+	#[kio::test]
 	async fn a_root_clock_written_before_the_clock_is_fixed_rebases_it() {
 		let input = an_hour_ago(moq_net::Timescale::MICRO);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3637,9 +3666,8 @@ mod test {
 				.unwrap()
 		);
 
-		// The faked host wall clock moves with time, as a real one does.
-		tokio::time::advance(std::time::Duration::from_secs(3)).await;
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + std::time::Duration::from_secs(86_403));
+		// The simulated host wall clock moves with time, as a real one does.
+		kio::clock::sleep(std::time::Duration::from_secs(3)).await;
 		assert_eq!(
 			catalog.timestamp(None).unwrap(),
 			moq_net::Timestamp::from_micros(3_603_000_000).unwrap()
@@ -3661,7 +3689,7 @@ mod test {
 		hang::catalog::Clock,
 	) {
 		let now = std::time::Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
+		kio::clock::sim::step_wall(moq_net::clock::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 5).unwrap();
 		let input = hang::catalog::Clock::new(zero.convert(moq_net::Timescale::MICRO).unwrap()).unwrap();
 
@@ -3676,7 +3704,7 @@ mod test {
 
 	/// An edit adopting a `sync.clock` is stamped on the clock it adopts, so it passes the staged
 	/// stamp once that moves onto the same clock, though it reads earlier than the old one.
-	#[tokio::test(start_paused = true)]
+	#[kio::test]
 	async fn an_adopting_edit_passes_a_staged_stamp_on_the_clock_it_adopts() {
 		let (_broadcast, mut catalog, reserved, input) = staged_before_an_adoption();
 
@@ -3700,7 +3728,7 @@ mod test {
 
 	/// An adopting edit stamped before the staged stamp, once both are on the clock it adopts, is a
 	/// rewind: refused with the catalog, clock, and staged stamp unchanged.
-	#[tokio::test(start_paused = true)]
+	#[kio::test]
 	async fn an_adopting_edit_before_the_staged_stamp_is_refused() {
 		let (_broadcast, mut catalog, reserved, input) = staged_before_an_adoption();
 		let clock = catalog.current_clock();
@@ -3724,7 +3752,7 @@ mod test {
 
 	/// A dropped guard whose stamp the publish refuses undoes its edit and leaves the tracks open, as
 	/// a refusal before the edit does.
-	#[tokio::test(start_paused = true)]
+	#[kio::test]
 	async fn a_dropped_guard_refused_on_publish_keeps_the_tracks_open() {
 		let (_broadcast, mut catalog, reserved, _input) = staged_before_an_adoption();
 
@@ -3745,10 +3773,10 @@ mod test {
 
 	/// A change staged before the adopted clock's PTS zero precedes every timestamp on it, PTS zero
 	/// included.
-	#[tokio::test(start_paused = true)]
+	#[kio::test]
 	async fn an_adopting_edit_at_zero_passes_a_stamp_staged_before_zero() {
 		let day = std::time::Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + day);
+		kio::clock::sim::step_wall(moq_net::clock::EPOCH + day);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -3756,9 +3784,8 @@ mod test {
 		opus(&mut catalog, "a", staged).unwrap();
 
 		// The input starts two seconds later, its PTS zero now.
-		tokio::time::advance(std::time::Duration::from_secs(2)).await;
+		kio::clock::sleep(std::time::Duration::from_secs(2)).await;
 		let now = day + std::time::Duration::from_secs(2);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs()).unwrap();
 		let input = hang::catalog::Clock::new(zero.convert(moq_net::Timescale::MICRO).unwrap()).unwrap();
 
@@ -3769,8 +3796,8 @@ mod test {
 
 	/// A `sync.clock` seeded through `with_catalog` is adopted like one written through `modify()`,
 	/// never replaced by a fresh clock; one that disagrees with `with_clock` is refused.
-	#[test]
-	fn a_seeded_root_clock_is_adopted() {
+	#[kio::test]
+	async fn a_seeded_root_clock_is_adopted() {
 		use std::time::Duration;
 
 		let input = an_hour_ago(moq_net::Timescale::MICRO);
@@ -3786,7 +3813,7 @@ mod test {
 		let zero = moq_net::clock::EPOCH + Duration::from_micros(input.wall().as_micros().unwrap() as u64);
 		let fixed = crate::Clock::at(kio::clock::now(), zero).unwrap();
 		seed.sync.clock = Some(an_hour_ago(moq_net::Timescale::MILLI));
-		crate::clock::fake_host_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
+		kio::clock::sim::step_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
 		let config = Config::default().with_catalog(seed.clone()).with_clock(fixed.clone());
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -3810,8 +3837,8 @@ mod test {
 	}
 
 	/// A millisecond wall is the same mapping in the clock's microseconds, advertised as such.
-	#[test]
-	fn a_millisecond_root_clock_converts() {
+	#[kio::test]
+	async fn a_millisecond_root_clock_converts() {
 		let input = an_hour_ago(moq_net::Timescale::MILLI);
 		let micro = an_hour_ago(moq_net::Timescale::MICRO);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3831,8 +3858,8 @@ mod test {
 
 	/// A root `clock` the producer cannot run on is refused, and the catalog keeps advertising the
 	/// producer's own.
-	#[test]
-	fn an_unadoptable_root_clock_is_refused() {
+	#[kio::test]
+	async fn an_unadoptable_root_clock_is_refused() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let own = catalog.current_clock().wall();
@@ -3865,7 +3892,7 @@ mod test {
 
 	/// A derivative of a source with no `sync.clock` clears the producer's host wall clock before
 	/// anything fixes it, and advertises none, on the same timeline. Once fixed, a mapping is refused.
-	#[tokio::test(start_paused = true)]
+	#[kio::test]
 	async fn a_cleared_root_clock_before_the_clock_is_fixed_advertises_none() {
 		let _ = an_hour_ago(moq_net::Timescale::MICRO);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3897,11 +3924,11 @@ mod test {
 	/// A host whose wall clock reads before 2020 (booted before NTP sync) publishes its media on the
 	/// monotonic timeline with no root `clock`, rather than advertise a false one. Placing a source's
 	/// wall time is refused, whether it would place the clock or offset onto it.
-	#[test]
-	fn an_unset_host_clock_publishes_without_a_wall() {
+	#[kio::test]
+	async fn an_unset_host_clock_publishes_without_a_wall() {
 		use std::time::Duration;
 
-		crate::clock::fake_host_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
+		kio::clock::sim::step_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		assert_eq!(catalog.snapshot().sync.clock, None);
@@ -3970,6 +3997,7 @@ mod test {
 	// the moq-dev/moq#1979 convergence race.
 	#[test]
 	fn reservation_gates_until_all_renditions_resolve() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -4003,6 +4031,7 @@ mod test {
 
 	#[test]
 	fn live_rendition_owns_its_name_without_gating_the_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -4026,6 +4055,7 @@ mod test {
 
 	#[test]
 	fn metadata_alone_does_not_publish_the_initial_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -4074,6 +4104,7 @@ mod test {
 	/// A live rendition holds its name before its config arrives, which lists no track yet.
 	#[test]
 	fn an_unconfigured_rendition_does_not_publish_the_initial_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -4113,6 +4144,7 @@ mod test {
 	/// A disabled rendition promises no frames, so it lists no track until it is enabled.
 	#[test]
 	fn a_disabled_rendition_does_not_publish_the_initial_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -4152,6 +4184,7 @@ mod test {
 	// the gate, publishing whatever did resolve.
 	#[test]
 	fn reservation_gate_opens_when_unresolved_reservation_is_dropped() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -4180,6 +4213,7 @@ mod test {
 	// intermediate snapshot leaks out.
 	#[test]
 	fn staged_change_waits_for_a_held_reservation() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -4804,6 +4838,7 @@ mod test {
 	/// A change MSF doesn't carry republishes hang but not MSF.
 	#[test]
 	fn identical_msf_content_publishes_once() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		catalog

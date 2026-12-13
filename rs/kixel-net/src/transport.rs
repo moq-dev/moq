@@ -871,6 +871,17 @@ pub mod poll {
 			Poll::Ready(Ok(()))
 		}
 
+		/// Observe the transmitted prefix across a reset, even after the handle drops.
+		///
+		/// Before resetting, pass an offset minted by this stream. Reports the number
+		/// of bytes below it still unsent and outside the acknowledged prefix, respectively.
+		/// The first report fixes the sent boundary. Later reports only advance delivery
+		/// up to it. Reports run inline and must not block or call back into the transport.
+		/// Observation is best effort and defaults to no reports.
+		fn observe_acks(&self, offset: &Self::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+			let _ = (offset, report);
+		}
+
 		/// How many of the bytes below `offset` have yet to go out on the wire once.
 		///
 		/// Bytes still queued in the transport have not; a byte that went out stays so after a

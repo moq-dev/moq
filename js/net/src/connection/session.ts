@@ -79,8 +79,12 @@ export interface Session {
 	 * sent no `PUBLISH_NAMESPACE`/`ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. Track listings
 	 * need moq-lite-07 or newer and fail on moq-transport. Direct requests name only the
 	 * path, so use one that stays bound to the same publisher identity throughout the read.
+	 *
+	 * Every session `connect` and `accept` open has it. It is optional only so implementations of
+	 * this interface written against 0.22.x still compile; it becomes required at the next breaking
+	 * release.
 	 */
-	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
+	consumeBroadcast?(path: Path.Valid | string): Broadcast.Consumer;
 
 	/**
 	 * Snapshot the transport's counters, querying it fresh on each call.
@@ -118,3 +122,6 @@ export interface Session {
 	 */
 	readonly closed: GetPromise<Error | null>;
 }
+
+/** A session this library opened, which always consumes broadcasts directly. @internal */
+export type Opened = Session & Required<Pick<Session, "consumeBroadcast">>;

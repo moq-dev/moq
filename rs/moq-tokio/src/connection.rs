@@ -1067,6 +1067,19 @@ impl Connecting {
 		self.connection.clone().close().await
 	}
 
+	/// Stop the loop for every clone, draining an established session as [`Connection::drain`]
+	/// does. A dial still running just stops, decided under the same lock as
+	/// [`close`](Self::close): a session published before the drain gets its GOAWAY, and one
+	/// that establishes after it is aborted, never published.
+	pub async fn drain(&self, timeout: Duration) -> crate::Result<()> {
+		self.connection.clone().drain(timeout).await
+	}
+
+	/// See [`Connection::hold`].
+	pub fn hold(&self) -> Hold {
+		self.connection.hold()
+	}
+
 	/// Observe the first dial's progress, and the connection's after it.
 	pub fn monitor(&self) -> Monitor {
 		self.connection.monitor()

@@ -87,7 +87,7 @@ pub(super) struct Misses {
 	next_join: u64,
 	/// What the reader asked its fills with last.
 	asking: Option<Asking>,
-	/// The keys still owed by a fill: those of `joins` unanswered, and `unasked`.
+	/// The keys still owed by a fill: those of `joins` unanswered, `unasked`, and `lapsed`.
 	wanted: RangeSet<u64>,
 	/// The last scan of outstanding fills, retained only while some remain.
 	expiry: Option<Box<Expiry>>,
@@ -99,6 +99,11 @@ pub(super) struct Misses {
 	/// is what [`Self::allowance`] bounds. Answered and not taken yet does not count: that is
 	/// a cached group, which the pool bounds.
 	asked: RangeSet<u64>,
+	/// The part of `wanted` a fill answered and the cache lost before the reader took it,
+	/// asked again only once nothing owed comes before it in the reader's order: a fill holds
+	/// only that group for the reader, so any other asked now is lost again before the reader
+	/// gets to it, and a reader that stops taking would ask for it without end.
+	lapsed: RangeSet<u64>,
 	/// Answered by a fill and cached, not handed out yet.
 	filled: BTreeSet<u64>,
 	/// What each join's fill answered that a drop poll took in, told to the fill only once a
@@ -425,7 +430,11 @@ impl Misses {
 	/// Whether no fill can answer this reader and no gap is timed: nothing joined, nothing
 	/// left to ask, nothing deferred. Its probe then has nothing to resolve.
 	pub fn is_idle(&self) -> bool {
-		self.joins.is_empty() && self.unasked.is_empty() && self.deferred.runs.is_empty()
+		// A lapsed run behind the front waits for the front to move, which only a read does.
+		self.joins.is_empty()
+			&& self.unasked.is_empty()
+			&& self.front_lapsed().is_none()
+			&& self.deferred.runs.is_empty()
 	}
 
 	/// Whether a fill still owes this reader a group.
@@ -485,14 +494,12 @@ impl Misses {
 	}
 
 	/// The next answered group still cached in `order`. One evicted before it was read is
-	/// added to `lost`, for the reader to ask again, since a key it is owed is never lost to
-	/// the cache while the pool has room to hold it (see [`Self::reask`]); one aborted since
-	/// is given up.
+	/// owed again, since a key it is owed is never lost to the cache while the pool has room to
+	/// hold it (see [`Self::lapse`]); one aborted since is given up.
 	pub fn next_filled(
 		&mut self,
 		state: &TrackState,
 		order: Order,
-		lost: &mut RangeSet<u64>,
 		given_up: &mut GivenUp,
 	) -> Option<crate::group::Handle> {
 		loop {
@@ -511,7 +518,7 @@ impl Misses {
 			self.release(&gone);
 			match state.cache_state().lookup.contains_key(&key) {
 				true => self.give_up(key..key + 1, given_up),
-				false => lost.extend(self.reask(state, gone, unfit, given_up)),
+				false => self.lapse(state, gone, unfit, given_up),
 			}
 		}
 	}
@@ -676,7 +683,7 @@ impl Misses {
 			}
 		}
 		self.wanted = kept;
-		for owed in [&mut self.unasked, &mut self.asked] {
+		for owed in [&mut self.unasked, &mut self.asked, &mut self.lapsed] {
 			*owed = owed.iter().flat_map(|run| clip(run.clone(), from, admitted)).collect();
 		}
 		// By everything held, not just what is unanswered: a filled group not taken yet is
@@ -690,8 +697,9 @@ impl Misses {
 	}
 
 	/// Take in what the joined fills answered, waking `waiter` once the rest do. Returns the
-	/// runs to ask again: accepted and evicted before this reader took them in, while the pool
-	/// has room to hold them (see [`Self::reask`]).
+	/// runs to ask again: delivered by the feed and evicted before this reader took them in,
+	/// while the pool has room to hold them (see [`Self::holdable`]). What a fill accepted and
+	/// the cache evicted before this reader took it in lapses (see [`Self::lapse`]).
 	///
 	/// Looks only at the joins whose fills answered since the last call, and the joins new
 	/// since, so a reader waiting on thousands of fills costs the ones that answered.
@@ -702,6 +710,7 @@ impl Misses {
 		waiter: &kio::Waiter,
 	) -> RangeSet<u64> {
 		let mut retry = RangeSet::new();
+		let mut evicted_all = RangeSet::new();
 		let mut unfit = RangeSet::new();
 		self.answered
 			.tasks
@@ -799,7 +808,7 @@ impl Misses {
 							}
 						}
 						unfit.extend(self.unfit(&evicted));
-						retry.extend(evicted);
+						evicted_all.extend(evicted);
 						// Seen cached, though judging may not run again before it is evicted.
 						if let Some(inbox) = &self.inbox {
 							inbox.saw(state.cache_state().cached);
@@ -839,9 +848,12 @@ impl Misses {
 				state.cache.watch_wall(at, waiter);
 			}
 		}
+		if !evicted_all.is_empty() {
+			self.lapse(&state.read(), evicted_all, unfit, given_up);
+		}
 		match retry.is_empty() {
 			true => retry,
-			false => self.reask(&state.read(), retry, unfit, given_up),
+			false => self.holdable(&state.read(), retry, RangeSet::new(), given_up),
 		}
 	}
 
@@ -860,12 +872,12 @@ impl Misses {
 		unfit
 	}
 
-	/// What of `lost`, answered and evicted before this reader took it, to ask again: what a
-	/// fill could hold this time, so it reaches the reader. The rest is given up: writing it
-	/// puts the pool past its capacity, and the debt that write runs up evicts it again,
-	/// forever. That is `unfit`, what its fills held when a debt evicted it with no room to
-	/// hold it again (see [`Self::unfit`]), and what [`TrackState::unholdable`] says of the rest.
-	fn reask(
+	/// What of `lost`, evicted before this reader took it, to ask again: what a fill could
+	/// hold this time, so it reaches the reader. The rest is given up: writing it puts the
+	/// pool past its capacity, and the debt that write runs up evicts it again, forever. That
+	/// is `unfit`, what its fills held when a debt evicted it with no room to hold it again
+	/// (see [`Self::unfit`]), and what [`TrackState::unholdable`] says of the rest.
+	fn holdable(
 		&mut self,
 		state: &TrackState,
 		mut lost: RangeSet<u64>,
@@ -880,6 +892,51 @@ impl Misses {
 			self.give_up(run.clone(), given_up);
 		}
 		lost
+	}
+
+	/// Owe `lost` again, answered by a fill and evicted before this reader took it, as far as
+	/// [`Self::holdable`] allows: it is asked again once nothing owed comes before it in the
+	/// reader's order (see [`Self::front_lapsed`]), when a fill holds it until the reader takes
+	/// it. Asked now, behind other owed groups, nothing holds it, so a reader that stops taking
+	/// would have the source serve it again every time the cache lets it go.
+	fn lapse(&mut self, state: &TrackState, lost: RangeSet<u64>, unfit: RangeSet<u64>, given_up: &mut GivenUp) {
+		for run in self.holdable(state, lost, unfit, given_up).iter() {
+			self.wanted.insert(run.clone());
+			self.lapsed.insert(run.clone());
+		}
+	}
+
+	/// The run of `lapsed` nearest the reader's front, up to the first group it still owes or
+	/// holds filled beyond it in its order: `None` while one comes first.
+	fn front_lapsed(&self) -> Option<ops::Range<u64>> {
+		match self.asking.map_or(Order::Ascending, |asking| asking.order) {
+			Order::Ascending => {
+				let run = self.lapsed.iter().next()?;
+				let first = [
+					self.asked.iter().next().map(|run| run.start),
+					self.unasked.iter().next().map(|run| run.start),
+					self.filled.first().copied(),
+				]
+				.into_iter()
+				.flatten()
+				.min();
+				let end = first.map_or(run.end, |first| run.end.min(first));
+				(run.start < end).then_some(run.start..end)
+			}
+			Order::Descending => {
+				let run = self.lapsed.iter().next_back()?;
+				let past = [
+					self.asked.iter().next_back().map(|run| run.end),
+					self.unasked.iter().next_back().map(|run| run.end),
+					self.filled.last().map(|key| key + 1),
+				]
+				.into_iter()
+				.flatten()
+				.max();
+				let start = past.map_or(run.start, |past| run.start.max(past));
+				(start < run.end).then_some(start..run.end)
+			}
+		}
 	}
 
 	/// Tell each fill this reader joined that a read picked up what it answered, so its
@@ -1018,7 +1075,11 @@ impl Misses {
 			.iter()
 			.next_back()
 			.map(|(run, _)| run.end - 1);
-		let Some(newest) = state.cache_state().newest_produced.max(bound).max(unknown).max(dropped) else {
+		// A group its own publisher gave up above its newest bounds the history owed, as a
+		// produced one would.
+		let abandoned = state.own_dropped_end(state.next_key()).map(|end| end - 1);
+		let Some(newest) = (state.cache_state().newest_produced.max(bound).max(unknown).max(dropped)).max(abandoned)
+		else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still
@@ -1344,7 +1405,7 @@ impl Misses {
 		}
 		// A fill's answer evicted before it was taken is no longer held for this reader, which
 		// asks for it again only while a hold fits, as every path finding the eviction does
-		// (see `Self::reask`); a group the live feed delivered keeps its ask.
+		// (see `Self::lapse`); a group the live feed delivered keeps its ask.
 		let mut answered = RangeSet::new();
 		for run in refills.iter() {
 			let filled: Vec<u64> = self.filled.range(run.clone()).copied().collect();
@@ -1359,7 +1420,7 @@ impl Misses {
 			refills.remove(run.clone());
 		}
 		candidates.extend(refills);
-		candidates.extend(self.reask(state, answered, unfit, given_up));
+		self.lapse(state, answered, unfit, given_up);
 		self.ledger_revision = ledger.revision();
 		self.drops_revision = drops.revision();
 		self.budget = Some(drift.budget.clone());
@@ -1931,14 +1992,16 @@ impl Misses {
 		runs + 1
 	}
 
-	/// Whether an unasked run waits and the allowance has room to ask it.
-	fn can_promote(&self) -> bool {
-		!self.unasked.is_empty() && self.asked.len() < self.allowance()
+	/// Whether an unasked run, or a lapsed one at the front, waits and the allowance has room
+	/// to ask it.
+	pub fn can_promote(&self) -> bool {
+		(!self.unasked.is_empty() || self.front_lapsed().is_some()) && self.asked.len() < self.allowance()
 	}
 
-	/// Ask the fills for the unasked runs nearest the front in the reader's order, while it
-	/// asks fewer runs than its allowance. The rest stay owed, asked as earlier fills
-	/// answer, or given up while the reader's record owes a debt (see [`Self::give_up_unasked`]).
+	/// Ask the fills for the unasked runs nearest the front in the reader's order, and a lapsed
+	/// run once it is the front, while it asks fewer runs than its allowance. The rest stay
+	/// owed, asked as earlier fills answer, or given up while the reader's record owes a debt
+	/// (see [`Self::give_up_unasked`]).
 	fn promote(
 		&mut self,
 		state: &kio::Consumer<TrackState>,
@@ -1947,12 +2010,22 @@ impl Misses {
 		given_up: &mut GivenUp,
 	) {
 		while self.can_promote() {
-			let run = match asking.order {
-				Order::Ascending => self.unasked.iter().next(),
-				Order::Descending => self.unasked.iter().next_back(),
+			// A lapsed run at the front comes before every unasked one, which lies past it.
+			let run = match self.front_lapsed() {
+				Some(run) => {
+					self.lapsed.remove(run.clone());
+					run
+				}
+				None => {
+					let run = match asking.order {
+						Order::Ascending => self.unasked.iter().next(),
+						Order::Descending => self.unasked.iter().next_back(),
+					};
+					let run = run.expect("an unasked run").clone();
+					self.unasked.remove(run.clone());
+					run
+				}
 			};
-			let run = run.expect("an unasked run").clone();
-			self.unasked.remove(run.clone());
 			self.asked.insert(run.clone());
 			let ask = Ask {
 				start: Position::group(run.start),
@@ -1977,13 +2050,16 @@ impl Misses {
 	fn unwant(&mut self, run: ops::Range<u64>) {
 		self.wanted.remove(run.clone());
 		self.unasked.remove(run.clone());
+		self.lapsed.remove(run.clone());
 		self.asked.remove(run);
 	}
 
-	/// Give up every run still unasked: a record owing a debt pays it by folding what the
+	/// Give up every run still unasked or lapsed: a record owing a debt pays it by folding what the
 	/// reader settled, and a run it holds back is the reader's own to settle.
 	fn give_up_unasked(&mut self, given_up: &mut GivenUp) {
-		for run in std::mem::take(&mut self.unasked).iter() {
+		let mut unasked = std::mem::take(&mut self.unasked);
+		unasked.extend(std::mem::take(&mut self.lapsed));
+		for run in unasked.iter() {
 			self.unwant(run.clone());
 			self.give_up(run.clone(), given_up);
 		}
@@ -2783,7 +2859,7 @@ fn clip(run: ops::Range<u64>, from: u64, admitted: &RangeInclusiveSet<u64>) -> V
 /// settled those keys, so never asks a fill for them again.
 impl super::super::record::Beside for Misses {
 	fn runs(&self) -> u64 {
-		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.unasked.len()) as u64
+		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.unasked.len() + self.lapsed.len()) as u64
 	}
 
 	fn given_up_end(&self, key: u64) -> Option<u64> {
@@ -2804,6 +2880,7 @@ impl super::super::record::Beside for Misses {
 				.next()
 				.map(|(run, _)| run.start.max(key)),
 			self.unasked.overlapping(&span).next().map(|run| run.start.max(key)),
+			self.lapsed.overlapping(&span).next().map(|run| run.start.max(key)),
 			self.filled.range(key..).next().copied(),
 			deferred,
 		]
