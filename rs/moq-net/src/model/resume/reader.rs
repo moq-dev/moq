@@ -1966,8 +1966,9 @@ impl Reader {
 			}
 			let open = match err {
 				track::Hole::Skip => feeding.gaps(&run).next()?,
-				// A superseded run the reader passed without telling, which `passes` keeps.
-				_ if delivered.covers(run.clone()) => {
+				// A superseded run an arrival-order reader passed without telling, which `passes`
+				// keeps. Any other covered run, such as one clipped to the cap, is no news.
+				track::Hole::Old { max_age: None, .. } if !key_order && delivered.covers(run.clone()) => {
 					let mut from = run.start;
 					std::iter::from_fn(|| {
 						let gap = record.first_untold(from..run.end)?;

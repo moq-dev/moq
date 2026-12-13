@@ -8991,3 +8991,29 @@ fn nested_fronts_coalesce_superseded_keys_between_groups() {
 		);
 	}
 }
+
+/// A capped reader reports none of the keys it already passed of an ordinary drop crossing
+/// the cap: only a superseded run an arrival-order reader passed untold goes out again.
+#[test]
+#[cfg(feature = "async")]
+fn a_capped_reader_reports_no_passed_keys_of_a_drop_crossing_the_cap() {
+	for key_order in [false, true] {
+		let routes = Producer::new();
+		let a = copy();
+		routes.serve(a.consume());
+		let preferences = track::Preferences::from(Subscription::default().with_max(HOUR));
+		let mut sub = routes.consume().subscribe(preferences, None);
+		let mut record = Record::default();
+		// Passed untold, as a budget fold passes the keys between groups.
+		record.delivered.insert_run(0..6);
+		record.delivered.insert_run(8..10);
+		a.give_up(3..20, track::Hole::Drop);
+		let noop = kio::Waiter::noop();
+		let drop = sub.poll_drop(&mut record, key_order, true, &noop);
+		assert_eq!(drop.map(|(run, _)| run), Poll::Ready(6..8), "key_order={key_order}");
+		// The rest of the run stays queued, crossing the cap.
+		sub.set_range(0, Some(10), &record.delivered);
+		let drop = sub.poll_drop(&mut record, key_order, false, &noop);
+		assert!(drop.is_pending(), "key_order={key_order}: {drop:?}");
+	}
+}
