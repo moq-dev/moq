@@ -5016,6 +5016,32 @@ test("a received stale drop settles a reader capped where the upstream judged it
 	producer.close();
 });
 
+// A received stale run starting in a hole between a reader's ranges settles the part of it inside a
+// later range that reads every group above it: that piece is reported, judged from its own start,
+// while the keys in the hole are none of the reader's. Mirrors the Rust
+// `a_stale_run_from_a_hole_settles_its_part_in_a_later_range`.
+test("a stale run from a hole settles its part in a later range", () => {
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	hooks.answersJoins(producer);
+	try {
+		putGroup(producer, 20n, 20);
+		const join = (min: number, end?: bigint): Range => ({
+			start: { live: { min: Duration.millis(min), max: Duration.millis(500) } },
+			...(end === undefined ? {} : { end }),
+		});
+		const reader = producer.subscribe({ ranges: [join(1000, 3n), join(2)] });
+		// Placed by the upstream at 0 through 3, and from 10 on.
+		hooks.answerJoin(producer, 1000, 3n, 0n, 500);
+		hooks.answerJoin(producer, 2, undefined, 10n, 500);
+		hooks.dropTrackGroups(producer, 5n, 12n, staleHole(500));
+		const run = hooks.tryDrop(reader);
+		expect(run && [run.start, run.end]).toEqual([10n, 12n]);
+		reader.close();
+	} finally {
+		producer.close();
+	}
+});
+
 test("a superseded stale run is unknown again, and its group is handed out", () => {
 	const producer = new TrackProducer("video", {});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(500) }, ranges: [{ start: 0n }] }));

@@ -23375,6 +23375,36 @@ fn a_received_stale_run_settles_only_a_reader_of_everything_above_it() {
 	assert_eq!(asked, [(0, 2)], "one fill, which both join");
 }
 
+/// A received stale run starting in a hole between a reader's ranges settles the part of it
+/// inside a later range that reads every group above it: that piece is reported, judged from
+/// its own start, while the keys in the hole are none of the reader's. Mirrors JS.
+#[test]
+#[cfg(feature = "async")]
+fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	producer.anchored();
+	producer.answers_joins();
+	let _dynamic = producer.requests();
+	write_group(&producer, 20);
+	let budget = Duration::from_millis(500);
+	let join = |min, end| Range {
+		start: Start::Live {
+			min: Some(Duration::from_millis(min)),
+			max: Some(budget),
+		},
+		end,
+		..Default::default()
+	};
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([join(1000, Some(3)), join(2, None)]));
+	// Placed by the upstream at 0 through 3, and from 10 on.
+	producer.answer_join(Some(Duration::from_secs(1)), Some(3), Some(0), budget);
+	producer.answer_join(Some(Duration::from_millis(2)), None, Some(10), budget);
+	producer.give_up(5..12, Hole::stale(budget));
+	let waiter = kio::Waiter::noop();
+	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((10..12, Hole::stale(budget))));
+}
+
 /// A wider coverage settling a received stale run wholly below a reader's floor owes
 /// nothing, rather than a run read backwards from the floor.
 #[test]

@@ -59,6 +59,7 @@ import {
 	type SkipsSeenState,
 	type StagedTrack,
 	sameHole,
+	settledFrom,
 	settles,
 	skipHole,
 	staleHole,
@@ -7648,9 +7649,10 @@ export class Subscriber {
 				// Judged from where it meets this cursor's span, as Rust clips it.
 				const run = { ...dropped, start: max(dropped.start, from), end: min(dropped.end, to) };
 				if (run.start >= run.end) continue;
-				// A received stale run that does not settle this reader is unknown to it.
-				if (!settles(run, budget, coverage)) continue;
-				received.push({ ...run, received: true });
+				// A received stale run, or the part below where it settles this reader, is unknown to it.
+				const settled = settledFrom(run, budget, coverage);
+				if (settled === undefined) continue;
+				received.push({ ...run, start: settled, received: true });
 			}
 			// Sorted and disjoint: the settling drops and the refusals they leave never overlap.
 			this.#pending = insertDrops(this.#pending, received);

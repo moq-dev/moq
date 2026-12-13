@@ -436,6 +436,22 @@ export function settles(run: Run & Hole, budget: Budget, coverage: Coverage): bo
 	return held !== undefined && held.end >= end;
 }
 
+/**
+ * Where `run` starts settling a reader judging under `budget` with `coverage`: its start, or else
+ * the start of one of the reader's ranges inside it, that piece judged as a run of its own, since the
+ * keys below it lie outside what the reader reads. Undefined when no part of it settles the reader;
+ * see {@link settles}. Mirrors the Rust `settled_from`.
+ */
+export function settledFrom(run: Run & Hole, budget: Budget, coverage: Coverage): bigint | undefined {
+	if (settles(run, budget, coverage)) return run.start;
+	for (const held of coverage?.runs ?? []) {
+		if (held.start <= run.start) continue;
+		if (held.start >= run.end) break;
+		if (settles({ ...run, start: held.start }, budget, coverage)) return held.start;
+	}
+	return undefined;
+}
+
 /** A run of keys given up, with why. */
 export interface DropRun extends Run, Hole {
 	/** Copied into a cursor from the track's runs, which it folds in afresh on each change. */
