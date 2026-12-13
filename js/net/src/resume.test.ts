@@ -8710,28 +8710,33 @@ for (const fetched of [false, true]) {
 	});
 }
 
-test("a routed reader fills a legacy drop without waiting for a reset", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const source = copy(a);
-	const arriving = source.write(0n, 1, false);
-	const { route, asked } = counted(a, () => {
-		const next = new GroupProducer(0n);
+for (const fetched of [false, true]) {
+	test(`a routed ${fetched ? "fetch" : "subscription"} fills a legacy drop without waiting for a reset`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const source = copy(a);
+		const requests = source.producer.requests();
+		const arriving = source.write(0n, 1, false);
+		front.serve(a.consume());
+		const remote = front.consumer.track("seq");
+		const sub = remote.subscribe({ ranges: [{ start: 0n, end: 0n }] });
+		const group = fetched ? await remote.fetchGroup(0n) : defined(sub.tryRecvGroup());
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		hooks.dropTrackGroups(source.producer, 0n, 1n, { reason: "old" });
+		expect(await arriving.closed).toMatchObject({ code: StreamCode.Old });
+		const read = group.readFrame();
+		expect(await isPending(read)).toBe(true);
+		const fill = defined(await requests.requestedFill());
+		const next = defined(fill.accept(0n));
 		for (const frame of ["0.0", "0.1"])
 			next.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
 		next.finish();
-		return next.consume();
+		fill.close();
+		expect(dec.decode((await read)?.payload)).toBe("0.1");
+		expect(await group.readFrame()).toBeUndefined();
+		requests.close();
+		sub.close();
+		front.consumer.close();
+		a.close();
 	});
-	front.serve(route);
-	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 0n }] });
-	const group = defined(sub.tryRecvGroup());
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-	hooks.dropTrackGroups(source.producer, 0n, 1n, { reason: "old" });
-	expect(await arriving.closed).toMatchObject({ code: StreamCode.Old });
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
-	expect(await group.readFrame()).toBeUndefined();
-	expect(asked).toEqual([0n]);
-	sub.close();
-	front.consumer.close();
-	a.close();
-});
+}

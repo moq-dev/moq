@@ -1092,8 +1092,11 @@ interface CheckedStart {
 	first: Timestamp;
 }
 
-// Clear a legacy drop contradicted by the stream's typed reset.
-let forgetSuperseded: (producer: Producer, key: bigint) => void;
+// Only an untyped legacy drop leaves the reason for a lost delivery unknown.
+function legacyDrop(hole: Hole | undefined): boolean {
+	return hole?.reason === "old" && hole.maxAge === undefined;
+}
+
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
 let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
@@ -2212,10 +2215,6 @@ export class Producer {
 		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
 		hooks.createGroup = (producer, frame) => producer.#create(frame);
 		hooks.appendEmpty = (producer, start) => producer.#appendAt(producer.#keyOf(start));
-		forgetSuperseded = (producer, key) => {
-			const drop = producer.#state.drops.at(key);
-			if (drop?.reason === "old" && drop.maxAge === undefined) producer.#setDrops(key, key + 1n);
-		};
 		hooks.supersedeStale = (producer) => {
 			const held = producer.#state.drops.all.filter((run) => run.maxAge !== undefined);
 			for (const run of held) producer.#setDrops(run.start, run.end);
@@ -2505,8 +2504,7 @@ export class Producer {
 		// the readers it covers, so a fill asked by any other is still owed.
 		if (hole.maxAge === undefined) this.#fills.dropped(start, end);
 		for (const run of runs) this.#setDrops(run.start, run.end, hole);
-		for (const group of arriving)
-			hooks.abortGroup(group, hole.reason === "old" ? new LegacyDrop() : holeError(hole));
+		for (const group of arriving) hooks.abortGroup(group, legacyDrop(hole) ? new LegacyDrop() : holeError(hole));
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
 		// run out while it is held, as in Rust: arriving it would open a gap below it, dated now,
 		// which folds before a group still landing there arrives.
@@ -4376,7 +4374,7 @@ export class Subscriber {
 	#cursor = new Signal<{ start: bigint; end?: bigint }>({ start: 0n });
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
-	#fetch = false;
+	#fetch?: "fetch" | "recovery";
 	// Whether a lite-07 publisher reads only named groups for its peer, a fetch, undefined until it
 	// says: see `hooks.fetches`.
 	#wireFetch?: boolean;
@@ -6881,10 +6879,8 @@ export class Subscriber {
 		};
 		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
-			// A routed reader that already holds the group treats a legacy DROP as
-			// delivery loss. The fill must not see it as a final stale verdict.
-			if (lost && subscriber.#state.producer) forgetSuperseded(subscriber.#state.producer, key);
-			const drop = drops.at(key);
+			const held = drops.at(key);
+			const drop = lost && legacyDrop(held) ? undefined : held;
 			const own =
 				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
@@ -6994,8 +6990,8 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key) => subscriber.#askFetch(key);
-		hooks.asFetch = (subscriber) => {
-			subscriber.#fetch = true;
+		hooks.asFetch = (subscriber, recovering) => {
+			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;
 			// Its group resolves by start now; see `#holdings`.
 			subscriber.#resolve();
@@ -7603,6 +7599,12 @@ export class Subscriber {
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
 		// touches.
 		const { drops, refused } = this.#state;
+		// A recovery asks for just this key. Its own fill decides it, even if
+		// the subscription that lost the delivery still reports OLD to siblings.
+		if (this.#fetch === "recovery" && legacyDrop(drops.at(start))) {
+			const own = dropAt(refused.peek(), start);
+			return own && this.#report(start, start + 1n, own);
+		}
 		const refusals = refused.peek();
 		const refusalFeed = refusals.length > 0 ? this.#refusalFeed() : undefined;
 		const refusalEnd = refusalFeed && this.#state.end.peek();

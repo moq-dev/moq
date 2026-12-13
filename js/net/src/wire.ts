@@ -24,6 +24,8 @@ import { checkName } from "./util/utf8.ts";
 /** A routed recovery can skip a prefix already read from a known plain track. */
 export interface FetchOptions extends track.FetchGroupOptions {
 	frameStart?: number;
+	/** Continue a delivery already held by this reader despite an untyped drop. */
+	recovering?: boolean;
 }
 
 /** The protocol-facing operations behind a broadcast handle. */

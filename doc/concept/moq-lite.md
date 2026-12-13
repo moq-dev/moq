@@ -361,6 +361,8 @@ on the same handle, making up to two recovery requests per group on each route.
 On moq-lite 07 it requests the missing frames of a known uncompressed group.
 Otherwise it replays from the start and skips frames already read. Recovery
 streams compete for the same credit. A bare subscriber has no route to ask.
+In JS, moq-lite 05 and 06 announcements lack a stable broadcast identity,
+so Origin hands out bare subscribers for those announcements.
 
 Ranges are both a request and a filter. A subscriber reads only the groups its
 own ranges cover, resolved again whenever it replaces them, even when another

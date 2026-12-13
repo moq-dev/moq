@@ -3625,11 +3625,8 @@ class Recover implements GroupRecover {
 				// The serving route gave the group up, which ends it with that route's error however
 				// a fetch of the rest would answer. A copy that failed dropped its open groups with
 				// it, and a group the route failed is no verdict either.
-				const given = hooks.givenUp(
-					serving.sub,
-					this.key,
-					serving === current && failed !== undefined && deliveryLoss(failed),
-				);
+				const recovering = serving === current && failed !== undefined && deliveryLoss(failed);
+				const given = hooks.givenUp(serving.sub, this.key, recovering);
 				if (given.error && !deliveryLoss(given.error) && !routeFailed(given.error) && !copyFailed(serving)) {
 					if (!this.#excuses(given.error, serving)) throw given.error;
 					this.#excusing = true;
@@ -3655,7 +3652,10 @@ class Recover implements GroupRecover {
 				if (!fetchGroup && settled) throw verdict ?? failed ?? standing();
 				if (fetchGroup && !verdict && !withdrawn && fetch?.generation !== generation) {
 					this.#attempts.take(generation, failed ?? standing());
-					fetch = startFetch(fetchGroup, route.name, this.key, generation, signal, reader.recovery(index));
+					fetch = startFetch(fetchGroup, route.name, this.key, generation, signal, {
+						...reader.recovery(index),
+						recovering,
+					});
 					started(fetch);
 				}
 				// A fetch from an earlier route answers for that route, not this one.
@@ -4678,7 +4678,10 @@ export class Front {
 					{ ...options, signal, frameStart },
 					avoid,
 					withdrawn,
-					(source) => attempts.take(source.id, failed ?? new NotFound(`group ${key}`)),
+					(source) => {
+						attempts.take(source.id, failed ?? new NotFound(`group ${key}`));
+						return source === current && failed !== undefined && deliveryLoss(failed);
+					},
 				);
 				// The fetch's hold on its route passes to the group on adoption, or goes with the discard.
 				return {
@@ -4728,7 +4731,7 @@ export class Front {
 		options: FetchOptions | undefined,
 		avoid?: Source,
 		ended?: Error,
-		charge?: (source: Source) => void,
+		charge?: (source: Source) => boolean,
 	): Promise<{ group: GroupConsumer; source: Source }> {
 		const { name, meta } = target;
 		for (;;) {
@@ -4738,7 +4741,7 @@ export class Front {
 				await this.#next(options?.signal);
 				continue;
 			}
-			charge?.(source);
+			const recovering = charge?.(source);
 			source.retain();
 			// Abandoned once another route takes over, and asked of that one instead.
 			const retired = this.#retire.signal;
@@ -4753,6 +4756,7 @@ export class Front {
 				let reported: Error | undefined;
 				const request: FetchOptions & broadcast.FetchFrom = {
 					...options,
+					recovering,
 					signal: AbortSignal.any([signal, ahead.signal]),
 					refused: (error) => {
 						reported = error;
