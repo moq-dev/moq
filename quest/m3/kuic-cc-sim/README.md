@@ -4,7 +4,7 @@
 
 `kuic`'s BBR3 congestion controller is benchmarked head-to-head against `moq-noq-proto` and `quinn-proto` (plus vanilla BBR3 ablations) on deterministic, zero-random-loss bufferbloat simulations covering bulk transfers, app-limited live media (`ProbeRTT` skip), and simulcast rendition recovery (probing). Any verified `kuic`/`kongest` congestion-control bugs uncovered are fixed, reproducible metrics are committed in `bench/cc-sim/README.md`, and fast `kuic`-internal A/B guards run in Nightly `just rs quic-sim`.
 
-Non-goals: public API or wire format changes, gating the `0.22.0` cut, vendoring Cloudflare `quiche` / BoringSSL, running the deferred `m5` realtime GCC/SCReAM bake-off, or adding random-packet-loss benchmarks.
+Non-goals: public API or wire format changes, gating the `0.22.0` cut, vendoring Cloudflare `quiche` / BoringSSL, running the `0.24` realtime GCC/SCReAM bake-off, or adding random-packet-loss benchmarks.
 
 ## Plan
 

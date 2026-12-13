@@ -10,6 +10,9 @@ long time end's cost against the history is measured.
 
 ## Plan
 
+Broadcast history reads past time ranges, and [DVR rewind](/quest/m4/archive-dvr.md)
+needs seeks that resolve the group containing the requested time.
+
 Decided 2026-10-31 (user, /quest-plan of the follow-ups from the 2026-10-31
 /quest-complete run), from
 [moq-dev/moq#7310](https://github.com/moq-dev/moq/pull/7310) (merged),

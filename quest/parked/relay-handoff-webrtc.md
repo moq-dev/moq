@@ -26,5 +26,6 @@ relay's flows from new ones. Options:
 Kept in m5 with no consumer yet (maintainer, 2026-11-14): ✅ keep it in m5
 (rejected: drop it until an embedder serves WebRTC on a relay that hands off).
 
-[Two-slot deployments](/quest/m3/embedder-slots/README.md) now need flow
-affinity before both slots can serve WebRTC on the shared QUIC port.
+[Externally steered slots](/quest/m3/embedder-slots/external-sockets.md)
+also need flow affinity on a shared port, but their supplied listeners exclude
+`handoff.socket`. They cannot use the predecessor socket proposed here.
