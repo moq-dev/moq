@@ -86,6 +86,17 @@ enum Sending {
 	Closed,
 }
 
+/// What reading the peer's stream waits on.
+enum Reading {
+	/// The setup token's answer, so an answer starts from the grant it earns, and the
+	/// link's price when the session asked before learning it, since what the peer sends
+	/// is charged it.
+	Setup {
+		priced: bool,
+	},
+	Open,
+}
+
 /// The route layer of a running session.
 struct Running {
 	writer: Writer,
@@ -94,6 +105,7 @@ struct Running {
 	reader: Option<Reader>,
 	/// The peer finished its stream.
 	finished: bool,
+	reading: Reading,
 	/// The session's keys on the route nodes: the subscribe origin's, then the publish
 	/// origin's when that is another node.
 	streams: Vec<Arc<node::Stream>>,
@@ -111,7 +123,7 @@ struct Running {
 enum State {
 	/// Opening this side's stream.
 	Opening,
-	/// Waiting for what the route layer files the session under: the grant, and the
+	/// Waiting for what a routing session's route layer files it under: the grant, and the
 	/// peer's SETUP.
 	Setup(Box<Writer>),
 	Running(Box<Running>),
@@ -213,20 +225,33 @@ impl RouteStream {
 		}
 	}
 
-	/// File the session with the route nodes, once the grant and the peer's SETUP say how.
+	/// File the session with the route nodes. A routing session waits for the grant and the
+	/// peer's SETUP to say how; any other asks at once, reading the peer's answers once
+	/// [`Reading`] allows.
 	fn poll_setup(&mut self, waiter: &kio::Waiter) -> Poll<Result<Running, Error>> {
 		let subscriber = &self.subscriber;
-		// Start from the grant the setup token earns, so the initial set never
-		// advertises something it would end a moment later.
-		ready!(self.publish.auth.poll_setup_answered(waiter));
-		let link_cost = ready!(subscriber.poll_link_cost(waiter));
-		// Two endpoints that both declared a Node ID exchange routes.
-		let peer = ready!(subscriber.peer_setup.poll_node(waiter));
+		let (link_cost, routing, priced) = match self.publish.routing {
+			true => {
+				// Start from the grant the setup token earns, so the initial set never
+				// advertises something it would end a moment later.
+				ready!(self.publish.auth.poll_setup_answered(waiter));
+				let link_cost = ready!(subscriber.poll_link_cost(waiter));
+				// Two endpoints that both declared a Node ID exchange routes.
+				let peer = ready!(subscriber.peer_setup.poll_node(waiter));
+				(link_cost, peer, true)
+			}
+			// No routes to exchange, so nothing waits on the peer's SETUP: the link is priced
+			// at the default until it says otherwise, before anything it sends is read.
+			false => match subscriber.poll_link_cost(waiter) {
+				Poll::Ready(link_cost) => (link_cost, None, true),
+				Poll::Pending => (lite::DEFAULT_COST, None, false),
+			},
+		};
 		let permit = subscriber.auth.permit(crate::auth::Direction::Subscribe);
 
 		let answering = self.publish.origin.route_node();
 		let shared = answering.same(&subscriber.origin.route_node());
-		let routing = peer.filter(|_| self.publish.routing && shared);
+		let routing = routing.filter(|_| shared);
 		let mut routed = Routed::new(
 			subscriber,
 			link_cost,
@@ -283,6 +308,7 @@ impl RouteStream {
 			sending: Sending::Open,
 			reader: None,
 			finished: false,
+			reading: Reading::Setup { priced },
 			streams,
 			routed,
 			answer,
@@ -311,6 +337,21 @@ impl Running {
 			self.stale = stale;
 			self.routed.stale(stale);
 		}
+		// Before the grant below, so the grant the answer earns applies before any read.
+		if let Reading::Setup { priced } = &mut self.reading {
+			if !*priced && let Poll::Ready(link_cost) = subscriber.poll_link_cost(waiter) {
+				// As `Routed::new` prices it.
+				self.routed.stream().price(link_cost.max(1)).map_err(|err| {
+					subscriber.origin.stats().route_closed(crate::route::close(err));
+					Error::ProtocolViolation
+				})?;
+				*priced = true;
+			}
+			if *priced && publish.auth.poll_setup_answered(waiter).is_ready() {
+				self.reading = Reading::Open;
+			}
+		}
+
 		let direction = crate::auth::Direction::Subscribe;
 		while let Poll::Ready(permit) = subscriber.auth.poll_permit(direction, &mut self.epoch, waiter) {
 			if let Err(err) = self.routed.limit(&permit) {
@@ -449,7 +490,7 @@ impl Running {
 				return Err(Error::ProtocolViolation);
 			}
 		}
-		if self.reader.is_none() || self.finished {
+		if self.reader.is_none() || self.finished || !matches!(self.reading, Reading::Open) {
 			return Ok(false);
 		}
 		// Each message goes into the node, so a peer streaming them must not hold the

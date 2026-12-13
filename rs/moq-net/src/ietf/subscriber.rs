@@ -3811,8 +3811,6 @@ struct OnceRequest {
 
 /// What the request went out with.
 struct Sent {
-	/// Whether the peer's SETUP negotiated compressed properties.
-	flate: bool,
 	/// The revision of the session credential it carries, if any.
 	credential: Option<u64>,
 	priority: i8,
@@ -3852,8 +3850,7 @@ enum OnceStep {
 		target: Target,
 		open: crate::transport::open::Open,
 	},
-	/// Writing the SUBSCRIBE, or the update resuming a held subscription, once the peer's
-	/// SETUP says what it takes.
+	/// Writing the SUBSCRIBE, or the update resuming a held subscription.
 	Write {
 		target: Target,
 		req: OnceRequest,
@@ -4019,10 +4016,9 @@ impl SubscribeOnce {
 				OnceStep::Open { target, open } => {
 					self.open(waiter, this, broadcast_path, track_name, group_fetches, target, open)
 				}
-				OnceStep::Write { target, req, held } => match this.peer_setup.poll_get(waiter) {
-					Poll::Ready(peer) => self.write(this, broadcast_path, track_name, target, req, held, peer),
-					Poll::Pending => Flow::Wait(OnceStep::Write { target, req, held }),
-				},
+				OnceStep::Write { target, req, held } => {
+					self.write(this, broadcast_path, track_name, target, req, held)
+				}
 				OnceStep::Answer(answering) => {
 					self.answer(waiter, this, broadcast_path, track_name, group_fetches, answering)
 				}
@@ -4307,7 +4303,6 @@ impl SubscribeOnce {
 		target: Target,
 		mut req: OnceRequest,
 		held: Option<tracks::Resumed>,
-		peer: peer::Peer,
 	) -> Flow {
 		// The aggregate is read now: a subscriber can join while the request ID and stream
 		// were awaited. Updates follow its priority from here, but no draft lets one change
@@ -4319,7 +4314,6 @@ impl SubscribeOnce {
 			None => this.credential(),
 		};
 		let sent = Sent {
-			flate: peer.flate,
 			credential,
 			priority: aggregate.as_ref().map(|s| s.policy().priority).unwrap_or(0),
 			// Without an Established subscription, a relay includes the request it holds.
@@ -4415,10 +4409,15 @@ impl SubscribeOnce {
 	) -> Flow {
 		let _ = group_fetches.poll(waiter);
 		let Answering { req, held, resumed, .. } = &mut answering;
-		let response = match req.stream.writer.poll_flush(waiter) {
-			Poll::Ready(Ok(())) => this.poll_read_answer(waiter, &mut req.stream, &mut req.messages, held.as_mut()),
-			Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-			Poll::Pending => Poll::Pending,
+		// The SUBSCRIBE goes out without waiting on the peer's SETUP, but its answer is read
+		// against whether that SETUP negotiated compressed properties.
+		let flate = this.peer_setup.poll_get(waiter).map(|peer| peer.flate);
+		let response = match (req.stream.writer.poll_flush(waiter), flate) {
+			(Poll::Ready(Err(err)), _) => Poll::Ready(Err(err)),
+			(Poll::Ready(Ok(())), Poll::Ready(_)) => {
+				this.poll_read_answer(waiter, &mut req.stream, &mut req.messages, held.as_mut())
+			}
+			_ => Poll::Pending,
 		};
 		// A local terminal ended the wait for the answer, so the peer still holds the request
 		// to cancel.
@@ -4461,7 +4460,9 @@ impl SubscribeOnce {
 		// and a request goes once refusing it sticks.
 		let abandoned = match waited {
 			AnswerWait::Response(res) => {
-				return self.accept(this, broadcast_path, track_name, answering, unanswered, res);
+				// An answer read means the SETUP arrived; only one read decodes compressed properties.
+				let flate = flate == Poll::Ready(true);
+				return self.accept(this, broadcast_path, track_name, answering, unanswered, res, flate);
 			}
 			AnswerWait::Gone => true,
 			AnswerWait::Unused if answering.resumed.is_some() => true,
@@ -4536,7 +4537,9 @@ impl SubscribeOnce {
 
 	/// Take in the answer. SUBSCRIBE_OK commits the model's immutable metadata before the
 	/// alias releases any data stream that arrived ahead of this control response.
-	/// `unanswered` when a local terminal ended the wait, so the peer still holds the request.
+	/// `unanswered` when a local terminal ended the wait, so the peer still holds the request,
+	/// and `flate` when the peer's SETUP negotiated compressed properties.
+	#[expect(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
 	fn accept(
 		&mut self,
 		this: &Subscriber,
@@ -4545,6 +4548,7 @@ impl SubscribeOnce {
 		answering: Answering,
 		unanswered: bool,
 		response: Result<Answer, Error>,
+		flate: bool,
 	) -> Flow {
 		let Answering {
 			req,
@@ -4563,7 +4567,7 @@ impl SubscribeOnce {
 			// A track that needs a property we do not understand, or carries more than we
 			// could forward, is neither processed nor forwarded: the subscription is
 			// cancelled and the subscribers refused.
-			Ok(accepted) => match refused(&accepted.properties, this.version, sent.flate).map(Error::from) {
+			Ok(accepted) => match refused(&accepted.properties, this.version, flate).map(Error::from) {
 				Some(err) => {
 					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, %err, "subscribe refused");
 					// Refuse before waiting on the peer to acknowledge the cancellation.

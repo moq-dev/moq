@@ -24,5 +24,5 @@ Public API: none (internal `moq-tokio` / `kuic` handshake behavior). Wire: none 
 
 ## Related
 
-- [Eliminate extra startup RTTs in moq-net discovery and IETF subscribe](/quest/0.22.0/net-startup-rtt-fixes.md) - removes the companion +1 RTT in Rust `moq-lite-07` discovery
+- [Answer a lite-07 client's first ANNOUNCE_REQUEST without waiting a round trip for its AUTH_OK](/quest/0.22.0/lite-answer-before-auth-verdict.md) - removes the companion +1 RTT in `moq-lite-07` discovery
 - [Add L4S and AccECN support (ECT(1) and per-ACK CE counts) to kuic and kongest](/quest/m4/quic-l4s-accecn.md) - records the 2026-11-26 rejection of client 0-RTT early data
