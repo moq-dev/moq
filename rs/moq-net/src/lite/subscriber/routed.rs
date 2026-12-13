@@ -1200,10 +1200,7 @@ fn refile(
 			continue;
 		}
 		let mut claim = wire.claim.clone();
-		claim.item.above = claim
-			.item
-			.above
-			.saturating_add((path.parts().count() - depth) as u64);
+		claim.item.above = claim.item.above.saturating_add((path.parts().count() - depth) as u64);
 		changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
 	}
 	for path in &wire.filed {

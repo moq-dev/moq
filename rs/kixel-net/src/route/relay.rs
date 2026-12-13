@@ -3063,7 +3063,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			// would refuse the request. Without a covering claim of `origin` there is no
 			// filing to serve it from, so it goes nowhere.
 			false => {
-				let claim = (self.eligible(origin, path, identity)).or_else(|| self.named(origin, path, identity, asker))?;
+				let claim =
+					(self.eligible(origin, path, identity)).or_else(|| self.named(origin, path, identity, asker))?;
 				self.lead(origin, &claim, asker).map(Next::Via)
 			}
 		}
