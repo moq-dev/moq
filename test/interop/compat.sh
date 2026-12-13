@@ -10,8 +10,8 @@ WORKSPACE=$(cd "$DIR/../.." && pwd)
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source "$DIR/../lib/harness.sh"
 harness_begin wire-compat "just test wire-compat$(harness_argv "$@")"
-# The CI report's records (see harness_result). The token and catalog lanes are known up
-# front; the session cells depend on the resolved releases, so they are recorded as they run.
+# The CI report's records (see harness_result). The token, catalog and drain lanes are known up
+# front; the media cells depend on the resolved releases, so they are recorded as they run.
 record() {
     harness_result "$1" suite=wire-compat "${@:2}"
 }
@@ -19,6 +19,11 @@ for source in current released js-current js-released; do
     record "not run" case=token publisher="$source"
     record "not run" case=catalog/container publisher="$source"
 done
+record_drain() {
+    record "$1" case="drain $2" publisher=current subscriber=current transport=websocket version=moq-lite-07 "${@:3}"
+}
+record_drain "not run" released-to-current
+record_drain "not run" current-to-released
 # --remeasure runs the cells planned breaks cover, then rewrites planned-breaks.json
 # from the result: re-pinned to these releases if a cell still fails, else deleted.
 remeasure=
@@ -194,6 +199,31 @@ live_publisher() {
     [[ "$1" == "$RELEASED" ]] && echo 1 || echo 0
 }
 
+# The drain viewer pins lite-07 for stream identity. Both JS endpoints are current,
+# only the two relay binaries trade places. Run both directions even if one fails.
+candidate=$(git rev-parse HEAD)
+released_version=$(value moq-relay)
+drain() {
+    local direction="$1" from="$2" to="$3" started=$SECONDS result
+    local detail="candidate=$candidate released=$released_version"
+    local name="drain $direction $detail version=moq-lite-07"
+    echo "=== $name ==="
+    ran=$((ran + 1))
+    if DRAIN_FROM_BIN="$from" RELAY_BIN="$to" bash "$DIR/../drain/run.sh"; then
+        result=pass
+        echo "PASS $name"
+    else
+        result=fail
+        failed+=("$name")
+        echo "FAIL $name" >&2
+    fi
+    record_drain "$result" "$direction" detail="$detail" seconds=$((SECONDS - started))
+}
+current_relay="$HARNESS_RUN/current/moq-relay"
+released_relay="$HARNESS_RUN/released/bin/moq-relay"
+drain released-to-current "$released_relay" "$current_relay"
+drain current-to-released "$current_relay" "$released_relay"
+
 # Same-source cells keep exercising the compat reader while version-pairing
 # exceptions skip cross-source media. A control always uses its own binary,
 # relay, and package set, and can never be covered by a planned break.
@@ -217,7 +247,6 @@ done 3<"$HARNESS_RUN/controls"
 # IETF between them is not compared here (`just test interop` covers IETF).
 # Fd 3, so a child reading stdin (ffmpeg does) cannot consume the version list.
 while read -r version <&3; do
-    released_relay="$HARNESS_RUN/released/bin/moq-relay"
     # The draft defines FETCH (lite-05 onward), so a library that drops it fails the
     # FETCH cells rather than skipping them.
     case "$version" in
@@ -229,7 +258,7 @@ while read -r version <&3; do
         skipped=$((skipped + 8))
     fi
     for relay_source in current released; do
-        if [[ "$relay_source" == current ]]; then relay="$HARNESS_RUN/current/moq-relay"; else relay="$released_relay"; fi
+        if [[ "$relay_source" == current ]]; then relay="$current_relay"; else relay="$released_relay"; fi
         for source in current released; do
             # Each side's compat client, with its version-pinning transport beside it.
             if [[ "$source" == current ]]; then

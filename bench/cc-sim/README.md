@@ -85,7 +85,7 @@ A 30-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after 5 s
 | kuic KBR, ProbeRTT skip off | 96% · 0/33/44 ms · 20 | 96% · 0/33/44 ms · 0 | 96% · 0/33/44 ms · 0 | 96% · 0/33/44 ms · 0 |
 | kuic KBR, aged estimate off | 97% · 0/33/43 ms · 20 | 97% · 0/35/46 ms · 0 | 97% · 0/35/46 ms · 0 | 97% · 0/35/46 ms · 0 |
 | kuic BBR3 | 98% · 0/97/99 ms · 68 | 98% · 0/87/97 ms · 0 | 98% · 0/87/97 ms · 0 | 98% · 0/87/97 ms · 0 |
-| kuic CUBIC | 100% · 68/94/98 ms · 137 | 100% · 333/396/399 ms · 357 | 100% · 1545/1599/1599 ms · 1260 | lost 3/3: kuic CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |
+| kuic CUBIC | 100% · 68/94/98 ms · 137 | 100% · 333/396/399 ms · 357 | 100% · 1545/1599/1599 ms · 1260 | 100% · 6333/6399/6399 ms · 4389 |
 | noq 1.3.5 BBR3 | 96% · 0/75/89 ms · 11 | 96% · 0/75/89 ms · 0 | 96% · 0/75/89 ms · 0 | 96% · 0/75/89 ms · 0 |
 | noq 1.3.5 CUBIC | 100% · 70/97/99 ms · 143 | 100% · 344/397/399 ms · 364 | 100% · 1376/1599/1599 ms · 1263 | lost 3/3: noq 1.3.5 CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |
 | quinn 0.11 CUBIC | 100% · 70/97/99 ms · 143 | 100% · 344/397/399 ms · 361 | 100% · 1549/1599/1599 ms · 1252 | lost 3/3: quinn 0.11 CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |

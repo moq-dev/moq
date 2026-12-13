@@ -2889,6 +2889,45 @@ impl super::super::record::Beside for Misses {
 		.min()
 	}
 
+	fn next_open(&self, key: u64) -> Option<u64> {
+		let span = key..u64::MAX;
+		let deferred = match self.deferred.runs.range(..=key).next_back() {
+			Some((_, (end, _))) if *end > key => Some(key),
+			_ => self.deferred.runs.range(key..).next().map(|(start, _)| *start),
+		};
+		[
+			self.stale.overlapping(&span).next().map(|(run, _)| run.start.max(key)),
+			self.refused.overlapping(&span).next().map(|run| run.start.max(key)),
+			self.holders
+				.overlapping(&span)
+				.next()
+				.map(|(run, _)| run.start.max(key)),
+			self.unasked.overlapping(&span).next().map(|run| run.start.max(key)),
+			self.filled.range(key..).next().copied(),
+			deferred,
+		]
+		.into_iter()
+		.flatten()
+		.min()
+	}
+
+	fn open_end(&self, key: u64) -> Option<u64> {
+		let deferred = (self.deferred.runs.range(..=key).next_back())
+			.map(|(_, (end, _))| *end)
+			.filter(|end| *end > key);
+		[
+			self.stale.get_key_value(&key).map(|(run, _)| run.end),
+			self.refused.get(&key).map(|run| run.end),
+			self.holders.get_key_value(&key).map(|(run, _)| run.end),
+			self.unasked.get(&key).map(|run| run.end),
+			self.filled.contains(&key).then(|| key.saturating_add(1)),
+			deferred,
+		]
+		.into_iter()
+		.flatten()
+		.max()
+	}
+
 	fn forget(&mut self, folded: ops::Range<u64>) {
 		if !folded.is_empty() {
 			self.given_up.remove(folded.clone());
