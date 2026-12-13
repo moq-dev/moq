@@ -16,8 +16,8 @@ live inside `0.23`, since it requires `0.23`). The canonical ending cycle-cut
 rollover rules (sorting leftover quests here into `<v>.0`, `<v>.x`, `<v+1>`,
 and `<v+2>`, releasing `c-publish.md` into `<v>.0/release/`, and keeping
 `c-retire.md` gated on `cycle-cut.md` until moved into `<v+1>/`) live in
-[release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)
-and carry into `/quest/0.24/cycle-cut.md`.
+[the cycle cut](/quest/0.24/cycle-cut.md), which carries them into its
+successor.
 
 Blocked on [0.23](/quest/0.23/README.md) so `quest-run` never starts next-cycle
 work before the current breaking cycle finishes.

@@ -45,8 +45,9 @@ pub(super) async fn record<S: ObjectStore>(
 /// One of a track's newest stored objects.
 struct Newest {
 	path: Path,
-	/// Its stored bytes, kept to rewrite it under refresh. A resumed one is read at its first
-	/// rewrite, and none is kept without refresh.
+	/// Its stored bytes, kept to rewrite it under refresh while the track is subscribed. A
+	/// resumed one is read at its first rewrite, and none is kept without refresh or once the
+	/// track's subscription ended, when each rewrite reads it back instead.
 	bytes: Option<Bytes>,
 }
 
@@ -243,7 +244,14 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Wait for the next run, pruning meanwhile: the queued track info, which the listing keeps
 	/// to the newest, or `None` once the listing ended or a finish closed the queue.
+	///
+	/// A track idles only before its first run or once its subscription ended (finished, removed,
+	/// or refused), so nothing new arrives until it is listed again. Its newest objects' bytes are
+	/// released meanwhile, and each refresh reads them back, so retired tracks hold no payloads.
 	async fn idle(&mut self, queue: &kio::Queue<moq_net::track::Info>) -> Result<Option<moq_net::track::Info>> {
+		for newest in &mut self.newest {
+			newest.bytes = None;
+		}
 		loop {
 			let mut timer = [self.prune_at(), self.refresh_at(kio::clock::now())]
 				.into_iter()
@@ -264,7 +272,7 @@ impl<S: ObjectStore> Track<S> {
 				Some(Err(kio::Closed)) => return Ok(None),
 				None => {
 					self.prune().await?;
-					self.refresh().await?;
+					self.refresh(false).await?;
 				}
 			}
 		}
@@ -333,8 +341,9 @@ impl<S: ObjectStore> Track<S> {
 	/// [`Config::info_refresh`](super::Config::info_refresh) says they are due, so a track keeps
 	/// them, idle or not. Each rewrite is the exact stored bytes, so `.info` keeps every member
 	/// they hold, even ones a newer writer added; neither `.info` nor an object ever changes for
-	/// its key, so a rewrite replaces nothing.
-	async fn refresh(&mut self) -> Result<()> {
+	/// its key, so a rewrite replaces nothing. A newest object without bytes is read back, and
+	/// kept for the next rewrite only when `retain`.
+	async fn refresh(&mut self, retain: bool) -> Result<()> {
 		let now = kio::clock::now();
 		if !self.refresh_at(now).is_some_and(|at| at <= now) {
 			return Ok(());
@@ -346,10 +355,13 @@ impl<S: ObjectStore> Track<S> {
 		for newest in &mut self.newest {
 			let bytes = match &newest.bytes {
 				Some(bytes) => bytes.clone(),
-				None => newest
-					.bytes
-					.insert(store.get(&newest.path).await?.bytes().await?)
-					.clone(),
+				None => {
+					let bytes = store.get(&newest.path).await?.bytes().await?;
+					if retain {
+						newest.bytes = Some(bytes.clone());
+					}
+					bytes
+				}
 			};
 			store.put(&newest.path, PutPayload::from(bytes)).await?;
 		}
@@ -437,7 +449,7 @@ impl<S: ObjectStore> Track<S> {
 			self.flush_due(kio::clock::now())?;
 			self.write().await?;
 			// After the owed writes, so every newest object it rewrites is stored already.
-			self.refresh().await?;
+			self.refresh(true).await?;
 			self.prune().await?;
 
 			let mut timer = [

@@ -2118,7 +2118,8 @@ async fn replay_first(store: &Store<Mock>, track: &str) -> String {
 /// Under a lifecycle rule that expires each object by its own upload age, every recorded track
 /// keeps `.info` and its newest object while the broadcast is live: a catalog published once and
 /// subscribed since, and a track that ended while the broadcast continues. An active track keeps
-/// its recent window while its superseded objects expire. A resumed producer reads each newest
+/// its recent window while its superseded objects expire. A subscribed track rewrites its newest
+/// object from memory, an ended one reads it back each time. A resumed producer reads each newest
 /// object back once, then rewrites it from memory. Once a finish seals the archive, it expires.
 #[tokio::test(start_paused = true)]
 async fn idle_tracks_outlive_a_lifecycle_rule_while_the_broadcast_is_live() {
@@ -2140,7 +2141,12 @@ async fn idle_tracks_outlive_a_lifecycle_rule_while_the_broadcast_is_live() {
 	group(&ended, &[(0, "e")]);
 	let _ended = ended.finish().unwrap();
 	live(&store, &video, 0, 120, LIFECYCLE).await;
-	assert_eq!(store.inner().gets(), Vec::<String>::new(), "rewrites come from memory");
+	// Subscribed tracks rewrite from memory; the ended one released its payload and reads it back
+	// at each rewrite.
+	let gets = store.inner().gets();
+	let ended_first = format!("rec/ended/{first}");
+	assert!(gets.iter().all(|get| *get == ended_first), "{gets:?}");
+	assert!(gets.len() >= 10, "{gets:?}");
 
 	for track in [catalog.as_str(), "ended"] {
 		assert!(get(&store, &format!("{track}/.info")).await.is_some(), "{track}");
@@ -2194,6 +2200,75 @@ async fn idle_tracks_outlive_a_lifecycle_rule_while_the_broadcast_is_live() {
 	}
 	assert_eq!(keys(&store).await, Vec::<String>::new());
 	drop((catalog_track, ended, video));
+}
+
+/// Tracks that churn through the broadcast, each finishing or dropping after one group, hold no
+/// payload once retired: every refresh reads each one's newest object back from the store, and
+/// each survives a lifecycle rule and replays. One listed again rewrites from memory once more.
+#[tokio::test(start_paused = true)]
+async fn retired_tracks_release_payloads_and_reread_on_refresh() {
+	const LIFECYCLE: Duration = Duration::from_secs(30);
+	const CHURN: u64 = 6;
+	let store = store();
+	let config = config().with_flush(SECOND).with_info_refresh(10 * SECOND);
+	let first = key(0, 0);
+
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config);
+	subscribed(&video).await;
+	let mut finished_tracks = Vec::new();
+	for i in 0..CHURN {
+		let name = format!("churn{i}");
+		let track = broadcast.create_track(name.as_str(), timed()).unwrap();
+		subscribed(&track).await;
+		group(&track, &[(0, &name)]);
+		settle().await;
+		// Half finish cleanly, half leave the broadcast unfinished.
+		match i % 2 {
+			0 => finished_tracks.push(track.finish().unwrap()),
+			_ => drop(track),
+		}
+		live(&store, &video, i * 5, 5, LIFECYCLE).await;
+	}
+	store.inner().take();
+	live(&store, &video, CHURN * 5, 60, LIFECYCLE).await;
+	let ops = store.inner().take();
+	for i in 0..CHURN {
+		let key = format!("churn{i}/{first}");
+		let gets = ops
+			.iter()
+			.filter(|op| **op == crate::mock::Op::Get(format!("rec/{key}")))
+			.count();
+		assert!(gets >= 5, "{key}: read back at each rewrite, got {gets}");
+		assert_eq!(puts(&ops, &key), gets, "{key}: each rewrite reads it back");
+		assert!(get(&store, &format!("churn{i}/.info")).await.is_some(), "churn{i}");
+		assert_eq!(replay_first(&store, &format!("churn{i}")).await, format!("churn{i}"));
+	}
+	assert!(
+		!ops.iter()
+			.any(|op| matches!(op, crate::mock::Op::Get(path) if path.starts_with("rec/video/"))),
+		"the subscribed track rewrites from memory"
+	);
+
+	// Listed again, a dropped track reads its newest object back once, then keeps it.
+	let again = broadcast.create_track("churn1", timed()).unwrap();
+	subscribed(&again).await;
+	store.inner().take();
+	live(&store, &video, CHURN * 5 + 60, 60, LIFECYCLE).await;
+	let ops = store.inner().take();
+	let key = format!("churn1/{first}");
+	let gets = ops
+		.iter()
+		.filter(|op| **op == crate::mock::Op::Get(format!("rec/{key}")))
+		.count();
+	assert_eq!(gets, 1, "read back once, then rewritten from memory");
+	assert!(puts(&ops, &key) >= 5);
+	assert_eq!(replay_first(&store, "churn1").await, "churn1");
+
+	drop((again, video, finished_tracks));
+	broadcast.close();
+	finished(task).await;
 }
 
 /// A zero refresh interval, which would rewrite without pause, fails the run before it writes.

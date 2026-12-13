@@ -12,14 +12,14 @@ two agent-declined API findings with the maintainer.
 Non-goals: re-gating `0.22.0`, running full post-hoc API/Cargo/feature delta
 re-audits on already-shipped `0.22.0` commits (the next API/wire cut re-creates
 those three reviews), or duplicating the performance recheck (folded into
-[audit-perf](/quest/m3/audit-perf.md)).
+[audit-perf](/quest/0.22.x/audit-perf.md)).
 
 ## Plan
 
 Decided 2026-12-06 (maintainer, `/quest-import` of
 [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768)): ✅ fold
 `#10768`'s performance-recheck items into
-[audit-perf](/quest/m3/audit-perf.md) (which already requires `cut.md` and runs
+[audit-perf](/quest/0.22.x/audit-perf.md) (which already requires `cut.md` and runs
 the release baseline) and track only the concrete post-cut leftovers here,
 skipping full post-hoc API/Cargo/feature delta re-audits (rejected: keeping the
 full post-m2 API/Cargo/feature delta re-audits in an `[L]` quest; creating
@@ -56,4 +56,4 @@ findings as a follow-up). Wire: none.
 
 ## Related
 
-- [Performance audit](/quest/m3/audit-perf.md) - owns the `0.22.0` performance recheck items folded in from `#10768`
+- [Performance audit](/quest/0.22.x/audit-perf.md) - owns the `0.22.0` performance recheck items folded in from `#10768`
