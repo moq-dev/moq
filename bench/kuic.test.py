@@ -201,7 +201,9 @@ class Negotiated(unittest.TestCase):
         sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)
         with mock.patch.object(kuic, "host", return_value="host"):
             text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
-        self.assertIn("| streams: send_write_size[window_64k/bytes_64] | 1000 | 1100 | +10.00% | reported | rose |", text)
+        self.assertIn(
+            "| streams: send_write_size[window_64k/bytes_64] | 1000 | 1100 | +10.00% | reported | rose |", text
+        )
 
 
 class Environment(unittest.TestCase):
