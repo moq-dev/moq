@@ -1870,9 +1870,10 @@ impl<R: Route> Conn<R> {
 				ids.into_iter().rev().for_each(|frame| {
 					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
 				});
-				// A rotation these carried lets the path's next expiry be armed, which may come before
-				// another path's the timer holds
-				self.reset_cid_retirement();
+				// Update Timer::PushNewCid
+				if self.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
+					self.reset_cid_retirement();
+				}
 			}
 			// A one-path connection issued no connection ID for another path, so the endpoint
 			// routes it none of their datagrams
