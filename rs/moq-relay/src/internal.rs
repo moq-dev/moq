@@ -1106,6 +1106,11 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 			|snap| snap.tx_stalls,
 		),
 		(
+			"moq_relay_uring_tx_oversized",
+			"Data sends refused with EMSGSIZE as too large for the route; MTU probes are not counted.",
+			|snap| snap.tx_oversized,
+		),
+		(
 			"moq_relay_uring_submissions",
 			"Submission queue entries the kernel accepted.",
 			|snap| snap.submissions,
@@ -2317,6 +2322,7 @@ gauge moq_relay_sessions_connected{state="idle",tier="edge"} 1
 # TYPE moq_relay_uring_timers_fired_total counter
 # TYPE moq_relay_uring_turns_total counter
 # TYPE moq_relay_uring_tx_datagrams_total counter
+# TYPE moq_relay_uring_tx_oversized_total counter
 # TYPE moq_relay_uring_tx_pool_bytes gauge
 # TYPE moq_relay_uring_tx_pool_in_use_bytes gauge
 # TYPE moq_relay_uring_tx_sends_total counter
@@ -2337,6 +2343,7 @@ counter moq_relay_uring_timers_cancelled_total{worker="0"} 0
 counter moq_relay_uring_timers_fired_total{worker="0"} 0
 counter moq_relay_uring_turns_total{worker="0"} 0
 counter moq_relay_uring_tx_datagrams_total{worker="0"} 0
+counter moq_relay_uring_tx_oversized_total{worker="0"} 0
 counter moq_relay_uring_tx_sends_total{worker="0"} 0
 counter moq_relay_uring_tx_stalls_total{worker="0"} 0
 counter moq_relay_uring_wakes_total{worker="0"} 0

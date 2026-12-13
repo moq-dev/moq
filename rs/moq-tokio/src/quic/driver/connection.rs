@@ -18,7 +18,10 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events, mutex::Mutex, recv, runtime::Slot,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events,
+	mutex::Mutex,
+	recv,
+	runtime::{Payload, Slot},
 	send, udp_transmit,
 };
 pub use kuic::connection::{Error, Stats};
@@ -789,7 +792,11 @@ impl State {
 			};
 
 			let len = t.size;
-			match self.slot.poll_send(&udp_transmit(&t, &self.send_buffer[..len]), cx) {
+			let payload = Payload::of(&t, self.inner.current_mtu());
+			match self
+				.slot
+				.poll_send(&udp_transmit(&t, &self.send_buffer[..len]), payload, cx)
+			{
 				Poll::Pending => {
 					self.buffered_transmit = Some((t, closes));
 					return Ok(false);
