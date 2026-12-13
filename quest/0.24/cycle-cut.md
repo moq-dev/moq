@@ -51,10 +51,14 @@ before executing it.
   its newest published version, and raise its workspace requirement to match.
   Regenerate `rs/Cargo.nix` with `just rs cargo-nix`.
 - List every package the cut publishes that its registry does not have yet.
-  First-publish each new crate by token (confirm `CARGO_REGISTRY_TOKEN` still
-  exists) and add its trusted publisher afterward, and create each new npm
-  package's trusted publisher no more than about 48 hours before publishing
-  it, since npm expires one no OIDC exchange has validated.
+  New crates first-publish through release-plz on `release` with the
+  `CARGO_REGISTRY_TOKEN` secret (confirm it still exists before the cut) and
+  get their trusted publisher afterward. Claim each new npm package with a
+  `0.0.0` placeholder publish, then create its trusted publisher (`npm trust
+  github @moq/<name> --file release-js.yml --repository moq-dev/moq
+  --environment npm --allow-publish --allow-stage-publish`) no more than about
+  48 hours before the cut publishes it, since npm expires one no OIDC exchange
+  has validated.
 - Re-check each changed package's `MIGRATE.md` `<prev> -> <v>` section on the
   candidate, including breaks from the `release`-to-`main` merge and the
   version bump, and compile-check the new-side examples.
