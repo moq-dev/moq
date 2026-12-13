@@ -498,15 +498,6 @@ impl Answer {
 		self.origin.root().is_empty() && self.origin.covers(&Path::empty()) && self.permit.matches("")
 	}
 
-	/// Ready once the peer reads its stream too slowly for what the node queued.
-	pub(in crate::lite) fn poll_overrun(&self, waiter: &kio::Waiter) -> Poll<()> {
-		let mut streams = std::iter::once(&*self.main).chain(self.mounts.values().map(|mount| &mount.stream));
-		match streams.any(|stream| stream.poll_overrun(waiter).is_ready()) {
-			true => Poll::Ready(()),
-			false => Poll::Pending,
-		}
-	}
-
 	/// Send one thing a mount queued, if any has.
 	pub(in crate::lite) fn poll_mounts(
 		&mut self,

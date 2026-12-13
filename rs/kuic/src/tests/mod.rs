@@ -41,6 +41,7 @@ mod util;
 use util::*;
 
 mod acked;
+mod admission;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;

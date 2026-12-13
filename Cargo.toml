@@ -118,7 +118,6 @@ humantime = "2.3"
 humantime-serde = "1.1.1"
 hyper = "1.11"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-indexmap = "2.14.2"
 io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
