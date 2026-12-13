@@ -50,124 +50,13 @@ runner-vm:
 
 # Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, that every benchmark test Nightly filters on still exists in the Rust sources, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
 check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    run() { "$@" || { echo "error: $* failed" >&2; return 1; }; }
-    pids=()
-    run python3 sh/version.py & pids+=($!)
-    run actionlint & pids+=($!)
-    run zizmor --offline --quiet .github & pids+=($!)
-    run sh/gh/alert.sh check-coverage & pids+=($!)
-    run bun test ./sh/gh/alert.test.ts & pids+=($!)
-    run bun sh/gh/check-runs.ts & pids+=($!)
-    run python3 sh/gh/test-inventory.py & pids+=($!)
-    run python3 bench/relay.test.py & pids+=($!)
-    run python3 sh/gh/nightly.test.py NightlyTest.test_every_nightly_benchmark_test_exists & pids+=($!)
-    run python3 sh/rs/select.test.py SelectTest.test_dispatch_scope_covers_rust_reads & pids+=($!)
-    fail=0
-    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
-    exit "$fail"
+    sh/xtask jobs check
 
 # Repository tooling tests: all of them, or given CHANGED, a file listing the
 # paths the merge gate's `tooling` module matched, those sh/gh/tooling-tests.py
 # picks. Nightly's full gate runs them all.
 test changed="--all":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    max=${CHECK_TOOLING_JOBS:-8}
-    if ! [[ $max =~ ^[1-9][0-9]*$ ]]; then
-        echo "error: CHECK_TOOLING_JOBS must be a positive integer, got '$max'" >&2
-        exit 1
-    fi
-    queued=()
-    job() { queued+=("$(printf '%q ' "$@")"); }
-    job python3 sh/version.test.py
-    job python3 sh/local.test.py
-    job python3 test/smoke/runner.test.py
-    job python3 sh/coverage.test.py
-    job python3 sh/size/report.test.py
-    job python3 sh/size/release.test.py
-    job python3 sh/size/nightly.test.py
-    job python3 bench/compare.test.py
-    job python3 bench/summary.test.py
-    job python3 bench/profile.test.py
-    job python3 bench/fanout.test.py
-    job python3 bench/lock.test.py
-    job python3 bench/targets.test.py
-    job python3 bench/kuic.test.py
-    job python3 bench/legacy_fuzz.test.py
-    job python3 bench/local.test.py
-    job python3 sh/gh/gst-formula.test.py
-    job python3 sh/changed.test.py
-    job python3 sh/large-files.test.py
-    job python3 sh/migrate.test.py
-    job python3 sh/text.test.py
-    job python3 sh/coverage-tables.test.py
-    job python3 sh/tlc.test.py
-    job python3 sh/tla.test.py
-    job python3 sh/dispatch-query.test.py
-    job python3 sh/quest-tasks.test.py
-    job python3 sh/gh/test-inventory.test.py
-    job python3 sh/gh/tooling-tests.test.py
-    job bun test ./sh/gh/remeasure.test.ts
-    job bun test ./sh/gh/setup.test.ts
-    job bun test ./sh/gh/cache.test.ts
-    job bun sh/gh/queue.test.ts
-    job python3 sh/gh/dependabot.test.py
-    job python3 sh/gh/install-formula.test.py
-    job sh/gh/release.test.sh
-    job sh/api-diff/breaks.test.sh
-    job python3 sh/api-diff/scope.test.py
-    job python3 sh/api-diff/reexports.test.py
-    job python3 sh/gh/ffi.test.py
-    job bun test ./sh/gh/ffi.test.ts ./sh/gh/cpp.test.ts ./sh/gh/publish.test.ts
-    job python3 sh/rs/package-rename.test.py
-    job python3 sh/kt/gradle.test.py
-    job python3 infra/maven/upload.test.py
-    job python3 sh/rs/select.test.py
-    job python3 sh/rs/lock-seeds.test.py
-    job python3 sh/flake-inputs.test.py
-    job python3 sh/rs/config.test.py
-    job python3 sh/rs/hakari.test.py
-    job python3 sh/rs/arch.test.py
-    job python3 sh/rs/spawn.test.py
-    job python3 sh/rs/test-lints.test.py
-    job python3 sh/js/install.test.py
-    job python3 sh/js/playwright.test.py
-    job python3 sh/js/workspace.test.py
-    job python3 sh/js/audit.test.py
-    job python3 sh/gh/nightly.test.py
-    job python3 sh/gh/bench-report.test.py
-    job sh/go/publish-wrapper.test.sh
-    tests=()
-    for each in "${queued[@]}"; do
-        for word in $each; do
-            [[ $word != *.test.* ]] || tests+=("${word#./}")
-        done
-    done
-    # A command substitution, unlike a process substitution, fails the recipe when the selector does.
-    selected=$(python3 sh/gh/tooling-tests.py {{ quote(changed) }} "${tests[@]}")
-    declare -A picked=()
-    while IFS= read -r test; do [[ -z $test ]] || picked[$test]=1; done <<<"$selected"
-    echo "gh test: running ${#picked[@]} of ${#tests[@]} test files" >&2
-    ((${#picked[@]})) || exit 0
-    uv run --no-project python sh/js/install.py frozen
-    pids=()
-    fail=0
-    run() { "$@" || { echo "error: $* failed" >&2; return 1; }; }
-    for each in "${queued[@]}"; do
-        want=
-        for word in $each; do
-            [[ ! -v "picked[${word#./}]" ]] || want=1
-        done
-        [[ -n $want ]] || continue
-        while (( $(jobs -pr | wc -l) >= max )); do
-            wait -n || fail=1
-        done
-        eval "run $each" & pids+=($!)
-    done
-    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
-    exit "$fail"
+    sh/xtask jobs test {{ quote(changed) }}
 
 # Have Maven Central's Portal validate a Maven repository with a rust2 checkout's ffi/release/central.sh, then drop it unpublished.
 [positional-arguments]

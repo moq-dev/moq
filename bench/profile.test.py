@@ -236,6 +236,10 @@ run_workload() {
     printf '{"instructions_per_frame":1000,"recv_fps":100}\\n' > "$directory/instructions/instructions.json"
 }
 """)
+        # The fixture Cargo only builds worker binaries. Use the host helper for certificates.
+        (checkout / "sh").mkdir()
+        xtask = subprocess.check_output([root / "sh/xtask"], text=True).strip()
+        (checkout / "sh/xtask").symlink_to(xtask)
         commands = Path(directory) / "bin"
         commands.mkdir()
         cargo = commands / "cargo"

@@ -79,7 +79,7 @@ cp "$CDYLIB" "$RES_DIR/"
 
 BINDGEN_OUT=$(mktemp -d)
 trap 'rm -rf "$BINDGEN_OUT"' EXIT
-# The generator as py's `_develop` (py/justfile) and maturin build it: the
+# The generator as `py-_develop` (sdk/justfile) and maturin build it: the
 # default members' selection, which unifies its dependencies' features through
 # workspace-hack as `--package uniffi-bindgen` would not, so it shares their
 # cache keys. It stays out of py's target/ffi-testing, whose lane it would wait on.
