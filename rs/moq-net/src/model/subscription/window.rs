@@ -1552,15 +1552,17 @@ impl Span {
 	}
 
 	/// The groups its budget reaches: those it reads, or while it looks its start up, every
-	/// group from the floor asked through its end, since the lookup may answer with any of
-	/// them. Judged under a narrower range's budget meanwhile, one of them could be given up
-	/// as stale before the answer places it.
+	/// group the answer may start it at through its end: any from the floor asked, or the
+	/// group held just below it, which a lookup finding none from the floor places it at.
+	/// Judged under a narrower range's budget meanwhile, one of them could be given up as
+	/// stale before the answer places it.
 	fn budgeted(&self) -> Option<ops::RangeInclusive<u64>> {
 		let Some(looking) = self.looking else {
 			return self.groups.clone();
 		};
 		let last = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1))?;
-		(looking.floor <= last).then_some(looking.floor..=last)
+		let first = looking.floor.saturating_sub(1);
+		(first <= last).then_some(first..=last)
 	}
 
 	/// The groups it reads, and those of them a miss may ask for: from its start through its

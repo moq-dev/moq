@@ -388,9 +388,10 @@ describe("Window", () => {
 		}
 	});
 
-	// A history range still looking its time start up keeps every group from the floor it asked
-	// through its end from going stale beside an overlapping live join judged by its max: the lookup
-	// may answer with any of them, and the reader must not pass it first. Mirrors the Rust
+	// A history range still looking its time start up keeps every group the answer may place it at
+	// through its end from going stale beside an overlapping live join judged by its max: any from the
+	// floor it asked, or the one held just below it, which a lookup finding none from the floor starts
+	// at. The reader must not pass them first. Mirrors the Rust
 	// `a_pending_history_lookup_keeps_what_it_may_answer`.
 	test("a pending history lookup keeps what it may answer", () => {
 		const held = new Keys([4000n, 9000n]);
@@ -406,8 +407,7 @@ describe("Window", () => {
 		expect(window.lookups()).toEqual([{ time: 8500n, floor: 4001n }]);
 		for (const budget of [window.budget(), window.budgetOf(ranges)]) {
 			expect(budget.runs(4000n, 9001n)).toEqual([
-				[{ start: 4000n, end: 4001n }, 100],
-				[{ start: 4001n, end: 8801n }, NO_MAX_DELAY],
+				[{ start: 4000n, end: 8801n }, NO_MAX_DELAY],
 				[{ start: 8801n, end: 9001n }, 100],
 			]);
 		}

@@ -1808,12 +1808,14 @@ function spanReads(span: Span): [Run | undefined, Run | undefined] {
 }
 
 // The groups `span`'s budget reaches: those it reads, or while it looks its start up, every group
-// from the floor asked through its end, since the lookup may answer with any of them. Judged under a
-// narrower range's budget meanwhile, one of them could be given up as stale before the answer places
-// it. Mirrors the Rust `Span::budgeted`.
+// the answer may start it at through its end: any from the floor asked, or the group held just below
+// it, which a lookup finding none from the floor places it at. Judged under a narrower range's budget
+// meanwhile, one of them could be given up as stale before the answer places it. Mirrors the Rust
+// `Span::budgeted`.
 function spanLayer(span: Span): Run | undefined {
 	if (!span.looking) return span.reads;
-	return span.looking.floor < span.end ? { start: span.looking.floor, end: span.end } : undefined;
+	const first = span.looking.floor > 0n ? span.looking.floor - 1n : 0n;
+	return first < span.end ? { start: first, end: span.end } : undefined;
 }
 
 // The times outside sorted, disjoint `runs`, as runs lowest first.

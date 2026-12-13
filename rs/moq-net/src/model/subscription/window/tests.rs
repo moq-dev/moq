@@ -581,9 +581,10 @@ fn a_pending_history_range_keeps_what_it_may_cover() {
 	}
 }
 
-/// A history range still looking its time start up keeps every group from the floor it
-/// asked through its end from going stale beside an overlapping live join judged by its
-/// `max`: the lookup may answer with any of them, and the reader must not pass it first.
+/// A history range still looking its time start up keeps every group the answer may place
+/// it at through its end from going stale beside an overlapping live join judged by its
+/// `max`: any from the floor it asked, or the one held just below it, which a lookup
+/// finding none from the floor starts at. The reader must not pass them first.
 #[test]
 fn a_pending_history_lookup_keeps_what_it_may_answer() {
 	let keys = Keys {
@@ -603,7 +604,7 @@ fn a_pending_history_lookup_keeps_what_it_may_answer() {
 	for budget in [window.budget(), window.budget_of(&ranges)] {
 		assert_eq!(
 			budget.runs(4000..9001),
-			vec![(4000..4001, max), (4001..8801, Duration::MAX), (8801..9001, max)],
+			vec![(4000..8801, Duration::MAX), (8801..9001, max)],
 			"{budget:?}"
 		);
 	}

@@ -3681,11 +3681,17 @@ impl Cursor {
 			}
 			let floor = next.max(self.floor());
 			// One scan for the whole poll, so walking a backlog off stays linear in its size.
-			let drift = ready!(self.poll_drift(&self.servable, waiter))?;
+			let mut drift = ready!(self.poll_drift(&self.servable, waiter))?;
+			let revision = self.filter.revision;
 			self.probe(floor, &drift, waiter);
 			// A time start's lookup the probe took in may have been refused.
 			if let Some(err) = &self.filter.refused {
 				return Poll::Ready(Err(err.clone()));
+			}
+			// An answer the probe took in placed a span under its own range's budget, which the
+			// walk judges its groups by, not the one the window had before.
+			if self.filter.revision != revision {
+				drift = ready!(self.poll_drift(&self.servable, waiter))?;
 			}
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();
