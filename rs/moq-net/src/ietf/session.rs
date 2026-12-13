@@ -1101,9 +1101,15 @@ struct Unis {
 	uni: Uni,
 	early: std::collections::VecDeque<Reader<RecvStream, crate::Version>>,
 	tasks: TaskSet,
-	fatal: kio::Lock<Option<Error>>,
+	fatal: Fatal,
+	/// The stream that broke the session, held so its STOP_SENDING (sent as it drops)
+	/// follows the session close instead of beating it to a strict peer.
+	broken: Option<UniStep>,
 	ended: Option<Error>,
 }
+
+/// The first error that breaks the session, with where its stream was.
+type Fatal = kio::Lock<Option<(Error, UniStep)>>;
 
 impl Unis {
 	fn new(session: Transport, subscriber: Subscriber, setup: UniSetup) -> Self {
@@ -1120,8 +1126,16 @@ impl Unis {
 			early: setup.early.into(),
 			tasks: TaskSet::owned(),
 			fatal: Default::default(),
+			broken: None,
 			ended: None,
 		}
+	}
+
+	/// The error a stream broke the session with, keeping that stream.
+	fn take_fatal(&mut self) -> Option<Error> {
+		let (err, step) = self.fatal.lock().take()?;
+		self.broken = Some(step);
+		Some(err)
 	}
 
 	fn accept(&mut self, waiter: &kio::Waiter) {
@@ -1148,12 +1162,12 @@ impl Unis {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.lock().take() {
+		if let Some(err) = self.take_fatal() {
 			return Poll::Ready(Err(err));
 		}
 		self.accept(waiter);
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.lock().take() {
+		if let Some(err) = self.take_fatal() {
 			return Poll::Ready(Err(err));
 		}
 		match &self.ended {
@@ -1196,7 +1210,7 @@ struct Uni {
 struct UniServe {
 	uni: Uni,
 	step: UniStep,
-	fatal: kio::Lock<Option<Error>>,
+	fatal: Fatal,
 }
 
 /// Where [`UniServe`] waits.
@@ -1215,7 +1229,7 @@ enum UniStep {
 }
 
 impl UniServe {
-	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: kio::Lock<Option<Error>>) -> Self {
+	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: Fatal) -> Self {
 		let reader = reader.with_stats(uni.subscriber.stats());
 		Self {
 			uni,
@@ -1336,7 +1350,8 @@ impl kio::Task for UniServe {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Err(err) = ready!(self.poll_serve(waiter)) {
-			self.fatal.lock().get_or_insert(err);
+			let step = std::mem::replace(&mut self.step, UniStep::Done);
+			self.fatal.lock().get_or_insert((err, step));
 		}
 		Poll::Ready(())
 	}
