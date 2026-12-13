@@ -2154,7 +2154,7 @@ mod tests {
 
 	// A generation rides every segment URL. The first one labels the run already listed;
 	// replacing it drops that run's rows, and the next run lists under the new generation.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_generation_versions_segment_urls_and_a_new_one_resets_the_window() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2213,7 +2213,7 @@ mod tests {
 
 	// A replaced identity's ended playlists keep their URLs: a generation set after the cut would
 	// otherwise relabel its frozen rows under a run they never belonged to.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replaced_identity_keeps_its_generation() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2238,7 +2238,7 @@ mod tests {
 
 	// A restarted inline-codec publisher can carry new parameter sets under the same catalog, so
 	// a new generation drops the init built from the old run's media along with its rows.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_new_generation_rebuilds_an_inline_init() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2278,7 +2278,7 @@ mod tests {
 		assert_eq!(rendition.init(init_hash(&playlist)).await.unwrap(), Some(new));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn serves_playlist_and_segments_from_the_media() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2447,7 +2447,7 @@ mod tests {
 
 	// A fetched segment's last sample runs to where the next group starts, as its row says,
 	// rather than to a guess from the framerate.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_segment_ends_where_its_record_says() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2474,7 +2474,7 @@ mod tests {
 
 	// A duration marker already times a video group's last sample, so the segment's end is not
 	// pinned on an earlier sample instead.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_timed_trailing_sample_keeps_its_duration() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2511,7 +2511,7 @@ mod tests {
 	// The DASH half of the fetch-on-demand path: the manifest renders from the same segment
 	// windows as the HLS playlists (dynamic while live, matching S entries across renditions),
 	// and $Time$ addressing resolves a segment's pts to the same bytes its number does.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn serves_dash_manifest_and_time_addressed_segments() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2615,7 +2615,7 @@ mod tests {
 	/// that a long GOP overran, keeps its grid line in HLS but is timed by its media everywhere else:
 	/// its DASH `S@t` is its `tfdt`, the `$Time$` URL the manifest advertises fetches it, and its
 	/// wall-clock time is its first sample's.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_segment_is_timed_by_its_media() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2692,7 +2692,7 @@ mod tests {
 	}
 
 	// The catalog root clock times EXT-X-PROGRAM-DATE-TIME and the DASH availabilityStartTime.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn root_clock_times_playlists_and_manifest() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3136,7 +3136,7 @@ mod tests {
 	}
 
 	// A broadcast without video segments on its audio alone.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_audio_only_broadcast_segments_on_its_audio() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3166,7 +3166,7 @@ mod tests {
 		drop((audio, catalog, broadcast));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn audio_and_video_on_one_grid_line_up() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3454,7 +3454,7 @@ mod tests {
 	// derived from the old broadcast's catalog must not serve the replacement's media: its group
 	// numbering restarts, so those bytes would be served under the replaced broadcast's segment
 	// number, duration, and PROGRAM-DATE-TIME.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replacement_publisher_is_not_served_under_the_replaced_catalog() {
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
@@ -3869,7 +3869,7 @@ mod tests {
 
 	// Dropping the broadcaster must release its renditions even when a cursor (and an
 	// `Arc<Rendition>` it was handed) outlives it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn dropping_the_broadcaster_releases_its_renditions() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3914,7 +3914,7 @@ mod tests {
 	// The recording path: the renditions cursor yields the video rendition, its segment cursor
 	// yields each finalized segment with its media, and losing the publisher fails both cursors
 	// instead of completing a truncated recording.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn record_cursors_yield_renditions_and_segments() {
 		let origin = produce_origin();
 		let broadcast = origin

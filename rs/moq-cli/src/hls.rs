@@ -439,7 +439,7 @@ mod test {
 	/// A finite playlist can publish its catalog and end in one poll, which the race between
 	/// the run and the catalog sees either way round; both must announce. `select!` picks its
 	/// first branch at random, so this repeats.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_ended_playlist_announces_its_catalog() {
 		for _ in 0..32 {
 			let (_dir, mut importer, mut listed, producer) = joined_then_ended(1).await.unwrap();
@@ -450,7 +450,7 @@ mod test {
 
 	/// What `run_announced` relies on when the run wins: a run that ended has already published
 	/// the catalog it declared, so the listing is ready without waiting.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_finished_run_has_published_its_catalog() {
 		let (_dir, mut importer, mut listed, _producer) = joined_then_ended(1).await.unwrap();
 		importer.run().await.unwrap();
@@ -459,7 +459,7 @@ mod test {
 	}
 
 	/// A playlist that ends having declared nothing still fails, and announces nothing.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_empty_playlist_fails_unannounced() {
 		let (_dir, mut importer, mut listed, producer) = joined_then_ended(0).await.unwrap();
 		let result = run_announced(&mut importer, &mut listed, &producer).await;

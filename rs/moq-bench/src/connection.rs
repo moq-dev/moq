@@ -575,12 +575,22 @@ impl<'a> Sequence<'a> {
 		// Grow the denominator first, so a snapshot that acquires `groups_lost` before
 		// reading `groups_expected` never sees more lost than expected. Lost never exceeds
 		// expected, so only expected can overflow.
-		self.stats
-			.groups_expected
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |expected| {
-				skipped.checked_add(1).and_then(|grown| expected.checked_add(grown))
-			})
-			.map_err(|_| anyhow::anyhow!("group number {number} overflows the expected count"))?;
+		let mut expected = self.stats.groups_expected.load(Ordering::Relaxed);
+		loop {
+			let grown = skipped
+				.checked_add(1)
+				.and_then(|grown| expected.checked_add(grown))
+				.ok_or_else(|| anyhow::anyhow!("group number {number} overflows the expected count"))?;
+			match self.stats.groups_expected.compare_exchange_weak(
+				expected,
+				grown,
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			) {
+				Ok(_) => break,
+				Err(actual) => expected = actual,
+			}
+		}
 		self.last = Some(number);
 		self.stats
 			.groups_lost

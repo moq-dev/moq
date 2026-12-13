@@ -71,6 +71,13 @@ check break js "a method added to an interface"
 
 new='export interface Options {
 	path: string;
+	close?(): void;
+	map?<T>(f: (path: string) => T): T;
+}'
+check additions js "an optional method added to an interface"
+
+new='export interface Options {
+	path: string;
 	wait: boolean;
 }'
 check break js "a required property added to an interface"

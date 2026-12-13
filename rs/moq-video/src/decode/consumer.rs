@@ -633,7 +633,7 @@ mod tests {
 	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder, Publisher as EncodePublisher};
 	use moq_mux::container::Container as _;
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn reads_cmaf_container_declared_by_catalog() {
 		let mut source_broadcast = moq_net::broadcast::Info::new().produce();

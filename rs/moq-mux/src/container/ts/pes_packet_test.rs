@@ -155,6 +155,7 @@ fn import(data: &[u8], captured: bool) -> Result<Imported, super::Error> {
 }
 
 fn start(captured: bool) -> Imported {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(

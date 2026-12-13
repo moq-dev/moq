@@ -7,7 +7,7 @@ use moq_audio::{Format, Layout, decode};
 
 /// MPEG-TS names surround Opus only by channel count, so the importer has to
 /// synthesize the OpusHead mapping table or the decoder refuses the track.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ts_surround_opus_decodes() {
 	// A 440 Hz center channel in 5.1; see `import_opus_surround_catalog` in moq-mux.
 	let data = include_bytes!("../../../moq-mux/src/container/ts/test_data/opus_5_1.ts");

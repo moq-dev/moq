@@ -314,7 +314,7 @@ mod tests {
 	/// An on-demand capture resumes on the same wall clock after releasing its camera and encoder,
 	/// so the idle transition must publish a marker group between the two runs. This uses synthetic
 	/// frames and the software encoder to exercise the transition without capture hardware.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn idle_capture_publishes_a_discontinuity_before_resume() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -365,7 +365,7 @@ mod tests {
 		assert_eq!(collect_groups(consumer).await, vec![1, 1, 1]);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn source_resize_publishes_a_new_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -411,7 +411,7 @@ mod tests {
 	/// track writer and the published rendition, so a conversion that drops it silently downgrades
 	/// the caller's selection to Legacy while the catalog still claims whatever it defaulted to. A
 	/// dropped preference would turn a compatibility transcode into a peer of its source.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_selected_container_and_preference_survive_the_rendition_hint() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -439,7 +439,7 @@ mod tests {
 	/// cycle: the catalog waits on a keyframe, the keyframe waits on a subscriber, and the
 	/// subscriber waits on the catalog. Nothing errors on either side; the publisher simply serves
 	/// nothing, forever.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn the_rendition_reaches_the_wire_before_the_first_frame() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -486,7 +486,7 @@ mod tests {
 	}
 
 	/// A finished track keeps its clean end once its handle drops.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_dropped_finish_keeps_the_clean_end() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -517,7 +517,7 @@ mod tests {
 		assert!(subscriber.recv_group().await.unwrap().is_none());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn h264_roundtrip_publishes_avc3() {
 		// Software (openh264) so the test is deterministic and never touches a

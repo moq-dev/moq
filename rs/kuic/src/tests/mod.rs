@@ -54,6 +54,7 @@ mod provider;
 mod quiesce;
 mod rate;
 mod realtime;
+mod rebinding;
 mod receive_ts;
 mod reset_stream_at;
 mod scream;
