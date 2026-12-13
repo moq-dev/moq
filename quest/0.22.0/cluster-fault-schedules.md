@@ -19,7 +19,7 @@ find the bugs scripted tests miss.
 
 - ✅ m4 (rejected: m1): it cannot start before the relay runs on the sim.
 - ✅ The simulated soak lives here (rejected: only the
-  [real-process soak](/quest/0.22.x/relay-soak.md)): after the schedule ends and
+  [real-process soak](/quest/0.22.0/relay-soak.md)): after the schedule ends and
   the survivors go quiet, every table (routes, announces, sessions, cached
   groups past their age, streams, timers) returns to its baseline. Hours of
   simulated churn cost seconds, and a leak replays from its seed.
@@ -37,7 +37,11 @@ Agent's choices, for the implementer to revisit:
   schedule, and print the seed.
 - Prove the harness finds things: `test/drill/mutations`'s patches, applied
   one at a time, must each fail some seed within the nightly budget. Report
-  which do not, since those are the drills this cannot replace.
+  which do not, since those are the drills this cannot replace. Under the
+  tiered sensitivity rule (2026-12-12), reuse `test/drill/mutations` plus
+  `sim_sometimes!` reachability assertions from
+  [sim-assertions](/quest/0.22.0/sim-assertions.md) rather than maintaining a
+  separate persistent patch set for simulated schedules.
 - Build on `rs/moq-relay/tests/integration/quic_sim.rs`: a relay serves a
   moq-tokio `Server` whose `server::Config::sim` binds it on a
   `quic::driver::sim::Host`, peers dial through `cluster::Options::sim`, and
@@ -54,3 +58,8 @@ Agent's choices, for the implementer to revisit:
   schedule. Use fixed certificate material and simulated TLS time.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Add sim_always!, sim_sometimes!, and sim_reachable! assertions to kio::clock::sim](/quest/0.22.0/sim-assertions.md) - proves declared fault and recovery paths fire across seeded schedules
+- [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - clears live `kio::clock::sim` scheduler and lost-wakeup findings first

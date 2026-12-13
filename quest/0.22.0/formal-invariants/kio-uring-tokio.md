@@ -4,7 +4,7 @@
 
 Every unverified implicit concurrency, wakeup, lifecycle, and `unsafe` invariant across `rs/kio` (outside `src/log.rs`, already Verus-proved), `rs/moq-uring`, and `rs/moq-tokio` is systematically extracted and either proved at code level (Verus and `kla`) or refuted with a concrete counterexample (fixed inline when small and non-breaking, or filed as a reproducible fix quest).
 
-Boundaries and non-goals: `rs/kio/src/log.rs` already has a Verus proof in `rs/kio/verify/` (do not duplicate it); weak-memory thread-schedule checking via Miri GenMC stays in [miri-genmc](/quest/parked/miri-genmc.md); randomized `kio::clock::sim` sweeps stay in [sim-adversarial-sweep](/quest/0.22.x/sim-adversarial-sweep.md); no new TLA+ models.
+Boundaries and non-goals: `rs/kio/src/log.rs` already has a Verus proof in `rs/kio/verify/` (do not duplicate it); weak-memory thread-schedule checking via Miri GenMC stays in [miri-genmc](/quest/parked/miri-genmc.md); randomized `kio::clock::sim` sweeps stay in [sim-adversarial-sweep](/quest/0.22.0/sim-adversarial-sweep.md); no new TLA+ models.
 
 ## Plan
 
@@ -26,6 +26,7 @@ Scope of implicit invariants to extract and check:
 
 Guidance:
 - Keep fast `kla` checks in `cargo nextest` (`just check`); place Verus proofs under Nightly `just rs verify` (`nix develop .#verus`, Linux only), preserving zero Verus build cost for plain builds.
+- Assert witness reachability on each `kla` machine (under the 2026-12-12 tiered sensitivity rule) so checked invariants and liveness properties cannot pass vacuously.
 - For any `unsafe` block whose invariant is simpler to eliminate by switching to safe Rust at equal measured performance, prefer removing the `unsafe` block (or file a follow-up if non-trivial).
 
 Public API: none. Wire: none.
@@ -33,4 +34,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Miri's GenMC mode explores every schedule of kio's lock-free code](/quest/parked/miri-genmc.md) - weak-memory ordering check waiting on upstream Miri
-- [moq's sim suites run under adversarial schedules](/quest/0.22.x/sim-adversarial-sweep.md) - complementary randomized schedule and lost-wakeup probe sweeps
+- [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - complementary randomized schedule and lost-wakeup probe sweeps

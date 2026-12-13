@@ -11,9 +11,9 @@ so a fan-out change is benchmarked at audience scale. It runs nightly on
 `main` and on demand locally, never on the PR gate.
 
 Not included: finding correctness faults
-([random fault schedules](/quest/0.22.x/cluster-fault-schedules.md) owns that),
+([random fault schedules](/quest/0.22.0/cluster-fault-schedules.md) owns that),
 and load against real hosts (`moq-bench` and
-[the nightly soak](/quest/0.22.x/relay-soak.md) own that).
+[the nightly soak](/quest/0.22.0/relay-soak.md) own that).
 
 ## Plan
 

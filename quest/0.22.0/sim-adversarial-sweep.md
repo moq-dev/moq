@@ -57,6 +57,13 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
 
 Public API: none. Wire: none.
 
+Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification):
+- ✅ Run after [sim-assertions](/quest/0.22.0/sim-assertions.md) and ahead of [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) and [cluster-fault-schedules](/quest/0.22.0/cluster-fault-schedules.md), wiring `SimAssertions::verify()` into the sweep so adversarial runs catch silent non-coverage alongside `KIO_SIM_PROBE=1` (rejected: leaving `sim-adversarial-sweep` behind `sim-metamorphic-cache` or without reachability checks).
+
+## Required
+
+- [Add sim_always!, sim_sometimes!, and sim_reachable! assertions to kio::clock::sim](/quest/0.22.0/sim-assertions.md) - provides sweep-end `sim_sometimes!` reachability checks alongside adversarial scheduling
+
 ## Closes
 
 - [#10485](https://github.com/moq-dev/moq/issues/10485)
