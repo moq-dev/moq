@@ -62,7 +62,7 @@ Moved to m5 2026-11-12 (maintainer, /quest-audit): blocked on a stable
 
 ## Required
 
-- [Wait for a stable bun lint](/quest/m5/bun-lint-release.md) - `bun lint`
+- [Wait for a stable bun lint](/quest/parked/bun-lint-release.md) - `bun lint`
   ships in a stable Bun that nixpkgs carries
 
 ## Related

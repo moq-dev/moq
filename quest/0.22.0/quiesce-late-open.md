@@ -37,9 +37,9 @@ accepting the race until Chromium 589817008 ships).
   began; the writer sees `Stopped` with the quiesce's code and the peer sees
   only a reset with it.
 - This goes away with the rest of the quiesce in
-  [chromium-close-quiesce](/quest/m5/chromium-close-quiesce.md); add the new
+  [chromium-close-quiesce](/quest/parked/chromium-close-quiesce.md); add the new
   state to that quest's deletion list.
 
 ## Related
 
-- [Send a WebTransport close's capsule without waiting](/quest/m5/chromium-close-quiesce.md) - deletes the quiesce this patches once Chrome ships the fix
+- [Send a WebTransport close's capsule without waiting](/quest/parked/chromium-close-quiesce.md) - deletes the quiesce this patches once Chrome ships the fix

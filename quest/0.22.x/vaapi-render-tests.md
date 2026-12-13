@@ -34,7 +34,7 @@ which covers only NVIDIA.
   vendor) stays a skip that names it, outside the recipe's selection.
 - `packed_dmabuf_renders_through_vulkan` needs a PipeWire desktop as well;
   if the recipe cannot provide one, leave it to
-  [Video hardware validation](/quest/m5/video-hardware.md) and say so in its
+  [Video hardware validation](/quest/parked/video-hardware.md) and say so in its
   reason.
 - Added 2026-10-27 (maintainer) from the coverage audit: convert the
   early-return VA-API decode and transcode tests to
@@ -63,4 +63,4 @@ which covers only NVIDIA.
 ## Related
 
 - [GPU CI](/quest/m3/gpu-ci.md) - the NVIDIA half of `just rs gpu`
-- [VA-API encodes an external Vulkan image](/quest/m5/vaapi-vulkan-import.md) - the encode side of the same VA-API surfaces
+- [VA-API encodes an external Vulkan image](/quest/parked/vaapi-vulkan-import.md) - the encode side of the same VA-API surfaces

@@ -6,7 +6,7 @@
 
 ## Plan
 
-Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ split `bbr3::delay_bound` + auto-enabled `receive_timestamps` on `CongestionControl::Kbr` out of `/quest/m5/quic-realtime.md` into active `0.22.x` work, enabling auto-request on **both clients and relays** (superseding the 2026-10-17 "relay never requests timestamps" and 2026-10-30 "only `Realtime` sessions pay the ACK bytes" decisions in `/quest/m5/quic-realtime.md`) while keeping GCC and SCReAMv2 (no pruning) in `/quest/m5/quic-realtime.md` (rejected: clients-only auto-request; dropping auto `receive_timestamps` on KBR; pruning GCC and SCReAMv2; leaving `bbr3::delay_bound` parked in `m5`).
+Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ split `bbr3::delay_bound` + auto-enabled `receive_timestamps` on `CongestionControl::Kbr` out of `/quest/0.24/quic-realtime.md` into active `0.22.x` work, enabling auto-request on **both clients and relays** (superseding the 2026-10-17 "relay never requests timestamps" and 2026-10-30 "only `Realtime` sessions pay the ACK bytes" decisions in `/quest/0.24/quic-realtime.md`) while keeping GCC and SCReAMv2 (no pruning) in `/quest/0.24/quic-realtime.md` (rejected: clients-only auto-request; dropping auto `receive_timestamps` on KBR; pruning GCC and SCReAMv2; leaving `bbr3::delay_bound` parked in `m5`).
 
 `bbr3` already implements the hand-off from RTT step-down to forward-delay trend detection once timestamps arrive (`rtt_step_down_hands_off_to_receive_timestamps` in `rs/kongest/src/bbr3/mod.rs`), and `kuic` already sends receive timestamps to any peer that requests them (`transport::Config::receive_timestamps`).
 
@@ -26,7 +26,7 @@ Public API: additive (`bbr3::Config::delay_bound` leaves `lab`; defaulted `recei
 
 ## Related
 
-- [Realtime uplink congestion control](/quest/m5/quic-realtime.md) - evaluates and exposes GCC and SCReAMv2 without pruning
+- [Realtime uplink congestion control](/quest/0.24/quic-realtime.md) - evaluates and exposes GCC and SCReAMv2 without pruning
 - [Receive timestamps over multipath (PATH_ACK_RECEIVE_TIMESTAMPS)](/quest/0.24/quic-multipath-receive-ts.md) - extends `receive_timestamps` and KBR's auto-enable to multipath connections
 - [kuic moves a negotiated connection onto the many-path route](https://github.com/moq-dev/moq/pull/11208) - adds the client fail-loud guard and server per-connection suppression with kuic's `max_paths`
 - [moq-tokio opens extra paths on Linux, and relays accept them](/quest/m3/quic-multipath/paths-linux.md) - skips KBR's auto `receive_timestamps` on multipath clients until `PATH_ACK_RECEIVE_TIMESTAMPS` ships

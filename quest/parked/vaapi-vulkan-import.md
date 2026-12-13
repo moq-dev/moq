@@ -74,11 +74,11 @@ encodes H.264 at two sizes; the output decodes, and the slots recycle. On
 the two-node host, also check that a surface carrying `renderD129`'s
 `dev_t`, or `Config::device` naming it, opens that node rather than the
 first render node: the second-node check moved here from
-[Video hardware validation](/quest/m5/video-hardware.md) (2026-10-06 audit).
+[Video hardware validation](/quest/parked/video-hardware.md) (2026-10-06 audit).
 
 Public API: none; the surface landed in #4975. Wire: none.
 
 ## Related
 
 - [GPU capacity and health](/quest/m4/gpu-health.md) - reports per device, keyed by `device_uuid`
-- [Video hardware validation](/quest/m5/video-hardware.md) - VA-API so far ran only on Meteor Lake
+- [Video hardware validation](/quest/parked/video-hardware.md) - VA-API so far ran only on Meteor Lake

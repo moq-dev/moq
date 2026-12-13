@@ -11,7 +11,7 @@ a request has no connection to meter.
 
 Token claims and HTTP grants carry optional caps as `moq_auth::Rate`
 (`publish_rate`, `subscribe_rate`, bits per second), which QUIC sessions
-enforce, and [the grant](/quest/m5/rate-grant.md) carries them in band. This
+enforce, and [the grant](/quest/parked/rate-grant.md) carries them in band. This
 quest reuses that type. A transport without enforcement must not silently
 discard a cap, so WebSocket admission keeps refusing caps until this wrapper
 enforces them through a `Pacer` (`rs/moq-relay/src/auth/caps.rs`).

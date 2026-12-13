@@ -31,4 +31,4 @@ libcamera source composes with what already exists, because
 
 ## Required
 
-- [Video validation hardware is on hand](/quest/m5/video-hardware-access.md) - the Pi to validate on
+- [Video validation hardware is on hand](/quest/parked/video-hardware-access.md) - the Pi to validate on

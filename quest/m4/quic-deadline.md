@@ -24,7 +24,7 @@ Implement in `kuic`.
   deadline, estimate the arrival instant as now plus the forward one-way
   delay. Start with `min_rtt / 2`, corrected by the peer's reported ACK delay.
   Measure whether receive-time differences (`kongest::Acked::received`,
-  from the [realtime epic](/quest/m5/quic-realtime.md)) improve that
+  from the [realtime epic](/quest/0.24/quic-realtime.md)) improve that
   estimate, accounting for clock offset, drift, and uncertainty. They do not
   alone measure absolute one-way delay. If the estimate is past the deadline,
   reset the stream with a dedicated error code and drop its retransmit ranges,

@@ -3,7 +3,7 @@
 ## Goal
 
 WebTransport tells the page how much receive credit a stream it has stopped
-reading still holds, so [JS fastest-reader pacing](/quest/m5/js-fastest-reader.md)
+reading still holds, so [JS fastest-reader pacing](/quest/parked/js-fastest-reader.md)
 can pause groups safely. Delete this quest once the condition holds.
 
 ## Waiting

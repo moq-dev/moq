@@ -42,5 +42,5 @@ main-thread blocking through workers, or a new preparation API.
 
 ## Related
 
-- [Frame flush report](/quest/m5/native-compression-flush.md) - the native nonfinal encoder flush gap
-- [Synchronous codec report](/quest/m5/native-compression-sync.md) - the stateful synchronous API gap
+- [Frame flush report](/quest/parked/native-compression-flush.md) - the native nonfinal encoder flush gap
+- [Synchronous codec report](/quest/parked/native-compression-sync.md) - the stateful synchronous API gap

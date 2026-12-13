@@ -4,7 +4,7 @@
 
 Every unverified implicit concurrency, wakeup, lifecycle, and `unsafe` invariant across `rs/kio` (outside `src/log.rs`, already Verus-proved), `rs/moq-uring`, and `rs/moq-tokio` is systematically extracted and either proved at code level (Verus and `kla`) or refuted with a concrete counterexample (fixed inline when small and non-breaking, or filed as a reproducible fix quest).
 
-Boundaries and non-goals: `rs/kio/src/log.rs` already has a Verus proof in `rs/kio/verify/` (do not duplicate it); weak-memory thread-schedule checking via Miri GenMC stays in [miri-genmc](/quest/m5/miri-genmc.md); randomized `kio::clock::sim` sweeps stay in [sim-adversarial-sweep](/quest/0.22.x/sim-adversarial-sweep.md); no new TLA+ models.
+Boundaries and non-goals: `rs/kio/src/log.rs` already has a Verus proof in `rs/kio/verify/` (do not duplicate it); weak-memory thread-schedule checking via Miri GenMC stays in [miri-genmc](/quest/parked/miri-genmc.md); randomized `kio::clock::sim` sweeps stay in [sim-adversarial-sweep](/quest/0.22.x/sim-adversarial-sweep.md); no new TLA+ models.
 
 ## Plan
 
@@ -32,5 +32,5 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Miri's GenMC mode explores every schedule of kio's lock-free code](/quest/parked/miri-genmc.md) - weak-memory ordering check waiting on upstream Miri
 - [moq's sim suites run under adversarial schedules](/quest/0.22.x/sim-adversarial-sweep.md) - complementary randomized schedule and lost-wakeup probe sweeps
-- [Miri's GenMC mode explores every schedule of kio's lock-free code](/quest/m5/miri-genmc.md) - weak-memory ordering check waiting on upstream Miri
