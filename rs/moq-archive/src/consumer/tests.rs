@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::Info;
 use crate::layout::{At, Entry, Frame, SkipRecord};
-use crate::mock::Mock;
+use crate::mock::{Mock, Op};
 
 const REFRESH: Duration = Duration::from_secs(1);
 
@@ -1004,6 +1004,77 @@ async fn markers_end_a_followed_archive() {
 	archive.complete().await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..3)));
 	assert!(next(&mut reader).await.is_none());
+}
+
+fn assert_read_only(mock: &Mock) {
+	assert!(mock.take().iter().all(|op| !matches!(op, Op::Put(_) | Op::Delete(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_finish_opens_a_read_only_archive() {
+	let archive = Archive::new();
+	archive.track("video", 0, false).await;
+	archive.object("video", 0, vec![frames(false, 0, 0..1)]).await;
+	archive.object("video", 0, vec![frames(false, 1, 0..2)]).await;
+	let mock = archive.store.inner().fork();
+	mock.fail_puts("").fail_deletes("");
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_finished(true);
+	let consumer = Consumer::open(Store::new(mock.clone(), "rec"), broadcast.clone(), config)
+		.await
+		.unwrap();
+	let _run = tokio::spawn(consumer.run());
+	let mut reader = subscribe(&broadcast, "video").await;
+	for (seq, count) in [(0, 1), (1, 2)] {
+		assert_eq!(next(&mut reader).await, Some((seq, expected(false, seq, 0..count))));
+	}
+	assert!(next(&mut reader).await.is_none());
+	assert_read_only(&mock);
+	sleep(2 * REFRESH).await;
+	assert!(mock.take().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_finish_relists_after_an_in_flight_refresh() {
+	let archive = Archive::new();
+	archive.track("video", 0, false).await;
+	archive.object("video", 0, vec![frames(false, 0, 0..1)]).await;
+	let mock = archive.store.inner().fork();
+	mock.fail_puts("").fail_deletes("");
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_refresh(20 * REFRESH);
+	let consumer = Consumer::open(Store::new(mock.clone(), "rec"), broadcast.clone(), config)
+		.await
+		.unwrap();
+	let finish = consumer.finisher();
+	let _run = tokio::spawn(consumer.run());
+	let mut reader = subscribe(&broadcast, "video").await;
+	let mut first = group(&mut reader).await.unwrap();
+	assert!(first.read_frame().await.unwrap().is_some());
+
+	// The listing has advanced the index through group 1, but its GET hasn't returned.
+	archive.object("video", 0, vec![frames(false, 1, 0..1)]).await;
+	let key = format!("rec/video/{:019}-", 1);
+	let gate = mock.stall_gets(&key);
+	sleep(21 * REFRESH).await;
+	assert!(mock.gets().iter().any(|get| get.starts_with(&key)));
+	archive.object("video", 0, vec![frames(false, 2, 0..1)]).await;
+	finish.finish();
+	gate.add_permits(1);
+
+	assert!(first.read_frame().await.unwrap().is_none());
+	for seq in 1..=2 {
+		assert_eq!(next(&mut reader).await, Some((seq, expected(false, seq, 0..1))));
+	}
+	assert!(next(&mut reader).await.is_none());
+	let mut late = subscribe(&broadcast, "video").await;
+	for seq in 0..=2 {
+		assert_eq!(next(&mut late).await, Some((seq, expected(false, seq, 0..1))));
+	}
+	assert!(next(&mut late).await.is_none());
+	assert_read_only(&mock);
+	sleep(21 * REFRESH).await;
+	assert!(mock.take().is_empty());
 }
 
 /// A track removed and re-added under its name replays both runs in sequence.
