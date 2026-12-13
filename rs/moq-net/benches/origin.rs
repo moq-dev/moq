@@ -23,6 +23,7 @@
 //!
 //! One-frame groups through a front with a single route are swept over readers and the
 //! groups each holds open, which is what a reader records per group it hands out.
+//! On a sparse timeline, expire one gap per handout and sweep the gaps still in budget.
 //!
 //! A route swap on one front is swept over its tracks and the copies each track
 //! still holds from earlier routes, and a front retiring over the fronts around it.
@@ -1850,6 +1851,67 @@ fn passthrough(passthrough: &mut Passthrough) {
 			held.clear();
 		}
 	});
+}
+
+struct Expiring {
+	room: Passthrough,
+	// Leave the intervening keys open. A declared skip lets a local reader compact them early.
+	writer: track::Requests,
+}
+
+impl Expiring {
+	/// Advance by a second of media time so the timestamps alone age the oldest gap.
+	fn sparse_group(&mut self) {
+		let key = self.room.next;
+		self.room.next += 1000;
+		self.writer
+			.create_group(Frame::new(at(key), b"frame".as_ref()))
+			.unwrap()
+			.finish()
+			.unwrap();
+		for sub in &mut self.room.subscriptions {
+			let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group(&kio::Waiter::noop()) else {
+				panic!("the new group is available");
+			};
+			assert_eq!(group.start, key);
+		}
+	}
+}
+
+fn expiring(case: Case<(usize, u64)>) -> Expiring {
+	let (readers, gaps) = case.of;
+	let mut room = passing(Case {
+		name: case.name,
+		of: (readers, 1),
+	});
+	let range = track::Range::from(track::Start::Live {
+		min: Some(Duration::ZERO),
+		max: Some(Duration::from_secs(gaps)),
+	})
+	.with_order(track::Order::Ascending);
+	for sub in &mut room.subscriptions {
+		sub.update(range.clone().into()).unwrap();
+	}
+	let mut expiring = Expiring {
+		writer: room.source.requests(),
+		room,
+	};
+	// Fill the budget and reach steady retirement before timing.
+	for _ in 0..gaps + 3 {
+		expiring.sparse_group();
+	}
+	expiring
+}
+
+/// A routed read keeps both the serving copy's and the logical track's delivery histories.
+/// Retiring the oldest gap must not walk the rest of either history.
+#[bench(
+	args = cases([1, 8].into_iter().flat_map(|r| [16, 256, 4096].map(|g| (r, g))), |(r, g)| format!("{r}r_{g}g")),
+	setup = expiring,
+	items = |case: Case<(usize, u64)>| case.of.0,
+)]
+fn passthrough_expire(expiring: &mut Expiring) {
+	expiring.sparse_group();
 }
 
 /// Stalled groups through a front: every track has an open group with no frame yet.
