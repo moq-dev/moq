@@ -3286,3 +3286,17 @@ fn fin_lease_survives_a_later_reset() {
 		assert_eq!(recv.received_reset().await.unwrap(), None);
 	});
 }
+
+#[test]
+fn connection_wakes_wait_until_unlock() {
+	let mutex = super::mutex::Mutex::new(());
+	let (waker, counter) = new_count_waker();
+	let waiter = kio::Waiter::new(waker);
+	let mut list = kio::WaiterList::new();
+	list.register(&waiter);
+	let guard = mutex.lock();
+	list.wake();
+	assert_eq!(counter.wakes(), 0);
+	drop(guard);
+	assert_eq!(counter.wakes(), 1);
+}

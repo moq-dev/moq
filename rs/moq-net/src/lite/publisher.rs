@@ -7172,20 +7172,34 @@ impl GroupServe {
 						}
 						loop {
 							ready!(self.budget.poll_yield(waiter));
-							match writer.poll_flush(waiter) {
-								// The first flush is the header alone: nothing else is buffered before it.
-								Poll::Ready(Ok(())) if !writer.held() && self.ctx.reliable_reset => writer.hold(),
-								Poll::Ready(Ok(())) => {}
-								Poll::Ready(Err(err)) => break 'serve Err(err),
-								// Parking on the transport is the one stall the group cursor cannot
-								// see, and the only place a served group applies the drift budget:
-								// flow control must not pin a stream that has gone stale, or one
-								// whose unread rest the cache evicted.
-								Poll::Pending => {
-									if let Some(err) = poll_given_up(&mut self.group, waiter) {
-										break 'serve Err(err);
+							// Take an available first chunk before flushing its header. When the
+							// payload stalls, the header must still reach the peer.
+							if chunk.is_none()
+								&& let Some(pending) = frame
+							{
+								match pending.poll_read_chunk(waiter) {
+									Poll::Ready(Ok(Some(next))) => *chunk = Some(next.into()),
+									Poll::Ready(Ok(None)) => *frame = None,
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Pending => {}
+								}
+							}
+							if chunk.is_none() {
+								match writer.poll_flush(waiter) {
+									// The first flush is the header alone: nothing else is buffered before it.
+									Poll::Ready(Ok(())) if !writer.held() && self.ctx.reliable_reset => writer.hold(),
+									Poll::Ready(Ok(())) => {}
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									// Parking on the transport is the one stall the group cursor cannot
+									// see, and the only place a served group applies the drift budget:
+									// flow control must not pin a stream that has gone stale, or one
+									// whose unread rest the cache evicted.
+									Poll::Pending => {
+										if let Some(err) = poll_given_up(&mut self.group, waiter) {
+											break 'serve Err(err);
+										}
+										return Poll::Pending;
 									}
-									return Poll::Pending;
 								}
 							}
 							if let Some(records) = records {
@@ -7214,13 +7228,8 @@ impl GroupServe {
 										return Poll::Pending;
 									}
 								}
-							} else if let Some(pending) = frame {
-								match pending.poll_read_chunk(waiter) {
-									Poll::Ready(Ok(Some(next))) => *chunk = Some(next.into()),
-									Poll::Ready(Ok(None)) => *frame = None,
-									Poll::Ready(Err(err)) => break 'serve Err(err),
-									Poll::Pending => return Poll::Pending,
-								}
+							} else if frame.is_some() {
+								return Poll::Pending;
 							} else if matches!(*ending, Ending::Whole(_)) {
 								// Everything flushed after the GROUP_END.
 								break 'serve Ok(());

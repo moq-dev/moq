@@ -310,7 +310,7 @@ fn a_held_stream_resets_after_what_it_held() {
 			Poll::Ready(Ok(6))
 		));
 		match preempt {
-			true => session.open_streams()[0].1.preempt(),
+			true => assert!(session.open_streams()[0].1.preempt()),
 			false => poll::SendStream::reset(&mut stream, 2),
 		}
 		assert!(!stream.held_acked());
@@ -422,4 +422,33 @@ fn an_unbounded_stream_never_pauses() {
 	let mut stream = accept(&session);
 	drop(session);
 	assert!(!stream.pause());
+}
+
+#[test]
+fn final_write_leaves_the_preemption_list_only_when_drained() {
+	use bytes::Buf;
+	let waiter = kio::Waiter::noop();
+	for interrupt in [true, false] {
+		let session = Session::new(SinkSession::default());
+		let mut send = open_group(&session, ungrouped(1));
+		let listed = session.open_streams().pop().unwrap().1;
+		let mut data = (&b"abc"[..]).chain(&b"def"[..]);
+		assert!(matches!(
+			poll::SendStream::poll_write_buf_fin(&mut send, &waiter, &mut data),
+			Poll::Ready(Ok(3))
+		));
+		assert_eq!(ranks(&session).len(), 1);
+		if interrupt {
+			assert!(listed.preempt());
+			assert!(send.preempted());
+		} else {
+			assert!(matches!(
+				poll::SendStream::poll_write_buf_fin(&mut send, &waiter, &mut data),
+				Poll::Ready(Ok(3))
+			));
+			assert!(ranks(&session).is_empty());
+			assert!(!listed.preempt(), "a stale scheduler snapshot cannot reset FIN");
+			assert!(!send.preempted());
+		}
+	}
 }

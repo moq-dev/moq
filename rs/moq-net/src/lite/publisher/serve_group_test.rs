@@ -490,6 +490,7 @@ async fn lite07_ends_a_finished_group_with_group_end() {
 
 		let (bytes, fin) = first_stream(&log);
 		assert!(fin, "finished={finished}: no FIN");
+		assert_eq!(log.offers.lock().unwrap()[0], (2, false), "length and payload together");
 		// Frame 0: its length plus one and the payload, with no delta since it sits at the
 		// group's start; then GROUP_END, its End 5 past that frame.
 		let tail: &[u8] = match finished {

@@ -405,7 +405,7 @@ impl Session {
 	/// the peer its teardown grace.
 	async fn close_with_capsule(
 		&self,
-		mut send: crate::quic::driver::send::Stream,
+		send: crate::quic::driver::send::Stream,
 		capsule: web_transport_proto::Capsule,
 		code: u32,
 		timeout: std::time::Duration,
@@ -449,14 +449,14 @@ impl Session {
 		frame.extend_from_slice(&capsule_bytes);
 
 		// Write the DATA frame to the CONNECT send stream.
-		if let Err(e) = send.write_all(&frame[..]).await {
-			tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
-			self.conn.close(http3_code, "");
-			return;
-		}
-
-		// FIN the send stream so the peer knows no more capsules are coming.
-		let send = send.finish();
+		let send = match send.finish_with(&frame[..]).await {
+			Ok(send) => send,
+			Err(e) => {
+				tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
+				self.conn.close(http3_code, "");
+				return;
+			}
+		};
 
 		// A queued write is not delivery: tearing down QUIC before the DATA and FIN
 		// are acknowledged can discard the capsule during loss recovery. Transport
@@ -1409,6 +1409,25 @@ mod tests {
 				assert!(recv.read_chunk(1).await.unwrap().is_none());
 			}
 		}
+	}
+
+	#[tokio::test]
+	async fn dropping_after_the_final_write_delivers_data_and_fin_together() {
+		use moq_net::transport::poll::SendStream as _;
+		let (client, server, _endpoints) = pair().await;
+		let (client, server) = sessions(false, client, server).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		let before = client.conn.stats().frame_tx.stream;
+		let mut data = &b"last"[..];
+		assert!(matches!(
+			send.poll_write_buf_fin(&Waiter::noop(), &mut data),
+			Poll::Ready(Ok(4))
+		));
+		// No yield to the driver or the peer before drop.
+		drop(send);
+		let mut recv = server.accept_uni().await.unwrap();
+		assert_eq!(recv.read_to_end(4).await.unwrap(), b"last");
+		assert_eq!(client.conn.stats().frame_tx.stream - before, 1);
 	}
 
 	/// Both a WebTransport session over `client`/`server`, or both raw QUIC.
