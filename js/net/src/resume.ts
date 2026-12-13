@@ -4600,6 +4600,7 @@ export class Front {
 		const target = { name, meta };
 		const fetched = await this.#fetch(target, key, options);
 		let current = fetched.source;
+		let asked = fetched.asked;
 		// A group fetched over a wire carries no expiry of its own, unlike one a local track
 		// answers: the publisher's max age judges it against a copy of the route it came from.
 		const judge = new FetchExpiry(() => this.#copyOn(target, current), this.#copied, key);
@@ -4621,11 +4622,16 @@ export class Front {
 			},
 			replace: async (_index, cause, signal) => {
 				// A fetch that failed delivering may ask its own route again; a stalled or closed one,
-				// one a verdict ended, or one whose route withdrew only moves to another. A withdrawal
-				// keeps its cause once none will come.
+				// one a verdict ended only moves to another. One whose route withdrew asks it again once
+				// the table moves, or at once if it moved since the ask, as a stranded read does, unless
+				// its claim lost the path. A withdrawal keeps its cause once none will come.
 				const failed = cause.kind === "failed" ? cause.error : undefined;
 				const withdrawn = failed && unroutable(failed) ? failed : undefined;
-				const avoid = failed && undelivered(failed) && !withdrawn ? undefined : current;
+				if (withdrawn) {
+					if (current.claimLost()) throw withdrawn;
+					await this.#retry(current, asked, signal);
+				}
+				const avoid = failed && undelivered(failed) ? undefined : current;
 				const next = await this.#fetch(target, key, { ...options, signal }, avoid, withdrawn);
 				// The fetch's hold on its route passes to the group on adoption, or goes with the discard.
 				return {
@@ -4634,6 +4640,7 @@ export class Front {
 					adopt: () => {
 						current.release();
 						current = next.source;
+						asked = next.asked;
 						judge.moved();
 						// Its fetch may hold its subscription until its reader lets go, and the
 						// reader is now `fetched.group`.
@@ -4666,15 +4673,15 @@ export class Front {
 	}
 
 	// Fetch a group from whichever route serves the track, asking the next one when a route
-	// fails, and never `avoid`. The source comes back retained for as long as the group is read.
-	// Once no route will come, it ends with `ended`, or as not found.
+	// fails, and never `avoid`. The source comes back retained for as long as the group is read,
+	// with the move it was asked at. Once no route will come, it ends with `ended`, or as not found.
 	async #fetch(
 		target: TrackKey,
 		key: bigint,
 		options: track.FetchGroupOptions | undefined,
 		avoid?: Source,
 		ended?: Error,
-	): Promise<{ group: GroupConsumer; source: Source }> {
+	): Promise<{ group: GroupConsumer; source: Source; asked: number }> {
 		const { name, meta } = target;
 		for (;;) {
 			const source = this.#source;
@@ -4726,7 +4733,7 @@ export class Front {
 					group.close();
 					throw failed;
 				}
-				return { group, source };
+				return { group, source, asked };
 			} catch (err) {
 				source.release();
 				if (retired.aborted && !options?.signal?.aborted && !this.#concluded) continue;
