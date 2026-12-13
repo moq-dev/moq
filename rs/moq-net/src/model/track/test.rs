@@ -11547,7 +11547,10 @@ fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
 		matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))),
 		"the reader ends"
 	);
-	assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))), "the track settles");
+	assert!(
+		matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))),
+		"the track settles"
+	);
 }
 
 /// [`Producer::finish`] ends past the publisher's own highest drop above its newest group,

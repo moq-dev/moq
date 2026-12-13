@@ -2238,6 +2238,10 @@ async fn a_finished_replay_settles_past_a_dropped_newest_group() {
 		assert_eq!(next(&mut reader).await, Some((0, expected(true, 0, 0..1))), "{track}");
 		assert!(next(&mut reader).await.is_none(), "{track}");
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
-		assert_eq!(fetch(&broadcast, track, 0).await.unwrap(), expected(true, 0, 0..1), "{track}");
+		assert_eq!(
+			fetch(&broadcast, track, 0).await.unwrap(),
+			expected(true, 0, 0..1),
+			"{track}"
+		);
 	}
 }

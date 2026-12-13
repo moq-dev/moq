@@ -4173,7 +4173,6 @@ impl TrackState {
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up
 	/// (skipped or dropped), or a received copy's tail decides it instead: what it still
 	/// misses up to `fin` is waited for only while the subscription owes it.
-	///
 	pub(super) fn reaches(&self, fin: u64) -> bool {
 		let edge = self.settled_edge();
 		edge >= fin

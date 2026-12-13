@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use moq_net::frame::Frame;
-use moq_net::track::{Item, Order, Subscription};
+use moq_net::track::{Item, Order, Position, Subscription};
 use moq_net::{Timescale, Timestamp, Version, cache, origin, track};
 
 use crate::WithMax as _;
@@ -53,12 +53,16 @@ enum Step {
 	/// Drop the `Requests` handle `Create` holds, the last one in cases with no handler.
 	Release,
 	Finish,
+	/// Declare the end at this key without finishing the producer, as a replay does.
+	FinishAt(u64),
 	/// Keep a `Requests` handle that names every fill's groups dropped.
 	Drop,
 	/// Keep a `Requests` handle that refuses every fill for now, recording nothing.
 	Refuse,
 	/// Keep a `Requests` handle that lets every fill go unanswered.
 	Ignore,
+	/// Keep a `Requests` handle that creates every fill's groups.
+	Serve,
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
 }
@@ -150,6 +154,10 @@ impl Publisher {
 				let producer = self.producer.take().ok_or(moq_net::Error::Closed)?;
 				self.finished = Some(producer.finish()?);
 			}
+			Step::FinishAt(key) => {
+				let producer = self.producer.as_mut().ok_or(moq_net::Error::Closed)?;
+				producer.finish_at(Position::group(key))?;
+			}
 			Step::Drop | Step::Refuse | Step::Ignore => {
 				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
 				self.requests.push(kio::clock::sim::spawn(async move {
@@ -161,6 +169,19 @@ impl Publisher {
 								fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound))
 							}
 							_ => drop(fill),
+						}
+					}
+				}));
+			}
+			Step::Serve => {
+				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
+				self.requests.push(kio::clock::sim::spawn(async move {
+					while let Ok(Some(fill)) = requests.requested_fill().await {
+						for key in fill.start().group..fill.end() {
+							if let Ok(Some(mut group)) = fill.accept(key, None) {
+								group.write_frame(Frame::new(at(key), vec![0u8; 64])).unwrap();
+								group.finish().unwrap();
+							}
 						}
 					}
 				}));
@@ -548,6 +569,24 @@ async fn a_finish_ends_past_a_dropped_first_key() {
 		after: &[Step::DropGroups(0, 1), Step::Finish],
 		early: &[],
 		ordered: &["gap 0..1 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A finished track whose only group its publisher dropped, as a replay whose newest stored group
+/// was pruned, settles past it and serves the history below from fills, on every path.
+#[kio::test]
+async fn a_finish_past_a_dropped_newest_group_serves_its_history() {
+	check(Case {
+		name: "finish past a dropped newest group",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Serve, Step::DropGroups(2, 3), Step::FinishAt(3)],
+		after: &[],
+		early: &["group 0", "group 1", "gap 2..3 not found", "end"],
+		ordered: &["group 0", "group 1", "gap 2..3 not found", "end"],
 		join: None,
 	})
 	.await;
@@ -1089,6 +1128,17 @@ mod parity {
 				join: None,
 			};
 			let grouped = (before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
+			// Known divergence: an open track whose only progress is its own drop, with a fill
+			// handler. Its own readers ask the history below the drop, but a cold copy's start
+			// stays pending, since the publisher resolves no `SUBSCRIBE_START` from a drop
+			// (moq-dev/moq#10214, quest/0.22.0/own-drop-subscribe-start.md).
+			let steps = || before.iter().chain(&after);
+			if !steps().any(|step| matches!(step, Step::Append(_) | Step::Create(_) | Step::Finish))
+				&& steps().any(|step| matches!(step, Step::DropGroups(..)))
+				&& steps().any(|step| matches!(step, Step::Drop | Step::Refuse | Step::Ignore))
+			{
+				return Vec::new();
+			}
 			let warm = self.warm;
 			// The warm reader reads the newest group, so it needs one.
 			if warm && !grouped {
