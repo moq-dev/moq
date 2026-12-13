@@ -153,35 +153,33 @@ impl Session {
 		close: Arc<CloseReason>,
 	) {
 		let read = Self::read_capsules(&mut recv).await;
-		let connection_error = conn.close_reason();
-		if let Err(err) = &read {
-			match &connection_error {
-				Some(reason) => tracing::debug!(?err, %reason, "CONNECT stream ended with the connection"),
-				None => match recv.reset_code() {
-					Some(code) => tracing::debug!(%code, "CONNECT stream reset"),
-					None => tracing::warn!(?err, "failed to read capsule"),
-				},
-			}
-		}
 		// The capsule reader can lose the QUIC error when it reports a failed read.
 		// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
 		if !matches!(read, Ok(Some(_)))
-			&& let Some(err) = connection_error
+			&& let Some(reason) = conn.close_reason()
 		{
-			close.set(close.map(err.into()));
+			if let Err(err) = read {
+				tracing::debug!(?err, %reason, "CONNECT stream ended with the connection");
+			}
+			close.set(close.map(reason.into()));
 			return;
 		}
-
 		let (http3_code, reason) = match read {
 			Ok(Some((code, reason))) => (web_transport_proto::error_to_http3(code), reason),
 			// A FIN without a capsule is a clean close with code 0.
 			Ok(None) => (web_transport_proto::error_to_http3(0), String::new()),
-			// The capsule reader hides the reset behind its own error, so ask the stream.
+			// The capsule reader hides a reset behind its own error, so ask the stream.
 			Err(err) => match recv.reset_code().map(|code| code.into_inner()) {
 				// A cancelled request is a clean close, which deployed peers expect as code 0.
 				Some(H3_REQUEST_CANCELLED) => (web_transport_proto::error_to_http3(0), String::new()),
-				Some(code) => (code, String::new()),
-				None => (H3_MESSAGE_ERROR, err.to_string()),
+				Some(code) => {
+					tracing::debug!(code, "CONNECT stream reset");
+					(code, String::new())
+				}
+				None => {
+					tracing::warn!(?err, "failed to read capsule");
+					(H3_MESSAGE_ERROR, "malformed capsule".to_string())
+				}
 			},
 		};
 		let err = match web_transport_proto::error_from_http3(http3_code) {
