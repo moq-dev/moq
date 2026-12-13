@@ -788,6 +788,29 @@ impl Window {
 			.collect()
 	}
 
+	/// Those of `ids` covering group `key`, as [`Self::covering`] counts them, at a lookup each
+	/// rather than a walk over every range.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn covering_among<'a>(
+		&self,
+		key: u64,
+		ids: &[u64],
+		range: impl Fn(u64) -> Option<&'a Range>,
+	) -> Vec<u64> {
+		(ids.iter().copied())
+			.filter(|id| {
+				let Some(range) = range(*id) else {
+					return false;
+				};
+				let placed = (self.spans.get(id)).is_some_and(|span| span.groups.as_ref().is_some_and(|run| run.contains(&key)));
+				let unplaced = (self.pending.contains(id) || self.reaching.contains(id))
+					&& !range.is_empty()
+					&& range.end.is_none_or(|last| last >= key);
+				placed || unplaced
+			})
+			.collect()
+	}
+
 	/// [`Self::budget`] with each range's staleness taken from `ranges`, by key, rather than
 	/// from the range it was placed as: a front's reader places a live join where a copy
 	/// resolved it, as a time start, and the join's groups still go stale past its `max`.

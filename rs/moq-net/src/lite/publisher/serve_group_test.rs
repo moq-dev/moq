@@ -1717,7 +1717,7 @@ fn lite_run(
 		lite::Range::span(Some(0), 0, None, None)
 	};
 	let bounds = Bounds::new(&[start_range], None);
-	(TrackRun::new(ctx, track, bounds, 0, steer), writer, log)
+	(TrackRun::new(ctx, track, bounds, 0, (steer, Steerings::default())), writer, log)
 }
 
 /// [`lite07_run`] with the SUBSCRIBE asking for `ranges` on `track`.
@@ -1758,7 +1758,7 @@ fn lite_run_from(
 	let (run, writer, log) = lite_run(version, SinkSession::new(Log::default()), track);
 	let bounds = Bounds::new(&[lite::Range::span(Some(start), 0, None, None)], None);
 	(
-		TrackRun::new(run.ctx, run.track, bounds, start, run.steer_tx),
+		TrackRun::new(run.ctx, run.track, bounds, start, (run.steer_tx, run.steerings)),
 		writer,
 		log,
 	)
@@ -2510,7 +2510,7 @@ async fn lite07_an_added_range_below_delivery_starts_where_the_source_holds_it()
 	let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	let bounds = Bounds::new(&[live], None);
 	// A lite-07 cursor's floor is 0: SUBSCRIBE_START says where delivery starts.
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.answer.resolved().is_none() {
 		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 	}
@@ -2582,7 +2582,7 @@ async fn lite07_an_added_range_below_delivery_asks_the_source_fill_handler() {
 	let session = Log::default();
 	let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	let bounds = Bounds::new(&[live], None);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.answer.resolved().is_none() {
 		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 	}
@@ -2649,7 +2649,7 @@ async fn lite07_an_added_range_inside_a_span_skips_it_on_a_fill_handler_source()
 	let session = Log::default();
 	let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	let bounds = Bounds::new(&[live], None);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.answer.resolved().is_none() {
 		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 	}
@@ -3309,12 +3309,8 @@ fn lite07_policy_run(
 	let bounds = Bounds::new(ranges, None);
 	let subscriber = track.subscribe(bounds.groups());
 	let whole = lite::Policy::top(ranges.iter().map(lite::Range::policy));
-	let steer = Steer {
-		priority: whole.priority,
-		order: whole.order,
-		ranges: Arc::new((0..).zip(ranges.iter().map(Steering::of)).collect()),
-		inflight: Default::default(),
-	};
+	let steerings = Steerings::new(Version::Lite07, ranges);
+	let steer = steerings.steer(whole.priority, whole.order, Default::default());
 	let steer_tx = kio::Producer::new(steer.clone());
 	let transport = crate::driver::Transport::new(session);
 	let group = transport.send_group(crate::priority::group(whole.priority, 0));
@@ -3338,7 +3334,7 @@ fn lite07_policy_run(
 		crate::transport::boxed::SendStream::new(SinkSend::new(log.clone())),
 		Version::Lite07,
 	);
-	(TrackRun::new(ctx, subscriber, bounds, 0, steer_tx), writer, log)
+	(TrackRun::new(ctx, subscriber, bounds, 0, (steer_tx, steerings)), writer, log)
 }
 
 /// A live join at `priority` and `order` whose groups go stale `max` behind the edge,
@@ -3376,22 +3372,16 @@ fn lite07_a_group_goes_out_at_the_top_range_still_wanting_it() {
 		policy: policy(priority, order),
 		budget,
 	};
-	let steer = Steer {
-		priority: 9,
-		order: Order::Ascending,
-		ranges: Arc::new(
-			[
-				(0, steering(5, Order::Ascending, long)),
-				(1, steering(5, Order::Descending, short)),
-				(2, steering(1, Order::Ascending, Duration::MAX)),
-				(3, steering(1, Order::Ascending, short)),
-			]
-			.into(),
-		),
-		inflight: Default::default(),
-	};
+	let mut ranges = Steerings::default();
+	ranges.insert(0, steering(5, Order::Ascending, long));
+	ranges.insert(1, steering(5, Order::Descending, short));
+	ranges.insert(2, steering(1, Order::Ascending, Duration::MAX));
+	ranges.insert(3, steering(1, Order::Ascending, short));
+	let steer = ranges.steer(9, Order::Ascending, Default::default());
+	assert!(steer.mixed, "the ranges rank at more than one policy");
+	assert_eq!(steer.narrowest, Some(short));
 
-	let covers = [0, 1, 2];
+	let covers = ranges.covers([2, 0, 1]);
 	assert_eq!(
 		steer.serving(&covers, None),
 		(policy(5, Order::Descending), Some(short)),
@@ -3408,22 +3398,27 @@ fn lite07_a_group_goes_out_at_the_top_range_still_wanting_it() {
 		"history keeps the group at its own priority"
 	);
 	assert_eq!(
-		steer.serving(&[0, 3], None),
+		steer.serving(&ranges.covers([0, 3]), None),
 		(policy(5, Order::Ascending), None),
 		"a range ranked below that ages first lowers nothing"
 	);
 	assert_eq!(
-		steer.serving(&[7], None),
+		steer.serving(&ranges.covers([7]), None),
 		(policy(9, Order::Ascending), None),
 		"a retired range leaves the subscription's"
 	);
-	let mut retuned = steer.clone();
-	Arc::make_mut(&mut retuned.ranges).insert(0, steering(5, Order::Ascending, short));
+	ranges.insert(0, steering(5, Order::Ascending, short));
 	assert_eq!(
-		retuned.serving(&[0, 2], Some(short)),
+		steer.serving(&ranges.covers([0, 2]), Some(short)),
 		(policy(1, Order::Ascending), None),
 		"a retuned max age moves a group already aged past it"
 	);
+	ranges.remove(1);
+	ranges.remove(2);
+	ranges.remove(3);
+	let steer = ranges.steer(9, Order::Ascending, Default::default());
+	assert!(!steer.mixed, "what is left ranks at one policy");
+	assert_eq!(steer.narrowest, Some(short));
 	assert_eq!(steer.serving(&[], None), (policy(9, Order::Ascending), None));
 }
 
@@ -4244,6 +4239,50 @@ async fn lite07_an_edit_moves_the_in_flight_groups_it_covers() {
 		]
 	);
 	assert_eq!(log.joins(), [(0, 0), (0, 1), (0, 2)], "a re-added span moves it");
+}
+
+/// Retiring the range a group in flight goes out at moves it to the range still wanting it,
+/// and an edit naming only ranges elsewhere leaves it where it is.
+#[kio::test]
+async fn lite07_retiring_a_range_moves_the_in_flight_groups_it_covered() {
+	let mut track = track_producer("test");
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let log = session.log.clone();
+	let ranges = [history_at(2, Order::Descending), history_at(7, Order::Descending)];
+	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
+	write_group(&mut track, 0, 0);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(log.groups(), [(0, crate::priority::group(7, 0))]);
+	assert_eq!(log.joins(), [(0, 0)]);
+
+	let mut edit = |retired: Vec<u64>, added: Vec<(u64, lite::Range)>| {
+		run.update(lite::SubscribeUpdate {
+			wanted_group: None,
+			priority: 1,
+			max_delay: None,
+			ranges: lite::Applied::Edit {
+				retired,
+				added,
+				retuned: Vec::new(),
+			},
+			order: Order::Descending,
+		});
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	};
+	let later = Some(lite::Anchor::Absolute(track::Position::group(5)));
+	let past = lite::Range {
+		start: later,
+		end: later,
+		..history_at(9, Order::Descending)
+	};
+	edit(Vec::new(), vec![(2, past)]);
+	assert_eq!(log.joins(), [(0, 0)], "a range past the group leaves it");
+	edit(vec![1], Vec::new());
+	assert_eq!(
+		log.groups(),
+		[(0, crate::priority::group(7, 0)), (1, crate::priority::group(2, 0))]
+	);
+	assert_eq!(log.joins(), [(0, 0), (0, 1)], "the retired range's group falls to the one left");
 }
 
 /// A retune changes only a resolved time range's policy: the range keeps the group it
@@ -6083,7 +6122,7 @@ async fn lite07_a_joined_start_is_served_from_its_position_and_expires() {
 		let subscriber = track.subscribe(bounds.groups());
 		let session = Log::default();
 		let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(run.answer.resolved(), Some(1000), "{start:?}");
 		assert_eq!(drops(&mut writer, &log, version).await, [], "{start:?}");
@@ -6304,7 +6343,7 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 		let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 		let streams = Log::default();
 		let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
-		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 		let drive = |run: &mut TrackRun, writer: &mut Writer<_, _>| {
 			while run.poll_step(writer, &kio::Waiter::noop()).is_ready() {}
 		};
@@ -6344,7 +6383,7 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	assert!(stream(&streams).1, "clean FIN as soon as frame 2's boundary is reached");
 
@@ -6372,7 +6411,7 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	let (bytes, fin, reset) = stream(&streams);
 	assert!(sent(&bytes, b"aaaa") && !sent(&bytes, b"bbbb") && fin && !reset);
@@ -6418,7 +6457,7 @@ async fn lite07_a_position_end_keeps_the_end_of_group_record() {
 	let streams = Log::default();
 	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 	run.ctx.object_records = true;
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 
 	let (_, bytes) = group_stream(&streams, Version::Lite07, 0).expect("group 0 is served");
@@ -6484,7 +6523,7 @@ async fn lite07_position_end_at_exact_finish_emits_group_end() {
 	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	let (_, bytes) = group_stream(&streams, Version::Lite07, 0).expect("group 0 is served");
 	let (frames, group_end) = decode_records(&bytes);
@@ -6506,7 +6545,7 @@ async fn lite07_position_end_at_exact_finish_emits_group_end() {
 	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	let (_, bytes) = group_stream(&streams, Version::Lite07, 0).expect("group 0 is served");
 	let (frames, group_end) = decode_records(&bytes);
@@ -6785,7 +6824,7 @@ async fn a_time_start_past_the_newest_group_starts_there() {
 			}],
 			None,
 		);
-		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 		if pipelined {
 			run.replace(lite::SubscribeUpdate {
 				wanted_group: None,
@@ -7147,7 +7186,7 @@ impl RelayRun {
 		};
 		let bounds = Bounds::new(&[lite::Range::span(Some(start_group), 0, None, None)], None);
 		Self {
-			run: TrackRun::new(ctx, subscriber, bounds, 0, steer),
+			run: TrackRun::new(ctx, subscriber, bounds, 0, (steer, Steerings::default())),
 			writer,
 			session,
 			outcomes,

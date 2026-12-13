@@ -1661,6 +1661,19 @@ impl Subscriber {
 		}
 	}
 
+	/// Those of `ids` covering group `key`; see [`Self::covering`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn covering_among(&mut self, key: u64, ids: &[u64]) -> Vec<u64> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.sync();
+				let window = &cursor.filter.window;
+				window.covering_among(key, ids, |id| window.range(id))
+			}
+			Inner::Resume(resume, _) => resume.covering_among(key, ids),
+		}
+	}
+
 	/// This subscriber's range keyed `key` as resolved here; see [`Self::resolved_keys`].
 	#[cfg(test)]
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]

@@ -452,6 +452,15 @@ impl Subscriber {
 		reader.window.covering(key, |id| reader.mirrored.ranges.get(&id))
 	}
 
+	/// Those of `ids` covering group `key`; see [`Self::covering`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(in super::super) fn covering_among(&self, key: u64, ids: &[u64]) -> Vec<u64> {
+		let mut reader = self.reader();
+		reader.window();
+		let reader = &*reader;
+		(reader.window).covering_among(key, ids, |id| reader.mirrored.ranges.get(&id))
+	}
+
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,
 	/// past where that copy starts and under its cap; see [`track::Subscriber::owes`].
 	pub(in super::super) fn owes(&self, groups: std::ops::Range<u64>, waiter: &kio::Waiter) -> bool {
