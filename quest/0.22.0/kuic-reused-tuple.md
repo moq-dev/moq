@@ -18,4 +18,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Scheduled CI passes on main](/quest/m3/ci/nightly/README.md) - the 12-02 triage that found it
+- [Scheduled CI passes on main](/quest/0.22.0/ci/nightly/README.md) - the 12-02 triage that found it

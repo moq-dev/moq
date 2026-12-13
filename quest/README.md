@@ -77,7 +77,7 @@ and the canonical versioned-milestone rollover rules, and the
 Test flakes are planned without asking (decided 2026-11-05, maintainer), and
 where one goes depends on what found it. A flake a release check or a Nightly
 batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
+another member [release checks](/quest/0.22.0/ci/release-checks.md) lists) is filed
 in `0`, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic in
@@ -87,7 +87,7 @@ merges), or of a fresh one carrying the last epic's rules from git history when
 none is open (the last,
 [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md),
 closed 2026-12-05 with no children left), except that an Interop flake goes to
-[interop green](/quest/m3/interop-green/README.md). Skills that plan follow-ups
+[interop green](/quest/0.22.0/interop-green/README.md). Skills that plan follow-ups
 plan a reported flake without asking whether or where; the planning PR's review
 is the check.
 

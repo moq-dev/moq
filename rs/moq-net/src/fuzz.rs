@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies for the wire codecs and
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the wire codecs and
 //! sessions and their seeds, plus the hooks the benches and `moq-net-tests` reach private
 //! state through.
 //!
@@ -22,7 +22,7 @@ pub use request::request;
 pub use session::{session_ietf, session_lite};
 
 /// Lite-07 claims and request edits for the claims bench.
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};

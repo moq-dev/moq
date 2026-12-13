@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 kio = { path = "../../../rs/kio" }
-moq-net = { path = "../../../rs/moq-net", features = ["fuzz"] }
+moq-net = { path = "../../../rs/moq-net", features = ["_fuzz"] }
 
 [profile.release]
 codegen-units = 1

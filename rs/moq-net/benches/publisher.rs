@@ -18,7 +18,7 @@
 //! up, so a drop costing every range shows as a slope over `ranges`, and one costing every
 //! drop before it as a slope over `drops`.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench publisher`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench publisher`.
 
 use std::fmt;
 

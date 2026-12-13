@@ -59,7 +59,7 @@ mod keep_alive;
 
 mod mtud;
 mod multipath;
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use multipath::PathFrameStats;
 pub mod mux;
 
@@ -87,11 +87,11 @@ mod send_buffer;
 mod receive_timestamps;
 
 mod sent_packets;
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use sent_packets::Bench as BenchSentPackets;
 mod slots;
 mod spaces;
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use spaces::Retransmits;
 use spaces::{NumberSpace, NumberSpaces, PacketNumberFilter, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
 
@@ -2117,7 +2117,7 @@ impl<R: Route> Conn<R> {
 		self.streams.waits.stream_entries()
 	}
 
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn check_leases(&self) {
 		self.streams.check_leases();
 	}
@@ -5603,7 +5603,7 @@ impl<R: Route> Conn<R> {
 		self.peer_params.min_ack_delay.is_some()
 	}
 
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn disable_peer_ack_frequency(&mut self) {
 		self.peer_params.min_ack_delay = None;
 	}

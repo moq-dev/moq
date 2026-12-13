@@ -56,7 +56,7 @@ behavior:
   `Connection::max_paths`, and the public path methods, and the test-only
   accessors the public
   methods replace (`Connection::set_path_status` and `path_frame_stats`
-  under `cfg(any(test, feature = "fuzz"))`).
+  under `cfg(any(test, feature = "_fuzz"))`).
 
 Decided 2026-12-12 (maintainer, on
 [moq-dev/moq#11395](https://github.com/moq-dev/moq/pull/11395)):
