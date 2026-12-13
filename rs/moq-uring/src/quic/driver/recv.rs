@@ -393,6 +393,8 @@ impl std::fmt::Debug for Lease<'_> {
 #[non_exhaustive]
 pub enum Error {
 	/// The peer abandoned transmitting data on this stream, with its application error code.
+	///
+	/// A lease that wanted more than the bytes left before the reset fails with this too, and a smaller one still takes them.
 	#[error("stream reset by peer: error {0}")]
 	Reset(VarInt),
 	/// The connection window was stuck and this stream was discarded to free it.

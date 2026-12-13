@@ -605,6 +605,7 @@ impl poll::SendStream for SendStream {
 		}
 		match ready!(stream.poll_acked(waiter, *offset)) {
 			Ok(()) => Poll::Ready(Ok(())),
+			Err(send::Error::Stopped(code)) => Poll::Ready(Err(Error::StreamStop(code.into_inner()))),
 			Err(send::Error::ConnectionLost) => Poll::Ready(Err(state.lost())),
 			Err(_) => Poll::Ready(Err(Error::StreamClosed)),
 		}

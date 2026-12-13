@@ -800,7 +800,11 @@ impl<'a> Stream<'a> {
 			},
 		};
 		match acked {
-			Ok(false) if self.closed => Err(Error::Closed),
+			// A stream already stopped keeps reporting its stop, as writes do.
+			Ok(false) if self.closed => Err(match self.stopped() {
+				Ok(Some(code)) => Error::Stopped(code),
+				_ => Error::Closed,
+			}),
 			acked => acked,
 		}
 	}
@@ -814,7 +818,9 @@ impl<'a> Stream<'a> {
 	/// Fails with the code of the peer's STOP_SENDING as [`Error::Stopped`] once it no longer
 	/// reads the stream, even for bytes it acknowledged, and with [`Error::Closed`] once it will
 	/// never acknowledge them: a reset dropped the data before `offset`, or the stream was
-	/// released. Fails with [`Error::ConnectionLost`] instead once the connection is lost.
+	/// released. Fails with [`Error::ConnectionLost`] instead once the connection is lost. A
+	/// stream stopped by a quiesce keeps answering for what the peer acknowledged while its state
+	/// lives, and otherwise fails with the quiesce's code as [`Error::Stopped`], as writes do.
 	///
 	/// # Panics
 	/// - when `offset` came from another stream
