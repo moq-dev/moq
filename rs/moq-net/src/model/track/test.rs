@@ -24433,9 +24433,8 @@ fn a_held_group_stays_above_the_fold() {
 }
 
 /// A flood a reader reported, fragmented into runs alternating with handed-out groups,
-/// bills its record too. Once the pool shrinks under it and its track has shed what it
-/// can, the reader folds the runs, stale or not, and the groups it read into its floor and
-/// stays within the pool: every report is final.
+/// bills its record too. Final stretches may fold as the reader reports them. Once the
+/// pool shrinks, even the remaining stale runs fold and none is reported again.
 #[test]
 fn a_reported_flood_folds_into_the_floor() {
 	const RUNS: u64 = 1000;
@@ -24455,6 +24454,10 @@ fn a_reported_flood_folds_into_the_floor() {
 			subscriber.record_mut().delivered.insert(2 * run + 1);
 		}
 		while let Poll::Ready((run, _)) = subscriber.poll_drop(&waiter) {
+			if reported.is_empty() {
+				// The first poll bills the fragmented handouts before any report can fold.
+				assert_eq!(pool.recorded(), (RUNS - 1) * super::super::record::RUN_OVERHEAD);
+			}
 			assert!(!reported.overlaps(&run), "stale={stale}: {run:?} reported twice");
 			reported.insert(run);
 		}
@@ -24464,11 +24467,6 @@ fn a_reported_flood_folds_into_the_floor() {
 			"stale={stale}"
 		);
 		assert!(subscriber.poll_recv_group(&waiter).is_pending(), "stale={stale}");
-		let used = pool.recorded();
-		assert!(
-			used >= (2 * RUNS - 1) * super::super::record::RUN_OVERHEAD,
-			"stale={stale}: the record is billed"
-		);
 
 		// The pool shrinks, and groups the reader reads above the flood accrue its debt: the
 		// track sheds stale verdicts first, then the reader pays.
@@ -24490,6 +24488,10 @@ fn a_reported_flood_folds_into_the_floor() {
 			}
 		}
 		assert!(read.is_none(), "stale={stale}: the reader runs on");
+		assert!(
+			subscriber.record().folded(2 * RUNS - 1),
+			"stale={stale}: the flood folded"
+		);
 		while let Poll::Ready((run, _)) = subscriber.poll_drop(&waiter) {
 			assert!(
 				!reported.overlaps(&run),
