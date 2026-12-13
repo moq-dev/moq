@@ -4009,6 +4009,63 @@ async fn lite07_a_group_that_gave_way_aging_out_is_named() {
 	drop(open);
 }
 
+/// A blocked stream leaves fresh late groups on the old route. Once its cap
+/// expires, polling drops must not wake the publisher again at the same instant.
+#[kio::test]
+async fn lite07_a_stale_cap_does_not_spin_while_waiting_for_credit() {
+	let budget = Duration::from_secs(1);
+	let info = crate::track::Info::timed().with_max_age(budget);
+	let mut routed = track::Routed::new("test", info.clone());
+	let pool = crate::cache::Pool::unbounded();
+	let mut serving = track::Producer::new(
+		Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		}),
+		"test",
+		info,
+	);
+	pool.poll(kio::clock::now(), &kio::Waiter::noop());
+	let mut sub = routed
+		.logical
+		.consume()
+		.subscribe(track::Subscription::default().with_max(budget))
+		.now_or_never()
+		.unwrap()
+		.unwrap();
+	write_group(&mut routed.copy, 0, 0);
+	write_group(&mut routed.copy, 5, 5);
+	let held = sub.assert_group();
+	assert_eq!(held.start, 5);
+	assert_eq!(sub.assert_group().start, 0);
+	routed.switch(&serving);
+	write_group(&mut serving, 6, 6);
+
+	let gate = kio::Producer::new(false);
+	let (mut run, mut writer, _log) = lite07_run(SinkSession::gated_open_uni(gate.consume()), sub);
+	let woken = Arc::new(Woken::default());
+	let waiter = kio::Waiter::new(woken.clone().into());
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(6));
+
+	kio::clock::sim::advance(budget / 2).await;
+	for key in [4, 2] {
+		write_group(&mut routed.copy, key, key);
+	}
+	drop(held);
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	kio::clock::sim::advance(budget / 2).await;
+	woken.0.store(false, Ordering::Relaxed);
+	pool.poll(kio::clock::now(), &kio::Waiter::noop());
+	assert!(woken.0.load(Ordering::Relaxed), "the publisher wakes at expiry");
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(6));
+	assert!(routed.copy.subscription().is_some(), "group 2 remains fresh");
+	woken.0.store(false, Ordering::Relaxed);
+	pool.poll(kio::clock::now(), &kio::Waiter::noop());
+	assert!(!woken.0.load(Ordering::Relaxed), "expired cap woke the publisher again");
+}
+
 /// A group that gave way, refused while the group that took its place waits for credit, wakes
 /// the run when it ages out, so its OLD drop goes out without anything else happening first.
 #[kio::test]
