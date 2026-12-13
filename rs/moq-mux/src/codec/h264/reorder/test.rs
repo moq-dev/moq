@@ -100,7 +100,7 @@ async fn decoder_hint_survives_reinjection_without_binding_the_catalog() {
 	let track = broadcast
 		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
-	let subscriber = track.subscribe(None);
+	let subscriber = track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
 	let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
 	let mut split = Split::new();
 	let sps = SpsBuilder::new(Profile::Main, Level::L4)
