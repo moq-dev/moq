@@ -4593,10 +4593,16 @@ impl<R: Route> Conn<R> {
 	/// retired them before they were sent or a lost packet carrying one queued it again, so the
 	/// queue holds no more than the peer's limit per path once a datagram, timeout, or send is
 	/// handled
+	#[inline]
 	fn forget_retired_new_cids(&mut self) {
-		if self.spaces[SpaceId::Data].pending.new_cids.is_empty() {
-			return;
+		if !self.spaces[SpaceId::Data].pending.new_cids.is_empty() {
+			self.forget_retired_new_cids_now();
 		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn forget_retired_new_cids_now(&mut self) {
 		let cids = &self.cids;
 		self.spaces[SpaceId::Data].pending.new_cids.retain(|issued| {
 			R::path(issued.path)
@@ -5135,7 +5141,7 @@ impl<R: Route> Conn<R> {
 				self.paths.get(path).is_none_or(Path::is_open)
 					&& self.cids.get(path).is_some_and(|cids| cids.remote.is_some())
 			}) {
-				space.pending.retire_cids.pop_last();
+				space.pending.retire_cids.pop();
 				continue;
 			}
 			let frame = frame::RetireConnectionId {
@@ -5145,10 +5151,10 @@ impl<R: Route> Conn<R> {
 			if buf.len() + frame.size_bound() >= max_size {
 				break;
 			}
-			space.pending.retire_cids.pop_last();
+			space.pending.retire_cids.pop();
 			trace!(sequence, "RETIRE_CONNECTION_ID");
 			frame.encode(buf);
-			sent.retransmits.get_or_create().retire_cids.insert((retired, sequence));
+			sent.retransmits.get_or_create().retire_cids.push((retired, sequence));
 			self.stats.frame_tx.retire_connection_id += 1;
 		}
 

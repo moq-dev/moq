@@ -1,6 +1,6 @@
 use std::{
 	cmp,
-	collections::{BTreeSet, VecDeque},
+	collections::VecDeque,
 	mem,
 	ops::{Index, IndexMut, Range},
 };
@@ -565,7 +565,7 @@ pub(crate) struct Retransmits {
 	pub(super) new_cids: Vec<IssuedCid>,
 	/// Each retired remote CID, by its path and sequence number, once each however often a stale
 	/// NEW_CONNECTION_ID or a lost packet queues it again
-	pub(super) retire_cids: BTreeSet<(PathId, u64)>,
+	pub(super) retire_cids: Vec<(PathId, u64)>,
 	pub(super) ack_frequency: bool,
 	pub(super) handshake_done: bool,
 	/// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
@@ -592,7 +592,8 @@ impl Retransmits {
 	/// `paths` paths, each with the peer's connection IDs
 	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>, paths: u64) -> Result<(), TransportError> {
 		// We don't bother counting in-flight frames because those are bounded by congestion control.
-		// Callers pass at most `CidQueue::LEN` sequences, so the scan stays short.
+		// Callers pass at most `CidQueue::LEN` sequences, each checked against a queue the cap keeps
+		// short.
 		let new = cids.clone().filter(|&seq| !self.retire_cids.contains(&(path, seq))).count();
 		let max = Self::MAX_PENDING_RETIRED_CIDS.saturating_mul(paths);
 		if (self.retire_cids.len() as u64).saturating_add(new as u64) > max {
@@ -601,8 +602,17 @@ impl Retransmits {
 			));
 		}
 
-		self.retire_cids.extend(cids.map(|seq| (path, seq)));
+		for seq in cids {
+			self.retire_cid(path, seq);
+		}
 		Ok(())
+	}
+
+	/// Queue the retirement of the peer's `sequence` on `path`, unless it already is
+	fn retire_cid(&mut self, path: PathId, sequence: u64) {
+		if !self.retire_cids.contains(&(path, sequence)) {
+			self.retire_cids.push((path, sequence));
+		}
 	}
 
 	/// How many more retirements the cap leaves room for, for a connection that keeps up to
@@ -738,7 +748,10 @@ impl ::std::ops::BitOrAssign for Retransmits {
 		self.stream_data_blocked.extend(&rhs.stream_data_blocked);
 		queue_crypto(&mut self.crypto, rhs.crypto);
 		self.new_cids.extend(&rhs.new_cids);
-		self.retire_cids.extend(rhs.retire_cids);
+		// A lost packet's, still queued again by a stale NEW_CONNECTION_ID, is queued once
+		for (path, sequence) in rhs.retire_cids {
+			self.retire_cid(path, sequence);
+		}
 		self.ack_frequency |= rhs.ack_frequency;
 		self.handshake_done |= rhs.handshake_done;
 		self.new_tokens.extend_from_slice(&rhs.new_tokens);
