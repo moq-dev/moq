@@ -684,10 +684,12 @@ impl RangeWriter {
 			Ok(()) => Self::close_group(&mut self.current),
 			Err(err) => {
 				if let Some((_, Some(producer))) = self.current.take() {
-					let _ = match evicted {
-						true => producer.abort_local(err.clone()),
-						false => producer.abort(err.clone()),
-					};
+					match evicted {
+						true => producer.evict(),
+						false => {
+							let _ = producer.abort(err.clone());
+						}
+					}
 				}
 				Err(err)
 			}
@@ -6553,10 +6555,12 @@ impl RecvGroup {
 			// The peer reset the stream, the transport failed, or the track went away.
 			Err(err) => {
 				tracing::debug!(%err, group = %producer.key, "group error");
-				let _ = match stream.evicted() {
-					true => producer.abort_local(err),
-					false => producer.abort(err),
-				};
+				match stream.evicted() {
+					true => producer.evict(),
+					false => {
+						let _ = producer.abort(err);
+					}
+				}
 				Ok(())
 			}
 			Ok(Ended::Group) => {
@@ -7166,10 +7170,12 @@ impl RunFill {
 				if let Some((_, _, producer)) = self.head.take() {
 					// The transport evicting the stream here is this side's cache policy, not the
 					// peer's reset.
-					let _ = match stream.evicted() {
-						true => producer.abort_local(err.clone()),
-						false => producer.abort(err.clone()),
-					};
+					match stream.evicted() {
+						true => producer.evict(),
+						false => {
+							let _ = producer.abort(err.clone());
+						}
+					}
 				}
 				Err(err)
 			}

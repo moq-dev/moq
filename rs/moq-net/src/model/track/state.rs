@@ -4745,6 +4745,30 @@ impl TrackState {
 		cached
 	}
 
+	/// Give up `copy` of group `key`, whose stream this side's transport evicted, returning
+	/// whether the track cached it there. With no other copy left serving the key, the group is
+	/// lost to the cache as when the pool's debt evicts it, so a reader yet to take it asks for
+	/// it again or is told it was given up, rather than reading past it.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn evict_received(producer: &kio::Producer<Self>, key: u64, copy: &group::Handle) -> bool {
+		let Ok(mut state) = Self::modify(producer) else {
+			return false;
+		};
+		let Some(slot) = (state.cache_state().lookup.get(&key)).filter(|slot| slot.copies().any(|held| held.is_copy(copy)))
+		else {
+			return false;
+		};
+		let served = slot.copies().any(|held| !held.is_copy(copy) && !held.is_aborted());
+		match served {
+			// Another copy still serves the key, so nothing is lost.
+			true => {
+				let _ = copy.close_aborted(group::Abort::Evicted);
+			}
+			false => state.evict_for_debt(key),
+		}
+		true
+	}
+
 	/// Record the group at `key` skipped for good, superseding any copy of it that did not
 	/// finish whole; see [`group::Producer::skip`].
 	pub(in super::super) fn skip_group(producer: &kio::Producer<Self>, key: u64) {
