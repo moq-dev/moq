@@ -9,7 +9,7 @@ Applications building adaptive-bitrate and health inspector overlays (such as `h
 Note: `@moq/hang` already exports `Health` (`export * as Health from "./health.ts"` in `js/hang/src/index.ts`), so only the remaining three telemetry gaps need changes.
 
 Decided 2026-12-13 (maintainer, `/quest-import` of [moq-dev/moq#11492](https://github.com/moq-dev/moq/issues/11492)):
-- ✅ Expose raw telemetry building blocks — `Watch.Player.out.grant`, `Watch.Player.feedback()` returning per-rendition received counters (callers pair with their connection `probe`/`sample` for `Hang.Health.viewer`), `Watch.Audio.Decoder.out.jitter` (ingress `#measured`), `Publish.Broadcast.out.renditions`, and `Room.LocalProps` passthrough for `stats`/`probe`/`sample`/`echoPath` — rather than baking periodic health grading or transport inputs into `Watch.Player` / `Room.Local` (rejected: adding `probe`/`sample` inputs to `Watch.Player`; built-in periodic graded `health` signal on `Player`/`Local`; closing).
+- ✅ Expose raw telemetry building blocks (`Watch.Player.out.grant`, `Watch.Player.feedback()` returning per-rendition received counters so callers pair with their connection `probe`/`sample` for `Hang.Health.viewer`, `Watch.Audio.Decoder.out.jitter` exposing ingress `#measured`, `Publish.Broadcast.out.renditions`, and `Room.LocalProps` passthrough for `stats`/`probe`/`sample`/`echoPath`) rather than baking periodic health grading or transport inputs into `Watch.Player` / `Room.Local` (rejected: adding `probe`/`sample` inputs to `Watch.Player`; built-in periodic graded `health` signal on `Player`/`Local`; closing).
 
 Implementation guidance:
 

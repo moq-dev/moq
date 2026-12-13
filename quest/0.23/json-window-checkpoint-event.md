@@ -14,7 +14,7 @@ Implementation guidance:
 
 - **Semantics (identical in Rust `rs/moq-json/src/window/decoder.rs` and JS `js/json/src/window/decoder.ts`)**:
   - Live `Op::Push` frames still emit single-record `Event::Push { index, value }`; `Op::Pop` frames still emit `Event::Pop`.
-  - Harmless group rolls where the header adds no unseen records (and no pops/skips) continue to emit nothing — group rolls remain invisible to keeping-up readers.
+  - Harmless group rolls where the header adds no unseen records (and no pops/skips) continue to emit nothing, so group rolls remain invisible to keeping-up readers.
   - On initial join (first header) or post-gap recovery (header whose `end > delivered`), emit any `Pop` and `Skip` events for the gap followed by one atomic `Event::Checkpoint { index, records }` containing the non-empty unseen tail of the header's `records` starting at `index` (omitting `Checkpoint` when the unseen tail is empty, matching today's empty-header behavior and guaranteeing every `Checkpoint` is non-empty).
   - Validate schema records in JS when delivering the `Checkpoint` event (still failing delivery permanently on invalid schema, matching existing contract).
 - Update `rs/moq-json` and `js/json` in the same PR (per cross-package sync rules), plus `@moq/room`'s `Chat` consumer if it wraps `Json.Window.Consumer`, cross-language test vectors, property tests, and API snapshots.
