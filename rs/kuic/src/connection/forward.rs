@@ -914,6 +914,11 @@ impl Connection {
 		route!(&self.inner, c => c.queued_retirements())
 	}
 
+	/// How many NEW_CONNECTION_ID frames are queued
+	pub(crate) fn queued_new_cids(&self) -> usize {
+		route!(&self.inner, c => c.queued_new_cids())
+	}
+
 	/// Path `id`'s packet threshold
 	pub(crate) fn reordering(&self, id: crate::path::Id) -> Option<u32> {
 		route!(&self.inner, c => c.reordering(id))
@@ -948,8 +953,20 @@ impl Connection {
 	}
 
 	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
-	pub(crate) fn requeue_lost_new_cid(&mut self, id: crate::path::Id) {
-		route!(&mut self.inner, c => c.requeue_lost_new_cid(id))
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: crate::path::Id, sequence: u64) {
+		route!(&mut self.inner, c => c.requeue_lost_new_cid(id, sequence))
+	}
+
+	/// The newest sequence this end issued for path `id`, 0 before it issued any
+	pub(crate) fn newest_local_cid(&self, id: crate::path::Id) -> u64 {
+		route!(&self.inner, c => c.newest_local_cid(id))
+	}
+
+	/// The oldest of this end's connection IDs for path `id` that expired and the peer has yet to
+	/// retire
+	#[cfg(test)]
+	pub(crate) fn expired_unretired_cid(&self, id: crate::path::Id) -> Option<u64> {
+		route!(&self.inner, c => c.expired_unretired_cid(id))
 	}
 
 	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does
