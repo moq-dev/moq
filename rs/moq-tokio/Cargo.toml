@@ -96,6 +96,7 @@ tracing-android = "0.2"
 libc = { workspace = true }
 
 [dev-dependencies]
+kuic = { workspace = true, features = ["_fuzz"] }
 anyhow = { workspace = true }
 bytes = { workspace = true }
 chrono = "0.4"
@@ -135,5 +136,9 @@ workspace-hack = { path = "../workspace-hack" }
 [[bench]]
 name = "fanout"
 harness = false
+[[bench]]
+name = "simulation"
+harness = false
+
 [lints]
 workspace = true

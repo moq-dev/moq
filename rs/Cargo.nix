@@ -16238,6 +16238,7 @@ rec {
             "_quiesce"
           ];
           "lab" = [ "kongest/lab" ];
+          "sim" = [ "kio/sim" ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
@@ -21549,6 +21550,12 @@ rec {
               "manual"
               "sim"
             ];
+          }
+          {
+            name = "kuic";
+            packageId = "kuic";
+            usesDefaultFeatures = false;
+            features = [ "_fuzz" ];
           }
           {
             name = "moq-shaper";

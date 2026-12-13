@@ -15,7 +15,7 @@ categories = ["network-programming", "asynchronous"]
 default = []
 # The seeded, impaired network path (`sim::Link`) the tests run endpoints across, for a
 # driver that runs QUIC on kio's simulator. Meant for dev-dependencies.
-sim = []
+sim = ["kio/sim"]
 
 # Calls the congestion controller's probe hooks that kongest's `lab` candidates override
 # (`Controller::paces_probe`, `Controller::on_probe_target`). Meant for dev-dependencies.

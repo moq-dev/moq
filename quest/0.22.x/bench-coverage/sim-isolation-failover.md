@@ -53,10 +53,6 @@ Implement `rs/moq-relay/benches/relay_sim.rs` (workspace-unique name) on
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Build a shared seeded network-simulation swole benchmark harness](/quest/0.22.x/bench-coverage/sim-harness.md) - provides the seeded network, `KIO_SIM_SEED` runner, and `swole::Counter` plumbing
-
 ## Related
 
 - [A nightly simulated event runs a relay cluster at audience scale](/quest/m4/scale-sim/event.md) - audience-ceiling event scenario on the same simulated-QUIC stack
