@@ -10,6 +10,13 @@ pub(crate) const CAP: f64 = 0.1;
 /// the cap, and a smaller one decays with this time constant.
 const GAIN: f64 = 500.0;
 
+/// Speeding up takes only the depth every hop boundary over this many
+/// milliseconds kept, so it never strips the peak an arrival leaves.
+const TROUGH: usize = 500;
+
+/// The hop boundaries [`TROUGH`] spans.
+const TROUGHS: usize = TROUGH / 10;
+
 /// What a hop boundary decides on, in frames at the device rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Inputs {
@@ -18,6 +25,10 @@ pub(crate) struct Inputs {
 	pub lag: f64,
 	/// Received audio ahead of the playhead.
 	pub depth: f64,
+	/// The least `depth` at the hop boundaries over the last [`TROUGH`]
+	/// milliseconds, this one's included, each less the shifts splices took
+	/// since, so speeding up never takes the same room twice.
+	pub trough: f64,
 	/// How far audio may trail the clock before it snaps onto it. Zero turns
 	/// the stretch off.
 	pub bound: f64,
@@ -60,11 +71,14 @@ pub(crate) fn hop(rate: u32) -> usize {
 /// never trailing the clock past the bound. Otherwise a lag past half a hop
 /// moves the playhead toward the clock at a rate proportional to it. A splice
 /// moves the playhead at least half a hop, never carries it more than half a
-/// hop past the clock, and never speeds up into that cushion.
+/// hop past the clock, and never speeds up into that cushion, judged on the
+/// trough so the peak each arrival leaves is not stripped for the next trough
+/// to bridge.
 pub(crate) fn decide(rate: u32, inputs: Inputs) -> Decision {
 	let Inputs {
 		lag,
 		depth,
+		trough,
 		bound,
 		read,
 	} = inputs;
@@ -90,7 +104,7 @@ pub(crate) fn decide(rate: u32, inputs: Inputs) -> Decision {
 		Decision {
 			pace,
 			low: least as i64,
-			high: (lag + least).min(depth - cushion).floor() as i64,
+			high: (lag + least).min(trough - cushion).floor() as i64,
 			urgent: false,
 		}
 	} else {
@@ -138,6 +152,10 @@ pub(crate) struct Stretch {
 	allowance: f64,
 	/// Output frames until the next hop boundary.
 	until: usize,
+	/// The depth at the latest hop boundaries, less the shifts splices took
+	/// since, and how many it has noted.
+	depths: [f64; TROUGHS],
+	noted: usize,
 
 	/// The crossfade's weights, and the analysis scratch: the running energy
 	/// across every channel.
@@ -170,6 +188,8 @@ impl Stretch {
 			direction: 0,
 			allowance: span as f64,
 			until: 0,
+			depths: [0.0; TROUGHS],
+			noted: 0,
 			weights,
 			energy: vec![0.0; 2 * span + hop + 1],
 			step: (rate as usize / 8000).max(1),
@@ -238,6 +258,19 @@ impl Stretch {
 		self.direction = 0;
 		self.allowance = self.span as f64;
 		self.until = 0;
+		self.noted = 0;
+	}
+
+	/// Note the depth at this hop boundary, returning the least over the last
+	/// [`TROUGH`] milliseconds of them, each less the shifts splices took since:
+	/// the decision's `trough`.
+	pub fn trough(&mut self, depth: f64) -> f64 {
+		self.depths[self.noted % TROUGHS] = depth;
+		self.noted += 1;
+		self.depths[..self.noted.min(TROUGHS)]
+			.iter()
+			.copied()
+			.fold(depth, f64::min)
 	}
 
 	/// Decide the hop starting now, returning the shift a splice took, or zero.
@@ -300,6 +333,10 @@ impl Stretch {
 		}
 		self.shift = shift;
 		self.faded = 0;
+		// The depths noted before it, as the splice leaves them.
+		for depth in &mut self.depths[..self.noted.min(TROUGHS)] {
+			*depth -= shift as f64;
+		}
 		self.owed = (self.owed - shift as f64).clamp(-span, span);
 		self.allowance -= shift.unsigned_abs() as f64;
 		shift

@@ -1001,6 +1001,38 @@ describe("time stretch", () => {
 		expect(buffer.underruns).toBe(0);
 	});
 
+	// A clock asking for less depth than the bridge's cushion once 20 ms arrivals are counted: speeding
+	// up on each arrival's peak leaves the next trough to bridge, so the two would cycle forever.
+	// Speeding up only on the depth that persists settles behind the clock and stops splicing.
+	it("settles rather than cycling on a clock asking for less than the cushion", () => {
+		const buffer = live(30, STRETCHING);
+		let written = 0;
+		let rendered = 0;
+		let accelerated = 0;
+		let mark = 0;
+		for (; rendered < frames(15_000); rendered += QUANTUM) {
+			// Each 20 ms frame arrives as it ends, due 15 ms after.
+			while ((written + 20) * 1000 <= (rendered * 1_000_000) / RATE) {
+				write(buffer, written, frames(20), { value: 0.5 });
+				written += 20;
+			}
+			if (rendered === frames(10_000)) {
+				accelerated = buffer.accelerated;
+				mark = buffer.timestamp;
+			}
+			buffer.clock((rendered * 1_000_000) / RATE - 35_000);
+			const played = read(buffer, QUANTUM, 1)[0].length;
+			if (rendered >= frames(1_000)) expect(played).toBe(QUANTUM);
+		}
+		expect(buffer.accelerated).toBe(accelerated);
+		// Every frame since played once: no splice either way.
+		expect(buffer.timestamp - mark).toBeCloseTo(5_000_000, 6);
+		expect(buffer.skips).toBe(0);
+		const lag = (rendered * 1_000_000) / RATE - 35_000 - buffer.timestamp;
+		expect(lag).toBeGreaterThan(0);
+		expect(lag).toBeLessThan(40_000);
+	});
+
 	// A playhead trailing the clock past its bound and a window skips back to the bound, dropping the
 	// staged window with the audio it passes.
 	it("drops the staged window with the audio a skip passes", () => {

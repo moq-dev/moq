@@ -20,6 +20,7 @@ const GAIN = 500;
 export interface Inputs {
 	lag: number;
 	depth: number;
+	trough: number;
 	bound: number;
 	read: number;
 }
@@ -40,7 +41,7 @@ function hop(rate: number): number {
 }
 
 /** The decision rule, read straight off the document. */
-export function decide(rate: number, { lag, depth, bound, read }: Inputs): Decision {
+export function decide(rate: number, { lag, depth, trough, bound, read }: Inputs): Decision {
 	if (bound <= 0) return HOLD;
 	const h = hop(rate);
 	const cushion = 2 * h + read;
@@ -50,7 +51,7 @@ export function decide(rate: number, { lag, depth, bound, read }: Inputs): Decis
 	}
 	if (Math.abs(lag) <= least) return HOLD;
 	const pace = Math.min(Math.max((lag * 1000) / (rate * GAIN), -CAP), CAP);
-	if (lag > 0) return { pace, low: least, high: Math.floor(Math.min(lag + least, depth - cushion)), urgent: false };
+	if (lag > 0) return { pace, low: least, high: Math.floor(Math.min(lag + least, trough - cushion)), urgent: false };
 	return { pace, low: Math.ceil(lag - least), high: -least, urgent: false };
 }
 

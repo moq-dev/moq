@@ -7,6 +7,7 @@ struct Rule {
 	rate: u32,
 	lag: f64,
 	depth: f64,
+	trough: f64,
 	bound: f64,
 	read: f64,
 	decision: Decision,
@@ -66,6 +67,7 @@ fn shared_decision_vectors() {
 		let inputs = Inputs {
 			lag: rule.lag,
 			depth: rule.depth,
+			trough: rule.trough,
 			bound: rule.bound,
 			read: rule.read,
 		};
@@ -105,6 +107,7 @@ fn bridge(rate: u32) -> Decision {
 		Inputs {
 			lag: 0.0,
 			depth: 0.0,
+			trough: 0.0,
 			bound: rate as f64,
 			read: 128.0,
 		},
@@ -290,4 +293,41 @@ fn a_narrow_speed_up_keeps_a_tones_phase() {
 		// A range reaching a hop from zero still speeds up.
 		assert!(high < 480 || moved > 0, "{hz} Hz in {low}..={high} never spliced");
 	}
+}
+
+/// The trough is the least depth over the last 500 ms of hop boundaries: a
+/// dip holds it down for 50 of them, then passes, and a clear forgets it.
+#[test]
+fn the_trough_holds_a_dip_for_half_a_second() {
+	let mut stretch = Stretch::new(48_000, 1);
+	assert_eq!(stretch.trough(2_000.0), 2_000.0);
+	assert_eq!(stretch.trough(500.0), 500.0);
+	for _ in 0..49 {
+		assert_eq!(stretch.trough(3_000.0), 500.0);
+	}
+	assert_eq!(stretch.trough(3_000.0), 3_000.0);
+	assert_eq!(stretch.trough(2_500.0), 2_500.0);
+	stretch.trough(100.0);
+	stretch.clear();
+	assert_eq!(stretch.trough(4_000.0), 4_000.0);
+}
+
+/// A splice moves every depth the trough noted before it by its shift, so a
+/// speed-up never takes the room an earlier one already took.
+#[test]
+fn a_splice_moves_the_depths_the_trough_noted() {
+	let mut stretch = Stretch::new(8000, 1);
+	let (window, hop) = (stretch.window, stretch.hop);
+	let input = tone(window + hop);
+	stretch.spare(window).copy_from_slice(&input[..window]);
+	stretch.commit(window);
+	// A hop of history, so the bridge can reach back one period.
+	stretch.next(HOLD);
+	stretch.read(&mut vec![0.0; hop]);
+	stretch.spare(hop).copy_from_slice(&input[window..]);
+	stretch.commit(hop);
+	assert_eq!(stretch.trough(1_000.0), 1_000.0);
+	// Repeating a period leaves that much more ahead of where the playhead was.
+	assert_eq!(stretch.next(bridge(8000)), -80);
+	assert_eq!(stretch.trough(5_000.0), 1_080.0);
 }

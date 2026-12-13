@@ -892,12 +892,16 @@ runs at the cap and a smaller one decays with a 500 ms time constant.
 
 ### Decision
 
-At each hop boundary a player decides on four inputs, in frames:
+At each hop boundary a player decides on five inputs, in frames:
 
 - `lag`: how far the playhead trails the shared clock, negative when it plays
   ahead of it. The clock is where it stands at that boundary, so it advances
   through a device read.
 - `depth`: the received audio ahead of the playhead, decoded or not.
+- `trough`: the least `depth` at the last 50 hop boundaries the player decided
+  (500 ms), this one included, each less the shifts splices took since, so
+  speeding up never takes the same room twice. A skip that drops what the
+  stretch holds starts it afresh.
 - `bound`: how far audio may trail the clock: the player's `stretch` setting
   (200 ms by default), or for a buffered player the larger of it and the
   lookahead. It sizes nothing else.
@@ -915,7 +919,7 @@ a negative one repeats), and whether it is `urgent`:
 3. `|lag| <= least`: hold.
 4. Otherwise `pace = clamp(lag * 1000 / (R * GAIN), -CAP, CAP)`, not urgent.
    Behind the clock, `low = least` and
-   `high = floor(min(lag + least, depth - cushion))`; ahead of it,
+   `high = floor(min(lag + least, trough - cushion))`; ahead of it,
    `low = ceil(lag - least)` and `high = -least`.
 
 Hold is `pace = low = high = 0`, not urgent. So a splice moves the playhead at
@@ -924,6 +928,14 @@ speeds up into the bridge's cushion, and a bridge never lets audio trail the
 clock past the bound. The cushion is the stretch's window less the hop a splice
 plays, and one device read: a slowdown must start while a splice still has
 received audio to search.
+
+Speeding up reads the `trough` rather than the `depth`, since arrivals land a
+frame or a flush at a time: the depth peaks as one lands and falls to its
+trough before the next. Speeding up into a peak would leave the next trough
+inside the cushion for a bridge to repeat, and the two would cycle for as long
+as the clock asks for less depth than the cushion and that sawtooth, splicing
+every few hops for no net movement. On the trough, a playhead asked for less
+settles behind the clock by what the cushion needs, and stops splicing.
 
 A moved target moves the clock, so a rise leaves audio ahead of it and a fall
 leaves audio behind, and both become ordinary slowing down and speeding up
@@ -1047,7 +1059,7 @@ of about one window.
 ### Stretch corpus
 
 `audio-jitter/stretch/decisions.json` holds the rule's cases, each a device
-rate and the four inputs with the decision they produce. Compare exactly.
+rate and the five inputs with the decision they produce. Compare exactly.
 
 `audio-jitter/stretch/corpus.json` holds the splice's cases, each a device rate
 and channel count, interleaved input PCM, the decision for each hop boundary

@@ -550,7 +550,8 @@ export class AudioRingBuffer {
 		const playhead = this.#playhead();
 		const depth = Math.max(this.#received ?? 0, this.#writeIndex) - playhead;
 		const lag = this.#clock + elapsed - playhead;
-		return decide(this.rate, { lag, depth, bound: this.#bound, read: this.#period });
+		const trough = this.#stretch.trough(depth);
+		return decide(this.rate, { lag, depth, trough, bound: this.#bound, read: this.#period });
 	}
 
 	// Top the stretch up off the ring: a window past the playhead while it may stretch, or else only
