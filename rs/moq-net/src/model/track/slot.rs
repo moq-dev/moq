@@ -212,12 +212,13 @@ pub(in super::super) const CACHE_OVERHEAD: u64 = 2
 		+ size_of::<(u64, Departed)>()) as u64;
 
 /// Heap the track keeps per run of its drop set: the run and its reason in `drops.map`, at most
-/// one coalesced run in each of `drops.keys` and `drops.gone`, and its two entries in `drops.changes`. Doubled for half-full `BTreeMap` nodes, as
-/// [`CACHE_OVERHEAD`] is. Billed to the pool, so a peer fragmenting its drops into runs costs
-/// what the cache would hold, never more.
+/// one coalesced run in each of `drops.keys`, `drops.gone`, and `drops.old`, and its two entries
+/// in `drops.changes`. Doubled for half-full `BTreeMap` nodes, as [`CACHE_OVERHEAD`] is. Billed
+/// to the pool, so a peer fragmenting its drops into runs costs what the cache would hold, never
+/// more.
 pub(in super::super) const RUN_OVERHEAD: u64 = 2
 	* (size_of::<(ops::Range<u64>, Hole)>()
-		+ 2 * size_of::<ops::Range<u64>>()
+		+ 3 * size_of::<ops::Range<u64>>()
 		+ size_of::<(u64, (u64, u64))>()
 		+ size_of::<(u64, u64)>()) as u64;
 

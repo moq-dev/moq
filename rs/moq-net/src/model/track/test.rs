@@ -198,6 +198,15 @@ proptest::proptest! {
 				}
 			}
 			proptest::prop_assert_eq!(&gone, &state.cache_state().drops.gone);
+			let mut old = RangeSet::new();
+			for (run, hole) in state.cache_state().drops.map.iter() {
+				if matches!(hole, Hole::Old { .. }) {
+					old.insert(run.clone());
+				}
+			}
+			proptest::prop_assert_eq!(&old, &state.cache_state().drops.old);
+			let finals = state.cache_state().drops.map.iter().filter(|(_, hole)| !matches!(hole, Hole::Old { .. })).count();
+			proptest::prop_assert_eq!(finals, state.cache_state().drops.finals);
 			for &(start, len) in &probes {
 				let keys = start..start + len;
 				let walk = |kind: &dyn Fn(&Hole) -> bool| {
@@ -21776,7 +21785,6 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 			];
 			for &(capacity, max_delay) in configs {
 				let (producer, pool) = pooled_producer(capacity);
-				let dynamic = producer.requests();
 				if received {
 					producer.received();
 				}
@@ -22079,50 +22087,130 @@ fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
 	}
 }
 
-/// A pool shrink that evicts a delivered group and sheds the drop runs above it to pay the
-/// debt must not lose a skip its drop-reporting reader has yet to report: the reader never
-/// asks for the shed keys again, so its peer would never learn of the skip.
+/// A pool shrink that evicts a delivered group and pays the debt with the drop set must not
+/// lose a skip or final drop its drop-reporting reader has yet to report: the reader never asks
+/// for those keys again, so its peer would never learn of them. Final runs are kept under the
+/// floor whatever the pin budget, since none pins them.
 #[test]
 #[cfg(feature = "async")]
-#[ignore = "moq-dev/moq#10891: shedding drop runs loses unreported skips; fix awaits a design decision"]
-fn a_pool_shrink_keeps_the_unreported_skip_after_an_evicted_group() {
-	for received in [true, false] {
-		// Opened under a capacity, so the shrink below evicts at once rather than on hand-out.
-		let pool = cache::Pool::unbounded();
-		pool.resize(1 << 20);
-		let producer = track_producer_pooled("test", pool.clone());
-		if received {
-			producer.received();
+fn a_pool_shrink_keeps_an_unreported_final_run_after_an_evicted_group() {
+	for pins in [None, Some(0)] {
+		for skip in [true, false] {
+			for received in [true, false] {
+				let case = format!("pins={pins:?} skip={skip} received={received}");
+				// Opened under a capacity, so the shrink below evicts at once rather than on hand-out.
+				let pool = cache::Pool::new(cache::Config::default().with_pins(pins));
+				pool.resize(1 << 20);
+				let producer = track_producer_pooled("test", pool.clone());
+				if received {
+					producer.received();
+				}
+				let give_up = |groups| match skip {
+					true => producer.skip_groups(groups),
+					false => producer.drop_groups(groups),
+				};
+				let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
+					start: Start::Time(0),
+					end: None,
+					..Default::default()
+				}]));
+				// Mark as drop-reporting (as TrackRun does before receiving groups).
+				assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
+
+				let mut g0 = producer.create_empty(group::Info { start: 0 }).unwrap();
+				g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
+					.unwrap();
+				g0.finish_at(10).unwrap();
+				give_up(1..10);
+				assert_eq!(drain_groups(&mut sub), [0], "{case}");
+
+				let mut g1 = producer.create_empty(group::Info { start: 10 }).unwrap();
+				g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
+					.unwrap();
+				g1.finish_at(20).unwrap();
+				give_up(11..20);
+
+				pool.resize(1);
+				assert_eq!(drain_groups(&mut sub), [10], "{case}");
+				let drops = drained_drops(&mut sub);
+				assert!(
+					drops.contains(&(1, 10)) && drops.contains(&(11, 20)),
+					"{case}: an unreported final run must survive the shrink: {drops:?}"
+				);
+			}
 		}
-		let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
-			start: Start::Time(0),
-			end: None,
-			..Default::default()
-		}]));
-		// Mark as drop-reporting (as TrackRun does before receiving groups).
-		assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
-
-		let mut g0 = producer.create_empty(group::Info { start: 0 }).unwrap();
-		g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
-			.unwrap();
-		g0.finish_at(10).unwrap();
-		producer.skip_groups(1..10);
-		assert_eq!(drain_groups(&mut sub), [0]);
-
-		let mut g1 = producer.create_empty(group::Info { start: 10 }).unwrap();
-		g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
-			.unwrap();
-		g1.finish_at(20).unwrap();
-		producer.skip_groups(11..20);
-
-		pool.resize(1);
-		assert_eq!(drain_groups(&mut sub), [10]);
-		let drops = drained_drops(&mut sub);
-		assert!(
-			drops.contains(&(1, 10)) && drops.contains(&(11, 20)),
-			"received={received}: an unreported skip must survive the shrink: {drops:?}"
-		);
 	}
+}
+
+/// A peer flooding disjoint skips into a pool with no capacity, which never sheds for bytes,
+/// leaves at most [`ledger::MAX_RUNS`] runs, forgetting the lowest past it, and a stale run
+/// goes before any final one.
+#[test]
+fn a_skip_flood_stays_bounded_without_a_capacity() {
+	let producer = track_producer_pooled("test", cache::Pool::unbounded());
+	producer.received();
+	let stale = 2 * ledger::MAX_RUNS as u64;
+	producer.give_up(stale..stale + 1, Hole::stale(Duration::from_millis(500)));
+	for run in 0..2 * ledger::MAX_RUNS as u64 {
+		producer.skip_groups(2 * run + 1..2 * run + 2);
+		assert!(producer.state.read().cache_state().drops.map.len() <= ledger::MAX_RUNS);
+	}
+	let state = producer.state.read();
+	let drops = &state.cache_state().drops;
+	assert_eq!(drops.map.len(), ledger::MAX_RUNS);
+	assert!(drops.old.is_empty(), "the stale run went first");
+	assert_eq!(drops.finals, ledger::MAX_RUNS);
+	let held: Vec<_> = drops.map.iter().map(|(run, _)| run.start).collect();
+	assert_eq!(
+		held.first(),
+		Some(&(2 * ledger::MAX_RUNS as u64 + 1)),
+		"the lowest skips were forgotten"
+	);
+	assert_eq!(held.last(), Some(&(4 * ledger::MAX_RUNS as u64 - 1)));
+}
+
+/// Paying debt with the drop set sheds every stale run before any final one, however much
+/// lower the final ones lie, and sheds the final ones only past the floor, lowest first: a
+/// reader yet to report one would lose it for good.
+#[test]
+fn paying_debt_sheds_stale_runs_first_and_keeps_the_final_floor() {
+	let finals = 2 * FINAL_FLOOR as u64;
+	let producer = track_producer_pooled("test", cache::Pool::unbounded());
+	producer.received();
+	for run in 0..finals {
+		producer.skip_groups(2 * run..2 * run + 1);
+	}
+	for run in 0..4 {
+		let key = 2 * finals + 2 * run;
+		producer.give_up(key..key + 1, Hole::stale(Duration::from_millis(500)));
+	}
+	let mut state = producer.state.write().ok().unwrap();
+	// A pool with no expiry bills each run its entry alone.
+	state.cache_state_mut().eviction.debt = 2 * RUN_OVERHEAD;
+	state.shed_drops(u64::MAX);
+	let drops = &state.cache_state().drops;
+	assert_eq!(
+		drops.finals, finals as usize,
+		"no final run went while a stale one could"
+	);
+	let stale: Vec<_> = drops.old.iter().cloned().collect();
+	assert_eq!(
+		stale,
+		[2 * finals + 4..2 * finals + 5, 2 * finals + 6..2 * finals + 7],
+		"the lowest stale went"
+	);
+
+	state.cache_state_mut().eviction.debt = u64::MAX;
+	state.shed_drops(u64::MAX);
+	let drops = &state.cache_state().drops;
+	assert!(drops.old.is_empty(), "every stale run went");
+	assert_eq!(drops.finals, FINAL_FLOOR, "the floor stays");
+	let lowest = drops.map.iter().next().map(|(run, _)| run.start);
+	assert_eq!(
+		lowest,
+		Some(2 * (finals - FINAL_FLOOR as u64)),
+		"the newest final runs stay"
+	);
 }
 
 /// A peer that keeps moving its ranges to a disjoint single group, up or down the track,
@@ -23502,7 +23590,8 @@ fn a_local_skip_between_held_groups_outlives_its_expiry() {
 	);
 }
 
-/// Paying eviction debt also keeps the skip directly above each group a local track holds.
+/// Paying eviction debt past the final-run floor also keeps the skip directly above each
+/// group a local track holds.
 #[test]
 fn paying_debt_keeps_a_local_skip_between_held_groups() {
 	let producer = track_producer("test", Info::timed());
@@ -23512,10 +23601,20 @@ fn paying_debt_keeps_a_local_skip_between_held_groups() {
 			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 			.unwrap();
 	}
+	// Final runs past the edge, which a reclaim never takes, fill the floor.
+	for run in 0..FINAL_FLOOR as u64 {
+		producer.give_up(5000 + 2 * run..5001 + 2 * run, Hole::Drop);
+	}
 	let mut state = producer.state.write().ok().unwrap();
 	state.cache_state_mut().eviction.debt = u64::MAX;
 	state.shed_drops(u64::MAX);
-	let held: Vec<_> = state.cache_state().drops.keys.iter().cloned().collect();
+	let held: Vec<_> = state
+		.cache_state()
+		.drops
+		.keys
+		.overlapping(&(0..5000))
+		.cloned()
+		.collect();
 	assert_eq!(held, [1001..3000, 3001..4000]);
 }
 
@@ -23875,7 +23974,8 @@ fn a_kept_out_fill_is_withdrawn_when_the_feed_ends() {
 fn a_fragmented_fill_refusal_stays_within_the_pool() {
 	const RUNS: u64 = 1000;
 	const START: u64 = 2 * RUNS;
-	let capacity = 64 * (RUN_OVERHEAD + BORN_OVERHEAD);
+	// Room past the final runs every track keeps, so the refusals still shed.
+	let capacity = 2 * FINAL_FLOOR as u64 * (RUN_OVERHEAD + BORN_OVERHEAD);
 	let (mut producer, pool) = pooled_producer(capacity);
 	let dynamic = producer.requests();
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -24000,8 +24100,9 @@ fn a_reported_flood_folds_into_the_floor() {
 		);
 
 		// The pool shrinks, and groups the reader reads above the flood accrue its debt: the
-		// track sheds its own drop set first, then the reader pays.
-		let capacity = 64 * (RUN_OVERHEAD + BORN_OVERHEAD);
+		// track sheds its own drop set first, down to the final runs it keeps, then the reader
+		// pays.
+		let capacity = 2 * FINAL_FLOOR as u64 * (RUN_OVERHEAD + BORN_OVERHEAD);
 		pool.resize(capacity);
 		let mut read = None;
 		for key in 2 * RUNS..2 * RUNS + 64 {
@@ -28522,4 +28623,3 @@ fn an_arrival_read_takes_a_group_created_below_a_finished_end() {
 	assert_eq!(arrival.assert_group().start, 0, "lands at once");
 	arrival.assert_no_group();
 }
-

@@ -2579,8 +2579,9 @@ fn a_lowered_start_waits_on_a_route_yet_to_answer() {
 	assert_eq!(settled, [(1..2, StreamError::NotFound)]);
 }
 
-/// A lowered start walks many kept skips interleaved with the serving copy's stale verdicts
-/// that do not settle the reader, scanning those verdicts only up to each next skip.
+/// A lowered start walks as many kept skips as a track holds, interleaved with the serving
+/// copy's stale verdicts that do not settle the reader, scanning those verdicts only up to each
+/// next skip.
 #[test]
 #[cfg(feature = "async")]
 fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
@@ -2589,7 +2590,7 @@ fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
 	let a = wire_copy();
 	routes.serve(a.consume());
 	let mut sub = unlimited(&logical);
-	const SKIPS: u64 = 30_000;
+	const SKIPS: u64 = crate::ledger::MAX_RUNS as u64;
 	for key in (0..2 * SKIPS).step_by(2) {
 		a.skip_groups(key..key + 1);
 	}

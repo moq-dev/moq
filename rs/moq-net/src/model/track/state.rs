@@ -1062,8 +1062,19 @@ impl TrackState {
 			self.cache.skip_largest(&groups);
 		}
 		let pool = self.cache.pool().clone();
+		let added = hole.is_some();
 		self.cache_state_mut().drops.change(groups, hole, &pool);
 		self.retire_cut();
+		// The pool bills the set, but one with no capacity never sheds it, so a flood of
+		// disjoint runs stops here instead: stale runs first, then the lowest final ones.
+		while added
+			&& self.cache_state().drops.over_cap()
+			&& let Some(run) = self
+				.reclaimable_drop(0, true)
+				.or_else(|| self.reclaimable_drop(0, false))
+		{
+			self.forget_drops(run);
+		}
 	}
 
 	/// Whether a run of the drop set may have outlived the pool's expiry window by `now`.
@@ -1135,35 +1146,50 @@ impl TrackState {
 		self.cache_state_mut().drops.rearm(runs);
 	}
 
-	/// Forget the lowest runs of the drop set until the debt is paid or `cap` bytes are
-	/// freed, returning the bytes freed. Their keys are unknown again to a reader that never
-	/// judged them, which judges them by its budget or fills them by range; one that did keeps
-	/// its verdict.
+	/// Forget the lowest runs of the drop set until the debt is paid or `cap` bytes are freed,
+	/// returning the bytes freed: every stale run first, which a reader that never judged it
+	/// judges by its budget or fills by range, then the lowest final runs past
+	/// [`FINAL_FLOOR`], which a reader yet to report one loses, since it never asks for those
+	/// keys again. A reader that judged a run keeps its verdict.
 	pub(super) fn shed_drops(&mut self, cap: u64) -> u64 {
 		let mut paid = 0u64;
-		let kept = self.kept_drops();
-		// Past the runs found kept, so each is skipped once.
-		let mut from = 0;
-		while self.cache_state().eviction.debt > 0 && paid < cap && from < kept {
-			let Some(run) = self
-				.cache_state()
-				.drops
-				.keys
-				.overlapping(&(from..kept))
-				.find(|run| !self.pins_drops(run.start))
-				.and_then(|run| self.cache_state().drops.map.overlapping(run).next())
-				.map(|(run, _)| run.start..run.end.min(kept))
-			else {
-				break;
-			};
-			from = run.start;
-			let billed = self.cache_state().drops.bill.size();
-			self.forget_drops(run);
-			let freed = billed.saturating_sub(self.cache_state().drops.bill.size());
-			self.cache_state_mut().eviction.debt -= freed.min(self.cache_state().eviction.debt);
-			paid = paid.saturating_add(freed);
+		for stale in [true, false] {
+			// Past the runs found pinned, so each is skipped once.
+			let mut from = 0;
+			while self.cache_state().eviction.debt > 0
+				&& paid < cap
+				&& (stale || self.cache_state().drops.finals > FINAL_FLOOR)
+				&& let Some(run) = self.reclaimable_drop(from, stale)
+			{
+				from = run.start;
+				let billed = self.cache_state().drops.bill.size();
+				self.forget_drops(run);
+				let freed = billed.saturating_sub(self.cache_state().drops.bill.size());
+				self.cache_state_mut().eviction.debt -= freed.min(self.cache_state().eviction.debt);
+				paid = paid.saturating_add(freed);
+			}
 		}
 		paid
+	}
+
+	/// The lowest run of the drop set from `from` a reclaim may forget, up to
+	/// [`Self::kept_drops`] and past the runs [`Self::pins_drops`] keeps: a stale one with
+	/// `stale`, otherwise any.
+	pub(super) fn reclaimable_drop(&self, from: u64, stale: bool) -> Option<ops::Range<u64>> {
+		let kept = self.kept_drops();
+		if from >= kept {
+			return None;
+		}
+		let drops = &self.cache_state().drops;
+		let index = match stale {
+			true => &drops.old,
+			false => &drops.keys,
+		};
+		index
+			.overlapping(&(from..kept))
+			.find(|run| !self.pins_drops(run.start))
+			.and_then(|run| drops.map.overlapping(run).next())
+			.map(|(run, _)| run.start..run.end.min(kept))
 	}
 
 	/// Forget `run` of the drop set to reclaim it, accounting it in the arrivals as an evicted
@@ -3533,8 +3559,9 @@ impl TrackState {
 		if self.cache_state().eviction.debt > 0 && paid < cap {
 			paid = paid.saturating_add(self.shed_lost(cap - paid));
 		}
-		// Then the drop set, oldest keys first: losing a run costs a reader a judgment or
-		// a fill, never content being read.
+		// Then the drop set's stale runs, which cost a reader only a judgment or a fill, and
+		// the final runs past a small floor, which cost a reader that has yet to report one
+		// the skip or drop.
 		if self.cache_state().eviction.debt > 0 && paid < cap {
 			paid = paid.saturating_add(self.shed_drops(cap - paid));
 		}

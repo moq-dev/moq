@@ -1056,7 +1056,7 @@ mod subscriber;
 mod upstream;
 
 use copies::Copies;
-use drops::Drops;
+use drops::{Drops, FINAL_FLOOR};
 use eviction::Eviction;
 use production::Production;
 use upstream::Upstream;

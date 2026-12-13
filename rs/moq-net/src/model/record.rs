@@ -186,6 +186,9 @@ pub(super) struct Standing<'a> {
 	/// while a live join waits or a start is still being looked up, when no gap can be known
 	/// to lie outside them.
 	pub ranges: Option<std::borrow::Cow<'a, Cover>>,
+	/// Whether the reader reports what it gives up to its wire, as a drop poll does: a run
+	/// given up beside the record is then settled only once reported, never by a debt.
+	pub reports: bool,
 }
 
 /// One past the declared skip run holding `key`, if `key` was declared skipped.
@@ -731,7 +734,8 @@ impl Record {
 							self.delivered.settled_run_end(end),
 							self.written_off.get(&end).map(|run| run.end),
 							self.skipped.run_end(end),
-							beside.given_up_end(end),
+							// Its wire would never hear of one the drop poll has yet to report.
+							beside.given_up_end(end).filter(|_| !reader.reports),
 						],
 						Fold::Retire { .. } => [self.delivered.run_end(end), None, None, None],
 					};

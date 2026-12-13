@@ -1,5 +1,11 @@
 use super::*;
 
+/// The final runs (skips and drops) a track keeps through any pool pressure, the newest: a
+/// reader yet to report one never asks for its keys again, so shedding it loses it downstream
+/// for good. Small, about 20 KiB a track at [`RUN_OVERHEAD`] and [`BORN_OVERHEAD`] each; past
+/// it pressure sheds the lowest, and [`ledger::MAX_RUNS`] bounds the set with no pool to bill.
+pub(super) const FINAL_FLOOR: usize = 64;
+
 /// Keys the upstream publisher or producer gave up, together with their change index, expiry
 /// timestamps, pool billing, and reclaimed-run ledger.
 #[derive(Default)]
@@ -15,6 +21,11 @@ pub(super) struct Drops {
 	/// The keys in `map` no budget takes back, skips and final drops, as coalesced runs: a
 	/// stale drop says nothing of a reader wider than the budget it was judged under.
 	pub(super) gone: RangeSet<u64>,
+	/// The keys in `map` held as [`Hole::Old`], as coalesced runs, so pressure finds the stale
+	/// runs it sheds first in one lookup rather than a walk past every final one.
+	pub(super) old: RangeSet<u64>,
+	/// How many runs of `map` are final: a [`Hole::Skip`] or [`Hole::Drop`].
+	pub(super) finals: usize,
 	/// Bumped on every insert or removal in `map`, so a cursor rescans it only after a change.
 	pub(super) revision: u64,
 	/// Bumped whenever a stale run leaves `map` or another verdict replaces it, so a front's
@@ -29,8 +40,9 @@ pub(super) struct Drops {
 	/// without walking it.
 	pub(super) oldest: Option<u64>,
 	/// What `map` and `born` bill to the pool: [`RUN_OVERHEAD`] and [`BORN_OVERHEAD`]
-	/// per entry. Paying eviction debt sheds the lowest runs, and the expiry scan forgets
-	/// those older than the pool's window; either leaves their keys unknown again.
+	/// per entry. Paying eviction debt sheds the lowest stale runs, then the lowest final ones
+	/// past [`FINAL_FLOOR`], and the expiry scan forgets those older than the pool's window;
+	/// either leaves their keys unknown again.
 	pub(super) bill: cache::Extra,
 	/// The runs reclaimed from `map`, for readers that judged them to judge again.
 	pub(super) forgotten: miss::Forgotten,
@@ -53,6 +65,11 @@ impl Drops {
 			let hole = hole.expect("checked above");
 			if hole.stale_budget().is_none() {
 				self.gone.insert(groups.clone());
+			}
+			// Disjoint from every run, so it coalesces with none.
+			match hole {
+				Hole::Old { .. } => self.old.insert(groups.clone()),
+				Hole::Skip | Hole::Drop => self.finals += 1,
 			}
 			self.map.insert(groups.clone(), hole);
 			self.keys.insert(groups.clone());
@@ -83,8 +100,12 @@ impl Drops {
 		}
 		let touching = groups.start.saturating_sub(1)..groups.end.saturating_add(1);
 		let mut affected = touching.clone();
-		for (run, _) in self.map.overlapping(&touching) {
+		// The runs a change can split, replace, or coalesce are every one overlapping `touching`
+		// before it and every one overlapping `affected` after it, so they recount `finals`.
+		let mut replaced = 0;
+		for (run, hole) in self.map.overlapping(&touching) {
 			self.changes.remove(run.start);
+			replaced += usize::from(!matches!(hole, Hole::Old { .. }));
 			affected.start = affected.start.min(run.start);
 			affected.end = affected.end.max(run.end);
 		}
@@ -95,6 +116,10 @@ impl Drops {
 				match hole.stale_budget() {
 					Some(_) => self.gone.remove(groups.clone()),
 					None => self.gone.insert(groups.clone()),
+				}
+				match hole {
+					Hole::Old { .. } => self.old.insert(groups.clone()),
+					Hole::Skip | Hole::Drop => self.old.remove(groups.clone()),
 				}
 				self.map.insert(groups.clone(), hole);
 				self.keys.insert(groups.clone());
@@ -116,12 +141,16 @@ impl Drops {
 				self.map.remove(groups.clone());
 				self.keys.remove(groups.clone());
 				self.gone.remove(groups.clone());
+				self.old.remove(groups.clone());
 				self.born.remove(groups);
 			}
 		}
-		for (run, _) in self.map.overlapping(&affected) {
+		let mut finals = 0;
+		for (run, hole) in self.map.overlapping(&affected) {
 			self.changes.insert(run.clone());
+			finals += usize::from(!matches!(hole, Hole::Old { .. }));
 		}
+		self.finals = self.finals - replaced + finals;
 		let after = entries(self);
 		if after > before {
 			self.bill.add(after - before);
@@ -129,6 +158,12 @@ impl Drops {
 			self.bill.sub(before - after);
 		}
 		self.revision += 1;
+	}
+
+	/// Entries past [`ledger::MAX_RUNS`] in `map` or `born`, which a flood of disjoint runs
+	/// grows where the pool bills nothing to pay for them.
+	pub(super) fn over_cap(&self) -> bool {
+		self.map.len().max(self.born.len()) > ledger::MAX_RUNS
 	}
 
 	/// Whether a run of the drop set may have outlived the pool's expiry window by `now`.
