@@ -21,8 +21,9 @@ moves to [0.24](/quest/0.24/README.md) / [parked](/quest/parked/README.md)) by
 removing the phase item under `## Waiting` and `## Required` below. Keeping `0.22.0` and
 `0.22.x` alive until `0.23` publishes leaves `0.22.0` open for `release`
 backport ports, velocity/signal-only flakes, and the recurring on-demand
-`release/cut.md`, and leaves `0.22.x` open for `cut-gate/` without re-blocking
-`0.23`; both still sort ahead of `0.23` in `comparePaths`.
+`release/cut.md`, and leaves `0.22.x` open for `audit-perf.md` and
+`vendor-sync/` without re-blocking `0.23`; both still sort ahead of `0.23` in
+`comparePaths`.
 
 Retire this milestone with `quest rm` once empty after `0.23` publishes.
 
