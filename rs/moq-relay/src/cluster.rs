@@ -2665,13 +2665,15 @@ impl Cluster {
 		// A static peer no transport carries would only be redialed forever; refuse it here.
 		// Named by key, never by URL, so an inline `?jwt=` stays out of the error.
 		let own = node.as_deref().map(PeerKey::canonicalize);
-		for peer in &self.shared.config.connect {
-			let target = DialTarget::from_peer(peer).context("invalid --cluster-connect peer URL")?;
-			if own.as_ref() != Some(&target.key) {
-				client
-					.dialable(&target.url)
-					.with_context(|| format!("--cluster-connect peer {} can't be dialed", target.key))?;
-			}
+		let undialable = self.shared.config.connect.iter().find_map(|peer| {
+			let target = DialTarget::from_peer(peer).ok()?;
+			let err = client.dialable(&target.url).err()?;
+			(own.as_ref() != Some(&target.key)).then_some((target.key, err))
+		});
+		if let Some((key, err)) = undialable {
+			// Closed, not dropped, so a corrected start can bind a fixed `[connect]` port again.
+			client.close().await;
+			return Err(anyhow::Error::new(err).context(format!("--cluster-connect peer {key} can't be dialed")));
 		}
 		self.shared_mut().dial = shared.then(|| Arc::new(client));
 
