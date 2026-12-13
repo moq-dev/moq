@@ -1167,6 +1167,9 @@ let outsideSpans: (producer: Producer, start: bigint, end: bigint) => Run[];
 // The first time the held group at `key` can't place, undefined once it finished, and 0 with none
 // held. Mirrors the Rust `Slot::unplaced_from`; assigned in its static block.
 let unplacedFromAt: (producer: Producer, key: bigint) => bigint | undefined;
+// Whether a fill wrote the held group at `key`. Mirrors the Rust `Slot::filled`; assigned in its
+// static block.
+let filledAt: (producer: Producer, key: bigint) => boolean;
 
 // The group a lookup's floor is past: the held one just below it, or a whole one ending there.
 // Assigned in its static block.
@@ -2109,6 +2112,7 @@ export class Producer {
 			const entry = key === undefined ? undefined : producer.#cached.get(key);
 			return entry && !placesAt(producer, entry.group.start, time) ? entry.group : undefined;
 		};
+		filledAt = (producer, key) => producer.#cached.get(key)?.fetched === true;
 		unplacedFromAt = (producer, key) => {
 			const entry = producer.#cached.get(key);
 			return entry === undefined ? 0n : hooks.groupUnplacedFrom(entry.group);
@@ -5416,9 +5420,10 @@ export class Subscriber {
 				return { runs, mark };
 			},
 			nextStart: (from) => keys[keyIndex(keys, from)],
-			places: (time) => {
+			containingLive: (time, budget) => {
 				const index = keyIndex(keys, time + 1n);
-				return index === 0 || placesAt(producer, keys[index - 1], time);
+				if (index > 0 && filledAt(producer, keys[index - 1])) return "unknown";
+				return holdings.containing(time, budget);
 			},
 			// Only once the producer is gone: a group held below a reached end may still start.
 			complete: () => state.closed.peek() !== undefined,

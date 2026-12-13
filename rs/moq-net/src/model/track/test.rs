@@ -18329,21 +18329,36 @@ fn a_time_start_on_an_empty_track_asks_its_handler() {
 }
 
 /// A live group placing an empty track's time start before its lookup answers places it as
-/// with no handler, and the lookup is no longer wanted.
+/// with no handler, open or not, and the lookup is no longer wanted.
 #[test]
 #[cfg(feature = "async")]
 fn a_live_group_places_an_empty_tracks_time_start_first() {
-	let waiter = kio::Waiter::noop();
-	let producer = track_producer("test", Info::timed());
-	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]));
-	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
-	write_group(&producer, 4);
-	assert_eq!(drain_groups(&mut subscriber), [4]);
-	assert_eq!(start.wanted(), None, "the live group answered it");
+	// Finished below the time, open with a frame below it, and open starting at it.
+	for (key, finished) in [(4, true), (4, false), (5, false)] {
+		let waiter = kio::Waiter::noop();
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]));
+		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
+		let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the time start asks for its group");
+		};
+		let _open = match finished {
+			true => {
+				write_group(&producer, key);
+				None
+			}
+			false => {
+				let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+				group
+					.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+					.unwrap();
+				Some(group)
+			}
+		};
+		assert_eq!(drain_groups(&mut subscriber), [key], "key {key}, finished {finished}");
+		assert_eq!(start.wanted(), None, "the live group answered it");
+	}
 }
 
 /// A handler answering an empty track's time start with a group below the time, still open,

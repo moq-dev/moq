@@ -79,11 +79,10 @@ pub(in crate::model) trait Holdings {
 	/// The lowest group held starting at or after `from`.
 	fn next_start(&self, from: u64) -> Option<u64>;
 
-	/// Whether the group held containing `time` proves it: one still open short of the time
-	/// may yet end before it, as a lookup's probe waits to see.
-	fn places(&self, time: u64) -> bool {
-		let _ = time;
-		true
+	/// [`Self::containing`] by the groups published live alone: one a fill wrote is a lookup's
+	/// answer, which its probe places, so a time it may contain stays [`Containing::Unknown`].
+	fn containing_live(&self, time: u64, budget: Duration) -> Containing {
+		self.containing(time, budget)
 	}
 
 	/// Whether nothing more can arrive here, so a time start nothing contains reaches back
@@ -947,9 +946,13 @@ impl Window {
 		};
 		let mut started = false;
 		for (time, key) in tried {
-			let (start, floored) = match holdings.containing(time, self.ranges[&key].budget()) {
-				// A group its lookup accepted may still be open: the lookup's probe places it.
-				Containing::At(_) if self.spans[&key].looking.is_some() && !holdings.places(time) => continue,
+			let budget = self.ranges[&key].budget();
+			// One also looking its start up leaves the groups a fill wrote to that lookup.
+			let containing = match self.spans[&key].looking {
+				Some(_) => holdings.containing_live(time, budget),
+				None => holdings.containing(time, budget),
+			};
+			let (start, floored) = match containing {
 				Containing::At(start) => (start, true),
 				// The group holding it is older than any held, or nothing can arrive.
 				Containing::Before => (0, false),

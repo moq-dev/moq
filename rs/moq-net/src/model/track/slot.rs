@@ -21,6 +21,10 @@ pub(super) struct Slot {
 	// subscription content. Fetch-only backfill stays cached but never anchors drift.
 	pub(super) visible: bool,
 
+	// Whether a fill wrote this incarnation, as a lookup's answer its probe places, even one
+	// the live feed then takes as its own.
+	pub(super) filled: bool,
+
 	// When the group arrived here, before its first frame: the start of the wall clock for
 	// the group before it (see [`TrackState::arrival`]). Read on the pool's clock.
 	pub(super) arrived: crate::clock::Instant,
@@ -329,8 +333,11 @@ impl Holdings for TrackState {
 		self.cache_state().lookup.range(from..).next().map(|(&key, _)| key)
 	}
 
-	fn places(&self, time: u64) -> bool {
-		(self.cache_state().lookup.range(..=time).next_back()).is_none_or(|(_, slot)| slot.places(time))
+	fn containing_live(&self, time: u64, budget: Duration) -> Containing {
+		match self.cache_state().lookup.range(..=time).next_back() {
+			Some((_, slot)) if slot.filled => Containing::Unknown,
+			_ => self.containing(time, budget),
+		}
 	}
 
 	fn complete(&self) -> bool {

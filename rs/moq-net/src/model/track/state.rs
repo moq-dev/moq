@@ -3138,7 +3138,7 @@ impl TrackState {
 	/// eviction. Published groups reach arrival-order subscribers. A fetched backfill
 	/// is served by key only. A group counts as content only once [`Self::reveal`]
 	/// reports its first frame or finish.
-	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
+	fn insert_group(&mut self, group: &group::Handle, placement: Placement, filled: bool) {
 		let visible = placement != Placement::Backfill;
 		self.latch_settled();
 		let key = group.start;
@@ -3215,6 +3215,7 @@ impl TrackState {
 				stamp,
 				cached,
 				visible,
+				filled,
 				arrived: now,
 				head: None,
 			},
@@ -3317,7 +3318,7 @@ impl TrackState {
 	/// expire idle groups.
 	pub(super) fn commit_group(&mut self, group: &group::Handle, placement: Placement) {
 		self.charge_debt();
-		self.insert_group(group, placement);
+		self.insert_group(group, placement, false);
 		self.evict_expired();
 	}
 
@@ -4903,7 +4904,7 @@ impl TrackState {
 					&& frames.end.is_none()
 					&& self.cache_state().newest_produced.is_none_or(|newest| key > newest);
 				let placement = if live { Placement::Publish } else { Placement::Backfill };
-				self.insert_group(&group.handle(), placement)
+				self.insert_group(&group.handle(), placement, true)
 			}
 		}
 		self.evict_expired();

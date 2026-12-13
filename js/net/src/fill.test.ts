@@ -1971,24 +1971,31 @@ test("fill: an open group answering an empty track's time start waits for its en
 	broadcast.close();
 });
 
-// A live group placing an empty track's time start before its lookup answers withdraws the lookup.
-// Mirrors the Rust `a_live_group_places_an_empty_tracks_time_start_first`.
+// A live group placing an empty track's time start before its lookup answers withdraws the lookup,
+// open or not. Mirrors the Rust `a_live_group_places_an_empty_tracks_time_start_first`.
 test("fill: a live group places an empty track's time start first", async () => {
-	const broadcast = new BroadcastProducer();
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const requests = track.requests();
-	const reader = track.subscribe(fromTime(1700n));
-	const next = reader.ordered().nextGroup();
-	const fill = defined(await requests.requestedFill());
-	expect(fill.wanted()).toBe(1700n);
-	const live = hooks.createEmpty(track, 1000n);
-	live.writeFrame({ payload: enc.encode("f1000"), timestamp: Timestamp.fromMillis(1000) });
-	live.finish();
-	expect((await next)?.start).toBe(1000n);
-	expect(fill.wanted()).toBeUndefined();
-	reader.close();
-	requests.close();
-	broadcast.close();
+	// Finished below the time, open with a frame below it, and open starting at it.
+	for (const [key, finished] of [
+		[1000n, true],
+		[1000n, false],
+		[1700n, false],
+	] as const) {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const requests = track.requests();
+		const reader = track.subscribe(fromTime(1700n));
+		const next = reader.ordered().nextGroup();
+		const fill = defined(await requests.requestedFill());
+		expect(fill.wanted()).toBe(1700n);
+		const live = hooks.createEmpty(track, key);
+		live.writeFrame({ payload: enc.encode(`f${key}`), timestamp: Timestamp.fromMillis(Number(key)) });
+		if (finished) live.finish();
+		expect((await next)?.start).toBe(key);
+		expect(fill.wanted()).toBeUndefined();
+		reader.close();
+		requests.close();
+		broadcast.close();
+	}
 });
 
 // A history handler pacing on its readers writes the group a lookup waits on: the lookup reads it,
