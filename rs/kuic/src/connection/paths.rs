@@ -6,7 +6,7 @@ use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
-	spaces::{NumberSpace, PacketNumberFilter, PathFrames, SentPacket},
+	spaces::{NumberSpace, NumberSpaces, PacketNumberFilter, PathFrames, SentPacket},
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
@@ -308,6 +308,16 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn heard(&self, connection: Instant) -> Instant;
 	/// Take the multipath frames its 1-RTT packet `pn` carried, once acknowledged or lost
 	fn take_sent(&mut self, pn: u64) -> Option<PathFrames>;
+	/// An ack-eliciting 1-RTT packet left on the path at `now`
+	fn on_sent(&mut self, now: Instant);
+	/// The peer acknowledged a 1-RTT packet on the path it had not before
+	fn on_acked(&mut self);
+	/// When the first ack-eliciting 1-RTT packet since the peer last acknowledged anything new on
+	/// the path left, if the route counts a probe timeout that decides whether it went silent from it
+	fn unacked_since(&self) -> Option<Instant>;
+	/// Whether its first probe timeout since the peer last acknowledged a packet on it was not
+	/// silence, so it answers until a second
+	fn excused(&self) -> bool;
 	/// The earliest of the route's own timers for the path
 	fn next_timeout(&self) -> Option<Instant>;
 	/// When the route's own pacing deadline for the path releases its sends, if it keeps one
@@ -339,6 +349,22 @@ impl PathState for () {
 	#[inline(always)]
 	fn take_sent(&mut self, _: u64) -> Option<PathFrames> {
 		None
+	}
+
+	#[inline(always)]
+	fn on_sent(&mut self, _: Instant) {}
+
+	#[inline(always)]
+	fn on_acked(&mut self) {}
+
+	#[inline(always)]
+	fn unacked_since(&self) -> Option<Instant> {
+		None
+	}
+
+	#[inline(always)]
+	fn excused(&self) -> bool {
+		false
 	}
 
 	#[inline(always)]
@@ -388,6 +414,36 @@ impl<R: Route> Path<R> {
 	#[inline(always)]
 	pub(super) fn is_open(&self) -> bool {
 		self.route.is_open()
+	}
+
+	/// Whether it answers: no probe timeout of its was silence since the peer last acknowledged a
+	/// packet on it, which a path with nothing in flight never has. The route excuses a first one
+	/// the peer was heard through, or that only an MTU probe was out for, so data it carries fails
+	/// over one probe timeout after it goes silent both ways, and two after only the way out does.
+	#[inline]
+	pub(super) fn is_answering(&self) -> bool {
+		self.pto_count == 0 || (self.pto_count == 1 && self.route.excused())
+	}
+
+	/// Whether it has any of its own frames to send while it carries no data: its
+	/// acknowledgements, probes, challenges, and responses, which is all `Conn::transmit_on` sends
+	/// on such a path, so an idle one is passed over, as a backup is between its keep-alive probes
+	#[inline]
+	pub(super) fn owes_own_frames(&self) -> bool {
+		let numbers = &self.spaces[SpaceId::Data];
+		self.keep_alive_probe
+			|| numbers.loss_probes > 0
+			|| numbers.ping_pending
+			|| numbers.immediate_ack_pending
+			|| numbers.pending_acks.can_send()
+			|| !self.responses.is_empty()
+			|| self.data.challenge.is_some_and(|challenge| challenge.pending)
+			|| self
+				.prev
+				.as_deref()
+				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
+			// Only path 0 holds the handshake's spaces, until it is confirmed
+			|| self.spaces.has(SpaceId::Initial)
 	}
 
 	/// The 4-tuple a packet sent on `generation` counts against: the previous one if it went
@@ -583,6 +639,20 @@ impl<T> PathMap<T> {
 	/// The lowest ID held above `id`, which need not be held itself
 	pub(super) fn after(&self, id: PathId) -> Option<PathId> {
 		self.ids().find(|&p| p > id)
+	}
+
+	/// The lowest ID above `above`, or of all without it, whose value `f` picks, in one pass
+	#[inline]
+	pub(super) fn find(&self, above: Option<PathId>, mut f: impl FnMut(PathId, &T) -> bool) -> Option<PathId> {
+		let past = |id: PathId| above.is_none_or(|above| id > above);
+		let (first, x) = &self.first;
+		if past(*first) && f(*first, x) {
+			return Some(*first);
+		}
+		self.rest
+			.iter()
+			.find(|(id, x)| past(*id) && f(*id, x))
+			.map(|(id, _)| *id)
 	}
 
 	/// Insert `value` for `id`, which must be absent

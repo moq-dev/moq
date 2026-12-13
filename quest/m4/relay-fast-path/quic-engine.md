@@ -37,7 +37,7 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 
 ## Required
 
-- [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - the last of the multipath protocol's three pieces, which rebuild [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897): the many-path route, and the transmit metadata (`Transmit::local`) the last one makes public; the loops this rewrites are `Conn<R>`'s, compiled once per route, and rewriting them first would port the pieces' per-path changes twice
+- [kuic opens multipath to its users](/quest/m3/quic-multipath/path-api.md) - the last of the multipath protocol's pieces, which rebuild [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897): the many-path route, and the transmit metadata (`Transmit::local`) the last one makes public; the loops this rewrites are `Conn<R>`'s, compiled once per route, and rewriting them first would port the pieces' per-path changes twice
 
 ## Closes
 

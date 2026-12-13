@@ -25,4 +25,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [kuic moves traffic off a silent path and opens multipath to its users](/quest/m3/quic-multipath/failover-and-api.md) - holds the negotiated rows to their budgets
+- [kuic opens multipath to its users](/quest/m3/quic-multipath/path-api.md) - holds the negotiated rows to their budgets as the API turns public
